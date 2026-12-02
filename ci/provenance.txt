@@ -110,6 +110,28 @@ format|ext4_inode|the ext4 documentation, Index Nodes
 format|ext4_xattr_header|the ext4 documentation, Extended Attributes
 format|ext4_xattr_entry|the ext4 documentation, Extended Attributes
 format|ext4_xattr_|the ext4 documentation, Extended Attributes: the family of structure names it gives them, written as a prefix
+format|btrfs_block_group_item|the btrfs wiki, Data Structures
+format|btrfs_chunk|the btrfs wiki, Data Structures
+format|btrfs_dev_extent|the btrfs wiki, Data Structures
+format|btrfs_dev_item|the btrfs wiki, Data Structures
+format|btrfs_dev_stats_item|the btrfs wiki, Data Structures
+format|btrfs_dir_item|the btrfs wiki, Data Structures
+format|btrfs_disk_key|the btrfs wiki, Data Structures
+format|btrfs_extent_data_ref|the btrfs wiki, Data Structures
+format|btrfs_extent_inline_ref|the btrfs wiki, Data Structures
+format|btrfs_extent_item|the btrfs wiki, Data Structures
+format|btrfs_file_extent_item|the btrfs wiki, Data Structures
+format|btrfs_free_space_info|the btrfs wiki, Data Structures
+format|btrfs_header|the btrfs wiki, Data Structures
+format|btrfs_inode_extref|the btrfs wiki, Data Structures
+format|btrfs_inode_item|the btrfs wiki, Data Structures
+format|btrfs_inode_ref|the btrfs wiki, Data Structures
+format|btrfs_item|the btrfs wiki, Data Structures
+format|btrfs_root_backup|the btrfs wiki, Data Structures
+format|btrfs_root_item|the btrfs wiki, Data Structures
+format|btrfs_root_ref|the btrfs wiki, Data Structures
+format|btrfs_stripe|the btrfs wiki, Data Structures
+format|btrfs_super_block|the btrfs wiki, Data Structures
 format|btrfs_timespec|the btrfs wiki, Data Structures
 
 # --- an oracle's interface ------------------------------------------------------------

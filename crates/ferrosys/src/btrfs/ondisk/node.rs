@@ -231,7 +231,7 @@ impl KeyPtr {
     pub fn read_from(buf: &[u8]) -> Result<Self, ParseError> {
         if buf.len() < Self::SIZE {
             return Err(ParseError::TooShort {
-                structure: "btrfs_key_ptr",
+                structure: "key pointer",
                 need: Self::SIZE,
                 got: buf.len(),
             });

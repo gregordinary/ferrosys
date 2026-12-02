@@ -9,6 +9,12 @@ Why not grep alone: `fat_type` is a field of this crate and `fat_ent_read` would
 of another implementation, and what tells them apart is whether this tree defines the name,
 which no grep knows. So the scanner first collects every identifier the tree's own Rust
 defines, and a prefixed identifier the tree defines is the tree's own.
+
+A definition is an item, a field or a parameter, a name a pattern binds, or a key the tree
+gives a document it emits, which is the first argument of the call that writes the member.
+Any other string literal defines nothing: a name that appears only inside quotes is a name
+the tree prints, and where it is a structure's name it is the format's, accounted for by a
+`format` line and the document that gives it.
 """
 
 import re
@@ -37,9 +43,9 @@ BINDING = re.compile(r"\b([a-z_][a-z0-9_]*)\s*:(?!:)")
 # and between a closure's bars.
 PATTERN = re.compile(r"^(.*?)=>|\blet\s+(.*?)=|\|([^|]*)\|")
 IDENTIFIER = re.compile(r"\b[a-z_][a-z0-9_]*\b")
-# A string literal that is one identifier and nothing else: a key in a document this tree
-# emits, which is a name of its own.
-KEY = re.compile(r'"([a-z_][a-z0-9_]*)"')
+# A member's key in a document this tree emits: a method call whose first argument is one
+# identifier in quotes, with the member's value after it.
+KEY = re.compile(r'\.[a-z_][a-z0-9_]*\(\s*"([a-z_][a-z0-9_]*)"\s*,')
 
 
 class Entry:
