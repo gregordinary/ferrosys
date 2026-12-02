@@ -40,23 +40,27 @@ impl Describe<Reader<File>> for Family {
         describe(reader, path.to_vec(), number, &inode, xattrs)
     }
 
-    fn all(
+    fn each(
         &self,
         reader: &mut Reader<File>,
         _synthesis: &Synthesis,
         xattrs: bool,
-    ) -> Result<Vec<Described>, Error> {
-        let entries: Vec<WalkEntry> = reader.walk().map_err(from_read)?;
-        let mut out = Vec::with_capacity(entries.len());
-        for e in entries {
-            let attrs = if xattrs {
-                reader.xattrs(&e.inode).map_err(from_read)?
-            } else {
-                Vec::new()
-            };
-            out.push(describe(reader, e.path, e.number, &e.inode, attrs)?);
-        }
-        Ok(out)
+        visit: &mut dyn FnMut(Described) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        reader
+            .walk_with(|reader, e: WalkEntry| -> Result<(), Walked> {
+                let attrs = if xattrs {
+                    reader.xattrs(&e.inode)?
+                } else {
+                    Vec::new()
+                };
+                visit(describe(reader, e.path, e.number, &e.inode, attrs).map_err(Walked::Visit)?)
+                    .map_err(Walked::Visit)
+            })
+            .map_err(|walked| match walked {
+                Walked::Read(e) => from_read(e),
+                Walked::Visit(e) => e,
+            })
     }
 
     fn cat(
@@ -131,4 +135,18 @@ fn kind_of(reader: &Reader<File>, inode: &Inode) -> Option<NodeKind> {
         IFSOCK => NodeKind::Socket,
         _ => return None,
     })
+}
+
+/// A walk's failure: the reader's own, or the listing's.
+enum Walked {
+    /// The reader refused what it walked.
+    Read(ferrosys::ext::ReadError),
+    /// Describing or writing an entry failed.
+    Visit(Error),
+}
+
+impl From<ferrosys::ext::ReadError> for Walked {
+    fn from(e: ferrosys::ext::ReadError) -> Self {
+        Walked::Read(e)
+    }
 }

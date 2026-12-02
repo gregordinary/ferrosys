@@ -1437,6 +1437,20 @@ ferrosys: reading odd.img leniently: ext image refused: unsupported incompatible
 ferrosys: what it holds is interpreted best-effort; --strict refuses instead
 ```
 
+A filesystem meets most of what it holds as it is walked rather than where it is opened: a
+FAT or exFAT volume's names and times, a btrfs's trees past its superblocks. So the strict
+read is held to everything the mode will read but a file's content before anything is
+written: every entry's metadata, a link's target and a file's length for a tree, the path
+for one file. A deviation met there takes the fallback while nothing has been written, and
+the mode is carried out leniently from the start, so an archive on the standard output
+holds one reading of the image. A deviation inside a file's content is met where the
+content is read, and stops the run.
+
+A FAT volume records no code page, so a short name with a byte above ASCII is one a strict
+read refuses and a lenient one reads as the bytes it is. `--charset PAGE` names the page the
+volume was written in, `cp437`, `cp850`, `cp852`, `cp865` or `cp866`, and a strict read reads
+the name in it.
+
 A run that says nothing read an image it could hold to its format entirely.
 
 ### What a filesystem does not record
@@ -1499,6 +1513,9 @@ lrwxrwxrwx   1      0      0         17 2023-11-14T22:13:20Z /etc/mtab -> /proc/
 `--list --json` produces the same listing as a JSON document. It adds each entry's inode
 number, its extended attributes, and any POSIX ACL decoded into readable entries. The inode
 number is what tells one file with two names from two files with the same contents.
+
+The listing is written as the walk reaches each name, in text and in JSON alike, so listing
+a tree costs its walk rather than the listing's own length.
 
 A field the family has no notion of is **absent** rather than null or zero. A FAT entry
 carries no `inode` and no `links`, because the format has neither inode numbers nor a
@@ -1615,6 +1632,21 @@ would be the worse outcome, because a pipeline would carry it forward and never 
 the cap that stopped a read was the default rather than one you named, the command says so
 on the standard error. It also says what raises it.
 
+Many files can each declare a length within that cap and store none of it, so an extraction
+is held to a second bound: what its files declare between them, a file with more than one
+name counted once. The default is the same sixteen times the filesystem's length, and
+`--max-total-bytes N` names another. The lengths are summed before anything is written, so
+an extraction past the bound writes nothing, and the message names the bound and the flag:
+
+```console
+$ ferrosys extract bomb.img --to-tar - > out.tar
+ferrosys: the files of this tree declare 2098176000 bytes between them, past the 67108864 bytes an extraction writes
+hint: no --max-total-bytes was given, so the budget is sixteen times the length of the filesystem being read; a tree whose files are sparse or compressed may declare more, and naming a larger --max-total-bytes extracts it
+```
+
+`--to-dir` writes a run of zeros as a hole, so a sparse file it extracts occupies what the
+image stores of it.
+
 The cap is the same cap in every mode and on every family. `--cat` streams a file into the
 standard output and holds nothing, and it answers to the cap all the same. What a stream
 *writes* follows the length the image declares, so a mode that streamed without the cap
@@ -1661,6 +1693,7 @@ asks whether one family claims the image, and as which variant:
 $ ferrosys detect reused.img
 ambiguous
 ferrosys: reused.img: ext4 and btrfs each claim this image
+hint: -t FAMILY reads the image as the family named, one of ext, fat, exfat, btrfs and apfs
 $ ferrosys detect -t btrfs reused.img
 btrfs
 ```

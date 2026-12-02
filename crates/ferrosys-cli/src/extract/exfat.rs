@@ -45,25 +45,23 @@ impl Describe<Reader<File>> for Family {
         describe(reader, path.to_vec(), node, synthesis)
     }
 
-    fn all(
+    fn each(
         &self,
         reader: &mut Reader<File>,
         synthesis: &Synthesis,
         _xattrs: bool,
-    ) -> Result<Vec<Described>, Error> {
+        visit: &mut dyn FnMut(Described) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         // An exFAT volume carries no extended attributes at all, so gathering them costs
         // nothing and the flag is ignored rather than branched on.
-        let mut out = Vec::new();
         // The walk yields the root first under the empty path, which is what a sink needs and
         // what a listing does not: a listing lists names, and the root has none.
         reader.walk_tree::<Error, _>(|reader, entry| {
             if entry.path.is_empty() {
                 return Ok(());
             }
-            out.push(describe(reader, entry.path, entry.node, synthesis)?);
-            Ok(())
-        })?;
-        Ok(out)
+            visit(describe(reader, entry.path, entry.node, synthesis)?)
+        })
     }
 
     fn cat(

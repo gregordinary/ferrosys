@@ -25,7 +25,8 @@ use crate::args::VolumeChoice;
 use crate::{Error, render};
 
 /// Open the image as whichever family holds it, or as `family` where one is named, honouring
-/// `choice` where it is an APFS container and refusing it where it is anything else.
+/// `choice` where it is an APFS container and `charset` where it is a FAT volume, and refusing
+/// each where the image is anything else.
 ///
 /// An image of another family is opened by the root, and refused by an option that does not
 /// apply to it rather than by a failure to open. An image more than one family claims is
@@ -39,6 +40,7 @@ pub fn open_choosing(
     choice: &VolumeChoice,
     said: &Cell<bool>,
     family: Option<Family>,
+    charset: Option<ferrosys::fat::ShortNameCharset>,
 ) -> Result<FsReader<File>, Error> {
     let found = match family {
         Some(family) => family,
@@ -53,6 +55,25 @@ pub fn open_choosing(
                 .family()
         }
     };
+    if let Some(charset) = charset {
+        if found != Family::Fat {
+            return Err(Error::NotForFamily {
+                option: "--charset",
+                family: found.as_str(),
+                reason: "a code page is what a FAT volume's short names are read in, and this \
+                         family stores its names as text",
+            });
+        }
+        let fat = ferrosys::fat::OpenOptions::new()
+            .common(*options)
+            .charset(charset);
+        return ferrosys::fat::Reader::open_with(file, &fat)
+            .map(FsReader::Fat)
+            .map_err(|source| Error::Fat {
+                path: path.to_string(),
+                source,
+            });
+    }
     if found != Family::Apfs {
         let Some(option) = choice.named_option() else {
             return ferrosys::open_as(found, file, options).map_err(|source| {

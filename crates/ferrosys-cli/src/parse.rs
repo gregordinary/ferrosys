@@ -732,6 +732,30 @@ pub fn fs_type(v: &OsStr) -> Result<FsType, ValueError> {
     })
 }
 
+/// The code page `--charset` names for a FAT volume's short names.
+///
+/// # Errors
+///
+/// [`ValueError::NotOneOf`] if the text names no page this tool reads names in.
+pub fn charset(v: &OsStr) -> Result<ferrosys::fat::ShortNameCharset, ValueError> {
+    use ferrosys::fat::ShortNameCharset;
+    const PAGES: [ShortNameCharset; 5] = [
+        ShortNameCharset::Cp437,
+        ShortNameCharset::Cp850,
+        ShortNameCharset::Cp852,
+        ShortNameCharset::Cp865,
+        ShortNameCharset::Cp866,
+    ];
+    let name = text(v);
+    PAGES
+        .into_iter()
+        .find(|page| name == Some(page.as_str()))
+        .ok_or_else(|| ValueError::NotOneOf {
+            value: shown(v),
+            expected: PAGES.map(ShortNameCharset::as_str).join(", "),
+        })
+}
+
 /// Which family a read verb's `-t` names: the word `detect --json` gives as the family.
 ///
 /// # Errors

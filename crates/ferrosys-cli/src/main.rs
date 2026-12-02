@@ -142,6 +142,21 @@ pub enum Error {
          has read it"
     )]
     DestinationIsSource(String),
+    /// The files of the tree being extracted declare more bytes between them than the
+    /// extraction writes. Refused before anything is written.
+    #[error(
+        "the files of this tree declare {declared} bytes between them, past the {budget} bytes \
+         an extraction writes"
+    )]
+    PastBudget {
+        /// What the files declare, a file with more than one name counted once.
+        declared: u64,
+        /// The most the extraction writes.
+        budget: u64,
+        /// Whether the budget was named with `--max-total-bytes`, rather than derived from
+        /// the image's length.
+        named: bool,
+    },
     /// The family `-t` named does not claim the image.
     #[error("{path}: no {family} filesystem claims this image")]
     NotClaimed {
@@ -195,6 +210,16 @@ pub enum Error {
         /// What opening it produced.
         #[source]
         source: OpenError,
+    },
+    /// A FAT volume was opened to read its short names in the code page `--charset` named, and
+    /// the volume refused, in the words and the class an open naming none refuses it in.
+    #[error("{path}: fat image refused: {source}")]
+    Fat {
+        /// The file that was opened.
+        path: String,
+        /// What the volume refused.
+        #[source]
+        source: ferrosys::fat::ReadError,
     },
     /// An APFS container was opened to read a volume `--volume` or `--snapshot` chose, and the
     /// container or the volume refused, in the words and the class an open naming neither
@@ -411,6 +436,15 @@ impl Error {
     /// thing at fault. Every other failure names its own cause and gets none.
     fn hint(&self) -> Option<String> {
         match self {
+            Error::PastBudget { named: false, .. } => Some(
+                "no --max-total-bytes was given, so the budget is sixteen times the length of \
+                 the filesystem being read; a tree whose files are sparse or compressed may \
+                 declare more, and naming a larger --max-total-bytes extracts it"
+                    .to_string(),
+            ),
+            Error::PastBudget { named: true, .. } => {
+                Some("a larger --max-total-bytes extracts this tree".to_string())
+            }
             // More than one family claims the image, and the reader is the caller's to name.
             Error::NotDetected {
                 source: DetectError::Ambiguous { .. },
@@ -484,6 +518,7 @@ impl Error {
                 ..
             } => read_verdict(reason),
             Error::Apfs { source, .. } => read_verdict(&TreeError::from(source.clone())),
+            Error::Fat { source, .. } => read_verdict(&TreeError::from(source.clone())),
             // What this build cannot read is a command it cannot carry out, as `e2fsck`
             // reports a filesystem whose features it does not support. So is a read a cap
             // stopped: the cap is the caller's, and a file may be that large and sound.
@@ -545,6 +580,7 @@ impl Error {
             | Error::DestinationIsSource(_)
             | Error::NotDetected { .. }
             | Error::NotClaimed { .. }
+            | Error::PastBudget { .. }
             | Error::NotExt { .. }
             | Error::IdentityNotExt { .. }
             | Error::NotAFilesystem { .. }
@@ -575,8 +611,16 @@ impl Error {
     /// or an image no family recognizes, which is the same under either policy.
     fn is_a_refusal(&self) -> bool {
         match self {
-            Error::NotAFilesystem { source, .. } => matches!(source, OpenError::Refused { .. }),
+            Error::NotAFilesystem { source, .. } => matches!(
+                source,
+                OpenError::Refused { reason, .. }
+                    if !matches!(reason, TreeError::Io { .. } | TreeError::LimitExceeded { .. })
+            ),
             Error::Apfs { source, .. } => !matches!(source, ferrosys::apfs::ReadError::Io { .. }),
+            Error::Fat { source, .. } => !matches!(source, ferrosys::fat::ReadError::Io { .. }),
+            // What a read refused after the open, for the bytes it met: a lenient read of the
+            // same image may read past them.
+            Error::Tree(_) | Error::Image(_) | Error::Unsupported(_) => true,
             _ => false,
         }
     }
@@ -1218,6 +1262,10 @@ options:
                        without asking which family claims it. An image more than one
                        family claims is refused, naming them, unless this names the one
                        to read
+  --charset PAGE       (fat) the code page a short name's bytes above ASCII are read in:
+                       cp437, cp850, cp852, cp865 or cp866. A FAT volume records no code
+                       page, so without it such a name is read as the bytes it is, and a
+                       strict read refuses it
   --json               report as JSON rather than as text
   --sarif              report the scan's findings as a SARIF 2.1.0 log, for a static-
                        analysis or forensic pipeline; reports findings alone, not the
@@ -1320,15 +1368,23 @@ options:
                        without asking which family claims it. An image more than one
                        family claims is refused, naming them, unless this names the one
                        to read
+  --charset PAGE       (fat) the code page a short name's bytes above ASCII are read in:
+                       cp437, cp850, cp852, cp865 or cp866. A FAT volume records no code
+                       page, so without it such a name is read as the bytes it is, and a
+                       strict read refuses it
   --max-file-bytes N   refuse to read a file larger than N bytes. A file's size is the
                        image's own claim, and a sparse file legitimately dwarfs the
-                       filesystem holding it, so nothing structural bounds it: an inode
-                       claiming sixteen tebibytes and mapping nothing costs an extraction
-                       sixteen tebibytes of zeros from an image of a hundred kilobytes.
+                       filesystem holding it, so nothing structural bounds one file's.
                        Defaults to sixteen times the length of the filesystem being read,
                        which no ordinary file approaches; name a size to read one that is
                        legitimately sparser than that. Over the cap the read is an error
                        rather than a short file
+  --max-total-bytes N  with --to-tar or --to-dir, refuse an extraction whose files declare
+                       more than N bytes between them, a file with more than one name
+                       counted once. Many files, each within --max-file-bytes and storing
+                       none of what it declares, write their sum. Defaults to sixteen times
+                       the length of the filesystem being read. The lengths are summed
+                       before anything is written, so a refused extraction writes nothing
   --skip-privileged    with --to-dir, write what this process may rather than failing on
                        what it may not: a device node it cannot create is left out, the
                        tree is owned by this process, and a security or trusted extended
@@ -1368,7 +1424,10 @@ options:
                        follow produces output that looks complete and is not. Without this
                        the read falls back to a lenient one — which is what makes a damaged
                        or unfamiliar image recoverable at all — and names on the standard
-                       error the deviation it decided to interpret through
+                       error the deviation it decided to interpret through. Every entry's
+                       metadata is read before anything is written, so the fallback is
+                       taken before a byte of output exists; a deviation inside a file's
+                       content is met where the content is read, and stops the run
   --assume-owner U:G   the owner to record where the filesystem records none. Defaults to
                        0:0. An ext filesystem records ownership on every entry, so this
                        changes nothing about one; it is the answer for a FAT volume, which

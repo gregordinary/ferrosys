@@ -37,20 +37,34 @@
 //! boundary rather than the whole tool: [`to_dir`] is the write on Linux and a typed refusal
 //! elsewhere.
 //!
+//! # What is read before anything is written
+//!
+//! An image read strictly is first asked what the mode asks of it, but for a file's content:
+//! every entry's metadata, a link's target and a file's length for a tree, the path for one
+//! file. Nothing is written while it is. A deviation met there is one a lenient read may get
+//! past, so without `--strict` the image is opened again leniently, the deviation is named on
+//! the standard error, and the mode is carried out from the start: a tar archive on the
+//! standard output holds one reading of the image, and never a strict one cut off part-way.
+//! What only a file's content holds is met where the content is read, and stops the run.
+//!
 //! # Memory
 //!
-//! Nothing here holds a whole file. `--cat` streams one file's bytes to the standard output
-//! and `--to-tar` streams each member's bytes into the archive, so pulling a multi-gigabyte
-//! file out of an image costs a working set rather than the file's size. `--list` holds one
-//! entry per name.
+//! Nothing here holds a whole file, or a whole tree. `--cat` streams one file's bytes to the
+//! standard output, `--to-tar` streams each member's bytes into the archive, and `--list`
+//! writes each name as the walk reaches it, so pulling a multi-gigabyte file out of an image
+//! costs a working set rather than the file's size, and listing a tree costs its walk.
 //!
 //! What a file's *declared* size costs is a separate question, and the one an image gets to
 //! choose. A read of a file writes its declared length, holes reading back as zeros, and
 //! nothing structural bounds that length — a sparse file is legitimately larger than the
 //! filesystem holding it. So this command caps it whether or not it was asked to: at
 //! `--max-file-bytes` where that is given, and at [`SPARSE_HEADROOM`] times the length of the
-//! filesystem otherwise. The library defaults to no cap, which is right for a caller that
-//! knows what it opened; this tool is most often pointed at an image someone else produced.
+//! filesystem otherwise. What the files declare between them is held the same way, at
+//! `--max-total-bytes` or the same multiple of the filesystem, since many files each within
+//! the first cap write their sum; their lengths are summed before anything is written, so an
+//! extraction past it writes nothing. The library defaults to no cap, which is right for a
+//! caller that knows what it opened; this tool is most often pointed at an image someone else
+//! produced.
 
 mod apfs;
 mod btrfs;
@@ -67,7 +81,7 @@ use ferrosys::ArchiveSink;
 use ferrosys::DirectorySink;
 use ferrosys::{
     Attributes, Direction, FidelityReport, FsReader, FsTree, Limits, NodeKind, OpenOptions,
-    Property, ReadPolicy, Synthesis, Timestamp, Xattr,
+    Property, ReadPolicy, Survey, Synthesis, Timestamp, Xattr,
 };
 
 use ferrosys::Acl;
@@ -127,77 +141,114 @@ const SPARSE_HEADROOM: u64 = 16;
 pub fn run(args: ExtractArgs) -> Result<(), Error> {
     let image = args.image.display().to_string();
     let mut file = File::open(&args.image).map_err(|e| Error::io(&args.image, e))?;
-    // The default is derived rather than absent. The library's own default is no cap, which
+    // The filesystem's share of the source, which the defaults below are scaled by: where the
+    // source ends rather than the length its metadata gives, which for a block device is zero,
+    // less the offset, and within the region where one is named.
+    let len = file
+        .seek(SeekFrom::End(0))
+        .map_err(|e| Error::io(&args.image, e))?
+        .saturating_sub(args.offset);
+    let len = args.length.map_or(len, |length| length.min(len));
+    drop(file);
+    // The defaults are derived rather than absent. The library's own default is no cap, which
     // is right for a caller that knows what it opened; this tool is most often pointed at an
     // image someone else produced, so it starts from what the image could plausibly hold.
-    let max_file_bytes = match args.max_file_bytes {
-        Some(max) => max,
-        None => {
-            // Where the source ends rather than the length its metadata gives, which for a
-            // block device is zero. Every reader addresses the source from its start, so
-            // where this leaves the handle is nothing to it.
-            let len = file
-                .seek(SeekFrom::End(0))
-                .map_err(|e| Error::io(&args.image, e))?
-                .saturating_sub(args.offset);
-            // The filesystem's share of the file, which is the region's where one is named.
-            let len = args.length.map_or(len, |length| length.min(len));
-            len.saturating_mul(SPARSE_HEADROOM)
-        }
-    };
+    let max_file_bytes = args
+        .max_file_bytes
+        .unwrap_or(len.saturating_mul(SPARSE_HEADROOM));
+    let budget = args
+        .max_total_bytes
+        .unwrap_or(len.saturating_mul(SPARSE_HEADROOM));
     let limits = Limits::new().max_file_bytes(max_file_bytes);
     // Opening goes through the root, so every mode below reaches whichever family the image
     // turns out to hold rather than one this command chose in advance.
     //
-    // The strict open is tried first whatever was asked for, and this is the one command
+    // The strict read is tried first whatever was asked for, and this is the one command
     // where that matters most: extraction writes the image's contents somewhere, so a
     // filesystem carrying a feature this reader does not follow yields output that looks
     // complete and is not. `--strict` makes the refusal the answer. Without it the read
     // falls back to lenient — which is what lets a damaged or unfamiliar image be recovered
     // at all — and the refusal it fell back from is reported rather than dropped, so a run
-    // that decided to interpret a deviation says which one.
+    // that decided to interpret a deviation says which one. A refusal may come from the open
+    // or from the probe below, which reads what the mode will read before anything is
+    // written, so the fallback is taken while it is still a choice.
     // The volumes a read passes over are named once, though the lenient read passes over the
     // same ones the strict read did.
     let said = std::cell::Cell::new(false);
-    let open = |file, policy| {
+    let open = |policy| {
+        let file = File::open(&args.image).map_err(|e| Error::io(&args.image, e))?;
         let mut options = OpenOptions::new()
             .base(args.offset)
             .policy(policy)
             .limits(limits);
         options.len = args.length;
-        crate::apfs::open_choosing(file, &image, &options, &args.choice, &said, args.family)
+        crate::apfs::open_choosing(
+            file,
+            &image,
+            &options,
+            &args.choice,
+            &said,
+            args.family,
+            args.charset,
+        )
     };
-    let reader = match open(file, ReadPolicy::Strict) {
-        Ok(reader) => reader,
+    let lenient = |refused: Error| -> Result<(FsReader<File>, Option<Survey>), Error> {
+        let mut reader = open(ReadPolicy::Lenient)?;
+        // The refusal as the family said it, without the path this line already names.
+        let reason = match &refused {
+            Error::NotAFilesystem { source, .. } => source.to_string(),
+            Error::Fat { source, .. } => source.to_string(),
+            other => other.to_string(),
+        };
+        noteln!("{}: reading {image} leniently: {reason}", crate::args::TOOL);
+        noteln!(
+            "{}: what it holds is interpreted best-effort; --strict refuses instead",
+            crate::args::TOOL
+        );
+        // What a lenient read of a tree declares is summed before it is written as well.
+        let survey = match writes(&args.mode) {
+            true => Some(survey_of(&mut reader, &args.synthesis)?),
+            false => None,
+        };
+        Ok((reader, survey))
+    };
+    let (reader, survey) = match open(ReadPolicy::Strict) {
+        Ok(mut reader) => match probe(&mut reader, &args.mode, &args.synthesis) {
+            Ok(survey) => (reader, survey),
+            Err(refused) if args.strict || !refused.is_a_refusal() => return Err(refused),
+            Err(refused) => {
+                drop(reader);
+                lenient(refused)?
+            }
+        },
         Err(refused) if args.strict || !refused.is_a_refusal() => return Err(refused),
-        Err(refused) => {
-            let file = File::open(&args.image).map_err(|e| Error::io(&args.image, e))?;
-            let reader = open(file, ReadPolicy::Lenient)?;
-            // The refusal as the family said it, without the path this line already names.
-            let reason = match &refused {
-                Error::NotAFilesystem { source, .. } => source.to_string(),
-                other => other.to_string(),
-            };
-            noteln!("{}: reading {image} leniently: {reason}", crate::args::TOOL);
-            noteln!(
-                "{}: what it holds is interpreted best-effort; --strict refuses instead",
-                crate::args::TOOL
-            );
-            reader
-        }
+        Err(refused) => lenient(refused)?,
     };
+    // The files declare more between them than an extraction writes: refused here, where
+    // nothing has been written.
+    if let Some(survey) = survey
+        && writes(&args.mode)
+        && survey.file_bytes > budget
+    {
+        return Err(Error::PastBudget {
+            declared: survey.file_bytes,
+            budget,
+            named: args.max_total_bytes.is_some(),
+        });
+    }
 
     let named_the_cap = args.max_file_bytes.is_some();
+    let named_the_budget = args.max_total_bytes.is_some();
     let outcome = match reader {
-        FsReader::Ext(mut reader) => dispatch(&mut reader, ext::Family, args),
-        FsReader::Fat(mut reader) => dispatch(&mut reader, fat::Family, args),
-        FsReader::ExFat(mut reader) => dispatch(&mut reader, exfat::Family, args),
+        FsReader::Ext(mut reader) => dispatch(&mut reader, ext::Family, args, budget),
+        FsReader::Fat(mut reader) => dispatch(&mut reader, fat::Family, args, budget),
+        FsReader::ExFat(mut reader) => dispatch(&mut reader, exfat::Family, args, budget),
         FsReader::Btrfs(mut reader) => {
-            let outcome = dispatch(&mut reader, btrfs::Family, args);
+            let outcome = dispatch(&mut reader, btrfs::Family, args, budget);
             btrfs::note_unverified(&reader);
             outcome
         }
-        FsReader::Apfs(mut reader) => dispatch(&mut reader, apfs::Family, args),
+        FsReader::Apfs(mut reader) => dispatch(&mut reader, apfs::Family, args, budget),
         // A family the library compiled in and this command cannot read back. The binary
         // compiles in every family the library has, so nothing in this workspace reaches it.
         _ => Err(Error::UnsupportedFamily),
@@ -209,7 +260,7 @@ pub fn run(args: ExtractArgs) -> Result<(), Error> {
     // the whole answer.
     if let Err(error) = &outcome
         && !named_the_cap
-        && stopped_by_the_size_cap(error)
+        && stopped_by(error, ferrosys::Bound::FileBytes)
     {
         noteln!(
             "{}: no --max-file-bytes was given, so this run refused any file or attribute \
@@ -223,17 +274,86 @@ pub fn run(args: ExtractArgs) -> Result<(), Error> {
             crate::args::TOOL
         );
     }
+    // The same for the budget, where a sink met it rather than the sum above.
+    if let Err(error) = &outcome
+        && !named_the_budget
+        && stopped_by(error, ferrosys::Bound::TotalBytes)
+    {
+        noteln!(
+            "{}: no --max-total-bytes was given, so this run writes at most {budget} bytes of \
+             file content — {SPARSE_HEADROOM} times the length of the filesystem being read; \
+             name a larger --max-total-bytes to extract more",
+            crate::args::TOOL
+        );
+    }
     outcome
 }
 
-/// Whether `error` is a read the file-size cap stopped, whichever surface it reached this
-/// command through.
+/// Whether `mode` writes the tree's file content somewhere, which is what the budget holds.
+fn writes(mode: &ExtractMode) -> bool {
+    matches!(mode, ExtractMode::ToTar(_) | ExtractMode::ToDir { .. })
+}
+
+/// Ask of `reader` what `mode` will ask of it, but for a file's content, and write nothing:
+/// every entry of a tree a mode writes or lists, one path's description, or the file a path
+/// names. Where the mode writes the tree, what its files declare comes back.
+fn probe(
+    reader: &mut FsReader<File>,
+    mode: &ExtractMode,
+    synthesis: &Synthesis,
+) -> Result<Option<Survey>, Error> {
+    match reader {
+        FsReader::Ext(reader) => probe_with(reader, &ext::Family, mode, synthesis),
+        FsReader::Fat(reader) => probe_with(reader, &fat::Family, mode, synthesis),
+        FsReader::ExFat(reader) => probe_with(reader, &exfat::Family, mode, synthesis),
+        FsReader::Btrfs(reader) => probe_with(reader, &btrfs::Family, mode, synthesis),
+        FsReader::Apfs(reader) => probe_with(reader, &apfs::Family, mode, synthesis),
+        _ => Err(Error::UnsupportedFamily),
+    }
+}
+
+/// [`probe`], for one family's reader.
+fn probe_with<R: FsTree, D: Describe<R>>(
+    reader: &mut R,
+    family: &D,
+    mode: &ExtractMode,
+    synthesis: &Synthesis,
+) -> Result<Option<Survey>, Error> {
+    match mode {
+        ExtractMode::ToTar(_) | ExtractMode::ToDir { .. } | ExtractMode::List { .. } => {
+            Ok(Some(ferrosys::survey(reader, synthesis)?))
+        }
+        // The description itself, which is written only once it is whole.
+        ExtractMode::Stat { path, .. } => family.one(reader, path, synthesis).map(|_| None),
+        ExtractMode::Cat(path) => {
+            reader.find(path)?;
+            Ok(None)
+        }
+    }
+}
+
+/// What a tree's files declare, as [`ferrosys::survey`] sums it, for whichever family `reader`
+/// is.
+fn survey_of(reader: &mut FsReader<File>, synthesis: &Synthesis) -> Result<Survey, Error> {
+    let survey = match reader {
+        FsReader::Ext(reader) => ferrosys::survey(reader, synthesis),
+        FsReader::Fat(reader) => ferrosys::survey(reader, synthesis),
+        FsReader::ExFat(reader) => ferrosys::survey(reader, synthesis),
+        FsReader::Btrfs(reader) => ferrosys::survey(reader, synthesis),
+        FsReader::Apfs(reader) => ferrosys::survey(reader, synthesis),
+        _ => return Err(Error::UnsupportedFamily),
+    };
+    Ok(survey?)
+}
+
+/// Whether `error` is a read `bound` stopped, whichever surface it reached this command
+/// through.
 ///
 /// The ways out of an image carry the reader's verdict differently: `--cat` and `--stat`
 /// name a path and get one family's own error, while a drained tree goes through the shared
 /// extraction surface — as itself for `--list`, wrapped once by an archive, wrapped again by
 /// a host tree. What the bound stopped is the same read in all of them.
-fn stopped_by_the_size_cap(error: &Error) -> bool {
+fn stopped_by(error: &Error, bound: ferrosys::Bound) -> bool {
     let through_the_tree = match error {
         // Every family's read a bound stopped, `--cat` and `--stat` included, reaches this
         // command through the shared classification, which says which bound it was.
@@ -245,10 +365,7 @@ fn stopped_by_the_size_cap(error: &Error) -> bool {
     };
     matches!(
         through_the_tree,
-        Some(ferrosys::TreeError::LimitExceeded {
-            bound: ferrosys::Bound::FileBytes,
-            ..
-        })
+        Some(ferrosys::TreeError::LimitExceeded { bound: stopped, .. }) if *stopped == bound
     )
 }
 
@@ -267,17 +384,19 @@ pub trait Describe<R: FsTree> {
     /// that path.
     fn one(&self, reader: &mut R, path: &[u8], synthesis: &Synthesis) -> Result<Described, Error>;
 
-    /// Everything reported about every name in the tree, in the order a walk reaches them.
+    /// Everything reported about every name in the tree, each handed to `visit` as a walk
+    /// reaches it.
     ///
     /// `xattrs` says whether each entry's extended attributes are gathered. Only the JSON
     /// listing shows them, and reading a whole tree's attributes to print none of them is a
     /// read per name for nothing.
-    fn all(
+    fn each(
         &self,
         reader: &mut R,
         synthesis: &Synthesis,
         xattrs: bool,
-    ) -> Result<Vec<Described>, Error>;
+        visit: &mut dyn FnMut(Described) -> Result<(), Error>,
+    ) -> Result<(), Error>;
 
     /// Stream one regular file's bytes to `out`.
     fn cat(&self, reader: &mut R, path: &[u8], out: &mut dyn Write) -> Result<(), Error>;
@@ -288,35 +407,15 @@ pub trait Describe<R: FsTree> {
 /// member's header and per few kilobytes of each body.
 const OUTPUT_BUFFER: usize = 1 << 20;
 
-/// Carry out the mode the arguments asked for against one family's open reader.
-fn dispatch<R, D>(reader: &mut R, family: D, args: ExtractArgs) -> Result<(), Error>
+/// Carry out the mode the arguments asked for against one family's open reader, writing at
+/// most `budget` bytes of file content.
+fn dispatch<R, D>(reader: &mut R, family: D, args: ExtractArgs, budget: u64) -> Result<(), Error>
 where
     R: FsTree,
     D: Describe<R>,
 {
     match args.mode {
-        ExtractMode::Cat(path) => {
-            let stdout = io::stdout();
-            let mut out = Watched::new(io::BufWriter::with_capacity(OUTPUT_BUFFER, stdout.lock()));
-            let read = family.cat(reader, &path, &mut out);
-            let flushed = match read {
-                Ok(()) => out.flush(),
-                Err(_) => Ok(()),
-            };
-            // A reader reports a write its output refused as an I/O error of its own, which
-            // would read as the image failing. The output's own failure is the one named.
-            if let Some(source) = out.failed.take() {
-                return Err(Error::Io {
-                    what: "standard output".to_string(),
-                    source,
-                });
-            }
-            read?;
-            flushed.map_err(|source| Error::Io {
-                what: "standard output".to_string(),
-                source,
-            })
-        }
+        ExtractMode::Cat(path) => to_stdout(|out| family.cat(reader, &path, out)),
         ExtractMode::Stat { path, json } => {
             let described = family.one(reader, &path, &args.synthesis)?;
             let text = if json {
@@ -327,13 +426,7 @@ where
             emit(text.as_bytes())
         }
         ExtractMode::List { json } => {
-            let entries = family.all(reader, &args.synthesis, json)?;
-            let text = if json {
-                list_json(&entries)
-            } else {
-                list_table(&entries)
-            };
-            emit(text.as_bytes())
+            to_stdout(|out| list(&family, reader, &args.synthesis, json, out))
         }
         ExtractMode::ToTar(Stream::Std) => {
             // The archive is the artifact, and it is the only thing on the standard
@@ -343,6 +436,7 @@ where
             let mut out = io::BufWriter::with_capacity(OUTPUT_BUFFER, stdout.lock());
             let fidelity = ArchiveSink::new(&mut out)
                 .synthesis(args.synthesis)
+                .budget(budget)
                 .write_tree(reader)?;
             out.flush().map_err(|source| Error::Io {
                 what: "standard output".to_string(),
@@ -359,6 +453,7 @@ where
             let mut out = io::BufWriter::with_capacity(OUTPUT_BUFFER, dest.file());
             let fidelity = ArchiveSink::new(&mut out)
                 .synthesis(args.synthesis)
+                .budget(budget)
                 .write_tree(reader)?;
             out.flush().map_err(|e| Error::io(&path, e))?;
             drop(out);
@@ -376,8 +471,64 @@ where
             skip_privileged,
             skip_unsupported,
             args.synthesis,
+            budget,
         ),
     }
+}
+
+/// Run `write` against the standard output, buffered, and flush it.
+///
+/// A reader reports a write its output refused as an I/O error of its own, which would read as
+/// the image failing, so the output's own failure is the one named wherever it stopped the run.
+fn to_stdout(write: impl FnOnce(&mut dyn Write) -> Result<(), Error>) -> Result<(), Error> {
+    let stdout = io::stdout();
+    let mut out = Watched::new(io::BufWriter::with_capacity(OUTPUT_BUFFER, stdout.lock()));
+    let wrote = write(&mut out);
+    let flushed = match wrote {
+        Ok(()) => out.flush(),
+        Err(_) => Ok(()),
+    };
+    if let Some(source) = out.failed.take() {
+        return Err(Error::Io {
+            what: "standard output".to_string(),
+            source,
+        });
+    }
+    wrote?;
+    flushed.map_err(|source| Error::Io {
+        what: "standard output".to_string(),
+        source,
+    })
+}
+
+/// Write the listing to `out`, each name as the walk reaches it: a line per name for a person,
+/// or one JSON document for a machine, written an entry at a time.
+fn list<R: FsTree, D: Describe<R>>(
+    family: &D,
+    reader: &mut R,
+    synthesis: &Synthesis,
+    json: bool,
+    out: &mut dyn Write,
+) -> Result<(), Error> {
+    let written = |e: io::Error| Error::Io {
+        what: "standard output".to_string(),
+        source: e,
+    };
+    let mut document = json.then(|| crate::json::Streamed::new("entries"));
+    if let Some(document) = &document {
+        out.write_all(document.head().as_bytes()).map_err(written)?;
+    }
+    family.each(reader, synthesis, json, &mut |e| {
+        let text = match &mut document {
+            Some(document) => document.element(|j| list_entry(j, &e)),
+            None => list_row(&e),
+        };
+        out.write_all(text.as_bytes()).map_err(written)
+    })?;
+    if let Some(document) = &document {
+        out.write_all(document.tail().as_bytes()).map_err(written)?;
+    }
+    Ok(())
 }
 
 /// A property and how many entries it was, as a summary line gives it.
@@ -416,11 +567,14 @@ fn to_dir<R: FsTree>(
     skip_privileged: bool,
     skip_unsupported: bool,
     synthesis: Synthesis,
+    budget: u64,
 ) -> Result<(), Error> {
     if !path.exists() {
         std::fs::create_dir_all(path).map_err(|e| Error::io(path, e))?;
     }
-    let mut sink = DirectorySink::new(path)?.synthesis(synthesis);
+    let mut sink = DirectorySink::new(path)?
+        .synthesis(synthesis)
+        .budget(budget);
     if skip_privileged {
         sink = sink.skip_privileged();
     }
@@ -602,46 +756,36 @@ fn stat_json(e: &Described) -> String {
     })
 }
 
-/// The listing a person reads: one line per name, in the columns `ls -l` puts them in.
+/// One line of the listing a person reads, in the columns `ls -l` puts them in.
 ///
-/// The link-count column is `-` for a family that does not count them, which keeps the
-/// columns in place without printing a count nothing recorded.
-fn list_table(entries: &[Described]) -> String {
-    let mut s = String::new();
-    for e in entries {
-        s.push_str(&format!(
-            "{} {:>3} {:>6} {:>6} {:>10} {} {}",
-            render::mode(e.attrs.meta.mode | file_type_bits(e.kind)),
-            e.links.map_or_else(|| "-".to_string(), |n| n.to_string()),
-            e.attrs.meta.uid,
-            e.attrs.meta.gid,
-            e.size,
-            render::iso8601(e.attrs.meta.mtime.secs),
-            render::printable(&e.path),
-        ));
-        if let Some(target) = &e.target {
-            s.push_str(" -> ");
-            s.push_str(&render::printable(target));
-        }
-        s.push('\n');
+/// The columns are fixed widths, so a line is written as its name is reached. The link-count
+/// column is `-` for a family that does not count them, which keeps the columns in place
+/// without printing a count nothing recorded.
+fn list_row(e: &Described) -> String {
+    let mut s = format!(
+        "{} {:>3} {:>6} {:>6} {:>10} {} {}",
+        render::mode(e.attrs.meta.mode | file_type_bits(e.kind)),
+        e.links.map_or_else(|| "-".to_string(), |n| n.to_string()),
+        e.attrs.meta.uid,
+        e.attrs.meta.gid,
+        e.size,
+        render::iso8601(e.attrs.meta.mtime.secs),
+        render::printable(&e.path),
+    );
+    if let Some(target) = &e.target {
+        s.push_str(" -> ");
+        s.push_str(&render::printable(target));
     }
+    s.push('\n');
     s
 }
 
-/// The listing a machine reads.
-fn list_json(entries: &[Described]) -> String {
-    crate::json::document(|o| {
-        let mut a = o.arr("entries");
-        for e in entries {
-            let mut j = a.obj();
-            entry_fields(&mut j, e);
-            if !e.attrs.xattrs.is_empty() {
-                xattr_fields(&mut j, &e.attrs.xattrs);
-            }
-            j.end();
-        }
-        a.end();
-    })
+/// One entry of the listing a machine reads.
+fn list_entry(j: &mut Object<'_>, e: &Described) {
+    entry_fields(j, e);
+    if !e.attrs.xattrs.is_empty() {
+        xattr_fields(j, &e.attrs.xattrs);
+    }
 }
 
 /// The fields a listing and a stat agree on, written once so the two documents cannot drift.
@@ -781,6 +925,22 @@ fn device_of(kind: Option<NodeKind>) -> Option<(u32, u32)> {
 mod tests {
     use super::*;
     use ferrosys::Metadata;
+
+    /// The listing a machine reads, of `entries`, as `--list --json` streams it.
+    fn list_json(entries: &[Described]) -> String {
+        let mut document = crate::json::Streamed::new("entries");
+        let mut out = document.head();
+        for e in entries {
+            out.push_str(&document.element(|j| list_entry(j, e)));
+        }
+        out.push_str(document.tail());
+        out
+    }
+
+    /// The listing a person reads, of `entries`, as `--list` streams it.
+    fn list_table(entries: &[Described]) -> String {
+        entries.iter().map(list_row).collect()
+    }
 
     /// A description carrying just enough to render.
     fn described(kind: NodeKind) -> Described {

@@ -30,7 +30,7 @@ use ferrosys::ext::{
     ErrorBehavior, FeatureError, FeatureSet, GrowReservation, HashSignedness, HashVersion,
     InodeCount, JournalSize, ReservedRatio, Severity,
 };
-use ferrosys::fat::{FatTypeRequest, VolumeLabel};
+use ferrosys::fat::{FatTypeRequest, ShortNameCharset, VolumeLabel};
 use ferrosys::{AcceptedLoss, Family, Synthesis};
 
 use crate::parse::{self, BtrfsFeatures, FsType, ValueError};
@@ -386,6 +386,8 @@ pub struct InspectArgs {
     /// The family to read the image as, named with `-t`, or `None` for the one detection
     /// finds.
     pub family: Option<Family>,
+    /// The code page a FAT volume's short names are read in, where one is named.
+    pub charset: Option<ShortNameCharset>,
     /// Report as JSON rather than as text.
     pub json: bool,
     /// Report the scan's findings as a SARIF log, and nothing else.
@@ -486,6 +488,8 @@ pub struct ExtractArgs {
     /// The family to read the image as, named with `-t`, or `None` for the one detection
     /// finds.
     pub family: Option<Family>,
+    /// The code page a FAT volume's short names are read in, where one is named.
+    pub charset: Option<ShortNameCharset>,
     /// What to produce.
     pub mode: ExtractMode,
     /// The largest file a read will return, or `None` to derive it from the image's own
@@ -494,6 +498,9 @@ pub struct ExtractArgs {
     /// There is no spelling for "no cap", and none is needed: the cap is a size, so a caller
     /// who means to read a sparse file of a given size names that size.
     pub max_file_bytes: Option<u64>,
+    /// The most file content the extraction writes, summed over its files, or `None` to
+    /// derive it from the image's own length.
+    pub max_total_bytes: Option<u64>,
     /// Write `--to-tar`'s archive to a sibling temporary file and rename it over the
     /// destination once the walk is complete, so the destination never holds a partial
     /// archive.
@@ -1829,6 +1836,7 @@ fn inspect(args: &mut Args) -> Result<Command, UsageError> {
     let mut offset = 0u64;
     let mut length: Option<u64> = None;
     let mut family: Option<Family> = None;
+    let mut charset: Option<ShortNameCharset> = None;
     let mut json = false;
     let mut sarif = false;
     let mut groups = false;
@@ -1865,6 +1873,12 @@ fn inspect(args: &mut Args) -> Result<Command, UsageError> {
                     }
                     "snapshot" => {
                         choice.snapshot = Some(os::bytes(&args.value(&flag, attached)?).to_vec());
+                    }
+                    "charset" => {
+                        charset = Some(
+                            parse::charset(&args.value(&flag, attached)?)
+                                .map_err(value_err(&flag))?,
+                        );
                     }
                     "offset" => {
                         offset =
@@ -1968,6 +1982,7 @@ fn inspect(args: &mut Args) -> Result<Command, UsageError> {
         offset,
         length,
         family,
+        charset,
         json,
         sarif,
         groups,
@@ -2166,6 +2181,7 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
     let mut offset = 0u64;
     let mut length: Option<u64> = None;
     let mut family: Option<Family> = None;
+    let mut charset: Option<ShortNameCharset> = None;
     let mut to_tar: Option<Stream> = None;
     let mut to_dir: Option<PathBuf> = None;
     let mut skip_privileged = false;
@@ -2175,6 +2191,7 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
     let mut list = false;
     let mut json = false;
     let mut max_file_bytes: Option<u64> = None;
+    let mut max_total_bytes: Option<u64> = None;
     let mut atomic = false;
     let mut strict = false;
     let mut synthesis = Synthesis::new();
@@ -2188,6 +2205,12 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
                     "help" => {
                         Args::no_value(&flag, attached)?;
                         return Ok(Command::Help(Topic::Extract));
+                    }
+                    "charset" => {
+                        charset = Some(
+                            parse::charset(&args.value(&flag, attached)?)
+                                .map_err(value_err(&flag))?,
+                        );
                     }
                     "offset" => {
                         offset =
@@ -2229,6 +2252,11 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
                     }
                     "max-file-bytes" => {
                         max_file_bytes = Some(
+                            parse::size(&args.value(&flag, attached)?).map_err(value_err(&flag))?,
+                        );
+                    }
+                    "max-total-bytes" => {
+                        max_total_bytes = Some(
                             parse::size(&args.value(&flag, attached)?).map_err(value_err(&flag))?,
                         );
                     }
@@ -2340,8 +2368,10 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
         offset,
         length,
         family,
+        charset,
         mode,
         max_file_bytes,
+        max_total_bytes,
         atomic,
         synthesis,
         choice,

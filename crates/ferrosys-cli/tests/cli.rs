@@ -7520,3 +7520,229 @@ fn a_filesystem_its_family_refuses_is_bad_and_one_this_build_does_not_follow_is_
         }
     }
 }
+
+#[test]
+fn a_tree_a_strict_read_refuses_past_its_open_is_read_leniently_from_the_start() {
+    // The root directory's entry for `EFI` given a byte above ASCII, with no long name beside
+    // it: a FAT volume records no code page, so a strict read refuses the name where it meets
+    // it, which is after the volume has opened. Every mode meets it before writing anything,
+    // and reads leniently from the start, so a tar on the standard output holds one reading
+    // of the volume. A code page named reads it strictly.
+    let dir = scratch();
+    let image = at(&dir, "esp.img");
+    let tree = esp_tree(&dir);
+    assert_eq!(code(&format_esp(&image, &tree)), OK);
+    let mut bytes = std::fs::read(&image).expect("read");
+    let entry = bytes
+        .windows(12)
+        .position(|w| w == b"EFI        \x10")
+        .expect("the entry for EFI");
+    bytes[entry] = 0x90;
+    std::fs::write(&image, &bytes).expect("write");
+    let path = image.to_str().expect("a text path");
+
+    let out = run(&["extract", "--strict", path, "--list"]);
+    assert_eq!(code(&out), IMAGE_BAD);
+    assert!(
+        out.stdout.is_empty(),
+        "nothing is listed before the refusal"
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("above ASCII"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let leniently = |out: &Output| {
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(said.contains("leniently"), "{said}");
+        assert!(said.contains("above ASCII"), "{said}");
+    };
+    // A file the lookup reaches past the entry, and the whole tree three ways.
+    let out = run(&["extract", path, "--cat", "/readme.txt"]);
+    assert_eq!(code(&out), OK, "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(out.stdout, b"hello\n");
+    leniently(&out);
+    let out = run(&["extract", path, "--stat", "/readme.txt"]);
+    assert_eq!(code(&out), OK, "{}", String::from_utf8_lossy(&out.stderr));
+    leniently(&out);
+    let out = run(&["extract", path, "--list"]);
+    assert_eq!(code(&out), OK, "{}", String::from_utf8_lossy(&out.stderr));
+    leniently(&out);
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("FI/BOOT/BOOTX64.EFI"),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let out = run(&["extract", path, "--to-tar", "-"]);
+    assert_eq!(code(&out), OK, "{}", String::from_utf8_lossy(&out.stderr));
+    leniently(&out);
+    let mut names: Vec<Vec<u8>> = tar::Archive::new(out.stdout.as_slice())
+        .entries()
+        .expect("entries")
+        .map(|e| e.expect("an entry").path_bytes().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            &b"./"[..],
+            b"./readme.txt",
+            b"./\x90FI/",
+            b"./\x90FI/BOOT/",
+            b"./\x90FI/BOOT/BOOTX64.EFI",
+        ]
+    );
+
+    // Named, the page interprets the byte, and the strict read reads it.
+    let listed = String::from_utf8(ok(&[
+        "extract",
+        "--strict",
+        "--charset",
+        "cp437",
+        path,
+        "--list",
+    ]))
+    .expect("text");
+    assert!(listed.contains("/\u{c9}FI/BOOT/BOOTX64.EFI"), "{listed}");
+    assert_eq!(
+        code(&run(&["extract", "--charset", "cp1252", path, "--list"])),
+        USAGE
+    );
+}
+
+#[test]
+fn a_code_page_is_refused_for_a_family_whose_names_are_text() {
+    let dir = scratch();
+    let image = at(&dir, "ext.img");
+    assert_eq!(code(&format(&image, "16M", None)), OK);
+    let path = image.to_str().expect("a text path");
+    for verb in [
+        &["inspect", "--charset", "cp437", path][..],
+        &["extract", "--charset", "cp437", path, "--list"],
+    ] {
+        let out = run(verb);
+        assert_eq!(code(&out), OPERATIONAL, "{verb:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("--charset"),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[test]
+fn an_extraction_whose_files_declare_past_its_budget_writes_nothing() {
+    // Two files of one block each in a 16 MiB ext4, each inode then recording 130 MiB: a
+    // sparse file each, within the cap of sixteen times the image a file is held to, and
+    // past the budget the same multiple gives the files together.
+    let dir = scratch();
+    let archive = at(&dir, "two.tar");
+    let mut b = tar::Builder::new(Vec::new());
+    for name in ["a", "b"] {
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(tar::EntryType::Regular);
+        h.set_size(1);
+        h.set_mode(0o644);
+        h.set_uid(0);
+        h.set_gid(0);
+        h.set_mtime(1_700_000_000);
+        h.set_cksum();
+        b.append_data(&mut h, name, &b"x"[..]).expect("append");
+    }
+    std::fs::write(&archive, b.into_inner().expect("archive")).expect("write");
+    let image = at(&dir, "ext.img");
+    let path = image.to_str().expect("a text path");
+    ok(&[
+        "format",
+        "--size",
+        "16M",
+        "--uuid",
+        UUID,
+        "--time",
+        TIME,
+        "-O",
+        "^metadata_csum,^metadata_csum_seed",
+        "--from-tar",
+        archive.to_str().expect("a text path"),
+        path,
+    ]);
+    let mut bytes = std::fs::read(&image).expect("read");
+    let word = |bytes: &[u8], at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+    let block = 1024usize << word(&bytes, 1024 + 0x18);
+    let inode_size = usize::from(u16::from_le_bytes([bytes[1024 + 0x58], bytes[1024 + 0x59]]));
+    // One group, so one descriptor, in the block after the superblock's.
+    let table = word(&bytes, block + 8) as usize * block;
+    const CLAIM: u32 = 130 << 20;
+    for name in ["/a", "/b"] {
+        let stat =
+            String::from_utf8(ok(&["extract", path, "--stat", name, "--json"])).expect("text");
+        let number: usize = stat
+            .split("\"inode\":")
+            .nth(1)
+            .and_then(|rest| rest.split(',').next())
+            .and_then(|n| n.parse().ok())
+            .expect("an inode number");
+        let at = table + (number - 1) * inode_size;
+        bytes[at + 4..at + 8].copy_from_slice(&CLAIM.to_le_bytes());
+    }
+    std::fs::write(&image, &bytes).expect("write");
+    let declared = 2 * u64::from(CLAIM);
+    let budget = 16 * (16u64 << 20);
+
+    let tar = at(&dir, "out.tar");
+    let into = at(&dir, "tree");
+    for argv in [
+        &["extract", path, "--to-tar", "-"][..],
+        &["extract", path, "--to-tar", tar.to_str().unwrap()],
+        &[
+            "extract",
+            path,
+            "--to-dir",
+            into.to_str().unwrap(),
+            "--skip-privileged",
+        ],
+    ] {
+        let out = run(argv);
+        assert_eq!(code(&out), OPERATIONAL, "{argv:?}");
+        assert!(out.stdout.is_empty(), "{argv:?}");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            said.contains(&format!(
+                "declare {declared} bytes between them, past the {budget}"
+            )),
+            "{argv:?}: {said}"
+        );
+        assert!(
+            said.contains("no --max-total-bytes was given"),
+            "{argv:?}: {said}"
+        );
+    }
+    assert!(!tar.exists() && !into.exists(), "nothing was written");
+
+    let out = run(&["extract", "--max-total-bytes", "1M", path, "--to-tar", "-"]);
+    assert_eq!(code(&out), OPERATIONAL);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("a larger --max-total-bytes"));
+
+    // A budget that holds them writes them, their holes as holes.
+    ok(&[
+        "extract",
+        "--max-total-bytes",
+        "300M",
+        path,
+        "--to-dir",
+        into.to_str().unwrap(),
+        "--skip-privileged",
+    ]);
+    for name in ["a", "b"] {
+        let written = std::fs::metadata(into.join(name)).expect("written");
+        assert_eq!(written.len(), u64::from(CLAIM));
+        // What it stores, to the grain of the window a sink copies through, and not what it
+        // declares.
+        assert!(
+            std::os::unix::fs::MetadataExt::blocks(&written) * 512 <= 2 << 20,
+            "{name} is written sparse"
+        );
+    }
+}

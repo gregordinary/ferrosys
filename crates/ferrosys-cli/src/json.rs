@@ -42,9 +42,83 @@ pub fn document(build: impl FnOnce(&mut Object<'_>)) -> String {
     out
 }
 
+/// A document holding one array of objects, written an object at a time: for a list too long
+/// to hold whole, in the envelope [`document`] gives every document.
+///
+/// [`head`](Self::head), each [`element`](Self::element) and [`tail`](Self::tail) written in
+/// that order are the bytes [`document`] builds for the same array.
+pub struct Streamed {
+    key: &'static str,
+    written: bool,
+}
+
+impl Streamed {
+    /// A document whose array is under `key`.
+    pub fn new(key: &'static str) -> Self {
+        Self {
+            key,
+            written: false,
+        }
+    }
+
+    /// Everything before the first element: the opening brace, the schema field, and the
+    /// array's key and bracket.
+    pub fn head(&self) -> String {
+        let mut out = String::new();
+        let mut o = Object::new(&mut out);
+        o.u64("schema", SCHEMA_VERSION);
+        // The array is opened and left so: its elements and its close are written apart.
+        let _ = o.arr(self.key);
+        out
+    }
+
+    /// One element: the object `build` fills, after the comma that separates it from the one
+    /// before it.
+    pub fn element(&mut self, build: impl FnOnce(&mut Object<'_>)) -> String {
+        let mut out = String::new();
+        if self.written {
+            out.push(',');
+        }
+        self.written = true;
+        let mut o = Object::new(&mut out);
+        build(&mut o);
+        o.end();
+        out
+    }
+
+    /// Everything after the last element: the close of the array and of the document, and
+    /// the newline every document ends in.
+    pub fn tail(&self) -> &'static str {
+        "]}\n"
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::document;
+    use super::{Streamed, document};
+
+    #[test]
+    fn a_document_streamed_an_element_at_a_time_is_the_document_built_whole() {
+        let names = ["a", "b\"c", "d"];
+        for count in 0..=names.len() {
+            let whole = document(|o| {
+                let mut a = o.arr("entries");
+                for name in &names[..count] {
+                    let mut j = a.obj();
+                    j.str("path", name);
+                    j.end();
+                }
+                a.end();
+            });
+            let mut streamed = Streamed::new("entries");
+            let mut out = streamed.head();
+            for name in &names[..count] {
+                out.push_str(&streamed.element(|j| j.str("path", name)));
+            }
+            out.push_str(streamed.tail());
+            assert_eq!(out, whole, "{count} elements");
+        }
+    }
 
     #[test]
     fn every_document_declares_its_schema_and_ends_in_a_newline() {

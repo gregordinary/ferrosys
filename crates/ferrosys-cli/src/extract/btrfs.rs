@@ -78,23 +78,21 @@ impl Describe<Reader<File>> for Family {
         describe(reader, path.to_vec(), node, true)
     }
 
-    fn all(
+    fn each(
         &self,
         reader: &mut Reader<File>,
         _synthesis: &Synthesis,
         xattrs: bool,
-    ) -> Result<Vec<Described>, Error> {
-        let mut out = Vec::new();
+        visit: &mut dyn FnMut(Described) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         // The walk yields the root first under the empty path, which is what a sink needs and
         // what a listing does not: a listing lists names, and the root has none.
         reader.walk_tree::<Error, _>(|reader, entry| {
             if entry.path.is_empty() {
                 return Ok(());
             }
-            out.push(describe(reader, entry.path, entry.node, xattrs)?);
-            Ok(())
-        })?;
-        Ok(out)
+            visit(describe(reader, entry.path, entry.node, xattrs)?)
+        })
     }
 
     fn cat(
