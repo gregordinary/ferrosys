@@ -844,6 +844,23 @@ pub(crate) fn records_of(id: u64, kind: u8) -> impl Fn(&[u8]) -> Result<Ordering
     }
 }
 
+/// A target at attribute `name` of object `id`: a key before it sorts [`Ordering::Less`], and
+/// the attribute of exactly that name [`Ordering::Equal`]. An object's attributes sort by their
+/// names byte by byte ([`compare_records`]).
+pub(crate) fn attribute_at<'n>(
+    id: u64,
+    name: &'n [u8],
+) -> impl Fn(&[u8]) -> Result<Ordering, ParseError> + 'n {
+    move |key: &[u8]| {
+        let header = KeyHeader::read_from(key)?;
+        let first = (header.id, header.kind).cmp(&(id, record_kind::XATTR));
+        if first != Ordering::Equal {
+            return Ok(first);
+        }
+        Ok(xattr_name(key)?.cmp(name))
+    }
+}
+
 /// A target at file extent `logical` of stream `stream`: a key before it sorts
 /// [`Ordering::Less`], the extent at exactly that offset [`Ordering::Equal`].
 pub(crate) fn extent_at(

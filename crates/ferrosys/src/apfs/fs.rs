@@ -729,15 +729,13 @@ impl<R: Read + Seek> Reader<R> {
             // The target's length is its attribute's, less the terminator. An attribute that is
             // missing or does not parse, or attribute records that do not read, leave the size
             // unknown here, and `link_target` is where reading the target refuses it.
-            node.link_size = match self.parsed_xattr_records(inode) {
+            node.link_size = match self.xattr_record(inode, SYMLINK_XATTR) {
                 Err(ReadError::Io { kind, message }) => {
                     return Err(ReadError::Io { kind, message });
                 }
                 Err(_) => None,
-                Ok((records, _)) => records
-                    .into_iter()
-                    .find(|(name, _, _)| name == SYMLINK_XATTR)
-                    .and_then(|(_, flags, data)| Stored::of(inode, flags, &data).ok())
+                Ok(record) => record
+                    .and_then(|(flags, data)| Stored::of(inode, flags, &data).ok())
                     .map(|stored| stored.size().saturating_sub(1)),
             };
         }
@@ -1051,13 +1049,38 @@ impl<R: Read + Seek> Reader<R> {
         Ok((out, fault))
     }
 
-    /// The record of inode `id`'s attribute `name`, as its flags and data.
+    /// The record of inode `id`'s attribute `name`, as its flags and data: one descent to
+    /// where the name sorts among the inode's attributes, so what it costs is the tree's height
+    /// and not the attributes the inode has.
+    ///
+    /// # Errors
+    ///
+    /// [`ReadError::BadRecord`] where that attribute's record does not parse; what another
+    /// attribute of the inode holds is for the read of it, and for a scan.
     fn xattr_record(&mut self, id: u64, name: &[u8]) -> Result<Option<(u16, Vec<u8>)>, ReadError> {
-        Ok(self
-            .xattr_records(id)?
-            .into_iter()
-            .find(|(n, _, _)| n == name)
-            .map(|(_, flags, data)| (flags, data)))
+        let mut found = None;
+        btree::for_each_from(
+            &mut self.container,
+            &self.fs_tree,
+            &btree::attribute_at(id, name),
+            1,
+            &mut |key, value| {
+                let header = KeyHeader::read_from(key)?;
+                if (header.id, header.kind) == (id, record_kind::XATTR)
+                    && attribute_name(key).is_ok_and(|held| held == name)
+                {
+                    found = Some(XattrValue::read_from(value).map(|x| (x.flags, x.data.to_vec())));
+                }
+                Ok(false)
+            },
+        )?;
+        found
+            .transpose()
+            .map_err(|e: ParseError| ReadError::BadRecord {
+                id,
+                kind: record_kind::XATTR,
+                fault: e.to_string(),
+            })
     }
 
     /// What `node` records that only a Darwin filesystem does: its BSD flags, and where it is

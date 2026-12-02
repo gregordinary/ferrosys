@@ -6289,6 +6289,81 @@ mod populated {
     }
 
     #[test]
+    fn a_compressed_file_is_read_by_its_own_attribute_whatever_the_others_number() {
+        use crate::source::{CompressedFile, Darwin};
+        // A form of type 9, which keeps `hello` after its header behind one byte, on a file of
+        // 600 other attributes: names either side of the header's in byte order, shorter and
+        // longer than it, across several leaves of the tree. And a second name for the file.
+        let mut header = b"fpmc".to_vec();
+        header.extend_from_slice(&9u32.to_le_bytes());
+        header.extend_from_slice(&5u64.to_le_bytes());
+        header.push(0xCC);
+        header.extend_from_slice(b"hello");
+        let mut darwin = Darwin::new(0);
+        darwin.compressed = Some(CompressedFile::new(header, None));
+        let at = Timestamp::from_secs(1_600_000_000);
+        let xattrs: Vec<Xattr> = (0..600)
+            .map(|i| Xattr {
+                name: match i % 3 {
+                    0 => format!("a.{i:04}"),
+                    1 => format!("com.apple.decmpfs.{i:04}"),
+                    _ => format!("z{i:04}"),
+                }
+                .into_bytes(),
+                value: vec![b'v'; i % 7],
+            })
+            .collect();
+        let entries = vec![
+            SourceEntry::new("/", EntryKind::Directory, Metadata::new(0o755, at)),
+            SourceEntry::new(
+                "/f",
+                EntryKind::File(b"hello".to_vec().into()),
+                Metadata::new(0o644, at),
+            )
+            .with_darwin(darwin)
+            .with_xattrs(xattrs.clone()),
+            SourceEntry::new(
+                "/g",
+                EntryKind::HardLink {
+                    target: "/f".into(),
+                },
+                Metadata::new(0o644, at),
+            ),
+        ];
+        let image = format(
+            entries,
+            16 << 20,
+            options(BlockSize::K4, NameKind::CaseFolding),
+        )
+        .expect("formats");
+        let mut reader = Reader::open(Cursor::new(image.as_bytes())).expect("opens");
+        assert_eq!(reader.scan().anomalies(), [], "the volume scans clean");
+        let node = reader.lookup(b"/f").expect("the file");
+        let listed = reader.xattrs(&node).expect("lists");
+        assert_eq!(
+            listed.len(),
+            600,
+            "the header is no attribute a caller lists"
+        );
+        // Under a cap of fewer entries than the file has attributes, a read of the file takes
+        // the one attribute it is decoded from; listing them all is the read the cap holds.
+        let capped = crate::apfs::OpenOptions::new()
+            .common(crate::OpenOptions::new().limits(crate::Limits::new().max_walk_entries(64)));
+        let mut reader =
+            Reader::open_with(Cursor::new(image.as_bytes()), &capped).expect("opens capped");
+        for path in [&b"/f"[..], b"/g"] {
+            let node = reader.lookup(path).expect("the file");
+            assert_eq!(node.size(), 5);
+            assert_eq!(reader.read_data(&node).expect("reads"), b"hello");
+        }
+        let node = reader.lookup(b"/f").expect("the file");
+        assert!(matches!(
+            reader.xattrs(&node),
+            Err(crate::apfs::ReadError::TooManyEntries { limit: 64 })
+        ));
+    }
+
+    #[test]
     fn every_attribute_name_macos_sets_is_written_and_every_longer_one_refused_at_every_block_size()
     {
         use super::super::model::{MAX_EMBEDDED_XATTR, MAX_XATTR_NAME, ModelXattr};
