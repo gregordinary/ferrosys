@@ -492,6 +492,26 @@ fn parse_entry(
     );
 
     let kind = match header.entry_type() {
+        // A member of the regular type whose name ends in a slash is a directory. The oldest
+        // tar format has no type for one and marks it so, and GNU tar 1.35 and bsdtar 3.8.9
+        // both read one so whichever header form carries it, the name from the header or
+        // from a PAX `path` record (observed). One holding a body is another matter: GNU tar
+        // skips the body and bsdtar reads its first block as the next header (observed), so
+        // an archive with one has no one reading, and is refused.
+        EntryType::Regular if raw_path.ends_with(b"/") => {
+            let held = match &body {
+                MemberBody::Bytes(bytes) => bytes.len() as u64,
+                MemberBody::Range { len, .. } => *len,
+            };
+            if held != 0 {
+                return Err(ArchiveError::Bad {
+                    path,
+                    reason: "a member named as a directory, its name ending in a slash, \
+                             holds a body",
+                });
+            }
+            EntryKind::Directory
+        }
         // A regular file: its bytes, or where a seekable archive holds them.
         EntryType::Regular | EntryType::Continuous => EntryKind::File(match body {
             MemberBody::Bytes(bytes) => FileContent::Owned(bytes),

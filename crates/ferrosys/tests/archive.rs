@@ -1264,6 +1264,192 @@ fn a_pax_size_record_frames_the_member() {
     assert_eq!(r.read_data(&tree[&b"/first".to_vec()]).unwrap(), data);
 }
 
+/// A header of `kind` named `name`, stating a body of `size` bytes, with a link target where
+/// its type takes one.
+fn typed_header(kind: EntryType, name: &str, size: u64) -> Header {
+    let mut h = Header::new_ustar();
+    h.set_entry_type(kind);
+    h.set_mode(0o755);
+    h.set_uid(0);
+    h.set_gid(0);
+    h.set_mtime(FAKE);
+    h.set_size(size);
+    h.set_path(name).unwrap();
+    if matches!(kind, EntryType::Symlink | EntryType::Link) {
+        h.set_link_name("first").unwrap();
+    }
+    if matches!(kind, EntryType::Char | EntryType::Block) {
+        h.set_device_major(1).unwrap();
+        h.set_device_minor(3).unwrap();
+    }
+    h.set_cksum();
+    h
+}
+
+/// The paths an archive's bytes parse to, in order, by each of the two parsers.
+fn parsed_paths(tar_bytes: &[u8]) -> [Result<Vec<Vec<u8>>, ArchiveError>; 2] {
+    let paths = |source: Result<ArchiveSource, ArchiveError>| {
+        source.map(|s| s.into_entries().into_iter().map(|e| e.path).collect())
+    };
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all(tar_bytes).unwrap();
+    file.flush().unwrap();
+    [
+        paths(ArchiveSource::from_reader(tar_bytes)),
+        paths(ArchiveSource::from_path(file.path())),
+    ]
+}
+
+/// The six member types that are a header and nothing after it.
+const HEADER_ONLY: [EntryType; 6] = [
+    EntryType::Directory,
+    EntryType::Symlink,
+    EntryType::Link,
+    EntryType::Char,
+    EntryType::Block,
+    EntryType::Fifo,
+];
+
+#[test]
+fn a_member_of_a_type_that_holds_no_body_is_its_header_whatever_size_it_states() {
+    // A directory, a link of either kind, a device node and a FIFO are followed by the next
+    // header, whatever their size field holds: GNU tar and bsdtar both read them so, and an
+    // old tar writer puts the linked file's length in a hard link's field. Framed by the
+    // field, the two members after each one are read as its body and are absent from the
+    // filesystem with nothing said.
+    for kind in HEADER_ONLY {
+        for size in [512, 1024, 1500] {
+            let mut b = Builder::new(Vec::new());
+            let mut h = file_header(0o644, 0, 0, 4);
+            h.set_path("first").unwrap();
+            h.set_cksum();
+            b.append(&h, &b"1234"[..]).unwrap();
+            b.append(&typed_header(kind, "typed", size), io::empty())
+                .unwrap();
+            for name in ["second", "third"] {
+                let mut h = file_header(0o644, 0, 0, 4);
+                h.set_path(name).unwrap();
+                h.set_cksum();
+                b.append(&h, &b"5678"[..]).unwrap();
+            }
+            let tar_bytes = b.into_inner().unwrap();
+            for paths in parsed_paths(&tar_bytes) {
+                let paths = paths.unwrap_or_else(|e| panic!("{kind:?} of {size}: {e}"));
+                assert_eq!(
+                    paths,
+                    [&b"/first"[..], b"/typed", b"/second", b"/third"],
+                    "{kind:?} of {size}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_size_record_on_a_member_that_holds_no_body_is_refused_unless_it_is_zero() {
+    // GNU tar skips a body of the recorded length after any of the six; bsdtar skips one
+    // after a hard link and none after the other five. An archive two readers frame two ways
+    // has no one meaning, so it is refused by the member's name. A record of zero says what
+    // the type says, and is read.
+    for kind in HEADER_ONLY {
+        for (size, read) in [("0", true), ("1024", false)] {
+            let mut b = Builder::new(Vec::new());
+            let mut h = file_header(0o644, 0, 0, 4);
+            h.set_path("first").unwrap();
+            h.set_cksum();
+            b.append(&h, &b"1234"[..]).unwrap();
+            b.append_pax_extensions([("size", size.as_bytes())])
+                .unwrap();
+            b.append(&typed_header(kind, "typed", 0), io::empty())
+                .unwrap();
+            let mut h = file_header(0o644, 0, 0, 4);
+            h.set_path("second").unwrap();
+            h.set_cksum();
+            b.append(&h, &b"5678"[..]).unwrap();
+            let tar_bytes = b.into_inner().unwrap();
+            for paths in parsed_paths(&tar_bytes) {
+                match paths {
+                    Ok(paths) if read => {
+                        assert_eq!(paths, [&b"/first"[..], b"/typed", b"/second"], "{kind:?}");
+                    }
+                    Err(ArchiveError::Bad { path, reason, .. }) if !read => {
+                        assert_eq!(path, b"typed", "{kind:?}");
+                        assert!(reason.contains("holds no body"), "{reason}");
+                    }
+                    other => panic!("{kind:?} with a size record of {size}: {other:?}"),
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_regular_member_whose_name_ends_in_a_slash_is_a_directory() {
+    // The oldest tar format has no type for a directory and marks one by the slash its name
+    // ends in. GNU tar and bsdtar read such a member as a directory in every header form,
+    // its name from the header or from a PAX record. Read as a file, the member after it
+    // names a parent that is no directory and the archive is refused.
+    let regular = |header: Header, name: &str, pax: Option<&str>| {
+        let mut b = Builder::new(Vec::new());
+        if let Some(path) = pax {
+            b.append_pax_extensions([("path", path.as_bytes())])
+                .unwrap();
+        }
+        let mut h = header;
+        h.set_entry_type(EntryType::Regular);
+        h.set_mode(0o750);
+        h.set_uid(0);
+        h.set_gid(0);
+        h.set_mtime(FAKE);
+        h.set_size(0);
+        h.set_path(name).unwrap();
+        h.set_cksum();
+        b.append(&h, io::empty()).unwrap();
+        let mut h = file_header(0o644, 0, 0, 4);
+        h.set_path("dir/sub").unwrap();
+        h.set_cksum();
+        b.append(&h, &b"1234"[..]).unwrap();
+        b.into_inner().unwrap()
+    };
+    for tar_bytes in [
+        regular(Header::new_old(), "dir/", None),
+        regular(Header::new_ustar(), "dir/", None),
+        regular(Header::new_gnu(), "dir/", None),
+        regular(Header::new_ustar(), "placeholder", Some("dir/")),
+    ] {
+        let source = ArchiveSource::from_reader(&tar_bytes[..]).expect("parses");
+        let entries = source.into_entries();
+        assert!(matches!(entries[0].kind, EntryKind::Directory));
+        assert_eq!(
+            (entries[0].path.as_slice(), entries[0].meta.mode),
+            (&b"/dir"[..], 0o750)
+        );
+        assert!(matches!(entries[1].kind, EntryKind::File(_)));
+        assert_eq!(entries[1].path, b"/dir/sub");
+        let source = ArchiveSource::from_reader(&tar_bytes[..]).expect("parses");
+        format(source, 16 * MIB, opts()).expect("the tree formats");
+    }
+
+    // One holding a body is framed two ways: GNU tar skips the body, and bsdtar reads its
+    // first block as the next header. It is refused by name.
+    let mut b = Builder::new(Vec::new());
+    let mut h = file_header(0o755, 0, 0, 4);
+    h.set_path("dir/").unwrap();
+    h.set_cksum();
+    b.append(&h, &b"body"[..]).unwrap();
+    let tar_bytes = b.into_inner().unwrap();
+    for paths in parsed_paths(&tar_bytes) {
+        assert!(
+            matches!(
+                &paths,
+                Err(ArchiveError::Bad { path, reason, .. })
+                    if path == b"/dir" && reason.contains("holds a body")
+            ),
+            "{paths:?}"
+        );
+    }
+}
+
 #[test]
 fn a_corrupted_header_block_is_refused() {
     // The header checksum is the archive's own integrity check. A block that fails it

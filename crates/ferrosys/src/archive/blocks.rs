@@ -9,7 +9,9 @@
 //! records, whatever their files hold.
 //!
 //! A tar stream is a sequence of 512-byte blocks. Each member is one header block
-//! followed by its body padded up to a block boundary. Four header types carry no
+//! followed by its body padded up to a block boundary. A file's member has a body; a
+//! directory's, a link's, a device node's and a FIFO's is its header alone, whatever
+//! its size field holds. Four header types carry no
 //! file of their own and instead decorate the member that follows: `x` (PAX records
 //! for the next member), `g` (archive-wide PAX defaults), `L` (a long path) and `K`
 //! (a long link target). A fifth, `V` (a GNU volume label), names the archive
@@ -244,11 +246,33 @@ fn read_members_with<R: Read>(
                 // 8 GiB in its octal form. Reading the header's value for a member
                 // that declared a larger one would frame the rest of the archive
                 // from the wrong offset.
-                let size = match member.record(b"size") {
-                    Some(v) => parse_decimal(v).ok_or(ArchiveError::Malformed {
-                        reason: "invalid PAX size record",
-                    })?,
-                    None => stored,
+                let recorded = member
+                    .record(b"size")
+                    .map(|v| {
+                        parse_decimal(v).ok_or(ArchiveError::Malformed {
+                            reason: "invalid PAX size record",
+                        })
+                    })
+                    .transpose()?;
+                // A directory, a link of either kind, a device node and a FIFO are a header
+                // and nothing after it, whatever the header's size field holds: GNU tar 1.35
+                // and bsdtar 3.8.9 both read the next header from the block that follows
+                // (observed, each of the six types with a size of one and two blocks), and
+                // old tar writers put a linked file's length in a hard link's field. A PAX
+                // `size` record on one is another matter: GNU tar skips a body of that
+                // length, and bsdtar skips one after a hard link and none after the other
+                // five (observed). An archive two readers frame two ways has no one meaning,
+                // so the record is refused there unless it says zero.
+                let size = if holds_no_body(header.entry_type()) {
+                    if recorded.is_some_and(|size| size != 0) {
+                        return Err(ArchiveError::Bad {
+                            path: member.path,
+                            reason: "a PAX size record on a member of a type that holds no body",
+                        });
+                    }
+                    0
+                } else {
+                    recorded.unwrap_or(stored)
                 };
                 member.body = take_body(&mut reader, size)?;
                 members.push(member);
@@ -256,6 +280,20 @@ fn read_members_with<R: Read>(
         }
     }
     Ok(members)
+}
+
+/// Whether a member of this type is its header alone: every type but a file's, and but the
+/// types this layer consumes or refuses before asking.
+const fn holds_no_body(entry: EntryType) -> bool {
+    matches!(
+        entry,
+        EntryType::Directory
+            | EntryType::Symlink
+            | EntryType::Link
+            | EntryType::Char
+            | EntryType::Block
+            | EntryType::Fifo
+    )
 }
 
 /// Read the next whole block, or `None` at a clean end of stream.
