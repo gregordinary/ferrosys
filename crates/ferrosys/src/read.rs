@@ -1172,7 +1172,7 @@ pub enum ReadError {
     /// Directory inode `inode` is where the sum passes the filesystem's blocks. A directory
     /// has no holes and no block belongs to two, so on a sound filesystem the sum cannot. A
     /// scan reports it once, walks that directory's content, and walks the content of no
-    /// directory after it.
+    /// directory after it. A walk of the tree is refused there, under either policy.
     #[error(
         "the directories up to inode {inode} claim more blocks than the filesystem holds, so \
          directories share their blocks"
@@ -2049,6 +2049,10 @@ pub struct Reader<R> {
     /// What became of a journal needing recovery. Absent for a filesystem that was clean,
     /// which is most of them, so a clean one carries nothing for it.
     journal: Option<Box<Recovery>>,
+    /// The logical blocks the directories of the walk in progress claim, summed: what a
+    /// walk holds to the blocks the image has
+    /// ([`spend_directory_blocks`](Self::spend_directory_blocks)).
+    walk_dir_blocks: u64,
 }
 
 /// What became of a journal needing recovery when the filesystem was opened.
@@ -2263,6 +2267,7 @@ impl<R: Read + Seek> Reader<R> {
             needs_recovery,
             state_on_disk,
             journal: None,
+            walk_dir_blocks: 0,
         };
         if needs_recovery {
             reader.recover()?;
@@ -3117,8 +3122,9 @@ impl<R: Read + Seek> Reader<R> {
     /// # Errors
     ///
     /// [`ReadError::ChecksumMismatch`] on the first object whose stored checksum does
-    /// not match its recomputed value; other [`ReadError`] variants if an object
-    /// cannot be read.
+    /// not match its recomputed value; [`ReadError::DirectoryBlocksShared`] where the
+    /// directories together claim more blocks than the image holds; other [`ReadError`]
+    /// variants if an object cannot be read.
     pub fn verify_checksums(&mut self) -> Result<(), ReadError> {
         if !self.feature.has_metadata_csum() {
             for g in 0..self.group_count() {
@@ -3163,6 +3169,9 @@ impl<R: Read + Seek> Reader<R> {
         // the source can hold, so a hostile bitmap cannot drive an unbounded loop.
         let max_inodes = self.source_len() / u64::from(self.sb.inode_size.max(128));
         let mut examined = 0u64;
+        // The directories' blocks are read to check their tails, so what the directories
+        // claim together is held to what the image holds.
+        let mut dir_blocks = 0u64;
         'inodes: for g in 0..self.group_count() {
             for n in self.group_in_use_inodes(g)? {
                 if examined >= max_inodes {
@@ -3175,6 +3184,9 @@ impl<R: Read + Seek> Reader<R> {
                 let (stored, computed) = self.inode_checksum(n, &raw, &csum);
                 check_checksum("inode", u64::from(n), stored, computed)?;
                 self.verify_extent_nodes(n, &inode, &csum)?;
+                if !self.spend_directory_blocks(&mut dir_blocks, &inode) {
+                    return Err(ReadError::DirectoryBlocksShared { inode: n });
+                }
                 self.verify_directory_checksums(n, &inode, &csum)?;
                 self.verify_xattr_block_checksum(&inode, &csum)?;
             }
@@ -3939,7 +3951,6 @@ impl<R: Read + Seek> Reader<R> {
             ));
         }
         // The blocks the directories walked so far claim, against the blocks the image holds.
-        let dir_budget = self.materialized_block_bound();
         let mut dir_blocks = 0u64;
         let mut outspent = false;
         let inode_size = self.sb.inode_size;
@@ -4063,14 +4074,9 @@ impl<R: Read + Seek> Reader<R> {
                         // directories times blocks. So the walk costs at most twice the
                         // blocks the image holds.
                         let walk_content = !(outspent && is_dir(&inode));
-                        if is_dir(&inode) && !is_inline(&inode) && !outspent {
-                            dir_blocks =
-                                dir_blocks.saturating_add(self.logical_block_count(&inode) as u64);
-                            if dir_blocks > dir_budget {
-                                outspent = true;
-                                anomalies
-                                    .push(ReadError::DirectoryBlocksShared { inode: n }.anomaly());
-                            }
+                        if !outspent && !self.spend_directory_blocks(&mut dir_blocks, &inode) {
+                            outspent = true;
+                            anomalies.push(ReadError::DirectoryBlocksShared { inode: n }.anomaly());
                         }
                         // A directory entry whose name a real filesystem could not hold, or
                         // whose inode the filesystem does not have, is a structural fault
@@ -4900,6 +4906,22 @@ impl<R: Read + Seek> Reader<R> {
         self.sb
             .blocks_count
             .min(self.source_len() / self.block_size as u64)
+    }
+
+    /// Add directory `inode`'s logical blocks to `spent`, and say whether the sum is still
+    /// within the blocks the image holds.
+    ///
+    /// A directory has no holes and no block belongs to two, so on a sound filesystem the
+    /// directories together claim no more blocks than there are. A sum past that is
+    /// directories sharing their blocks or claiming blocks they do not map, and reading each
+    /// costs the length it claims: a map slot per logical block, and a read per block it
+    /// names. Held to the sum, what every directory of an image costs together is the image.
+    fn spend_directory_blocks(&mut self, spent: &mut u64, inode: &Inode) -> bool {
+        if !is_dir(inode) || is_inline(inode) {
+            return true;
+        }
+        *spent = spent.saturating_add(self.logical_block_count(inode) as u64);
+        *spent <= self.materialized_block_bound()
     }
 
     /// How many logical blocks an inode's size covers — the length of the map
@@ -6566,7 +6588,8 @@ impl<R: Read + Seek> crate::walk::Walk for Reader<R> {
                 file_type: root.mode & 0o170000,
             });
         }
-        let children = self.walk_children(&root, &[])?;
+        self.walk_dir_blocks = 0;
+        let children = self.walk_directory(ROOT_INO, &root, &[])?;
         Ok((children, vec![ROOT_INO]))
     }
 
@@ -6596,7 +6619,7 @@ impl<R: Read + Seek> crate::walk::Walk for Reader<R> {
     }
 
     fn children(&mut self, entry: &WalkEntry) -> Result<Vec<Self::Pending>, ReadError> {
-        self.walk_children(&entry.inode, &entry.path)
+        self.walk_directory(entry.number, &entry.inode, &entry.path)
     }
 
     fn repeated(&mut self, entry: &WalkEntry) -> Result<(), ReadError> {
@@ -6615,6 +6638,28 @@ impl<R: Read + Seek> crate::walk::Walk for Reader<R> {
 }
 
 impl<R: Read + Seek> Reader<R> {
+    /// The names below directory `number` for the walk in progress, with the directory's
+    /// blocks counted against what the walk's directories may claim together.
+    ///
+    /// A walk reads every directory it reaches, so the sum of what they claim is what it
+    /// costs. Past the blocks the image holds, the walk is refused under either policy, as it
+    /// is past its cap on names: a walk that went on would cost directories times blocks, and
+    /// one that stopped short would hand back a tree with names missing.
+    fn walk_directory(
+        &mut self,
+        number: u32,
+        inode: &Inode,
+        prefix: &[u8],
+    ) -> Result<Vec<(Vec<u8>, u32)>, ReadError> {
+        let mut spent = self.walk_dir_blocks;
+        let within = self.spend_directory_blocks(&mut spent, inode);
+        self.walk_dir_blocks = spent;
+        if !within {
+            return Err(ReadError::DirectoryBlocksShared { inode: number });
+        }
+        self.walk_children(inode, prefix)
+    }
+
     /// The names below directory `inode`, each as a path and an inode number, in reverse
     /// name order so a stack pops them in name order. `.` and `..` are skipped.
     ///
@@ -10346,6 +10391,74 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert!(!report.is_truncated(), "this image is fully scanned");
+    }
+
+    #[test]
+    fn a_walk_is_refused_where_its_directories_claim_more_blocks_than_the_image_holds() {
+        // Three directories below the root, each with its size raised to the largest a
+        // directory's size field holds: each then claims every block of the image, and
+        // reading one costs a map slot per block it claims. A walk reads every directory, so
+        // what they claim together is held to the blocks the image has, and the walk is
+        // refused where the sum passes it, under either policy. The scan names the same
+        // directory.
+        let time = Timestamp::from_secs(1_700_000_000);
+        let mut src = TreeBuilder::new();
+        for name in [&b"/a"[..], b"/b", b"/c"] {
+            src = src
+                .directory(name.to_vec(), Metadata::new(0o755, time))
+                .file(
+                    [name, b"/f"].concat(),
+                    b"x".to_vec(),
+                    Metadata::new(0o644, time),
+                );
+        }
+        let pristine = format(src, 16 * MIB, opts_no_csum()).unwrap().into_bytes();
+        let first = {
+            let mut r = Reader::open(std::io::Cursor::new(&pristine)).unwrap();
+            assert_eq!(
+                r.walk().unwrap().len(),
+                7,
+                "three directories, three files, lost+found"
+            );
+            r.lookup(b"/a").unwrap().0
+        };
+        let mut bytes = pristine.clone();
+        for name in [&b"/a"[..], b"/b", b"/c"] {
+            let number = Reader::open(std::io::Cursor::new(&pristine))
+                .unwrap()
+                .lookup(name)
+                .unwrap()
+                .0;
+            // `i_size_lo` is four bytes into the inode.
+            let at = inode_offset(&bytes, number) + 4;
+            bytes[at..at + 4].copy_from_slice(&0xffff_f000u32.to_le_bytes());
+        }
+        for policy in [ReadPolicy::Strict, ReadPolicy::Lenient] {
+            let mut r = Reader::open_with(
+                std::io::Cursor::new(&bytes),
+                &OpenOptions::new().policy(policy),
+            )
+            .unwrap();
+            assert!(
+                matches!(
+                    r.walk(),
+                    Err(ReadError::DirectoryBlocksShared { inode }) if inode == first
+                ),
+                "{policy:?}"
+            );
+            // A second walk through the same reader starts its count again.
+            assert!(matches!(
+                r.walk_with(|_, _| Ok::<(), ReadError>(())),
+                Err(ReadError::DirectoryBlocksShared { inode }) if inode == first
+            ));
+            let shared = ReadError::DirectoryBlocksShared { inode: first }.to_string();
+            let report = r.scan();
+            assert!(
+                report.anomalies().iter().any(|a| a.detail == shared),
+                "{policy:?}: {:?}",
+                report.anomalies()
+            );
+        }
     }
 
     #[test]
