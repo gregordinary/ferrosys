@@ -56,8 +56,9 @@ impl<V> BlockCache<V> {
     }
 
     /// Hold `value` under `key`, giving up the least recently used value if the cache is
-    /// full. A caller inserts only after a [`get`](Self::get) of the same key missed, so a
-    /// key is never held twice.
+    /// full. A key is held once: a value put under a key the cache already holds takes the
+    /// place of the one held, which is what a caller that read the address again, and judged
+    /// what it held unfit for the question it was asking, puts back.
     pub(crate) fn insert(&mut self, key: u64, value: V) {
         if self.capacity == 0 {
             return;
@@ -68,7 +69,9 @@ impl<V> BlockCache<V> {
             used: self.clock,
             value,
         };
-        if self.slots.len() < self.capacity {
+        if let Some(held) = self.slots.iter_mut().find(|held| held.key == key) {
+            *held = slot;
+        } else if self.slots.len() < self.capacity {
             self.slots.push(slot);
         } else if let Some(oldest) = self.slots.iter_mut().min_by_key(|slot| slot.used) {
             *oldest = slot;
@@ -107,6 +110,22 @@ mod tests {
         assert_eq!(cache.get(2), None);
         assert_eq!(cache.get(1), Some(&"one"));
         assert_eq!(cache.get(3), Some(&"three"));
+    }
+
+    #[test]
+    fn a_value_put_under_a_key_already_held_takes_its_place() {
+        // What the btrfs volume does where a block held from one transaction is asked for as
+        // another's: it reads the address again and puts back what it then holds. Held twice,
+        // the first would go on answering and every such ask would read the source again.
+        let mut cache = BlockCache::new(2);
+        cache.insert(1, "stale");
+        cache.insert(1, "fresh");
+        assert_eq!(cache.get(1), Some(&"fresh"));
+        assert_eq!(cache.slots.len(), 1, "one key, one slot");
+        // And the slot it would have taken is still there for another key.
+        cache.insert(2, "two");
+        assert_eq!(cache.get(1), Some(&"fresh"));
+        assert_eq!(cache.get(2), Some(&"two"));
     }
 
     #[test]
