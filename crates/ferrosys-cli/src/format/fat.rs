@@ -19,6 +19,9 @@ use ferrosys::fat::{FatLayout, FormatOptions, FormatPlan};
 use ferrosys::{FidelityReport, Slack, Source};
 
 use crate::args::{FatTarget, FormatArgs};
+use std::fs::File;
+
+use crate::dest::Watched;
 use crate::format::{Plan, Written};
 use crate::{Error, emit, render};
 
@@ -41,7 +44,7 @@ impl Written for FormatPlan {
         *self.layout()
     }
 
-    fn write_to(&self, file: &mut std::fs::File) -> Result<FatLayout, Error> {
+    fn write_to(&self, file: &mut Watched<&mut File>) -> Result<FatLayout, Error> {
         Ok(FormatPlan::write_to(self, file)?)
     }
 }

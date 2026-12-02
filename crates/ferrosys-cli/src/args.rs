@@ -889,7 +889,7 @@ pub fn parse(
         Arg::Positional(name) if name == OsStr::new("extract") => extract(&mut args),
         Arg::Positional(name) if name == OsStr::new("detect") => detect(&mut args),
         Arg::Positional(name) if name == OsStr::new("identity") => identity(&mut args),
-        Arg::Positional(name) if name == OsStr::new("help") => Ok(Command::Help(Topic::General)),
+        Arg::Positional(name) if name == OsStr::new("help") => help(&mut args),
         // An attached value is refused rather than dropped, here as everywhere: `--help=x`
         // asks for something this option cannot do, and answering it with help would be
         // answering a different question than the one asked.
@@ -967,6 +967,57 @@ fn families(names: &[&str]) -> String {
     }
 }
 
+/// `ferrosys help [COMMAND]`: the tool's own help, or the help of the one subcommand named.
+///
+/// A word that is no subcommand is refused as one typed first would be, and so is anything
+/// after the topic: answering with the general help would be answering a question other than
+/// the one asked.
+fn help(args: &mut Args) -> Result<Command, UsageError> {
+    const CMD: &str = "help";
+    let topic = match args.next()? {
+        None => Topic::General,
+        Some(Arg::Positional(name)) => match name.to_str() {
+            Some("format") => Topic::Format,
+            Some("inspect") => Topic::Inspect,
+            Some("extract") => Topic::Extract,
+            Some("detect") => Topic::Detect,
+            Some("identity") => Topic::Identity,
+            _ => {
+                return Err(UsageError::UnknownCommand(
+                    name.to_string_lossy().into_owned(),
+                ));
+            }
+        },
+        Some(Arg::Long(name, _)) => {
+            return Err(UsageError::UnknownFlag {
+                command: CMD,
+                flag: format!("--{name}"),
+            });
+        }
+        Some(Arg::Short(letter, _)) => {
+            return Err(UsageError::UnknownFlag {
+                command: CMD,
+                flag: format!("-{letter}"),
+            });
+        }
+    };
+    match args.next()? {
+        None => Ok(Command::Help(topic)),
+        Some(Arg::Positional(value)) => Err(UsageError::UnexpectedArgument {
+            command: CMD,
+            value: value.to_string_lossy().into_owned(),
+        }),
+        Some(Arg::Long(name, _)) => Err(UsageError::UnknownFlag {
+            command: CMD,
+            flag: format!("--{name}"),
+        }),
+        Some(Arg::Short(letter, _)) => Err(UsageError::UnknownFlag {
+            command: CMD,
+            flag: format!("-{letter}"),
+        }),
+    }
+}
+
 /// `ferrosys format [options] OUT`.
 fn format(args: &mut Args, source_date_epoch: Option<OsString>) -> Result<Command, UsageError> {
     const CMD: &str = "format";
@@ -1021,7 +1072,7 @@ fn format(args: &mut Args, source_date_epoch: Option<OsString>) -> Result<Comman
     let mut inodes = InodeCount::default();
     let mut reserved = ReservedRatio::default();
     // The label as typed. It is validated once the family is known: an ext label is sixteen
-    // bytes of anything and a FAT label is eleven in the OEM character set, so the same
+    // bytes of anything and a FAT label is eleven ASCII characters, so the same
     // argument is two different values and neither can be built before `-t` is read.
     let mut label: Option<Vec<u8>> = None;
     let mut grow = GrowReservation::default();
@@ -1550,10 +1601,7 @@ fn format(args: &mut Args, source_date_epoch: Option<OsString>) -> Result<Comman
             // An empty label is no label: the volume is formatted without one.
             let label = match &label {
                 Some(bytes) if bytes.is_empty() => None,
-                Some(bytes) => Some(
-                    VolumeLabel::from_bytes(bytes)
-                        .map_err(|e| value_err("--label")(ValueError::from(e)))?,
-                ),
+                Some(bytes) => Some(parse::fat_label(bytes).map_err(value_err("--label"))?),
                 None => None,
             };
             Target::Fat(FatTarget {
@@ -3141,6 +3189,29 @@ mod tests {
         assert_eq!(line("--help").unwrap(), Command::Help(Topic::General));
         assert_eq!(line("-h").unwrap(), Command::Help(Topic::General));
         assert_eq!(line("help").unwrap(), Command::Help(Topic::General));
+        // A topic after it is the subcommand whose help is wanted.
+        for (word, topic) in [
+            ("format", Topic::Format),
+            ("inspect", Topic::Inspect),
+            ("extract", Topic::Extract),
+            ("detect", Topic::Detect),
+            ("identity", Topic::Identity),
+        ] {
+            assert_eq!(
+                line(&format!("help {word}")).unwrap(),
+                Command::Help(topic),
+                "{word}"
+            );
+        }
+        // A word that is no subcommand, and anything after the topic, are refused.
+        assert!(matches!(
+            line("help nothing"),
+            Err(UsageError::UnknownCommand(_))
+        ));
+        assert!(matches!(
+            line("help format again"),
+            Err(UsageError::UnexpectedArgument { .. })
+        ));
         assert_eq!(line("--version").unwrap(), Command::Version);
         assert_eq!(line("format --help").unwrap(), Command::Help(Topic::Format));
         assert_eq!(line("inspect -h").unwrap(), Command::Help(Topic::Inspect));

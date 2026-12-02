@@ -29,6 +29,9 @@ use ferrosys::btrfs::{
 use ferrosys::{FidelityReport, Slack, Source};
 
 use crate::args::{BtrfsTarget, FormatArgs};
+use std::fs::File;
+
+use crate::dest::Watched;
 use crate::format::{Plan, Written};
 use crate::{Error, emit, render};
 
@@ -51,7 +54,7 @@ impl Written for FormatPlan {
         self.layout().clone()
     }
 
-    fn write_to(&self, file: &mut std::fs::File) -> Result<BtrfsLayout, Error> {
+    fn write_to(&self, file: &mut Watched<&mut File>) -> Result<BtrfsLayout, Error> {
         FormatPlan::write_to(self, file)?;
         Ok(self.layout().clone())
     }

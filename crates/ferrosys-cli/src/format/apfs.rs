@@ -26,7 +26,9 @@ use ferrosys::apfs::{ApfsLayout, Firmlinks, FormatOptions, FormatPlan};
 use ferrosys::{Slack, Source};
 
 use crate::args::{ApfsTarget, FormatArgs};
-use crate::dest::Reads;
+use std::fs::File;
+
+use crate::dest::{Reads, Watched};
 use crate::format::{Plan, Written};
 use crate::{Error, emit, render};
 
@@ -49,7 +51,7 @@ impl Written for FormatPlan {
         self.layout().clone()
     }
 
-    fn write_to(&self, file: &mut std::fs::File) -> Result<ApfsLayout, Error> {
+    fn write_to(&self, file: &mut Watched<&mut File>) -> Result<ApfsLayout, Error> {
         FormatPlan::write_to(self, file)?;
         Ok(self.layout().clone())
     }

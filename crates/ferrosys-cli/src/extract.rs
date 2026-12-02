@@ -73,7 +73,7 @@ use ferrosys::{
 use ferrosys::Acl;
 
 use crate::args::{ExtractArgs, ExtractMode, Stream};
-use crate::dest::{Destination, Reads};
+use crate::dest::{Destination, Reads, Watched};
 use crate::json::Object;
 use crate::{Error, emit, render};
 
@@ -283,40 +283,6 @@ pub trait Describe<R: FsTree> {
 /// written: enough that the output is a write per stretch of it, rather than one per
 /// member's header and per few kilobytes of each body.
 const OUTPUT_BUFFER: usize = 1 << 20;
-
-/// A writer that keeps the first failure of the one it wraps, so a failure a reader reports
-/// while writing out is told apart from one reading the image.
-struct Watched<W> {
-    inner: W,
-    failed: Option<io::Error>,
-}
-
-impl<W> Watched<W> {
-    fn new(inner: W) -> Self {
-        Self {
-            inner,
-            failed: None,
-        }
-    }
-
-    /// The failure, kept as a copy of its kind and words: the original travels on to the
-    /// caller that met it.
-    fn keep(&mut self, e: &io::Error) {
-        if self.failed.is_none() {
-            self.failed = Some(io::Error::new(e.kind(), e.to_string()));
-        }
-    }
-}
-
-impl<W: Write> Write for Watched<W> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.inner.write(buf).inspect_err(|e| self.keep(e))
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush().inspect_err(|e| self.keep(e))
-    }
-}
 
 /// Carry out the mode the arguments asked for against one family's open reader.
 fn dispatch<R, D>(reader: &mut R, family: D, args: ExtractArgs) -> Result<(), Error>

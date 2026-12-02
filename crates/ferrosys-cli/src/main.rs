@@ -783,8 +783,8 @@ exit codes (as e2fsck's):
 The standard output carries exactly one artifact per run — a report, a listing, a tar
 stream, or one file's bytes. Everything else goes to the standard error.
 
-The tool reads neither the clock nor a random source, so a format's output is a function
-of its inputs alone: the same inputs write the same bytes.
+No byte a format writes comes from the clock or from a random source, so its output is a
+function of its inputs alone: the same inputs write the same bytes.
 ";
 
 const FORMAT_HELP: &str = "\
@@ -821,8 +821,8 @@ option of a family that was not named is refused by name rather than passed over
 no type writes ext4.
 
 An identity is required — and --time with it, for every family whose format records an
-instant — because an image's bytes are a function of its inputs alone: the tool reads
-neither the clock nor a random source, so the same inputs write the same bytes.
+instant — because an image's bytes are a function of its inputs alone: none of them comes
+from the clock or from a random source, so the same inputs write the same bytes.
 SOURCE_DATE_EPOCH supplies --time when it is set.
 
 required:
@@ -871,7 +871,8 @@ contents (at most one):
   --from-tar FILE|-    populate the filesystem from a tar archive. A named FILE is left on
                        disk and each member read as its file is placed, so memory holds a
                        mebibyte of it at a time; `-` reads the standard input, which
-                       cannot be sought back over and so is held whole. The archive must
+                       cannot be sought back over and so is held whole, as a FILE that
+                       is a pipe is. The archive must
                        be uncompressed — decompress it into `-` with `gunzip -c f.tar.gz |
                        ferrosys format ... --from-tar -`
   --from-dir DIR       populate the filesystem from a directory tree on this machine. DIR
@@ -890,8 +891,8 @@ contents (at most one):
                        user that built it
 
 labelling:
-  --label NAME         the volume label: up to 16 bytes on ext, 11 upper-cased bytes of
-                       the OEM character set on a FAT, up to 11 UTF-16 code units on an
+  --label NAME         the volume label: up to 16 bytes on ext, 11 ASCII characters,
+                       upper-cased, on a FAT, up to 11 UTF-16 code units on an
                        exFAT volume — which is 11 characters rather than 11 bytes for
                        anything outside ASCII, and must be text for the same reason — and
                        up to 255 bytes on a btrfs, which records no encoding for them and
@@ -1003,8 +1004,10 @@ fidelity (fat, exfat):
   --accept-loss LIST   which properties of the source this build may lose: `all`, or a
                        comma-separated list of ownership, permissions, special-bits, kind,
                        extended-attributes, access-time, change-time, modification-time,
-                       time-precision, name. Without it a build that would lose anything
-                       fails and names the entry and the property.
+                       time-precision, name, bsd-flags. Without it a build that would lose
+                       one of them fails and names the entry and the property. The one a
+                       build loses without being asked is time-precision: a time rounded to
+                       what the field holds is counted in the report and refuses nothing.
 
                        Neither format has a field for an owner, a group, permission bits, a
                        symbolic link, a second name for a file, a device number, or an

@@ -24,6 +24,9 @@ use ferrosys::exfat::{ExfatLayout, FormatOptions, FormatPlan, VolumeLabel};
 use ferrosys::{FidelityReport, Slack, Source};
 
 use crate::args::{ExFatTarget, FormatArgs};
+use std::fs::File;
+
+use crate::dest::Watched;
 use crate::format::{Plan, Written};
 use crate::{Error, emit, render};
 
@@ -46,7 +49,7 @@ impl Written for FormatPlan {
         *self.layout()
     }
 
-    fn write_to(&self, file: &mut std::fs::File) -> Result<ExfatLayout, Error> {
+    fn write_to(&self, file: &mut Watched<&mut File>) -> Result<ExfatLayout, Error> {
         Ok(FormatPlan::write_to(self, file)?)
     }
 }

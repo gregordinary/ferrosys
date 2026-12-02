@@ -39,7 +39,7 @@ pub fn run(args: &FormatArgs, target: &ExtTarget) -> Result<(), Error> {
     }
 
     let mut dest = crate::format::open_destination(&args.out, args.atomic, &reads)?;
-    let layout = plan.write_to(dest.file())?;
+    let layout = crate::format::written_to(&mut dest, &args.out, |out| Ok(plan.write_to(out)?))?;
     // The filesystem's own account of what it has left, read back from what was just
     // written rather than estimated from the plan: the free counts depend on what the
     // source occupies, and reading them back proves the image opens.

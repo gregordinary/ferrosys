@@ -1024,6 +1024,146 @@ fn a_failed_format_leaves_the_destination_exactly_as_it_was() {
 }
 
 #[test]
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn a_source_file_that_cannot_be_read_is_refused_before_the_destination_is_truncated() {
+    // A walked tree's files are read as they are placed, which is after a destination
+    // written in place has been cut to nothing. So each is opened once before that, and a
+    // file this run may not read stops it while the image already there is whole.
+    use std::os::unix::fs::PermissionsExt;
+    let dir = scratch();
+    let tree = at(&dir, "tree");
+    std::fs::create_dir(&tree).expect("mkdir");
+    std::fs::write(tree.join("readable"), b"yes").expect("write");
+    let closed = tree.join("closed");
+    std::fs::write(&closed, b"no").expect("write");
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+    // A process that may read it anyway, as the superuser may, has nothing to refuse.
+    if std::fs::File::open(&closed).is_ok() {
+        return;
+    }
+
+    let image = at(&dir, "keep.img");
+    assert_eq!(code(&format(&image, "16M", None)), OK);
+    let sound = std::fs::read(&image).expect("read the image that must survive");
+    let out = run(&[
+        "format",
+        "--size",
+        "16M",
+        "--uuid",
+        UUID,
+        "--time",
+        TIME,
+        "--from-dir",
+        tree.to_str().unwrap(),
+        image.to_str().unwrap(),
+    ]);
+    assert_ne!(code(&out), OK);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("closed"), "the file is named: {said}");
+    assert_eq!(
+        std::fs::read(&image).expect("the destination still exists"),
+        sound,
+        "a run that could not read its source changed the destination"
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn an_archive_named_as_a_pipe_is_read_as_a_stream() {
+    // What a shell's `<(command)` names: a file with nothing to seek back over. It is read
+    // whole, as the standard input is, and the image is the one the same archive makes as a
+    // regular file.
+    let dir = scratch();
+    let archive = write_archive(&dir);
+    let from_file = at(&dir, "file.img");
+    assert_eq!(code(&format(&from_file, "16M", Some(&archive))), OK);
+
+    let pipe = at(&dir, "archive.pipe");
+    let made = Command::new("mkfifo").arg(&pipe).status();
+    if !made.is_ok_and(|status| status.success()) {
+        return;
+    }
+    let bytes = std::fs::read(&archive).expect("read the archive");
+    let writer = {
+        let pipe = pipe.clone();
+        std::thread::spawn(move || {
+            let mut out = std::fs::OpenOptions::new()
+                .write(true)
+                .open(pipe)
+                .expect("open the pipe");
+            out.write_all(&bytes).expect("write the archive");
+        })
+    };
+    let from_pipe = at(&dir, "pipe.img");
+    let out = format(&from_pipe, "16M", Some(&pipe));
+    writer.join().expect("the writer");
+    assert_eq!(code(&out), OK, "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        std::fs::read(&from_pipe).expect("read"),
+        std::fs::read(&from_file).expect("read"),
+        "the archive read as a stream made another image"
+    );
+}
+
+#[test]
+fn a_fat_label_outside_ascii_is_refused_and_names_the_character() {
+    // The label's field holds bytes of an OEM code page the volume does not record, and the
+    // argument's UTF-8 bytes are other characters in every one: `fsck.fat` removes a label
+    // written from them.
+    let dir = scratch();
+    let image = at(&dir, "esp.img");
+    let out = run(&[
+        "format",
+        "-t",
+        "fat16",
+        "--size",
+        "16M",
+        "--volume-id",
+        "1A2B3C4D",
+        "--time",
+        TIME,
+        "--label",
+        "\u{c4}\u{d6}",
+        image.to_str().unwrap(),
+    ]);
+    assert_ne!(code(&out), OK);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("outside ASCII"), "{said}");
+    assert!(!image.exists(), "a refused label wrote an image");
+}
+
+#[test]
+fn detect_says_a_source_could_not_be_read_and_gives_no_verdict_on_it() {
+    // A directory opens and does not read. That is no answer about what it holds, so the
+    // standard output carries none.
+    let dir = scratch();
+    let out = run(&["detect", dir.path().to_str().unwrap()]);
+    assert_ne!(code(&out), OK);
+    assert!(
+        out.stdout.is_empty(),
+        "a source that could not be read was given a verdict: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    // Bytes that are no filesystem are an answer, and still one.
+    let blob = at(&dir, "blob");
+    std::fs::write(&blob, vec![0u8; 1 << 20]).expect("write");
+    let out = run(&["detect", blob.to_str().unwrap()]);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "unrecognized\n");
+}
+
+#[test]
+fn help_for_a_subcommand_is_that_subcommands_help() {
+    for command in ["format", "inspect", "extract", "detect", "identity"] {
+        assert_eq!(
+            ok(&["help", command]),
+            ok(&[command, "--help"]),
+            "help {command}"
+        );
+    }
+    assert_ne!(ok(&["help", "extract"]), ok(&["help"]));
+}
+
+#[test]
 fn atomic_publishes_the_image_only_once_it_is_whole() {
     // The opt-in guarantee is that the destination holds either the image that was there
     // before or the whole new one. What can be tested without killing the process

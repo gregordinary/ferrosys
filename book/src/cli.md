@@ -176,8 +176,12 @@ the tool refuses.
 ### A failing run leaves the destination alone
 
 The source is parsed, the geometry planned, and the inode model built and checked *before*
-the destination is opened. A run that cannot succeed therefore never truncates the image
-already at that path.
+the destination is opened, and every source file the run will read is opened once. Whatever
+those steps refuse is refused with the image already at that path untouched. A failure met
+later, while the image is being written, leaves a partial image at the path: a source file
+that changes under the run, or a destination that fills. `--atomic` writes beside the
+destination and renames over it at the end, so the image already there stays whole through
+that as well.
 
 `--dry-run` goes one step further. It reports the geometry the command would realize,
 without opening the destination at all.
@@ -425,9 +429,10 @@ geometry reaches on its own, and a FAT32 volume below the cluster count the spec
 sets for one. That is a shape every mainstream driver reads and no specification blesses.
 Asking for it is therefore explicit, and the command line does not ask.
 
-`--label` goes through this family's own rules: eleven bytes, upper-cased, in the OEM
-character set. A label the field cannot hold is refused rather than truncated, as on the ext
-side. So is `--time`. A FAT directory entry represents 1980-01-01 through 2107-12-31 at a
+`--label` goes through this family's own rules: eleven ASCII characters, upper-cased. The
+field holds bytes of an OEM code page the volume does not record, so a label is held to the
+characters every code page spells alike. A label the field cannot hold is refused rather than
+truncated, as on the ext side. So is `--time`. A FAT directory entry represents 1980-01-01 through 2107-12-31 at a
 two-second granularity. An instant outside that is refused rather than written as a
 plausible-looking one inside it. `--label ""` writes a volume with no label, and a label
 beginning with a space is refused, as `mkfs.fat` refuses one.
@@ -458,12 +463,14 @@ therefore goes in, comes back unchanged, and loses nothing by them.
 
 Two losses a tree walked off a host always takes:
 
-- `change-time`, because the format records no change time on anything.
+- `change-time`, because the format records no change time on anything. A build stops
+  until this one is named.
 - `time-precision`, because it stores a write time to two seconds and an access time to the
-  day.
+  day. This one is counted in the summary and stops nothing, so naming it says the rounding
+  was expected.
 
-So the line above is the realistic minimum for `--from-dir`. Properties are named one by
-one on purpose. A caller who accepted losing permission bits must not thereby have accepted
+So `--accept-loss change-time` is the realistic minimum for `--from-dir`. Properties are
+named one by one on purpose. A caller who accepted losing permission bits must not thereby have accepted
 every symbolic link in the tree disappearing. That is the surprise the option exists to
 prevent. `--accept-loss all` is the deliberate exception, and it covers a property a later
 version names as well.

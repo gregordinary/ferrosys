@@ -48,7 +48,15 @@ pub fn run(args: crate::args::DetectArgs) -> Result<(), Error> {
     // unrecognized image is not a failure of the command; the exit code says which it was.
     let (family, variant) = match &found {
         Ok(filesystem) => words(filesystem),
-        Err(_) => ("unrecognized", None),
+        Err(ferrosys::DetectError::Unrecognized) => ("unrecognized", None),
+        // The source could not be read, so there is no answer about what it holds: the
+        // failure is the whole of what the run says.
+        Err(_) => {
+            return found.map(drop).map_err(|source| Error::NotDetected {
+                path: args.image.display().to_string(),
+                source,
+            });
+        }
     };
 
     let text = if args.json {

@@ -27,6 +27,7 @@ use ferrosys::ext::{
     Compat, ErrorBehavior, FeatureSet, GrowReservation, HashSignedness, HashVersion, Incompat,
     InodeCount, JournalSize, Profile, ReservedRatio, RoCompat, Severity,
 };
+use ferrosys::fat::VolumeLabel as FatVolumeLabel;
 use ferrosys::fat::{FatType, FatTypeRequest};
 use ferrosys::{AcceptedLoss, NamedChoice, Property};
 
@@ -144,8 +145,9 @@ pub enum ValueError {
         /// the words it accepts.
         expected: String,
     },
-    /// The value is not a percentage the reserved-block ratio accepts.
-    #[error("{0}: expected a percentage from 0 to 50, with at most two decimal places")]
+    /// The value is not a percentage: a whole number or one with at most two decimal places.
+    /// Whether it is one the option takes is the option's own range.
+    #[error("{0}: expected a percentage with at most two decimal places")]
     NotAPercent(String),
     /// A volume label longer than the sixteen-byte on-disk field.
     #[error("label is {len} bytes; the maximum is 16")]
@@ -179,6 +181,11 @@ pub enum ValueError {
     /// and guessing an encoding here would write a name no reader spells the way it was typed.
     #[error("{0}: an exFAT volume label is text, and this is not")]
     NotTextLabel(String),
+    /// A `--label` for a FAT volume holding bytes that are not text. The field holds bytes of
+    /// an OEM code page the volume does not record, so a label is the characters every code
+    /// page spells alike.
+    #[error("{0}: a FAT volume label is ASCII")]
+    NotAsciiLabel(String),
     /// A `--subvol` directive with no path after its identifier.
     #[error("{0}: expected [ro:]UUID:PATH, a subvolume's own identifier and where it goes")]
     NotASubvolume(String),
@@ -871,6 +878,22 @@ pub fn exfat_label(bytes: &[u8]) -> Result<ExFatVolumeLabel, ValueError> {
     let text = std::str::from_utf8(bytes)
         .map_err(|_| ValueError::NotTextLabel(crate::render::printable(bytes)))?;
     Ok(ExFatVolumeLabel::new(text)?)
+}
+
+/// A label a FAT volume records: up to eleven ASCII characters, upper-cased.
+///
+/// The bytes are the argument's own, as every family's label is. The field holds bytes of an
+/// OEM code page the volume does not record, so the label is taken as text and held to the
+/// characters every code page spells alike, which is ASCII.
+///
+/// # Errors
+///
+/// [`ValueError::NotAsciiLabel`] if the bytes are not UTF-8;
+/// [`ValueError::NotAFatLabel`] if they are text the field cannot hold.
+pub fn fat_label(bytes: &[u8]) -> Result<FatVolumeLabel, ValueError> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| ValueError::NotAsciiLabel(crate::render::printable(bytes)))?;
+    Ok(FatVolumeLabel::new(text)?)
 }
 
 /// A name a btrfs superblock records: up to 255 bytes with no NUL among them.

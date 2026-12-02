@@ -18,6 +18,7 @@
 
 use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions};
+use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use ferrosys::{EntryKind, FileContent, SourceEntry};
@@ -71,15 +72,8 @@ impl Reads {
     /// one lookup between them. A path that cannot be looked up names no file a destination
     /// could be, and the placement that reads it reports why.
     pub fn of(entries: &[SourceEntry]) -> Self {
-        let paths: BTreeSet<&Path> = entries
-            .iter()
-            .filter_map(|entry| match &entry.kind {
-                EntryKind::File(FileContent::Range(range)) => Some(range.path()),
-                _ => None,
-            })
-            .collect();
         Self(
-            paths
+            read_paths(entries)
                 .into_iter()
                 .filter_map(|path| {
                     let meta = std::fs::metadata(path).ok()?;
@@ -87,6 +81,23 @@ impl Reads {
                 })
                 .collect(),
         )
+    }
+
+    /// Open for reading every host file `entries` read their contents from as they are
+    /// placed, and close it again.
+    ///
+    /// A destination written in place is truncated before the first of them is read, so a
+    /// file this run may not read is found here, while what the destination holds is still
+    /// what it held.
+    ///
+    /// # Errors
+    ///
+    /// The first file that does not open, by its path.
+    pub fn readable(entries: &[SourceEntry]) -> Result<(), Error> {
+        for path in read_paths(entries) {
+            File::open(path).map_err(|e| Error::io(path, e))?;
+        }
+        Ok(())
     }
 
     /// These files and `other`'s.
@@ -113,6 +124,60 @@ impl Reads {
     fn holds(&self, path: &Path, meta: &std::fs::Metadata) -> bool {
         identity(path, meta).is_ok_and(|id| self.0.contains(&id))
     }
+}
+
+/// A writer that keeps the first failure of the one it wraps, so a failure a reader reports
+/// while writing out is told apart from one reading the image.
+pub struct Watched<W> {
+    inner: W,
+    /// The first failure, or `None` where every call succeeded.
+    pub failed: Option<io::Error>,
+}
+
+impl<W> Watched<W> {
+    /// A watch over `inner` that has seen no failure.
+    pub fn new(inner: W) -> Self {
+        Self {
+            inner,
+            failed: None,
+        }
+    }
+
+    /// The failure, kept as a copy of its kind and words: the original travels on to the
+    /// caller that met it.
+    fn keep(&mut self, e: &io::Error) {
+        if self.failed.is_none() {
+            self.failed = Some(io::Error::new(e.kind(), e.to_string()));
+        }
+    }
+}
+
+impl<W: Write> Write for Watched<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.inner.write(buf).inspect_err(|e| self.keep(e))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush().inspect_err(|e| self.keep(e))
+    }
+}
+
+impl<W: Seek> Seek for Watched<W> {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        self.inner.seek(to).inspect_err(|e| self.keep(e))
+    }
+}
+
+/// The host paths `entries` read their contents from as they are placed, each once however
+/// many ranges name it.
+fn read_paths(entries: &[SourceEntry]) -> BTreeSet<&Path> {
+    entries
+        .iter()
+        .filter_map(|entry| match &entry.kind {
+            EntryKind::File(FileContent::Range(range)) => Some(range.path()),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Where a command's bytes go, and what makes them the destination's.
@@ -171,7 +236,18 @@ impl Destination {
         } else {
             options.create(true);
         }
-        let file = options.open(&written).map_err(|e| Error::io(&written, e))?;
+        let file = match options.open(&written) {
+            // The temporary name holds this process's number, which no other running process
+            // has. A file already there is what an earlier process of that number left when
+            // it was stopped before it could remove it, and nothing else's: it is removed,
+            // by its name and following no link, and the name is created again.
+            Err(e) if atomic && e.kind() == std::io::ErrorKind::AlreadyExists => {
+                std::fs::remove_file(&written).map_err(|e| Error::io(&written, e))?;
+                options.open(&written)
+            }
+            opened => opened,
+        }
+        .map_err(|e| Error::io(&written, e))?;
         if !atomic {
             let meta = file.metadata().map_err(|e| Error::io(&written, e))?;
             if reads.holds(&written, &meta) {
@@ -202,18 +278,24 @@ impl Destination {
 
     /// Make the written bytes the destination's.
     ///
-    /// Written in place there is nothing to do. Under `--atomic` the file's bytes are
-    /// flushed to disk before the rename and the directory entry after it, since a rename
-    /// that reached the disk before the bytes it names would leave the destination holding
-    /// an artifact that was never finished — which is the one outcome the option exists to
-    /// prevent.
+    /// A regular file's bytes are flushed to disk either way, which is also where a write
+    /// the system accepted and could not carry out is reported: a close reports nothing a
+    /// run can act on. Under `--atomic` that comes before the rename and the directory
+    /// entry's flush after it, since a rename that reached the disk before the bytes it
+    /// names would leave the destination holding an artifact that was never finished —
+    /// which is the one outcome the option exists to prevent.
     pub fn commit(self) -> Result<(), Error> {
+        // A pipe or a terminal has nothing to flush to, and says so with an error that is
+        // not a failed write.
+        let regular = self.file.metadata().is_ok_and(|m| m.file_type().is_file());
+        if regular {
+            self.file
+                .sync_all()
+                .map_err(|e| Error::io(&self.written, e))?;
+        }
         if !self.atomic {
             return Ok(());
         }
-        self.file
-            .sync_all()
-            .map_err(|e| Error::io(&self.written, e))?;
         std::fs::rename(&self.written, &self.out).map_err(|e| Error::io(&self.out, e))?;
         // The directory entry the rename created. A parent that cannot be opened is not a
         // failure of the run — the artifact is written and in place — so the durability of
@@ -230,10 +312,75 @@ impl Destination {
 impl Drop for Destination {
     /// Remove the temporary file if it never became the destination, so a failed
     /// `--atomic` run leaves nothing behind. A successful `commit` renamed it away, and the
-    /// remove then finds nothing to do.
+    /// remove then finds nothing to do. A run stopped by a signal does not reach this, and
+    /// the file it leaves is removed by the next run to take its name.
     fn drop(&mut self) {
         if self.atomic {
             let _ = std::fs::remove_file(&self.written);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_atomic_write_takes_the_name_an_earlier_process_of_its_number_left() {
+        // The temporary name holds this process's number, so a file already there is what an
+        // earlier process of that number left. It is removed by its name and the name made
+        // again: what it held is gone, and where it is a link, what it pointed at is whole.
+        let dir = tempfile::tempdir().expect("a scratch directory");
+        let out = dir.path().join("image.img");
+        let temp = dir
+            .path()
+            .join(format!("image.img.ferrosys-{}.tmp", std::process::id()));
+
+        std::fs::write(&temp, b"left behind").expect("write");
+        let mut dest = Destination::open(&out, true, &Reads::default()).expect("open");
+        dest.file().write_all(b"new").expect("write");
+        dest.commit().expect("commit");
+        assert_eq!(std::fs::read(&out).expect("read"), b"new");
+        assert!(!temp.exists(), "the temporary file became the destination");
+
+        #[cfg(unix)]
+        {
+            let elsewhere = dir.path().join("elsewhere");
+            std::fs::write(&elsewhere, b"another file").expect("write");
+            std::os::unix::fs::symlink(&elsewhere, &temp).expect("link");
+            let mut dest = Destination::open(&out, true, &Reads::default()).expect("open");
+            dest.file().write_all(b"newer").expect("write");
+            dest.commit().expect("commit");
+            assert_eq!(std::fs::read(&out).expect("read"), b"newer");
+            assert_eq!(
+                std::fs::read(&elsewhere).expect("read"),
+                b"another file",
+                "a link at the temporary name was written through"
+            );
+        }
+    }
+
+    #[test]
+    fn a_watched_writer_keeps_the_first_failure_of_the_one_it_wraps() {
+        /// A writer that takes four bytes and then fails, each time in other words.
+        struct Short(usize);
+        impl Write for Short {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0 += 1;
+                if self.0 == 1 {
+                    return Ok(buf.len().min(4));
+                }
+                Err(io::Error::other(format!("failure {}", self.0)))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut watched = Watched::new(Short(0));
+        assert!(watched.failed.is_none());
+        assert!(watched.write_all(b"more than four").is_err());
+        assert!(watched.write(b"again").is_err());
+        let kept = watched.failed.take().expect("the failure is kept");
+        assert_eq!(kept.to_string(), "failure 2");
     }
 }

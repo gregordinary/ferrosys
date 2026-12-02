@@ -48,6 +48,7 @@ mod exfat;
 mod ext;
 mod fat;
 
+use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
@@ -57,7 +58,7 @@ use ferrosys::{ArchiveSource, Slack, Source, SourceEntry, TreeBuilder};
 
 use crate::Error;
 use crate::args::{Contents, FormatArgs, Size, Stream, Target};
-use crate::dest::{Destination, Reads};
+use crate::dest::{Destination, Reads, Watched};
 
 /// Write the filesystem the arguments describe.
 pub fn run(args: FormatArgs) -> Result<(), Error> {
@@ -117,7 +118,26 @@ pub(crate) trait Written: Plan {
     fn planned_layout(&self) -> Self::Layout;
 
     /// Write the image, and hand back the geometry it actually took.
-    fn write_to(&self, file: &mut std::fs::File) -> Result<Self::Layout, Error>;
+    fn write_to(&self, file: &mut Watched<&mut File>) -> Result<Self::Layout, Error>;
+}
+
+/// Write to `dest`'s file through `write`, and name the destination where the failure was
+/// its own.
+///
+/// A format's error carries a failed write and a failed read of a source file alike, as the
+/// system reported them, so a full destination and an unreadable source read the same. The
+/// write's own failures are kept as they happen, and one of them is reported against `out`.
+pub(crate) fn written_to<T>(
+    dest: &mut Destination,
+    out: &Path,
+    write: impl FnOnce(&mut Watched<&mut File>) -> Result<T, Error>,
+) -> Result<T, Error> {
+    let mut watched = Watched::new(dest.file());
+    let outcome = write(&mut watched);
+    match watched.failed.take() {
+        Some(source) => Err(Error::io(out, source)),
+        None => outcome,
+    }
 }
 
 /// Carry a plan through to the image, or stop at the plan.
@@ -137,7 +157,7 @@ pub(crate) fn realize<P: Written>(
         return Ok((plan.planned_layout(), false));
     }
     let mut dest = open_destination(&args.out, args.atomic, reads)?;
-    let layout = plan.write_to(dest.file())?;
+    let layout = written_to(&mut dest, &args.out, |out| plan.write_to(out))?;
     dest.commit()?;
     Ok((layout, true))
 }
@@ -166,10 +186,23 @@ pub(crate) fn planned<P: Plan>(
             at_size(TreeBuilder::new(), args, options)?,
             Reads::default(),
         )),
-        Some(Contents::Tar(Stream::Std)) => Ok((
-            at_size(ArchiveSource::from_reader(bounded_stdin())?, args, options)?,
-            Reads::default(),
-        )),
+        Some(Contents::Tar(Stream::Std)) => {
+            let stream = bounded(std::io::stdin(), "the standard input");
+            Ok((
+                at_size(ArchiveSource::from_reader(stream)?, args, options)?,
+                Reads::default(),
+            ))
+        }
+        // A named pipe, or the descriptor a shell names for a command's output: a file that
+        // cannot be sought back over, read whole as the standard input is.
+        Some(Contents::Tar(Stream::File(path))) if is_a_stream(path) => {
+            let file = File::open(path).map_err(|e| Error::io(path, e))?;
+            let stream = bounded(file, "that stream");
+            Ok((
+                at_size(ArchiveSource::from_reader(stream)?, args, options)?,
+                Reads::default(),
+            ))
+        }
         Some(Contents::Tar(Stream::File(path))) => {
             read_as_placed(ArchiveSource::from_path(path)?, args, options)
         }
@@ -200,6 +233,9 @@ pub(crate) fn reads_of(entries: &[SourceEntry], args: &FormatArgs) -> Result<Rea
     }
     let reads = Reads::of(entries);
     reads.refuse(&args.out)?;
+    // The destination is about to be truncated, so a source file this run may not read is
+    // refused while the image already there is whole.
+    Reads::readable(entries)?;
     Ok(reads)
 }
 
@@ -322,23 +358,43 @@ pub(crate) fn fidelity_receipt(
 /// name the archive as a file, which is not merely permitted but cheaper.
 const MAX_STDIN_ARCHIVE: u64 = 4 << 30;
 
-/// The standard input, bounded, so an archive with no end cannot be read into memory
-/// without limit.
+/// Whether the file at `path` is one that cannot be sought back over: a named pipe, a
+/// socket, or a character device, which is what a shell's `<(command)` names.
+fn is_a_stream(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        std::fs::metadata(path).is_ok_and(|meta| {
+            let kind = meta.file_type();
+            kind.is_fifo() || kind.is_socket() || kind.is_char_device()
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// `stream`, bounded, so an archive with no end cannot be read into memory without limit.
+/// `what` is how a refusal names the stream.
 ///
 /// The bound is reported as an I/O error because that is what a parser reading past it
 /// meets, and it says what to do instead.
-pub(crate) fn bounded_stdin() -> impl Read {
+pub(crate) fn bounded<R: Read>(stream: R, what: &'static str) -> impl Read {
     struct Bounded<R> {
         inner: R,
+        what: &'static str,
         left: u64,
     }
     impl<R: Read> Read for Bounded<R> {
         fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
             if self.left == 0 {
                 return Err(std::io::Error::other(format!(
-                    "the archive on the standard input is larger than {MAX_STDIN_ARCHIVE} \
-                     bytes: a stream is read whole, so name it as a file instead, which is \
-                     read a member at a time"
+                    "the archive on {} is larger than {MAX_STDIN_ARCHIVE} bytes: a stream \
+                     is read whole, so name it as a regular file instead, which is read a \
+                     member at a time",
+                    self.what
                 )));
             }
             let want = buf
@@ -350,7 +406,8 @@ pub(crate) fn bounded_stdin() -> impl Read {
         }
     }
     Bounded {
-        inner: std::io::stdin(),
+        inner: stream,
+        what,
         // One byte beyond the cap, so reading exactly the cap succeeds and the next read is
         // what refuses.
         left: MAX_STDIN_ARCHIVE + 1,
