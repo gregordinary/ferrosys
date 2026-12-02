@@ -2914,8 +2914,13 @@ impl<R: Read + Seek> Reader<R> {
         // by the filesystem exactly as a block reference is. A table a malformed
         // superblock pushed past the final block would otherwise be read from whatever
         // follows an embedded filesystem.
-        let last_block = (off + desc_size as u64 - 1) / self.block_size as u64;
-        if last_block >= self.sb.blocks_count {
+        //
+        // The descriptor's last byte is placed with the same checked arithmetic as its
+        // first: a table at the top of the 64-bit range ends past it.
+        let last_block = off
+            .checked_add(desc_size as u64 - 1)
+            .map(|last| last / self.block_size as u64);
+        if last_block.is_none_or(|last| last >= self.sb.blocks_count) {
             return Err(ReadError::OutOfRange {
                 what: "group",
                 index: u64::from(group),
@@ -10391,6 +10396,82 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert!(!report.is_truncated(), "this image is fully scanned");
+    }
+
+    #[test]
+    fn a_descriptor_placed_at_the_top_of_the_address_space_is_out_of_range() {
+        // A superblock built so that one group's descriptor sits within a block of the end
+        // of the 64-bit byte range: 64 KiB blocks, `meta_bg`, and, under `bigalloc`, a group
+        // size and a group number whose product is two blocks short of 2^48. The descriptor's first byte is
+        // in range and its last is past it, which is a group the filesystem does not have
+        // and never an arithmetic the reader carries past the range.
+        const BS: usize = 65536;
+        const PER_GROUP: u32 = 13_264_529;
+        const FIRST: u32 = 21_220_126;
+        assert_eq!(u64::from(FIRST) * u64::from(PER_GROUP), (1 << 48) - 2);
+        let groups = FIRST + 2;
+        let inodes_per_group = 8u32;
+        let blocks = u64::from(FIRST + 1) * u64::from(PER_GROUP) + 1;
+        let mut image = vec![0u8; 4 * BS];
+        {
+            let sb = &mut image[1024..2048];
+            let mut p32 = |at: usize, v: u32| sb[at..at + 4].copy_from_slice(&v.to_le_bytes());
+            p32(0x00, inodes_per_group * groups);
+            p32(0x04, blocks as u32);
+            p32(0x150, (blocks >> 32) as u32);
+            p32(0x18, 6); // 64 KiB blocks
+            p32(0x1c, 11); // and clusters of 32 of them, under bigalloc
+            p32(0x20, PER_GROUP);
+            p32(0x24, PER_GROUP >> 5);
+            p32(0x28, inodes_per_group);
+            p32(0x4c, 1); // revision 1
+            p32(0x54, 11); // first inode
+            p32(0x60, 0x2 | 0x10 | 0x80); // filetype, meta_bg, 64bit
+            p32(0x64, 0x200); // bigalloc
+            sb[0x38..0x3a].copy_from_slice(&0xEF53u16.to_le_bytes());
+            sb[0x3a..0x3c].copy_from_slice(&1u16.to_le_bytes());
+            sb[0x58..0x5a].copy_from_slice(&256u16.to_le_bytes());
+            sb[0xfe..0x100].copy_from_slice(&32768u16.to_le_bytes());
+        }
+        // Group 0's descriptor in block 1: its inode table at block 2.
+        image[BS..BS + 4].copy_from_slice(&1u32.to_le_bytes());
+        image[BS + 4..BS + 8].copy_from_slice(&1u32.to_le_bytes());
+        image[BS + 8..BS + 12].copy_from_slice(&2u32.to_le_bytes());
+        // The root, inode 2: a directory of one block, block 3, mapped through its first
+        // direct pointer.
+        let root = 2 * BS + 256;
+        image[root..root + 2].copy_from_slice(&0o040755u16.to_le_bytes());
+        image[root + 4..root + 8].copy_from_slice(&(BS as u32).to_le_bytes());
+        image[root + 0x1a..root + 0x1c].copy_from_slice(&2u16.to_le_bytes());
+        image[root + 0x28..root + 0x2c].copy_from_slice(&3u32.to_le_bytes());
+        // Its entries: itself twice, and a name whose inode is in the group past the top.
+        let far = inodes_per_group * (FIRST + 1) + 1;
+        let dir = &mut image[3 * BS..];
+        let mut entry = |at: usize, inode: u32, rec_len: u16, file_type: u8, name: &[u8]| {
+            dir[at..at + 4].copy_from_slice(&inode.to_le_bytes());
+            dir[at + 4..at + 6].copy_from_slice(&rec_len.to_le_bytes());
+            dir[at + 6] = name.len() as u8;
+            dir[at + 7] = file_type;
+            dir[at + 8..at + 8 + name.len()].copy_from_slice(name);
+        };
+        entry(0, 2, 12, 2, b".");
+        entry(12, 2, 12, 2, b"..");
+        entry(24, far, (BS - 24) as u16, 1, b"x");
+
+        let mut r = Reader::open_with(
+            std::io::Cursor::new(&image),
+            &OpenOptions::new().policy(ReadPolicy::Lenient),
+        )
+        .expect("the superblock holds together");
+        assert!(matches!(
+            r.group_descriptor(FIRST + 1),
+            Err(ReadError::OutOfRange { what: "group", .. })
+        ));
+        // And every read that reaches the inode through the entry answers with an error or
+        // a tree, never an arithmetic fault.
+        let _ = r.walk();
+        let _ = r.lookup(b"/x");
+        let _ = r.scan();
     }
 
     #[test]
