@@ -75,9 +75,14 @@ pub struct Node {
     /// Documented in `btrfs-subvolume(8)`: a snapshot is not recursive, and a subvolume nested
     /// in the one snapshotted appears in the snapshot as an empty directory. The snapshot keeps
     /// the entry naming it, and that subvolume's backref names the place it was created; an
-    /// entry the backref does not name is this stub. It holds nothing, and its tree holds no
-    /// inode for it: [`inode`](Self::inode) is the id of the subvolume the entry names, and
-    /// [`item`](Self::item) is the directory holding the entry's, as a directory of mode 0755.
+    /// entry the backref does not name is this stub. The entry outlives the subvolume: where
+    /// the nested subvolume has since been deleted, the filesystem holds no tree for the id
+    /// the entry names, no backref names the entry, and it is this stub still. Observed: the
+    /// pinned checker accepts a filesystem holding such an entry.
+    ///
+    /// A stub holds nothing, and its tree holds no inode for it: [`inode`](Self::inode) is the
+    /// id of the subvolume the entry names, and [`item`](Self::item) is the directory holding
+    /// the entry's, as a directory of mode 0755.
     pub stub: bool,
 }
 
@@ -485,9 +490,8 @@ impl<R: Read + Seek> Reader<R> {
     ///
     /// # Errors
     ///
-    /// [`ReadError::MissingTree`] where an entry names a subvolume the root tree has no record
-    /// of, [`ReadError::MissingInode`] where it names an inode its tree does not hold, and
-    /// [`ReadError::BadDirEntry`] where it names neither.
+    /// [`ReadError::MissingInode`] where it names an inode its tree does not hold, and
+    /// [`ReadError::BadDirEntry`] where it names neither an inode nor a subvolume.
     pub fn step(&mut self, dir: &Node, entry: &Entry) -> Result<Node, ReadError> {
         self.at_location(dir, &entry.name, entry.location)
     }
@@ -1180,7 +1184,10 @@ impl<R: Read + Seek> Reader<R> {
     /// directory of this tree under this name, which is the one place the subvolume is linked.
     /// Any other entry naming it is a [stub](Node::stub), an empty directory, and is not
     /// crossed: a snapshot of a subvolume holding nested ones keeps their entries, and
-    /// following them would read the nested subvolumes as the snapshot's content.
+    /// following them would read the nested subvolumes as the snapshot's content. An entry
+    /// naming a subvolume the filesystem holds no tree for is the same stub, since nothing
+    /// links that subvolume here either: it is what the snapshot's entry is once the nested
+    /// subvolume has been deleted.
     fn at_location(
         &mut self,
         dir: &Node,
@@ -1192,12 +1199,13 @@ impl<R: Read + Seek> Reader<R> {
             ItemType::INODE_ITEM => self.inode(tree, location.objectid),
             ItemType::ROOT_ITEM => {
                 let id = location.objectid;
-                let sub = self
-                    .subvolumes
-                    .iter()
-                    .find(|sub| sub.id == id)
-                    .ok_or(ReadError::MissingTree { objectid: id })?;
-                if sub.parent == Some(tree) && sub.parent_dir == dir.inode && sub.name == name {
+                let linked_here = self.subvolumes.iter().find(|sub| {
+                    sub.id == id
+                        && sub.parent == Some(tree)
+                        && sub.parent_dir == dir.inode
+                        && sub.name == name
+                });
+                if let Some(sub) = linked_here {
                     let root_dir = sub.root_dir;
                     return self.inode(id, root_dir);
                 }
@@ -2670,6 +2678,53 @@ mod tests {
                 b"/stub".to_vec(),
             ]
         );
+    }
+
+    #[test]
+    fn an_entry_naming_a_subvolume_the_filesystem_no_longer_has_is_an_empty_directory() {
+        // What a snapshot keeps of a nested subvolume once that subvolume is deleted: the
+        // entry, naming an id no root item describes. Nothing links a subvolume there, so it
+        // is the empty directory any entry no backref names is, at every level of the tree
+        // and under both policies. Refusing it would make one stale entry take the whole
+        // walk with it.
+        const GONE: u64 = 300;
+        let forge = a_filesystem_with_a_subvolume_and(entry(
+            ROOT_DIR,
+            4,
+            b"ghost",
+            DiskKey::new(GONE, ItemType::ROOT_ITEM, u64::MAX),
+            DirEntryType::Dir,
+        ));
+        for policy in [ReadPolicy::Strict, ReadPolicy::Lenient] {
+            let mut reader = Reader::open_with(forge.source(), &OpenOptions::new().policy(policy))
+                .expect("the filesystem opens");
+            assert!(
+                reader.subvolumes().iter().all(|sub| sub.id != GONE),
+                "the fixture names a subvolume the filesystem has no tree for"
+            );
+            let ghost = reader.lookup(b"/ghost").expect("the entry resolves");
+            assert!(ghost.stub && ghost.is_dir(), "{policy:?}");
+            assert_eq!(ghost.inode, GONE);
+            assert_eq!(reader.read_dir(&ghost).expect("its entries"), Vec::new());
+            let paths: Vec<Vec<u8>> = reader
+                .walk()
+                .expect("a walk")
+                .into_iter()
+                .map(|entry| entry.path)
+                .collect();
+            assert_eq!(
+                paths,
+                vec![
+                    Vec::new(),
+                    b"/above".to_vec(),
+                    b"/nested".to_vec(),
+                    b"/nested/within".to_vec(),
+                    b"/ghost".to_vec(),
+                ],
+                "{policy:?}"
+            );
+            assert!(reader.scan().is_clean(), "{:?}", reader.scan().anomalies());
+        }
     }
 
     #[test]
