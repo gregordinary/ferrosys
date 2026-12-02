@@ -66,7 +66,7 @@ use crate::fidelity::{Direction, FidelityReport, Property, Synthesis};
 use crate::source::Metadata;
 use crate::time::Timestamp;
 use crate::tree::{
-    Attributes, BODY_WINDOW, FsTree, NodeKind, TreeEntry, TreeError, flags_not_carried,
+    Attributes, BODY_WINDOW, Budget, FsTree, NodeKind, TreeEntry, TreeError, flags_not_carried,
     walk_contents,
 };
 
@@ -90,6 +90,7 @@ use crate::tree::{
 pub struct ArchiveSink<W: Write> {
     builder: Builder<W>,
     synthesis: Synthesis,
+    budget: Budget,
 }
 
 impl<W: Write> ArchiveSink<W> {
@@ -103,7 +104,25 @@ impl<W: Write> ArchiveSink<W> {
         Self {
             builder: Builder::new(out),
             synthesis: Synthesis::new(),
+            budget: Budget::new(u64::MAX),
         }
+    }
+
+    /// Hold the file content this archive carries to `bytes`, summed over its members.
+    ///
+    /// Each member's length is one the filesystem declares, and
+    /// [`Limits::max_file_bytes`](crate::Limits::max_file_bytes) holds each alone. Many files
+    /// that each declare a length within that cap, and store none of it, make an archive of
+    /// their sum from an image of any size. A member whose length takes the sum past `bytes`
+    /// is refused before its header is written, as [`TreeError::LimitExceeded`] naming
+    /// [`Bound::TotalBytes`](crate::Bound::TotalBytes). A second name for a file is a link in
+    /// the archive and counts nothing.
+    ///
+    /// Defaults to no budget, as every cap in [`Limits`](crate::Limits) does.
+    #[must_use]
+    pub fn budget(mut self, bytes: u64) -> Self {
+        self.budget = Budget::new(bytes);
+        self
     }
 
     /// Name what to record for a property the source filesystem has no field for.
@@ -232,6 +251,7 @@ impl<W: Write> ArchiveSink<W> {
         // the member is written and against the same declared length a whole-file read would
         // have refused.
         tree.check_file_size(&m.path, size)?;
+        self.budget.declare(tree.family(), &m.path, size)?;
         records.extend(size_record(size));
         for xattr in &m.attrs.xattrs {
             records.push((pax_xattr_key(&m.path, &xattr.name)?, xattr.value.clone()));
@@ -756,6 +776,49 @@ mod tests {
             );
         }
         assert_eq!(links, 4);
+    }
+
+    #[test]
+    #[cfg(feature = "ext")]
+    fn a_budget_holds_the_files_of_one_archive_to_their_sum_and_counts_a_link_as_nothing() {
+        // One five-byte file under five names. Its bytes are an archive's once, so a budget
+        // of five carries all five names, and one of four refuses the file before a header
+        // for it is written.
+        let mut tree = Linked { names: 5, stats: 0 };
+        let mut out = Vec::new();
+        ArchiveSink::new(&mut out)
+            .budget(5)
+            .write_tree(&mut tree)
+            .expect("the file's bytes are within the budget");
+
+        let mut tree = Linked { names: 5, stats: 0 };
+        let mut refused = Vec::new();
+        let err = ArchiveSink::new(&mut refused)
+            .budget(4)
+            .write_tree(&mut tree)
+            .expect_err("the file passes the budget");
+        assert!(
+            matches!(
+                &err,
+                ArchiveError::Read(TreeError::LimitExceeded {
+                    bound: crate::Bound::TotalBytes,
+                    ..
+                })
+            ),
+            "{err:?}"
+        );
+        let mut archive = tar::Archive::new(refused.as_slice());
+        let names: Vec<Vec<u8>> = archive
+            .entries()
+            .expect("reads")
+            .filter_map(Result::ok)
+            .map(|member| member.path_bytes().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            vec![b"./".to_vec()],
+            "the refused member left no header"
+        );
     }
 
     #[test]

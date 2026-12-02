@@ -962,6 +962,103 @@ fn the_read_cap_bounds_what_an_extraction_writes_and_not_only_what_a_read_return
 }
 
 #[test]
+fn a_budget_bounds_what_the_files_of_one_extraction_write_between_them() {
+    // The cap above holds each file alone. Three files that each fit it declare their sum,
+    // and an extraction writes the sum: the budget is what holds that, counted before a name
+    // is created, so the file that passes it leaves nothing behind.
+    let time = Timestamp::from_secs(FAKE);
+    let meta = ferrosys::ext::Metadata::new(0o644, time);
+    let mut source = ferrosys::ext::TreeBuilder::new();
+    for name in ["a", "b", "c"] {
+        source = source.file(format!("/{name}").into_bytes(), vec![b'x'; 40_000], meta);
+    }
+    // A second name for the first file, which an extraction writes as a link.
+    let source = source.hardlink(b"/again".to_vec(), b"/a".to_vec(), meta);
+    let image = format(source, 16 * MIB, opts()).expect("format the image");
+
+    let host = tempfile::tempdir().expect("temp dir");
+    let out = destination(&host, "bounded");
+    let mut reader = Reader::open(io::Cursor::new(image.as_bytes())).expect("open");
+    let err = DirectorySink::new(&out)
+        .expect("open the destination")
+        .skip_privileged()
+        .budget(100_000)
+        .write_tree(&mut reader)
+        .expect_err("the third file passes the budget");
+    assert!(
+        matches!(
+            &err,
+            HostError::Read {
+                source: ferrosys::TreeError::LimitExceeded {
+                    bound: ferrosys::Bound::TotalBytes,
+                    ..
+                },
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    assert!(out.join("b").exists() && !out.join("c").exists());
+
+    // The files' own bytes are what is counted, so a budget of exactly their sum writes the
+    // tree, the link included.
+    let whole = destination(&host, "whole");
+    let mut reader = Reader::open(io::Cursor::new(image.as_bytes())).expect("open");
+    DirectorySink::new(&whole)
+        .expect("open the destination")
+        .skip_privileged()
+        .budget(120_000)
+        .write_tree(&mut reader)
+        .expect("a tree within its budget");
+    assert_eq!(
+        std::fs::read(whole.join("again")).expect("read").len(),
+        40_000
+    );
+}
+
+#[test]
+fn a_file_of_zeros_is_written_as_a_hole_and_reads_back_whole() {
+    // What a hole in the image reads as, and what an unwritten tail reads as: zeros, to the
+    // length the file declares. Written out they would cost the destination that length, so
+    // a window of them is passed over and the file's length set at the end.
+    use std::os::unix::fs::MetadataExt;
+    let time = Timestamp::from_secs(FAKE);
+    let meta = ferrosys::ext::Metadata::new(0o644, time);
+    let mut mixed = vec![0u8; 3 * MIB as usize];
+    mixed[..5].copy_from_slice(b"first");
+    let last = mixed.len() - 4;
+    mixed[last..].copy_from_slice(b"last");
+    let source = ferrosys::ext::TreeBuilder::new()
+        .file(b"/zeros".to_vec(), vec![0u8; 4 * MIB as usize], meta)
+        .file(b"/mixed".to_vec(), mixed.clone(), meta);
+    let image = format(source, 32 * MIB, opts()).expect("format the image");
+
+    let host = tempfile::tempdir().expect("temp dir");
+    let out = destination(&host, "sparse");
+    let mut reader = Reader::open(io::Cursor::new(image.as_bytes())).expect("open");
+    DirectorySink::new(&out)
+        .expect("open the destination")
+        .skip_privileged()
+        .write_tree(&mut reader)
+        .expect("write the tree");
+
+    assert_eq!(
+        std::fs::read(out.join("zeros")).expect("read"),
+        vec![0u8; 4 * MIB as usize]
+    );
+    assert_eq!(std::fs::read(out.join("mixed")).expect("read"), mixed);
+    // The room each takes, in the 512-byte units the host counts in: none for the file of
+    // zeros, and for the other its first and last windows and not the one between.
+    let zeros = std::fs::metadata(out.join("zeros")).expect("stat").blocks();
+    let mixed = std::fs::metadata(out.join("mixed")).expect("stat").blocks();
+    assert!(zeros * 512 < MIB, "a file of zeros took {zeros} blocks");
+    assert!(
+        mixed * 512 < 3 * MIB,
+        "the window of zeros was written: {mixed} blocks"
+    );
+}
+
+#[test]
 fn a_tree_of_unsearchable_directories_is_refused_rather_than_running_out_of_handles() {
     // A directory whose recorded mode denies its owner search permission keeps its handle
     // until the walk is over, because applying that mode would close it to the walk still

@@ -103,7 +103,7 @@
 //! error naming the directory it was met at.
 
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{Seek, SeekFrom, Write};
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
@@ -115,7 +115,7 @@ use crate::path::{canonical_parts, is_hostile_component};
 use crate::source::Metadata;
 use crate::time::Timestamp;
 use crate::tree::{
-    Attributes, BODY_WINDOW, FsTree, NodeKind, TreeEntry, TreeError, flags_not_carried,
+    Attributes, BODY_WINDOW, Budget, FsTree, NodeKind, TreeEntry, TreeError, flags_not_carried,
     walk_contents,
 };
 use crate::xattr::Xattr;
@@ -245,6 +245,8 @@ pub struct DirectorySink {
     skip_privileged: bool,
     skip_unsupported: bool,
     synthesis: Synthesis,
+    /// The most file content one extraction writes, summed over its files.
+    budget: u64,
 }
 
 impl DirectorySink {
@@ -287,6 +289,7 @@ impl DirectorySink {
             skip_privileged: false,
             skip_unsupported: false,
             synthesis: Synthesis::new(),
+            budget: u64::MAX,
         })
     }
 
@@ -318,6 +321,23 @@ impl DirectorySink {
     #[must_use]
     pub fn skip_privileged(mut self) -> Self {
         self.skip_privileged = true;
+        self
+    }
+
+    /// Hold the file content this extraction writes to `bytes`, summed over its files.
+    ///
+    /// Each file's length is one the filesystem declares, and
+    /// [`Limits::max_file_bytes`](crate::Limits::max_file_bytes) holds each alone. Many files
+    /// that each declare a length within that cap, and store none of it, make a tree of their
+    /// sum from an image of any size. A file whose length takes the sum past `bytes` is
+    /// refused before its name is created, as [`TreeError::LimitExceeded`] naming
+    /// [`Bound::TotalBytes`](crate::Bound::TotalBytes). A second name for a file is a link in
+    /// the tree and counts nothing.
+    ///
+    /// Defaults to no budget, as every cap in [`Limits`](crate::Limits) does.
+    #[must_use]
+    pub fn budget(mut self, bytes: u64) -> Self {
+        self.budget = bytes;
         self
     }
 
@@ -384,6 +404,7 @@ impl DirectorySink {
             held: Vec::new(),
             left_out: None,
             window: Vec::new(),
+            budget: Budget::new(self.budget),
         };
         let synthesis = self.synthesis;
 
@@ -495,6 +516,8 @@ struct Extraction<'a> {
     /// to the largest any has needed, so an allocation is made for the tree's largest file
     /// rather than for each of its files.
     window: Vec<u8>,
+    /// What the sink's budget leaves of the file content this run may write.
+    budget: Budget,
 }
 
 impl Extraction<'_> {
@@ -791,10 +814,10 @@ impl Extraction<'_> {
     /// attributes and metadata are then set through — or nothing, for a name the destination
     /// refuses under [`DirectorySink::skip_unsupported`].
     ///
-    /// The bytes written are the file's contents as the filesystem reports them, and a hole
-    /// reads as zeros — so a sparse file lands in the destination fully allocated, and a tree
-    /// holding one occupies more space on the host than it does in the image. What is written
-    /// is what a reader of either sees.
+    /// The file reads back as the filesystem reports its contents, and a window of them that
+    /// is all zeros is left unwritten: the destination holds a hole there, which reads as the
+    /// same zeros and takes no room. So a sparse file, and the unwritten tail of one, cost the
+    /// host what they store rather than what they declare, to the grain of the window.
     fn write_file<T: FsTree>(
         &mut self,
         tree: &mut T,
@@ -808,6 +831,7 @@ impl Extraction<'_> {
         // The cap a caller set on what a read will return governs that too, checked before
         // the name is created so a refused file leaves nothing behind.
         tree.check_file_size(&entry.path, size)?;
+        self.budget.declare(tree.family(), &entry.path, size)?;
         // `EXCL` is what makes this a file this run created: nothing already at the name is
         // opened, written through, or followed.
         let fd = match rustix::fs::openat(
@@ -833,6 +857,8 @@ impl Extraction<'_> {
             buf.resize(window, 0);
         }
         let mut offset = 0u64;
+        // Where the destination's own position is: behind `offset` after a window of zeros.
+        let mut at = 0u64;
         // Bounded by the length the walk reported as well as by what the reads yield, so a
         // filesystem that keeps answering cannot write more than it said the file holds.
         while offset < size {
@@ -851,9 +877,21 @@ impl Extraction<'_> {
                     got: offset,
                 });
             }
-            out.write_all(&buf[..filled])
-                .map_err(|e| self.io(&entry.path, e))?;
+            // A window of zeros is passed over, and the file's length set once at the end
+            // puts the hole there: what the destination spends is what the file stores.
+            if buf[..filled].iter().any(|&byte| byte != 0) {
+                if at != offset {
+                    out.seek(SeekFrom::Start(offset))
+                        .map_err(|e| self.io(&entry.path, e))?;
+                }
+                out.write_all(&buf[..filled])
+                    .map_err(|e| self.io(&entry.path, e))?;
+                at = offset + filled as u64;
+            }
             offset += filled as u64;
+        }
+        if at != size {
+            out.set_len(size).map_err(|e| self.io(&entry.path, e))?;
         }
         self.window = buf;
         Ok(Some(OwnedFd::from(out)))
@@ -1647,6 +1685,7 @@ mod tests {
             held: Vec::new(),
             left_out: None,
             window: Vec::new(),
+            budget: Budget::new(sink.budget),
         }
     }
 

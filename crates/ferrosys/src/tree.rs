@@ -162,6 +162,65 @@ pub enum Bound {
     /// nested deeper than the paths a walk hands out reach. Every format here holds such a
     /// tree, and a scan reads one whole.
     PathBytes,
+    /// A sink's budget, which is the caller's: the files of one extraction declaring more
+    /// bytes between them than the sink was told it may write.
+    TotalBytes,
+}
+
+/// What one extraction may write as file content, and how much of it its files have declared.
+///
+/// A file's length is a claim the image makes, and [`Limits::max_file_bytes`](crate::Limits)
+/// holds each claim alone. A tree of many files, each within that cap and each a hole or an
+/// unwritten tail that reads as zeros, declares their sum, and an extraction writes it. The
+/// budget is what holds the sum. It is a sink's, since the sum is of one extraction and a
+/// reader serves any number of them.
+#[cfg(any(
+    feature = "tar",
+    all(feature = "dir", any(target_os = "linux", target_os = "android"))
+))]
+pub(crate) struct Budget {
+    cap: u64,
+    declared: u64,
+}
+
+#[cfg(any(
+    feature = "tar",
+    all(feature = "dir", any(target_os = "linux", target_os = "android"))
+))]
+impl Budget {
+    /// A budget of `cap` bytes, none of them declared.
+    pub(crate) const fn new(cap: u64) -> Self {
+        Self { cap, declared: 0 }
+    }
+
+    /// Count the `size` bytes the file at `path` declares, before any of them is written.
+    ///
+    /// # Errors
+    ///
+    /// [`TreeError::LimitExceeded`] naming [`Bound::TotalBytes`], the path whose length
+    /// passed the budget, and the budget.
+    pub(crate) fn declare(
+        &mut self,
+        family: Family,
+        path: &[u8],
+        size: u64,
+    ) -> Result<(), TreeError> {
+        self.declared = self.declared.saturating_add(size);
+        if self.declared > self.cap {
+            return Err(TreeError::limit(
+                family,
+                Bound::TotalBytes,
+                &format_args!(
+                    "{}: the files reached so far declare {} bytes between them, more than \
+                     the {}-byte budget this extraction is held to",
+                    crate::escape::printable(path),
+                    self.declared,
+                    self.cap
+                ),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// What a node in a filesystem tree is, as an extraction sees it.
