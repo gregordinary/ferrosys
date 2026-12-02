@@ -1153,6 +1153,16 @@ pub enum ReadError {
         /// The inode number the misplaced entry names.
         inode: u32,
     },
+    /// A directory holds two entries under one name. A lookup finds one of them, and a
+    /// listing shows both, so the directory disagrees with itself about what the name is.
+    /// Like [`HostileName`](Self::HostileName), it carries the inode the second entry names
+    /// rather than the name.
+    #[error("a directory entry naming inode {inode} repeats a name its directory already holds")]
+    #[non_exhaustive]
+    RepeatedName {
+        /// The inode number the second entry names.
+        inode: u32,
+    },
     /// A directory entry names a directory the tree already reaches by another name, or one
     /// of its own ancestors. An ext directory has one name and one parent, so the tree
     /// contradicts itself. A walk never descends into such a directory twice; a strict read
@@ -1728,6 +1738,13 @@ impl ReadError {
                     inode: Some(*inode),
                     ..Location::default()
                 },
+            ),
+            // Two entries under one name: located at the directory holding them, by the walk
+            // that read it.
+            ReadError::RepeatedName { .. } => (
+                Severity::Integrity,
+                Category::Directory,
+                Location::default(),
             ),
             ReadError::BadJournal
             | ReadError::JournalUnsupported { .. }
@@ -4009,6 +4026,8 @@ impl<R: Read + Seek> Reader<R> {
             uninit_groups: &uninit_groups,
             in_use: &inode_use,
         };
+        // The directories an entry has named so far, to find one two entries name.
+        let mut named_dirs = HashSet::new();
         'inodes: for g in 0..self.group_count().min(group_bound) {
             if examined >= max_inodes {
                 break;
@@ -4109,7 +4128,14 @@ impl<R: Read + Seek> Reader<R> {
                         // whether or not the image carries checksums, so both are checked
                         // outside the `has_csum` block below.
                         if walk_content {
-                            self.scan_dirents(n, &inode, has_csum, scanned, &mut anomalies);
+                            self.scan_dirents(
+                                n,
+                                &inode,
+                                has_csum,
+                                scanned,
+                                &mut named_dirs,
+                                &mut anomalies,
+                            );
                         }
                         // Whether the index leads to every name the directory holds, which
                         // is what a lookup through it relies on.
@@ -4420,6 +4446,7 @@ impl<R: Read + Seek> Reader<R> {
         inode: &Inode,
         has_csum: bool,
         scanned: ScannedInodes<'_>,
+        named_dirs: &mut HashSet<u32>,
         out: &mut Findings<Anomaly>,
     ) {
         if !is_dir(inode) {
@@ -4448,6 +4475,12 @@ impl<R: Read + Seek> Reader<R> {
         let mut read = HashSet::new();
         let names = Names::of(inode);
         let (mut bad_name, mut bad_reference, mut bad_framing) = (false, false, false);
+        // The names the directory holds, to find one held twice, and whether one was found:
+        // past the first the names are no longer kept. An entry's type byte says which
+        // entries name directories, where the filesystem records one.
+        let mut held: HashSet<Vec<u8>> = HashSet::new();
+        let (mut repeated_name, mut repeated_dir) = (false, false);
+        let typed = self.feature.has_filetype();
         for k in 0..count {
             let read_block = match &inline {
                 Some(regions) => Ok(regions[k].clone()),
@@ -4489,14 +4522,39 @@ impl<R: Read + Seek> Reader<R> {
                 }
                 Ok(())
             };
+            let mut repeats = Vec::new();
             let _ = self.for_each_entry_in_block(
                 &block,
                 names,
                 Some(scanned),
                 &mut on_fault,
-                &mut |_| Ok(std::ops::ControlFlow::Continue(())),
+                &mut |entry: Entry| {
+                    // The two entries a directory holds for itself and its parent name
+                    // directories the tree reaches by their own names.
+                    if !crate::path::is_dot_entry(&entry.name) {
+                        if typed
+                            && entry.file_type == FileType::Dir
+                            && !named_dirs.insert(entry.inode)
+                            && !repeated_dir
+                        {
+                            repeated_dir = true;
+                            repeats.push(ReadError::RepeatedDirectory { inode: entry.inode });
+                        }
+                        if !repeated_name && !held.insert(entry.name) {
+                            repeated_name = true;
+                            repeats.push(ReadError::RepeatedName { inode: entry.inode });
+                        }
+                    }
+                    Ok(std::ops::ControlFlow::Continue(()))
+                },
             );
-            if bad_name && bad_reference && bad_framing {
+            if repeated_name {
+                held = HashSet::new();
+            }
+            for e in &repeats {
+                out.push(anomaly_at_inode(e, ino));
+            }
+            if bad_name && bad_reference && bad_framing && repeated_name && repeated_dir {
                 return;
             }
         }
@@ -10426,6 +10484,70 @@ mod tests {
     }
 
     #[test]
+    fn a_scan_names_a_name_held_twice_and_a_directory_named_twice() {
+        // The root's block holds `/a`, `/b` and `/d`. Renaming the entry for `b` to `a`
+        // leaves two entries under one name; pointing it at `/d`'s inode instead, with a
+        // directory's type byte, leaves one directory with two names. Each record frames and
+        // names an inode in use, so nothing but the repeat is there to report.
+        let time = Timestamp::from_secs(1_700_000_000);
+        let src = TreeBuilder::new()
+            .file(b"/a".to_vec(), b"x".to_vec(), Metadata::new(0o644, time))
+            .file(b"/b".to_vec(), b"y".to_vec(), Metadata::new(0o644, time))
+            .directory(b"/d".to_vec(), Metadata::new(0o755, time));
+        let pristine = format(src, 16 * MIB, opts_no_csum()).unwrap().into_bytes();
+        let (root_block, b, d) = {
+            let mut r = Reader::open(std::io::Cursor::new(&pristine)).unwrap();
+            assert!(r.scan().is_clean(), "{:?}", r.scan().anomalies());
+            let root = r.inode(ROOT_INO).unwrap();
+            (
+                r.data_blocks(&root).unwrap()[0] as usize * 4096,
+                r.lookup(b"/b").unwrap().0,
+                r.lookup(b"/d").unwrap().0,
+            )
+        };
+        // The record for `b`: its inode in its first four bytes, its type in the eighth,
+        // its one-byte name in the ninth.
+        let at = (0..4096 - 12)
+            .step_by(4)
+            .map(|off| root_block + off)
+            .find(|&at| {
+                pristine[at..at + 4] == b.to_le_bytes()
+                    && pristine[at + 6] == 1
+                    && pristine[at + 8] == b'b'
+            })
+            .expect("the entry for b");
+
+        let mut twice = pristine.clone();
+        twice[at + 8] = b'a';
+        let mut r = Reader::open(std::io::Cursor::new(&twice)).unwrap();
+        let report = r.scan();
+        assert_eq!(report.anomalies().len(), 1, "{:?}", report.anomalies());
+        let named = &report.anomalies()[0];
+        assert_eq!(
+            (named.severity, named.category, named.location.inode),
+            (Severity::Integrity, Category::Directory, Some(ROOT_INO))
+        );
+        assert!(named.detail.contains("repeats a name"), "{}", named.detail);
+
+        let mut two_names = pristine.clone();
+        two_names[at..at + 4].copy_from_slice(&d.to_le_bytes());
+        two_names[at + 7] = 2;
+        let mut r = Reader::open(std::io::Cursor::new(&two_names)).unwrap();
+        let report = r.scan();
+        let repeated = ReadError::RepeatedDirectory { inode: d }.to_string();
+        assert!(
+            report.anomalies().iter().any(|a| a.detail == repeated),
+            "{:?}",
+            report.anomalies()
+        );
+        // The strict walk refuses that tree, and the scan above is what named it.
+        assert!(matches!(
+            r.walk(),
+            Err(ReadError::RepeatedDirectory { inode }) if inode == d
+        ));
+    }
+
+    #[test]
     fn a_mapping_block_two_inodes_name_is_reported_for_the_second() {
         // One extent node, and two files whose roots are each an index entry naming it. A
         // scan follows the node from the first file and reads it once, and says of the
@@ -10440,7 +10562,12 @@ mod tests {
             let mut r = Reader::open(std::io::Cursor::new(&pristine)).unwrap();
             let (f, inode) = r.lookup(b"/f").unwrap();
             let g = r.lookup(b"/g").unwrap().0;
-            (f, g, r.data_blocks(&inode).unwrap()[0], r.superblock().blocks_count)
+            (
+                f,
+                g,
+                r.data_blocks(&inode).unwrap()[0],
+                r.superblock().blocks_count,
+            )
         };
         assert!(f < g);
         // The node: a leaf mapping one block, written to a block near the end of the
@@ -10521,7 +10648,10 @@ mod tests {
         let report = r.scan();
         assert_eq!(report.anomalies().len(), 1, "{:?}", report.anomalies());
         assert_eq!(report.anomalies()[0].location.inode, Some(f.max(g)));
-        assert_eq!(report.anomalies()[0].location.block, Some(u64::from(shared)));
+        assert_eq!(
+            report.anomalies()[0].location.block,
+            Some(u64::from(shared))
+        );
     }
 
     #[test]
