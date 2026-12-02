@@ -9,10 +9,10 @@ on:
     branches: [main]
   workflow_dispatch:
 
+# The workflow's token reads the repository. Each job below names what it needs beyond
+# that, so the job that runs the build holds nothing it could publish with.
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 # Allow one concurrent deployment; let an in-progress deploy finish.
 concurrency:
@@ -43,6 +43,11 @@ jobs:
     # `deploy` needs this job, so it skips with it.
     if: github.server_url == 'https://github.com'
     runs-on: ${{ github.server_url == 'https://github.com' && 'ubuntu-24.04' || 'ubuntu-latest' }}
+    # `configure-pages` reads the site's settings, which is the one thing this job asks of
+    # Pages.
+    permissions:
+      contents: read
+      pages: read
     steps:
       - uses: actions/checkout@v5
 
@@ -103,6 +108,11 @@ jobs:
   deploy:
     needs: build
     runs-on: ${{ github.server_url == 'https://github.com' && 'ubuntu-24.04' || 'ubuntu-latest' }}
+    # Publishing is this job's alone: it writes the site, and it proves to Pages which
+    # workflow it is with an identity token.
+    permissions:
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
