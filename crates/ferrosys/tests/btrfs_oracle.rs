@@ -4964,6 +4964,128 @@ fn the_checker_accepts_every_filesystem_this_crate_writes() {
     }
 }
 
+/// Every feature word the planner accepts is a filesystem the checker accepts, and the words
+/// it refuses are refused before a byte is written.
+///
+/// A feature word is a statement about the form of the records beside it, so a word the
+/// planner takes and the writer does not answer to is an image whose own superblock
+/// misdescribes it. Every subset of the words a request may clear is formatted here from a
+/// tree that reaches a data extent, a small file held in the metadata and a second name, and
+/// each either plans and passes the checker with the word it asked for, or is refused when
+/// planned.
+#[test]
+#[cfg(feature = "btrfs")]
+fn the_checker_accepts_every_feature_word_the_planner_accepts() {
+    use ferrosys::btrfs::ondisk::{CompatRoFlags, IncompatFlags};
+    use ferrosys::btrfs::{
+        DEFAULT_COMPAT_RO, DEFAULT_INCOMPAT, FormatError, FormatPlan, GeometryError,
+        REQUIRED_INCOMPAT,
+    };
+    use ferrosys::{Metadata, TreeBuilder};
+
+    if !suite_ready() {
+        return;
+    }
+    let lab = Lab::new();
+    let time = ferrosys::Timestamp::from_secs(1_786_472_859);
+    let source = || {
+        let meta = Metadata::new(0o644, time);
+        TreeBuilder::new()
+            .directory(b"/d".to_vec(), Metadata::new(0o755, time))
+            .file(b"/d/small".to_vec(), b"inside the metadata", meta)
+            .file(b"/d/large".to_vec(), vec![0x5a; 300_000], meta)
+            .hardlink(b"/second".to_vec(), b"/d/large".to_vec(), meta)
+    };
+
+    let clearable_incompat = [IncompatFlags::EXTENDED_IREF, IncompatFlags::NO_HOLES];
+    let clearable_ro = [
+        CompatRoFlags::FREE_SPACE_TREE,
+        CompatRoFlags::FREE_SPACE_TREE_VALID,
+        CompatRoFlags::BLOCK_GROUP_TREE,
+    ];
+    let mut accepted = 0;
+    for mask in 0u32..32 {
+        let mut incompat = DEFAULT_INCOMPAT;
+        let mut compat_ro = DEFAULT_COMPAT_RO;
+        for (bit, flag) in clearable_incompat.iter().enumerate() {
+            if mask & (1 << bit) != 0 {
+                incompat = incompat.without(*flag);
+            }
+        }
+        for (bit, flag) in clearable_ro.iter().enumerate() {
+            if mask & (4 << bit) != 0 {
+                compat_ro = compat_ro.without(*flag);
+            }
+        }
+        let options = writer_options().features(incompat, compat_ro);
+        let plan = match FormatPlan::new(source(), ORDINARY, options) {
+            Ok(plan) => plan,
+            // The one prerequisite among these words, refused when planned.
+            Err(FormatError::Geometry(GeometryError::FeatureIncoherent {
+                feature: "block-group-tree",
+                ..
+            })) => continue,
+            Err(e) => panic!("{incompat:?} {compat_ro:?}: {e}"),
+        };
+        accepted += 1;
+        let path = lab.sparse(&format!("word-{mask}.img"), ORDINARY);
+        let file = File::options()
+            .write(true)
+            .open(&path)
+            .expect("open the destination this gate just created");
+        plan.write_to(file).expect("a planned format writes");
+
+        let primary = primary(&path);
+        assert_eq!(
+            u64_at(&primary, sb::INCOMPAT_FLAGS),
+            plan.layout().incompat_flags.bits(),
+            "the superblock carries the word the plan reports"
+        );
+        assert_eq!(
+            u64_at(&primary, sb::COMPAT_RO_FLAGS),
+            plan.layout().compat_ro_flags.bits()
+        );
+        // The bit that vouches for the free-space tree is there exactly where the tree is.
+        let ro = plan.layout().compat_ro_flags;
+        assert_eq!(
+            ro.contains(CompatRoFlags::FREE_SPACE_TREE),
+            ro.contains(CompatRoFlags::FREE_SPACE_TREE_VALID),
+            "{ro:?}"
+        );
+        btrfs_check_clean(&path, &[]).unwrap_or_else(|e| {
+            panic!("{incompat:?} {compat_ro:?}: the checker refused the image\n{e}")
+        });
+        btrfs_check_clean(&path, &["--check-data-csum"])
+            .unwrap_or_else(|e| panic!("{incompat:?} {compat_ro:?}: the data pass\n{e}"));
+    }
+    // Of the thirty-two, the ones that keep the block-group tree while clearing what it rests
+    // on are refused, and the rest are written: enough that a gate which planned nothing
+    // would not pass.
+    assert_eq!(accepted, 20, "the words a request may clear");
+
+    // The words every record is written in. Cleared, each is refused by name, and the pinned
+    // checker shows why: it reports errors in an image whose superblock clears the first over
+    // records written in the form it names.
+    for flag in [IncompatFlags::SKINNY_METADATA, IncompatFlags::MIXED_BACKREF] {
+        let refused = FormatPlan::new(
+            source(),
+            ORDINARY,
+            writer_options().features(DEFAULT_INCOMPAT.without(flag), DEFAULT_COMPAT_RO),
+        )
+        .map(|_| ())
+        .expect_err("a required word, cleared");
+        assert!(
+            matches!(
+                refused,
+                FormatError::Geometry(GeometryError::FeatureRequired { bits, .. })
+                    if bits == flag.bits()
+            ),
+            "{refused:?}"
+        );
+        assert!(REQUIRED_INCOMPAT.contains(flag));
+    }
+}
+
 /// The checker rejects an image this crate wrote once one byte of it is altered.
 ///
 /// The negative control the gate above needs. A checker that accepted anything would pass every

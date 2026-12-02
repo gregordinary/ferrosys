@@ -302,6 +302,14 @@ this tool does not write is refused by name, and so is one whose prerequisites w
 asked for. `block-group-tree` rests on `free-space-tree` and `no-holes`, so clearing either
 of those means clearing it in the same list.
 
+Five btrfs words follow from something else. `mixed-backref` and `skinny-metadata` name the
+form every record is written in, so a list that leaves either cleared is refused, and a list
+that begins with `none` names both. `metadata-uuid` is set by `--metadata-uuid` and
+`default-subvol` by `--default-subvol`, and naming either word without its option is refused.
+`free-space-tree-valid` is carried wherever `free-space-tree` is. `extref` may be cleared for
+a tree whose files each have few enough names in one directory to fit one record, and a tree
+that needs the extended record is refused.
+
 ### ext geometry and defaults
 
 #### `--grow`

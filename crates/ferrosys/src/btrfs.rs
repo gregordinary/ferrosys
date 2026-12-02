@@ -144,9 +144,9 @@ pub use geometry::{
     BOOTSTRAP_SYSTEM_CHUNK, BtrfsLayout, Content, DEFAULT_CHECKSUM, DEFAULT_COMPAT_RO,
     DEFAULT_DATA_PROFILE, DEFAULT_INCOMPAT, DEFAULT_METADATA_PROFILE, DEFAULT_NODE_SIZE,
     DEFAULT_SECTOR_SIZE, GeometryError, LARGE_VOLUME, NodeSize, PlanRequest, Pool, Profile,
-    RESERVED_HEAD, Reservation, ReservationExceeded, STRIPE_LEN, SectorSize, Slack, VOLUME_SHARE,
-    WRITABLE_COMPAT_RO, WRITABLE_INCOMPAT, block_sizes, chunk_length, minimum_volume_bytes,
-    plan_layout,
+    REQUIRED_INCOMPAT, RESERVED_HEAD, Reservation, ReservationExceeded, STRIPE_LEN, SectorSize,
+    Slack, VOLUME_SHARE, WRITABLE_COMPAT_RO, WRITABLE_INCOMPAT, block_sizes, chunk_length,
+    minimum_volume_bytes, plan_layout,
 };
 pub use scan::{Anomaly, Category, ScanReport, tree_name};
 pub use volume::{Mirror, ReadError, SUPPORTED_INCOMPAT, TreeBlock, TreeRoot, Volume};

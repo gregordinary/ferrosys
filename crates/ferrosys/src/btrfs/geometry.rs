@@ -471,6 +471,21 @@ pub enum GeometryError {
         /// What it rests on and did not get.
         requires: &'static str,
     },
+    /// A feature every filesystem this crate writes carries was cleared.
+    ///
+    /// Each of these words names the form a record is written in, and this crate writes that
+    /// record in one form: a tree block's extent record is the one `skinny-metadata` names,
+    /// and every back-reference is the kind `mixed-backref` names. A superblock without the
+    /// word describes records of the other form, which is how a checker then reads the ones
+    /// that are there — so the word is part of what is written rather than a choice beside it.
+    #[error("every filesystem this crate writes carries {names} ({bits:#x})")]
+    #[non_exhaustive]
+    FeatureRequired {
+        /// The bits of [`REQUIRED_INCOMPAT`] the request cleared.
+        bits: u64,
+        /// The same bits, named.
+        names: String,
+    },
 }
 
 /// Every `incompat` bit this crate writes.
@@ -487,6 +502,18 @@ pub const WRITABLE_INCOMPAT: IncompatFlags = IncompatFlags::from_bits(
         | IncompatFlags::SKINNY_METADATA.bits()
         | IncompatFlags::NO_HOLES.bits()
         | IncompatFlags::METADATA_UUID.bits(),
+);
+
+/// The `incompat` bits every filesystem this crate writes carries, which a request cannot
+/// clear: [`GeometryError::FeatureRequired`].
+///
+/// Both name the form of the extent tree's records, and the writer has one form for each: a
+/// tree block is recorded by a key holding its level, which is what `skinny-metadata` says,
+/// and a back-reference is keyed the way `mixed-backref` says. Observed against the pinned
+/// checker: an image whose superblock clears `skinny-metadata` over those records is one it
+/// reports errors in.
+pub const REQUIRED_INCOMPAT: IncompatFlags = IncompatFlags::from_bits(
+    IncompatFlags::MIXED_BACKREF.bits() | IncompatFlags::SKINNY_METADATA.bits(),
 );
 
 /// Every `compat_ro` bit this crate writes.
@@ -695,8 +722,7 @@ pub fn plan_layout(request: &PlanRequest) -> Result<BtrfsLayout, GeometryError> 
     aligned.volume_bytes -= asked % u64::from(sector_size);
     let request = &aligned;
 
-    let incompat = validated_features(request, node_size)?;
-    let compat_ro = request.compat_ro_flags;
+    let (incompat, compat_ro) = validated_features(request, node_size)?;
 
     let minimum = minimum_volume_bytes(request.metadata_profile, request.data_profile);
     if request.volume_bytes < minimum {
@@ -789,17 +815,27 @@ const fn is_block_size(bytes: u32) -> bool {
 
 /// The feature words a filesystem will carry, with what the geometry implies folded in.
 ///
-/// Two things happen here that a caller cannot state. `BIG_METADATA` is set exactly where a
+/// Three things happen here that a caller cannot state. `BIG_METADATA` is set exactly where a
 /// tree block exceeds four kibibytes, so it follows from the node size rather than from a
 /// request. btrfs(5) states the bit against the page size; four kibibytes is where the pinned
 /// baseline sets it on a host of 4 KiB pages (observed), and a rule that does not depend on the
 /// host — a word written per request would be wrong
 /// on the one node size where the bit does not belong and right by transcription everywhere
-/// else. And a feature whose prerequisites were not asked for is refused rather than dropped.
+/// else. `FREE_SPACE_TREE_VALID` says the free-space tree that is there describes the
+/// filesystem, so it is carried exactly where the tree is, whichever way the request has it:
+/// the format's tooling takes one word for the pair, and the pinned baseline writes neither
+/// bit where that word is cleared (observed). And a feature whose prerequisites were not asked
+/// for is refused rather than dropped.
+///
+/// Two words are refused here whatever else the request holds, because what each rests on is
+/// stated by a format's options and a planning request has no field for it: `metadata-uuid`
+/// follows from a metadata UUID that differs from the filesystem's, and `default-subvol` from
+/// a default subvolume other than the top-level one. A format sets each from that, and takes
+/// the word out of the request it plans from where the options keep it.
 fn validated_features(
     request: &PlanRequest,
     node_size: u32,
-) -> Result<IncompatFlags, GeometryError> {
+) -> Result<(IncompatFlags, CompatRoFlags), GeometryError> {
     let unsupported = request.incompat_flags.without(WRITABLE_INCOMPAT);
     if !unsupported.is_empty() {
         let mut names = String::new();
@@ -817,6 +853,21 @@ fn validated_features(
             bits: unsupported_ro.bits(),
             names,
         });
+    }
+
+    let cleared = REQUIRED_INCOMPAT.without(request.incompat_flags);
+    if !cleared.is_empty() {
+        let mut names = String::new();
+        cleared.describe(&mut names);
+        return Err(GeometryError::FeatureRequired {
+            bits: cleared.bits(),
+            names,
+        });
+    }
+    for (flag, feature, requires) in FOLLOWS_FROM_OPTIONS {
+        if request.incompat_flags.contains(flag) {
+            return Err(GeometryError::FeatureIncoherent { feature, requires });
+        }
     }
 
     if request
@@ -840,6 +891,21 @@ fn validated_features(
         }
     }
 
+    // The tree and the bit that says the tree is to be believed travel together, so the bit is
+    // set from whether the tree is written rather than from the request: the tree this crate
+    // writes describes the filesystem it is written into, and a bit left over a tree that was
+    // cleared would vouch for a tree that is not there.
+    let compat_ro = if request
+        .compat_ro_flags
+        .contains(CompatRoFlags::FREE_SPACE_TREE)
+    {
+        request.compat_ro_flags | CompatRoFlags::FREE_SPACE_TREE_VALID
+    } else {
+        request
+            .compat_ro_flags
+            .without(CompatRoFlags::FREE_SPACE_TREE_VALID)
+    };
+
     // The wide-block bit is what a node size larger than four kibibytes *means* here, so it is
     // set from the geometry rather than from
     // the request. A caller that asked for it at the one node size where it does not belong
@@ -854,8 +920,24 @@ fn validated_features(
             requires: "a node larger than four kibibytes",
         });
     }
-    Ok(incompat)
+    Ok((incompat, compat_ro))
 }
+
+/// The `incompat` words a format sets from its options, each with what it rests on.
+///
+/// A planning request carrying one is refused; see [`validated_features`].
+pub(super) const FOLLOWS_FROM_OPTIONS: [(IncompatFlags, &str, &str); 2] = [
+    (
+        IncompatFlags::METADATA_UUID,
+        "metadata-uuid",
+        "a metadata UUID that differs from the filesystem's",
+    ),
+    (
+        IncompatFlags::DEFAULT_SUBVOL,
+        "default-subvol",
+        "a default subvolume other than the top-level one",
+    ),
+];
 
 /// The fewest bytes a volume can be and still hold these profiles' chunks.
 ///
@@ -1698,6 +1780,90 @@ mod tests {
                 requires: "no-holes",
             })
         );
+    }
+
+    #[test]
+    fn a_request_clearing_a_word_its_records_are_written_in_is_refused() {
+        // The writer records a tree block in the form `skinny-metadata` names and a
+        // back-reference in the form `mixed-backref` names, so a superblock clearing either
+        // describes records the trees do not hold. Observed: the pinned checker reports
+        // errors in an image written under a word without `skinny-metadata`.
+        for (word, bits, names) in [
+            (
+                DEFAULT_INCOMPAT.without(IncompatFlags::SKINNY_METADATA),
+                IncompatFlags::SKINNY_METADATA.bits(),
+                "skinny-metadata",
+            ),
+            (
+                DEFAULT_INCOMPAT.without(IncompatFlags::MIXED_BACKREF),
+                IncompatFlags::MIXED_BACKREF.bits(),
+                "mixed-backref",
+            ),
+            (
+                IncompatFlags::NONE,
+                REQUIRED_INCOMPAT.bits(),
+                "mixed-backref, skinny-metadata",
+            ),
+        ] {
+            assert_eq!(
+                plan_layout(&PlanRequest::new(GIB).features(word, CompatRoFlags::NONE)),
+                Err(GeometryError::FeatureRequired {
+                    bits,
+                    names: names.to_string(),
+                }),
+                "{word:?}"
+            );
+        }
+        // The two alone are a filesystem: every other word is one a request may clear.
+        let layout = plan_layout(
+            &PlanRequest::new(GIB)
+                .node_size(NodeSize::Bytes(4096))
+                .features(REQUIRED_INCOMPAT, CompatRoFlags::NONE),
+        )
+        .expect("the required words alone");
+        assert_eq!(layout.incompat_flags, REQUIRED_INCOMPAT);
+        assert!(layout.compat_ro_flags.is_empty());
+    }
+
+    #[test]
+    fn the_bit_saying_the_free_space_tree_holds_is_carried_exactly_where_the_tree_is() {
+        // Clearing the tree takes the bit with it: the default word carries both, and the
+        // format's tooling has one word for the pair.
+        let cleared = DEFAULT_COMPAT_RO
+            .without(CompatRoFlags::BLOCK_GROUP_TREE)
+            .without(CompatRoFlags::FREE_SPACE_TREE);
+        assert!(cleared.contains(CompatRoFlags::FREE_SPACE_TREE_VALID));
+        let layout = plan_layout(&PlanRequest::new(GIB).features(DEFAULT_INCOMPAT, cleared))
+            .expect("a filesystem that tracks free space elsewhere");
+        assert!(
+            layout.compat_ro_flags.is_empty(),
+            "{:?}",
+            layout.compat_ro_flags
+        );
+
+        // And the tree named alone carries it: the tree written here describes the filesystem
+        // it is written into, which is what the bit says.
+        let alone = CompatRoFlags::FREE_SPACE_TREE;
+        let layout = plan_layout(&PlanRequest::new(GIB).features(DEFAULT_INCOMPAT, alone))
+            .expect("the tree named by its one word");
+        assert_eq!(
+            layout.compat_ro_flags,
+            CompatRoFlags::FREE_SPACE_TREE | CompatRoFlags::FREE_SPACE_TREE_VALID
+        );
+    }
+
+    #[test]
+    fn a_word_a_format_sets_from_its_options_is_refused_in_a_request() {
+        // What each rests on is stated by a format's options, and a request has no field for
+        // it. Carried into a layout, either would reach a superblock with nothing behind it.
+        for (flag, feature, requires) in FOLLOWS_FROM_OPTIONS {
+            assert_eq!(
+                plan_layout(
+                    &PlanRequest::new(GIB).features(DEFAULT_INCOMPAT | flag, DEFAULT_COMPAT_RO)
+                ),
+                Err(GeometryError::FeatureIncoherent { feature, requires })
+            );
+        }
     }
 
     #[test]

@@ -5316,6 +5316,44 @@ fn a_feature_named_on_the_command_line_reaches_the_filesystem_and_is_read_back_b
     );
 }
 
+/// A feature list that leaves a filesystem its own superblock would misdescribe is refused by
+/// name, and the destination is not created.
+///
+/// Three shapes of one rule: a word naming the form every record is written in may not be
+/// cleared, a word an option sets may not be named without the option, and both are answered
+/// before anything is written.
+#[test]
+fn a_feature_list_the_writer_has_no_records_for_is_refused_before_the_destination_exists() {
+    let dir = scratch();
+    for (list, says) in [
+        ("^skinny-metadata", "carries skinny-metadata"),
+        ("^mixed-backref", "carries mixed-backref"),
+        ("none", "carries mixed-backref, skinny-metadata"),
+        ("metadata-uuid", "a metadata UUID that differs"),
+        ("default-subvol", "a default subvolume other than"),
+    ] {
+        let image = at(&dir, "refused-word.img");
+        let out = run(&[
+            "format",
+            "--size",
+            BTRFS_WRITTEN_BYTES,
+            "-t",
+            "btrfs",
+            "--fsid",
+            FSID,
+            "-O",
+            list,
+            "--time",
+            TIME,
+            image.to_str().expect("a text path"),
+        ]);
+        assert_eq!(code(&out), OPERATIONAL, "-O {list}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains(says), "-O {list}: {err}");
+        assert!(!image.exists(), "-O {list} left a destination behind");
+    }
+}
+
 #[test]
 fn subvolumes_are_written_where_the_command_line_put_them_and_the_checker_takes_them() {
     if !available("mkfs.btrfs") {

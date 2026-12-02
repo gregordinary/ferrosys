@@ -1128,7 +1128,12 @@ geometry (btrfs):
                        older than 6.1 can mount. A feature this tool does not write is
                        refused by name, and so is one whose prerequisites were not asked
                        for — block-group-tree rests on free-space-tree and no-holes, so
-                       clearing either of those means clearing it in the same list
+                       clearing either of those means clearing it in the same list.
+                       mixed-backref and skinny-metadata name the form every record here
+                       is written in, so a list that leaves either cleared is refused.
+                       metadata-uuid and default-subvol are set by --metadata-uuid and
+                       --default-subvol, and free-space-tree-valid goes with
+                       free-space-tree
 
 determinism (ext):
   --fixed-time SECS    force every inode's times to this value, whatever the source says

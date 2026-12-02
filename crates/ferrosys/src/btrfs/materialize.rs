@@ -60,8 +60,9 @@ use crate::source::{CONTENT_WINDOW, Source};
 use super::MappedChunk;
 use super::btree::levels_above;
 use super::geometry::{
-    BtrfsLayout, GeometryError, MAX_CSUM_RECORD, MIRROR_WINDOW, PlanRequest, Pool, RESERVED_HEAD,
-    ReservationExceeded, STRIPE_LEN, Slack, block_sizes, mirror_windows, plan_layout,
+    BtrfsLayout, FOLLOWS_FROM_OPTIONS, GeometryError, MAX_CSUM_RECORD, MIRROR_WINDOW, PlanRequest,
+    Pool, RESERVED_HEAD, ReservationExceeded, STRIPE_LEN, Slack, block_sizes, mirror_windows,
+    plan_layout,
 };
 use super::model::{
     BtrfsModel, DirEntry, EntryTarget, MAX_EXTENT_BYTES, ModelError, ModelObject, ModelSubvolume,
@@ -498,6 +499,20 @@ pub enum FormatError {
         /// The most one leaf of this filesystem holds.
         capacity: usize,
     },
+    /// An object has more names in one directory than one record holds, and the filesystem
+    /// was asked for with `extref` cleared.
+    ///
+    /// The names past the first record are stored in the extended form, which is the form that
+    /// feature word names. Asking for `extref` is what holds such a tree.
+    #[error(
+        "an object has {names} names in one directory, more than one record holds; the extref \
+         feature holds the rest"
+    )]
+    #[non_exhaustive]
+    LinksNeedExtref {
+        /// How many names the object has in that directory.
+        names: usize,
+    },
     /// The layout did not settle.
     ///
     /// Unreachable on a filesystem this crate plans, and typed rather than silent for the same
@@ -884,7 +899,63 @@ fn modelled(
     )?;
     request.content = model.content;
     joined_records_fit(&model, node_size)?;
+
+    // The two words a format sets from its options. A request naming one is held to what the
+    // word rests on, and the word then leaves the request: the superblock takes it from the
+    // options, which is the one place it is decided.
+    let rests_on = [
+        options.distinct_metadata_uuid().is_some(),
+        model.default_subvolume != objectid::FS_TREE,
+    ];
+    for ((flag, feature, requires), holds) in FOLLOWS_FROM_OPTIONS.into_iter().zip(rests_on) {
+        if request.incompat_flags.contains(flag) {
+            if !holds {
+                return Err(GeometryError::FeatureIncoherent { feature, requires }.into());
+            }
+            request.incompat_flags = request.incompat_flags.without(flag);
+        }
+    }
+    // An object with more names in one directory than one record holds keeps the rest in the
+    // extended form, which is what `extref` tells a reader it will meet.
+    if !request
+        .incompat_flags
+        .contains(IncompatFlags::EXTENDED_IREF)
+        && let Some(names) = model
+            .subvolumes
+            .iter()
+            .flat_map(|subvolume| &subvolume.objects)
+            .find_map(|object| names_past_one_record(object, node_size))
+    {
+        return Err(FormatError::LinksNeedExtref { names });
+    }
     Ok((request, model))
+}
+
+/// How many names `object` has in one directory, where they outgrow the one record that
+/// holds an object's names there, or [`None`] where every directory's fit.
+///
+/// The count [`name_records`] spills from: a record takes names until the next would pass a
+/// leaf's capacity.
+fn names_past_one_record(object: &ModelObject, node_size: u32) -> Option<usize> {
+    let capacity = record_capacity(node_size);
+    let mut per_parent: Vec<(u64, usize, usize)> = Vec::new();
+    for name in &object.names {
+        let bytes = InodeRef::SIZE + name.name.len();
+        match per_parent
+            .iter_mut()
+            .find(|(parent, ..)| *parent == name.parent)
+        {
+            Some((_, total, count)) => {
+                *total += bytes;
+                *count += 1;
+            }
+            None => per_parent.push((name.parent, bytes, 1)),
+        }
+    }
+    per_parent
+        .into_iter()
+        .find(|&(_, total, _)| total > capacity)
+        .map(|(_, _, count)| count)
 }
 
 /// The most bytes one record holds: a leaf, less its header and the one item that describes
@@ -3277,6 +3348,147 @@ mod tests {
         // reads back as something: the two are the same on disk and the reader says so.
         let plain = image_of(GIB, PlanRequest::new(0));
         assert_eq!(opened(&plain).superblock().label_bytes(), b"");
+    }
+
+    #[test]
+    fn a_word_that_follows_from_an_option_is_held_to_the_option() {
+        // `metadata-uuid` over one id is a superblock saying its trees carry an id it then
+        // records as zeros: the pinned checker finds no filesystem there, and neither does
+        // this crate's reader. So the word is accepted where the option it rests on is given
+        // and refused where it is not, and what reaches the superblock is the option's answer
+        // either way.
+        const METADATA: [u8; 16] = [0x77; 16];
+        let named = DEFAULT_INCOMPAT | IncompatFlags::METADATA_UUID;
+        let alone = format(
+            TreeBuilder::new(),
+            GIB,
+            options().features(named, DEFAULT_COMPAT_RO),
+        )
+        .map(|_| ())
+        .expect_err("the word without a second id");
+        assert!(
+            matches!(
+                alone,
+                FormatError::Geometry(GeometryError::FeatureIncoherent {
+                    feature: "metadata-uuid",
+                    ..
+                })
+            ),
+            "{alone:?}"
+        );
+        let both = format(
+            TreeBuilder::new(),
+            GIB,
+            options()
+                .features(named, DEFAULT_COMPAT_RO)
+                .metadata_uuid(Some(METADATA)),
+        )
+        .expect("the word and what it rests on");
+        let unnamed = format(
+            TreeBuilder::new(),
+            GIB,
+            options().metadata_uuid(Some(METADATA)),
+        )
+        .expect("the option alone");
+        assert_eq!(both.as_bytes(), unnamed.as_bytes(), "one filesystem");
+        let mut reader = read(&both);
+        assert!(reader.scan().is_clean(), "{:?}", reader.scan().anomalies());
+
+        // The same for the default subvolume: the word over the top-level tree is a mount
+        // told to look for a default nothing records.
+        let named = DEFAULT_INCOMPAT | IncompatFlags::DEFAULT_SUBVOL;
+        let alone = format(
+            TreeBuilder::new(),
+            GIB,
+            options().features(named, DEFAULT_COMPAT_RO),
+        )
+        .map(|_| ())
+        .expect_err("the word without a default subvolume");
+        assert!(
+            matches!(
+                alone,
+                FormatError::Geometry(GeometryError::FeatureIncoherent {
+                    feature: "default-subvol",
+                    ..
+                })
+            ),
+            "{alone:?}"
+        );
+        let source = TreeBuilder::new().directory(b"/@".to_vec(), Metadata::new(0o755, TIME));
+        let both = format(
+            source,
+            GIB,
+            options()
+                .features(named, DEFAULT_COMPAT_RO)
+                .subvolume(SubvolumeRequest::new(b"/@".to_vec(), [0x55; 16]))
+                .default_subvolume(b"/@".to_vec()),
+        )
+        .expect("the word and what it rests on");
+        assert!(
+            opened(&both)
+                .superblock()
+                .incompat_flags
+                .contains(IncompatFlags::DEFAULT_SUBVOL)
+        );
+    }
+
+    #[test]
+    fn names_past_one_record_are_refused_where_the_extended_form_was_cleared() {
+        // The extended form is what `extref` tells a reader it will meet, so a tree that needs
+        // it under a word without the bit is refused when planned, and a tree whose names fit
+        // is the same filesystem either way but for the word.
+        let meta = Metadata::new(0o644, TIME);
+        let long = "n".repeat(200);
+        let linked = |count: usize| {
+            let mut source = TreeBuilder::new().file(b"/target".to_vec(), b"x", meta);
+            for n in 0..count {
+                source = source.hardlink(
+                    format!("/{long}{n:04}").into_bytes(),
+                    b"/target".to_vec(),
+                    meta,
+                );
+            }
+            source
+        };
+        let cleared = || {
+            options()
+                .plan(PlanRequest::new(0).node_size(NodeSize::Bytes(4096)))
+                .features(
+                    DEFAULT_INCOMPAT.without(IncompatFlags::EXTENDED_IREF),
+                    DEFAULT_COMPAT_RO,
+                )
+        };
+        let err = FormatPlan::new(linked(40), GIB, cleared())
+            .map(|_| ())
+            .expect_err("forty-one names of two hundred bytes outgrow a four-kibibyte leaf");
+        assert!(
+            matches!(err, FormatError::LinksNeedExtref { names: 41 }),
+            "{err:?}"
+        );
+
+        let image = format(linked(4), GIB, cleared()).expect("five names fit one record");
+        let mut volume = opened(&image);
+        assert!(
+            !volume
+                .superblock()
+                .incompat_flags
+                .contains(IncompatFlags::EXTENDED_IREF)
+        );
+        let root = volume
+            .tree_roots()
+            .expect("the root tree")
+            .into_iter()
+            .find(|root| root.objectid == objectid::FS_TREE)
+            .expect("the filesystem tree");
+        let mut extended = 0;
+        volume
+            .tree(root)
+            .for_each_item(|key, _| {
+                extended += usize::from(key.kind == ItemType::INODE_EXTREF);
+                true
+            })
+            .expect("a walk of the filesystem tree");
+        assert_eq!(extended, 0);
     }
 
     #[test]
