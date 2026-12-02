@@ -193,8 +193,6 @@ The guide and the API reference go to GitHub Pages together:
 
 ## License
 
-<!-- prose-lint: off -- Rule 29 exempts legal boilerplate. -->
-
 Licensed under either of
 
 - Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
@@ -213,8 +211,8 @@ their own, and the library reaches each through the features that use it:
   ([LICENSE](crates/ferrosys-lzfse/LICENSE)).
 
 The library's default build compiles this project's code under MIT OR Apache-2.0 alone. The
-LZBITMAP decoder reads the layout libzbitmap decodes, and the
-binary carries all three; [THIRD-PARTY-NOTICES](THIRD-PARTY-NOTICES) holds the notices.
+LZBITMAP decoder reads the layout libzbitmap decodes, and the binary carries all three. The
+notices are in [THIRD-PARTY-NOTICES](THIRD-PARTY-NOTICES).
 
 ### Contribution
 

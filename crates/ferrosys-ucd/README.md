@@ -24,7 +24,5 @@ builds on Rust 1.88 or newer.
 
 ## License
 
-<!-- prose-lint: off -- Rule 29 exempts legal boilerplate. -->
-
 The tables are data from the Unicode Character Database, distributed under the Unicode
 License v3. [LICENSE-UNICODE](LICENSE-UNICODE) carries its copyright and permission notice.

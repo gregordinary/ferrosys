@@ -456,8 +456,6 @@ The [guide](https://gregordinary.github.io/ferrosys/) is a narrative introductio
 
 ## License
 
-<!-- prose-lint: off -- Rule 29 exempts legal boilerplate. -->
-
 Licensed under either of Apache License, Version 2.0 or the MIT license, at your option.
 The LZBITMAP decoder reads the layout libzbitmap decodes, and carries libzbitmap's notice in
 attribution in `THIRD-PARTY-NOTICES`.

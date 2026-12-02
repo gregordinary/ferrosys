@@ -20,7 +20,7 @@ jobs:
   check:
     name: fmt / clippy / test / doc
     runs-on: ${{ github.server_url == 'https://github.com' && 'ubuntu-24.04' || 'ubuntu-latest' }}
-    # Warnings are errors here (style guide: fmt/clippy/rustdoc clean). Scoped to
+    # Warnings are errors here, so fmt, clippy and rustdoc all run clean. Scoped to
     # this job so the MSRV build check is not failed by version-specific lints.
     env:
       RUSTFLAGS: "-D warnings"

@@ -135,12 +135,10 @@ every subcommand and option.
 
 ## License
 
-<!-- prose-lint: off -- Rule 29 exempts legal boilerplate. -->
-
 Licensed under either of Apache License, Version 2.0 or the MIT license, at your option.
 The binary carries every family and every decoder, and with them two crates under licenses
-of their own: `ferrosys-ucd`, whose Unicode tables are data from the Unicode Character
-Database, distributed under the Unicode License v3 (`LICENSE-UNICODE`), and
+of their own. One is `ferrosys-ucd`, whose Unicode tables are data from the Unicode Character
+Database, distributed under the Unicode License v3 (`LICENSE-UNICODE`). The other is
 `ferrosys-lzfse`, whose LZVN and LZFSE decoders are derived from Apple's lzfse project,
 distributed under the BSD-3-Clause license. The LZBITMAP decoder reads the layout libzbitmap
 decodes. The notices for both are in `THIRD-PARTY-NOTICES`.

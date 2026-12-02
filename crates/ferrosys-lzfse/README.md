@@ -20,8 +20,6 @@ The crate builds on Rust 1.88 or newer.
 
 ## License
 
-<!-- prose-lint: off -- Rule 29 exempts legal boilerplate. -->
-
 The decoders are derived from the ones in Apple's lzfse project, and are distributed under
 its BSD-3-Clause license. [LICENSE](LICENSE) carries the license text and its copyright
 notices.
