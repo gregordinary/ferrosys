@@ -35,6 +35,11 @@ pub fn report(
     args: &InspectArgs,
     dialect: Dialect,
 ) -> Result<Report, Error> {
+    super::refuse_data(
+        args,
+        "exfat",
+        "an exFAT volume checksums its boot region and its up-case table, and records none for a file",
+    )?;
     super::refuse_groups(
         args,
         "exfat",

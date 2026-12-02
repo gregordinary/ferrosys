@@ -5316,6 +5316,193 @@ fn a_feature_named_on_the_command_line_reaches_the_filesystem_and_is_read_back_b
     );
 }
 
+/// A btrfs image of [`btrfs_source`], written by this tool.
+fn btrfs_written(dir: &tempfile::TempDir, name: &str) -> PathBuf {
+    let source = btrfs_source(dir);
+    let image = at(dir, name);
+    let out = run(&[
+        "format",
+        "--size",
+        BTRFS_WRITTEN_BYTES,
+        "-t",
+        "btrfs",
+        "--fsid",
+        FSID,
+        "--time",
+        TIME,
+        "--owner",
+        "0:0",
+        "--from-dir",
+        source.to_str().expect("a text path"),
+        image.to_str().expect("a text path"),
+    ]);
+    assert_eq!(code(&out), OK, "{}", String::from_utf8_lossy(&out.stderr));
+    image
+}
+
+/// Rewrite `len` bytes of `image` at `offset` through `edit`.
+fn amend_image(image: &Path, offset: u64, len: usize, edit: impl FnOnce(&mut [u8])) {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+
+    let mut file = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(image)
+        .expect("open the image");
+    let mut bytes = vec![0u8; len];
+    file.seek(SeekFrom::Start(offset)).expect("seek");
+    file.read_exact(&mut bytes).expect("read");
+    edit(&mut bytes);
+    file.seek(SeekFrom::Start(offset)).expect("seek");
+    file.write_all(&bytes).expect("write");
+}
+
+/// Where the second copy of a btrfs superblock sits.
+const BTRFS_SECOND_SUPERBLOCK: u64 = 64 << 20;
+
+/// A file whose bytes changed under sound metadata is found wherever its bytes are read, and
+/// by nothing that reads metadata alone.
+///
+/// The filesystem records a checksum for every sector of file data, and reading a file holds
+/// each sector to it: an extraction stops at the altered one, `inspect --data` reports the
+/// file, and a plain `inspect`, which reads no file data, says nothing is wrong and says so
+/// honestly. A read that fell back to lenient writes the bytes as the volume holds them and
+/// names each sector it has no assurance of.
+#[test]
+fn a_btrfs_file_whose_bytes_changed_is_found_by_every_read_of_them() {
+    let dir = scratch();
+    let image = btrfs_written(&dir, "altered.img");
+    let path = image.to_str().expect("a text path");
+
+    // The large file's own bytes, each a function of its position, found by searching for
+    // them: the damage lands inside the file without translating an address.
+    let bytes = std::fs::read(&image).expect("read the image");
+    let marker: Vec<u8> = (0..64u32).map(|at| (at % 251) as u8).collect();
+    let found = bytes
+        .windows(marker.len())
+        .position(|window| window == marker.as_slice())
+        .expect("the large file's bytes are in the image");
+    drop(bytes);
+    amend_image(&image, found as u64 + 10, 1, |byte| byte[0] ^= 0xff);
+
+    let report = String::from_utf8_lossy(&ok(&["inspect", path])).into_owned();
+    assert!(report.contains("no findings"), "{report}");
+
+    let out = run(&["inspect", "--data", path]);
+    assert_eq!(code(&out), IMAGE_BAD);
+    let report = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        report.contains("does not match the checksum recorded for it"),
+        "{report}"
+    );
+
+    for mode in [
+        &["--cat", "/people/user/blob.bin"][..],
+        &["--to-tar", "-"][..],
+    ] {
+        let mut args = vec!["extract", path];
+        args.extend_from_slice(mode);
+        let out = run(&args);
+        assert_eq!(code(&out), IMAGE_BAD, "{mode:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("does not match the checksum recorded for it"),
+            "{mode:?}: {err}"
+        );
+    }
+    // Every other file still reads: the refusal is the one sector's.
+    assert_eq!(
+        ok(&["extract", path, "--cat", "/system/etc/hostname"]),
+        b"ferrosys\n"
+    );
+
+    // With a copy of the superblock gone as well, a strict open refuses the filesystem and
+    // the read falls back to a lenient one. That read writes the file out as the volume holds
+    // it, and says which bytes of it nothing vouches for.
+    amend_image(&image, BTRFS_SECOND_SUPERBLOCK, 4096, |copy| copy.fill(0));
+    let archive = at(&dir, "altered.tar");
+    let out = run(&[
+        "extract",
+        path,
+        "--to-tar",
+        archive.to_str().expect("a text path"),
+    ]);
+    assert_eq!(code(&out), OK, "{}", String::from_utf8_lossy(&out.stderr));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("leniently"), "{err}");
+    assert!(
+        err.contains("does not match the checksum recorded for it; it was written out"),
+        "{err}"
+    );
+    let out = run(&["extract", "--strict", path, "--to-tar", "-"]);
+    assert_ne!(code(&out), OK, "a strict read refuses the filesystem");
+    assert!(out.stdout.is_empty(), "and writes nothing");
+}
+
+/// `--data` is the scan of a family that checksums file data, and a family that records none
+/// refuses it by name.
+#[test]
+fn the_data_scan_is_refused_for_a_family_that_records_no_checksum_of_file_data() {
+    let dir = scratch();
+    let image = at(&dir, "ext.img");
+    assert_eq!(code(&format(&image, "16M", None)), OK);
+    let out = run(&["inspect", "--data", image.to_str().expect("a text path")]);
+    assert_ne!(code(&out), OK);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("--data does not apply to an ext filesystem"),
+        "{err}"
+    );
+}
+
+/// A btrfs left holding a log tree is read with a notice and refused by a strict read.
+///
+/// The log tree holds the filesystem's last writes and this tool reads the transaction
+/// committed before them. So an extraction says so on every run, `--strict` refuses to write
+/// output that is short of what a mount would show, and `inspect` reports it below the grade
+/// that makes a filesystem bad by default.
+#[test]
+fn a_btrfs_holding_a_log_tree_is_read_with_a_notice_and_refused_strictly() {
+    use ferrosys::btrfs::ondisk::{ChecksumType, SuperBlock};
+
+    let dir = scratch();
+    let image = btrfs_written(&dir, "logged.img");
+    let path = image.to_str().expect("a text path");
+    for at in [64 << 10, BTRFS_SECOND_SUPERBLOCK] {
+        amend_image(&image, at, 4096, |copy| {
+            let mut superblock = SuperBlock::read_from(copy).expect("a superblock");
+            // Any address will do: nothing here reads the log, which is the point.
+            superblock.log_root = superblock.root;
+            superblock.write_to(copy);
+            ChecksumType::Crc32c.seal(copy);
+        });
+    }
+
+    let report = String::from_utf8_lossy(&ok(&["inspect", path])).into_owned();
+    assert!(report.contains("not cleanly unmounted"), "{report}");
+    assert!(report.contains("conformance"), "{report}");
+    let out = run(&["inspect", "--fail-on", "conformance", path]);
+    assert_eq!(code(&out), IMAGE_BAD);
+
+    let archive = at(&dir, "logged.tar");
+    let out = run(&[
+        "extract",
+        path,
+        "--to-tar",
+        archive.to_str().expect("a text path"),
+    ]);
+    assert_eq!(code(&out), OK, "{}", String::from_utf8_lossy(&out.stderr));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("leniently"), "{err}");
+    assert!(err.contains("log tree"), "{err}");
+
+    let out = run(&["extract", "--strict", path, "--to-tar", "-"]);
+    assert_ne!(code(&out), OK);
+    assert!(out.stdout.is_empty(), "a strict read writes nothing");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("log tree"), "{err}");
+}
+
 /// A feature list that leaves a filesystem its own superblock would misdescribe is refused by
 /// name, and the destination is not created.
 ///

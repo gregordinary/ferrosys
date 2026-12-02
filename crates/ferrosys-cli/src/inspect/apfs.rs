@@ -29,6 +29,11 @@ pub fn report(
     args: &InspectArgs,
     dialect: Dialect,
 ) -> Result<Report, Error> {
+    super::refuse_data(
+        args,
+        "apfs",
+        "an APFS container checksums its metadata blocks, and records none for a file",
+    )?;
     super::refuse_groups(
         args,
         "apfs",

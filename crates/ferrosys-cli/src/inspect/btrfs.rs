@@ -44,11 +44,14 @@ pub fn report(
          chunk tree that maps a logical address space onto the device",
     )?;
 
-    // A scan reads every tree in the filesystem and verifies every metadata block it reaches.
-    // It does not read file data: the checksums covering that are per sector over the whole
-    // volume, which is a different order of cost and a different question.
+    // A scan reads every tree in the filesystem, verifies every metadata block it reaches and
+    // holds the files and directories the trees describe to each other. It reads file data
+    // where `--data` asks: the checksums covering that are per sector over the whole volume,
+    // which is a different order of cost, so it is the caller's to ask for.
     let findings = if args.quick {
         None
+    } else if args.data {
+        Some(reader.scan_with_data().to_report())
     } else {
         Some(reader.scan().to_report())
     };

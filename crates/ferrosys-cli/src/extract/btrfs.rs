@@ -25,6 +25,45 @@ use crate::{Error, from_btrfs_read};
 /// The btrfs family, as the extraction's per-family questions reach it.
 pub struct Family;
 
+/// How many sectors a run names one by one before it counts the rest.
+const NAMED_SECTORS: usize = 16;
+
+/// Say, on the standard error, which file data this run wrote out without the filesystem's
+/// checksums vouching for it.
+///
+/// A strict read stops at such a sector, so this says nothing after one. A lenient read
+/// writes the bytes as the volume holds them, which may be all that is left of a file, and
+/// what it wrote is then output that looks whole and may not be: each sector is named, by the
+/// file's inode within its subvolume and the logical address `inspect` reports it at.
+pub fn note_unverified(reader: &Reader<File>) {
+    let tool = crate::args::TOOL;
+    let mut sectors = 0usize;
+    for sector in reader.unverified_data() {
+        sectors += 1;
+        if sectors > NAMED_SECTORS {
+            continue;
+        }
+        let what = if sector.mismatch {
+            "does not match the checksum recorded for it"
+        } else {
+            "has no checksum recorded for it"
+        };
+        noteln!(
+            "{tool}: inode {} of subvolume {}: the data at logical {} {what}; it was written \
+             out as the volume holds it",
+            sector.inode,
+            sector.tree,
+            sector.logical
+        );
+    }
+    if sectors > NAMED_SECTORS {
+        noteln!(
+            "{tool}: and {} more sectors of file data the checksums do not vouch for",
+            sectors - NAMED_SECTORS
+        );
+    }
+}
+
 impl Describe<Reader<File>> for Family {
     fn one(
         &self,

@@ -302,13 +302,15 @@ this tool does not write is refused by name, and so is one whose prerequisites w
 asked for. `block-group-tree` rests on `free-space-tree` and `no-holes`, so clearing either
 of those means clearing it in the same list.
 
-Five btrfs words follow from something else. `mixed-backref` and `skinny-metadata` name the
-form every record is written in, so a list that leaves either cleared is refused, and a list
-that begins with `none` names both. `metadata-uuid` is set by `--metadata-uuid` and
-`default-subvol` by `--default-subvol`, and naming either word without its option is refused.
-`free-space-tree-valid` is carried wherever `free-space-tree` is. `extref` may be cleared for
-a tree whose files each have few enough names in one directory to fit one record, and a tree
-that needs the extended record is refused.
+Five btrfs words follow from something else. Every record is written in the form
+`mixed-backref` and `skinny-metadata` name, so a list that leaves either cleared is refused.
+A list that begins with `none` therefore names both. The option `--metadata-uuid` sets
+`metadata-uuid` and `--default-subvol` sets `default-subvol`. Either word named without its
+option is refused. The word `free-space-tree-valid` is carried wherever `free-space-tree` is.
+
+Clearing `extref` suits a tree whose files each have few names in one directory. The names
+of one file in one directory go in one record, and `extref` is the record that holds the
+ones past it. A tree that needs that record is refused under a list that clears the word.
 
 ### ext geometry and defaults
 
@@ -863,6 +865,12 @@ every family. A scan gives one cosmetic finding, and its words are the same for 
 The record is the format working rather than failing. A strict read of a card pulled out of
 a reader therefore succeeds, and `--fail-on conformance` passes it.
 
+A btrfs says the same words at one grade higher, as a conformance finding. Its record is a
+log tree, which holds the writes made durable since the last committed transaction. This
+tool reads the committed trees and leaves the log unread. What it reads is therefore sound
+and short of the filesystem's last writes. So `extract` reads such a filesystem leniently
+and says so, `extract --strict` refuses it, and `--fail-on conformance` fails it.
+
 Each body also says how the filesystem was left. FAT and exFAT print a `Volume state` line,
 btrfs a `Filesystem state` line, and APFS a `Container state` line. All four use the same
 words: `clean`, `not cleanly unmounted`, and a recorded medium failure where a FAT or exFAT
@@ -1065,6 +1073,12 @@ has one flat cluster heap, and a btrfs is divided by a chunk tree instead. Askin
 there is a question with no answer, and is told so. A report that quietly omitted the
 section would read as a volume with no groups in it, which is a different claim.
 
+`--data` widens the scan of a btrfs to file data. A scan reads metadata, so a file whose
+bytes changed under sound metadata passes it. With `--data` every file is read as well. Each
+sector is held to the checksum the filesystem recorded for it, and each compressed extent is
+expanded. That reads the whole volume, which is why it is asked for. The other families
+record no checksum of file data, and refuse the option.
+
 The whole image is scanned by default: every group descriptor, bitmap, inode, extent
 tree, and directory block, with each metadata checksum recomputed. That is what makes a
 bad image *bad* (exit 4) rather than merely described. `--quick` reports the superblock
@@ -1204,9 +1218,14 @@ reaches what it names.
 A btrfs also stores a file's bytes compressed where a mount was told to. Every distribution
 that defaults to this filesystem tells it to for at least some of the tree.
 This binary carries the three decoders the format defines, which are DEFLATE, LZO1X, and
-Zstandard. A file stored that way comes out as the file rather than as a refusal. The
-checksums are checked either way. They cover the bytes the filesystem stored, so `inspect`
-verifies a compressed extent without expanding it.
+Zstandard. A file stored that way comes out as the file rather than as a refusal.
+
+A btrfs records a checksum for every sector of file data, and reading a file holds each
+sector to it. The checksums cover the bytes the filesystem stored, so a compressed extent is
+held to them before it is expanded. An extraction therefore stops at a sector whose bytes
+have changed, naming its address, where the metadata around it is sound. A read that fell
+back to a lenient one writes such a sector as the volume holds it. It then names the sector
+on the standard error.
 
 An APFS container is read one volume at a time, since each volume is a filesystem of its own
 and none is inside another. `--volume` names it by name, by the identifier a report prints,

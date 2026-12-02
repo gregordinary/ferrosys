@@ -211,6 +211,27 @@ fn refuse_groups(
     Ok(())
 }
 
+/// Refuse `--data` for a family whose format records no checksum of file data.
+///
+/// The option asks the scan to hold every file's bytes to the checksums the filesystem
+/// recorded for them. A family that records none has nothing to hold them to, and a scan
+/// that accepted the option and read nothing would report file data it never checked as
+/// sound. `reason` says what the family does checksum.
+fn refuse_data(
+    args: &InspectArgs,
+    family: &'static str,
+    reason: &'static str,
+) -> Result<(), Error> {
+    if args.data {
+        return Err(Error::NotForFamily {
+            option: "--data",
+            family,
+            reason,
+        });
+    }
+    Ok(())
+}
+
 /// The envelope a person reads: the head, then the family's own description, then the
 /// verdict.
 fn table(report: &Report) -> String {

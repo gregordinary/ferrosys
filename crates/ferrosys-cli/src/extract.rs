@@ -192,7 +192,11 @@ pub fn run(args: ExtractArgs) -> Result<(), Error> {
         FsReader::Ext(mut reader) => dispatch(&mut reader, ext::Family, args),
         FsReader::Fat(mut reader) => dispatch(&mut reader, fat::Family, args),
         FsReader::ExFat(mut reader) => dispatch(&mut reader, exfat::Family, args),
-        FsReader::Btrfs(mut reader) => dispatch(&mut reader, btrfs::Family, args),
+        FsReader::Btrfs(mut reader) => {
+            let outcome = dispatch(&mut reader, btrfs::Family, args);
+            btrfs::note_unverified(&reader);
+            outcome
+        }
         FsReader::Apfs(mut reader) => dispatch(&mut reader, apfs::Family, args),
         // A family the library compiled in and this command cannot read back. The binary
         // compiles in every family the library has, so nothing in this workspace reaches it.

@@ -31,6 +31,11 @@ pub fn report(
     args: &InspectArgs,
     dialect: Dialect,
 ) -> Result<Report, Error> {
+    super::refuse_data(
+        args,
+        "fat",
+        "a FAT volume records no checksum of anything it holds",
+    )?;
     super::refuse_groups(
         args,
         "fat",

@@ -391,6 +391,9 @@ pub struct InspectArgs {
     pub groups: bool,
     /// Report the superblock alone, without scanning the image.
     pub quick: bool,
+    /// Read every file's data as part of the scan, holding it to the checksums the filesystem
+    /// records for it.
+    pub data: bool,
     /// The severity at which the scan's findings make the filesystem bad, or `None` when
     /// nothing does.
     pub fail_on: Option<Severity>,
@@ -732,6 +735,9 @@ pub enum UsageError {
     /// they are a gate that cannot fire.
     #[error("inspect: --fail-on is a verdict on the scan, which --quick skips")]
     FailOnWithQuick,
+    /// `inspect --data` widens the scan, which `--quick` skips.
+    #[error("inspect: --data widens the scan to file data, and --quick skips the scan")]
+    DataWithQuick,
     /// A value this platform cannot name a file with.
     #[error("{0}: the value is not text this platform can name a file with")]
     NotAFilename(String),
@@ -1814,6 +1820,7 @@ fn inspect(args: &mut Args) -> Result<Command, UsageError> {
     let mut sarif = false;
     let mut groups = false;
     let mut quick = false;
+    let mut data = false;
     // Integrity by default: a filesystem is bad when its own bytes contradict each other —
     // a checksum that does not match what it covers — or when a structure the reader must
     // follow cannot be. That is the line between a filesystem that is sound and one that
@@ -1876,6 +1883,10 @@ fn inspect(args: &mut Args) -> Result<Command, UsageError> {
                         Args::no_value(&flag, attached)?;
                         quick = true;
                     }
+                    "data" => {
+                        Args::no_value(&flag, attached)?;
+                        data = true;
+                    }
                     _ => {
                         return Err(UsageError::UnknownFlag { command: CMD, flag });
                     }
@@ -1930,6 +1941,11 @@ fn inspect(args: &mut Args) -> Result<Command, UsageError> {
     if quick && fail_on_given {
         return Err(UsageError::FailOnWithQuick);
     }
+    // The same shape: `--data` asks the scan to read more, and there is no scan for it to
+    // widen. Accepted together it would read as a data check that passed.
+    if quick && data {
+        return Err(UsageError::DataWithQuick);
+    }
     Ok(Command::Inspect(InspectArgs {
         image,
         offset,
@@ -1938,6 +1954,7 @@ fn inspect(args: &mut Args) -> Result<Command, UsageError> {
         sarif,
         groups,
         quick,
+        data,
         fail_on,
         choice,
     }))
@@ -3136,6 +3153,20 @@ mod tests {
         );
         // The default threshold is not a request for one, so `--quick` alone still parses.
         assert!(line("inspect --quick image.img").is_ok());
+        // `--data` widens the scan `--quick` skips, so the pair is refused the same way, and
+        // alone it reaches the command.
+        assert_eq!(
+            line("inspect --quick --data image.img").unwrap_err(),
+            UsageError::DataWithQuick
+        );
+        match line("inspect --data image.img").expect("parses") {
+            Command::Inspect(a) => assert!(a.data),
+            other => panic!("{other:?}"),
+        }
+        match line("inspect image.img").expect("parses") {
+            Command::Inspect(a) => assert!(!a.data, "and is off unless asked for"),
+            other => panic!("{other:?}"),
+        }
         // Nor is an explicit threshold a problem without `--quick`.
         assert!(line("inspect --fail-on structural image.img").is_ok());
         // And the skip is about writing a tree, so it goes nowhere else.

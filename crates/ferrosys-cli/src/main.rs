@@ -1195,6 +1195,12 @@ options:
                        over
   --quick              report the superblock alone, without scanning the image. There is
                        then no scan for a verdict to read, so it cannot pair with --fail-on
+  --data               (btrfs) read every file as well: hold each one's bytes to the
+                       checksums the filesystem recorded for them, and expand each
+                       compressed extent. A scan without it reads metadata alone, so a
+                       file whose bytes have changed under sound metadata is found only
+                       with it. It reads the whole volume, and a family that records no
+                       checksum of file data refuses it
   --volume NAME        (apfs) the volume of the container to report on and scan: by name, by
                        the identifier a report prints, or by slot number where neither
                        answers. Without it, the first volume this tool reads: one before

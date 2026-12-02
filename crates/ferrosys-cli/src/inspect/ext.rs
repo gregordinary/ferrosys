@@ -26,6 +26,11 @@ pub fn report(
     args: &InspectArgs,
     dialect: Dialect,
 ) -> Result<Report, Error> {
+    super::refuse_data(
+        args,
+        "ext",
+        "an ext filesystem checksums its metadata, and records none for a file",
+    )?;
     // The descriptors `--groups` lists, and whether the listing is all of them.
     //
     // `group_count()` is the superblock's own claim, derived from two fields a crafted image

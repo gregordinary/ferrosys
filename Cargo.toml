@@ -68,8 +68,9 @@ serde = { version = "1.0.229", default-features = false, features = ["std", "der
 miniz_oxide = { version = "0.9.1", default-features = false }
 # Zstandard decoding, behind the `zstd` feature. default-features off leaves `std` on and
 # `hash` off, which drops the `twox-hash` dependency along with the frame checksum it
-# verifies: btrfs records its own checksum over every sector of the compressed bytes, so what
-# a frame's own checksum would cover is already covered by the checksum the reader verifies.
+# verifies: btrfs records its own checksum over every sector of the compressed bytes, and a
+# read holds a compressed extent to those before it decodes it, so what a frame's own
+# checksum would cover has been covered by the time the frame is decoded.
 # It carries `unsafe` in a hand-written ring buffer, which is a departure from this crate's
 # own bar and is stated here rather than left to be discovered. The feature is in the
 # default build, so a consumer that wants none of it turns the default off and leaves `zstd`
