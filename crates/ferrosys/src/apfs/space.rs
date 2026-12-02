@@ -54,7 +54,10 @@
 //!
 //! Nothing the space manager records sizes an allocation before it is held: the internal pool
 //! to the bitmap that must hold a bit for each of its blocks, and every run a free queue holds
-//! to the container, or to the pool for the pool's own queue.
+//! to the container, or to the pool for the pool's own queue. Its lists of address and
+//! chunk-info blocks are read a block at a time, each block once and each chunk judged as its
+//! block is read, up to the counts a container of this size has: what the comparison reads is
+//! bounded by the blocks the source holds, and what it keeps by one block and the totals.
 //!
 //! This module does I/O, through the container it borrows.
 
@@ -1344,135 +1347,139 @@ fn meeting<'r>(
         .filter(move |r| r.1 > start)
 }
 
-/// Hold every chunk's bitmap to the blocks `accounted` reaches or queues, every count to its
-/// bitmap, and the internal pool's bitmap to the space manager's own blocks.
-#[allow(clippy::too_many_arguments)]
-fn compare_chunks<R: Read + Seek>(
-    container: &mut Container<R>,
-    sm: &SpaceManager,
-    object: &[u8],
-    space: &Space,
-    accounted: &[(u64, u64, By)],
-    pool_queue: Option<Vec<(u64, u64)>>,
-    at: Option<u64>,
-    scan: &mut Scan,
-) {
-    let live = container.xid();
-    let main = sm.devices[SpaceManager::MAIN];
-    let reach: Vec<u64> = accounted
-        .iter()
-        .scan(0u64, |far, r| {
-            *far = (*far).max(r.1);
-            Some(*far)
-        })
-        .collect();
-    let addresses = match sm.addresses(SpaceManager::MAIN, object) {
-        Ok(addresses) => addresses,
-        Err(e) => {
-            scan.failed(None, "the space manager's address list", &e.into());
-            return;
+/// The comparison of the chunks as the space manager's lists are read: each chunk is judged
+/// when its chunk-info block is read, so what is kept of a list is the block being read and the
+/// totals.
+struct Chunks<'a> {
+    space: &'a Space,
+    /// The runs something reaches or the main queue holds, sorted by first block.
+    accounted: &'a [(u64, u64, By)],
+    /// The furthest end of the runs up to each of `accounted`.
+    reach: Vec<u64>,
+    per_chunk: u64,
+    live: u64,
+    /// The chunks the space manager records, which [`hold_geometry`] held to the container's.
+    recorded: u64,
+    /// The chunks judged.
+    judged: u64,
+    free_total: u64,
+    bitmap: Vec<u8>,
+    /// Blocks in use that a bitmap marks free, and the first of them.
+    in_use_free: (u64, Option<u64>),
+    /// Blocks a bitmap marks in use that nothing reaches, and the first of them.
+    unreached: (u64, Option<u64>),
+    /// Every block the lists name and each chunk's bitmap, with what each is.
+    pool: Vec<(u64, &'static str)>,
+    /// The address and chunk-info blocks read, each with what it was read as.
+    listed: std::collections::HashMap<u64, &'static str>,
+}
+
+impl Chunks<'_> {
+    /// The address or chunk-info block at `address`, number `i` of its list, read and held to
+    /// its number. [`None`] where the lists are read no further: the block does not read, or a
+    /// list names it a second time. A list naming one block twice is no account of the chunks,
+    /// and reading each block once is what bounds a scan by the blocks the source holds.
+    fn list<R: Read + Seek>(
+        &mut self,
+        container: &mut Container<R>,
+        scan: &mut Scan,
+        address: u64,
+        kind: u16,
+        i: u64,
+    ) -> Option<(ChunkList, Vec<u8>)> {
+        let (what, bare) = if kind == kind::SPACE_MANAGER_CAB {
+            ("an address block", "address block")
+        } else {
+            ("a chunk-info block", "chunk-info block")
+        };
+        if scan.found.is_full() {
+            return None;
         }
-    };
-    let mut pool: Vec<(u64, &'static str)> = Vec::new();
-    let mut cibs = Vec::new();
-    if main.cab_count != 0 {
-        for (i, address) in addresses.iter().enumerate() {
-            pool.push((*address, "an address block"));
-            match read_list(container, *address, kind::SPACE_MANAGER_CAB, live) {
-                Ok((list, block)) => {
-                    if list.index as usize != i {
-                        scan.at(
-                            Category::Space,
-                            Severity::Conformance,
-                            Some(*address),
-                            None,
-                            format!("address block {i} records itself as number {}", list.index),
-                        );
-                    }
-                    match list.addresses(&block) {
-                        Ok(more) => cibs.extend(more),
-                        Err(e) => {
-                            scan.failed(None, "an address block", &e.into());
-                            return;
-                        }
-                    }
-                }
-                Err(e) => {
-                    scan.failed(None, "an address block", &e);
-                    return;
-                }
-            }
+        if let Some(first) = self.listed.insert(address, what) {
+            scan.at(
+                Category::Space,
+                Severity::Integrity,
+                Some(address),
+                None,
+                format!(
+                    "the space manager's lists name block {address} as {first} and again as \
+                     {what}, and are read no further"
+                ),
+            );
+            return None;
         }
-    } else {
-        cibs = addresses;
-    }
-    if cibs.len() as u64 != u64::from(main.cib_count) {
-        scan.at(
-            Category::Space,
-            Severity::Structural,
-            at,
-            None,
-            format!(
-                "the space manager records {} chunk-info blocks and lists {}",
-                main.cib_count,
-                cibs.len()
-            ),
-        );
-        return;
-    }
-    let mut chunks: Vec<ChunkInfo> = Vec::new();
-    for (i, address) in cibs.iter().enumerate() {
-        pool.push((*address, "a chunk-info block"));
-        match read_list(container, *address, kind::SPACE_MANAGER_CIB, live) {
+        self.pool.push((address, what));
+        match read_list(container, address, kind, self.live) {
             Ok((list, block)) => {
-                if list.index as usize != i {
+                if u64::from(list.index) != i {
                     scan.at(
                         Category::Space,
                         Severity::Conformance,
-                        Some(*address),
+                        Some(address),
                         None,
-                        format!(
-                            "chunk-info block {i} records itself as number {}",
-                            list.index
-                        ),
+                        format!("{bare} {i} records itself as number {}", list.index),
                     );
                 }
-                match list.chunks(&block) {
-                    Ok(more) => chunks.extend(more),
-                    Err(e) => {
-                        scan.failed(None, "a chunk-info block", &e.into());
-                        return;
-                    }
-                }
+                Some((list, block))
             }
             Err(e) => {
-                scan.failed(None, "a chunk-info block", &e);
-                return;
+                scan.failed(None, what, &e);
+                None
             }
         }
     }
-    if chunks.len() as u64 != main.chunk_count {
-        scan.at(
-            Category::Space,
-            Severity::Structural,
-            at,
-            None,
-            format!(
-                "the space manager records {} chunks and its chunk-info blocks hold {}",
-                main.chunk_count,
-                chunks.len()
-            ),
-        );
-        return;
+
+    /// Judge every chunk of the chunk-info block at `address`, number `i` of them. Answers
+    /// whether the lists are read on.
+    fn chunk_infos<R: Read + Seek>(
+        &mut self,
+        container: &mut Container<R>,
+        scan: &mut Scan,
+        address: u64,
+        i: u64,
+    ) -> bool {
+        let Some((list, block)) = self.list(container, scan, address, kind::SPACE_MANAGER_CIB, i)
+        else {
+            return false;
+        };
+        let chunks = match list.chunks(&block) {
+            Ok(chunks) => chunks,
+            Err(e) => {
+                scan.failed(None, "a chunk-info block", &e.into());
+                return false;
+            }
+        };
+        for chunk in &chunks {
+            if self.judged == self.recorded {
+                scan.at(
+                    Category::Space,
+                    Severity::Structural,
+                    Some(address),
+                    None,
+                    format!(
+                        "the space manager records {} chunks and its chunk-info blocks hold more",
+                        self.recorded
+                    ),
+                );
+                return false;
+            }
+            self.chunk(container, scan, chunk);
+            self.judged += 1;
+        }
+        true
     }
-    let per_chunk = u64::from(sm.blocks_per_chunk);
-    let bs = space.block_size as usize;
-    let mut free_total = 0u64;
-    let mut bitmap = vec![0u8; bs];
-    let mut in_use_free = (0u64, None::<u64>);
-    let mut unreached = (0u64, None::<u64>);
-    for (i, chunk) in chunks.iter().enumerate() {
-        let (first, blocks) = chunk_span(per_chunk, space.block_count, i as u64);
+
+    /// Hold the next chunk's bitmap to the blocks reached or queued, and its counts to its
+    /// bitmap.
+    fn chunk<R: Read + Seek>(
+        &mut self,
+        container: &mut Container<R>,
+        scan: &mut Scan,
+        chunk: &ChunkInfo,
+    ) {
+        let i = self.judged;
+        let live = self.live;
+        let (first, blocks) = chunk_span(self.per_chunk, self.space.block_count, i);
         let recorded = u64::from(chunk.block_count & super::ondisk::CI_COUNT_MASK);
         let free = u64::from(chunk.free_count & super::ondisk::CI_COUNT_MASK);
         if chunk.address != first || recorded != blocks || free > recorded {
@@ -1487,9 +1494,9 @@ fn compare_chunks<R: Read + Seek>(
                     chunk.address
                 ),
             );
-            continue;
+            return;
         }
-        free_total += free;
+        self.free_total += free;
         if chunk.xid > live {
             scan.at(
                 Category::Space,
@@ -1505,7 +1512,7 @@ fn compare_chunks<R: Read + Seek>(
         // The blocks of this chunk something reaches or a queue holds, as bits.
         let words = blocks.div_ceil(64) as usize;
         let mut expected = vec![0u64; words];
-        for run in meeting(accounted, &reach, first, first + blocks) {
+        for run in meeting(self.accounted, &self.reach, first, first + blocks) {
             for n in run.0.max(first) - first..run.1.min(first + blocks) - first {
                 expected[(n / 64) as usize] |= 1 << (n % 64);
             }
@@ -1524,19 +1531,19 @@ fn compare_chunks<R: Read + Seek>(
                         ),
                     );
                 }
-                continue;
+                return;
             }
-            bitmap.fill(0);
+            self.bitmap.fill(0);
         } else {
-            pool.push((chunk.bitmap, "a chunk's bitmap"));
-            if let Err(e) = container.read_blocks(chunk.bitmap, &mut bitmap) {
+            self.pool.push((chunk.bitmap, "a chunk's bitmap"));
+            if let Err(e) = container.read_blocks(chunk.bitmap, &mut self.bitmap) {
                 scan.failed(None, &format!("chunk {i}'s bitmap"), &e);
-                continue;
+                return;
             }
         }
         let mut used = 0u64;
         for (w, want) in expected.iter().enumerate() {
-            let mut have = crate::bytes::get_u64(&bitmap, w * 8);
+            let mut have = crate::bytes::get_u64(&self.bitmap, w * 8);
             let past = (w as u64 + 1) * 64;
             if past > blocks {
                 have &= u64::MAX >> (past - blocks);
@@ -1545,15 +1552,15 @@ fn compare_chunks<R: Read + Seek>(
             let base = first + w as u64 * 64;
             let missing = want & !have;
             if missing != 0 {
-                in_use_free.0 += u64::from(missing.count_ones());
-                in_use_free
+                self.in_use_free.0 += u64::from(missing.count_ones());
+                self.in_use_free
                     .1
                     .get_or_insert(base + u64::from(missing.trailing_zeros()));
             }
             let extra = have & !want;
             if extra != 0 {
-                unreached.0 += u64::from(extra.count_ones());
-                unreached
+                self.unreached.0 += u64::from(extra.count_ones());
+                self.unreached
                     .1
                     .get_or_insert(base + u64::from(extra.trailing_zeros()));
             }
@@ -1571,6 +1578,134 @@ fn compare_chunks<R: Read + Seek>(
             );
         }
     }
+}
+
+/// Hold every chunk's bitmap to the blocks `accounted` reaches or queues, every count to its
+/// bitmap, and the internal pool's bitmap to the space manager's own blocks.
+///
+/// The lists are read as they are walked: an address block's chunk-info blocks one at a time,
+/// and a chunk-info block's chunks as it is read, each block of either list once. The counts
+/// the space manager records, which [`hold_geometry`] held to the container's, end the walk
+/// where a list holds more.
+#[allow(clippy::too_many_arguments)]
+fn compare_chunks<R: Read + Seek>(
+    container: &mut Container<R>,
+    sm: &SpaceManager,
+    object: &[u8],
+    space: &Space,
+    accounted: &[(u64, u64, By)],
+    pool_queue: Option<Vec<(u64, u64)>>,
+    at: Option<u64>,
+    scan: &mut Scan,
+) {
+    let main = sm.devices[SpaceManager::MAIN];
+    let addresses = match sm.addresses(SpaceManager::MAIN, object) {
+        Ok(addresses) => addresses,
+        Err(e) => {
+            scan.failed(None, "the space manager's address list", &e.into());
+            return;
+        }
+    };
+    let mut held = Chunks {
+        space,
+        accounted,
+        reach: accounted
+            .iter()
+            .scan(0u64, |far, r| {
+                *far = (*far).max(r.1);
+                Some(*far)
+            })
+            .collect(),
+        per_chunk: u64::from(sm.blocks_per_chunk),
+        live: container.xid(),
+        recorded: main.chunk_count,
+        judged: 0,
+        free_total: 0,
+        bitmap: vec![0u8; space.block_size as usize],
+        in_use_free: (0, None),
+        unreached: (0, None),
+        pool: Vec::new(),
+        listed: std::collections::HashMap::new(),
+    };
+    let recorded = u64::from(main.cib_count);
+    let mut cibs = 0u64;
+    let more = |scan: &mut Scan| {
+        scan.at(
+            Category::Space,
+            Severity::Structural,
+            at,
+            None,
+            format!("the space manager records {recorded} chunk-info blocks and lists more"),
+        );
+    };
+    if main.cab_count != 0 {
+        for (i, address) in addresses.iter().enumerate() {
+            let Some((list, block)) =
+                held.list(container, scan, *address, kind::SPACE_MANAGER_CAB, i as u64)
+            else {
+                return;
+            };
+            let listed = match list.addresses(&block) {
+                Ok(listed) => listed,
+                Err(e) => {
+                    scan.failed(None, "an address block", &e.into());
+                    return;
+                }
+            };
+            for address in listed {
+                if cibs == recorded {
+                    more(scan);
+                    return;
+                }
+                if !held.chunk_infos(container, scan, address, cibs) {
+                    return;
+                }
+                cibs += 1;
+            }
+        }
+    } else {
+        for address in addresses {
+            if cibs == recorded {
+                more(scan);
+                return;
+            }
+            if !held.chunk_infos(container, scan, address, cibs) {
+                return;
+            }
+            cibs += 1;
+        }
+    }
+    if cibs != recorded {
+        scan.at(
+            Category::Space,
+            Severity::Structural,
+            at,
+            None,
+            format!("the space manager records {recorded} chunk-info blocks and lists {cibs}"),
+        );
+        return;
+    }
+    if held.judged != main.chunk_count {
+        scan.at(
+            Category::Space,
+            Severity::Structural,
+            at,
+            None,
+            format!(
+                "the space manager records {} chunks and its chunk-info blocks hold {}",
+                main.chunk_count, held.judged
+            ),
+        );
+        return;
+    }
+    let Chunks {
+        reach,
+        free_total,
+        in_use_free,
+        unreached,
+        mut pool,
+        ..
+    } = held;
     if free_total != main.free_count {
         scan.at(
             Category::Space,
@@ -1797,8 +1932,8 @@ fn compare_pool<R: Read + Seek>(
 #[cfg(test)]
 mod tests {
     use super::super::forge::{
-        self, BLOCK, CHUNK_BITMAP_AT, CHUNK_INFO_AT, DESC_BASE, FS_ROOT_AT, Forge, POOL_BITMAP_AT,
-        SPACE_MANAGER_AT, VOLUME_AT, XID,
+        self, BLOCK, BLOCKS, CHUNK_BITMAP_AT, CHUNK_INFO_AT, DESC_BASE, FS_ROOT_AT, Forge,
+        POOL_BITMAP_AT, SPACE_MANAGER_AT, VOLUME_AT, XID,
     };
     use super::super::ondisk::seal;
     use super::super::{OpenOptions, Reader};
@@ -2304,9 +2439,151 @@ mod tests {
                 change(&mut image, block, |b| put_u64(b, 40, 1 << 62));
             }
         }
+        // A strict read refuses a count whose bytes no source holds.
+        let strict = Container::open(std::io::Cursor::new(image.clone()));
+        assert!(
+            matches!(
+                strict,
+                Err(ReadError::BadGeometry {
+                    field: "block count",
+                    value,
+                    ..
+                }) if value == 1 << 62
+            ),
+            "{:?}",
+            strict.err()
+        );
         let found = graded(image);
         assert!(
             found.contains(&(Severity::Structural, Some(SM))),
+            "{found:?}"
+        );
+    }
+
+    /// Make `image` a container of `block_count` blocks whose space manager lists the blocks
+    /// of `list`: every superblock and the space manager record the geometry a container of
+    /// that size has, so the scan reads the lists.
+    fn relist(image: &mut [u8], block_count: u64, list: &[u64]) {
+        for block in 0..DESC_BASE + 8 {
+            let at = block as usize * BLOCK;
+            if image[at + 32..at + 36] == *b"NXSB" {
+                change(image, block, |b| put_u64(b, 40, block_count));
+            }
+        }
+        let geometry = ChunkGeometry::of(block_count, BLOCK as u32);
+        assert_eq!(
+            geometry.listed(),
+            list.len() as u64,
+            "the list a container this size has"
+        );
+        let limits = super::super::geometry::QueueNodeLimits::of(block_count, BLOCK as u32);
+        change(image, SM, |b| {
+            // The main device: its blocks, chunks, chunk-info and address blocks, and its list.
+            put_u64(b, 48, block_count);
+            put_u64(b, 56, geometry.chunk_count);
+            put_u32(b, 64, geometry.cib_count as u32);
+            put_u32(b, 68, geometry.cab_count as u32);
+            let listed_at = get_u32(b, 80) as usize;
+            assert!(
+                listed_at + 8 * list.len() <= BLOCK,
+                "the list fits the block"
+            );
+            for (i, address) in list.iter().enumerate() {
+                put_u64(b, listed_at + 8 * i, *address);
+            }
+            // The second device's list begins where this one ends, and each queue is limited
+            // as a container of this size is.
+            put_u32(b, 128, (listed_at + 8 * list.len()) as u32);
+            put_u16(b, 200 + 24, limits.pool);
+            put_u16(b, 240 + 24, limits.main);
+        });
+    }
+
+    /// The whole report of a lenient scan of `image`.
+    fn report(image: Vec<u8>) -> crate::finding::ScanReport<super::super::scan::Anomaly> {
+        let options =
+            OpenOptions::new().common(crate::OpenOptions::new().policy(ReadPolicy::Lenient));
+        Reader::open_with(std::io::Cursor::new(image), &options)
+            .expect("it opens")
+            .scan()
+    }
+
+    #[test]
+    fn a_chunk_info_block_listed_again_is_read_once_and_ends_the_lists() {
+        // A container of 100 chunk-info blocks, every one of them the forge's one block, which
+        // says it holds as many chunks as fit it: 12,600 chunks to judge where each listing is
+        // read, more than a report holds findings, and 126 where a block is read once.
+        let geometry = ChunkGeometry::of(1, BLOCK as u32);
+        let block_count = 100 * geometry.chunks_per_cib * geometry.blocks_per_chunk;
+        let mut image = Forge::populated().image();
+        relist(&mut image, block_count, &[CHUNK_INFO_AT; 100]);
+        change(&mut image, CHUNK_INFO_AT, |b| {
+            put_u32(b, 36, geometry.chunks_per_cib as u32);
+        });
+        let report = report(image);
+        assert!(!report.is_truncated(), "the scan read the block once");
+        let found: Vec<_> = report
+            .anomalies()
+            .iter()
+            .filter(|a| a.category == Category::Space)
+            .collect();
+        assert!(
+            found.iter().any(|a| a.severity == Severity::Integrity
+                && a.block == Some(CHUNK_INFO_AT)
+                && a.detail.contains("again as a chunk-info block")),
+            "{found:?}"
+        );
+        assert!(
+            found.len() < 2 * geometry.chunks_per_cib as usize,
+            "{} findings",
+            found.len()
+        );
+    }
+
+    #[test]
+    fn an_address_block_listed_again_ends_the_lists() {
+        // A container of two address blocks, both a block nothing else uses that lists the
+        // forge's one chunk-info block.
+        const SPARE: u64 = BLOCKS - 2;
+        let geometry = ChunkGeometry::of(1, BLOCK as u32);
+        let block_count =
+            2 * geometry.cibs_per_cab * geometry.chunks_per_cib * geometry.blocks_per_chunk;
+        let mut image = Forge::populated().image();
+        let at = SPARE as usize * BLOCK;
+        assert!(
+            image[at..at + BLOCK].iter().all(|b| *b == 0),
+            "a spare block"
+        );
+        relist(&mut image, block_count, &[SPARE; 2]);
+        change(&mut image, SPARE, |b| {
+            put_u64(b, 8, SPARE);
+            put_u64(b, 16, XID);
+            put_u32(b, 24, 0x4000_0000 | u32::from(kind::SPACE_MANAGER_CAB));
+            put_u32(b, 36, 1);
+            put_u64(b, 40, CHUNK_INFO_AT);
+        });
+        let found = space(image);
+        assert!(
+            found.iter().any(|(severity, block, detail)| {
+                *severity == Severity::Integrity
+                    && *block == Some(SPARE)
+                    && detail.contains("again as an address block")
+            }),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn a_chunk_info_block_of_more_chunks_than_the_container_has_ends_the_lists() {
+        let mut image = Forge::populated().image();
+        change(&mut image, CHUNK_INFO_AT, |b| put_u32(b, 36, 3));
+        let found = space(image);
+        assert!(
+            found.iter().any(|(severity, block, detail)| {
+                *severity == Severity::Structural
+                    && *block == Some(CHUNK_INFO_AT)
+                    && detail.ends_with("hold more")
+            }),
             "{found:?}"
         );
     }

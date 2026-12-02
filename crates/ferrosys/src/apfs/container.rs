@@ -1231,8 +1231,24 @@ impl<R: Read + Seek> Container<R> {
     }
 
     /// Refuse the live superblock where it describes a container this crate does not read.
+    ///
+    /// A block count whose bytes no 64-bit length counts is one no source holds, and a strict
+    /// read refuses it. A lenient read opens the container, and a scan reports it as it reports
+    /// any container recording more blocks than its source holds.
     fn check_live(&self) -> Result<(), ReadError> {
         let sb = &self.superblock;
+        if self.policy == ReadPolicy::Strict
+            && sb
+                .block_count
+                .checked_mul(u64::from(sb.block_size))
+                .is_none()
+        {
+            return Err(ReadError::BadGeometry {
+                field: "block count",
+                value: sb.block_count,
+                why: "more bytes than any source holds",
+            });
+        }
         let unknown = sb.incompatible_features & !SUPPORTED_CONTAINER_INCOMPAT;
         if unknown != 0 {
             return Err(ReadError::UnsupportedFeatures {
