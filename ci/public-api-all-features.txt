@@ -115,6 +115,7 @@
 #[non_exhaustive] pub ferrosys::ArchiveError::Unrepresentable
 #[non_exhaustive] pub ferrosys::ArchiveError::Unsupported
 #[non_exhaustive] pub ferrosys::ArchiveError::XattrNameUnrepresentable
+#[non_exhaustive] pub ferrosys::DetectError::Ambiguous
 #[non_exhaustive] pub ferrosys::DetectError::Io
 #[non_exhaustive] pub ferrosys::HostError::Acl
 #[non_exhaustive] pub ferrosys::HostError::FlagsNotHeld
@@ -154,6 +155,7 @@
 #[non_exhaustive] pub ferrosys::apfs::FormatError::DoesNotFit
 #[non_exhaustive] pub ferrosys::apfs::FormatError::FirmlinkAttributeHeld
 #[non_exhaustive] pub ferrosys::apfs::FormatError::FirmlinkNotDirectory
+#[non_exhaustive] pub ferrosys::apfs::FormatError::FirmlinkRepeated
 #[non_exhaustive] pub ferrosys::apfs::FormatError::FirmlinksOutsideGroup
 #[non_exhaustive] pub ferrosys::apfs::FormatError::GroupOneSlot
 #[non_exhaustive] pub ferrosys::apfs::FormatError::GroupSlot
@@ -223,6 +225,7 @@
 #[non_exhaustive] pub ferrosys::apfs::ReadError::OutOfRange
 #[non_exhaustive] pub ferrosys::apfs::ReadError::PathTooLong
 #[non_exhaustive] pub ferrosys::apfs::ReadError::RepeatedDirectory
+#[non_exhaustive] pub ferrosys::apfs::ReadError::RepeatedName
 #[non_exhaustive] pub ferrosys::apfs::ReadError::RevertPending
 #[non_exhaustive] pub ferrosys::apfs::ReadError::SymlinkLoop
 #[non_exhaustive] pub ferrosys::apfs::ReadError::TooManyEntries
@@ -247,12 +250,14 @@
 #[non_exhaustive] pub ferrosys::btrfs::FormatError::DataExhausted
 #[non_exhaustive] pub ferrosys::btrfs::FormatError::DoesNotFit
 #[non_exhaustive] pub ferrosys::btrfs::FormatError::ImageTooLargeInMemory
+#[non_exhaustive] pub ferrosys::btrfs::FormatError::LinksNeedExtref
 #[non_exhaustive] pub ferrosys::btrfs::FormatError::RecordTooLarge
 #[non_exhaustive] pub ferrosys::btrfs::FormatError::SlackShareTooLarge
 #[non_exhaustive] pub ferrosys::btrfs::FormatError::TimeOutOfRange
 #[non_exhaustive] pub ferrosys::btrfs::GeometryError::ChunkMapTooLarge
 #[non_exhaustive] pub ferrosys::btrfs::GeometryError::ContentTooLarge
 #[non_exhaustive] pub ferrosys::btrfs::GeometryError::FeatureIncoherent
+#[non_exhaustive] pub ferrosys::btrfs::GeometryError::FeatureRequired
 #[non_exhaustive] pub ferrosys::btrfs::GeometryError::FeatureUnsupported
 #[non_exhaustive] pub ferrosys::btrfs::GeometryError::NodeSizeUnsupported
 #[non_exhaustive] pub ferrosys::btrfs::GeometryError::SectorSizeUnsupported
@@ -303,6 +308,7 @@
 #[non_exhaustive] pub ferrosys::btrfs::ReadError::FileTooLarge
 #[non_exhaustive] pub ferrosys::btrfs::ReadError::HostileName
 #[non_exhaustive] pub ferrosys::btrfs::ReadError::Io
+#[non_exhaustive] pub ferrosys::btrfs::ReadError::LiveLogTree
 #[non_exhaustive] pub ferrosys::btrfs::ReadError::MirrorDisagreement
 #[non_exhaustive] pub ferrosys::btrfs::ReadError::MisplacedSuperblock
 #[non_exhaustive] pub ferrosys::btrfs::ReadError::MissingDataChecksum
@@ -314,6 +320,7 @@
 #[non_exhaustive] pub ferrosys::btrfs::ReadError::NotFound
 #[non_exhaustive] pub ferrosys::btrfs::ReadError::PathTooLong
 #[non_exhaustive] pub ferrosys::btrfs::ReadError::RepeatedDirectory
+#[non_exhaustive] pub ferrosys::btrfs::ReadError::RepeatedName
 #[non_exhaustive] pub ferrosys::btrfs::ReadError::SymlinkLoop
 #[non_exhaustive] pub ferrosys::btrfs::ReadError::TooManyEntries
 #[non_exhaustive] pub ferrosys::btrfs::ReadError::TreeCycle
@@ -420,12 +427,15 @@
 #[non_exhaustive] pub ferrosys::exfat::ReadError::ReservedAttributes
 #[non_exhaustive] pub ferrosys::exfat::ReadError::ReservedCharacter
 #[non_exhaustive] pub ferrosys::exfat::ReadError::SetChecksumMismatch
+#[non_exhaustive] pub ferrosys::exfat::ReadError::SourceTooShort
 #[non_exhaustive] pub ferrosys::exfat::ReadError::StraySecondaryEntry
 #[non_exhaustive] pub ferrosys::exfat::ReadError::StreamPastHeap
 #[non_exhaustive] pub ferrosys::exfat::ReadError::StreamTooShort
 #[non_exhaustive] pub ferrosys::exfat::ReadError::StreamWithoutAllocation
+#[non_exhaustive] pub ferrosys::exfat::ReadError::StreamsPastHeap
 #[non_exhaustive] pub ferrosys::exfat::ReadError::UnknownCriticalEntry
 #[non_exhaustive] pub ferrosys::exfat::ReadError::UnknownMinorRevision
+#[non_exhaustive] pub ferrosys::exfat::ReadError::UnsetTimestamp
 #[non_exhaustive] pub ferrosys::exfat::ReadError::UpcaseChecksumMismatch
 #[non_exhaustive] pub ferrosys::exfat::ReadError::UpcaseMandatoryMapping
 #[non_exhaustive] pub ferrosys::exfat::ReadError::UpcaseTooLong
@@ -450,6 +460,7 @@
 #[non_exhaustive] pub ferrosys::ext::ExtentError::NodeTooSmall
 #[non_exhaustive] pub ferrosys::ext::ExtentError::TooDeep
 #[non_exhaustive] pub ferrosys::ext::ExtentError::TooManyEntries
+#[non_exhaustive] pub ferrosys::ext::FeatureError::BitsNotWritten
 #[non_exhaustive] pub ferrosys::ext::FeatureError::BlockSize
 #[non_exhaustive] pub ferrosys::ext::FeatureError::InodeSize
 #[non_exhaustive] pub ferrosys::ext::FeatureError::RequiresExtents
@@ -471,15 +482,18 @@
 #[non_exhaustive] pub ferrosys::ext::GeometryError::BlockCountTooLarge
 #[non_exhaustive] pub ferrosys::ext::GeometryError::DescriptorsExceedGroup
 #[non_exhaustive] pub ferrosys::ext::GeometryError::FinalGroupTooSmall
+#[non_exhaustive] pub ferrosys::ext::GeometryError::GroupTooSmall
+#[non_exhaustive] pub ferrosys::ext::GeometryError::GrowTargetNeeds64Bit
 #[non_exhaustive] pub ferrosys::ext::GeometryError::GrowTargetTooLarge
 #[non_exhaustive] pub ferrosys::ext::GeometryError::GrowTargetTooSmall
 #[non_exhaustive] pub ferrosys::ext::GeometryError::InodesTooDense
 #[non_exhaustive] pub ferrosys::ext::GeometryError::ReservationNeeds32BitBlocks
+#[non_exhaustive] pub ferrosys::ext::GeometryError::TablesPastEnd
 #[non_exhaustive] pub ferrosys::ext::GeometryError::TooManyGroups
 #[non_exhaustive] pub ferrosys::ext::GeometryError::TooManyInodes
 #[non_exhaustive] pub ferrosys::ext::GeometryError::TooSmall
 #[non_exhaustive] pub ferrosys::ext::IdentityError::BackupNotASuperblock
-#[non_exhaustive] pub ferrosys::ext::IdentityError::BackupPastEnd
+#[non_exhaustive] pub ferrosys::ext::IdentityError::FilesystemPastEnd
 #[non_exhaustive] pub ferrosys::ext::IdentityError::JournalChecksumMismatch
 #[non_exhaustive] pub ferrosys::ext::IdentityError::JournalChecksumUnsupported
 #[non_exhaustive] pub ferrosys::ext::IdentityError::SuperblockChecksumMismatch
@@ -510,16 +524,19 @@
 #[non_exhaustive] pub ferrosys::ext::ModelError::TimestampOutOfRange
 #[non_exhaustive] pub ferrosys::ext::ModelError::TooManyLinks
 #[non_exhaustive] pub ferrosys::ext::ModelError::XattrNameTooLong
+#[non_exhaustive] pub ferrosys::ext::ModelError::XattrNamespaceNotHeld
 #[non_exhaustive] pub ferrosys::ext::ModelError::XattrsTooLarge
 #[non_exhaustive] pub ferrosys::ext::ModelError::XattrsWithoutFeature
 #[non_exhaustive] pub ferrosys::ext::ParseError::BadMagic
 #[non_exhaustive] pub ferrosys::ext::ParseError::InvalidField
 #[non_exhaustive] pub ferrosys::ext::ParseError::TooShort
 #[non_exhaustive] pub ferrosys::ext::ReadError::BadInlineData
+#[non_exhaustive] pub ferrosys::ext::ReadError::BadInodeType
 #[non_exhaustive] pub ferrosys::ext::ReadError::BadMmpBlock
 #[non_exhaustive] pub ferrosys::ext::ReadError::BadValueInode
 #[non_exhaustive] pub ferrosys::ext::ReadError::ChecksumMismatch
 #[non_exhaustive] pub ferrosys::ext::ReadError::DirEntryNoSuchInode
+#[non_exhaustive] pub ferrosys::ext::ReadError::DirEntryUnusedInode
 #[non_exhaustive] pub ferrosys::ext::ReadError::DirectoryBlocksShared
 #[non_exhaustive] pub ferrosys::ext::ReadError::Encrypted
 #[non_exhaustive] pub ferrosys::ext::ReadError::ExtentFlagWithoutFeature
@@ -528,13 +545,16 @@
 #[non_exhaustive] pub ferrosys::ext::ReadError::IndexFlagOnNonDirectory
 #[non_exhaustive] pub ferrosys::ext::ReadError::IndexFlagWithoutFeature
 #[non_exhaustive] pub ferrosys::ext::ReadError::IndexMisplacesName
+#[non_exhaustive] pub ferrosys::ext::ReadError::IndexOmitsBlock
 #[non_exhaustive] pub ferrosys::ext::ReadError::InodeInUninitGroup
 #[non_exhaustive] pub ferrosys::ext::ReadError::Io
 #[non_exhaustive] pub ferrosys::ext::ReadError::JournalCopyChecksum
+#[non_exhaustive] pub ferrosys::ext::ReadError::JournalHoldsTransactions
 #[non_exhaustive] pub ferrosys::ext::ReadError::JournalMalformed
 #[non_exhaustive] pub ferrosys::ext::ReadError::JournalUnsupported
 #[non_exhaustive] pub ferrosys::ext::ReadError::LargeFileWithoutFeature
 #[non_exhaustive] pub ferrosys::ext::ReadError::MalformedAcl
+#[non_exhaustive] pub ferrosys::ext::ReadError::MappingBlockShared
 #[non_exhaustive] pub ferrosys::ext::ReadError::MetadataOutsideGroup
 #[non_exhaustive] pub ferrosys::ext::ReadError::MmpInUse
 #[non_exhaustive] pub ferrosys::ext::ReadError::NoSuchInode
@@ -543,6 +563,8 @@
 #[non_exhaustive] pub ferrosys::ext::ReadError::OutOfRange
 #[non_exhaustive] pub ferrosys::ext::ReadError::PathTooLong
 #[non_exhaustive] pub ferrosys::ext::ReadError::RepeatedDirectory
+#[non_exhaustive] pub ferrosys::ext::ReadError::RepeatedName
+#[non_exhaustive] pub ferrosys::ext::ReadError::RootNotADirectory
 #[non_exhaustive] pub ferrosys::ext::ReadError::SourceTooShort
 #[non_exhaustive] pub ferrosys::ext::ReadError::SymlinkLoop
 #[non_exhaustive] pub ferrosys::ext::ReadError::UninitFlagWithoutFeature
@@ -550,6 +572,7 @@
 #[non_exhaustive] pub ferrosys::ext::ReadError::UnsupportedLayout
 #[non_exhaustive] pub ferrosys::ext::ReadError::WalkTooLarge
 #[non_exhaustive] pub ferrosys::ext::ReadError::XattrBlockWithoutFeature
+#[non_exhaustive] pub ferrosys::ext::ReadError::XattrNameWithoutNamespace
 #[non_exhaustive] pub ferrosys::ext::RemovalError::NotHeld
 #[non_exhaustive] pub ferrosys::fat::FormatError::BootCodeTooLong
 #[non_exhaustive] pub ferrosys::fat::FormatError::DirectoryOverflowsItsClusters
@@ -572,6 +595,7 @@
 #[non_exhaustive] pub ferrosys::fat::GeometryError::SectorSizeUnsupported
 #[non_exhaustive] pub ferrosys::fat::GeometryError::VolumeTooLarge
 #[non_exhaustive] pub ferrosys::fat::LabelError::InvalidByte
+#[non_exhaustive] pub ferrosys::fat::LabelError::NotAscii
 #[non_exhaustive] pub ferrosys::fat::LabelError::TooLong
 #[non_exhaustive] pub ferrosys::fat::ModelError::ContentsNotHeld
 #[non_exhaustive] pub ferrosys::fat::ModelError::DirectoryTooLarge
@@ -603,11 +627,14 @@
 #[non_exhaustive] pub ferrosys::fat::ReadError::ChainTooLong
 #[non_exhaustive] pub ferrosys::fat::ReadError::ChainTooShort
 #[non_exhaustive] pub ferrosys::fat::ReadError::ClusterOutOfRange
+#[non_exhaustive] pub ferrosys::fat::ReadError::CrossLinkedDirectory
 #[non_exhaustive] pub ferrosys::fat::ReadError::DirectoryTooLong
 #[non_exhaustive] pub ferrosys::fat::ReadError::DirectoryWithSize
+#[non_exhaustive] pub ferrosys::fat::ReadError::DirectoryWithoutAllocation
 #[non_exhaustive] pub ferrosys::fat::ReadError::DotEntryTarget
 #[non_exhaustive] pub ferrosys::fat::ReadError::EntriesAfterEnd
 #[non_exhaustive] pub ferrosys::fat::ReadError::FileTooLarge
+#[non_exhaustive] pub ferrosys::fat::ReadError::FilesPastVolume
 #[non_exhaustive] pub ferrosys::fat::ReadError::FreeCountOutOfRange
 #[non_exhaustive] pub ferrosys::fat::ReadError::FreeCountStale
 #[non_exhaustive] pub ferrosys::fat::ReadError::HostileName
@@ -632,9 +659,11 @@
 #[non_exhaustive] pub ferrosys::fat::ReadError::SecondVolumeLabel
 #[non_exhaustive] pub ferrosys::fat::ReadError::SectorOutOfRange
 #[non_exhaustive] pub ferrosys::fat::ReadError::SizeWithoutAllocation
+#[non_exhaustive] pub ferrosys::fat::ReadError::SourceTooShort
 #[non_exhaustive] pub ferrosys::fat::ReadError::TableMismatch
 #[non_exhaustive] pub ferrosys::fat::ReadError::TablePaddingMismatch
 #[non_exhaustive] pub ferrosys::fat::ReadError::UninterpretedShortName
+#[non_exhaustive] pub ferrosys::fat::ReadError::UnsetTimestamp
 #[non_exhaustive] pub ferrosys::fat::ReadError::WalkTooLarge
 #[non_exhaustive] pub ferrosys::fat::ondisk::ParseError::BadMagic
 #[non_exhaustive] pub ferrosys::fat::ondisk::ParseError::TooShort
@@ -652,6 +681,7 @@
 #[non_exhaustive] pub struct ferrosys::Metadata
 #[non_exhaustive] pub struct ferrosys::OpenOptions
 #[non_exhaustive] pub struct ferrosys::SourceEntry
+#[non_exhaustive] pub struct ferrosys::Survey
 #[non_exhaustive] pub struct ferrosys::Synthesis
 #[non_exhaustive] pub struct ferrosys::TreeEntry<N>
 #[non_exhaustive] pub struct ferrosys::Usage
@@ -692,13 +722,14 @@
 #[non_exhaustive] pub struct ferrosys::btrfs::Slack
 #[non_exhaustive] pub struct ferrosys::btrfs::Subvolume
 #[non_exhaustive] pub struct ferrosys::btrfs::SubvolumeRequest
+#[non_exhaustive] pub struct ferrosys::btrfs::UnverifiedData
 #[non_exhaustive] pub struct ferrosys::btrfs::WalkEntry
 #[non_exhaustive] pub struct ferrosys::btrfs::ondisk::FileExtentItem
 #[non_exhaustive] pub struct ferrosys::btrfs::ondisk::InodeItem
 #[non_exhaustive] pub struct ferrosys::btrfs::ondisk::RootItem
 #[non_exhaustive] pub struct ferrosys::btrfs::ondisk::SuperBlock
 #[non_exhaustive] pub struct ferrosys::exfat::Anomaly
-#[non_exhaustive] pub struct ferrosys::exfat::Entry
+#[non_exhaustive] pub struct ferrosys::exfat::Entry { /* private fields */ }
 #[non_exhaustive] pub struct ferrosys::exfat::ExfatLayout
 #[non_exhaustive] pub struct ferrosys::exfat::FormatOptions
 #[non_exhaustive] pub struct ferrosys::exfat::Location
@@ -815,6 +846,7 @@ impl Clone for ferrosys::RemovalError
 impl Clone for ferrosys::Severity
 impl Clone for ferrosys::Slack
 impl Clone for ferrosys::SourceEntry
+impl Clone for ferrosys::Survey
 impl Clone for ferrosys::Synthesis
 impl Clone for ferrosys::Timestamp
 impl Clone for ferrosys::TreeBuilder
@@ -928,6 +960,7 @@ impl Clone for ferrosys::btrfs::SubvolumeRequest
 impl Clone for ferrosys::btrfs::Timestamp
 impl Clone for ferrosys::btrfs::TreeBlock
 impl Clone for ferrosys::btrfs::TreeRoot
+impl Clone for ferrosys::btrfs::UnverifiedData
 impl Clone for ferrosys::btrfs::VolumeLabel
 impl Clone for ferrosys::btrfs::WalkEntry
 impl Clone for ferrosys::btrfs::ondisk::BlockGroupFlags
@@ -1142,6 +1175,7 @@ impl Copy for ferrosys::Property
 impl Copy for ferrosys::ReadPolicy
 impl Copy for ferrosys::Severity
 impl Copy for ferrosys::Slack
+impl Copy for ferrosys::Survey
 impl Copy for ferrosys::Synthesis
 impl Copy for ferrosys::Timestamp
 impl Copy for ferrosys::Usage
@@ -1215,6 +1249,7 @@ impl Copy for ferrosys::btrfs::SectorSize
 impl Copy for ferrosys::btrfs::Slack
 impl Copy for ferrosys::btrfs::Timestamp
 impl Copy for ferrosys::btrfs::TreeRoot
+impl Copy for ferrosys::btrfs::UnverifiedData
 impl Copy for ferrosys::btrfs::VolumeLabel
 impl Copy for ferrosys::btrfs::ondisk::BlockGroupFlags
 impl Copy for ferrosys::btrfs::ondisk::BlockGroupItem
@@ -1406,6 +1441,7 @@ impl Debug for ferrosys::RemovalError
 impl Debug for ferrosys::Severity
 impl Debug for ferrosys::Slack
 impl Debug for ferrosys::SourceEntry
+impl Debug for ferrosys::Survey
 impl Debug for ferrosys::Synthesis
 impl Debug for ferrosys::Timestamp
 impl Debug for ferrosys::TreeBuilder
@@ -1522,6 +1558,7 @@ impl Debug for ferrosys::btrfs::SubvolumeRequest
 impl Debug for ferrosys::btrfs::Timestamp
 impl Debug for ferrosys::btrfs::TreeBlock
 impl Debug for ferrosys::btrfs::TreeRoot
+impl Debug for ferrosys::btrfs::UnverifiedData
 impl Debug for ferrosys::btrfs::VolumeLabel
 impl Debug for ferrosys::btrfs::WalkEntry
 impl Debug for ferrosys::btrfs::ondisk::BlockGroupFlags
@@ -1737,6 +1774,7 @@ impl Default for ferrosys::Limits
 impl Default for ferrosys::OpenOptions
 impl Default for ferrosys::ReadPolicy
 impl Default for ferrosys::Slack
+impl Default for ferrosys::Survey
 impl Default for ferrosys::Synthesis
 impl Default for ferrosys::Timestamp
 impl Default for ferrosys::TreeBuilder
@@ -1918,6 +1956,7 @@ impl Eq for ferrosys::RemovalError
 impl Eq for ferrosys::Severity
 impl Eq for ferrosys::Slack
 impl Eq for ferrosys::SourceEntry
+impl Eq for ferrosys::Survey
 impl Eq for ferrosys::Synthesis
 impl Eq for ferrosys::Timestamp
 impl Eq for ferrosys::TreeError
@@ -2029,6 +2068,7 @@ impl Eq for ferrosys::btrfs::SubvolumeRequest
 impl Eq for ferrosys::btrfs::Timestamp
 impl Eq for ferrosys::btrfs::TreeBlock
 impl Eq for ferrosys::btrfs::TreeRoot
+impl Eq for ferrosys::btrfs::UnverifiedData
 impl Eq for ferrosys::btrfs::VolumeLabel
 impl Eq for ferrosys::btrfs::WalkEntry
 impl Eq for ferrosys::btrfs::ondisk::BlockGroupFlags
@@ -2428,6 +2468,7 @@ impl PartialEq for ferrosys::RemovalError
 impl PartialEq for ferrosys::Severity
 impl PartialEq for ferrosys::Slack
 impl PartialEq for ferrosys::SourceEntry
+impl PartialEq for ferrosys::Survey
 impl PartialEq for ferrosys::Synthesis
 impl PartialEq for ferrosys::Timestamp
 impl PartialEq for ferrosys::TreeError
@@ -2539,6 +2580,7 @@ impl PartialEq for ferrosys::btrfs::SubvolumeRequest
 impl PartialEq for ferrosys::btrfs::Timestamp
 impl PartialEq for ferrosys::btrfs::TreeBlock
 impl PartialEq for ferrosys::btrfs::TreeRoot
+impl PartialEq for ferrosys::btrfs::UnverifiedData
 impl PartialEq for ferrosys::btrfs::VolumeLabel
 impl PartialEq for ferrosys::btrfs::WalkEntry
 impl PartialEq for ferrosys::btrfs::ondisk::BlockGroupFlags
@@ -3066,6 +3108,7 @@ pub const ferrosys::btrfs::LARGE_VOLUME: u64
 pub const ferrosys::btrfs::MAX_EXTENT_BYTES: u64
 pub const ferrosys::btrfs::MAX_NAME_LEN: usize
 pub const ferrosys::btrfs::Profile::NAMES: &'static [Self]
+pub const ferrosys::btrfs::REQUIRED_INCOMPAT: super::ondisk::IncompatFlags
 pub const ferrosys::btrfs::RESERVED_HEAD: u64
 pub const ferrosys::btrfs::STRIPE_LEN: u64
 pub const ferrosys::btrfs::SUPPORTED_INCOMPAT: super::ondisk::IncompatFlags
@@ -3158,6 +3201,7 @@ pub const ferrosys::btrfs::ondisk::InodeFlags::NODUMP: Self
 pub const ferrosys::btrfs::ondisk::InodeFlags::NONE: Self
 pub const ferrosys::btrfs::ondisk::InodeFlags::PREALLOC: Self
 pub const ferrosys::btrfs::ondisk::InodeFlags::READONLY: Self
+pub const ferrosys::btrfs::ondisk::InodeFlags::ROOT_ITEM: Self
 pub const ferrosys::btrfs::ondisk::InodeFlags::SYNC: Self
 pub const ferrosys::btrfs::ondisk::InodeItem::MINOR_BITS: u32
 pub const ferrosys::btrfs::ondisk::InodeItem::MINOR_MASK: u32
@@ -3224,6 +3268,7 @@ pub const ferrosys::btrfs::ondisk::RootFlags::NONE: Self
 pub const ferrosys::btrfs::ondisk::RootFlags::SUBVOL_DEAD: Self
 pub const ferrosys::btrfs::ondisk::RootFlags::SUBVOL_RDONLY: Self
 pub const ferrosys::btrfs::ondisk::RootItem::INODE_LEN: usize
+pub const ferrosys::btrfs::ondisk::RootItem::LEGACY_SIZE: usize
 pub const ferrosys::btrfs::ondisk::RootItem::SIZE: usize
 pub const ferrosys::btrfs::ondisk::RootRef::SIZE: usize
 pub const ferrosys::btrfs::ondisk::SUPER_INFO_SIZE: usize
@@ -3517,6 +3562,7 @@ pub const fn ferrosys::Family::as_str(self) -> &'static str
 pub const fn ferrosys::FileRange::is_empty(&self) -> bool
 pub const fn ferrosys::FileRange::len(&self) -> u64
 pub const fn ferrosys::FileRange::offset(&self) -> u64
+pub const fn ferrosys::Filesystem::family(self) -> crate::finding::Family
 pub const fn ferrosys::ImageFile::is_empty(&self) -> bool
 pub const fn ferrosys::ImageFile::len(&self) -> u64
 pub const fn ferrosys::ImageSource::fidelity(&self) -> &FidelityReport
@@ -3699,6 +3745,7 @@ pub const fn ferrosys::btrfs::ondisk::RootFlags::contains(self, other: Self) -> 
 pub const fn ferrosys::btrfs::ondisk::RootFlags::from_bits(bits: u64) -> Self
 pub const fn ferrosys::btrfs::ondisk::RootFlags::is_empty(self) -> bool
 pub const fn ferrosys::btrfs::ondisk::RootFlags::without(self, other: Self) -> Self
+pub const fn ferrosys::btrfs::ondisk::RootItem::second_half_holds(&self) -> bool
 pub const fn ferrosys::btrfs::ondisk::SuperBlock::checksum_type(&self) -> Option<ChecksumType>
 pub const fn ferrosys::btrfs::ondisk::SuperFlags::bits(self) -> u64
 pub const fn ferrosys::btrfs::ondisk::SuperFlags::contains(self, other: Self) -> bool
@@ -3804,7 +3851,7 @@ pub const fn ferrosys::ext::FileRange::len(&self) -> u64
 pub const fn ferrosys::ext::FileRange::offset(&self) -> u64
 pub const fn ferrosys::ext::FormatOptions::plan_request(&self, size_bytes: u64) -> PlanRequest
 pub const fn ferrosys::ext::HashSignedness::as_str(self) -> &'static str
-pub const fn ferrosys::ext::HashSignedness::from_flags(flags: u32) -> Self
+pub const fn ferrosys::ext::HashSignedness::from_flags(flags: u32) -> Option<Self>
 pub const fn ferrosys::ext::HashSignedness::to_flag(self) -> u32
 pub const fn ferrosys::ext::HashVersion::as_str(self) -> &'static str
 pub const fn ferrosys::ext::HashVersion::from_u8(v: u8) -> Option<Self>
@@ -3998,6 +4045,7 @@ pub ferrosys::Attributes::xattrs: Vec<crate::xattr::Xattr>
 pub ferrosys::Bound::Entries
 pub ferrosys::Bound::FileBytes
 pub ferrosys::Bound::PathBytes
+pub ferrosys::Bound::TotalBytes
 pub ferrosys::Child::kind: NodeKind
 pub ferrosys::Child::name: Vec<u8>
 pub ferrosys::Child::node: N
@@ -4013,6 +4061,7 @@ pub ferrosys::CompressedForm::fork_len: Option<u64>
 pub ferrosys::CompressedForm::header: Vec<u8>
 pub ferrosys::Darwin::bsd_flags: u32
 pub ferrosys::Darwin::compressed: Option<CompressedFile>
+pub ferrosys::DetectError::Ambiguous::families: Vec<Filesystem>
 pub ferrosys::DetectError::Io::kind: std::io::ErrorKind
 pub ferrosys::DetectError::Io::message: String
 pub ferrosys::DetectError::Unrecognized
@@ -4138,7 +4187,7 @@ pub ferrosys::NodeKind::Socket
 pub ferrosys::NodeKind::Symlink
 pub ferrosys::OpenError::Detect(crate::detect::DetectError)
 pub ferrosys::OpenError::Refused::family: crate::finding::Family
-pub ferrosys::OpenError::Refused::message: String
+pub ferrosys::OpenError::Refused::reason: crate::tree::TreeError
 pub ferrosys::OpenOptions::base: u64
 pub ferrosys::OpenOptions::len: Option<u64>
 pub ferrosys::OpenOptions::limits: Limits
@@ -4170,6 +4219,8 @@ pub ferrosys::SourceEntry::kind: EntryKind
 pub ferrosys::SourceEntry::meta: Metadata
 pub ferrosys::SourceEntry::path: Vec<u8>
 pub ferrosys::SourceEntry::xattrs: Vec<crate::xattr::Xattr>
+pub ferrosys::Survey::entries: u64
+pub ferrosys::Survey::file_bytes: u64
 pub ferrosys::Synthesis::dir_mode: u16
 pub ferrosys::Synthesis::file_mode: u16
 pub ferrosys::Synthesis::gid: u32
@@ -4290,6 +4341,8 @@ pub ferrosys::apfs::FormatError::ContentsOnFirstVolume
 pub ferrosys::apfs::FormatError::DoesNotFit::ceiling: u64
 pub ferrosys::apfs::FormatError::FirmlinkAttributeHeld::path: Vec<u8>
 pub ferrosys::apfs::FormatError::FirmlinkNotDirectory::path: Vec<u8>
+pub ferrosys::apfs::FormatError::FirmlinkRepeated::first: Vec<u8>
+pub ferrosys::apfs::FormatError::FirmlinkRepeated::path: Vec<u8>
 pub ferrosys::apfs::FormatError::FirmlinksOutsideGroup::slot: u32
 pub ferrosys::apfs::FormatError::Geometry(super::geometry::GeometryError)
 pub ferrosys::apfs::FormatError::GroupOneSlot::slot: u32
@@ -4454,6 +4507,8 @@ pub ferrosys::apfs::ReadError::OutOfRange::block: u64
 pub ferrosys::apfs::ReadError::Parse(super::ondisk::ParseError)
 pub ferrosys::apfs::ReadError::PathTooLong::path: Vec<u8>
 pub ferrosys::apfs::ReadError::RepeatedDirectory::inode: u64
+pub ferrosys::apfs::ReadError::RepeatedName::directory: u64
+pub ferrosys::apfs::ReadError::RepeatedName::name: Vec<u8>
 pub ferrosys::apfs::ReadError::RevertPending::slot: usize
 pub ferrosys::apfs::ReadError::SymlinkLoop::path: Vec<u8>
 pub ferrosys::apfs::ReadError::TooManyEntries::limit: usize
@@ -4840,10 +4895,13 @@ pub ferrosys::btrfs::Content::data_bytes: u64
 pub ferrosys::btrfs::Content::data_extents: u64
 pub ferrosys::btrfs::Content::directories: u64
 pub ferrosys::btrfs::Content::files: u64
+pub ferrosys::btrfs::Content::joined_bytes: u64
 pub ferrosys::btrfs::Content::longest_name: u32
 pub ferrosys::btrfs::Content::longest_value: u64
+pub ferrosys::btrfs::Content::name_bytes: u64
 pub ferrosys::btrfs::Content::names: u64
 pub ferrosys::btrfs::Content::subvolumes: u64
+pub ferrosys::btrfs::Content::value_bytes: u64
 pub ferrosys::btrfs::Content::xattrs: u64
 pub ferrosys::btrfs::Entry::index: u64
 pub ferrosys::btrfs::Entry::kind: super::ondisk::DirEntryType
@@ -4855,6 +4913,7 @@ pub ferrosys::btrfs::FormatError::Geometry(super::geometry::GeometryError)
 pub ferrosys::btrfs::FormatError::ImageTooLargeInMemory::bytes: u64
 pub ferrosys::btrfs::FormatError::Io(std::io::Error)
 pub ferrosys::btrfs::FormatError::LayoutUnsettled
+pub ferrosys::btrfs::FormatError::LinksNeedExtref::names: usize
 pub ferrosys::btrfs::FormatError::Model(super::model::ModelError)
 pub ferrosys::btrfs::FormatError::RecordTooLarge::bytes: usize
 pub ferrosys::btrfs::FormatError::RecordTooLarge::capacity: usize
@@ -4879,6 +4938,8 @@ pub ferrosys::btrfs::GeometryError::ContentTooLarge::needed: u64
 pub ferrosys::btrfs::GeometryError::ContentTooLarge::volume_bytes: u64
 pub ferrosys::btrfs::GeometryError::FeatureIncoherent::feature: &'static str
 pub ferrosys::btrfs::GeometryError::FeatureIncoherent::requires: &'static str
+pub ferrosys::btrfs::GeometryError::FeatureRequired::bits: u64
+pub ferrosys::btrfs::GeometryError::FeatureRequired::names: String
 pub ferrosys::btrfs::GeometryError::FeatureUnsupported::bits: u64
 pub ferrosys::btrfs::GeometryError::FeatureUnsupported::names: String
 pub ferrosys::btrfs::GeometryError::NodeSizeUnsupported::bytes: u32
@@ -4909,6 +4970,8 @@ pub ferrosys::btrfs::Mirror::OutsideDevice
 pub ferrosys::btrfs::Mirror::Present
 pub ferrosys::btrfs::Mirror::Present::generation: u64
 pub ferrosys::btrfs::Mirror::Truncated
+pub ferrosys::btrfs::Mirror::Unreadable
+pub ferrosys::btrfs::Mirror::Unreadable::generation: u64
 pub ferrosys::btrfs::Mirror::Unverifiable
 pub ferrosys::btrfs::Mirror::Unverifiable::csum_type: u16
 pub ferrosys::btrfs::ModelError::Acl::path: Vec<u8>
@@ -5023,6 +5086,7 @@ pub ferrosys::btrfs::ReadError::FileTooLarge::tree: u64
 pub ferrosys::btrfs::ReadError::HostileName::name: Vec<u8>
 pub ferrosys::btrfs::ReadError::Io::kind: std::io::ErrorKind
 pub ferrosys::btrfs::ReadError::Io::message: String
+pub ferrosys::btrfs::ReadError::LiveLogTree::log_root: u64
 pub ferrosys::btrfs::ReadError::MirrorDisagreement::at: u64
 pub ferrosys::btrfs::ReadError::MirrorDisagreement::fault: &'static str
 pub ferrosys::btrfs::ReadError::MirrorDisagreement::mirror: usize
@@ -5042,6 +5106,9 @@ pub ferrosys::btrfs::ReadError::Parse(super::ondisk::ParseError)
 pub ferrosys::btrfs::ReadError::PathTooLong::path: Vec<u8>
 pub ferrosys::btrfs::ReadError::RepeatedDirectory::inode: u64
 pub ferrosys::btrfs::ReadError::RepeatedDirectory::tree: u64
+pub ferrosys::btrfs::ReadError::RepeatedName::directory: u64
+pub ferrosys::btrfs::ReadError::RepeatedName::name: Vec<u8>
+pub ferrosys::btrfs::ReadError::RepeatedName::tree: u64
 pub ferrosys::btrfs::ReadError::SymlinkLoop::path: Vec<u8>
 pub ferrosys::btrfs::ReadError::TooManyEntries::limit: usize
 pub ferrosys::btrfs::ReadError::TooManyEntries::objectid: u64
@@ -5095,6 +5162,10 @@ pub ferrosys::btrfs::TreeRoot::bytenr: u64
 pub ferrosys::btrfs::TreeRoot::generation: u64
 pub ferrosys::btrfs::TreeRoot::level: u8
 pub ferrosys::btrfs::TreeRoot::objectid: u64
+pub ferrosys::btrfs::UnverifiedData::inode: u64
+pub ferrosys::btrfs::UnverifiedData::logical: u64
+pub ferrosys::btrfs::UnverifiedData::mismatch: bool
+pub ferrosys::btrfs::UnverifiedData::tree: u64
 pub ferrosys::btrfs::WalkEntry::node: Node
 pub ferrosys::btrfs::WalkEntry::path: Vec<u8>
 pub ferrosys::btrfs::ondisk::BlockGroupItem::chunk_objectid: u64
@@ -5495,6 +5566,7 @@ pub ferrosys::exfat::ReadError::FatCount::count: u8
 pub ferrosys::exfat::ReadError::FileTooLarge::limit: u64
 pub ferrosys::exfat::ReadError::FileTooLarge::size: u64
 pub ferrosys::exfat::ReadError::HostileName::index: u32
+pub ferrosys::exfat::ReadError::IllFormedLabel
 pub ferrosys::exfat::ReadError::IllFormedName::index: u32
 pub ferrosys::exfat::ReadError::IncompleteEntrySet::detail: String
 pub ferrosys::exfat::ReadError::IncompleteEntrySet::index: u32
@@ -5536,6 +5608,8 @@ pub ferrosys::exfat::ReadError::SecondBitmap
 pub ferrosys::exfat::ReadError::SetChecksumMismatch::computed: u16
 pub ferrosys::exfat::ReadError::SetChecksumMismatch::index: u32
 pub ferrosys::exfat::ReadError::SetChecksumMismatch::stored: u16
+pub ferrosys::exfat::ReadError::SourceTooShort::held: u64
+pub ferrosys::exfat::ReadError::SourceTooShort::sectors: u64
 pub ferrosys::exfat::ReadError::StraySecondaryEntry::index: u32
 pub ferrosys::exfat::ReadError::StreamPastHeap::declared: u64
 pub ferrosys::exfat::ReadError::StreamPastHeap::limit: u64
@@ -5544,10 +5618,14 @@ pub ferrosys::exfat::ReadError::StreamTooShort::held: u64
 pub ferrosys::exfat::ReadError::StreamTooShort::start: u32
 pub ferrosys::exfat::ReadError::StreamWithoutAllocation::declared: u64
 pub ferrosys::exfat::ReadError::StreamWithoutAllocation::index: u32
+pub ferrosys::exfat::ReadError::StreamsPastHeap::clusters: u64
+pub ferrosys::exfat::ReadError::StreamsPastHeap::limit: u32
 pub ferrosys::exfat::ReadError::TexFat
 pub ferrosys::exfat::ReadError::UnknownCriticalEntry::entry_type: u8
 pub ferrosys::exfat::ReadError::UnknownCriticalEntry::index: u32
 pub ferrosys::exfat::ReadError::UnknownMinorRevision::minor: u8
+pub ferrosys::exfat::ReadError::UnsetTimestamp::field: &'static str
+pub ferrosys::exfat::ReadError::UnsetTimestamp::index: u32
 pub ferrosys::exfat::ReadError::UpcaseChecksumMismatch::computed: u32
 pub ferrosys::exfat::ReadError::UpcaseChecksumMismatch::stored: u32
 pub ferrosys::exfat::ReadError::UpcaseMandatoryMapping::character: u16
@@ -5726,6 +5804,9 @@ pub ferrosys::ext::Family::Btrfs
 pub ferrosys::ext::Family::ExFat
 pub ferrosys::ext::Family::Ext
 pub ferrosys::ext::Family::Fat
+pub ferrosys::ext::FeatureError::BitsNotWritten::compat: u32
+pub ferrosys::ext::FeatureError::BitsNotWritten::incompat: u32
+pub ferrosys::ext::FeatureError::BitsNotWritten::ro_compat: u32
 pub ferrosys::ext::FeatureError::BlockSize::block_size: u32
 pub ferrosys::ext::FeatureError::CsumSeedWithoutMetadataCsum
 pub ferrosys::ext::FeatureError::FiletypeRequired
@@ -5784,6 +5865,7 @@ pub ferrosys::ext::FormatError::SlackShareTooLarge::hundredths: u16
 pub ferrosys::ext::FormatError::SlackShareTooLarge::limit: u16
 pub ferrosys::ext::FormatError::TooManyInodes::available: u32
 pub ferrosys::ext::FormatError::TooManyInodes::needed: u32
+pub ferrosys::ext::FormatOptions::accepted_loss: crate::fidelity::AcceptedLoss
 pub ferrosys::ext::FormatOptions::errors: ErrorBehavior
 pub ferrosys::ext::FormatOptions::feature: crate::feature::FeatureSet
 pub ferrosys::ext::FormatOptions::fixed_time: Option<crate::time::Timestamp>
@@ -5797,6 +5879,7 @@ pub ferrosys::ext::FormatOptions::reserved: crate::geometry::ReservedRatio
 pub ferrosys::ext::FormatOptions::time: crate::time::Timestamp
 pub ferrosys::ext::FormatOptions::uuid: [u8; 16]
 pub ferrosys::ext::FormatOptions::volume_name: [u8; 16]
+pub ferrosys::ext::FsModel::fidelity: crate::fidelity::FidelityReport
 pub ferrosys::ext::FsModel::first_free_inode: u32
 pub ferrosys::ext::FsModel::inodes: std::collections::BTreeMap<u32, ModelInode>
 pub ferrosys::ext::GeometryError::BlockCountNeeds64Bit::blocks: u64
@@ -5810,6 +5893,11 @@ pub ferrosys::ext::GeometryError::DescriptorsExceedGroup::overhead: u64
 pub ferrosys::ext::GeometryError::Feature(crate::feature::FeatureError)
 pub ferrosys::ext::GeometryError::FinalGroupTooSmall::blocks: u64
 pub ferrosys::ext::GeometryError::FinalGroupTooSmall::overhead: u64
+pub ferrosys::ext::GeometryError::GroupTooSmall::blocks: u64
+pub ferrosys::ext::GeometryError::GroupTooSmall::group: u32
+pub ferrosys::ext::GeometryError::GroupTooSmall::overhead: u64
+pub ferrosys::ext::GeometryError::GrowTargetNeeds64Bit::limit: u64
+pub ferrosys::ext::GeometryError::GrowTargetNeeds64Bit::target: u64
 pub ferrosys::ext::GeometryError::GrowTargetNeedsResizeInode
 pub ferrosys::ext::GeometryError::GrowTargetTooLarge::limit: u64
 pub ferrosys::ext::GeometryError::GrowTargetTooLarge::needed: u64
@@ -5819,6 +5907,8 @@ pub ferrosys::ext::GeometryError::InodesTooDense::inodes_per_group: u64
 pub ferrosys::ext::GeometryError::InodesTooDense::limit: u64
 pub ferrosys::ext::GeometryError::ReservationNeeds32BitBlocks::blocks: u64
 pub ferrosys::ext::GeometryError::ReservationNeeds32BitBlocks::limit: u64
+pub ferrosys::ext::GeometryError::TablesPastEnd::blocks: u64
+pub ferrosys::ext::GeometryError::TablesPastEnd::end: u64
 pub ferrosys::ext::GeometryError::TooManyGroups::blocks: u64
 pub ferrosys::ext::GeometryError::TooManyGroups::groups: u64
 pub ferrosys::ext::GeometryError::TooManyGroups::limit: u64
@@ -5852,13 +5942,14 @@ pub ferrosys::ext::IdentityChange::uuid: Option<[u8; 16]>
 pub ferrosys::ext::IdentityChange::volume_name: Option<[u8; 16]>
 pub ferrosys::ext::IdentityError::BackupNotASuperblock::block: u64
 pub ferrosys::ext::IdentityError::BackupNotASuperblock::group: u32
-pub ferrosys::ext::IdentityError::BackupPastEnd::blocks: u64
-pub ferrosys::ext::IdentityError::BackupPastEnd::group: u32
 pub ferrosys::ext::IdentityError::ChecksumSeedPointless
+pub ferrosys::ext::IdentityError::FilesystemPastEnd::blocks: u64
+pub ferrosys::ext::IdentityError::FilesystemPastEnd::filesystem: u64
 pub ferrosys::ext::IdentityError::Io(std::io::Error)
 pub ferrosys::ext::IdentityError::JournalChecksumMismatch::computed: u32
 pub ferrosys::ext::IdentityError::JournalChecksumMismatch::found: u32
 pub ferrosys::ext::IdentityError::JournalChecksumUnsupported::checksum_type: u8
+pub ferrosys::ext::IdentityError::JournalHoldsTransactions
 pub ferrosys::ext::IdentityError::NeedsRecovery
 pub ferrosys::ext::IdentityError::Read(crate::read::ReadError)
 pub ferrosys::ext::IdentityError::SuperblockChecksumMismatch::computed: u32
@@ -5917,6 +6008,7 @@ pub ferrosys::ext::Metadata::gid: u32
 pub ferrosys::ext::Metadata::mode: u16
 pub ferrosys::ext::Metadata::mtime: crate::time::Timestamp
 pub ferrosys::ext::Metadata::uid: u32
+pub ferrosys::ext::ModelConfig::accepted_loss: crate::fidelity::AcceptedLoss
 pub ferrosys::ext::ModelConfig::block_size: u32
 pub ferrosys::ext::ModelConfig::default_time: crate::time::Timestamp
 pub ferrosys::ext::ModelConfig::dir_nlink: bool
@@ -5975,6 +6067,8 @@ pub ferrosys::ext::ModelError::TimestampOutOfRange::secs: i64
 pub ferrosys::ext::ModelError::TooManyLinks::path: Vec<u8>
 pub ferrosys::ext::ModelError::TooManyLinks::target: Vec<u8>
 pub ferrosys::ext::ModelError::XattrNameTooLong::path: Vec<u8>
+pub ferrosys::ext::ModelError::XattrNamespaceNotHeld::name: Vec<u8>
+pub ferrosys::ext::ModelError::XattrNamespaceNotHeld::path: Vec<u8>
 pub ferrosys::ext::ModelError::XattrsTooLarge::needed: usize
 pub ferrosys::ext::ModelError::XattrsTooLarge::path: Vec<u8>
 pub ferrosys::ext::ModelError::XattrsWithoutFeature::path: Vec<u8>
@@ -6000,6 +6094,8 @@ pub ferrosys::ext::Profile::Ext4
 pub ferrosys::ext::ReadError::BadDirectory
 pub ferrosys::ext::ReadError::BadExtentTree
 pub ferrosys::ext::ReadError::BadInlineData::fault: &'static str
+pub ferrosys::ext::ReadError::BadInodeType::file_type: u16
+pub ferrosys::ext::ReadError::BadInodeType::inode: u32
 pub ferrosys::ext::ReadError::BadJournal
 pub ferrosys::ext::ReadError::BadMmpBlock::block: u64
 pub ferrosys::ext::ReadError::BadOrphanFile
@@ -6010,6 +6106,7 @@ pub ferrosys::ext::ReadError::ChecksumMismatch::index: u64
 pub ferrosys::ext::ReadError::ChecksumMismatch::object: &'static str
 pub ferrosys::ext::ReadError::ChecksumMismatch::stored: u32
 pub ferrosys::ext::ReadError::DirEntryNoSuchInode::inode: u32
+pub ferrosys::ext::ReadError::DirEntryUnusedInode::inode: u32
 pub ferrosys::ext::ReadError::DirectoryBlocksShared::inode: u32
 pub ferrosys::ext::ReadError::Encrypted::node: &'static str
 pub ferrosys::ext::ReadError::ErrorsDetected
@@ -6020,13 +6117,16 @@ pub ferrosys::ext::ReadError::HostileName::inode: u32
 pub ferrosys::ext::ReadError::IndexFlagOnNonDirectory::inode: u32
 pub ferrosys::ext::ReadError::IndexFlagWithoutFeature::inode: u32
 pub ferrosys::ext::ReadError::IndexMisplacesName::inode: u32
+pub ferrosys::ext::ReadError::IndexOmitsBlock::inode: u32
 pub ferrosys::ext::ReadError::InodeInUninitGroup::inode: u32
+pub ferrosys::ext::ReadError::InodeNotADirectory
 pub ferrosys::ext::ReadError::Io::kind: std::io::ErrorKind
 pub ferrosys::ext::ReadError::Io::message: String
 pub ferrosys::ext::ReadError::JournalCopyChecksum::block: u64
 pub ferrosys::ext::ReadError::JournalCopyChecksum::computed: u32
 pub ferrosys::ext::ReadError::JournalCopyChecksum::sequence: u32
 pub ferrosys::ext::ReadError::JournalCopyChecksum::stored: u32
+pub ferrosys::ext::ReadError::JournalHoldsTransactions::start: u32
 pub ferrosys::ext::ReadError::JournalMalformed::detail: &'static str
 pub ferrosys::ext::ReadError::JournalMalformed::log_block: u32
 pub ferrosys::ext::ReadError::JournalUnsupported::feature: &'static str
@@ -6034,6 +6134,7 @@ pub ferrosys::ext::ReadError::LargeFileWithoutFeature::inode: u32
 pub ferrosys::ext::ReadError::LargeFileWithoutFeature::size: u64
 pub ferrosys::ext::ReadError::MalformedAcl::name: Vec<u8>
 pub ferrosys::ext::ReadError::MalformedAcl::source: crate::acl::AclError
+pub ferrosys::ext::ReadError::MappingBlockShared::block: u64
 pub ferrosys::ext::ReadError::MetadataOutsideGroup::block: u64
 pub ferrosys::ext::ReadError::MetadataOutsideGroup::group: u32
 pub ferrosys::ext::ReadError::MetadataOutsideGroup::what: &'static str
@@ -6047,6 +6148,8 @@ pub ferrosys::ext::ReadError::OutOfRange::what: &'static str
 pub ferrosys::ext::ReadError::Parse(crate::ondisk::ParseError)
 pub ferrosys::ext::ReadError::PathTooLong::limit: usize
 pub ferrosys::ext::ReadError::RepeatedDirectory::inode: u32
+pub ferrosys::ext::ReadError::RepeatedName::inode: u32
+pub ferrosys::ext::ReadError::RootNotADirectory::file_type: u16
 pub ferrosys::ext::ReadError::SourceTooShort::blocks: u64
 pub ferrosys::ext::ReadError::SourceTooShort::held: u64
 pub ferrosys::ext::ReadError::SymlinkLoop::path: Vec<u8>
@@ -6057,6 +6160,7 @@ pub ferrosys::ext::ReadError::UnsupportedLayout::layout: &'static str
 pub ferrosys::ext::ReadError::WalkTooLarge::limit: usize
 pub ferrosys::ext::ReadError::XattrBlockWithoutFeature::block: u64
 pub ferrosys::ext::ReadError::XattrBlockWithoutFeature::inode: u32
+pub ferrosys::ext::ReadError::XattrNameWithoutNamespace::name: Vec<u8>
 pub ferrosys::ext::ReadPolicy::Lenient
 pub ferrosys::ext::ReadPolicy::Strict
 pub ferrosys::ext::RemovalError::NotHeld::path: Vec<u8>
@@ -6311,6 +6415,8 @@ pub ferrosys::fat::GeometryError::VolumeTooLarge::sectors: u64
 pub ferrosys::fat::LabelError::Empty
 pub ferrosys::fat::LabelError::InvalidByte::at: usize
 pub ferrosys::fat::LabelError::InvalidByte::byte: u8
+pub ferrosys::fat::LabelError::NotAscii::at: usize
+pub ferrosys::fat::LabelError::NotAscii::ch: char
 pub ferrosys::fat::LabelError::TooLong::bytes: usize
 pub ferrosys::fat::LabelError::TooLong::limit: usize
 pub ferrosys::fat::Location::cluster: Option<u32>
@@ -6386,10 +6492,12 @@ pub ferrosys::fat::ReadError::ChainTooShort::read: u64
 pub ferrosys::fat::ReadError::ChainTooShort::size: u64
 pub ferrosys::fat::ReadError::ChainTooShort::start: u32
 pub ferrosys::fat::ReadError::ClusterOutOfRange::cluster: u32
+pub ferrosys::fat::ReadError::CrossLinkedDirectory::cluster: u32
 pub ferrosys::fat::ReadError::DirectoryTooLong::index: u32
 pub ferrosys::fat::ReadError::DirectoryTooLong::limit: u64
 pub ferrosys::fat::ReadError::DirectoryWithSize::index: u32
 pub ferrosys::fat::ReadError::DirectoryWithSize::size: u32
+pub ferrosys::fat::ReadError::DirectoryWithoutAllocation::index: u32
 pub ferrosys::fat::ReadError::DotEntryTarget::expected: u32
 pub ferrosys::fat::ReadError::DotEntryTarget::found: u32
 pub ferrosys::fat::ReadError::DotEntryTarget::name: &'static str
@@ -6397,6 +6505,8 @@ pub ferrosys::fat::ReadError::DotEntryTarget::path: Vec<u8>
 pub ferrosys::fat::ReadError::EntriesAfterEnd::index: u32
 pub ferrosys::fat::ReadError::FileTooLarge::limit: u64
 pub ferrosys::fat::ReadError::FileTooLarge::size: u64
+pub ferrosys::fat::ReadError::FilesPastVolume::clusters: u64
+pub ferrosys::fat::ReadError::FilesPastVolume::limit: u32
 pub ferrosys::fat::ReadError::FreeCountOutOfRange::clusters: u32
 pub ferrosys::fat::ReadError::FreeCountOutOfRange::stated: u32
 pub ferrosys::fat::ReadError::FreeCountStale::counted: u32
@@ -6436,6 +6546,8 @@ pub ferrosys::fat::ReadError::SectorOutOfRange::sector: u32
 pub ferrosys::fat::ReadError::SectorOutOfRange::total_sectors: u32
 pub ferrosys::fat::ReadError::SizeWithoutAllocation::index: u32
 pub ferrosys::fat::ReadError::SizeWithoutAllocation::size: u32
+pub ferrosys::fat::ReadError::SourceTooShort::held: u32
+pub ferrosys::fat::ReadError::SourceTooShort::sectors: u32
 pub ferrosys::fat::ReadError::TableMismatch::cluster: u32
 pub ferrosys::fat::ReadError::TableMismatch::copy: u32
 pub ferrosys::fat::ReadError::TableMismatch::first: u32
@@ -6443,6 +6555,8 @@ pub ferrosys::fat::ReadError::TableMismatch::other: u32
 pub ferrosys::fat::ReadError::TablePaddingMismatch::copy: u32
 pub ferrosys::fat::ReadError::UninterpretedShortName::byte: u8
 pub ferrosys::fat::ReadError::UninterpretedShortName::index: u32
+pub ferrosys::fat::ReadError::UnsetTimestamp::field: &'static str
+pub ferrosys::fat::ReadError::UnsetTimestamp::index: u32
 pub ferrosys::fat::ReadError::VolumeDirty
 pub ferrosys::fat::ReadError::WalkTooLarge::limit: usize
 pub ferrosys::fat::ReservedSectors::Auto
@@ -6532,6 +6646,7 @@ pub fn ferrosys::Acl::decode(bytes: &[u8]) -> Result<Option<Self>, AclError>
 pub fn ferrosys::Acl::encode(&self) -> Vec<u8>
 pub fn ferrosys::Acl::entries(&self) -> &[AclEntry]
 pub fn ferrosys::Acl::new(entries: Vec<AclEntry>) -> Result<Self, AclError>
+pub fn ferrosys::ArchiveSink::budget(self, bytes: u64) -> Self in impl<W: Write> ferrosys::ArchiveSink<W>
 pub fn ferrosys::ArchiveSink::new(out: W) -> Self in impl<W: Write> ferrosys::ArchiveSink<W>
 pub fn ferrosys::ArchiveSink::synthesis(self, synthesis: Synthesis) -> Self in impl<W: Write> ferrosys::ArchiveSink<W>
 pub fn ferrosys::ArchiveSink::write_tree<T: FsTree>(self, tree: &mut T) -> Result<FidelityReport, ArchiveError> in impl<W: Write> ferrosys::ArchiveSink<W>
@@ -6547,6 +6662,7 @@ pub fn ferrosys::Darwin::compressed(self, form: CompressedFile) -> Self
 pub fn ferrosys::Deviation::is_source_failure(&self) -> bool /* required */
 pub fn ferrosys::Deviation::severity(&self) -> Severity /* required */
 pub fn ferrosys::Deviation::to_finding(&self, unit: u32) -> Finding /* required */
+pub fn ferrosys::DirectorySink::budget(self, bytes: u64) -> Self
 pub fn ferrosys::DirectorySink::new(root: impl AsRef<Path>) -> Result<Self, HostError>
 pub fn ferrosys::DirectorySink::skip_privileged(self) -> Self
 pub fn ferrosys::DirectorySink::skip_unsupported(self) -> Self
@@ -6856,9 +6972,11 @@ pub fn ferrosys::btrfs::Reader::read_dir(&mut self, node: &Node) -> Result<Vec<E
 pub fn ferrosys::btrfs::Reader::read_into(&mut self, node: &Node, offset: u64, buf: &mut [u8]) -> Result<usize, ReadError> in impl<R: Read + Seek> ferrosys::btrfs::Reader<R>
 pub fn ferrosys::btrfs::Reader::root(&mut self) -> Result<Node, ReadError> in impl<R: Read + Seek> ferrosys::btrfs::Reader<R>
 pub fn ferrosys::btrfs::Reader::scan(&mut self) -> ScanReport in impl<R: Read + Seek> ferrosys::btrfs::Reader<R>
+pub fn ferrosys::btrfs::Reader::scan_with_data(&mut self) -> ScanReport in impl<R: Read + Seek> ferrosys::btrfs::Reader<R>
 pub fn ferrosys::btrfs::Reader::step(&mut self, dir: &Node, entry: &Entry) -> Result<Node, ReadError> in impl<R: Read + Seek> ferrosys::btrfs::Reader<R>
 pub fn ferrosys::btrfs::Reader::subvolumes(&self) -> &[Subvolume] in impl<R: Read + Seek> ferrosys::btrfs::Reader<R>
 pub fn ferrosys::btrfs::Reader::top_level(&self) -> &Subvolume in impl<R: Read + Seek> ferrosys::btrfs::Reader<R>
+pub fn ferrosys::btrfs::Reader::unverified_data(&self) -> impl Iterator<Item = &UnverifiedData> in impl<R: Read + Seek> ferrosys::btrfs::Reader<R>
 pub fn ferrosys::btrfs::Reader::verify_data(&mut self, node: &Node) -> Result<(), ReadError> in impl<R: Read + Seek> ferrosys::btrfs::Reader<R>
 pub fn ferrosys::btrfs::Reader::volume(&self) -> &Volume<R> in impl<R: Read + Seek> ferrosys::btrfs::Reader<R>
 pub fn ferrosys::btrfs::Reader::volume_mut(&mut self) -> &mut Volume<R> in impl<R: Read + Seek> ferrosys::btrfs::Reader<R>
@@ -6987,6 +7105,7 @@ pub fn ferrosys::btrfs::plan_layout(request: &PlanRequest) -> Result<BtrfsLayout
 pub fn ferrosys::btrfs::tree_name(objectid: u64) -> String
 pub fn ferrosys::crc32c(seed: u32, data: &[u8]) -> u32
 pub fn ferrosys::detect<R: Read + Seek>(src: R) -> Result<Filesystem, DetectError>
+pub fn ferrosys::detect_all<R: Read + Seek>(src: R, options: &DetectOptions) -> Result<Vec<Filesystem>, DetectError>
 pub fn ferrosys::detect_with<R: Read + Seek>(src: R, options: &DetectOptions) -> Result<Filesystem, DetectError>
 pub fn ferrosys::exfat::Anomaly::to_finding(&self, bytes_per_sector: u32) -> Finding
 pub fn ferrosys::exfat::FormatPlan::fidelity(&self) -> &FidelityReport
@@ -7106,8 +7225,10 @@ pub fn ferrosys::ext::FormatOptions::identity_pin(&self) -> String
 pub fn ferrosys::ext::FormatOptions::new(uuid: [u8; 16], time: Timestamp, hash_seed: [u8; 16]) -> Self
 pub fn ferrosys::ext::FormatOptions::policy_pin(&self) -> String
 pub fn ferrosys::ext::FormatOptions::profile(self, profile: Profile) -> Self
+pub fn ferrosys::ext::FormatPlan::fidelity(&self) -> &crate::fidelity::FidelityReport
 pub fn ferrosys::ext::FormatPlan::fit(source: impl Source, options: FormatOptions, slack: Slack) -> Result<Self, FormatError>
 pub fn ferrosys::ext::FormatPlan::geometry_pin(&self) -> String
+pub fn ferrosys::ext::FormatPlan::image_bytes(&self) -> u64
 pub fn ferrosys::ext::FormatPlan::layout(&self) -> &Layout
 pub fn ferrosys::ext::FormatPlan::new(source: impl Source, size_bytes: u64, options: FormatOptions) -> Result<Self, FormatError>
 pub fn ferrosys::ext::FormatPlan::size_bytes(&self) -> u64
@@ -7319,9 +7440,11 @@ pub fn ferrosys::json::Object::strings(&mut self, key: &str, values: &[&str]) in
 pub fn ferrosys::json::Object::u64(&mut self, key: &str, value: u64) in impl<'a> ferrosys::json::Object<'a>
 pub fn ferrosys::json::Object::u64s(&mut self, key: &str, values: &[u64]) in impl<'a> ferrosys::json::Object<'a>
 pub fn ferrosys::open<R: Read + Seek>(src: R) -> Result<FsReader<R>, OpenError>
+pub fn ferrosys::open_as<R: Read + Seek>(family: crate::finding::Family, src: R, options: &crate::policy::OpenOptions) -> Result<FsReader<R>, OpenError>
 pub fn ferrosys::open_with<R: Read + Seek>(src: R, options: &crate::policy::OpenOptions) -> Result<FsReader<R>, OpenError>
 pub fn ferrosys::printable(bytes: &[u8]) -> String
 pub fn ferrosys::push_json_string(out: &mut String, s: &str)
+pub fn ferrosys::survey<T: FsTree>(tree: &mut T, synthesis: &crate::fidelity::Synthesis) -> Result<Survey, TreeError>
 pub mod ferrosys
 pub mod ferrosys::apfs
 pub mod ferrosys::apfs::ondisk

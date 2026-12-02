@@ -36,6 +36,7 @@
 #[non_exhaustive] pub ferrosys::AclError::Malformed
 #[non_exhaustive] pub ferrosys::AclError::MissingRequired
 #[non_exhaustive] pub ferrosys::AclError::UndefinedId
+#[non_exhaustive] pub ferrosys::DetectError::Ambiguous
 #[non_exhaustive] pub ferrosys::DetectError::Io
 #[non_exhaustive] pub ferrosys::OpenError::Refused
 #[non_exhaustive] pub ferrosys::RemovalError::NotHeld
@@ -47,12 +48,14 @@
 #[non_exhaustive] pub ferrosys::btrfs::FormatError::DataExhausted
 #[non_exhaustive] pub ferrosys::btrfs::FormatError::DoesNotFit
 #[non_exhaustive] pub ferrosys::btrfs::FormatError::ImageTooLargeInMemory
+#[non_exhaustive] pub ferrosys::btrfs::FormatError::LinksNeedExtref
 #[non_exhaustive] pub ferrosys::btrfs::FormatError::RecordTooLarge
 #[non_exhaustive] pub ferrosys::btrfs::FormatError::SlackShareTooLarge
 #[non_exhaustive] pub ferrosys::btrfs::FormatError::TimeOutOfRange
 #[non_exhaustive] pub ferrosys::btrfs::GeometryError::ChunkMapTooLarge
 #[non_exhaustive] pub ferrosys::btrfs::GeometryError::ContentTooLarge
 #[non_exhaustive] pub ferrosys::btrfs::GeometryError::FeatureIncoherent
+#[non_exhaustive] pub ferrosys::btrfs::GeometryError::FeatureRequired
 #[non_exhaustive] pub ferrosys::btrfs::GeometryError::FeatureUnsupported
 #[non_exhaustive] pub ferrosys::btrfs::GeometryError::NodeSizeUnsupported
 #[non_exhaustive] pub ferrosys::btrfs::GeometryError::SectorSizeUnsupported
@@ -103,6 +106,7 @@
 #[non_exhaustive] pub ferrosys::btrfs::ReadError::FileTooLarge
 #[non_exhaustive] pub ferrosys::btrfs::ReadError::HostileName
 #[non_exhaustive] pub ferrosys::btrfs::ReadError::Io
+#[non_exhaustive] pub ferrosys::btrfs::ReadError::LiveLogTree
 #[non_exhaustive] pub ferrosys::btrfs::ReadError::MirrorDisagreement
 #[non_exhaustive] pub ferrosys::btrfs::ReadError::MisplacedSuperblock
 #[non_exhaustive] pub ferrosys::btrfs::ReadError::MissingDataChecksum
@@ -114,6 +118,7 @@
 #[non_exhaustive] pub ferrosys::btrfs::ReadError::NotFound
 #[non_exhaustive] pub ferrosys::btrfs::ReadError::PathTooLong
 #[non_exhaustive] pub ferrosys::btrfs::ReadError::RepeatedDirectory
+#[non_exhaustive] pub ferrosys::btrfs::ReadError::RepeatedName
 #[non_exhaustive] pub ferrosys::btrfs::ReadError::SymlinkLoop
 #[non_exhaustive] pub ferrosys::btrfs::ReadError::TooManyEntries
 #[non_exhaustive] pub ferrosys::btrfs::ReadError::TreeCycle
@@ -140,6 +145,7 @@
 #[non_exhaustive] pub struct ferrosys::Metadata
 #[non_exhaustive] pub struct ferrosys::OpenOptions
 #[non_exhaustive] pub struct ferrosys::SourceEntry
+#[non_exhaustive] pub struct ferrosys::Survey
 #[non_exhaustive] pub struct ferrosys::Synthesis
 #[non_exhaustive] pub struct ferrosys::TreeEntry<N>
 #[non_exhaustive] pub struct ferrosys::Usage
@@ -156,6 +162,7 @@
 #[non_exhaustive] pub struct ferrosys::btrfs::Slack
 #[non_exhaustive] pub struct ferrosys::btrfs::Subvolume
 #[non_exhaustive] pub struct ferrosys::btrfs::SubvolumeRequest
+#[non_exhaustive] pub struct ferrosys::btrfs::UnverifiedData
 #[non_exhaustive] pub struct ferrosys::btrfs::WalkEntry
 #[non_exhaustive] pub struct ferrosys::btrfs::ondisk::FileExtentItem
 #[non_exhaustive] pub struct ferrosys::btrfs::ondisk::InodeItem
@@ -213,6 +220,7 @@ impl Clone for ferrosys::RemovalError
 impl Clone for ferrosys::Severity
 impl Clone for ferrosys::Slack
 impl Clone for ferrosys::SourceEntry
+impl Clone for ferrosys::Survey
 impl Clone for ferrosys::Synthesis
 impl Clone for ferrosys::Timestamp
 impl Clone for ferrosys::TreeBuilder
@@ -249,6 +257,7 @@ impl Clone for ferrosys::btrfs::SubvolumeRequest
 impl Clone for ferrosys::btrfs::Timestamp
 impl Clone for ferrosys::btrfs::TreeBlock
 impl Clone for ferrosys::btrfs::TreeRoot
+impl Clone for ferrosys::btrfs::UnverifiedData
 impl Clone for ferrosys::btrfs::VolumeLabel
 impl Clone for ferrosys::btrfs::WalkEntry
 impl Clone for ferrosys::btrfs::ondisk::BlockGroupFlags
@@ -305,6 +314,7 @@ impl Copy for ferrosys::Property
 impl Copy for ferrosys::ReadPolicy
 impl Copy for ferrosys::Severity
 impl Copy for ferrosys::Slack
+impl Copy for ferrosys::Survey
 impl Copy for ferrosys::Synthesis
 impl Copy for ferrosys::Timestamp
 impl Copy for ferrosys::Usage
@@ -326,6 +336,7 @@ impl Copy for ferrosys::btrfs::SectorSize
 impl Copy for ferrosys::btrfs::Slack
 impl Copy for ferrosys::btrfs::Timestamp
 impl Copy for ferrosys::btrfs::TreeRoot
+impl Copy for ferrosys::btrfs::UnverifiedData
 impl Copy for ferrosys::btrfs::VolumeLabel
 impl Copy for ferrosys::btrfs::ondisk::BlockGroupFlags
 impl Copy for ferrosys::btrfs::ondisk::BlockGroupItem
@@ -399,6 +410,7 @@ impl Debug for ferrosys::RemovalError
 impl Debug for ferrosys::Severity
 impl Debug for ferrosys::Slack
 impl Debug for ferrosys::SourceEntry
+impl Debug for ferrosys::Survey
 impl Debug for ferrosys::Synthesis
 impl Debug for ferrosys::Timestamp
 impl Debug for ferrosys::TreeBuilder
@@ -437,6 +449,7 @@ impl Debug for ferrosys::btrfs::SubvolumeRequest
 impl Debug for ferrosys::btrfs::Timestamp
 impl Debug for ferrosys::btrfs::TreeBlock
 impl Debug for ferrosys::btrfs::TreeRoot
+impl Debug for ferrosys::btrfs::UnverifiedData
 impl Debug for ferrosys::btrfs::VolumeLabel
 impl Debug for ferrosys::btrfs::WalkEntry
 impl Debug for ferrosys::btrfs::ondisk::BlockGroupFlags
@@ -486,6 +499,7 @@ impl Default for ferrosys::Limits
 impl Default for ferrosys::OpenOptions
 impl Default for ferrosys::ReadPolicy
 impl Default for ferrosys::Slack
+impl Default for ferrosys::Survey
 impl Default for ferrosys::Synthesis
 impl Default for ferrosys::Timestamp
 impl Default for ferrosys::TreeBuilder
@@ -550,6 +564,7 @@ impl Eq for ferrosys::RemovalError
 impl Eq for ferrosys::Severity
 impl Eq for ferrosys::Slack
 impl Eq for ferrosys::SourceEntry
+impl Eq for ferrosys::Survey
 impl Eq for ferrosys::Synthesis
 impl Eq for ferrosys::Timestamp
 impl Eq for ferrosys::TreeError
@@ -584,6 +599,7 @@ impl Eq for ferrosys::btrfs::SubvolumeRequest
 impl Eq for ferrosys::btrfs::Timestamp
 impl Eq for ferrosys::btrfs::TreeBlock
 impl Eq for ferrosys::btrfs::TreeRoot
+impl Eq for ferrosys::btrfs::UnverifiedData
 impl Eq for ferrosys::btrfs::VolumeLabel
 impl Eq for ferrosys::btrfs::WalkEntry
 impl Eq for ferrosys::btrfs::ondisk::BlockGroupFlags
@@ -710,6 +726,7 @@ impl PartialEq for ferrosys::RemovalError
 impl PartialEq for ferrosys::Severity
 impl PartialEq for ferrosys::Slack
 impl PartialEq for ferrosys::SourceEntry
+impl PartialEq for ferrosys::Survey
 impl PartialEq for ferrosys::Synthesis
 impl PartialEq for ferrosys::Timestamp
 impl PartialEq for ferrosys::TreeError
@@ -744,6 +761,7 @@ impl PartialEq for ferrosys::btrfs::SubvolumeRequest
 impl PartialEq for ferrosys::btrfs::Timestamp
 impl PartialEq for ferrosys::btrfs::TreeBlock
 impl PartialEq for ferrosys::btrfs::TreeRoot
+impl PartialEq for ferrosys::btrfs::UnverifiedData
 impl PartialEq for ferrosys::btrfs::VolumeLabel
 impl PartialEq for ferrosys::btrfs::WalkEntry
 impl PartialEq for ferrosys::btrfs::ondisk::BlockGroupFlags
@@ -846,6 +864,7 @@ pub const ferrosys::btrfs::LARGE_VOLUME: u64
 pub const ferrosys::btrfs::MAX_EXTENT_BYTES: u64
 pub const ferrosys::btrfs::MAX_NAME_LEN: usize
 pub const ferrosys::btrfs::Profile::NAMES: &'static [Self]
+pub const ferrosys::btrfs::REQUIRED_INCOMPAT: super::ondisk::IncompatFlags
 pub const ferrosys::btrfs::RESERVED_HEAD: u64
 pub const ferrosys::btrfs::STRIPE_LEN: u64
 pub const ferrosys::btrfs::SUPPORTED_INCOMPAT: super::ondisk::IncompatFlags
@@ -938,6 +957,7 @@ pub const ferrosys::btrfs::ondisk::InodeFlags::NODUMP: Self
 pub const ferrosys::btrfs::ondisk::InodeFlags::NONE: Self
 pub const ferrosys::btrfs::ondisk::InodeFlags::PREALLOC: Self
 pub const ferrosys::btrfs::ondisk::InodeFlags::READONLY: Self
+pub const ferrosys::btrfs::ondisk::InodeFlags::ROOT_ITEM: Self
 pub const ferrosys::btrfs::ondisk::InodeFlags::SYNC: Self
 pub const ferrosys::btrfs::ondisk::InodeItem::MINOR_BITS: u32
 pub const ferrosys::btrfs::ondisk::InodeItem::MINOR_MASK: u32
@@ -1004,6 +1024,7 @@ pub const ferrosys::btrfs::ondisk::RootFlags::NONE: Self
 pub const ferrosys::btrfs::ondisk::RootFlags::SUBVOL_DEAD: Self
 pub const ferrosys::btrfs::ondisk::RootFlags::SUBVOL_RDONLY: Self
 pub const ferrosys::btrfs::ondisk::RootItem::INODE_LEN: usize
+pub const ferrosys::btrfs::ondisk::RootItem::LEGACY_SIZE: usize
 pub const ferrosys::btrfs::ondisk::RootItem::SIZE: usize
 pub const ferrosys::btrfs::ondisk::RootRef::SIZE: usize
 pub const ferrosys::btrfs::ondisk::SUPER_INFO_SIZE: usize
@@ -1064,6 +1085,7 @@ pub const fn ferrosys::Family::as_str(self) -> &'static str
 pub const fn ferrosys::FileRange::is_empty(&self) -> bool
 pub const fn ferrosys::FileRange::len(&self) -> u64
 pub const fn ferrosys::FileRange::offset(&self) -> u64
+pub const fn ferrosys::Filesystem::family(self) -> crate::finding::Family
 pub const fn ferrosys::ImageFile::is_empty(&self) -> bool
 pub const fn ferrosys::ImageFile::len(&self) -> u64
 pub const fn ferrosys::ImageSource::fidelity(&self) -> &FidelityReport
@@ -1186,6 +1208,7 @@ pub const fn ferrosys::btrfs::ondisk::RootFlags::contains(self, other: Self) -> 
 pub const fn ferrosys::btrfs::ondisk::RootFlags::from_bits(bits: u64) -> Self
 pub const fn ferrosys::btrfs::ondisk::RootFlags::is_empty(self) -> bool
 pub const fn ferrosys::btrfs::ondisk::RootFlags::without(self, other: Self) -> Self
+pub const fn ferrosys::btrfs::ondisk::RootItem::second_half_holds(&self) -> bool
 pub const fn ferrosys::btrfs::ondisk::SuperBlock::checksum_type(&self) -> Option<ChecksumType>
 pub const fn ferrosys::btrfs::ondisk::SuperFlags::bits(self) -> u64
 pub const fn ferrosys::btrfs::ondisk::SuperFlags::contains(self, other: Self) -> bool
@@ -1217,6 +1240,7 @@ pub ferrosys::Attributes::xattrs: Vec<crate::xattr::Xattr>
 pub ferrosys::Bound::Entries
 pub ferrosys::Bound::FileBytes
 pub ferrosys::Bound::PathBytes
+pub ferrosys::Bound::TotalBytes
 pub ferrosys::Child::kind: NodeKind
 pub ferrosys::Child::name: Vec<u8>
 pub ferrosys::Child::node: N
@@ -1232,6 +1256,7 @@ pub ferrosys::CompressedForm::fork_len: Option<u64>
 pub ferrosys::CompressedForm::header: Vec<u8>
 pub ferrosys::Darwin::bsd_flags: u32
 pub ferrosys::Darwin::compressed: Option<CompressedFile>
+pub ferrosys::DetectError::Ambiguous::families: Vec<Filesystem>
 pub ferrosys::DetectError::Io::kind: std::io::ErrorKind
 pub ferrosys::DetectError::Io::message: String
 pub ferrosys::DetectError::Unrecognized
@@ -1294,7 +1319,7 @@ pub ferrosys::NodeKind::Socket
 pub ferrosys::NodeKind::Symlink
 pub ferrosys::OpenError::Detect(crate::detect::DetectError)
 pub ferrosys::OpenError::Refused::family: crate::finding::Family
-pub ferrosys::OpenError::Refused::message: String
+pub ferrosys::OpenError::Refused::reason: crate::tree::TreeError
 pub ferrosys::OpenOptions::base: u64
 pub ferrosys::OpenOptions::len: Option<u64>
 pub ferrosys::OpenOptions::limits: Limits
@@ -1326,6 +1351,8 @@ pub ferrosys::SourceEntry::kind: EntryKind
 pub ferrosys::SourceEntry::meta: Metadata
 pub ferrosys::SourceEntry::path: Vec<u8>
 pub ferrosys::SourceEntry::xattrs: Vec<crate::xattr::Xattr>
+pub ferrosys::Survey::entries: u64
+pub ferrosys::Survey::file_bytes: u64
 pub ferrosys::Synthesis::dir_mode: u16
 pub ferrosys::Synthesis::file_mode: u16
 pub ferrosys::Synthesis::gid: u32
@@ -1376,10 +1403,13 @@ pub ferrosys::btrfs::Content::data_bytes: u64
 pub ferrosys::btrfs::Content::data_extents: u64
 pub ferrosys::btrfs::Content::directories: u64
 pub ferrosys::btrfs::Content::files: u64
+pub ferrosys::btrfs::Content::joined_bytes: u64
 pub ferrosys::btrfs::Content::longest_name: u32
 pub ferrosys::btrfs::Content::longest_value: u64
+pub ferrosys::btrfs::Content::name_bytes: u64
 pub ferrosys::btrfs::Content::names: u64
 pub ferrosys::btrfs::Content::subvolumes: u64
+pub ferrosys::btrfs::Content::value_bytes: u64
 pub ferrosys::btrfs::Content::xattrs: u64
 pub ferrosys::btrfs::Entry::index: u64
 pub ferrosys::btrfs::Entry::kind: super::ondisk::DirEntryType
@@ -1391,6 +1421,7 @@ pub ferrosys::btrfs::FormatError::Geometry(super::geometry::GeometryError)
 pub ferrosys::btrfs::FormatError::ImageTooLargeInMemory::bytes: u64
 pub ferrosys::btrfs::FormatError::Io(std::io::Error)
 pub ferrosys::btrfs::FormatError::LayoutUnsettled
+pub ferrosys::btrfs::FormatError::LinksNeedExtref::names: usize
 pub ferrosys::btrfs::FormatError::Model(super::model::ModelError)
 pub ferrosys::btrfs::FormatError::RecordTooLarge::bytes: usize
 pub ferrosys::btrfs::FormatError::RecordTooLarge::capacity: usize
@@ -1415,6 +1446,8 @@ pub ferrosys::btrfs::GeometryError::ContentTooLarge::needed: u64
 pub ferrosys::btrfs::GeometryError::ContentTooLarge::volume_bytes: u64
 pub ferrosys::btrfs::GeometryError::FeatureIncoherent::feature: &'static str
 pub ferrosys::btrfs::GeometryError::FeatureIncoherent::requires: &'static str
+pub ferrosys::btrfs::GeometryError::FeatureRequired::bits: u64
+pub ferrosys::btrfs::GeometryError::FeatureRequired::names: String
 pub ferrosys::btrfs::GeometryError::FeatureUnsupported::bits: u64
 pub ferrosys::btrfs::GeometryError::FeatureUnsupported::names: String
 pub ferrosys::btrfs::GeometryError::NodeSizeUnsupported::bytes: u32
@@ -1445,6 +1478,8 @@ pub ferrosys::btrfs::Mirror::OutsideDevice
 pub ferrosys::btrfs::Mirror::Present
 pub ferrosys::btrfs::Mirror::Present::generation: u64
 pub ferrosys::btrfs::Mirror::Truncated
+pub ferrosys::btrfs::Mirror::Unreadable
+pub ferrosys::btrfs::Mirror::Unreadable::generation: u64
 pub ferrosys::btrfs::Mirror::Unverifiable
 pub ferrosys::btrfs::Mirror::Unverifiable::csum_type: u16
 pub ferrosys::btrfs::ModelError::Acl::path: Vec<u8>
@@ -1559,6 +1594,7 @@ pub ferrosys::btrfs::ReadError::FileTooLarge::tree: u64
 pub ferrosys::btrfs::ReadError::HostileName::name: Vec<u8>
 pub ferrosys::btrfs::ReadError::Io::kind: std::io::ErrorKind
 pub ferrosys::btrfs::ReadError::Io::message: String
+pub ferrosys::btrfs::ReadError::LiveLogTree::log_root: u64
 pub ferrosys::btrfs::ReadError::MirrorDisagreement::at: u64
 pub ferrosys::btrfs::ReadError::MirrorDisagreement::fault: &'static str
 pub ferrosys::btrfs::ReadError::MirrorDisagreement::mirror: usize
@@ -1578,6 +1614,9 @@ pub ferrosys::btrfs::ReadError::Parse(super::ondisk::ParseError)
 pub ferrosys::btrfs::ReadError::PathTooLong::path: Vec<u8>
 pub ferrosys::btrfs::ReadError::RepeatedDirectory::inode: u64
 pub ferrosys::btrfs::ReadError::RepeatedDirectory::tree: u64
+pub ferrosys::btrfs::ReadError::RepeatedName::directory: u64
+pub ferrosys::btrfs::ReadError::RepeatedName::name: Vec<u8>
+pub ferrosys::btrfs::ReadError::RepeatedName::tree: u64
 pub ferrosys::btrfs::ReadError::SymlinkLoop::path: Vec<u8>
 pub ferrosys::btrfs::ReadError::TooManyEntries::limit: usize
 pub ferrosys::btrfs::ReadError::TooManyEntries::objectid: u64
@@ -1631,6 +1670,10 @@ pub ferrosys::btrfs::TreeRoot::bytenr: u64
 pub ferrosys::btrfs::TreeRoot::generation: u64
 pub ferrosys::btrfs::TreeRoot::level: u8
 pub ferrosys::btrfs::TreeRoot::objectid: u64
+pub ferrosys::btrfs::UnverifiedData::inode: u64
+pub ferrosys::btrfs::UnverifiedData::logical: u64
+pub ferrosys::btrfs::UnverifiedData::mismatch: bool
+pub ferrosys::btrfs::UnverifiedData::tree: u64
 pub ferrosys::btrfs::WalkEntry::node: Node
 pub ferrosys::btrfs::WalkEntry::path: Vec<u8>
 pub ferrosys::btrfs::ondisk::BlockGroupItem::chunk_objectid: u64
@@ -1990,9 +2033,11 @@ pub fn ferrosys::btrfs::Reader::read_dir(&mut self, node: &Node) -> Result<Vec<E
 pub fn ferrosys::btrfs::Reader::read_into(&mut self, node: &Node, offset: u64, buf: &mut [u8]) -> Result<usize, ReadError> in impl<R: Read + Seek> ferrosys::btrfs::Reader<R>
 pub fn ferrosys::btrfs::Reader::root(&mut self) -> Result<Node, ReadError> in impl<R: Read + Seek> ferrosys::btrfs::Reader<R>
 pub fn ferrosys::btrfs::Reader::scan(&mut self) -> ScanReport in impl<R: Read + Seek> ferrosys::btrfs::Reader<R>
+pub fn ferrosys::btrfs::Reader::scan_with_data(&mut self) -> ScanReport in impl<R: Read + Seek> ferrosys::btrfs::Reader<R>
 pub fn ferrosys::btrfs::Reader::step(&mut self, dir: &Node, entry: &Entry) -> Result<Node, ReadError> in impl<R: Read + Seek> ferrosys::btrfs::Reader<R>
 pub fn ferrosys::btrfs::Reader::subvolumes(&self) -> &[Subvolume] in impl<R: Read + Seek> ferrosys::btrfs::Reader<R>
 pub fn ferrosys::btrfs::Reader::top_level(&self) -> &Subvolume in impl<R: Read + Seek> ferrosys::btrfs::Reader<R>
+pub fn ferrosys::btrfs::Reader::unverified_data(&self) -> impl Iterator<Item = &UnverifiedData> in impl<R: Read + Seek> ferrosys::btrfs::Reader<R>
 pub fn ferrosys::btrfs::Reader::verify_data(&mut self, node: &Node) -> Result<(), ReadError> in impl<R: Read + Seek> ferrosys::btrfs::Reader<R>
 pub fn ferrosys::btrfs::Reader::volume(&self) -> &Volume<R> in impl<R: Read + Seek> ferrosys::btrfs::Reader<R>
 pub fn ferrosys::btrfs::Reader::volume_mut(&mut self) -> &mut Volume<R> in impl<R: Read + Seek> ferrosys::btrfs::Reader<R>
@@ -2121,6 +2166,7 @@ pub fn ferrosys::btrfs::plan_layout(request: &PlanRequest) -> Result<BtrfsLayout
 pub fn ferrosys::btrfs::tree_name(objectid: u64) -> String
 pub fn ferrosys::crc32c(seed: u32, data: &[u8]) -> u32
 pub fn ferrosys::detect<R: Read + Seek>(src: R) -> Result<Filesystem, DetectError>
+pub fn ferrosys::detect_all<R: Read + Seek>(src: R, options: &DetectOptions) -> Result<Vec<Filesystem>, DetectError>
 pub fn ferrosys::detect_with<R: Read + Seek>(src: R, options: &DetectOptions) -> Result<Filesystem, DetectError>
 pub fn ferrosys::hex(bytes: &[u8]) -> String
 pub fn ferrosys::json::Array::end(self) in impl<'a> ferrosys::json::Array<'a>
@@ -2139,9 +2185,11 @@ pub fn ferrosys::json::Object::strings(&mut self, key: &str, values: &[&str]) in
 pub fn ferrosys::json::Object::u64(&mut self, key: &str, value: u64) in impl<'a> ferrosys::json::Object<'a>
 pub fn ferrosys::json::Object::u64s(&mut self, key: &str, values: &[u64]) in impl<'a> ferrosys::json::Object<'a>
 pub fn ferrosys::open<R: Read + Seek>(src: R) -> Result<FsReader<R>, OpenError>
+pub fn ferrosys::open_as<R: Read + Seek>(family: crate::finding::Family, src: R, options: &crate::policy::OpenOptions) -> Result<FsReader<R>, OpenError>
 pub fn ferrosys::open_with<R: Read + Seek>(src: R, options: &crate::policy::OpenOptions) -> Result<FsReader<R>, OpenError>
 pub fn ferrosys::printable(bytes: &[u8]) -> String
 pub fn ferrosys::push_json_string(out: &mut String, s: &str)
+pub fn ferrosys::survey<T: FsTree>(tree: &mut T, synthesis: &crate::fidelity::Synthesis) -> Result<Survey, TreeError>
 pub mod ferrosys
 pub mod ferrosys::btrfs
 pub mod ferrosys::btrfs::ondisk

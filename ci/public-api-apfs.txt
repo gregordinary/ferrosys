@@ -35,6 +35,7 @@
 #[non_exhaustive] pub ferrosys::AclError::Malformed
 #[non_exhaustive] pub ferrosys::AclError::MissingRequired
 #[non_exhaustive] pub ferrosys::AclError::UndefinedId
+#[non_exhaustive] pub ferrosys::DetectError::Ambiguous
 #[non_exhaustive] pub ferrosys::DetectError::Io
 #[non_exhaustive] pub ferrosys::OpenError::Refused
 #[non_exhaustive] pub ferrosys::RemovalError::NotHeld
@@ -54,6 +55,7 @@
 #[non_exhaustive] pub ferrosys::apfs::FormatError::DoesNotFit
 #[non_exhaustive] pub ferrosys::apfs::FormatError::FirmlinkAttributeHeld
 #[non_exhaustive] pub ferrosys::apfs::FormatError::FirmlinkNotDirectory
+#[non_exhaustive] pub ferrosys::apfs::FormatError::FirmlinkRepeated
 #[non_exhaustive] pub ferrosys::apfs::FormatError::FirmlinksOutsideGroup
 #[non_exhaustive] pub ferrosys::apfs::FormatError::GroupOneSlot
 #[non_exhaustive] pub ferrosys::apfs::FormatError::GroupSlot
@@ -123,6 +125,7 @@
 #[non_exhaustive] pub ferrosys::apfs::ReadError::OutOfRange
 #[non_exhaustive] pub ferrosys::apfs::ReadError::PathTooLong
 #[non_exhaustive] pub ferrosys::apfs::ReadError::RepeatedDirectory
+#[non_exhaustive] pub ferrosys::apfs::ReadError::RepeatedName
 #[non_exhaustive] pub ferrosys::apfs::ReadError::RevertPending
 #[non_exhaustive] pub ferrosys::apfs::ReadError::SymlinkLoop
 #[non_exhaustive] pub ferrosys::apfs::ReadError::TooManyEntries
@@ -157,6 +160,7 @@
 #[non_exhaustive] pub struct ferrosys::Metadata
 #[non_exhaustive] pub struct ferrosys::OpenOptions
 #[non_exhaustive] pub struct ferrosys::SourceEntry
+#[non_exhaustive] pub struct ferrosys::Survey
 #[non_exhaustive] pub struct ferrosys::Synthesis
 #[non_exhaustive] pub struct ferrosys::TreeEntry<N>
 #[non_exhaustive] pub struct ferrosys::Usage
@@ -220,6 +224,7 @@ impl Clone for ferrosys::RemovalError
 impl Clone for ferrosys::Severity
 impl Clone for ferrosys::Slack
 impl Clone for ferrosys::SourceEntry
+impl Clone for ferrosys::Survey
 impl Clone for ferrosys::Synthesis
 impl Clone for ferrosys::Timestamp
 impl Clone for ferrosys::TreeBuilder
@@ -320,6 +325,7 @@ impl Copy for ferrosys::Property
 impl Copy for ferrosys::ReadPolicy
 impl Copy for ferrosys::Severity
 impl Copy for ferrosys::Slack
+impl Copy for ferrosys::Survey
 impl Copy for ferrosys::Synthesis
 impl Copy for ferrosys::Timestamp
 impl Copy for ferrosys::Usage
@@ -411,6 +417,7 @@ impl Debug for ferrosys::RemovalError
 impl Debug for ferrosys::Severity
 impl Debug for ferrosys::Slack
 impl Debug for ferrosys::SourceEntry
+impl Debug for ferrosys::Survey
 impl Debug for ferrosys::Synthesis
 impl Debug for ferrosys::Timestamp
 impl Debug for ferrosys::TreeBuilder
@@ -505,6 +512,7 @@ impl Default for ferrosys::Limits
 impl Default for ferrosys::OpenOptions
 impl Default for ferrosys::ReadPolicy
 impl Default for ferrosys::Slack
+impl Default for ferrosys::Survey
 impl Default for ferrosys::Synthesis
 impl Default for ferrosys::Timestamp
 impl Default for ferrosys::TreeBuilder
@@ -580,6 +588,7 @@ impl Eq for ferrosys::RemovalError
 impl Eq for ferrosys::Severity
 impl Eq for ferrosys::Slack
 impl Eq for ferrosys::SourceEntry
+impl Eq for ferrosys::Survey
 impl Eq for ferrosys::Synthesis
 impl Eq for ferrosys::Timestamp
 impl Eq for ferrosys::TreeError
@@ -744,6 +753,7 @@ impl PartialEq for ferrosys::RemovalError
 impl PartialEq for ferrosys::Severity
 impl PartialEq for ferrosys::Slack
 impl PartialEq for ferrosys::SourceEntry
+impl PartialEq for ferrosys::Survey
 impl PartialEq for ferrosys::Synthesis
 impl PartialEq for ferrosys::Timestamp
 impl PartialEq for ferrosys::TreeError
@@ -1068,6 +1078,7 @@ pub const fn ferrosys::Family::as_str(self) -> &'static str
 pub const fn ferrosys::FileRange::is_empty(&self) -> bool
 pub const fn ferrosys::FileRange::len(&self) -> u64
 pub const fn ferrosys::FileRange::offset(&self) -> u64
+pub const fn ferrosys::Filesystem::family(self) -> crate::finding::Family
 pub const fn ferrosys::ImageFile::is_empty(&self) -> bool
 pub const fn ferrosys::ImageFile::len(&self) -> u64
 pub const fn ferrosys::ImageSource::fidelity(&self) -> &FidelityReport
@@ -1172,6 +1183,7 @@ pub ferrosys::Attributes::xattrs: Vec<crate::xattr::Xattr>
 pub ferrosys::Bound::Entries
 pub ferrosys::Bound::FileBytes
 pub ferrosys::Bound::PathBytes
+pub ferrosys::Bound::TotalBytes
 pub ferrosys::Child::kind: NodeKind
 pub ferrosys::Child::name: Vec<u8>
 pub ferrosys::Child::node: N
@@ -1187,6 +1199,7 @@ pub ferrosys::CompressedForm::fork_len: Option<u64>
 pub ferrosys::CompressedForm::header: Vec<u8>
 pub ferrosys::Darwin::bsd_flags: u32
 pub ferrosys::Darwin::compressed: Option<CompressedFile>
+pub ferrosys::DetectError::Ambiguous::families: Vec<Filesystem>
 pub ferrosys::DetectError::Io::kind: std::io::ErrorKind
 pub ferrosys::DetectError::Io::message: String
 pub ferrosys::DetectError::Unrecognized
@@ -1249,7 +1262,7 @@ pub ferrosys::NodeKind::Socket
 pub ferrosys::NodeKind::Symlink
 pub ferrosys::OpenError::Detect(crate::detect::DetectError)
 pub ferrosys::OpenError::Refused::family: crate::finding::Family
-pub ferrosys::OpenError::Refused::message: String
+pub ferrosys::OpenError::Refused::reason: crate::tree::TreeError
 pub ferrosys::OpenOptions::base: u64
 pub ferrosys::OpenOptions::len: Option<u64>
 pub ferrosys::OpenOptions::limits: Limits
@@ -1281,6 +1294,8 @@ pub ferrosys::SourceEntry::kind: EntryKind
 pub ferrosys::SourceEntry::meta: Metadata
 pub ferrosys::SourceEntry::path: Vec<u8>
 pub ferrosys::SourceEntry::xattrs: Vec<crate::xattr::Xattr>
+pub ferrosys::Survey::entries: u64
+pub ferrosys::Survey::file_bytes: u64
 pub ferrosys::Synthesis::dir_mode: u16
 pub ferrosys::Synthesis::file_mode: u16
 pub ferrosys::Synthesis::gid: u32
@@ -1401,6 +1416,8 @@ pub ferrosys::apfs::FormatError::ContentsOnFirstVolume
 pub ferrosys::apfs::FormatError::DoesNotFit::ceiling: u64
 pub ferrosys::apfs::FormatError::FirmlinkAttributeHeld::path: Vec<u8>
 pub ferrosys::apfs::FormatError::FirmlinkNotDirectory::path: Vec<u8>
+pub ferrosys::apfs::FormatError::FirmlinkRepeated::first: Vec<u8>
+pub ferrosys::apfs::FormatError::FirmlinkRepeated::path: Vec<u8>
 pub ferrosys::apfs::FormatError::FirmlinksOutsideGroup::slot: u32
 pub ferrosys::apfs::FormatError::Geometry(super::geometry::GeometryError)
 pub ferrosys::apfs::FormatError::GroupOneSlot::slot: u32
@@ -1565,6 +1582,8 @@ pub ferrosys::apfs::ReadError::OutOfRange::block: u64
 pub ferrosys::apfs::ReadError::Parse(super::ondisk::ParseError)
 pub ferrosys::apfs::ReadError::PathTooLong::path: Vec<u8>
 pub ferrosys::apfs::ReadError::RepeatedDirectory::inode: u64
+pub ferrosys::apfs::ReadError::RepeatedName::directory: u64
+pub ferrosys::apfs::ReadError::RepeatedName::name: Vec<u8>
 pub ferrosys::apfs::ReadError::RevertPending::slot: usize
 pub ferrosys::apfs::ReadError::SymlinkLoop::path: Vec<u8>
 pub ferrosys::apfs::ReadError::TooManyEntries::limit: usize
@@ -2186,6 +2205,7 @@ pub fn ferrosys::apfs::ondisk::xattr_name(key: &[u8]) -> Result<&[u8], super::Pa
 pub fn ferrosys::apfs::plan_layout(request: &PlanRequest) -> Result<ApfsLayout, GeometryError>
 pub fn ferrosys::crc32c(seed: u32, data: &[u8]) -> u32
 pub fn ferrosys::detect<R: Read + Seek>(src: R) -> Result<Filesystem, DetectError>
+pub fn ferrosys::detect_all<R: Read + Seek>(src: R, options: &DetectOptions) -> Result<Vec<Filesystem>, DetectError>
 pub fn ferrosys::detect_with<R: Read + Seek>(src: R, options: &DetectOptions) -> Result<Filesystem, DetectError>
 pub fn ferrosys::hex(bytes: &[u8]) -> String
 pub fn ferrosys::json::Array::end(self) in impl<'a> ferrosys::json::Array<'a>
@@ -2204,9 +2224,11 @@ pub fn ferrosys::json::Object::strings(&mut self, key: &str, values: &[&str]) in
 pub fn ferrosys::json::Object::u64(&mut self, key: &str, value: u64) in impl<'a> ferrosys::json::Object<'a>
 pub fn ferrosys::json::Object::u64s(&mut self, key: &str, values: &[u64]) in impl<'a> ferrosys::json::Object<'a>
 pub fn ferrosys::open<R: Read + Seek>(src: R) -> Result<FsReader<R>, OpenError>
+pub fn ferrosys::open_as<R: Read + Seek>(family: crate::finding::Family, src: R, options: &crate::policy::OpenOptions) -> Result<FsReader<R>, OpenError>
 pub fn ferrosys::open_with<R: Read + Seek>(src: R, options: &crate::policy::OpenOptions) -> Result<FsReader<R>, OpenError>
 pub fn ferrosys::printable(bytes: &[u8]) -> String
 pub fn ferrosys::push_json_string(out: &mut String, s: &str)
+pub fn ferrosys::survey<T: FsTree>(tree: &mut T, synthesis: &crate::fidelity::Synthesis) -> Result<Survey, TreeError>
 pub mod ferrosys
 pub mod ferrosys::apfs
 pub mod ferrosys::apfs::ondisk
