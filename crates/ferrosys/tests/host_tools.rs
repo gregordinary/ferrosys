@@ -1251,6 +1251,90 @@ fn e2fsck_accepts_a_xattr_set_split_between_inode_and_block() {
 }
 
 #[test]
+fn e2fsck_faults_an_attribute_block_naming_no_namespace_which_a_format_never_writes() {
+    if !available("e2fsck") {
+        return;
+    }
+    // The format stores an attribute's namespace as an index, and a name in none of the
+    // indexed namespaces has index 0 to go under. The pinned e2fsck reports an attribute
+    // block holding such an entry as corrupt, which is the observation the writer's rule
+    // rests on, so it is asserted here against a block made to hold one: the fixture's
+    // entry is moved from the user index to index 0, on an image with no checksum over
+    // the block to disagree.
+    let time = Timestamp::from_secs(FAKE_TIME as i64);
+    let tree = |name: &[u8]| {
+        TreeBuilder::new()
+            .file(b"/f".to_vec(), b"abc".to_vec(), Metadata::new(0o644, time))
+            .xattr(name.to_vec(), vec![b'A'; 300])
+    };
+    let mut plain = options();
+    plain.feature = plain
+        .feature
+        .with_feature("metadata_csum", false)
+        .expect("a known name")
+        .with_feature("metadata_csum_seed", false)
+        .expect("a known name");
+    let mut bytes = format(tree(b"user.big"), 16 * MIB, plain)
+        .expect("format")
+        .into_bytes();
+    let block = {
+        let mut r = Reader::open(io::Cursor::new(&bytes)).expect("open");
+        let (_, inode) = r.lookup(b"/f").expect("lookup");
+        assert_ne!(inode.file_acl, 0, "the attribute spilled to a block");
+        usize::try_from(inode.file_acl).unwrap() * 4096
+    };
+    // An entry's second byte is its name index; the first entry follows the 32-byte header.
+    assert_eq!(bytes[block + 33], 1, "the entry is under the user index");
+    let healthy = tempfile::NamedTempFile::new().expect("temp file");
+    std::fs::write(healthy.path(), &bytes).expect("write");
+    e2fsck_clean(healthy.path()).expect("the fixture is sound before the index moves");
+    bytes[block + 33] = 0;
+    let moved = tempfile::NamedTempFile::new().expect("temp file");
+    std::fs::write(moved.path(), &bytes).expect("write");
+    let said = e2fsck_clean(moved.path()).expect_err("e2fsck faults the block");
+    assert!(
+        said.contains("Extended attribute block") && said.contains("invalid name"),
+        "the complaint is about the name:\n{said}"
+    );
+
+    // So a source naming such an attribute is refused, and a format accepting the loss
+    // writes the rest of the set into an image the checker passes.
+    let outside = || tree(b"com.apple.quarantine").xattr(b"user.kept".to_vec(), vec![b'B'; 300]);
+    let refused = FormatPlan::new(outside(), 16 * MIB, options()).err();
+    assert!(
+        refused
+            .as_ref()
+            .is_some_and(|e| e.to_string().contains("com.apple.quarantine")),
+        "the refusal names the attribute: {:?}",
+        refused.map(|e| e.to_string())
+    );
+    let mut accepting = options();
+    accepting.accepted_loss =
+        ferrosys::AcceptedLoss::NONE.and(ferrosys::Property::ExtendedAttributes);
+    let plan = FormatPlan::new(outside(), 16 * MIB, accepting).expect("plan");
+    assert_eq!(
+        plan.fidelity().count(
+            ferrosys::Direction::Dropped,
+            ferrosys::Property::ExtendedAttributes
+        ),
+        1
+    );
+    let file = tempfile::NamedTempFile::new().expect("temp file");
+    plan.write_to(file.as_file()).expect("write");
+    e2fsck_clean(file.path()).expect("e2fsck accepts what is left of the set");
+    let mut r = Reader::open(std::fs::File::open(file.path()).unwrap()).expect("open");
+    let (_, inode) = r.lookup(b"/f").expect("lookup");
+    let names: Vec<_> = r
+        .xattrs(&inode)
+        .expect("attributes")
+        .into_iter()
+        .map(|x| x.name)
+        .collect();
+    assert_eq!(names, vec![b"user.kept".to_vec()]);
+    assert!(r.scan().is_clean());
+}
+
+#[test]
 fn offline_resize_matrix() {
     // `dumpe2fs` is as load-bearing here as the other two: it is what reads the grown
     // image's feature set, and the gate's whole assertion is the absence of `meta_bg`.

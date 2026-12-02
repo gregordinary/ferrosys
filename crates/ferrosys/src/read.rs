@@ -1206,6 +1206,20 @@ pub enum ReadError {
         /// What is wrong with it.
         fault: &'static str,
     },
+    /// An attribute entry stores its name under name index 0, the index of no namespace.
+    ///
+    /// The attribute reads back under the name it stores. The pinned `e2fsck` reports an
+    /// attribute block holding such an entry as corrupt (observed), and every name this
+    /// crate writes carries a namespace index, so a scan names the entry.
+    #[error(
+        "the attribute {} is stored under no namespace index",
+        crate::escape::printable(.name)
+    )]
+    #[non_exhaustive]
+    XattrNameWithoutNamespace {
+        /// The name as stored.
+        name: Vec<u8>,
+    },
     /// What was asked for is ciphertext: an encrypted file's data, an encrypted directory's
     /// names, or an encrypted symbolic link's target.
     ///
@@ -1685,6 +1699,11 @@ impl ReadError {
             // does not carry its own number.
             ReadError::MalformedAcl { .. } => {
                 (Severity::Structural, Category::Xattr, Location::default())
+            }
+            // The entry frames and its value reads; the form is one this crate does not
+            // write.
+            ReadError::XattrNameWithoutNamespace { .. } => {
+                (Severity::Conformance, Category::Xattr, Location::default())
             }
             // An inline inode's content and an attribute's value inode are each a structure a
             // read follows and cannot here, in the inode or the attribute that names it.
@@ -3775,7 +3794,7 @@ impl<R: Read + Seek> Reader<R> {
                         // it is a disagreement between two fields, not a corruption a
                         // checksum would catch.
                         self.scan_feature_coherence(n, &inode, &mut anomalies);
-                        self.scan_stored_values(n, &inode, &mut anomalies);
+                        let xattr_block_unread = self.scan_stored_values(n, &inode, &mut anomalies);
                         self.scan_inode_map(
                             n,
                             &inode,
@@ -3822,7 +3841,9 @@ impl<R: Read + Seek> Reader<R> {
                             for e in &faults {
                                 anomalies.push(anomaly_in_mapping(e, n, Category::Directory));
                             }
-                            if let Err(e) = self.verify_xattr_block_checksum(&inode, &csum) {
+                            if !xattr_block_unread
+                                && let Err(e) = self.verify_xattr_block_checksum(&inode, &csum)
+                            {
                                 anomalies.push(anomaly_in_mapping(&e, n, Category::Xattr));
                             }
                         }
@@ -3976,32 +3997,52 @@ impl<R: Read + Seek> Reader<R> {
         }
     }
 
-    /// Flag inode `ino` when a value it stores does not read: a `system.posix_acl_*`
-    /// attribute holding bytes that are not a stored ACL, among the three below.
+    /// Flag inode `ino` for what its two attribute regions hold that a read of them refuses,
+    /// and for a name stored under no namespace index.
     ///
     /// Checked on every image rather than only a checksummed one: the bytes are exactly as
-    /// they were written, so no checksum disagrees with them. What disagrees is the name
-    /// and the value — an attribute the kernel will read as an ACL and refuse — and a read
-    /// of that inode's attributes fails, so this is what says which inode holds it.
+    /// they were written, so no checksum disagrees with them. Reported here:
     ///
-    /// Three failures are reported here: a malformed ACL, a value an attribute keeps in an
-    /// inode that does not hold it, and an inline inode's content that does not hold together.
-    /// Each is a value a read follows a structure to and refuses, and none is the attribute
-    /// region's own framing, which the scan reports where it walks the region.
+    /// - A region that does not read as one: an attribute block the filesystem does not
+    ///   have, one that does not open with the attribute magic, and an entry or a value
+    ///   that runs outside its region. A read of the inode's attributes fails on each.
+    /// - A value a read follows a structure to and refuses: a `system.posix_acl_*`
+    ///   attribute holding bytes that are not a stored ACL, a value an attribute keeps in
+    ///   an inode that does not hold it, and an inline inode's content that does not hold
+    ///   together.
+    /// - A name under name index 0, which reads back as stored and which the pinned
+    ///   `e2fsck` faults in an attribute block (observed).
     ///
     /// A value kept in an inode is checked without reading it, by
     /// [`value_inode`](Self::value_inode): its flag, its length, and the feature that allows
     /// it. Only an ACL's value is read, since an ACL is what holds a rule about its bytes,
     /// and that read is bounded at [`MAX_XATTR_VALUE`]. So what a scan allocates here is
     /// bounded by the regions themselves and not by a length an entry claims.
-    fn scan_stored_values(&mut self, ino: u32, inode: &Inode, out: &mut Findings<Anomaly>) {
-        if let Err(
-            e @ (ReadError::MalformedAcl { .. }
-            | ReadError::BadValueInode { .. }
-            | ReadError::BadInlineData { .. }),
-        ) = self.check_stored_values(inode)
-        {
-            out.push(anomaly_at_inode(&e, ino));
+    ///
+    /// Returns whether the attribute block itself could not be fetched, so the caller's
+    /// checksum pass over the same block reports nothing a second time.
+    fn scan_stored_values(&mut self, ino: u32, inode: &Inode, out: &mut Findings<Anomaly>) -> bool {
+        let mut block_unread = false;
+        match self.stored_xattrs(inode) {
+            Ok(stored) => {
+                for entry in &stored {
+                    if entry.index == 0 {
+                        out.push(anomaly_at_inode(
+                            &ReadError::XattrNameWithoutNamespace {
+                                name: entry.name.clone(),
+                            },
+                            ino,
+                        ));
+                    }
+                }
+                if let Err(e) = self.check_stored_values(stored) {
+                    out.push(anomaly_in_mapping(&e, ino, Category::Xattr));
+                }
+            }
+            Err(e) => {
+                block_unread = matches!(e, ReadError::OutOfRange { .. } | ReadError::Io { .. });
+                out.push(anomaly_in_mapping(&e, ino, Category::Xattr));
+            }
         }
         // An inline file's content is read as a read of it would be. A directory's content is
         // its entries, which a read takes from the two regions and not by its size, and which
@@ -4012,12 +4053,13 @@ impl<R: Read + Seek> Reader<R> {
         {
             out.push(anomaly_at_inode(&e, ino));
         }
+        block_unread
     }
 
-    /// What [`xattrs`](Self::xattrs) refuses of `inode`'s stored values, asked without
+    /// What [`xattrs`](Self::xattrs) refuses of the values `stored` names, asked without
     /// reading a value other than an ACL's.
-    fn check_stored_values(&mut self, inode: &Inode) -> Result<(), ReadError> {
-        for entry in self.stored_xattrs(inode)? {
+    fn check_stored_values(&mut self, stored: Vec<StoredXattr>) -> Result<(), ReadError> {
+        for entry in stored {
             if entry.is_the_formats() {
                 continue;
             }
@@ -10991,6 +11033,122 @@ mod tests {
                 .any(|a| a.category == Category::Superblock),
             "the out-of-range xattr block was mis-filed against the superblock"
         );
+    }
+
+    /// An image holding `/f` with one attribute spilled to a block, the inode's number, and
+    /// the byte offset of that block. Checksums are off, so what a mutation of the block
+    /// disagrees with is the format and no checksum.
+    fn spilled_attribute_fixture() -> (Vec<u8>, u32, usize) {
+        let time = Timestamp::from_secs(1_700_000_000);
+        let src = TreeBuilder::new()
+            .file(b"/f".to_vec(), Vec::new(), Metadata::new(0o644, time))
+            .xattr(b"user.big".to_vec(), vec![b'A'; 300]);
+        let bytes = format(src, 16 * MIB, opts_no_csum()).unwrap().into_bytes();
+        let mut r = Reader::open(std::io::Cursor::new(&bytes)).unwrap();
+        let (ino, inode) = r.lookup(b"/f").expect("lookup /f");
+        assert_ne!(inode.file_acl, 0, "the attribute spilled to a block");
+        assert_eq!(r.xattrs(&inode).unwrap().len(), 1);
+        assert!(r.scan().is_clean(), "{:?}", r.scan().anomalies());
+        let at = usize::try_from(inode.file_acl).unwrap() * 4096;
+        (bytes, ino, at)
+    }
+
+    #[test]
+    fn a_scan_names_an_attribute_region_a_read_refuses() {
+        // Each mutation is one a read of the inode's attributes refuses. On an image
+        // carrying no checksum, the scan's own walk of the region is what names it.
+        let (pristine, ino, at) = spilled_attribute_fixture();
+        let inode_off = inode_offset(&pristine, ino);
+        let mutations: [(&str, &dyn Fn(&mut Vec<u8>)); 4] = [
+            ("the block's magic", &|b| b[at..at + 4].fill(0)),
+            // i_file_acl_lo is at inode offset 0x68.
+            ("a block the filesystem lacks", &|b| {
+                b[inode_off + 0x68..inode_off + 0x6c]
+                    .copy_from_slice(&0x00ff_ffffu32.to_le_bytes());
+            }),
+            // The first entry begins after the 32-byte header: e_value_offs at +2,
+            // e_value_size at +8.
+            ("a value offset past the block", &|b| {
+                b[at + 34..at + 36].copy_from_slice(&4090u16.to_le_bytes());
+            }),
+            ("a value longer than the block", &|b| {
+                b[at + 40..at + 44].copy_from_slice(&5000u32.to_le_bytes());
+            }),
+        ];
+        for (what, mutate) in mutations {
+            let mut bytes = pristine.clone();
+            mutate(&mut bytes);
+            let mut r = Reader::open(std::io::Cursor::new(&bytes)).unwrap();
+            let inode = r.inode(ino).unwrap();
+            assert!(
+                r.xattrs(&inode).is_err(),
+                "{what}: a read of the attributes is refused"
+            );
+            let report = r.scan();
+            let named: Vec<_> = report
+                .anomalies()
+                .iter()
+                .filter(|a| a.category == Category::Xattr && a.location.inode == Some(ino))
+                .collect();
+            assert_eq!(
+                named.len(),
+                1,
+                "{what}: named once against the inode: {:?}",
+                report.anomalies()
+            );
+            assert_eq!(named[0].severity, Severity::Structural, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_checksummed_scan_names_an_unreachable_attribute_block_once() {
+        // The checksum pass reads the same block the region walk does, and a block neither
+        // can fetch is one finding.
+        let time = Timestamp::from_secs(1_700_000_000);
+        let src = TreeBuilder::new().file(b"/f".to_vec(), Vec::new(), Metadata::new(0o644, time));
+        let mut bytes = format(src, 64 * MIB, opts()).unwrap().into_bytes();
+        let ino = {
+            let mut r = Reader::open(std::io::Cursor::new(&bytes)).unwrap();
+            r.lookup(b"/f").expect("lookup /f").0
+        };
+        let inode_off = inode_offset(&bytes, ino);
+        bytes[inode_off + 0x68..inode_off + 0x6c].copy_from_slice(&0x00ff_ffffu32.to_le_bytes());
+        let mut r = Reader::open(std::io::Cursor::new(&bytes)).unwrap();
+        let report = r.scan();
+        let named = report
+            .anomalies()
+            .iter()
+            .filter(|a| a.location.block == Some(0x00ff_ffff))
+            .count();
+        assert_eq!(named, 1, "{:?}", report.anomalies());
+    }
+
+    #[test]
+    fn a_scan_names_an_attribute_stored_under_no_namespace_index() {
+        // e_name_index is the second byte of an entry. Index 0 is the index of no
+        // namespace: the attribute reads back under the name it stores, and the scan says
+        // the form is one this crate does not write.
+        let (mut bytes, ino, at) = spilled_attribute_fixture();
+        assert_eq!(
+            bytes[at + 33],
+            1,
+            "the fixture's entry is under the user index"
+        );
+        bytes[at + 33] = 0;
+        let mut r = Reader::open(std::io::Cursor::new(&bytes)).unwrap();
+        let inode = r.inode(ino).unwrap();
+        let read = r.xattrs(&inode).unwrap();
+        assert_eq!(read[0].name, b"big");
+        let report = r.scan();
+        let named: Vec<_> = report
+            .anomalies()
+            .iter()
+            .filter(|a| a.category == Category::Xattr)
+            .collect();
+        assert_eq!(named.len(), 1, "{:?}", report.anomalies());
+        assert_eq!(named[0].severity, Severity::Conformance);
+        assert_eq!(named[0].location.inode, Some(ino));
+        assert!(named[0].detail.contains("big"), "{}", named[0].detail);
     }
 
     #[test]

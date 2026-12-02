@@ -170,6 +170,16 @@ fn split_name(name: &[u8]) -> (u8, &[u8]) {
     (0, name)
 }
 
+/// Whether `name` sits in a namespace the format gives an index of its own.
+///
+/// An attribute entry records its namespace as an index and stores the rest of the name
+/// (documented, the ext4 Extended Attributes page). A name in none of those namespaces has
+/// index 0 and its whole self to store, and the pinned `e2fsck` reports an attribute block
+/// holding such an entry as corrupt (observed), so a writer holds every name to this.
+pub(crate) fn has_indexed_namespace(name: &[u8]) -> bool {
+    split_name(name).0 != 0
+}
+
 /// Whether an attribute's on-disk name would be empty — a zero-length `e_name_len`.
 ///
 /// For the whole-name indices (2, 3, 8: an ACL or richacl attribute *is* its namespace,
@@ -473,12 +483,12 @@ pub(crate) fn parse_inline_stored(region: &[u8]) -> Result<Vec<Stored>, ParseErr
     parse_entries(region, IBODY_HEADER_LEN, IBODY_HEADER_LEN)
 }
 
-/// Parse an external xattr block back into attributes. An absent magic yields no
-/// attributes.
+/// Parse an external xattr block back into attributes.
 ///
 /// # Errors
 ///
-/// [`ParseError`] if an entry or value reference runs outside the block.
+/// [`ParseError`] if the block does not open with the attribute magic, or an entry or value
+/// reference runs outside the block.
 #[cfg(test)]
 pub(crate) fn parse_block(block: &[u8]) -> Result<Vec<Xattr>, ParseError> {
     Ok(attributes(parse_block_stored(block)?))
@@ -486,12 +496,29 @@ pub(crate) fn parse_block(block: &[u8]) -> Result<Vec<Xattr>, ParseError> {
 
 /// Parse an external xattr block into every entry it stores.
 ///
+/// The block is one an inode names as its attribute block, so it opens with the attribute
+/// magic (documented, the ext4 Extended Attributes page). The in-inode region differs: its
+/// magic is absent on an inode holding no attributes there.
+///
 /// # Errors
 ///
-/// [`ParseError`] if an entry or value reference runs outside the block.
+/// [`ParseError`] if the block does not open with the attribute magic, or an entry or value
+/// reference runs outside the block.
 pub(crate) fn parse_block_stored(block: &[u8]) -> Result<Vec<Stored>, ParseError> {
-    if block.len() < BLOCK_HEADER_LEN || get_u32(block, 0) != XATTR_MAGIC {
-        return Ok(Vec::new());
+    if block.len() < BLOCK_HEADER_LEN {
+        return Err(ParseError::TooShort {
+            structure: "XattrBlock",
+            need: BLOCK_HEADER_LEN,
+            got: block.len(),
+        });
+    }
+    let found = get_u32(block, 0);
+    if found != XATTR_MAGIC {
+        return Err(ParseError::BadMagic {
+            structure: "XattrBlock",
+            found,
+            expected: XATTR_MAGIC,
+        });
     }
     parse_entries(block, BLOCK_HEADER_LEN, 0)
 }
@@ -949,9 +976,18 @@ mod tests {
     }
 
     #[test]
-    fn parse_ignores_a_region_without_magic() {
+    fn an_in_inode_region_without_its_magic_holds_nothing_and_a_block_without_it_is_refused() {
         assert!(parse_inline(&[0u8; 96]).unwrap().is_empty());
-        assert!(parse_block(&[0u8; 4096]).unwrap().is_empty());
+        // A block is reached through an inode naming it as its attribute block, so one
+        // without the magic is not an attribute block.
+        assert!(matches!(
+            parse_block(&[0u8; 4096]),
+            Err(ParseError::BadMagic {
+                structure: "XattrBlock",
+                found: 0,
+                ..
+            })
+        ));
     }
 
     #[test]

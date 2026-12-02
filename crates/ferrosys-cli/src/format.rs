@@ -296,10 +296,10 @@ pub(crate) fn walked(_path: &Path, _args: &FormatArgs) -> Result<Vec<SourceEntry
 /// reads: a property this table names is one that can be typed straight back into the command
 /// line that produced it.
 ///
-/// Shared by every family whose summary reports a fidelity. FAT and exFAT lose the same six
-/// properties for the same reason, and btrfs and APFS lose none and say so in the same line, so
-/// the accounting behind this is one function in the library and what a person reads off it is
-/// one function here.
+/// Shared by every family, each of whose summaries reports a fidelity. FAT and exFAT lose the
+/// same six properties for the same reason, ext loses an extended attribute named outside its
+/// namespaces, and btrfs and APFS lose none and say so in the same line, so the accounting
+/// behind this is one type in the library and what a person reads off it is one function here.
 pub(crate) fn fidelity_table(fidelity: &ferrosys::FidelityReport) -> String {
     let summary = fidelity.summary();
     if summary.is_empty() {

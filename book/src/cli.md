@@ -386,6 +386,33 @@ with up to two decimal places. `--reserved-percent 1.5` reserves 1.5%. It defaul
 The count is exact, `floor(blocks × percent)` in integer arithmetic, so a filesystem's
 reservation is reproducible to the block.
 
+#### An extended attribute outside ext's namespaces
+
+An ext filesystem holds every property a source states, with one exception. It stores an
+extended attribute's namespace as an index and the rest of the name as text, and the
+namespaces with an index are `user.`, `trusted.`, `security.` and `system.`. A tree walked
+off a Linux host carries only those. A tar archive made on another system can carry others,
+and a build holding one stops and names the entry and the attribute:
+
+```console
+$ ferrosys format --size 64M --uuid "$(uuidgen)" --time 1700000000 \
+      --from-tar from-a-mac.tar fs.img
+ferrosys: entry /notes.txt carries the extended attribute com.apple.quarantine, which is
+outside the namespaces ext stores (user., trusted., security., system.)
+```
+
+Use `--accept-loss extended-attributes` to build anyway. The build then drops each such
+attribute, keeps every other attribute of the entry, and counts the entries that lost one in
+the summary, in the same table a FAT build prints:
+
+```console
+DIRECTION  PROPERTY             ENTRIES
+dropped    extended-attributes  1
+```
+
+A build that lost nothing says `nothing dropped or synthesized`. The other properties
+`--accept-loss` names are ones ext holds, so naming them changes nothing here.
+
 #### `--json`
 
 `--json` prints the geometry the format realized on the standard output:
@@ -398,8 +425,8 @@ $ ferrosys format --size 64M --uuid "$(uuidgen)" --time 1 --json fs.img
 
 Every JSON document this tool writes opens with the same `"schema"` field. The shape is a
 contract of its own that no command-line signature describes, so it names its own version.
-The receipt also carries `free_blocks` and `free_inodes`, read back from the filesystem
-that was just written. A format's overhead is otherwise invisible, and on a small image it
+The receipt carries what the build lost under `fidelity`, as every family's does. It also
+carries `free_blocks` and `free_inodes`, read back from the filesystem that was just written. A format's overhead is otherwise invisible, and on a small image it
 is most of it. On a `--dry-run`, where no filesystem was written to have them, both are
 `null` and `"written"` is `false`.
 

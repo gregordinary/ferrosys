@@ -248,6 +248,10 @@ pub struct ExtTarget {
     pub hash_signedness: HashSignedness,
     /// The 16-byte directory-hash seed. Defaults to the UUID's bytes.
     pub hash_seed: [u8; 16],
+    /// Which properties of the source the build may lose. Empty by default, so a build that
+    /// would drop something fails and names it. ext holds everything but an extended
+    /// attribute named outside its namespaces, so that is the one loss there is to accept.
+    pub accepted_loss: AcceptedLoss,
 }
 
 /// What only a FAT format takes.
@@ -666,8 +670,8 @@ pub enum UsageError {
     /// was asked for.
     ///
     /// `family` is a list because an option can belong to more than one: FAT and exFAT record
-    /// a name, a few attribute bits and some times and nothing else, so `--accept-loss` and
-    /// what a read of the image assumes are questions both answer and ext answers for neither.
+    /// a name, a few attribute bits and some times and nothing else, so what a read of the
+    /// image assumes is a question both answer and ext answers for neither.
     #[error("format: {flag} is an option of {family}, and this format writes {named}")]
     FlagNotForFamily {
         /// The offending option, as it is spelled.
@@ -927,9 +931,8 @@ pub fn parse(
 ///
 /// A list rather than a word because the unit is not always a family. `FIDELITY` is the two
 /// that record a name, a few attribute bits and some times and have nowhere to put anything
-/// else: what a build may lose and what a read of the image assumes are questions both of
-/// them answer identically and ext answers for neither, so an option about them belongs to a
-/// *class* of families. That is the same seam the library already shares between the two —
+/// else: what a read of the image assumes is a question both of them answer identically and
+/// ext answers for neither, so an option about it belongs to a *class* of families. That is the same seam the library already shares between the two —
 /// one loss accounting, one set of assumptions — reaching the command line.
 const EXT: &[&str] = &["ext"];
 const FAT: &[&str] = &["fat"];
@@ -937,6 +940,10 @@ const EXFAT: &[&str] = &["exfat"];
 const BTRFS: &[&str] = &["btrfs"];
 const APFS: &[&str] = &["apfs"];
 const FIDELITY: &[&str] = &["fat", "exfat"];
+/// The families with a property of a source to lose, which is the class `--accept-loss`
+/// belongs to: the two above, and ext, which holds everything a source states but an extended
+/// attribute named outside the format's namespaces.
+const LOSSY: &[&str] = &["ext", "fat", "exfat"];
 /// The families whose format records an instant of its own — ext in its superblock, FAT in
 /// its label entry, btrfs in its subvolume items, APFS in every volume's superblock — which is
 /// the class `--time` belongs to. exFAT has no field for one anywhere: every time on such a
@@ -1358,9 +1365,11 @@ fn format(args: &mut Args, source_date_epoch: Option<OsString>) -> Result<Comman
                     // Which properties of the source the build may lose. A FAT directory
                     // entry has no field for an owner, a mode, a symbolic link, a second
                     // name, a device number, or an extended attribute, so a tree carrying any
-                    // of them is refused until the caller has said which may go.
+                    // of them is refused until the caller has said which may go. An ext
+                    // filesystem stores an attribute's namespace as an index, so a tree
+                    // carrying a name outside the indexed ones is refused the same way.
                     "accept-loss" => {
-                        family_only.push(("--accept-loss", FIDELITY));
+                        family_only.push(("--accept-loss", LOSSY));
                         accepted_loss = parse::accepted_loss(&args.value(&flag, attached)?)
                             .map_err(value_err(&flag))?;
                     }
@@ -1591,6 +1600,7 @@ fn format(args: &mut Args, source_date_epoch: Option<OsString>) -> Result<Comman
                 // supplied, rather than one the tool would have to invent from a random
                 // source it does not have.
                 hash_seed: hash_seed.unwrap_or(uuid),
+                accepted_loss,
             }))
         }
         FsType::Fat(request) => {

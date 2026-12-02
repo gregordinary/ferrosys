@@ -4055,15 +4055,36 @@ fn an_option_belongs_to_a_family_or_to_the_class_that_shares_it() {
     assert!(said.contains("--volume-serial"), "{said}");
     assert!(said.contains("exfat family"), "{said}");
 
-    // But `--accept-loss` belongs to a *class* rather than to a family: the two formats that
-    // record a name, a few attribute bits and some times lose the same six properties for the
-    // same reason, so the option reaches both and is refused only for the third.
+    // But `--assume-owner` belongs to a *class* rather than to a family: the two formats that
+    // record a name, a few attribute bits and some times leave a read to fill in the same
+    // properties, so the option reaches both and is refused for a format that records them.
     let out = run(&[
         "format",
         "--size",
         "64M",
         "--uuid",
         UUID,
+        "--time",
+        TIME,
+        "--assume-owner",
+        "0:0",
+        path,
+    ]);
+    assert_eq!(code(&out), USAGE);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("--assume-owner"), "{said}");
+    assert!(said.contains("the fat and exfat families"), "{said}");
+
+    // And `--accept-loss` belongs to a wider one: every family with a property of a source
+    // to lose, which is those two and ext.
+    let out = run(&[
+        "format",
+        "--size",
+        "128M",
+        "-t",
+        "btrfs",
+        "--fsid",
+        FSID,
         "--time",
         TIME,
         "--accept-loss",
@@ -4073,8 +4094,107 @@ fn an_option_belongs_to_a_family_or_to_the_class_that_shares_it() {
     assert_eq!(code(&out), USAGE);
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(said.contains("--accept-loss"), "{said}");
-    assert!(said.contains("the fat and exfat families"), "{said}");
+    assert!(said.contains("the ext, fat and exfat families"), "{said}");
     assert!(!image.exists(), "a refused line wrote nothing");
+}
+
+/// A tar whose one file carries `attributes`, each a name and a value, as PAX records.
+fn tar_with_attributes(attributes: &[(&str, &str)]) -> Vec<u8> {
+    let mut records = Vec::new();
+    for (name, value) in attributes {
+        // A PAX record is its own length, a space, `key=value`, and a newline, the length
+        // counting every byte of the record.
+        let body = format!(" SCHILY.xattr.{name}={value}\n");
+        let mut len = body.len() + 1;
+        while (len.to_string().len() + body.len()) != len {
+            len = len.to_string().len() + body.len();
+        }
+        records.extend_from_slice(format!("{len}{body}").as_bytes());
+    }
+    let header = |name: &str, size: usize, kind: u8| {
+        let mut h = [0u8; 512];
+        h[..name.len()].copy_from_slice(name.as_bytes());
+        h[100..108].copy_from_slice(b"0000644\0");
+        h[108..116].copy_from_slice(b"0000000\0");
+        h[116..124].copy_from_slice(b"0000000\0");
+        h[124..136].copy_from_slice(format!("{size:011o}\0").as_bytes());
+        h[136..148].copy_from_slice(b"00000000000\0");
+        h[148..156].fill(b' ');
+        h[156] = kind;
+        h[257..263].copy_from_slice(b"ustar\0");
+        h[263..265].copy_from_slice(b"00");
+        let sum: u32 = h.iter().map(|&b| u32::from(b)).sum();
+        h[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        h
+    };
+    let mut tar = Vec::new();
+    tar.extend_from_slice(&header("pax", records.len(), b'x'));
+    tar.extend_from_slice(&records);
+    tar.resize(tar.len().next_multiple_of(512), 0);
+    tar.extend_from_slice(&header("f", 3, b'0'));
+    tar.extend_from_slice(b"abc");
+    tar.resize(tar.len().next_multiple_of(512) + 1024, 0);
+    tar
+}
+
+#[test]
+fn an_ext_format_refuses_an_attribute_outside_its_namespaces_until_the_loss_is_accepted() {
+    let dir = scratch();
+    let archive = at(&dir, "in.tar");
+    std::fs::write(
+        &archive,
+        tar_with_attributes(&[("com.apple.quarantine", "0081;x"), ("user.kept", "v")]),
+    )
+    .expect("write the archive");
+    let image = at(&dir, "out.img");
+    let line = |extra: &[&'static str]| -> Vec<String> {
+        let mut v: Vec<String> = ["format", "--size", "16M", "--uuid", UUID, "--time", TIME]
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        v.extend(extra.iter().map(ToString::to_string));
+        v.push("--from-tar".to_string());
+        v.push(archive.to_str().expect("a text path").to_string());
+        v.push(image.to_str().expect("a text path").to_string());
+        v
+    };
+    let run_line = |extra: &[&'static str]| {
+        let v = line(extra);
+        run(&v.iter().map(String::as_str).collect::<Vec<_>>())
+    };
+
+    // Refused by default, naming the entry and the attribute, with the destination untouched.
+    let out = run_line(&[]);
+    assert_eq!(code(&out), OPERATIONAL);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        said.contains("/f") && said.contains("com.apple.quarantine"),
+        "{said}"
+    );
+    assert!(!image.exists(), "a refused build wrote nothing");
+
+    // Accepting another property is not accepting this one.
+    let out = run_line(&["--accept-loss", "ownership"]);
+    assert_eq!(code(&out), OPERATIONAL);
+
+    // Accepted, the build drops that attribute, keeps the other, and counts the entry.
+    let out = run_line(&["--accept-loss", "extended-attributes", "--json"]);
+    assert_eq!(code(&out), 0, "{}", String::from_utf8_lossy(&out.stderr));
+    let receipt = String::from_utf8_lossy(&out.stdout);
+    assert!(receipt.contains(r#""faithful":false"#), "{receipt}");
+    assert!(
+        receipt.contains(r#"{"direction":"dropped","property":"extended-attributes","entries":1}"#),
+        "{receipt}"
+    );
+    let path = image.to_str().expect("a text path");
+    let out = run(&["extract", "--stat", "/f", path]);
+    assert_eq!(code(&out), 0);
+    let stat = String::from_utf8_lossy(&out.stdout);
+    assert!(stat.contains("user.kept"), "{stat}");
+    assert!(!stat.contains("quarantine"), "{stat}");
+    let out = run(&["inspect", path]);
+    assert_eq!(code(&out), 0);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("no findings"));
 }
 
 /// Every family the tool formats, each with what it takes to format a tree losing nothing a

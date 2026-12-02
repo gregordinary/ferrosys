@@ -1000,7 +1000,7 @@ geometry (apfs):
   --formatted-by TEXT  the program every volume records as having formatted it: up to 31
                        bytes. Defaults to this tool's name and version
 
-fidelity (fat, exfat):
+fidelity (ext, fat, exfat):
   --accept-loss LIST   which properties of the source this build may lose: `all`, or a
                        comma-separated list of ownership, permissions, special-bits, kind,
                        extended-attributes, access-time, change-time, modification-time,
@@ -1009,7 +1009,14 @@ fidelity (fat, exfat):
                        build loses without being asked is time-precision: a time rounded to
                        what the field holds is counted in the report and refuses nothing.
 
-                       Neither format has a field for an owner, a group, permission bits, a
+                       An ext filesystem holds all of them but one. It stores an extended
+                       attribute's namespace as an index, and the indexed namespaces are
+                       user., trusted., security. and system., so an attribute an archive
+                       from another system names outside those has nowhere to go.
+                       extended-attributes lets a build drop such an attribute and keep
+                       every other, and the summary counts the entries that lost one.
+
+                       Neither FAT nor exFAT has a field for an owner, a group, permission bits, a
                        symbolic link, a second name for a file, a device number, or an
                        extended attribute — but a property counts as lost only when the
                        value does not survive, so a root-owned tree of 0644 files and 0755
@@ -1026,10 +1033,10 @@ fidelity (fat, exfat):
                        Properties are named one by one on purpose: accepting the loss of
                        permission bits must not silently accept every symbolic link in the
                        tree disappearing. `all` is the deliberate exception
-  --assume-owner U:G   the owner a read of this image will report, which is the point a
-                       loss is measured against. Defaults to 0:0
-  --assume-modes F:D   the modes a read will report, for a file and for a directory, in
-                       octal. Defaults to 644:755. Set these to whatever the extraction
+  --assume-owner U:G   the owner a read of a FAT or exFAT image will report, which is the
+                       point a loss is measured against. Defaults to 0:0
+  --assume-modes F:D   the modes a read of one will report, for a file and for a directory,
+                       in octal. Defaults to 644:755. Set these to whatever the extraction
                        will use, so the two ends agree about what survived
 
 geometry (ext):

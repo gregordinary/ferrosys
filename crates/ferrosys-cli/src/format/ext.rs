@@ -1,11 +1,21 @@
-//! Writing an ext2, ext3, or ext4 filesystem, and reporting the geometry it took.
+//! Writing an ext2, ext3, or ext4 filesystem, and reporting the geometry it took and what
+//! the build cost in fidelity.
+//!
+//! # One property to lose
+//!
+//! ext holds everything a source states except an extended attribute named outside the
+//! format's namespaces, which an archive made on another system can carry. A build holding
+//! one is refused until `--accept-loss extended-attributes` says it may go, and the fidelity
+//! summary counts the entries that lost one. The summary is printed on every build, as every
+//! family's is, so a caller writing one build step against all of them asks each the same
+//! question.
 
 use std::fs::File;
 use std::path::Path;
 
 use ferrosys::ext::ondisk::unpadded;
 use ferrosys::ext::{FormatOptions, FormatPlan, Layout, Profile, Reader};
-use ferrosys::{Slack, Source};
+use ferrosys::{FidelityReport, Slack, Source};
 
 use crate::args::{ExtTarget, FormatArgs};
 use crate::format::Plan;
@@ -35,17 +45,19 @@ pub fn run(args: &FormatArgs, target: &ExtTarget) -> Result<(), Error> {
     // value the write would use, so what it reports is exact rather than an estimate — and
     // the destination is never opened at all.
     if args.dry_run {
-        return report(args, target, plan.layout(), None);
+        return report(args, target, plan.layout(), plan.fidelity(), None);
     }
 
     let mut dest = crate::format::open_destination(&args.out, args.atomic, &reads)?;
+    // The write takes the plan, so what it lost is kept for the report.
+    let fidelity = plan.fidelity().clone();
     let layout = crate::format::written_to(&mut dest, &args.out, |out| Ok(plan.write_to(out)?))?;
     // The filesystem's own account of what it has left, read back from what was just
     // written rather than estimated from the plan: the free counts depend on what the
     // source occupies, and reading them back proves the image opens.
     let usage = Usage::of(dest.written())?;
     dest.commit()?;
-    report(args, target, &layout, Some(usage))
+    report(args, target, &layout, &fidelity, Some(usage))
 }
 
 /// Report the geometry: the receipt a machine reads on the standard output, or the summary
@@ -58,12 +70,13 @@ fn report(
     args: &FormatArgs,
     target: &ExtTarget,
     layout: &Layout,
+    fidelity: &FidelityReport,
     usage: Option<Usage>,
 ) -> Result<(), Error> {
     if args.json {
-        emit(receipt(args, target, layout, usage).as_bytes())
+        emit(receipt(args, target, layout, fidelity, usage).as_bytes())
     } else {
-        note!("{}", summary(args, target, layout, usage));
+        note!("{}", summary(args, target, layout, fidelity, usage));
         Ok(())
     }
 }
@@ -111,11 +124,18 @@ fn options(args: &FormatArgs, target: &ExtTarget) -> FormatOptions {
     o.fixed_time = target.fixed_time;
     o.hash_version = target.hash_version;
     o.hash_signedness = target.hash_signedness;
+    o.accepted_loss = target.accepted_loss;
     o
 }
 
 /// The summary a person reads: what was written, and the geometry it took.
-fn summary(args: &FormatArgs, target: &ExtTarget, layout: &Layout, usage: Option<Usage>) -> String {
+fn summary(
+    args: &FormatArgs,
+    target: &ExtTarget,
+    layout: &Layout,
+    fidelity: &FidelityReport,
+    usage: Option<Usage>,
+) -> String {
     let mut rows = render::Rows::summary();
     let mut line = |k: &str, v: String| rows.row(k, v);
     if let Some(label) = render::label(&target.volume_name) {
@@ -151,11 +171,21 @@ fn summary(args: &FormatArgs, target: &ExtTarget, layout: &Layout, usage: Option
         format!("{} blocks", layout.max_grow_blocks),
     );
     line("Filesystem created:", render::iso8601(args.stamp().secs));
+    // Last, and never omitted, for the reason every family's is: a build that lost nothing
+    // says so in one line rather than leaving silence to mean it.
+    rows.blank();
+    rows.text(&crate::format::fidelity_table(fidelity));
     rows.finish()
 }
 
 /// The receipt a machine reads: the same geometry, as JSON.
-fn receipt(args: &FormatArgs, target: &ExtTarget, layout: &Layout, usage: Option<Usage>) -> String {
+fn receipt(
+    args: &FormatArgs,
+    target: &ExtTarget,
+    layout: &Layout,
+    fidelity: &FidelityReport,
+    usage: Option<Usage>,
+) -> String {
     crate::json::document(|o| {
         // The head every family's receipt carries, so a caller reads which filesystem was
         // written from the same two fields whichever one it asked for.
@@ -193,6 +223,7 @@ fn receipt(args: &FormatArgs, target: &ExtTarget, layout: &Layout, usage: Option
         o.u64("flex_bg_size", u64::from(layout.flex_bg_size));
         o.u64("max_grow_blocks", layout.max_grow_blocks);
         o.u64("reserved_blocks", layout.reserved_blocks);
+        crate::format::fidelity_receipt(o, fidelity);
         o.bool("written", usage.is_some());
     })
 }

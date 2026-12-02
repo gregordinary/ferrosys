@@ -14,11 +14,14 @@
 //! without one the root keeps its `0755` root-owned defaults. An input this profile
 //! cannot represent is a typed [`ModelError`], never a dropped or truncated entry.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 
 use crate::feature::{FeatureSet, LARGE_FILE_MIN_SIZE};
+use crate::fidelity::{AcceptedLoss, Direction, FidelityReport, Property};
 use crate::ondisk::{
-    FileType, Inode, has_empty_name, longest_stored_name, split_for_storage, xattr_block_len,
+    FileType, Inode, has_empty_name, has_indexed_namespace, longest_stored_name, split_for_storage,
+    xattr_block_len,
 };
 use crate::path::canonical_parts;
 use crate::source::{
@@ -395,6 +398,27 @@ pub enum ModelError {
         /// Why it cannot be stored: `empty`, `embedded NUL`, or `duplicate`.
         reason: &'static str,
     },
+    /// An extended attribute's name is in a namespace the format has no index for.
+    ///
+    /// An attribute entry stores its namespace as an index and the rest of its name, and the
+    /// namespaces with an index are `user.`, `trusted.`, `security.` and `system.`. An
+    /// archive made on another system can carry names in others. A set holding one is refused
+    /// unless the build accepts losing extended attributes
+    /// ([`ModelConfig::accepted_loss`]), in which case that attribute is dropped and the
+    /// entry recorded in [`FsModel::fidelity`].
+    #[error(
+        "entry {} carries the extended attribute {}, which is outside the namespaces ext \
+         stores (user., trusted., security., system.)",
+        crate::escape::printable(.path),
+        crate::escape::printable(.name)
+    )]
+    #[non_exhaustive]
+    XattrNamespaceNotHeld {
+        /// The entry's path.
+        path: Vec<u8>,
+        /// The attribute's name.
+        name: Vec<u8>,
+    },
     /// An entry's extended attributes overflow the storage an inode commands: after
     /// filling the inode's inline region, the spilled remainder does not fit the one
     /// xattr block an inode can charge.
@@ -583,6 +607,10 @@ pub struct FsModel {
     pub inodes: BTreeMap<u32, ModelInode>,
     /// The next unused inode number; `first_free_inode - 1` inodes are in use.
     pub first_free_inode: u32,
+    /// What the source stated that the model leaves out: an entry appears here for each
+    /// property dropped under [`ModelConfig::accepted_loss`]. Empty where the model holds
+    /// everything the source stated.
+    pub fidelity: FidelityReport,
 }
 
 impl FsModel {
@@ -602,6 +630,7 @@ impl FsModel {
         Self {
             inodes,
             first_free_inode: self.first_free_inode,
+            fidelity: self.fidelity.clone(),
         }
     }
 
@@ -660,6 +689,13 @@ pub struct ModelConfig {
     /// (`large_file`). When it does not, a file that large is rejected rather than written
     /// into a filesystem whose feature words say it holds no such file.
     pub large_file: bool,
+    /// Which properties of the source the model may leave out. ext holds every property a
+    /// source states except an extended attribute whose name is outside the format's
+    /// namespaces, so [`Property::ExtendedAttributes`] is the one member that changes a
+    /// model: with it, such an attribute is dropped and its entry recorded in
+    /// [`FsModel::fidelity`]; without it, the entry is refused. Defaults to
+    /// [`AcceptedLoss::NONE`].
+    pub accepted_loss: AcceptedLoss,
 }
 
 /// The four inode timestamps.
@@ -728,6 +764,7 @@ impl ModelConfig {
             dir_nlink: feature.has_dir_nlink(),
             ext_attr: feature.has_ext_attr(),
             large_file: feature.has_large_file(),
+            accepted_loss: AcceptedLoss::NONE,
         }
     }
 
@@ -777,14 +814,6 @@ impl ModelConfig {
     }
 }
 
-/// Validate an entry's extended attributes: the feature set must say the filesystem holds
-/// attributes at all; each name must be present, free of NUL, and unique within the set;
-/// names must fit `e_name_len`; and the set must fit the storage an inode commands — its
-/// inline region plus one xattr block, split exactly as the writer will split it. The name
-/// rules mirror the non-empty/no-NUL/unique discipline the path components enforce, and
-/// for the same reason — a name the on-disk format cannot represent as a distinct,
-/// addressable entry is rejected rather than written into a set that would silently lose
-/// attributes.
 /// An entry's mode and attribute set as ext stores them: each POSIX ACL held to the rules
 /// the kernel keeps ([`crate::acl::settle`]), which may set the mode's permission bits, and
 /// narrowed from the form every boundary speaks into the compact one this format packs it
@@ -793,13 +822,18 @@ impl ModelConfig {
 /// This runs before [`validate_xattrs`] rather than after, because the compact form is
 /// shorter than the one it came from: sizing the set that arrived would refuse attribute
 /// sets that fit, and would size the spill block against bytes no inode ever holds.
+///
+/// The attributes settled are the ones [`held_names`] keeps.
 fn stored_xattrs(
     path: &[u8],
     mode: u16,
     directory: bool,
     xattrs: &[Xattr],
+    config: &ModelConfig,
+    fidelity: &mut FidelityReport,
 ) -> Result<(u16, Vec<Xattr>), ModelError> {
-    let settled = crate::acl::settle(mode, directory, xattrs, crate::ondisk::encode_acl).map_err(
+    let held = held_names(path, xattrs, config, fidelity)?;
+    let settled = crate::acl::settle(mode, directory, &held, crate::ondisk::encode_acl).map_err(
         |source| ModelError::Acl {
             path: path.to_vec(),
             source,
@@ -808,6 +842,42 @@ fn stored_xattrs(
     Ok((settled.mode, settled.xattrs))
 }
 
+/// The attributes of `xattrs` whose names the format has a namespace index for.
+///
+/// A name in no indexed namespace is refused, naming `path` and the attribute, unless the
+/// build accepts losing extended attributes; then every such attribute is left out and the
+/// entry is recorded once in `fidelity`. An empty name is passed through for
+/// [`validate_xattrs`] to name as what it is.
+fn held_names<'a>(
+    path: &[u8],
+    xattrs: &'a [Xattr],
+    config: &ModelConfig,
+    fidelity: &mut FidelityReport,
+) -> Result<Cow<'a, [Xattr]>, ModelError> {
+    let held = |x: &Xattr| x.name.is_empty() || has_indexed_namespace(&x.name);
+    let Some(outside) = xattrs.iter().find(|x| !held(x)) else {
+        return Ok(Cow::Borrowed(xattrs));
+    };
+    if !config.accepted_loss.contains(Property::ExtendedAttributes) {
+        return Err(ModelError::XattrNamespaceNotHeld {
+            path: path.to_vec(),
+            name: outside.name.clone(),
+        });
+    }
+    fidelity.record(Direction::Dropped, path, Property::ExtendedAttributes);
+    Ok(Cow::Owned(
+        xattrs.iter().filter(|x| held(x)).cloned().collect(),
+    ))
+}
+
+/// Validate an entry's extended attributes: the feature set must say the filesystem holds
+/// attributes at all; each name must be present, free of NUL, and unique within the set;
+/// names must fit `e_name_len`; and the set must fit the storage an inode commands — its
+/// inline region plus one xattr block, split exactly as the writer will split it. The name
+/// rules mirror the non-empty/no-NUL/unique discipline the path components enforce, and
+/// for the same reason — a name the on-disk format cannot represent as a distinct,
+/// addressable entry is rejected rather than written into a set that would silently lose
+/// attributes.
 fn validate_xattrs(path: &[u8], xattrs: &[Xattr], config: &ModelConfig) -> Result<(), ModelError> {
     if xattrs.is_empty() {
         return Ok(());
@@ -952,6 +1022,7 @@ pub fn build_model(source: impl Source, config: ModelConfig) -> Result<FsModel, 
     let mut inodes: BTreeMap<u32, ModelInode> = BTreeMap::new();
     let mut path_ino: BTreeMap<Vec<u8>, u32> = BTreeMap::new();
     let mut dirs: BTreeMap<u32, DirBuild> = BTreeMap::new();
+    let mut fidelity = FidelityReport::new();
 
     if config.first_user_inode < FIRST_USER_INO {
         return Err(ModelError::FirstUserInodeReserved {
@@ -993,7 +1064,14 @@ pub fn build_model(source: impl Source, config: ModelConfig) -> Result<FsModel, 
             let times = config.times(&entry.meta, &entry.path)?;
             validate_mode(&entry.path, entry.meta.mode)?;
             validate_darwin(&entry.path, entry.darwin.as_ref())?;
-            let (mode, xattrs) = stored_xattrs(&entry.path, entry.meta.mode, true, &entry.xattrs)?;
+            let (mode, xattrs) = stored_xattrs(
+                &entry.path,
+                entry.meta.mode,
+                true,
+                &entry.xattrs,
+                &config,
+                &mut fidelity,
+            )?;
             validate_xattrs(&entry.path, &xattrs, &config)?;
             let mut root = dir_inode(ROOT_INO, 0o040000 | mode, times, xattrs);
             root.uid = entry.meta.uid;
@@ -1071,7 +1149,14 @@ pub fn build_model(source: impl Source, config: ModelConfig) -> Result<FsModel, 
         validate_mode(&n.entry.path, meta.mode)?;
         validate_darwin(&n.entry.path, n.entry.darwin.as_ref())?;
         let directory = matches!(n.entry.kind, EntryKind::Directory);
-        let (mode, xattrs) = stored_xattrs(&n.entry.path, meta.mode, directory, &n.entry.xattrs)?;
+        let (mode, xattrs) = stored_xattrs(
+            &n.entry.path,
+            meta.mode,
+            directory,
+            &n.entry.xattrs,
+            &config,
+            &mut fidelity,
+        )?;
         validate_xattrs(&n.entry.path, &xattrs, &config)?;
         // Every kind but a directory shares this leaf construction; a directory's
         // content and link count are filled in during finalization.
@@ -1222,8 +1307,16 @@ pub fn build_model(source: impl Source, config: ModelConfig) -> Result<FsModel, 
         // and anything else is refused rather than half-applied. Compared in stored form,
         // so the same list stated two ways is the same list.
         if !n.entry.xattrs.is_empty() {
-            let (_, stated) =
-                stored_xattrs(&n.entry.path, n.entry.meta.mode, false, &n.entry.xattrs)?;
+            // What the member's own set loses is the inode's loss, recorded where the
+            // inode's entry was modelled, so this account of it is discarded.
+            let (_, stated) = stored_xattrs(
+                &n.entry.path,
+                n.entry.meta.mode,
+                false,
+                &n.entry.xattrs,
+                &config,
+                &mut FidelityReport::new(),
+            )?;
             if !crate::xattr::same_xattrs(&stated, &inodes[&target_ino].xattrs) {
                 return Err(ModelError::LinkCarriesXattrs {
                     path: n.entry.path.clone(),
@@ -1308,6 +1401,7 @@ pub fn build_model(source: impl Source, config: ModelConfig) -> Result<FsModel, 
     Ok(FsModel {
         inodes,
         first_free_inode: next_ino,
+        fidelity,
     })
 }
 
@@ -2136,6 +2230,86 @@ mod tests {
             ),
             "a duplicate xattr name should be rejected, got {err:?}"
         );
+    }
+
+    #[test]
+    fn an_attribute_name_outside_the_indexed_namespaces_is_refused_or_dropped_by_name() {
+        // The format stores a namespace as an index, and these names have none: stored
+        // whole under index 0 they are what the pinned e2fsck faults an attribute block
+        // for. Every other name of the set is one the format holds.
+        let src = || {
+            TreeBuilder::new()
+                .file(b"/f".to_vec(), b"data".to_vec(), meta(0o644))
+                .xattr(b"user.kept".to_vec(), b"1".to_vec())
+                .xattr(b"com.apple.quarantine".to_vec(), b"0081;x".to_vec())
+                .xattr(b"nodot".to_vec(), b"2".to_vec())
+                // A second name repeating the inode's whole set, as some archives state it.
+                .hardlink(b"/g".to_vec(), b"/f".to_vec(), meta(0o644))
+                .xattr(b"user.kept".to_vec(), b"1".to_vec())
+                .xattr(b"com.apple.quarantine".to_vec(), b"0081;x".to_vec())
+                .xattr(b"nodot".to_vec(), b"2".to_vec())
+                .file(b"/h".to_vec(), b"data".to_vec(), meta(0o644))
+                .xattr(b"security.selinux".to_vec(), b"ctx".to_vec())
+        };
+
+        let err = build_model(src(), config()).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                ModelError::XattrNamespaceNotHeld { path, name }
+                    if path == b"/f" && name == b"com.apple.quarantine"
+            ),
+            "the first such name is refused with its entry, got {err:?}"
+        );
+
+        // Accepting the loss of another property changes nothing.
+        let mut other = config();
+        other.accepted_loss = AcceptedLoss::ALL.without(Property::ExtendedAttributes);
+        assert!(matches!(
+            build_model(src(), other).unwrap_err(),
+            ModelError::XattrNamespaceNotHeld { .. }
+        ));
+
+        let mut accepting = config();
+        accepting.accepted_loss = AcceptedLoss::NONE.and(Property::ExtendedAttributes);
+        let m = build_model(src(), accepting).unwrap();
+        let named = |path: &[u8]| -> Vec<Vec<u8>> {
+            let name = &path[1..];
+            let Content::Directory(children) = &m.root().content else {
+                panic!("the root is a directory");
+            };
+            let child = children
+                .iter()
+                .find(|c| c.name == name)
+                .expect("the entry is in the root");
+            m.inodes[&child.inode]
+                .xattrs
+                .iter()
+                .map(|x| x.name.clone())
+                .collect()
+        };
+        assert_eq!(named(b"/f"), vec![b"user.kept".to_vec()]);
+        assert_eq!(named(b"/h"), vec![b"security.selinux".to_vec()]);
+        // One record for the entry that lost attributes, however many it lost, and none
+        // for the entry that kept all of its own.
+        assert_eq!(
+            m.fidelity
+                .count(Direction::Dropped, Property::ExtendedAttributes),
+            1
+        );
+        assert_eq!(m.fidelity.records().len(), 1);
+        assert_eq!(m.fidelity.records()[0].path, b"/f");
+
+        // A source holding none of them loses nothing, accepted or not.
+        let plain = build_model(
+            TreeBuilder::new()
+                .file(b"/f".to_vec(), b"data".to_vec(), meta(0o644))
+                .xattr(b"trusted.t".to_vec(), b"1".to_vec())
+                .xattr(b"system.other".to_vec(), b"2".to_vec()),
+            accepting,
+        )
+        .unwrap();
+        assert!(plain.fidelity.is_faithful());
     }
 
     #[test]

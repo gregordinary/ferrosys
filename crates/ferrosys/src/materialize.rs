@@ -214,6 +214,14 @@ pub struct FormatOptions {
     /// fidelity. Unset, each source-derived inode keeps its own times and the
     /// structural inodes take the format [`time`](Self::time).
     pub fixed_time: Option<Timestamp>,
+    /// Which properties of the source the format may leave out. ext holds every property a
+    /// source states except an extended attribute named outside the format's namespaces
+    /// (`user.`, `trusted.`, `security.`, `system.`), so
+    /// [`Property::ExtendedAttributes`](crate::Property::ExtendedAttributes) is the one
+    /// member that changes a format: with it such an attribute is dropped and its entry
+    /// listed in [`FormatPlan::fidelity`], and without it the format is refused. Defaults to
+    /// [`AcceptedLoss::NONE`](crate::AcceptedLoss::NONE).
+    pub accepted_loss: crate::fidelity::AcceptedLoss,
 }
 
 impl FormatOptions {
@@ -248,6 +256,7 @@ impl FormatOptions {
             errors: ErrorBehavior::default(),
             journal: JournalSize::Auto,
             fixed_time: None,
+            accepted_loss: crate::fidelity::AcceptedLoss::NONE,
         }
     }
 
@@ -800,6 +809,17 @@ impl FormatPlan {
         &self.layout
     }
 
+    /// What the source stated that the filesystem will leave out.
+    ///
+    /// ext holds every property a source states except an extended attribute named outside
+    /// the format's namespaces, so the report is empty unless
+    /// [`FormatOptions::accepted_loss`] let such an attribute be dropped; each entry that
+    /// lost one is listed.
+    #[must_use]
+    pub fn fidelity(&self) -> &crate::fidelity::FidelityReport {
+        &self.model.fidelity
+    }
+
     /// The filesystem's size in bytes: its block count times its block size.
     ///
     /// This is what [`fit`](Self::fit) decided. For a plan from [`new`](Self::new) it is the
@@ -906,6 +926,7 @@ fn model_of(source: impl Source, options: &FormatOptions) -> Result<FsModel, For
     let feature = options.feature;
     let mut config = ModelConfig::new(feature, first_user_inode(&feature), options.time);
     config.fixed_time = options.fixed_time;
+    config.accepted_loss = options.accepted_loss;
     Ok(build_model(source, config)?)
 }
 
@@ -987,6 +1008,10 @@ impl FormatOptions {
     /// hash_signedness unsigned
     /// timestamp_clamp none
     /// ```
+    ///
+    /// A build that accepts losing extended attributes
+    /// ([`accepted_loss`](Self::accepted_loss)) carries one more line,
+    /// `accepted_loss extended_attributes`, after `timestamp_clamp`.
     ///
     /// **Nothing here varies with the image.** No UUID, no timestamp, no label, no block
     /// count — those are [`identity_pin`](Self::identity_pin) and
@@ -1070,6 +1095,7 @@ impl FormatOptions {
             errors,
             journal,
             fixed_time,
+            accepted_loss,
         } = self;
 
         // ── Policy: the contract, identical across every image built from these options ──
@@ -1151,6 +1177,11 @@ impl FormatOptions {
                 Some(_) => "fixed".to_string(),
             },
         );
+        // The one loss that changes what an ext format writes, and a line only where it is
+        // accepted: a build that accepts none renders the document it always has.
+        if accepted_loss.contains(crate::fidelity::Property::ExtendedAttributes) {
+            line(policy, "accepted_loss", "extended_attributes".to_string());
+        }
 
         // ── Identity: which image this is ──
         line(identity, "uuid", hex(uuid));

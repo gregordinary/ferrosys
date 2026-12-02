@@ -75,6 +75,12 @@ entry. A list that names no one beyond the owner, the owning group and other is 
 alone, and is not stored. Only a directory carries a default list. The `/srv` above is
 therefore written with mode `0755`, and keeps the list.
 
+An ext filesystem stores an attribute's namespace as an index, and the namespaces with one
+are `user.`, `trusted.`, `security.` and `system.`. A name outside them is refused as
+`ModelError::XattrNamespaceNotHeld`, naming the entry and the attribute. Set
+`FormatOptions::accepted_loss` to hold `Property::ExtendedAttributes` and the format drops
+that attribute, keeps the entry's others, and lists the entry in `FormatPlan::fidelity`.
+
 Each entry's access, change, and modification times default to the one timestamp
 passed to `Metadata::new`. `Metadata::with_times` sets them independently. A
 fixed-time option on the format call overrides every entry's times for
