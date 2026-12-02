@@ -133,7 +133,7 @@ pub(crate) use detect::claim;
 
 pub use btree::{Located, Tree};
 pub use chunk::{ChunkMap, MappedChunk};
-pub use fs::{Entry, Node, Reader, Subvolume, WalkEntry};
+pub use fs::{Entry, Node, Reader, Subvolume, UnverifiedData, WalkEntry};
 pub use materialize::{
     DEVICE_ID, FormatError, FormatOptions, FormatPlan, GENERATION, Image, LabelError, VolumeLabel,
     format, format_to,

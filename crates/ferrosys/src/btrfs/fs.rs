@@ -224,6 +224,12 @@ pub struct Reader<R> {
     subvolumes: Vec<Subvolume>,
     top: Subvolume,
     default_subvolume: u64,
+    /// The subvolumes the root tree records as being deleted: no subvolume of the filesystem,
+    /// and a tree that may be partly freed.
+    being_deleted: std::collections::BTreeSet<u64>,
+    /// The subvolumes whose root item records no identifier of their own, being of the
+    /// format's first form or last written by something that knew only that form.
+    unidentified: std::collections::BTreeSet<u64>,
     /// The sectors a lenient read handed out unvouched for, by logical address.
     unverified: BTreeMap<u64, UnverifiedData>,
 }
@@ -306,7 +312,11 @@ impl<R: Read + Seek> Reader<R> {
                 log_root: volume.superblock().log_root,
             });
         }
-        let subvolumes = read_subvolumes(&mut volume)?;
+        let Gathered {
+            subvolumes,
+            being_deleted,
+            unidentified,
+        } = read_subvolumes(&mut volume)?;
         let top = subvolumes
             .iter()
             .find(|sub| sub.id == objectid::FS_TREE)
@@ -320,6 +330,8 @@ impl<R: Read + Seek> Reader<R> {
             subvolumes,
             top,
             default_subvolume,
+            being_deleted,
+            unidentified,
             unverified: BTreeMap::new(),
         })
     }
@@ -834,10 +846,27 @@ impl<R: Read + Seek> Reader<R> {
 
     /// Walk the whole filesystem and report every deviation, rather than stopping at the first.
     ///
-    /// A read stops where it cannot go on. This does not: every tree the filesystem has is
-    /// walked block by block — which verifies the checksum of every one of them — and what
-    /// cannot be read becomes a finding rather than an error. An empty report is a filesystem
-    /// nothing here objects to.
+    /// A read stops where it cannot go on. This does not, and it makes two passes.
+    ///
+    /// **Every tree, block by block.** Each tree the filesystem has is walked, which verifies
+    /// the checksum of every block of it, and what cannot be read becomes a finding rather
+    /// than an error.
+    ///
+    /// **Every subvolume's tree, as a tree of files.** The records a read would go through are
+    /// held to what a read needs of them and to each other:
+    ///
+    /// - an inode records one of the seven file types, and a symbolic link a target no longer
+    ///   than a path;
+    /// - a directory's two copies of each entry, the one a lookup finds by name and the one a
+    ///   listing reads in order, frame, name the same thing, and are both there, each name
+    ///   once and under the hash that is its own;
+    /// - an entry's name is one a directory can hold, and what it names is an inode the tree
+    ///   holds, of the type the entry records, or a subvolume;
+    /// - a directory is named by one entry;
+    /// - an extended attribute frames;
+    /// - an extent record is of a shape and an encoding the format defines, stays inside the
+    ///   extent and the item it names, names an address the chunk map covers, and begins
+    ///   where the record before it ends or later.
     ///
     /// Three of what it reports are this family's own: **a live log tree**, which means the
     /// committed trees are stale with respect to writes this reader does not replay, reported
@@ -846,12 +875,29 @@ impl<R: Read + Seek> Reader<R> {
     /// through a later copy** because its first failed its checks; and **item types this
     /// reader has no opinion about**, which are skipped, counted, and named.
     ///
-    /// What it does *not* do is verify file data. That is
-    /// [`verify_data`](Self::verify_data), per file, because it reads every byte of the volume
-    /// rather than every byte of its metadata — a different order of cost, and a caller asking
-    /// whether an image is sound should not pay it without asking.
+    /// What it does *not* do is read file data. [`scan_with_data`](Self::scan_with_data) does,
+    /// because it reads every byte of the volume rather than every byte of its metadata — a
+    /// different order of cost, and a caller asking whether an image is sound should not pay
+    /// it without asking.
     #[must_use]
     pub fn scan(&mut self) -> ScanReport {
+        self.scan_at(false)
+    }
+
+    /// [`scan`](Self::scan), and then every regular file's bytes held to the checksums the
+    /// filesystem recorded for them, as [`verify_data`](Self::verify_data) holds one file's.
+    ///
+    /// A file is reported at the first sector of it that does not match, or that has no
+    /// checksum where the file is checksummed, and the pass goes on to the next file. A file
+    /// whose bytes all match is then held to one thing more: every compressed extent of it
+    /// expands, since a stream that does not decode can be one its checksum covers.
+    #[must_use]
+    pub fn scan_with_data(&mut self) -> ScanReport {
+        self.scan_at(true)
+    }
+
+    /// The two passes of a scan, and the data pass where `data` asks for it.
+    fn scan_at(&mut self, data: bool) -> ScanReport {
         let mut scan = Scan::new(self.limits().max_findings);
         let live = self.volume.superblock().generation;
         for (index, &state) in self.volume.mirrors().iter().enumerate() {
@@ -920,6 +966,22 @@ impl<R: Read + Seek> Reader<R> {
             if scan.found.is_full() {
                 break;
             }
+            // A subvolume being deleted is no subvolume of the filesystem, as a read has it,
+            // and its tree is being freed: the part already dropped may be blocks that hold
+            // something else by now. It is named and its tree is left unread.
+            if self.being_deleted.contains(&root.objectid) {
+                scan.at(
+                    Category::Tree,
+                    Severity::Cosmetic,
+                    Some(root.objectid),
+                    None,
+                    format!(
+                        "{} is being deleted; its tree is being freed and was not read",
+                        tree_name(root.objectid)
+                    ),
+                );
+                continue;
+            }
             // Every item of every tree, so the checksum of every block is verified on the way
             // and every item type met is counted. What the walk *means* is not asked here:
             // this pass is about whether the filesystem describes itself consistently.
@@ -976,7 +1038,481 @@ impl<R: Read + Seek> Reader<R> {
                 ),
             );
         }
+        self.scan_filesystem_view(&mut scan, data);
         scan.finish()
+    }
+
+    /// The second pass of a scan: each subvolume's tree, read in key order as the files and
+    /// directories it holds.
+    ///
+    /// A tree is read a bounded run of items at a time, so what is held is one run and one
+    /// directory's names, whatever the tree's size. A tree that does not walk was reported by
+    /// the pass over its blocks, and this pass stops where that one did.
+    fn scan_filesystem_view(&mut self, scan: &mut Scan, data: bool) {
+        let trees: Vec<(u64, TreeRoot, u64)> = self
+            .subvolumes
+            .iter()
+            .map(|sub| (sub.id, sub.root, sub.root_dir))
+            .collect();
+        for (tree, root, root_dir) in trees {
+            let mut view = ViewState::new(tree, root_dir);
+            let mut from = DiskKey::MIN;
+            let mut done: Option<DiskKey> = None;
+            loop {
+                if scan.found.is_full() {
+                    return;
+                }
+                let mut batch: Vec<(DiskKey, Vec<u8>)> = Vec::new();
+                let mut held = 0usize;
+                let walked = self
+                    .volume
+                    .tree(root)
+                    .for_each_item_from(from, |key, item| {
+                        if done == Some(*key) {
+                            return true;
+                        }
+                        held += item.len() + VIEW_ITEM_OVERHEAD;
+                        batch.push((*key, item.to_vec()));
+                        held < VIEW_BATCH
+                    });
+                if walked.is_err() {
+                    break;
+                }
+                let Some(last) = batch.last().map(|(key, _)| *key) else {
+                    break;
+                };
+                for (key, item) in &batch {
+                    self.view_item(&mut view, key, item, scan, data);
+                }
+                if held < VIEW_BATCH {
+                    break;
+                }
+                from = last;
+                done = Some(last);
+            }
+            self.close_object(&mut view, scan, data);
+        }
+    }
+
+    /// Judge one item of a subvolume's tree as part of the file or directory it belongs to.
+    fn view_item(
+        &mut self,
+        view: &mut ViewState,
+        key: &DiskKey,
+        data: &[u8],
+        scan: &mut Scan,
+        verify: bool,
+    ) {
+        // Only an id in the range the format numbers files in is a file's: a tree holds
+        // records of its own bookkeeping under ids outside it.
+        if !(objectid::FIRST_FREE..=objectid::LAST_FREE).contains(&key.objectid) {
+            return;
+        }
+        if key.objectid != view.inode {
+            self.close_object(view, scan, verify);
+            view.begin(key.objectid);
+        }
+        match key.kind {
+            ItemType::INODE_ITEM => match InodeItem::read_from(data) {
+                Ok(item) => {
+                    let kind = item.mode_type();
+                    if entry_type_of(kind).is_none() {
+                        view.say(
+                            scan,
+                            Severity::Structural,
+                            format!(
+                                "inode {} records file type {kind:#o}, which names no file type",
+                                key.objectid
+                            ),
+                        );
+                    } else if kind == MODE_LNK && item.size > MAX_PATH as u64 {
+                        view.say(
+                            scan,
+                            Severity::Structural,
+                            format!(
+                                "inode {} is a symbolic link whose target is {} bytes, longer \
+                                 than any path",
+                                key.objectid, item.size
+                            ),
+                        );
+                    }
+                    view.item = Some(item);
+                }
+                Err(e) => view.refused(scan, &e.into()),
+            },
+            ItemType::DIR_ITEM => {
+                let entries = view.framed(scan, data);
+                view.has_entries |= !entries.is_empty();
+                for (name, location, kind) in entries {
+                    if name_hash(&name) != key.offset {
+                        view.say(
+                            scan,
+                            Severity::Integrity,
+                            format!(
+                                "the entry {} of directory inode {} is keyed by a hash that is \
+                                 not its name's, so a lookup of the name does not find it",
+                                crate::escape::printable(&name),
+                                key.objectid
+                            ),
+                        );
+                    }
+                    let repeated = match view.by_name.entry(name) {
+                        std::collections::btree_map::Entry::Occupied(held) => {
+                            Some(crate::escape::printable(held.key()).to_string())
+                        }
+                        std::collections::btree_map::Entry::Vacant(free) => {
+                            free.insert(NamedEntry {
+                                location,
+                                kind,
+                                listed: false,
+                            });
+                            None
+                        }
+                    };
+                    if let Some(shown) = repeated {
+                        view.say(
+                            scan,
+                            Severity::Integrity,
+                            format!(
+                                "directory inode {} holds two entries found by the name {shown}",
+                                key.objectid
+                            ),
+                        );
+                    }
+                }
+            }
+            ItemType::DIR_INDEX => {
+                let entries = view.framed(scan, data);
+                view.has_entries |= !entries.is_empty();
+                if entries.len() > 1 {
+                    view.say(
+                        scan,
+                        Severity::Integrity,
+                        format!(
+                            "{} entries of directory inode {} share position {}",
+                            entries.len(),
+                            key.objectid,
+                            key.offset
+                        ),
+                    );
+                }
+                for (name, location, kind) in entries {
+                    if crate::path::is_hostile_component(&name) {
+                        view.refused(scan, &ReadError::HostileName { name: name.clone() });
+                    } else if name.len() > super::MAX_NAME_LEN {
+                        view.say(
+                            scan,
+                            Severity::Structural,
+                            format!(
+                                "directory inode {} holds a name of {} bytes, longer than the \
+                                 {} the format holds",
+                                key.objectid,
+                                name.len(),
+                                super::MAX_NAME_LEN
+                            ),
+                        );
+                    }
+                    let shown = crate::escape::printable(&name);
+                    let disagreement = match view.by_name.get_mut(&name) {
+                        None => Some(format!(
+                            "the entry {shown} of directory inode {} is listed at position {} \
+                             and no entry is found by that name",
+                            key.objectid, key.offset
+                        )),
+                        Some(named) if named.listed => Some(format!(
+                            "directory inode {} lists the name {shown} twice",
+                            key.objectid
+                        )),
+                        Some(named) => {
+                            named.listed = true;
+                            (named.location != location || named.kind != kind).then(|| {
+                                format!(
+                                    "the entry {shown} of directory inode {} names one thing \
+                                     where it is found by name and another where it is listed",
+                                    key.objectid
+                                )
+                            })
+                        }
+                    };
+                    if let Some(detail) = disagreement {
+                        view.say(scan, Severity::Integrity, detail);
+                    }
+                    self.view_target(view, key.objectid, &name, location, kind, scan);
+                }
+            }
+            ItemType::XATTR_ITEM => {
+                if for_each_packed::<DirItem, _>(data, |_, _| true).is_err() {
+                    view.refused(
+                        scan,
+                        &ReadError::BadXattr {
+                            tree: view.tree,
+                            inode: key.objectid,
+                        },
+                    );
+                }
+            }
+            ItemType::EXTENT_DATA => match FileExtentItem::read_from(data) {
+                Ok(item) => {
+                    let at = key.offset;
+                    if let Some(fault) = self.extent_fault(&item, data, at, view.extent_end) {
+                        view.refused(
+                            scan,
+                            &ReadError::BadExtent {
+                                tree: view.tree,
+                                inode: key.objectid,
+                                at,
+                                fault,
+                            },
+                        );
+                    }
+                    let covers = if item.kind.is_inline() {
+                        item.ram_bytes
+                    } else {
+                        item.num_bytes
+                    };
+                    view.extent_end = view.extent_end.max(at.saturating_add(covers));
+                }
+                Err(e) => view.refused(scan, &e.into()),
+            },
+            _ => {}
+        }
+    }
+
+    /// Judge what one listed entry names: an inode its tree holds, of the type the entry
+    /// records and, where it is a directory, named by no other entry; or a subvolume.
+    fn view_target(
+        &mut self,
+        view: &mut ViewState,
+        dir: u64,
+        name: &[u8],
+        location: DiskKey,
+        kind: DirEntryType,
+        scan: &mut Scan,
+    ) {
+        let tree = view.tree;
+        match location.kind {
+            ItemType::INODE_ITEM => match self.inode(tree, location.objectid) {
+                Ok(node) => {
+                    // An entry that says nothing of the type is held to nothing.
+                    let recorded = entry_type_of(node.item.mode_type());
+                    if kind != DirEntryType::Unknown && recorded.is_some_and(|is| is != kind) {
+                        view.say(
+                            scan,
+                            Severity::Integrity,
+                            format!(
+                                "the entry {} of directory inode {dir} records one file type \
+                                 and inode {}, which it names, another",
+                                crate::escape::printable(name),
+                                location.objectid
+                            ),
+                        );
+                    }
+                    if node.is_dir() && !view.named_dirs.insert(location.objectid) {
+                        view.refused(
+                            scan,
+                            &ReadError::RepeatedDirectory {
+                                tree,
+                                inode: location.objectid,
+                            },
+                        );
+                    }
+                }
+                Err(e) => view.refused(scan, &e),
+            },
+            // Where a subvolume is linked, or the empty directory an entry naming one is
+            // anywhere else: both are what the entry is, and neither is a fault. An entry
+            // naming a tree that is not a subvolume's is neither.
+            ItemType::ROOT_ITEM if is_subvolume_id(location.objectid) => {}
+            ItemType::ROOT_ITEM => view.say(
+                scan,
+                Severity::Structural,
+                format!(
+                    "the entry {} of directory inode {dir} names tree {}, which is not a \
+                     subvolume's",
+                    crate::escape::printable(name),
+                    location.objectid
+                ),
+            ),
+            other => view.refused(
+                scan,
+                &ReadError::BadDirEntry {
+                    tree,
+                    inode: location.objectid,
+                    fault: "the entry names neither an inode nor a subvolume",
+                    kind: other.value(),
+                },
+            ),
+        }
+    }
+
+    /// What is wrong with one extent record, as a read of the file would find it, or [`None`].
+    ///
+    /// The checks a read makes on the way to a record's bytes, made without reading them, and
+    /// one a read does not make: that the record begins where the one before it ends or
+    /// later, which `previous_end` is.
+    fn extent_fault(
+        &self,
+        item: &FileExtentItem,
+        raw: &[u8],
+        at: u64,
+        previous_end: u64,
+    ) -> Option<&'static str> {
+        if at < previous_end {
+            return Some("the record begins inside the run the record before it covers");
+        }
+        if item.encryption != 0 || item.other_encoding != 0 {
+            return Some(
+                "the record names an encryption or an encoding the format has not defined",
+            );
+        }
+        let compressed = match decode::algorithm(item.compression) {
+            None => false,
+            Some(Some(_)) => true,
+            Some(None) => return Some("the record names a compression the format has not defined"),
+        };
+        if compressed && item.ram_bytes > decode::MAX_UNCOMPRESSED {
+            return Some("the record expands to more than this format compresses in");
+        }
+        if item.kind.is_inline() {
+            let stored = item.inline_data(raw).map_or(0, <[u8]>::len) as u64;
+            if !compressed && stored < item.ram_bytes {
+                return Some("the record claims more bytes than the item holds");
+            }
+            return at
+                .checked_add(item.ram_bytes)
+                .is_none()
+                .then_some("the record's length runs past the end of the address space");
+        }
+        if !matches!(item.kind, ExtentKind::Regular | ExtentKind::Prealloc) {
+            return Some("the record is of a shape this reader does not define");
+        }
+        if at.checked_add(item.num_bytes).is_none() {
+            return Some("the record's length runs past the end of the address space");
+        }
+        if item.is_hole() {
+            return None;
+        }
+        let within = if compressed {
+            item.ram_bytes
+        } else {
+            item.disk_num_bytes
+        };
+        if item
+            .offset
+            .checked_add(item.num_bytes)
+            .is_none_or(|end| end > within)
+        {
+            return Some("the record's run leaves the extent it names");
+        }
+        if compressed && item.disk_num_bytes > decode::MAX_COMPRESSED {
+            return Some("the extent stores more than this format compresses into");
+        }
+        if self
+            .volume
+            .chunk_map()
+            .translate(item.disk_bytenr, item.disk_num_bytes)
+            .is_err()
+        {
+            return Some("the extent's address is one the chunk map does not cover");
+        }
+        None
+    }
+
+    /// Expand every compressed extent of a regular file, as a read of the file would, and
+    /// throw the result away.
+    ///
+    /// A stream is covered by a checksum as any other bytes are, and a stream that does not
+    /// decode can be one its checksum covers perfectly. Expanding each is what a scan asked
+    /// to read data adds to holding the bytes to their checksums: whether what they are a
+    /// stream of is the file.
+    fn expand_every_stream(&mut self, node: &Node) -> Result<(), ReadError> {
+        for (at, item, raw) in self.extent_records(node, 0, u64::MAX)? {
+            let Some(Some(algorithm)) = decode::algorithm(item.compression) else {
+                continue;
+            };
+            if !algorithm.available() || item.is_hole() || item.kind == ExtentKind::Prealloc {
+                continue;
+            }
+            if item.kind.is_inline() {
+                let stored = item.inline_data(&raw)?;
+                self.expand(node, at, &item, algorithm, stored)?;
+            } else if item.kind == ExtentKind::Regular
+                && item.disk_num_bytes <= decode::MAX_COMPRESSED
+            {
+                let mut stored = vec![0u8; item.disk_num_bytes as usize];
+                self.volume.read_at(item.disk_bytenr, &mut stored)?;
+                self.expand(node, at, &item, algorithm, &stored)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Finish with the object a pass has been reading: say which names were found and never
+    /// listed, what the entries were recorded under, and, where asked, whether a file's bytes
+    /// are the bytes its checksums cover.
+    fn close_object(&mut self, view: &mut ViewState, scan: &mut Scan, verify: bool) {
+        for (name, named) in &view.by_name {
+            if !named.listed {
+                view.say(
+                    scan,
+                    Severity::Integrity,
+                    format!(
+                        "the entry {} of directory inode {} is found by name and is not listed",
+                        crate::escape::printable(name),
+                        view.inode
+                    ),
+                );
+            }
+        }
+        if view.has_entries {
+            let holder = match view.item {
+                None => Some("which the tree holds no inode for"),
+                Some(item) if item.mode_type() != MODE_DIR => Some("which is not a directory"),
+                Some(_) => None,
+            };
+            if let Some(holder) = holder {
+                view.say(
+                    scan,
+                    Severity::Structural,
+                    format!("entries are recorded under inode {}, {holder}", view.inode),
+                );
+            }
+        }
+        if verify
+            && let Some(item) = view.item
+            && item.mode_type() == MODE_REG
+        {
+            let node = Node {
+                tree: view.tree,
+                inode: view.inode,
+                item,
+                stub: false,
+            };
+            match self
+                .verify_data(&node)
+                .and_then(|()| self.expand_every_stream(&node))
+            {
+                Ok(()) => {}
+                Err(
+                    e @ (ReadError::DataChecksum { logical }
+                    | ReadError::MissingDataChecksum { logical }),
+                ) => scan.at(
+                    Category::Data,
+                    if matches!(e, ReadError::DataChecksum { .. }) {
+                        Severity::Integrity
+                    } else {
+                        Severity::Conformance
+                    },
+                    Some(view.tree),
+                    Some(logical),
+                    format!("{}: inode {}: {e}", tree_name(view.tree), view.inode),
+                ),
+                Err(e) => view.refused(scan, &e),
+            }
+        }
+        view.by_name.clear();
+        view.has_entries = false;
+        view.item = None;
     }
 
     /// Hold the UUID tree and the subvolume root items to each other.
@@ -1002,6 +1538,7 @@ impl<R: Read + Seek> Reader<R> {
             .map(|sub| (sub.id, sub.uuid))
             .collect();
         let mut satisfied: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        let (unidentified, being_deleted) = (&self.unidentified, &self.being_deleted);
         let walked = self.volume.tree(uuid_root).for_each_item(|key, data| {
             if key.kind != ItemType::UUID_SUBVOL {
                 return true;
@@ -1028,6 +1565,12 @@ impl<R: Read + Seek> Reader<R> {
             }
             for id in data.as_chunks::<8>().0 {
                 let id = u64::from_le_bytes(*id);
+                // A subvolume whose root item records no identifier of its own has none to
+                // disagree with the tree, and one being deleted keeps its entry until its
+                // tree is gone.
+                if unidentified.contains(&id) || being_deleted.contains(&id) {
+                    continue;
+                }
                 match recorded.get(&id) {
                     Some(held) if *held == uuid => {
                         satisfied.insert(id);
@@ -1703,6 +2246,121 @@ impl<R: Read + Seek> Reader<R> {
     }
 }
 
+/// How many bytes of items one run of a scan's filesystem-view pass holds before judging them.
+const VIEW_BATCH: usize = 1 << 20;
+
+/// What an item costs a run beyond its data: its key, and the vector holding the data.
+const VIEW_ITEM_OVERHEAD: usize = 64;
+
+/// What a scan's filesystem-view pass holds while it reads one tree in key order: the object
+/// the items in hand belong to, and what has been seen of it.
+struct ViewState {
+    /// The subvolume whose tree is being read.
+    tree: u64,
+    /// The object the items being read belong to. Zero before the first.
+    inode: u64,
+    /// Its inode record, once met.
+    item: Option<InodeItem>,
+    /// The entries found by name under it: what each names, and whether the listing has
+    /// reached it. Ordered, so what a report says of them is in one order every run.
+    by_name: BTreeMap<Vec<u8>, NamedEntry>,
+    /// Whether any entry, by name or by position, was recorded under it.
+    has_entries: bool,
+    /// Where the last extent record read of it ends, in bytes of the file.
+    extent_end: u64,
+    /// Every directory of the tree an entry has named, and the root directory, which the
+    /// tree above names.
+    named_dirs: std::collections::HashSet<u64>,
+}
+
+/// One entry of a directory as its lookup copy holds it.
+struct NamedEntry {
+    location: DiskKey,
+    kind: DirEntryType,
+    /// Whether the directory's listing copy of the entry has been met.
+    listed: bool,
+}
+
+impl ViewState {
+    fn new(tree: u64, root_dir: u64) -> Self {
+        Self {
+            tree,
+            inode: 0,
+            item: None,
+            by_name: BTreeMap::new(),
+            has_entries: false,
+            extent_end: 0,
+            named_dirs: std::collections::HashSet::from([root_dir]),
+        }
+    }
+
+    /// Start on the object `inode`.
+    fn begin(&mut self, inode: u64) {
+        self.inode = inode;
+        self.item = None;
+        self.by_name.clear();
+        self.has_entries = false;
+        self.extent_end = 0;
+    }
+
+    /// Report something the records of this tree say that no single read would refuse.
+    fn say(&self, scan: &mut Scan, severity: Severity, detail: String) {
+        scan.at(
+            Category::Item,
+            severity,
+            Some(self.tree),
+            None,
+            format!("{}: {detail}", tree_name(self.tree)),
+        );
+    }
+
+    /// Report what a read of this tree would have stopped at, in the words it would have
+    /// used.
+    fn refused(&self, scan: &mut Scan, err: &ReadError) {
+        let (category, severity) = match walk_anomaly(err) {
+            source @ (Category::Source, _) => source,
+            (_, severity) => (Category::Item, severity),
+        };
+        scan.at(
+            category,
+            severity,
+            Some(self.tree),
+            None,
+            format!("{}: {err}", tree_name(self.tree)),
+        );
+    }
+
+    /// The entries one directory item holds: each name, what it names, and the type recorded.
+    /// An item that does not frame is reported, and the entries ahead of the fault kept.
+    fn framed(&self, scan: &mut Scan, data: &[u8]) -> Vec<(Vec<u8>, DiskKey, DirEntryType)> {
+        let mut entries = Vec::new();
+        let framed = for_each_packed::<DirItem, _>(data, |head, tail| {
+            let (name, _) = head.split(tail);
+            entries.push((name.to_vec(), head.location, head.kind));
+            true
+        });
+        if let Err(e) = framed {
+            self.refused(scan, &e.into());
+        }
+        entries
+    }
+}
+
+/// The type a directory entry records for an inode of this `S_IFMT` value, or [`None`] where
+/// the value names no file type.
+const fn entry_type_of(mode_type: u32) -> Option<DirEntryType> {
+    Some(match mode_type {
+        MODE_REG => DirEntryType::RegFile,
+        MODE_DIR => DirEntryType::Dir,
+        MODE_LNK => DirEntryType::Symlink,
+        MODE_CHR => DirEntryType::CharDev,
+        MODE_BLK => DirEntryType::BlockDev,
+        MODE_FIFO => DirEntryType::Fifo,
+        MODE_SOCK => DirEntryType::Socket,
+        _ => return None,
+    })
+}
+
 /// How much of an extent [`Reader::verify_data`] reads and holds to its checksums at once.
 const VERIFY_WINDOW: usize = 1 << 20;
 
@@ -1716,9 +2374,10 @@ const STREAM_BUFFER: usize = 1 << 20;
 /// thing: a `ROOT_ITEM` says where a tree is, a `ROOT_BACKREF` says which subvolume it appears
 /// in and under what name, and everything else in the tree is one of the filesystem's own trees
 /// rather than a subvolume.
-fn read_subvolumes<R: Read + Seek>(volume: &mut Volume<R>) -> Result<Vec<Subvolume>, ReadError> {
+fn read_subvolumes<R: Read + Seek>(volume: &mut Volume<R>) -> Result<Gathered, ReadError> {
     let root_tree = volume.root_tree();
     let mut items: BTreeMap<u64, (RootItem, TreeRoot)> = BTreeMap::new();
+    let mut being_deleted = std::collections::BTreeSet::new();
     let mut links: BTreeMap<u64, (u64, u64, Vec<u8>)> = BTreeMap::new();
     let mut failure = None;
     volume.tree(root_tree).for_each_item(|key, data| {
@@ -1731,7 +2390,10 @@ fn read_subvolumes<R: Read + Seek>(volume: &mut Volume<R>) -> Result<Vec<Subvolu
                 // begun and records how far it got. Documented: a deleted subvolume's tree is
                 // freed in the background, so after an unclean unmount part of it may already
                 // be gone. It is no subvolume of the filesystem, and its blocks are not read.
-                Ok(item) if item.refs == 0 || item.drop_progress.objectid != 0 => true,
+                Ok(item) if item.refs == 0 || item.drop_progress.objectid != 0 => {
+                    being_deleted.insert(key.objectid);
+                    true
+                }
                 Ok(item) => {
                     let root = TreeRoot {
                         objectid: key.objectid,
@@ -1778,6 +2440,11 @@ fn read_subvolumes<R: Read + Seek>(volume: &mut Volume<R>) -> Result<Vec<Subvolu
         return Err(e);
     }
 
+    let unidentified = items
+        .iter()
+        .filter(|(_, (item, _))| !item.second_half_holds())
+        .map(|(&id, _)| id)
+        .collect();
     let mut out: Vec<Subvolume> = items
         .into_iter()
         .map(|(id, (item, root))| {
@@ -1809,7 +2476,23 @@ fn read_subvolumes<R: Read + Seek>(volume: &mut Volume<R>) -> Result<Vec<Subvolu
         })
         .collect();
     out.sort_by_key(|sub| (sub.id != objectid::FS_TREE, sub.id));
-    Ok(out)
+    Ok(Gathered {
+        subvolumes: out,
+        being_deleted,
+        unidentified,
+    })
+}
+
+/// What the root tree says of the filesystem's subvolumes.
+struct Gathered {
+    /// Every subvolume the filesystem has, the top-level tree first.
+    subvolumes: Vec<Subvolume>,
+    /// The ids whose root item says the subvolume is being deleted, which are no subvolume of
+    /// the filesystem and whose trees are not read.
+    being_deleted: std::collections::BTreeSet<u64>,
+    /// The ids whose root item is of the form that records no identifier, or records one
+    /// from an earlier state.
+    unidentified: std::collections::BTreeSet<u64>,
 }
 
 /// The subvolume the filesystem asks to be mounted at, or [`None`] where nothing has said.
@@ -2752,8 +3435,26 @@ mod tests {
                 ),
                 (DiskKey::new(SUB_ID, ItemType::ROOT_ITEM, 0), dying),
             ]);
-            let reader = open(&forge);
+            // Its tree is being freed, and here the block it names no longer verifies: what
+            // a subvolume part-way through deletion looks like once its blocks are reused.
+            forge.break_checksum(SUB_TREE_AT);
+            let mut reader = open(&forge);
             assert_eq!(reader.subvolumes().len(), 1, "{what}");
+            // The scan leaves the tree a read leaves, and says which it left.
+            let report = reader.scan();
+            assert_eq!(
+                report.anomalies().len(),
+                1,
+                "{what}: {:?}",
+                report.anomalies()
+            );
+            assert_eq!(report.anomalies()[0].severity, Severity::Cosmetic);
+            assert_eq!(report.anomalies()[0].tree, Some(SUB_ID));
+            assert!(
+                report.anomalies()[0].detail.contains("is being deleted"),
+                "{}",
+                report.anomalies()[0].detail
+            );
         }
     }
 
@@ -3617,6 +4318,382 @@ mod tests {
         assert_eq!(reader.read_data(&node).expect("its bytes"), b"hello\n");
     }
 
+    /// Everything a strict extraction does to a filesystem: walk every name, say what each is,
+    /// read its attributes, and read every file and link whole.
+    fn read_strictly(forge: &Forge) -> Result<usize, TreeError> {
+        let mut reader = Reader::open(forge.source()).map_err(TreeError::from)?;
+        let mut reached = 0;
+        FsTree::walk_tree::<TreeError, _>(&mut reader, |reader, entry| {
+            reached += 1;
+            FsTree::stat(reader, &entry.node, &Synthesis::default())?;
+            match entry.kind {
+                NodeKind::File { .. } => {
+                    reader.read_data(&entry.node).map_err(TreeError::from)?;
+                }
+                NodeKind::Symlink => {
+                    reader.link_target(&entry.node).map_err(TreeError::from)?;
+                }
+                _ => {}
+            }
+            Ok(())
+        })?;
+        Ok(reached)
+    }
+
+    /// One entry of the root directory, as the two records it is written as.
+    fn root_entry(
+        index: u64,
+        name: &[u8],
+        inode: u64,
+        kind: DirEntryType,
+    ) -> Vec<(DiskKey, Vec<u8>)> {
+        entry(
+            ROOT_DIR,
+            index,
+            name,
+            DiskKey::new(inode, ItemType::INODE_ITEM, 0),
+            kind,
+        )
+    }
+
+    /// The filesystems of the gate below: each wrong in one stated way, and what a scan says
+    /// of it.
+    fn hostile_filesystems() -> Vec<(&'static str, Forge, &'static str)> {
+        let file = |inode: u64, bytes: &[u8]| {
+            vec![
+                (
+                    DiskKey::new(inode, ItemType::INODE_ITEM, 0),
+                    inode_item(MODE_REG | 0o644, bytes.len() as u64, 1),
+                ),
+                (
+                    DiskKey::new(inode, ItemType::EXTENT_DATA, 0),
+                    inline_extent(bytes),
+                ),
+            ]
+        };
+        let directory = |inode: u64| {
+            vec![(
+                DiskKey::new(inode, ItemType::INODE_ITEM, 0),
+                inode_item(MODE_DIR | 0o755, 0, 1),
+            )]
+        };
+        let only = |items: Vec<(DiskKey, Vec<u8>)>, kind: ItemType| -> Vec<(DiskKey, Vec<u8>)> {
+            items
+                .into_iter()
+                .filter(|(key, _)| key.kind == kind)
+                .collect()
+        };
+        let mut out = Vec::new();
+
+        // An entry naming an inode the tree does not hold.
+        out.push((
+            "an entry naming a missing inode",
+            a_filesystem_holding(root_entry(2, b"gone", 9999, DirEntryType::RegFile)),
+            "holds no inode 9999",
+        ));
+
+        // An inode whose mode names no file type.
+        let mut items = vec![(
+            DiskKey::new(257, ItemType::INODE_ITEM, 0),
+            inode_item(0o170_000 | 0o644, 0, 1),
+        )];
+        items.extend(root_entry(2, b"odd", 257, DirEntryType::RegFile));
+        out.push((
+            "an inode of no file type",
+            a_filesystem_holding(items),
+            "names no file type",
+        ));
+
+        // A name listed and not found, and a name found and not listed.
+        let mut items = file(257, b"one");
+        items.extend(only(
+            root_entry(2, b"listed", 257, DirEntryType::RegFile),
+            ItemType::DIR_INDEX,
+        ));
+        out.push((
+            "a name the listing holds and a lookup does not find",
+            a_filesystem_holding(items),
+            "no entry is found by that name",
+        ));
+        let mut items = file(257, b"one");
+        items.extend(only(
+            root_entry(2, b"found", 257, DirEntryType::RegFile),
+            ItemType::DIR_ITEM,
+        ));
+        out.push((
+            "a name a lookup finds and the listing does not hold",
+            a_filesystem_holding(items),
+            "is found by name and is not listed",
+        ));
+
+        // One name, naming one file where it is found and another where it is listed: a
+        // listing shows the first file's length and a read by path returns the second's bytes.
+        let mut items = file(257, b"short");
+        items.extend(file(258, &[b'x'; 2000]));
+        items.extend(only(
+            root_entry(2, b"hello.txt", 257, DirEntryType::RegFile),
+            ItemType::DIR_INDEX,
+        ));
+        items.extend(only(
+            root_entry(2, b"hello.txt", 258, DirEntryType::RegFile),
+            ItemType::DIR_ITEM,
+        ));
+        out.push((
+            "a name naming two files",
+            a_filesystem_holding(items),
+            "names one thing where it is found by name and another where it is listed",
+        ));
+
+        // A name listed twice.
+        let mut items = file(257, b"one");
+        items.extend(root_entry(2, b"twice", 257, DirEntryType::RegFile));
+        items.extend(only(
+            root_entry(3, b"twice", 257, DirEntryType::RegFile),
+            ItemType::DIR_INDEX,
+        ));
+        out.push((
+            "a name listed twice",
+            a_filesystem_holding(items),
+            "lists the name twice",
+        ));
+
+        // A name no directory can hold.
+        let mut items = file(257, b"one");
+        items.extend(root_entry(2, b"a/b", 257, DirEntryType::RegFile));
+        out.push((
+            "a name holding a separator",
+            a_filesystem_holding(items),
+            "is not a name a directory can hold",
+        ));
+
+        // A directory named by two entries.
+        let mut items = directory(257);
+        items.extend(root_entry(2, b"first", 257, DirEntryType::Dir));
+        items.extend(root_entry(3, b"second", 257, DirEntryType::Dir));
+        out.push((
+            "a directory with two names",
+            a_filesystem_holding(items),
+            "reaches by another name as well",
+        ));
+
+        // An entry recording a type its inode is not.
+        let mut items = file(257, b"one");
+        items.extend(root_entry(2, b"mistyped", 257, DirEntryType::Dir));
+        out.push((
+            "an entry of another type than its inode",
+            a_filesystem_holding(items),
+            "records one file type",
+        ));
+
+        // An entry naming neither an inode nor a subvolume.
+        out.push((
+            "an entry naming a record of another kind",
+            a_filesystem_holding(entry(
+                ROOT_DIR,
+                2,
+                b"what",
+                DiskKey::new(257, ItemType::DIR_ITEM, 0),
+                DirEntryType::RegFile,
+            )),
+            "names neither an inode nor a subvolume",
+        ));
+
+        // An entry whose name runs past its item.
+        let mut items = file(257, b"one");
+        let mut cut = root_entry(2, b"cut-short", 257, DirEntryType::RegFile);
+        for (_, data) in &mut cut {
+            data.truncate(data.len() - 4);
+        }
+        items.extend(cut);
+        out.push((
+            "an entry whose name runs past its item",
+            a_filesystem_holding(items),
+            "btrfs_dir_item",
+        ));
+
+        // An extended attribute that does not frame.
+        let mut items = file(257, b"one");
+        items.extend(root_entry(2, b"attributed", 257, DirEntryType::RegFile));
+        let mut attribute = crate::btrfs::forge::xattr_item(b"user.note", b"a value");
+        attribute.truncate(attribute.len() - 3);
+        items.push((
+            DiskKey::new(257, ItemType::XATTR_ITEM, name_hash(b"user.note")),
+            attribute,
+        ));
+        out.push((
+            "an attribute that does not frame",
+            a_filesystem_holding(items),
+            "do not frame",
+        ));
+
+        // Extent records a read of the file refuses, or reads the wrong bytes through.
+        for (what, records, says) in [
+            (
+                "an extent whose run leaves it",
+                vec![(
+                    0u64,
+                    addressed_extent(ExtentKind::Regular, DATA_AT, 4096, 4000, 4096),
+                )],
+                "leaves the extent it names",
+            ),
+            (
+                "an extent of an undefined shape",
+                vec![(0, addressed_extent(ExtentKind::Unknown(9), 0, 0, 0, 4096))],
+                "a shape this reader does not define",
+            ),
+            (
+                "an extent at an address nothing maps",
+                vec![(
+                    0,
+                    addressed_extent(ExtentKind::Regular, 1 << 40, 4096, 0, 4096),
+                )],
+                "the chunk map does not cover",
+            ),
+            (
+                "two extents over one run of the file",
+                vec![
+                    (
+                        0,
+                        addressed_extent(ExtentKind::Regular, DATA_AT, 4096, 0, 4096),
+                    ),
+                    (
+                        2048,
+                        addressed_extent(ExtentKind::Regular, DATA_AT, 4096, 0, 4096),
+                    ),
+                ],
+                "begins inside the run",
+            ),
+        ] {
+            let mut items = vec![(
+                DiskKey::new(257, ItemType::INODE_ITEM, 0),
+                inode_item(MODE_REG | 0o644, 4096, 1),
+            )];
+            for (at, record) in records {
+                items.push((DiskKey::new(257, ItemType::EXTENT_DATA, at), record));
+            }
+            items.extend(root_entry(2, b"data", 257, DirEntryType::RegFile));
+            out.push((what, a_filesystem_holding(items), says));
+        }
+        out
+    }
+
+    #[test]
+    fn what_a_strict_read_refuses_a_scan_names_and_what_the_records_contradict_it_names_too() {
+        // The scan and the read are two passes over the same records, and nothing but this
+        // holds one to the other: for every filesystem here, a strict extraction that fails
+        // implies a scan that is not clean. Most of them fail it; the ones that do not are the
+        // ones a read cannot see from where it stands, a name its lookup and its listing
+        // disagree about, and the scan names those as well.
+        let mut refused = 0;
+        for (what, forge, says) in hostile_filesystems() {
+            let read = read_strictly(&forge);
+            let mut reader = Reader::open_with(
+                forge.source(),
+                &OpenOptions::new().policy(ReadPolicy::Lenient),
+            )
+            .unwrap_or_else(|e| panic!("{what}: {e}"));
+            let report = reader.scan();
+            refused += usize::from(read.is_err());
+            assert!(
+                !report.is_clean(),
+                "{what}: the scan is clean, and a strict read says {read:?}"
+            );
+            assert!(
+                report.anomalies().iter().any(|a| a.detail.contains(says)),
+                "{what}: no finding says {says:?}: {:?}",
+                report.anomalies()
+            );
+            // Every finding of this pass names the tree it is about.
+            assert!(
+                report
+                    .anomalies()
+                    .iter()
+                    .all(|a| a.tree == Some(objectid::FS_TREE)),
+                "{what}: {:?}",
+                report.anomalies()
+            );
+        }
+        assert!(
+            refused >= 9,
+            "{refused} of the filesystems here are ones a strict read refuses"
+        );
+
+        // And the control: the filesystems nothing is wrong with are read whole and scan
+        // clean, so the pass finds what is there and nothing that is not.
+        for forge in [Forge::populated(), a_filesystem_with_a_subvolume()] {
+            assert!(read_strictly(&forge).expect("it reads") > 3);
+            let mut reader = open(&forge);
+            let report = reader.scan();
+            assert!(report.is_clean(), "{:?}", report.anomalies());
+            let with_data = reader.scan_with_data();
+            assert!(with_data.is_clean(), "{:?}", with_data.anomalies());
+        }
+    }
+
+    #[test]
+    fn a_name_its_lookup_and_its_listing_disagree_about_reads_as_two_files() {
+        // What the scan's cross-check is for, shown from the reading side: every record
+        // verifies and parses, a listing shows one file under the name, and a read by path
+        // returns another's bytes. Neither read is refused, so only holding the two copies of
+        // the entry to each other says anything is wrong.
+        let (_, forge, _) = hostile_filesystems()
+            .into_iter()
+            .find(|(what, ..)| *what == "a name naming two files")
+            .expect("the fixture");
+        let mut reader = open(&forge);
+        let listed = reader
+            .walk()
+            .expect("a walk")
+            .into_iter()
+            .find(|entry| entry.path == b"/hello.txt")
+            .expect("the name is listed");
+        assert_eq!(listed.node.item.size, 5);
+        let found = reader.lookup(b"/hello.txt").expect("the name is found");
+        assert_eq!(reader.read_data(&found).expect("its bytes").len(), 2000);
+        assert!(!reader.scan().is_clean());
+    }
+
+    #[test]
+    fn a_scan_with_data_reports_each_file_whose_bytes_its_checksums_do_not_cover() {
+        let bytes = [DATA_BYTE; 4096];
+        let mut decayed = bytes;
+        decayed[100] ^= 0xff;
+        let forge = a_filesystem_with_checksums(&decayed, &bytes);
+        let mut reader = Reader::open_with(
+            forge.source(),
+            &OpenOptions::new().policy(ReadPolicy::Lenient),
+        )
+        .expect("it opens");
+        assert!(reader.scan().is_clean(), "a scan reads metadata");
+        let report = reader.scan_with_data();
+        let found: Vec<&Anomaly> = report.anomalies().iter().collect();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(
+            (found[0].category, found[0].severity, found[0].logical),
+            (Category::Data, Severity::Integrity, Some(DATA_AT))
+        );
+        assert!(found[0].detail.contains("inode 257"), "{}", found[0].detail);
+
+        // A file whose inode says its data is checksummed, with none recorded: a deviation
+        // rather than damage, since nothing says the bytes are wrong.
+        let items = a_file(
+            b"data",
+            MODE_REG | 0o644,
+            8192,
+            addressed_extent(ExtentKind::Regular, DATA_AT, 8192, 0, 8192),
+        );
+        let forge = a_checksummed_filesystem_holding(items, &[DATA_BYTE; 8192], &bytes);
+        let mut reader = Reader::open_with(
+            forge.source(),
+            &OpenOptions::new().policy(ReadPolicy::Lenient),
+        )
+        .expect("it opens");
+        let report = reader.scan_with_data();
+        assert_eq!(report.anomalies().len(), 1, "{:?}", report.anomalies());
+        assert_eq!(report.anomalies()[0].severity, Severity::Conformance);
+        assert_eq!(report.anomalies()[0].logical, Some(DATA_AT + 4096));
+    }
+
     #[test]
     fn a_scan_reports_a_block_that_does_not_verify_rather_than_stopping_at_it() {
         // The difference between a scan and a read: a read stops where it cannot go on, and a
@@ -3689,7 +4766,7 @@ mod tests {
         forge.root_leaf(&[
             (
                 DiskKey::new(objectid::FS_TREE, ItemType::ROOT_ITEM, 0),
-                item,
+                item.clone(),
             ),
             (
                 DiskKey::new(objectid::UUID_TREE, ItemType::ROOT_ITEM, 0),
@@ -3716,6 +4793,22 @@ mod tests {
         );
         // Both directions hold severity below refusal: the filesystem still reads.
         reader.root().expect("the root directory");
+
+        // The same root item in the format's first form records no identifier at all, so it
+        // has none for the tree's entry to disagree with and none the tree must map back.
+        item.truncate(RootItem::LEGACY_SIZE);
+        forge.root_leaf(&[
+            (
+                DiskKey::new(objectid::FS_TREE, ItemType::ROOT_ITEM, 0),
+                item,
+            ),
+            (
+                DiskKey::new(objectid::UUID_TREE, ItemType::ROOT_ITEM, 0),
+                root_item(UUID_TREE_AT, 0, 0),
+            ),
+        ]);
+        let report = open(&forge).scan();
+        assert!(report.is_clean(), "{:?}", report.anomalies());
     }
 
     #[test]

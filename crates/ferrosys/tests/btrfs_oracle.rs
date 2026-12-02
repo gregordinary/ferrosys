@@ -4040,18 +4040,21 @@ fn inode_of(image: &Path, name: &str) -> u64 {
     panic!("no entry named {name}:\n{dump}")
 }
 
-/// A file whose bytes were altered under the filesystem is caught by the data check and by
-/// nothing else.
+/// A file whose bytes were altered under the filesystem is caught wherever its data is read,
+/// and by nothing that reads metadata alone.
 ///
 /// The one corruption class in this family with no analogue anywhere else in this project, and
 /// the reader's half of it. What makes it a control rather than a repeat of the tier's is
 /// which gate does the catching: a scan reads metadata, so a scan of this image is *clean* and
-/// says so honestly, and the file still reads back — with the byte that was changed. Only
-/// verifying the data against what the filesystem recorded for it refuses.
+/// says so honestly. Every way of reading the file's bytes holds them to what the filesystem
+/// recorded for them: a strict read stops at the altered sector, a lenient one hands the bytes
+/// out and names the sector, a scan that was asked to read data reports the file, and
+/// verifying the file refuses it.
 #[test]
 #[cfg(feature = "btrfs")]
-fn altered_bytes_under_a_foreign_image_are_caught_by_verifying_and_not_by_scanning() {
-    use ferrosys::btrfs::{ReadError, Reader};
+fn altered_bytes_under_a_foreign_image_are_caught_by_reading_them_and_not_by_scanning() {
+    use ferrosys::btrfs::{Category, ReadError, Reader};
+    use ferrosys::{OpenOptions, ReadPolicy};
 
     if !suite_ready() || !available("setfattr") {
         return;
@@ -4090,18 +4093,50 @@ fn altered_bytes_under_a_foreign_image_are_caught_by_verifying_and_not_by_scanni
         report.anomalies()
     );
 
-    let read_back = reader.read_data(&node).expect("the file still reads");
-    assert_ne!(
-        read_back,
-        contents(seed::MANY_EXTENTS, 0, MANY_EXTENT_LEN as usize),
-        "the altered byte comes back, which is what a reader that verifies nothing hands over"
+    let refusal = reader.read_data(&node);
+    assert!(
+        matches!(refusal, Err(ReadError::DataChecksum { .. })),
+        "a strict read of the file: {:?}",
+        refusal.map(|bytes| bytes.len())
     );
-
     let refusal = reader.verify_data(&node);
     assert!(
         matches!(refusal, Err(ReadError::DataChecksum { .. })),
         "verifying the file against what the filesystem recorded for it: {refusal:?}"
     );
+    // Every other file of the image still reads strictly: the refusal is the one sector's.
+    let other = reader.lookup(b"/one-extent.bin").expect("another file");
+    reader.read_data(&other).expect("an untouched file reads");
+
+    // The scan that was asked to read data names the file, at the sector, as damage.
+    let report = reader.scan_with_data();
+    let named: Vec<_> = report
+        .anomalies()
+        .iter()
+        .filter(|anomaly| anomaly.category == Category::Data)
+        .collect();
+    assert_eq!(named.len(), 1, "{:?}", report.anomalies());
+    assert_eq!(report.anomalies().len(), 1, "and nothing else is wrong");
+    assert_eq!(named[0].severity, ferrosys::Severity::Integrity);
+
+    // A lenient read hands the bytes out as the volume holds them, with the byte that was
+    // changed, and keeps the sector it has no assurance of.
+    let mut lenient = Reader::open_with(
+        File::open(&damaged).expect("open the image"),
+        &OpenOptions::new().policy(ReadPolicy::Lenient),
+    )
+    .expect("open the filesystem");
+    let read_back = lenient
+        .read_data(&node)
+        .expect("a lenient read hands it out");
+    let written = contents(seed::MANY_EXTENTS, 0, MANY_EXTENT_LEN as usize);
+    assert_eq!(read_back.len(), written.len());
+    assert_ne!(read_back, written, "the altered byte comes back");
+    let unverified: Vec<_> = lenient.unverified_data().collect();
+    assert_eq!(unverified.len(), 1, "{unverified:?}");
+    assert!(unverified[0].mismatch);
+    assert_eq!(unverified[0].inode, node.inode);
+    assert_eq!(Some(unverified[0].logical), named[0].logical);
 }
 
 /// Altered bytes are caught under every checksum algorithm the format defines, not only under
