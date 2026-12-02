@@ -155,6 +155,32 @@ const SCENARIOS: &[Scenario] = &[
         damage: &[(4, 11)],
         expect: Expect::Replays,
     },
+    // A log torn while its last transaction was being written: the transaction's records
+    // are damaged and no commit record follows them. The one before it is recovered.
+    Scenario {
+        name: "a damaged descriptor in a transaction that did not commit",
+        transactions: &["jw -b 2000 t1.bin", "jw -b 2001 -c t2.bin"],
+        damage: &[(4, BLOCK - 1)],
+        expect: Expect::Replays,
+    },
+    Scenario {
+        name: "a descriptor damaged among its tags in a transaction that did not commit",
+        transactions: &["jw -b 2000 t1.bin", "jw -b 2001 -c t2.bin"],
+        damage: &[(4, 40)],
+        expect: Expect::Replays,
+    },
+    Scenario {
+        name: "a damaged revoke block in a transaction that did not commit",
+        transactions: &["jw -b 2000 t1.bin", "jw -r 2000 -c t2.bin"],
+        damage: &[(4, BLOCK - 1)],
+        expect: Expect::Replays,
+    },
+    Scenario {
+        name: "a revoke block with a damaged count in a transaction that did not commit",
+        transactions: &["jw -b 2000 t1.bin", "jw -r 2000 -c t2.bin"],
+        damage: &[(4, 0x0d)],
+        expect: Expect::Replays,
+    },
     Scenario {
         name: "a damaged revoke block",
         transactions: &[
@@ -541,4 +567,95 @@ fn a_journaled_superblock_is_the_superblock_read() {
     let r = Reader::open(Cursor::new(bytes.as_slice())).expect("open");
     assert_eq!(&r.superblock().volume_name, b"from-the-journal");
     assert_eq!(&oracle[BLOCK + 0x78..BLOCK + 0x88], b"from-the-journal");
+}
+
+#[test]
+fn a_log_under_the_version_1_commit_checksum_is_refused_by_name() {
+    // `debugfs` opening a journal with checksums on a filesystem without `metadata_csum`
+    // writes the version 1 commit checksum, and `e2fsck` recovers such a log. This reader
+    // does not compute that checksum, so a strict open refuses the log by name, and a
+    // lenient one reads each block as its home holds it and a scan says why.
+    if !available("debugfs") || !available("mke2fs") || !available("e2fsck") {
+        return;
+    }
+    let ws = Workspace::new();
+    let path = ws.path("v1.img");
+    let out = tool("mke2fs")
+        .args([
+            "-q",
+            "-F",
+            "-t",
+            "ext4",
+            "-b",
+            "1024",
+            "-O",
+            "^metadata_csum",
+        ])
+        .arg(&path)
+        .arg("32M")
+        .output()
+        .expect("mke2fs");
+    assert!(out.status.success());
+    debugfs(
+        &ws,
+        &path,
+        &[
+            "jo -c".to_string(),
+            "jw -b 2000 t1.bin".to_string(),
+            "jc".to_string(),
+        ],
+    );
+    let bytes = std::fs::read(&path).expect("read");
+    // The fixture is the case: the journal superblock's compatible features, the big-endian
+    // word 0x24 bytes in, carry the checksum bit, 1, and no incompatible checksum version.
+    let journal = log_home(&ws, &path, 0) as usize * BLOCK;
+    let word =
+        |at: usize| u32::from_be_bytes(bytes[journal + at..journal + at + 4].try_into().unwrap());
+    assert_eq!(word(0x24) & 1, 1, "the version 1 checksum is on");
+    assert_eq!(word(0x28) & (0x8 | 0x10), 0, "and neither later version");
+    // And the oracle recovers it: block 2000 takes the transaction's copy.
+    let recovered = {
+        let copy = ws.path("v1-recovered.img");
+        std::fs::copy(&path, &copy).expect("copy");
+        let _ = tool("e2fsck")
+            .arg("-fy")
+            .arg(&copy)
+            .output()
+            .expect("e2fsck");
+        std::fs::read(&copy).expect("read")
+    };
+    assert_eq!(recovered[2000 * BLOCK], 0x11, "e2fsck recovered the log");
+
+    let strict = Reader::open(Cursor::new(bytes.as_slice()));
+    assert!(
+        matches!(
+            strict,
+            Err(ReadError::JournalUnsupported {
+                feature: "the version 1 commit checksum",
+                ..
+            })
+        ),
+        "{:?}",
+        strict.err()
+    );
+    let mut r = Reader::open_with(
+        Cursor::new(bytes.as_slice()),
+        &OpenOptions::new().policy(ReadPolicy::Lenient),
+    )
+    .expect("a lenient open");
+    assert!(r.journal_replay().is_none(), "nothing was replayed");
+    assert_eq!(
+        r.read_block(2000).expect("read"),
+        bytes[2000 * BLOCK..2001 * BLOCK],
+        "the block reads as its home holds it"
+    );
+    let findings = r.scan();
+    assert!(
+        findings
+            .anomalies()
+            .iter()
+            .any(|a| a.detail.contains("version 1 commit checksum")),
+        "{:?}",
+        findings.anomalies()
+    );
 }

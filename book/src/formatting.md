@@ -956,7 +956,8 @@ if let Some(replay) = reader.journal_replay() {
 ```
 
 Recovery applies the rules e2fsprogs's recovery applies. A revoke record cancels the earlier
-copies of its block. A transaction without a sound commit record ends the log.
+copies of its block. A transaction without a sound commit record ends the log, whatever its
+own blocks hold.
 
 A journal on another device is refused by name. So are fast commits, asynchronous commits,
 and the version 1 commit checksum. Under `ReadPolicy::Strict` the open fails on any of

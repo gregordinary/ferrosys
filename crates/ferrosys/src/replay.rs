@@ -33,12 +33,16 @@
 //!   one after it;
 //! - copies apply in log order, a copy whose checksum does not hold is skipped, and the copy
 //!   before it stands;
-//! - a descriptor or revoke block whose checksum does not hold stops recovery before anything
-//!   is applied.
+//! - a descriptor or revoke block whose checksum does not hold, in a transaction that
+//!   commits, stops recovery before anything is applied; in a last transaction that does not
+//!   commit, it is discarded with the transaction and the ones before it are recovered.
 //!
-//! What no pinned tool can produce, and so cannot be checked, is refused rather than guessed
-//! at: the v1 commit checksum, asynchronous commits, fast commits, a deleted-block tag, both
-//! checksum versions at once, and any journal feature this module does not name.
+//! What this module does not compute is refused by name rather than guessed at. The version 1
+//! commit checksum is one: the pinned `debugfs` writes it on a filesystem without
+//! `metadata_csum` and the pinned `e2fsck` recovers such a log (observed), and its
+//! computation is one this module does not hold. The others are forms no pinned tool
+//! produces a log in: asynchronous commits, fast commits, a deleted-block tag, both checksum
+//! versions at once, and any journal feature this module does not name.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -175,6 +179,25 @@ struct Transaction {
     /// Each block the transaction revokes, once. A revoke block the log maps at many
     /// positions is read at each, and its records name the same blocks every time.
     revokes: HashSet<u64>,
+    /// The first fault met in one of its descriptor or revoke blocks. It is the
+    /// transaction's, and counts only where the transaction commits.
+    fault: Option<ReadError>,
+}
+
+impl Transaction {
+    fn numbered(sequence: u32) -> Self {
+        Self {
+            sequence,
+            tags: Vec::new(),
+            revokes: HashSet::new(),
+            fault: None,
+        }
+    }
+
+    /// Keep `fault` as the transaction's, where it holds none yet.
+    fn hold(&mut self, fault: ReadError) {
+        self.fault.get_or_insert(fault);
+    }
 }
 
 /// Decide what recovering the log whose superblock is `superblock` would apply.
@@ -294,6 +317,14 @@ fn layout(superblock: &[u8], block_size: usize, journal_blocks: u64) -> Result<L
 
 /// Walk the log from `start`, and return the transactions a sound commit record closes, in
 /// log order.
+///
+/// A descriptor or revoke block that does not hold is a fault of its transaction, raised
+/// where the walk reaches that transaction's sound commit record and dropped with the
+/// transaction where it reaches none. A log torn while its last transaction was being
+/// written ends in blocks of that transaction with no commit after them, and what they hold
+/// decides nothing: the transactions committed before it are recovered. Observed: the pinned
+/// `e2fsck` and `debugfs journal_run` both recover the earlier transactions of a log whose
+/// last, uncommitted one holds a damaged descriptor or revoke block.
 fn scan(
     layout: &Layout,
     start: u32,
@@ -315,11 +346,7 @@ fn scan(
     };
 
     let mut committed = Vec::new();
-    let mut current = Transaction {
-        sequence,
-        tags: Vec::new(),
-        revokes: HashSet::new(),
-    };
+    let mut current = Transaction::numbered(sequence);
     let mut at = start;
     loop {
         visit(at)?;
@@ -332,8 +359,16 @@ fn scan(
         }
         match get_u32_be(&block, 4) {
             BLOCKTYPE_DESCRIPTOR => {
-                check_tail(layout, &block, "journal descriptor", at)?;
-                for (home, escaped, stored) in tags(layout, &block, at)? {
+                if let Err(fault) = check_tail(layout, &block, "journal descriptor", at) {
+                    current.hold(fault);
+                }
+                // The tags are followed as they read, sound or not, since they are what
+                // says where the transaction's next record is.
+                let (named, fault) = tags(layout, &block, at);
+                if let Some(fault) = fault {
+                    current.hold(fault);
+                }
+                for (home, escaped, stored) in named {
                     at = layout.next(at);
                     visit(at)?;
                     current.tags.push(Tag {
@@ -345,22 +380,25 @@ fn scan(
                 }
             }
             BLOCKTYPE_REVOKE => {
-                check_tail(layout, &block, "journal revoke block", at)?;
-                current.revokes.extend(revokes(layout, &block, at)?);
+                if let Err(fault) = check_tail(layout, &block, "journal revoke block", at) {
+                    current.hold(fault);
+                }
+                match revokes(layout, &block, at) {
+                    Ok(revoked) => current.revokes.extend(revoked),
+                    Err(fault) => current.hold(fault),
+                }
             }
             BLOCKTYPE_COMMIT => {
                 if !commit_holds(layout, &block) {
                     break;
                 }
+                // The transaction commits, so what its records hold is what a recovery
+                // applies, and a fault in one of them stops the recovery.
+                if let Some(fault) = current.fault.take() {
+                    return Err(fault);
+                }
                 let next = current.sequence.wrapping_add(1);
-                committed.push(std::mem::replace(
-                    &mut current,
-                    Transaction {
-                        sequence: next,
-                        tags: Vec::new(),
-                        revokes: HashSet::new(),
-                    },
-                ));
+                committed.push(std::mem::replace(&mut current, Transaction::numbered(next)));
             }
             // A block of no type the log uses ends it, as one with the wrong sequence does.
             _ => break,
@@ -425,11 +463,15 @@ fn apply(
 }
 
 /// The tags of a descriptor block: each copy's home block, whether it was escaped, and the
-/// checksum its tag records — the low sixteen bits under `csum_v2`.
-fn tags(layout: &Layout, block: &[u8], at: u32) -> Result<Vec<(u64, bool, u32)>, ReadError> {
+/// checksum its tag records — the low sixteen bits under `csum_v2`. Beside them, what the
+/// block holds that this module does not replay: a tag marking a deleted block, or no tag at
+/// all. The tags are answered either way, so a walk can go on to the transaction's next
+/// record and learn whether it commits.
+fn tags(layout: &Layout, block: &[u8], at: u32) -> (Vec<(u64, bool, u32)>, Option<ReadError>) {
     let size = layout.tag_size();
     let end = layout.body_end(block.len());
     let mut out = Vec::new();
+    let mut fault = None;
     let mut pos = HEADER;
     while pos + size <= end {
         let low = u64::from(get_u32_be(block, pos));
@@ -449,8 +491,8 @@ fn tags(layout: &Layout, block: &[u8], at: u32) -> Result<Vec<(u64, bool, u32)>,
                 (word & 0xffff, high, word >> 16)
             }
         };
-        if flags & TAG_DELETED != 0 {
-            return Err(unsupported("a tag marking a deleted block"));
+        if flags & TAG_DELETED != 0 && fault.is_none() {
+            fault = Some(unsupported("a tag marking a deleted block"));
         }
         let high = if layout.wide { u64::from(high) } else { 0 };
         out.push(((high << 32) | low, flags & TAG_ESCAPED != 0, stored));
@@ -459,13 +501,13 @@ fn tags(layout: &Layout, block: &[u8], at: u32) -> Result<Vec<(u64, bool, u32)>,
             pos += TAG_UUID;
         }
         if flags & TAG_LAST != 0 {
-            return Ok(out);
+            return (out, fault);
         }
     }
-    if out.is_empty() {
-        return Err(malformed(at, "a descriptor block with no tag"));
+    if out.is_empty() && fault.is_none() {
+        fault = Some(malformed(at, "a descriptor block with no tag"));
     }
-    Ok(out)
+    (out, fault)
 }
 
 /// The blocks a revoke block names.
@@ -493,8 +535,8 @@ fn revokes(layout: &Layout, block: &[u8], at: u32) -> Result<Vec<u64>, ReadError
         .collect())
 }
 
-/// Refuse a descriptor or revoke block whose checksum tail does not hold. Such a block ends
-/// recovery before anything is applied.
+/// Refuse a descriptor or revoke block whose checksum tail does not hold. Such a block in a
+/// transaction that commits ends recovery before anything is applied.
 fn check_tail(
     layout: &Layout,
     block: &[u8],
@@ -691,11 +733,9 @@ mod tests {
                 Checksums::None => 0,
             };
             let want: Vec<_> = (2000..2004).map(|home| (home, false, stored)).collect();
-            assert_eq!(
-                tags(&layout, &block, 1).expect("four tags"),
-                want,
-                "{checksums:?}, {wide}"
-            );
+            let (named, fault) = tags(&layout, &block, 1);
+            assert!(fault.is_none(), "{checksums:?}, {wide}: {fault:?}");
+            assert_eq!(named, want, "{checksums:?}, {wide}");
         }
     }
 
@@ -708,8 +748,8 @@ mod tests {
     }
 
     #[test]
-    fn what_no_tool_writes_is_refused_by_name() {
-        // Each is a log no pinned tool produces, so nothing could check a replay of it.
+    fn what_this_module_does_not_replay_is_refused_by_name() {
+        // Each is a log whose replay this module does not compute.
         let cases: [(&str, Edit); 7] = [
             ("the version 1 commit checksum", |sb| {
                 put_u32_be(sb, offset::FEATURE_COMPAT, COMPAT_CHECKSUM)
@@ -760,6 +800,40 @@ mod tests {
                 feature: "a tag marking a deleted block"
             })
         ));
+    }
+
+    #[test]
+    fn a_fault_in_a_transaction_that_does_not_commit_is_discarded_with_it() {
+        // Two transactions. Each case writes the second with a fault in one of its records
+        // and answers where its commit record is. With the commit, the fault stops the
+        // recovery; torn before the commit was written, the second transaction is discarded
+        // and what its records hold decides nothing: the first is recovered.
+        type Second = fn(&mut Memory, usize) -> usize;
+        let faults: [(&str, Second); 2] = [
+            ("a tag marking a deleted block", |j, at| {
+                let end = transaction(j, at, 8, &[501]);
+                put_u32_be(&mut j.0[at], HEADER + 4, TAG_LAST | TAG_DELETED);
+                end - 1
+            }),
+            ("a revoke count past its records", |j, at| {
+                header(&mut j.0[at], BLOCKTYPE_REVOKE, 8);
+                put_u32_be(&mut j.0[at], REVOKE_COUNT, BS as u32 + 4);
+                header(&mut j.0[at + 1], BLOCKTYPE_COMMIT, 8);
+                at + 1
+            }),
+        ];
+        for (what, second) in faults {
+            let mut j = journal(64);
+            let next = transaction(&mut j, 1, 7, &[500]);
+            let commit = second(&mut j, next);
+            assert!(plan_of(&mut j).is_err(), "{what}: committed");
+
+            j.0[commit] = vec![0u8; BS];
+            let replay = plan_of(&mut j).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(replay.transactions, 1, "{what}");
+            assert_eq!(replay.copies.len(), 1, "{what}");
+            assert_eq!(replay.copies[&500].at, 1002, "{what}");
+        }
     }
 
     #[test]
@@ -857,6 +931,8 @@ mod tests {
             header(&mut b, BLOCKTYPE_REVOKE, 7);
             put_u32_be(&mut b, REVOKE_COUNT, count);
             j.0[1] = b;
+            // The transaction commits, so its revoke block is one a recovery reads.
+            header(&mut j.0[2], BLOCKTYPE_COMMIT, 7);
             assert!(
                 matches!(
                     plan_of(&mut j),
