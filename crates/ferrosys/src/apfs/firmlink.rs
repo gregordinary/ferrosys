@@ -201,8 +201,9 @@ impl Firmlinks {
 ///
 /// # Errors
 ///
-/// [`FormatError::FirmlinkNotDirectory`] for a line naming an entry that is not a directory,
-/// and [`FormatError::FirmlinkAttributeHeld`] for a directory already holding
+/// [`FormatError::FirmlinkRepeated`] for a line naming a directory an earlier line names under
+/// that comparison, [`FormatError::FirmlinkNotDirectory`] for a line naming an entry that is not
+/// a directory, and [`FormatError::FirmlinkAttributeHeld`] for a directory already holding
 /// [`FIRMLINK_XATTR`] with another value.
 pub(super) fn mark(
     entries: &mut [SourceEntry],
@@ -214,6 +215,17 @@ pub(super) fn mark(
         .iter()
         .map(|link| compared(&link.directory, fold))
         .collect();
+    // A list holds one line for a directory. Its parser holds that to the paths as written, and
+    // this to the paths as the volume compares them.
+    let mut first = HashMap::new();
+    for (link, key) in links.links.iter().zip(&keys) {
+        if let Some(earlier) = first.insert(key, link) {
+            return Err(FormatError::FirmlinkRepeated {
+                path: link.directory.clone(),
+                first: earlier.directory.clone(),
+            });
+        }
+    }
     // Where each directory a line names is among the entries, found in one pass over them: the
     // first entry at its path.
     let mut at: HashMap<_, Option<usize>> = keys.iter().map(|key| (key, None)).collect();

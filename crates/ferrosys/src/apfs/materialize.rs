@@ -729,6 +729,20 @@ pub enum FormatError {
         /// The directory as the list gives it.
         path: Vec<u8>,
     },
+    /// Two firmlinks name one directory under the volume's comparison of names, which folds
+    /// case on a volume that does and compares every name by its decomposed form.
+    #[error(
+        "the firmlinks {} and {} name one directory of the volume",
+        crate::escape::printable(first),
+        crate::escape::printable(path)
+    )]
+    #[non_exhaustive]
+    FirmlinkRepeated {
+        /// The directory as the later line gives it.
+        path: Vec<u8>,
+        /// The directory as the earlier line gives it.
+        first: Vec<u8>,
+    },
     /// A firmlink names a directory whose source gives the firmlink attribute another value.
     #[error(
         "the firmlink {} names a directory already holding the firmlink attribute with another value",
@@ -6233,6 +6247,31 @@ mod populated {
             refused(ungrouped, Vec::new()),
             FormatError::FirmlinksOutsideGroup { slot: 0 }
         ));
+        // Two lines naming one directory as the volume compares names: in two cases on a
+        // volume that folds case, and composed and decomposed on any.
+        let directory = |path: &str| {
+            crate::TreeBuilder::new()
+                .directory(path, Metadata::new(0o755, Timestamp::from_secs(0)))
+                .into_entries()
+        };
+        for (text, held) in [
+            (&b"/a\ta\n/A\ta\n"[..], "/a"),
+            ("/\u{e9}\tx\n/e\u{301}\ty\n".as_bytes(), "/\u{e9}"),
+        ] {
+            let twice = Firmlinks::parse(text).expect("a list of two lines");
+            let mut repeated = grouped.clone();
+            repeated.volumes[0] = repeated.volumes[0].clone().firmlinks(twice);
+            for entries in [directory(held), Vec::new()] {
+                assert!(
+                    matches!(
+                        refused(repeated.clone(), entries),
+                        FormatError::FirmlinkRepeated { ref path, ref first }
+                            if text.starts_with(first) && path != first
+                    ),
+                    "{text:?}"
+                );
+            }
+        }
         // A firmlink naming a file.
         let mut on_file = grouped;
         on_file.volumes[0] = on_file.volumes[0].clone().firmlinks(links);
