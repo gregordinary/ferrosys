@@ -1511,6 +1511,10 @@ pub enum ReadError {
         /// The path that named no entry.
         path: Vec<u8>,
     },
+    /// A directory's entries were asked of an inode that is not a directory, which has
+    /// none.
+    #[error("the inode is not a directory, and has no entries to read")]
+    InodeNotADirectory,
     /// A path used something that is not a directory as one.
     #[error("not a directory: {}", crate::escape::printable(path))]
     #[non_exhaustive]
@@ -1798,6 +1802,7 @@ impl ReadError {
                 (Severity::Structural, Category::Inode, Location::default())
             }
             ReadError::NotFound { .. }
+            | ReadError::InodeNotADirectory
             | ReadError::NotADirectory { .. }
             | ReadError::SymlinkLoop { .. } => (
                 Severity::Structural,
@@ -5902,8 +5907,8 @@ impl<R: Read + Seek> Reader<R> {
     /// [`ReadError::DirEntryNoSuchInode`] under a strict policy if an entry names an inode
     /// past the filesystem's inode count; [`ReadError::WalkTooLarge`] if the directory holds
     /// more
-    /// entries than the bounds allow; [`ReadError`] variants if the directory's blocks
-    /// cannot be read or parsed.
+    /// entries than the bounds allow; [`ReadError::InodeNotADirectory`] if `inode` is not a
+    /// directory; [`ReadError`] variants if the directory's blocks cannot be read or parsed.
     pub fn read_dir(&mut self, inode: &Inode) -> Result<Vec<Entry>, ReadError> {
         let cap = self.limits.max_walk_entries.min(self.max_names());
         let mut entries = Vec::new();
@@ -5927,6 +5932,12 @@ impl<R: Read + Seek> Reader<R> {
     where
         F: FnMut(Entry) -> Result<std::ops::ControlFlow<()>, ReadError>,
     {
+        // Asked here, where every listing passes: a directory's length is held to the
+        // blocks the image has, and a regular file's is not, so a file read as a directory
+        // would have its size decide how large a map is built.
+        if !is_dir(inode) {
+            return Err(ReadError::InodeNotADirectory);
+        }
         refuse_ciphertext(inode)?;
         let mut on_fault = Self::read_record_fault(self.policy);
         if is_inline(inode) {
@@ -10481,6 +10492,23 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert!(!report.is_truncated(), "this image is fully scanned");
+    }
+
+    #[test]
+    fn a_listing_is_refused_of_an_inode_that_is_not_a_directory() {
+        // A regular file's size is not held to the image, so read as a directory it would
+        // size a map by whatever it claims.
+        let time = Timestamp::from_secs(1_700_000_000);
+        let src =
+            TreeBuilder::new().file(b"/f".to_vec(), b"x".to_vec(), Metadata::new(0o644, time));
+        let bytes = format(src, 16 * MIB, opts()).unwrap().into_bytes();
+        let mut r = Reader::open(std::io::Cursor::new(&bytes)).unwrap();
+        let (_, mut file) = r.lookup(b"/f").unwrap();
+        file.size = 1 << 44;
+        assert!(matches!(
+            r.read_dir(&file),
+            Err(ReadError::InodeNotADirectory)
+        ));
     }
 
     #[test]
