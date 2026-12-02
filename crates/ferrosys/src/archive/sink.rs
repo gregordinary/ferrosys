@@ -264,14 +264,7 @@ impl<W: Write> ArchiveSink<W> {
         // not the file's, or transliterated into a differently-named file. The PAX record
         // above holds it exactly either way, so an empty field here is honestly absent,
         // never subtly wrong.
-        if let Ok(text) = std::str::from_utf8(&name) {
-            let _ = header.set_path(text);
-        }
-        if let Some(target) = target
-            && let Ok(text) = std::str::from_utf8(target)
-        {
-            let _ = header.set_link_name(text);
-        }
+        name_fields(&mut header, &name, target.map(Vec::as_slice));
 
         header.set_cksum();
         if size == 0 {
@@ -304,6 +297,26 @@ impl<W: Write> ArchiveSink<W> {
                 })
             }
         }
+    }
+}
+
+/// Write a member's name, and its link target where it has one, into the header's own fields
+/// where each is text the field holds whole, and leave a field empty otherwise.
+///
+/// A field that does not take a value may have taken part of it by the time it refuses, a
+/// long name's leading directories for one, so each is written to a copy of the header that
+/// replaces it only where the whole value went in.
+fn name_fields(header: &mut Header, name: &[u8], target: Option<&[u8]>) {
+    let mut filled = header.clone();
+    if std::str::from_utf8(name).is_ok_and(|text| filled.set_path(text).is_ok()) {
+        *header = filled;
+    }
+    let mut filled = header.clone();
+    if target
+        .and_then(|target| std::str::from_utf8(target).ok())
+        .is_some_and(|text| filled.set_link_name(text).is_ok())
+    {
+        *header = filled;
     }
 }
 
@@ -735,6 +748,48 @@ mod tests {
             );
         }
         assert_eq!(links, 4);
+    }
+
+    #[test]
+    fn a_name_or_a_target_a_header_does_not_hold_whole_leaves_its_field_empty() {
+        let blank = Header::new_ustar();
+        let long = "n".repeat(101);
+        let deep = format!("./{}/{}", "d".repeat(90), "n".repeat(120));
+        let wide = format!("./{}/{}", "d".repeat(160), "n".repeat(60));
+        let fits = format!("./{}/{}", "d".repeat(120), "n".repeat(60));
+        for (name, held) in [
+            ("./short", true),
+            (fits.as_str(), true),
+            (long.as_str(), false),
+            (deep.as_str(), false),
+            (wide.as_str(), false),
+            ("./up/../name", false),
+        ] {
+            for target in [None, Some("to"), Some(long.as_str())] {
+                let mut header = Header::new_ustar();
+                name_fields(&mut header, name.as_bytes(), target.map(str::as_bytes));
+                let (old, ustar) = (header.as_old(), header.as_ustar().expect("ustar"));
+                if held {
+                    // The field holds the name less the `./` the record keeps.
+                    assert_eq!(header.path_bytes().as_ref(), &name.as_bytes()[2..]);
+                } else {
+                    let empty = blank.as_ustar().expect("ustar");
+                    assert_eq!(
+                        (&old.name[..], &ustar.prefix[..]),
+                        (&blank.as_old().name[..], &empty.prefix[..]),
+                        "{name}"
+                    );
+                }
+                match target {
+                    Some("to") => assert_eq!(
+                        header.link_name_bytes().as_deref(),
+                        Some(&b"to"[..]),
+                        "{name}"
+                    ),
+                    _ => assert_eq!(old.linkname, blank.as_old().linkname, "{name}"),
+                }
+            }
+        }
     }
 
     #[test]
