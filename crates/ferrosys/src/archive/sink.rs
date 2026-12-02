@@ -140,7 +140,7 @@ impl<W: Write> ArchiveSink<W> {
         // The first name to reach a node is the file; every later name for the same node is
         // another name for it — a hard link — and the archive says so rather than storing
         // the bytes a second time.
-        let mut named: HashMap<u64, Vec<u8>> = HashMap::new();
+        let mut named: HashMap<u64, (Vec<u8>, Attributes)> = HashMap::new();
         let mut fidelity = FidelityReport::new();
         let synthesis = self.synthesis;
 
@@ -397,7 +397,7 @@ impl<N> Member<N> {
     fn of<T: FsTree<Node = N>>(
         tree: &mut T,
         entry: TreeEntry<N>,
-        named: &mut HashMap<u64, Vec<u8>>,
+        named: &mut HashMap<u64, (Vec<u8>, Attributes)>,
         synthesis: &Synthesis,
         fidelity: &mut FidelityReport,
     ) -> Result<Self, ArchiveError> {
@@ -420,31 +420,35 @@ impl<N> Member<N> {
         // A node the walk says is reachable by more than one name is the file the first time
         // it is seen and a hard link every time after. Only such a node carries an identity,
         // so the table holds the tree's hard links rather than a path per file in it.
-        let hardlink = match shared {
+        //
+        // A hard link carries nothing of its own: the contents and the attributes belong to
+        // the node, which the name that came first already wrote. Its header repeats that
+        // name's ownership, mode and times, which are the node's, so the node is read once
+        // however many names it has.
+        let again = shared.and_then(|id| named.get(&id));
+        let (hardlink, attrs) = match again {
             // A hard link's target is a member of this same archive, so it is named the way
             // that member is named.
-            Some(id) => match named.get(&id) {
-                Some(first) => Some(member_name(first, false)),
-                None => {
-                    named.insert(id, path.clone());
-                    None
+            Some((first, attrs)) => (Some(member_name(first, false)), attrs.clone()),
+            None => {
+                let attrs = tree.stat(&node, synthesis)?;
+                if let Some(id) = shared {
+                    let kept = Attributes {
+                        meta: attrs.meta,
+                        xattrs: Vec::new(),
+                        synthesized: attrs.synthesized.clone(),
+                    };
+                    named.insert(id, (path.clone(), kept));
                 }
-            },
-            None => None,
+                (None, attrs)
+            }
         };
-
-        let mut attrs = tree.stat(&node, synthesis)?;
         for property in &attrs.synthesized {
             fidelity.record(Direction::Synthesized, &path, *property);
         }
         // A tar header has no field a BSD flag goes in, so the archive does not carry one.
         if hardlink.is_none() && flags_not_carried(tree, &node)? != 0 {
             fidelity.record(Direction::Dropped, &path, Property::BsdFlags);
-        }
-        // A hard link carries nothing of its own: the contents and the attributes belong to
-        // the node, which the name that came first already wrote.
-        if hardlink.is_some() {
-            attrs.xattrs.clear();
         }
 
         let symlink = if matches!(kind, NodeKind::Symlink) && hardlink.is_none() {
@@ -622,6 +626,116 @@ fn pax_xattr_key(path: &[u8], name: &[u8]) -> Result<String, ArchiveError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A root holding one file under `names` names, which counts the reads of its nodes'
+    /// attributes.
+    #[cfg(feature = "ext")]
+    struct Linked {
+        names: usize,
+        stats: usize,
+    }
+
+    #[cfg(feature = "ext")]
+    impl FsTree for Linked {
+        type Node = bool;
+
+        fn family(&self) -> crate::Family {
+            crate::Family::Ext
+        }
+
+        fn max_file_bytes(&self) -> u64 {
+            u64::MAX
+        }
+
+        fn walk_tree<E, F>(&mut self, mut visit: F) -> Result<(), E>
+        where
+            E: From<TreeError>,
+            F: FnMut(&mut Self, TreeEntry<bool>) -> Result<(), E>,
+        {
+            visit(self, TreeEntry::new(Vec::new(), NodeKind::Directory, false))?;
+            for i in 0..self.names {
+                let path = format!("/name{i}").into_bytes();
+                let entry = TreeEntry::new(path, NodeKind::File { size: 5 }, true).shared(0);
+                visit(self, entry)?;
+            }
+            Ok(())
+        }
+
+        fn stat(&mut self, node: &bool, _: &Synthesis) -> Result<Attributes, TreeError> {
+            self.stats += 1;
+            let meta = Metadata::new(0o640, Timestamp::from_secs(7)).owned_by(3, 4);
+            let xattrs = if *node {
+                vec![crate::Xattr {
+                    name: b"user.note".to_vec(),
+                    value: b"kept once".to_vec(),
+                }]
+            } else {
+                Vec::new()
+            };
+            Ok(Attributes::read(meta, xattrs))
+        }
+
+        fn read_bytes(
+            &mut self,
+            _: &bool,
+            offset: u64,
+            buf: &mut [u8],
+        ) -> Result<usize, TreeError> {
+            let rest = &b"hello"[offset as usize..];
+            let n = rest.len().min(buf.len());
+            buf[..n].copy_from_slice(&rest[..n]);
+            Ok(n)
+        }
+
+        fn link_target(&mut self, _: &bool) -> Result<Vec<u8>, TreeError> {
+            unreachable!("the tree holds no link")
+        }
+
+        fn find(&mut self, _: &[u8]) -> Result<crate::tree::Child<bool>, TreeError> {
+            unreachable!("the sink walks")
+        }
+
+        fn list(&mut self, _: &bool) -> Result<Vec<crate::tree::Child<bool>>, TreeError> {
+            unreachable!("the sink walks")
+        }
+
+        fn usage(&mut self) -> Result<crate::tree::Usage, TreeError> {
+            unreachable!("the sink walks")
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "ext")]
+    fn a_node_of_many_names_is_read_once_and_each_later_name_repeats_its_header() {
+        let mut tree = Linked { names: 5, stats: 0 };
+        let mut out = Vec::new();
+        ArchiveSink::new(&mut out)
+            .write_tree(&mut tree)
+            .expect("writes");
+        // The root and the file: four of the file's five names are links to the first.
+        assert_eq!(tree.stats, 2);
+        let mut archive = tar::Archive::new(out.as_slice());
+        let mut links = 0;
+        for member in archive.entries().expect("reads") {
+            let member = member.expect("a member");
+            let header = member.header();
+            if header.entry_type() != EntryType::Link {
+                continue;
+            }
+            links += 1;
+            assert_eq!(header.mode().expect("a mode"), 0o640);
+            assert_eq!(
+                (header.uid().expect("uid"), header.gid().expect("gid")),
+                (3, 4)
+            );
+            assert_eq!(header.mtime().expect("a time"), 7);
+            assert_eq!(
+                member.link_name_bytes().expect("a target").as_ref(),
+                b"./name0"
+            );
+        }
+        assert_eq!(links, 4);
+    }
 
     #[test]
     fn a_number_a_header_has_no_octal_for_is_bounded_there_and_whole_in_its_record() {
