@@ -39,7 +39,7 @@ use crate::time::Timestamp;
 use crate::xattr::Xattr;
 
 use super::geometry::Content;
-use super::ondisk::{DirEntryType, DirItem, FileExtentItem, Header, Item, objectid};
+use super::ondisk::{DirEntryType, DirItem, FileExtentItem, Header, InodeRef, Item, objectid};
 
 /// The longest name the format holds, in bytes.
 ///
@@ -747,8 +747,14 @@ struct Builder {
     pending: Vec<PendingLink>,
     /// The largest single value any record must hold.
     longest_value: u64,
+    /// Every value a record holds beside a name or in place of one, together.
+    value_bytes: u64,
     longest_name: u32,
     names: u64,
+    /// Every name, together.
+    name_bytes: u64,
+    /// What each second name of an object adds to the record its first is in.
+    joined_bytes: u64,
     xattrs: u64,
     directories: u64,
     files: u64,
@@ -769,8 +775,11 @@ impl Builder {
             placed: HashMap::new(),
             pending: Vec::new(),
             longest_value: 0,
+            value_bytes: 0,
             longest_name: 0,
             names: 0,
+            name_bytes: 0,
+            joined_bytes: 0,
             xattrs: 0,
             directories: 0,
             files: 0,
@@ -834,8 +843,11 @@ impl Builder {
             directories: self.directories,
             files: self.files,
             names: self.names,
+            name_bytes: self.name_bytes,
             longest_name: self.longest_name,
+            value_bytes: self.value_bytes,
             longest_value: self.longest_value,
+            joined_bytes: self.joined_bytes,
             xattrs: self.xattrs,
             subvolumes: self.subvolumes.len() as u64 - 1,
             data_bytes: self.data_bytes,
@@ -1056,6 +1068,7 @@ impl Builder {
 
         self.longest_name = self.longest_name.max(name.len() as u32);
         self.names += 1;
+        self.name_bytes += name.len() as u64;
 
         // A hard link adds a name to an object rather than making one — and the object may
         // be one no pass has reached yet, since a link at `/also` sorts before its target
@@ -1065,6 +1078,9 @@ impl Builder {
         // objects, so a link has none of its own to account, and accounting them would
         // refuse a format over a record nothing writes.
         if let EntryKind::HardLink { target } = kind {
+            // A second name of an object in a directory that already holds one goes into the
+            // first one's record, which is then wider than any one name makes a record.
+            self.joined_bytes += (InodeRef::SIZE + name.len()) as u64;
             // Attributes stated on the link itself belong to the object, which is the
             // target's: no filesystem holds an attribute of a *name*. They are held with
             // the pending link rather than judged here, because the target the comparison
@@ -1223,6 +1239,7 @@ impl Builder {
                     && FileExtentItem::INLINE_DATA_START + size as usize <= self.capacity;
                 if inline {
                     self.longest_value = self.longest_value.max(size);
+                    self.value_bytes += size;
                 } else if size > 0 {
                     let stored =
                         size.div_ceil(u64::from(self.sector_size)) * u64::from(self.sector_size);
@@ -1262,6 +1279,7 @@ impl Builder {
                     });
                 }
                 self.longest_value = self.longest_value.max(target.len() as u64);
+                self.value_bytes += target.len() as u64;
                 ObjectKind::Symlink(target)
             }
             EntryKind::CharDevice { major, minor } => {
@@ -1300,9 +1318,9 @@ impl Builder {
                     capacity: self.capacity,
                 });
             }
-            self.longest_value = self
-                .longest_value
-                .max((xattr.name.len() + xattr.value.len()) as u64);
+            let bytes = (xattr.name.len() + xattr.value.len()) as u64;
+            self.longest_value = self.longest_value.max(bytes);
+            self.value_bytes += bytes;
         }
         self.xattrs += xattrs.len() as u64;
         Ok(())

@@ -32,15 +32,16 @@
 //! written. A writer needs the exact number instead, and finds it by laying the filesystem out,
 //! seeing how many blocks the extent tree then needs, and laying it out again if that is not the
 //! number it assumed.
-//! The iteration only ever grows and is bounded above by the reservation. Every filesystem this
-//! writes today settles on the **first** round, an empty one's extent tree being the single leaf
-//! the first round assumes — which is a fact about what is written rather than about the
-//! arithmetic, and is why the loop is here and bounded rather than absent.
+//! The iteration only ever grows and is bounded above by the reservation. An empty
+//! filesystem's extent tree is the single leaf the first round assumes, so it settles there,
+//! and a populated one settles in the round after its extent tree stops gaining a block.
 //!
-//! The reservation is then what the finished filesystem is held to:
+//! The reservation is then what the assembled filesystem is held to:
 //! [`Reservation::account`](super::Reservation::account) is called with what was spent from each
 //! of its two pools, and a bound that turned out too small is a typed failure rather than an
-//! image with a tree running past its own block group.
+//! image with a tree running past its own block group. All of this happens when a format is
+//! planned, so a [`FormatPlan`] that exists is one whose trees fit, and the write that follows
+//! puts bytes where the plan already decided they go.
 //!
 //! # Reproducibility
 //!
@@ -113,10 +114,11 @@ const NO_FREE_SPACE_CACHE: u64 = u64::MAX;
 /// How many times the layout may be re-derived before the writer gives up.
 ///
 /// Only the extent tree's size is in question and it only ever grows towards the least size that
-/// records itself, so the rounds converge. Every filesystem this writes today settles on the
-/// first of them — an empty filesystem's extent tree is one leaf, which is what the first round
-/// assumes — and the bound is here for the case that stops being true, so that a defect in the
-/// arithmetic is a typed failure rather than a program that does not finish.
+/// records itself, so the rounds converge: an empty filesystem's extent tree is one leaf, which
+/// is what the first round assumes, and a populated one's takes a round for each time recording
+/// its own blocks adds one. The bound makes a defect in that arithmetic a typed failure
+/// ([`FormatError::LayoutUnsettled`]) where it would otherwise be a program that does not
+/// finish.
 const LAYOUT_ROUNDS: usize = 8;
 
 /// A name for the filesystem, as the superblock records it.
@@ -484,10 +486,11 @@ pub enum FormatError {
     },
     /// More tree blocks were spent than the planner reserved.
     ///
-    /// Nothing a caller passes reaches this: the reservation is a bound over what the content
-    /// they described can cost, so exceeding it is a defect in the bound. It is a failure
-    /// rather than an assertion because the alternative is an image whose trees run past the
-    /// block group holding them, which nothing about the finished bytes would show.
+    /// The reservation is a bound over what the content a source describes can cost, so
+    /// exceeding it is a defect in the bound. It is a failure rather than an assertion because
+    /// the alternative is an image whose trees run past the block group holding them, which
+    /// nothing about the finished bytes would show, and it is raised when a format is planned,
+    /// before a destination is opened.
     #[error(transparent)]
     Reservation(#[from] ReservationExceeded),
     /// One record is larger than a whole tree block, so no leaf can hold it.
@@ -652,12 +655,19 @@ pub struct FormatPlan {
 impl FormatPlan {
     /// Plan a format of `volume_bytes` populated from `source`.
     ///
-    /// Everything a format can fail on but I/O happens here.
+    /// Everything a format can fail on but writing happens here: the tree is built, the
+    /// geometry planned, and every tree of the filesystem assembled inside it, each block at
+    /// the address it will be written to. A file small enough to be stored inside the metadata
+    /// is read here, since its bytes are part of a tree; every other file's bytes are read as
+    /// they are written.
     ///
     /// # Errors
     ///
-    /// A [`FormatError`] if the geometry cannot be realized or the source names something the
-    /// filesystem cannot hold.
+    /// A [`FormatError`] if the geometry cannot be realized, the source names something the
+    /// filesystem cannot hold, or a file stored inside the metadata cannot be read. Three more
+    /// are defects in this crate's own arithmetic, reported here where a write would otherwise
+    /// have met them: [`FormatError::Reservation`], [`FormatError::DataExhausted`] and
+    /// [`FormatError::LayoutUnsettled`].
     pub fn new(
         source: impl Source,
         volume_bytes: u64,
@@ -674,17 +684,19 @@ impl FormatPlan {
     /// sector less does not hold it.
     ///
     /// The tree is built once and the geometry planned for each candidate size, which is
-    /// arithmetic: no file is read. What a candidate leaves free is what a writer could still
+    /// arithmetic. What a candidate leaves free is what a writer could still
     /// store in it as file data, the room inside its data chunks and the unallocated device
     /// space shared out between the data profile's copies, which is how `df` reports a
-    /// btrfs. [`volume_bytes`](Self::volume_bytes) is the size the search settled on.
+    /// btrfs. [`volume_bytes`](Self::volume_bytes) is the size the search settled on, and the
+    /// filesystem's trees are then assembled inside it as [`new`](Self::new) assembles them.
     ///
     /// # Errors
     ///
     /// [`FormatError::SlackShareTooLarge`] for a share past the limit,
     /// [`FormatError::DoesNotFit`] when no size holds the tree with the room asked for, and
     /// otherwise the failure the search met: an input no size makes valid, a tree this family
-    /// cannot carry, or a chunk map no size holds.
+    /// cannot carry, or a chunk map no size holds. What [`new`](Self::new) reports of the
+    /// assembly, this reports too.
     pub fn fit(
         source: impl Source,
         options: FormatOptions,
@@ -694,7 +706,7 @@ impl FormatPlan {
         let layout = crate::btrfs::fit::search(&request, slack)?;
         Ok(Self {
             volume_bytes: layout.volume_bytes,
-            prepared: Prepared { model, layout },
+            prepared: Prepared::assembled(model, layout, &options)?,
             options,
         })
     }
@@ -740,7 +752,8 @@ impl FormatPlan {
     ///
     /// The plan is not consumed, so what it reports is readable on either side of the write and
     /// one plan may be written more than once. Two writes of one plan produce the same bytes,
-    /// unless a file a [`FileRange`](crate::FileRange) names changed in between.
+    /// unless a file a [`FileRange`](crate::FileRange) names, and a data block group holds,
+    /// changed in between.
     ///
     /// # Errors
     ///
@@ -852,19 +865,62 @@ pub fn format_to<W: Write + Seek>(
     Ok(plan.prepared.layout)
 }
 
-/// A source turned into a tree, and the geometry planned to hold it.
+/// A source turned into a tree, the geometry planned to hold it, and every tree of the
+/// filesystem assembled inside that geometry.
 struct Prepared {
     model: BtrfsModel,
     layout: BtrfsLayout,
+    /// Every tree, with every block addressed. The checksum tree's records are sized and
+    /// keyed and hold no digest: a write fills a copy of them as it writes the bytes they
+    /// cover.
+    filesystem: Filesystem,
+    /// Where every byte of every file goes.
+    data: DataPlan,
+    /// What the reservation holds beyond what the trees spent.
+    slack: Slack,
 }
 
-/// Turn a source into a tree and plan the geometry that holds it.
+impl Prepared {
+    /// Assemble every tree of `model` inside `layout`, and hold what was spent to the
+    /// reservation.
+    ///
+    /// This is the half of a format that can still refuse, and it runs when a format is
+    /// planned: a tree the metadata block groups do not hold, a layout that does not settle and
+    /// a reservation the trees outgrew are all answered here, with no destination open.
+    fn assembled(
+        model: BtrfsModel,
+        layout: BtrfsLayout,
+        options: &FormatOptions,
+    ) -> Result<Self, FormatError> {
+        // The device the filesystem records is the layout's, a whole number of sectors; a
+        // destination is extended to the size asked for, and what lies past the last whole
+        // sector is no part of the filesystem.
+        let (filesystem, data) = assemble(&model, &layout, options, layout.volume_bytes)?;
+        let used_metadata = filesystem
+            .allocation
+            .blocks_of(&layout, BlockGroupFlags::METADATA);
+        let used_system = filesystem
+            .allocation
+            .blocks_of(&layout, BlockGroupFlags::SYSTEM);
+        let slack = layout.reservation.account(used_metadata, used_system)?;
+        Ok(Self {
+            model,
+            layout,
+            filesystem,
+            data,
+            slack,
+        })
+    }
+}
+
+/// Turn a source into a tree, plan the geometry that holds it, and assemble the trees inside it.
 ///
 /// Both entry points come through here, so an input a format refuses is refused by both, and is
 /// refused before the destination is touched. The order is the load-bearing part: the two block
 /// sizes are resolved first because which files live inside the metadata depends on them, then
-/// the tree is built, and only then is the geometry planned — from what the tree turned out to
-/// need rather than from what a caller guessed it would.
+/// the tree is built, then the geometry is planned — from what the tree turned out to need
+/// rather than from what a caller guessed it would — and last every tree is assembled inside
+/// that geometry.
 fn prepare(
     source: impl Source,
     volume_bytes: u64,
@@ -873,7 +929,7 @@ fn prepare(
     let (mut request, model) = modelled(source, options)?;
     request.volume_bytes = volume_bytes;
     let layout = plan_layout(&request)?;
-    Ok(Prepared { model, layout })
+    Prepared::assembled(model, layout, options)
 }
 
 /// Turn a source into a tree, and the planning request that asks for what the tree needs.
@@ -888,7 +944,7 @@ fn modelled(
     }
     let mut request = options.plan;
     let (sector_size, node_size) = block_sizes(&request)?;
-    let model = build_model(
+    let mut model = build_model(
         source.into_entries(),
         &options.subvolumes,
         options.default_subvolume.as_deref(),
@@ -897,8 +953,8 @@ fn modelled(
         node_size,
         options.time,
     )?;
+    model.content.joined_bytes += joined_records_fit(&model, node_size)?;
     request.content = model.content;
-    joined_records_fit(&model, node_size)?;
 
     // The two words a format sets from its options. A request naming one is held to what the
     // word rests on, and the word then leaves the request: the superblock takes it from the
@@ -971,15 +1027,24 @@ fn record_capacity(node_size: u32) -> usize {
 /// alone, and asking here is what keeps a write from failing on it after the destination is
 /// open: a source can hold names chosen to collide as readily as any other names.
 ///
+/// What comes back is how many bytes joined a record another name or attribute had already
+/// begun: by how much those records are wider than any single one makes a record, which is
+/// what the planner's bound on a tree's leaves needs to be told
+/// ([`Content::joined_bytes`](super::Content::joined_bytes)).
+///
 /// # Errors
 ///
 /// [`FormatError::RecordTooLarge`] for the first group past what a leaf holds.
-fn joined_records_fit(model: &BtrfsModel, node_size: u32) -> Result<(), FormatError> {
+fn joined_records_fit(model: &BtrfsModel, node_size: u32) -> Result<u64, FormatError> {
     let capacity = record_capacity(node_size);
-    let check = |sizes: &mut dyn Iterator<Item = (u64, usize)>| {
+    let mut joined_bytes = 0u64;
+    let mut check = |sizes: &mut dyn Iterator<Item = (u64, usize)>| {
         let mut joined: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
         for (hash, bytes) in sizes {
             let total = joined.entry(hash).or_default();
+            if *total > 0 {
+                joined_bytes += bytes as u64;
+            }
             *total += bytes;
             if *total > capacity {
                 return Err(FormatError::RecordTooLarge {
@@ -1005,7 +1070,7 @@ fn joined_records_fit(model: &BtrfsModel, node_size: u32) -> Result<(), FormatEr
             )
         }))?;
     }
-    Ok(())
+    Ok(joined_bytes)
 }
 
 // ---------------------------------------------------------------------------
@@ -2956,31 +3021,34 @@ fn write_filesystem<W: Write + Seek>(
     options: &FormatOptions,
     volume_bytes: u64,
 ) -> Result<Slack, FormatError> {
-    let Prepared { model, layout } = prepared;
-    // The device the filesystem records is the layout's, a whole number of sectors; the
-    // destination is extended to the size asked for, and what lies past the last whole sector
-    // is no part of the filesystem.
-    let (mut filesystem, data) = assemble(model, layout, options, layout.volume_bytes)?;
+    let Prepared {
+        model,
+        layout,
+        filesystem,
+        data,
+        slack,
+    } = prepared;
+    let slack = *slack;
     let mut sink = ByteSink::new(sink);
     let metadata_id = options.metadata_id();
 
     // The file data first, because writing it is what produces the checksums the checksum tree's
-    // records were sized for. They are taken out of the tree and put back rather than filled in
-    // place, so nothing here can move a leaf boundary the addresses were handed out against —
-    // and the assertion that every one of them was filled is `CsumFill::finish`.
-    let csum_at = filesystem
-        .trees
-        .iter()
-        .position(|tree| tree.objectid == objectid::CSUM_TREE)
-        .expect("every filesystem has a checksum tree");
-    let mut csum_records = std::mem::take(&mut filesystem.trees[csum_at].records);
+    // records were sized for. A copy of those records is filled rather than the plan's own, so
+    // one plan writes any number of times, and filling changes no record's length — so nothing
+    // here can move a leaf boundary the addresses were handed out against. The assertion that
+    // every one of them was filled is `CsumFill::finish`.
+    let mut csum_records = filesystem.tree(objectid::CSUM_TREE).records.clone();
     let mut fill = CsumFill::new(&mut csum_records, layout.checksum);
-    write_data(&mut sink, model, layout, &data, &mut fill)?;
+    write_data(&mut sink, model, layout, data, &mut fill)?;
     fill.finish();
-    filesystem.trees[csum_at].records = csum_records;
 
     let mut block = vec![0u8; layout.node_size as usize];
     for tree in &filesystem.trees {
+        let records = if tree.objectid == objectid::CSUM_TREE {
+            &csum_records
+        } else {
+            &tree.records
+        };
         // Bottom up, so that each level is written knowing the lowest key of every block
         // beneath it — which is what an internal node records for each of its children.
         let mut below: Vec<DiskKey> = Vec::new();
@@ -3002,7 +3070,7 @@ fn write_filesystem<W: Write + Seek>(
                 };
                 keys.push(if level == 0 {
                     let from: usize = tree.shape.leaves[..within].iter().sum();
-                    let records = &tree.records[from..from + tree.shape.leaves[within]];
+                    let records = &records[from..from + tree.shape.leaves[within]];
                     write_leaf(&mut block, &header, records, layout.checksum)
                 } else {
                     let range = children_range(below.len(), addresses.len(), within);
@@ -3022,23 +3090,15 @@ fn write_filesystem<W: Write + Seek>(
         }
     }
 
-    let used_metadata = filesystem
-        .allocation
-        .blocks_of(layout, BlockGroupFlags::METADATA);
-    let used_system = filesystem
-        .allocation
-        .blocks_of(layout, BlockGroupFlags::SYSTEM);
-    let slack = layout.reservation.account(used_metadata, used_system)?;
-
     let superblock = superblock(
-        &filesystem,
+        filesystem,
         model,
         layout,
         options,
         layout.volume_bytes,
         slack,
     );
-    let backup = backup_of(&filesystem, &superblock);
+    let backup = backup_of(filesystem, &superblock);
     let mut bytes = vec![0u8; SUPER_INFO_SIZE];
     for &at in &layout.superblock_mirrors {
         bytes.fill(0);
@@ -4822,6 +4882,202 @@ mod tests {
         assert_eq!(reader.read_data(&one).expect("bytes"), vec![b'x'; 512]);
         assert_eq!(reader.xattrs(&one).expect("attributes").len(), 1);
         assert!(reader.scan().is_clean(), "{:?}", reader.scan().anomalies());
+    }
+
+    /// A plan for `source` on a gibibyte of `node`-byte tree blocks with these subvolumes.
+    fn planned(
+        source: TreeBuilder,
+        node: u32,
+        subvolumes: &[Vec<u8>],
+    ) -> Result<FormatPlan, FormatError> {
+        let mut options = options().plan(PlanRequest::new(0).node_size(NodeSize::Bytes(node)));
+        for (n, path) in subvolumes.iter().enumerate() {
+            let mut uuid = [0x60; 16];
+            uuid[..8].copy_from_slice(&(n as u64 + 1).to_le_bytes());
+            options = options.subvolume(SubvolumeRequest::new(path.clone(), uuid));
+        }
+        FormatPlan::new(source, GIB, options)
+    }
+
+    /// How many metadata blocks a plan's trees spent.
+    fn spent(plan: &FormatPlan) -> u64 {
+        plan.layout().reservation.metadata_blocks - plan.prepared.slack.metadata_blocks
+    }
+
+    #[test]
+    fn many_subvolumes_each_with_a_tree_of_its_own_stay_inside_the_reservation() {
+        // Three hundred subvolumes of six directories each, under names long enough that every
+        // subvolume's tree is two leaves and a node above them at four-kibibyte blocks. Each
+        // tree is packed on its own, so each ends in a partial leaf of its own and has a node
+        // of its own: a bound that pooled their records into one tree is short by a block or
+        // two for every one of them.
+        let dir = Metadata::new(0o755, TIME);
+        let mut source = TreeBuilder::new();
+        let mut subvolumes = Vec::new();
+        for s in 0..300u32 {
+            let sub = format!("/s{s:05}{}", "S".repeat(124));
+            source = source.directory(sub.clone().into_bytes(), dir);
+            for k in 0..6u32 {
+                source = source.directory(
+                    format!("{sub}/d{k:03}{}", "D".repeat(126)).into_bytes(),
+                    dir,
+                );
+            }
+            subvolumes.push(sub.into_bytes());
+        }
+        let plan = planned(source, 4096, &subvolumes).expect("the trees fit what was reserved");
+        assert_eq!(plan.layout().node_size, 4096);
+        assert!(
+            spent(&plan) > 3 * 300,
+            "each subvolume's tree is two leaves and a node, or this is not the tree the gate \
+             is about: {} blocks",
+            spent(&plan)
+        );
+
+        // And what was planned is what is written: the plan decided every address, so the
+        // write puts bytes there and has nothing left to refuse.
+        let mut device = crate::btrfs::forge::Sparse::new(GIB);
+        plan.write_to(&mut device)
+            .expect("a plan that exists writes");
+        let mut reader = Reader::open(device).expect("this crate reads what it wrote");
+        assert_eq!(reader.subvolumes().len(), 301);
+        assert_eq!(reader.walk().expect("a walk").len(), 1 + 300 * 7);
+        assert!(reader.scan().is_clean(), "{:?}", reader.scan().anomalies());
+    }
+
+    #[test]
+    fn the_reservation_holds_and_stays_near_what_is_spent_across_shapes_of_tree() {
+        // A sweep over the shapes that pull the bound in different directions: how many trees
+        // there are, how many names each holds, how long the names are, how much each file
+        // keeps inside the metadata, and the block size all of it is packed into. Every one
+        // must plan, which is the reservation holding. And none may reserve many times what it
+        // spends, which is what one wide record charged to every other would do: the bound is
+        // held to three times what was spent and the few blocks each tree is allowed for being
+        // packed on its own.
+        let dir = Metadata::new(0o755, TIME);
+        let file = Metadata::new(0o644, TIME);
+        let mut planned_some = 0;
+        for node in [4096u32, 16384, 65536] {
+            for (trees, per_tree, name_len, inline) in [
+                (1usize, 3000usize, 8usize, 1usize),
+                (1, 3000, 8, 2000),
+                (1, 600, 200, 0),
+                (40, 60, 120, 300),
+                (120, 12, 250, 0),
+                (300, 3, 30, 3000),
+            ] {
+                let mut source = TreeBuilder::new();
+                let mut subvolumes = Vec::new();
+                for t in 0..trees {
+                    let base = if t == 0 {
+                        String::new()
+                    } else {
+                        let sub = format!("/sub{t:04}");
+                        source = source.directory(sub.clone().into_bytes(), dir);
+                        subvolumes.push(sub.clone().into_bytes());
+                        sub
+                    };
+                    for n in 0..per_tree {
+                        let name = format!("{base}/{n:06}{}", "n".repeat(name_len - 6));
+                        source = if n % 7 == 3 {
+                            source.directory(name.into_bytes(), dir)
+                        } else {
+                            // One file in every tree is much wider than the rest.
+                            let bytes = if n == 1 {
+                                3500.min(node as usize / 2)
+                            } else {
+                                inline
+                            };
+                            source.file(name.into_bytes(), vec![0x41; bytes], file)
+                        };
+                    }
+                }
+                let what = format!(
+                    "{trees} trees of {per_tree} names of {name_len} bytes, {inline} bytes \
+                     inline, at {node}"
+                );
+                let plan =
+                    planned(source, node, &subvolumes).unwrap_or_else(|e| panic!("{what}: {e}"));
+                planned_some += 1;
+                let (reserved, used) = (plan.layout().reservation.metadata_blocks, spent(&plan));
+                assert!(
+                    reserved <= 3 * used + 4 * trees as u64 + 64,
+                    "{what}: {reserved} blocks reserved for {used} spent"
+                );
+            }
+        }
+        assert_eq!(planned_some, 18);
+    }
+
+    #[test]
+    fn a_fitted_size_holds_the_trees_of_every_generated_source() {
+        // The sweep above chooses its shapes; this one does not. A generator draws the number
+        // of subvolumes, how many entries each holds, how long each name is, and what each
+        // entry is — a directory, a file inside the metadata, a file in a data block group, a
+        // symbolic link, a second name for a file, an extended attribute — and each tree is
+        // fitted to the smallest volume the planner will give it, which is where a bound has
+        // the least room to be wrong in. Every one must plan and write.
+        let dir = Metadata::new(0o755, TIME);
+        let file = Metadata::new(0o644, TIME);
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut draw = |below: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % below
+        };
+        for round in 0..48 {
+            let node = [4096u32, 16384, 65536][draw(3) as usize];
+            let trees = 1 + draw(if round % 4 == 0 { 90 } else { 12 }) as usize;
+            let mut source = TreeBuilder::new();
+            let mut subvolumes = Vec::new();
+            for t in 0..trees {
+                let base = if t == 0 {
+                    String::new()
+                } else {
+                    let sub = format!("/v{t:03}{}", "v".repeat(draw(200) as usize));
+                    source = source.directory(sub.clone().into_bytes(), dir);
+                    subvolumes.push(sub.clone().into_bytes());
+                    sub
+                };
+                let mut first_file: Option<String> = None;
+                for n in 0..draw(40) {
+                    let name = format!("{base}/{n:02}{}", "e".repeat(draw(250) as usize));
+                    source = match draw(6) {
+                        0 => source.directory(name.into_bytes(), dir),
+                        1 => source.symlink(
+                            name.into_bytes(),
+                            vec![b't'; 1 + draw(400) as usize],
+                            file,
+                        ),
+                        2 => source.file(name.into_bytes(), vec![7; 300_000], file),
+                        3 if first_file.is_some() => source.hardlink(
+                            name.into_bytes(),
+                            first_file.clone().expect("checked").into_bytes(),
+                            file,
+                        ),
+                        4 => source
+                            .file(name.into_bytes(), b"", file)
+                            .xattr(b"user.k".to_vec(), vec![1; draw(1500) as usize]),
+                        _ => {
+                            first_file.get_or_insert_with(|| name.clone());
+                            source.file(name.into_bytes(), vec![9; draw(4000) as usize], file)
+                        }
+                    };
+                }
+            }
+            let mut options = options().plan(PlanRequest::new(0).node_size(NodeSize::Bytes(node)));
+            for (n, path) in subvolumes.iter().enumerate() {
+                let mut uuid = [0x61; 16];
+                uuid[..8].copy_from_slice(&(n as u64 + 1).to_le_bytes());
+                options = options.subvolume(SubvolumeRequest::new(path.clone(), uuid));
+            }
+            let plan = FormatPlan::fit(source, options, crate::Slack::None)
+                .unwrap_or_else(|e| panic!("round {round}, {trees} trees at {node}: {e}"));
+            let mut device = crate::btrfs::forge::Sparse::new(plan.volume_bytes());
+            plan.write_to(&mut device)
+                .unwrap_or_else(|e| panic!("round {round}: {e}"));
+        }
     }
 
     #[test]

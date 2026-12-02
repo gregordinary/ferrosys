@@ -55,9 +55,9 @@
 use super::MappedChunk;
 use super::btree::levels_above;
 use super::ondisk::{
-    BlockGroupFlags, ChecksumType, Chunk, CompatRoFlags, DevItem, DirItem, Header, IncompatFlags,
-    InodeItem, InodeRef, Item, KeyPtr, MAX_BLOCK_SIZE, MIN_BLOCK_SIZE, MIRRORS, RootItem,
-    SUPER_INFO_SIZE, Stripe, holds_mirror,
+    BlockGroupFlags, ChecksumType, Chunk, CompatRoFlags, DevItem, DirItem, FileExtentItem, Header,
+    IncompatFlags, InodeExtref, InodeItem, InodeRef, Item, KeyPtr, MAX_BLOCK_SIZE, MIN_BLOCK_SIZE,
+    MIRRORS, RootItem, SUPER_INFO_SIZE, Stripe, holds_mirror,
 };
 
 #[cfg(feature = "serde")]
@@ -184,15 +184,27 @@ pub struct Content {
     pub files: u64,
     /// Names, counted across every directory. A file with two links contributes two.
     pub names: u64,
-    /// The longest name any of them is, in bytes. A bound needs the worst case, not the mean.
+    /// The bytes of all those names together.
+    pub name_bytes: u64,
+    /// The longest name any of them is, in bytes: with
+    /// [`longest_value`](Self::longest_value), what says how wide the widest record is.
     pub longest_name: u32,
-    /// The largest single value a record must carry beside a name, in bytes.
+    /// The bytes every record carries beside a name or in place of one, together: each
+    /// extended attribute's name and value, each symbolic link's target, and each file small
+    /// enough to be stored inside the metadata.
+    pub value_bytes: u64,
+    /// The largest single one of those, in bytes.
     ///
-    /// An extended attribute's value, a symbolic link's target, or a file small enough to be
-    /// stored inside the metadata — whichever of them is longest. One field rather than three,
-    /// because what the bound needs is the widest record any of them produces and the three
-    /// produce records of the same shape.
+    /// An extended attribute's name and value, a symbolic link's target, or a file small
+    /// enough to be stored inside the metadata — whichever of them is longest. One field
+    /// rather than three, because what the bound needs is the widest record any of them
+    /// produces and the three produce records of the same shape.
     pub longest_value: u64,
+    /// The bytes of every name and value that shares a record with an earlier one: a second
+    /// name an object has in one directory, and a name or an attribute whose hash another in
+    /// the same directory shares. Such a record is wider than any single name or value makes
+    /// one, and this is by how much.
+    pub joined_bytes: u64,
     /// Extended attributes, counted across every object.
     pub xattrs: u64,
     /// Subvolumes beyond the one every filesystem has.
@@ -209,8 +221,11 @@ impl Content {
         directories: 1,
         files: 0,
         names: 0,
+        name_bytes: 0,
         longest_name: 0,
+        value_bytes: 0,
         longest_value: 0,
+        joined_bytes: 0,
         xattrs: 0,
         subvolumes: 0,
         data_bytes: 0,
@@ -1316,13 +1331,99 @@ fn blocks_for(records: u64, record_bytes: u64, node_size: u32) -> u64 {
         .fold(leaves, |blocks, level| blocks.saturating_add(*level))
 }
 
+/// How many blocks the filesystem trees take together: the top-level tree and one per
+/// subvolume, `trees` of them, holding everything `content` describes.
+///
+/// **Bytes are summed by the kind of record that holds them**, each at the size that kind is:
+///
+/// | record | one per | bytes |
+/// |---|---|---|
+/// | inode | object | 160 |
+/// | the name an inode carries | name | 18 and the name |
+/// | the name a directory finds by hash | name | 30 and the name |
+/// | the name a directory lists in order | name | 30 and the name |
+/// | extended attribute | attribute | 30, its name and its value |
+/// | a file's bytes held in the metadata, or a link's target | file | 21 and the bytes |
+/// | a run of a file's bytes held in a data block group | extent | 53 |
+/// | the name a root directory has for its parent | tree | 12 |
+///
+/// and each costs the 25 bytes of the item that describes it. An object is charged the fourth
+/// row's head whether or not its bytes are held that way, and a name the 18 bytes of the wider
+/// of the two forms an inode carries one in.
+///
+/// **Leaves are then bounded from how a tree is packed**: records in key order, a leaf closed
+/// where the next record does not fit. Two bounds follow and the smaller is taken.
+///
+/// - A closed leaf and the record that closed it together exceed a leaf, so any two
+///   consecutive leaves hold more than one leaf of bytes: a tree of `b` bytes has at most
+///   `2 * ceil(b / leaf)` leaves and one more. This holds whatever the records' sizes are.
+/// - A closed leaf wastes less than the record that closed it. Where no record is wider than
+///   `w`, every closed leaf holds more than `leaf - w`. A record that *is* wider — one holding
+///   several names or values — adds what it is wider by, once, which
+///   [`Content::joined_bytes`] bounds. So a tree has at most `(b + joined) / (leaf - w)`
+///   leaves and one more.
+///
+/// The first is what keeps one large value from being charged to every record; the second is
+/// what makes a tree of small records cost what it weighs.
+///
+/// **Each tree is packed on its own**, so a filesystem of several pays the rounding several
+/// times: one partial leaf per tree, and at each level above the leaves one more node than the
+/// same leaves would need in one tree, for each tree that has two leaves or more.
+fn fs_tree_blocks(content: &Content, data_extents: u64, trees: u64, node_size: u32) -> u64 {
+    const ITEM: u64 = Item::SIZE as u64;
+    let leaf = u64::from(node_size) - Header::SIZE as u64;
+    let objects = content.directories.saturating_add(content.files);
+    let per_name = 3 * ITEM + InodeExtref::SIZE as u64 + 2 * DirItem::SIZE as u64;
+
+    let bytes = objects
+        .saturating_mul(ITEM + InodeItem::SIZE as u64)
+        .saturating_add(content.names.saturating_mul(per_name))
+        .saturating_add(content.name_bytes.saturating_mul(3))
+        .saturating_add(content.xattrs.saturating_mul(ITEM + DirItem::SIZE as u64))
+        .saturating_add(
+            content
+                .files
+                .saturating_mul(ITEM + FileExtentItem::INLINE_DATA_START as u64),
+        )
+        .saturating_add(content.value_bytes)
+        .saturating_add(data_extents.saturating_mul(ITEM + FileExtentItem::SIZE as u64))
+        .saturating_add(trees.saturating_mul(ITEM + InodeRef::SIZE as u64 + 2));
+
+    // The widest record one name or one value makes.
+    let widest = ITEM
+        + (InodeItem::SIZE as u64)
+            .max(DirItem::SIZE as u64 + u64::from(content.longest_name))
+            .max(DirItem::SIZE as u64 + content.longest_value);
+
+    let by_pairs = bytes.div_ceil(leaf).saturating_mul(2).saturating_add(trees);
+    let leaves = if widest < leaf {
+        let by_waste = bytes
+            .saturating_add(content.joined_bytes)
+            .div_ceil(leaf - widest)
+            .saturating_add(trees);
+        by_pairs.min(by_waste)
+    } else {
+        by_pairs
+    };
+
+    // Only a tree of two leaves or more has anything above them, and there are no more such
+    // trees than there are pairs of leaves.
+    let above = levels_above(leaves, leaf / KeyPtr::SIZE as u64);
+    let height = above.len() as u64;
+    let with_nodes = trees.min(leaves / 2);
+    above
+        .iter()
+        .fold(leaves, |blocks, level| blocks.saturating_add(*level))
+        .saturating_add(with_nodes.saturating_sub(1).saturating_mul(height))
+}
+
 /// How many metadata blocks the filesystem may spend — every tree but the chunk tree, whose
 /// pool is [`reserve_system`]'s.
 ///
 /// The counts below are bounds rather than predictions, and each names the records it is
-/// counting. Two of them are worth reading twice: the fs tree, because a name appears in three
-/// records and a bound that counted it once would be short on every directory; and the extent
-/// tree, because it records its own blocks.
+/// counting. Two of them are worth reading twice: the filesystem trees, which
+/// [`fs_tree_blocks`] bounds from the bytes each kind of record holds; and the extent tree,
+/// because it records its own blocks.
 ///
 /// Every sum here saturates. A count a caller states is a `u64` and nothing bounds one, so an
 /// absurd content description has to produce an absurd bound rather than a wrapped one — a
@@ -1341,7 +1442,6 @@ fn reserve_metadata(
     mirrors: u64,
 ) -> u64 {
     let content = &request.content;
-    let name_bytes = u64::from(content.longest_name);
     let subvolumes = content.subvolumes.saturating_add(1);
     let data_extents = content.data_extents.saturating_add(mirrors);
 
@@ -1361,34 +1461,7 @@ fn reserve_metadata(
         .saturating_add(4);
     let root_tree = blocks_for(root_records, RootItem::SIZE as u64, node_size);
 
-    // Every filesystem tree together. An object costs one inode record, and each of its names
-    // costs three: the reference the inode carries, a record keyed by the name's hash for
-    // lookup, and a record keyed by its position for reading a directory in order. A bound that
-    // charged a name once would be short by two thirds on every directory, and short is the
-    // direction that fails.
-    //
-    // Each object is charged **twice**, because a file's bytes are a record of their own wherever
-    // they are small enough to live in the metadata — and so is a symbolic link's target, always.
-    // Neither is in `data_extents`, which counts only what reaches a data block group, so a tree
-    // of small files holds a record in five that counting once does not reach. What has kept
-    // that from mattering is the size each record is charged at, which is the widest any of them
-    // can be and is several times what an inode record actually weighs — a bound short in its
-    // *count* and long in its *size* still holds, until a tree turns up where the sizes are even.
-    // Counting what is there is the bound the derivation was supposed to be.
-    let fs_records = content
-        .directories
-        .saturating_add(content.files.saturating_mul(2))
-        .saturating_add(content.names.saturating_mul(3))
-        .saturating_add(content.xattrs)
-        .saturating_add(data_extents);
-    let fs_trees = blocks_for(
-        fs_records,
-        (InodeItem::SIZE as u64)
-            .max(InodeRef::SIZE as u64 + name_bytes)
-            .max(DirItem::SIZE as u64 + name_bytes + content.longest_value),
-        node_size,
-    )
-    .saturating_add(subvolumes);
+    let fs_trees = fs_tree_blocks(content, data_extents, subvolumes, node_size);
 
     // The checksum tree: one digest for every sector of data, packed into as few records as the
     // leaves will hold.
@@ -1963,6 +2036,7 @@ mod tests {
                     directories: 4_000,
                     files: 40_000,
                     names: 44_000,
+                    name_bytes: 44_000 * 255,
                     longest_name: 255,
                     xattrs: 8_000,
                     subvolumes: 3,
@@ -2163,9 +2237,12 @@ mod tests {
         // cannot hold it, which is a refusal.
         let request = PlanRequest::new(GIB).content(Content {
             longest_value: 0,
+            value_bytes: u64::MAX,
+            joined_bytes: u64::MAX,
             directories: u64::MAX,
             files: u64::MAX,
             names: u64::MAX,
+            name_bytes: u64::MAX,
             longest_name: 255,
             xattrs: u64::MAX,
             subvolumes: u64::MAX,
@@ -2195,11 +2272,70 @@ mod tests {
             directories: 1_000,
             files: 10_000,
             names: 11_000,
+            name_bytes: 11_000 * 255,
             longest_name: 255,
             ..Content::EMPTY
         }))
         .expect("plannable");
         assert!(named.reservation.metadata_blocks > base.reservation.metadata_blocks);
+    }
+
+    #[test]
+    fn one_wide_value_is_charged_once_and_not_to_every_record() {
+        // Twenty thousand small files and their names, then the same tree with one file of
+        // four thousand bytes held in the metadata. The second weighs four kilobytes more, and
+        // a bound that charged every record at the widest one's width would reserve several
+        // times the first.
+        let small = Content {
+            directories: 1,
+            files: 20_000,
+            names: 20_000,
+            name_bytes: 20_000 * 6,
+            longest_name: 6,
+            value_bytes: 20_000,
+            longest_value: 1,
+            ..Content::EMPTY
+        };
+        let with_one_wide = Content {
+            files: small.files + 1,
+            names: small.names + 1,
+            name_bytes: small.name_bytes + 6,
+            value_bytes: small.value_bytes + 4_000,
+            longest_value: 4_000,
+            ..small
+        };
+        let blocks = |content: &Content| fs_tree_blocks(content, 0, 1, 16384);
+        let (narrow, wide) = (blocks(&small), blocks(&with_one_wide));
+        assert!(wide > narrow, "the wider tree is no smaller");
+        assert!(
+            wide <= narrow + narrow / 2,
+            "one four-kilobyte value took the bound from {narrow} blocks to {wide}"
+        );
+        // And the bound is within a small factor of what the records weigh: about 5.4 MiB of
+        // them, in leaves of sixteen kibibytes.
+        assert!(narrow < 2 * (20_000 * 290 / 16_283), "{narrow} blocks");
+    }
+
+    #[test]
+    fn every_tree_pays_for_its_own_partial_leaf_and_its_own_nodes() {
+        // The same records in one tree and in three hundred: each tree is packed on its own,
+        // so each ends in a leaf of its own that is not full, and each that has more than one
+        // leaf has a node above them that a single tree would have shared.
+        let content = Content {
+            directories: 2_100,
+            names: 2_100,
+            name_bytes: 2_100 * 130,
+            longest_name: 130,
+            ..Content::EMPTY
+        };
+        let one = fs_tree_blocks(&content, 0, 1, 4096);
+        let many = fs_tree_blocks(&content, 0, 301, 4096);
+        // One more leaf per tree, and one more node at each level above the leaves for every
+        // tree of two leaves or more.
+        assert!(
+            many >= one + 2 * 300,
+            "{one} blocks in one tree, {many} in 301"
+        );
     }
 
     #[test]
