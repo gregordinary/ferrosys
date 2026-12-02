@@ -480,9 +480,9 @@ jobs:
       # One digest per architecture the gate can run on. A hosted runner is x86_64 and a
       # self-hosted one need not be, and a single pinned digest is not a portability
       # inconvenience there but a gate that cannot run at all on the other machine.
-      CARGO_DENY_VERSION: "0.20.2"
-      CARGO_DENY_SHA256_X86_64: "9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f"
-      CARGO_DENY_SHA256_AARCH64: "995c82be0defc7a025cae49a2aa2644ce8245c9a3318fc4103907c6a285e8c7d"
+      CARGO_DENY_VERSION: "0.22.2"
+      CARGO_DENY_SHA256_X86_64: "9f831cfb5d03a5093c0810091a7bd3b5e4724a1288cbe5718d8ce8cef2590adf"
+      CARGO_DENY_SHA256_AARCH64: "e35a08517fd126a360361b316af76fbbbb55e608ce765010a9b5a537851b80fd"
     steps:
       - uses: actions/checkout@v5
 

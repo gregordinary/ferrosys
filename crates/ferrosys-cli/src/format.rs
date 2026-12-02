@@ -87,7 +87,7 @@ pub(crate) trait Plan: Sized {
     /// Plan a filesystem of exactly `bytes` bytes.
     fn sized(source: impl Source, bytes: u64, options: Self::Options) -> Result<Self, Error>;
 
-    /// Plan the smallest filesystem that holds `source` with `slack` left free.
+    /// Plan a filesystem sized to hold `source` with `slack` left free.
     ///
     /// The search is a family's own: how much room a filesystem has left follows from its
     /// size, so the size that just holds a tree is a fixed point arrived at by planning

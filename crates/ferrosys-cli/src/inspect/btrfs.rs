@@ -97,6 +97,9 @@ struct Described {
     bytes_used: u64,
     sector_size: u32,
     node_size: u32,
+    /// The algorithm every checksum of the filesystem is in, as the word `format --checksum`
+    /// reads.
+    checksum: &'static str,
     generation: u64,
     /// Where the log tree the superblock still points at begins, or zero for none: a
     /// filesystem that was not cleanly unmounted holds writes there the committed trees do
@@ -141,6 +144,7 @@ impl Described {
                 Mirror::Truncated => "past the end of the image",
                 Mirror::Absent => "absent",
                 Mirror::Damaged => "damaged",
+                Mirror::Unverifiable { .. } => "unverifiable",
                 Mirror::Misplaced { .. } => "misplaced",
                 Mirror::Diverged { .. } => "diverged",
                 // A state a newer library reports and this tool has no word for. Saying so is
@@ -161,6 +165,7 @@ impl Described {
             bytes_used: sb.bytes_used,
             sector_size: sb.sectorsize,
             node_size: sb.nodesize,
+            checksum: volume.checksum_type().as_str(),
             generation: sb.generation,
             log_root: sb.log_root,
             features,
@@ -244,6 +249,7 @@ fn table(described: &Described) -> String {
     line("Bytes used:", described.bytes_used.to_string());
     line("Sector size:", described.sector_size.to_string());
     line("Tree block size:", described.node_size.to_string());
+    line("Checksum algorithm:", described.checksum.to_string());
     // The words `format -O` reads, so a feature named here is one a caller can ask for or
     // clear without translating it first.
     line("Filesystem features:", described.features.join(" "));
@@ -312,6 +318,7 @@ fn json(described: &Described) -> String {
     s.u64("bytes_used", described.bytes_used);
     s.u64("sector_size", u64::from(described.sector_size));
     s.u64("node_size", u64::from(described.node_size));
+    s.str("checksum", described.checksum);
     s.end();
 
     let mut f = btrfs.obj("features");

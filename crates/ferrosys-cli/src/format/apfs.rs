@@ -18,7 +18,7 @@
 //!
 //! # A search for a size
 //!
-//! `--size auto` finds the smallest container that holds the contents with `--slack` left
+//! `--size auto` finds a container sized to hold the contents with `--slack` left
 //! free, by planning candidate sizes and placing the volumes' content into each. The size it
 //! settles on is a whole number of blocks, and the destination is that many bytes.
 

@@ -131,6 +131,10 @@ pub(crate) const INCOMPAT_EA_INODE: u32 = 0x0000_0400;
 /// sparse inode holds any length while costing the image nothing.
 const MAX_XATTR_VALUE: u32 = 65_536;
 
+/// `stable_inodes`: the filesystem's UUID and its inode numbers do not change. Compatible, so
+/// nothing that reads the filesystem has to know it. A raw bit, as the ones above are.
+pub(crate) const COMPAT_STABLE_INODES: u32 = 0x0000_0800;
+
 /// `uninit_bg` (`gdt_csum`): a group descriptor's flags may mark its inode table and bitmaps
 /// uninitialized, and a crc16 protects each descriptor. `metadata_csum` supersedes it with the
 /// same flags and a crc32c. A raw bit, as the ones above are.
@@ -2225,14 +2229,15 @@ impl<R: Read + Seek> Reader<R> {
         // above refuse. A total above it names inodes no group holds. The family's own
         // library refuses a superblock whose total is anything but the product, observed
         // with the pinned `e2fsck` one inode either side of it, so this is refused here too.
-        // The product is taken in 64 bits, so a geometry whose product passes the field's
-        // 32-bit range is refused rather than wrapped onto a small total that matches.
+        // The product is taken in 64 bits and checked there, so a geometry whose product
+        // passes the field's 32-bit range is refused rather than wrapped onto a small total
+        // that matches, and so is one that passes 64: the block count is a 64-bit field.
         let groups = (sb.blocks_count - u64::from(sb.first_data_block))
             .div_ceil(u64::from(sb.blocks_per_group));
         // And a total that agrees with its groups still has to reach the root directory, which
         // is inode 2: one inode in one group is a consistent geometry with no root, where every
         // walk begins at an inode the filesystem does not have.
-        if u64::from(sb.inodes_count) != u64::from(sb.inodes_per_group) * groups
+        if u64::from(sb.inodes_per_group).checked_mul(groups) != Some(u64::from(sb.inodes_count))
             || sb.inodes_count < ROOT_INO
         {
             return Err(ReadError::Parse(ParseError::InvalidField {
@@ -4846,7 +4851,9 @@ impl<R: Read + Seek> Reader<R> {
     /// # Errors
     ///
     /// [`ReadError::FileTooLarge`] if the file is larger than [`Limits::max_file_bytes`];
-    /// other [`ReadError`] variants if the mapping or a data block cannot be read.
+    /// [`ReadError::Io`] of kind [`OutOfMemory`](std::io::ErrorKind::OutOfMemory) if the
+    /// allocator has no room for it; other [`ReadError`] variants if the mapping or a data
+    /// block cannot be read.
     pub fn read_data(&mut self, inode: &Inode) -> Result<Vec<u8>, ReadError> {
         // There is no structural bound to apply here, and that is a fact about the
         // format rather than a gap. A sparse file's holes cost no blocks, so a file whose
@@ -4855,11 +4862,11 @@ impl<R: Read + Seek> Reader<R> {
         // the same shape from the outside. So this trusts `i_size`, as its documentation
         // says, and the only cap is the one a caller sets.
         let want = self.whole_file_len(inode)?;
-        let len = usize::try_from(want).map_err(|_| ReadError::FileTooLarge {
+        usize::try_from(want).map_err(|_| ReadError::FileTooLarge {
             size: want,
             limit: usize::MAX as u64,
         })?;
-        let mut data = vec![0u8; len];
+        let mut data = crate::io::file_buffer(want)?;
         // The read is bounded by the buffer, which is bounded by the cap checked above, so
         // the mapping it builds is bounded with it: eight bytes per logical block of the
         // window, never one per block the size claims.
@@ -7048,13 +7055,22 @@ mod tests {
         // give a consumer something it installs as an ACL and the kernel refuses, so the
         // read fails — and the scan is what says which inode holds it.
         let time = Timestamp::from_secs(1_700_000_000);
+        // A list naming a user, which the file stores: a minimal one would be its mode.
         let acl = crate::acl::Acl::new(vec![
             crate::acl::AclEntry {
                 who: crate::acl::AclQualifier::UserObj,
                 perm: crate::acl::Acl::READ | crate::acl::Acl::WRITE,
             },
             crate::acl::AclEntry {
+                who: crate::acl::AclQualifier::User(1000),
+                perm: crate::acl::Acl::READ,
+            },
+            crate::acl::AclEntry {
                 who: crate::acl::AclQualifier::GroupObj,
+                perm: crate::acl::Acl::READ,
+            },
+            crate::acl::AclEntry {
+                who: crate::acl::AclQualifier::Mask,
                 perm: crate::acl::Acl::READ,
             },
             crate::acl::AclEntry {
@@ -7231,6 +7247,37 @@ mod tests {
                 }))
             ),
             "a geometry with no root inode: {refused:?}"
+        );
+
+        // A total the product of a block count's groups and their inodes passes 64 bits to
+        // reach again. The block count is the only 64-bit field of the three, and at eight
+        // blocks to a group it is what a group count past fifty bits fits in.
+        let per_group = SuperBlock::read_from(&image[1024..2048])
+            .expect("the superblock")
+            .inodes_per_group;
+        assert!(per_group.is_power_of_two() && total == per_group);
+        let wrapping = (1u64 << (64 - per_group.trailing_zeros())) + 1;
+        let blocks = wrapping * 8;
+        let mut wrapped = image.clone();
+        crate::ondisk::put_u32(&mut wrapped[1024..], 0x04, blocks as u32);
+        crate::ondisk::put_u32(&mut wrapped[1024..], 0x150, (blocks >> 32) as u32);
+        crate::ondisk::put_u32(&mut wrapped[1024..], 0x20, 8);
+        let read = SuperBlock::read_from(&wrapped[1024..2048]).expect("the superblock");
+        assert_eq!((read.blocks_count, read.blocks_per_group), (blocks, 8));
+        let refused = Reader::open_with(
+            std::io::Cursor::new(&wrapped),
+            &OpenOptions::new().policy(ReadPolicy::Lenient),
+        )
+        .map(|_| ());
+        assert!(
+            matches!(
+                &refused,
+                Err(ReadError::Parse(ParseError::InvalidField {
+                    field: "s_inodes_count",
+                    ..
+                }))
+            ),
+            "a product past 64 bits: {refused:?}"
         );
 
         // The subtraction's other zero: at a one-kibibyte block the canonical first data

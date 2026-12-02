@@ -72,6 +72,17 @@ lzfse="lzfse-$LZFSE_REV/src"
 zbm="libzbitmap-$LIBZBITMAP_REV"
 
 mkdir -p "$PREFIX/bin"
+# lzfse reads and writes its bit streams 64 bits at a time where the compiler names the
+# architecture x86_64, or arm64 as Apple's compilers name it, and 32 bits at a time everywhere
+# else. The width decides which stream cut short a decoder refuses, so the reference is the
+# 64-bit build, which is what both of Apple's 64-bit architectures run. A Linux compiler names
+# arm64 `__aarch64__` and is given Apple's name beside it. The program and the libraries share
+# the decoder's state, whose layout follows the width, so every unit is compiled alike, and the
+# program refuses to compile without it.
+width=()
+if cc -dM -E - </dev/null | grep -q '^#define __aarch64__ '; then
+    width=(-D__arm64__)
+fi
 # `-Wall -Wextra` without `-Werror` over this program alone, as `exfat-populate` is built:
 # two runner architectures' compilers each add warnings of their own. The libraries are
 # compiled with their own warnings off, and their headers are system headers to this program,
@@ -81,10 +92,10 @@ for f in "$lzfse"/lzfse_decode.c "$lzfse"/lzfse_decode_base.c "$lzfse"/lzfse_enc
     "$lzfse"/lzfse_encode_base.c "$lzfse"/lzfse_fse.c "$lzfse"/lzvn_decode_base.c \
     "$lzfse"/lzvn_encode_base.c "$zbm"/libzbitmap.c; do
     o="$(basename "$f" .c).o"
-    cc -O2 -w -DNDEBUG -I "$lzfse" -I "$zbm" -c "$f" -o "$o"
+    cc -O2 -w -DNDEBUG "${width[@]}" -I "$lzfse" -I "$zbm" -c "$f" -o "$o"
     objs+=("$o")
 done
-cc -O2 -Wall -Wextra \
+cc -O2 -Wall -Wextra "${width[@]}" \
     -DCODEC_REFERENCE_LZFSE="\"${LZFSE_REV:0:12}\"" \
     -DCODEC_REFERENCE_LIBZBITMAP="\"${LIBZBITMAP_REV:0:12}\"" \
     -isystem "$lzfse" -isystem "$zbm" \

@@ -813,14 +813,25 @@ impl<R: Read + Seek> Container<R> {
         kinds: &'static [u16],
         subtype: Option<u16>,
     ) -> Result<(u64, Object), ReadError> {
-        let (key, value) = self.resolve(map, oid, xid)?;
+        let found = self.resolve(map, oid, xid)?;
+        self.read_resolved(found, kinds, subtype)
+    }
+
+    /// The object of the version [`resolve`](Self::resolve) found, read and verified, and the
+    /// address it is at.
+    pub(crate) fn read_resolved(
+        &mut self,
+        (key, value): (MapKey, MapValue),
+        kinds: &'static [u16],
+        subtype: Option<u16>,
+    ) -> Result<(u64, Object), ReadError> {
         let object = self.read_object(
             value.address,
             &Expect {
                 kinds,
                 subtype,
                 storage: Storage::Virtual,
-                oid,
+                oid: key.oid,
                 xid: Xid::Exactly(key.xid),
             },
         )?;

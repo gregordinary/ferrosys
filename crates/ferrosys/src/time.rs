@@ -173,10 +173,11 @@ impl Civil {
     ///
     /// The inverse of [`at_secs`](Self::at_secs), undoing the same shift. Every field is
     /// taken as it is found, so a date no calendar has — day 31 of February, month 0 — yields
-    /// the instant the arithmetic reaches rather than an error.
+    /// the instant the arithmetic reaches rather than an error, and a date past the instants
+    /// the result counts, some 292 billion years either way, yields the last of them.
     #[must_use]
     pub const fn to_secs(self) -> i64 {
-        let year = self.year - (self.month <= 2) as i64;
+        let year = self.year.saturating_sub((self.month <= 2) as i64);
         let era = year.div_euclid(400);
         let year_of_era = year.rem_euclid(400);
         let shifted_month = if self.month > 2 {
@@ -186,8 +187,19 @@ impl Civil {
         };
         let day_of_year = (153 * shifted_month as i64 + 2) / 5 + self.day as i64 - 1;
         let day_of_era = 365 * year_of_era + year_of_era / 4 - year_of_era / 100 + day_of_year;
-        let days = era * DAYS_PER_ERA + day_of_era - DAYS_EPOCH_TO_SHIFTED;
-        days * SECS_PER_DAY + self.hour as i64 * 3600 + self.minute as i64 * 60 + self.second as i64
+        let time_of_day = self.hour as i64 * 3600 + self.minute as i64 * 60 + self.second as i64;
+        // Wider than the fields, so that no date leaves the arithmetic: the first instant an
+        // `i64` counts is a time of day into a day whose start it does not.
+        let days =
+            era as i128 * DAYS_PER_ERA as i128 + (day_of_era - DAYS_EPOCH_TO_SHIFTED) as i128;
+        let secs = days * SECS_PER_DAY as i128 + time_of_day as i128;
+        if secs > i64::MAX as i128 {
+            i64::MAX
+        } else if secs < i64::MIN as i128 {
+            i64::MIN
+        } else {
+            secs as i64
+        }
     }
 }
 
@@ -195,9 +207,9 @@ impl fmt::Display for Civil {
     /// `YYYY-MM-DDTHH:MM:SSZ`: the ISO 8601 extended form, always UTC and always with the
     /// zone designator, so a rendering carries the zone it was computed in.
     ///
-    /// The year is written to at least four digits. A year outside four digits — which no
-    /// filesystem this crate reads can record — widens the field rather than being truncated
-    /// into one that would name a different year.
+    /// The year is written to at least four digits, after its sign where it is before year 0. A
+    /// year outside four digits — which no filesystem this crate reads can record — widens the
+    /// field rather than being truncated into one that would name a different year.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self {
             year,
@@ -207,9 +219,11 @@ impl fmt::Display for Civil {
             minute,
             second,
         } = *self;
+        let sign = if year < 0 { "-" } else { "" };
+        let year = year.unsigned_abs();
         write!(
             f,
-            "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z"
+            "{sign}{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z"
         )
     }
 }
@@ -449,6 +463,65 @@ mod tests {
             );
             assert!((1..=12).contains(&c.month), "day {day}: month {}", c.month);
             assert!((1..=31).contains(&c.day), "day {day}: day {}", c.day);
+        }
+    }
+
+    #[test]
+    fn every_instant_there_is_survives_a_calendar_and_no_date_leaves_the_arithmetic() {
+        // Both ends of what an `i64` counts, whose days are partly outside it.
+        for near in 0..200_000 {
+            for secs in [i64::MIN + near, i64::MAX - near] {
+                assert_eq!(Civil::at_secs(secs).to_secs(), secs);
+            }
+        }
+        // Past them, the last instant there is, in whichever field the date runs out.
+        let first = Civil::at_secs(i64::MIN);
+        let last = Civil::at_secs(i64::MAX);
+        for year in [last.year + 1, last.year * 1000, i64::MAX] {
+            assert_eq!(Civil { year, ..last }.to_secs(), i64::MAX, "{year}");
+        }
+        for year in [first.year - 1, first.year * 1000, i64::MIN] {
+            assert_eq!(Civil { year, ..first }.to_secs(), i64::MIN, "{year}");
+            let january = Civil {
+                year,
+                month: 1,
+                ..first
+            };
+            assert_eq!(january.to_secs(), i64::MIN, "{year}");
+        }
+        let widest = Civil {
+            month: u32::MAX,
+            day: u32::MAX,
+            hour: u32::MAX,
+            minute: u32::MAX,
+            second: u32::MAX,
+            ..last
+        };
+        assert_eq!(widest.to_secs(), i64::MAX);
+        // A date of fields no calendar has, inside what is counted, is still the arithmetic's.
+        let day = Civil {
+            day: u32::MAX,
+            ..Civil::at_secs(0)
+        };
+        assert_eq!(day.to_secs(), (i64::from(u32::MAX) - 1) * 86_400);
+    }
+
+    #[test]
+    fn a_year_before_the_first_is_four_digits_and_a_sign() {
+        let at = |year| Civil {
+            year,
+            ..Civil::at_secs(0)
+        };
+        for (year, written) in [
+            (-1, "-0001"),
+            (-5, "-0005"),
+            (-999, "-0999"),
+            (-10_000, "-10000"),
+            (0, "0000"),
+            (7, "0007"),
+            (i64::MIN, "-9223372036854775808"),
+        ] {
+            assert_eq!(at(year).to_string(), format!("{written}-01-01T00:00:00Z"));
         }
     }
 

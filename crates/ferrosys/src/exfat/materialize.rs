@@ -579,7 +579,8 @@ impl FormatPlan {
         })
     }
 
-    /// The smallest volume that holds `source` with `slack` free, planned and ready to write.
+    /// A volume sized to hold `source` with `slack` free, planned and ready to write: one
+    /// sector less does not hold it.
     ///
     /// The size is searched for rather than computed: a candidate is planned and the tree
     /// allocated into it, and what that leaves free judges the candidate. The tree is placed
@@ -819,7 +820,7 @@ pub fn format(
     // realized fails without first asking for the volume's worth of memory.
     let plan = FormatPlan::new(source, volume_bytes, options)?;
     let buffer =
-        crate::io::image_buffer(volume_bytes).ok_or(FormatError::ImageTooLargeInMemory {
+        crate::io::zeroed_buffer(volume_bytes).ok_or(FormatError::ImageTooLargeInMemory {
             bytes: volume_bytes,
         })?;
     let mut image = Cursor::new(buffer);

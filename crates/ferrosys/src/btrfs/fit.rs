@@ -73,7 +73,8 @@ fn probe(
     }
 }
 
-/// The smallest filesystem that holds what `request` describes with `slack` free.
+/// A filesystem that holds what `request` describes with `slack` free and a sector less of
+/// which does not.
 ///
 /// # Errors
 ///
@@ -169,6 +170,31 @@ mod tests {
         let mut request = opts().plan;
         request.content = roomy.content();
         assert!(free_bytes(roomy.layout(), &request) >= 256 << 20);
+    }
+
+    #[test]
+    fn a_fitted_size_is_the_one_the_algorithm_needs() {
+        // Enough file data that a digest of thirty-two bytes a sector needs a metadata chunk
+        // one of four does not, so the search settles elsewhere, and on a size a sector less of
+        // which is refused there too.
+        use crate::btrfs::geometry::Content;
+        use crate::btrfs::ondisk::ChecksumType;
+
+        let fitted = |checksum| {
+            let request = PlanRequest::new(0).checksum(checksum).content(Content {
+                files: 1,
+                names: 1,
+                data_bytes: 40 << 30,
+                data_extents: 40 << 10,
+                ..Content::EMPTY
+            });
+            let layout = search(&request, Slack::None).expect("a size holds it");
+            let mut short = request;
+            short.volume_bytes = layout.volume_bytes - u64::from(layout.sector_size);
+            assert!(plan_layout(&short).is_err(), "{checksum:?}");
+            layout.volume_bytes
+        };
+        assert!(fitted(ChecksumType::Sha256) > fitted(ChecksumType::Crc32c));
     }
 
     #[test]

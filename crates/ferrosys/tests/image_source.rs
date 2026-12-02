@@ -8,9 +8,9 @@ use std::io::Cursor;
 
 use ferrosys::apfs::{FormatOptions, Reader, VolumeName, VolumeRequest};
 use ferrosys::{
-    AcceptedLoss, CompressedFile, Darwin, EntryKind, FsReader, FsTree, ImageSource, LayeredSource,
-    Metadata, NodeKind, Property, RemovalError, Source, SourceEntry, Synthesis, Timestamp,
-    TreeBuilder, TreeError, Xattr, open,
+    AcceptedLoss, CompressedFile, Darwin, EntryKind, FileContent, FsReader, FsTree, ImageSource,
+    LayeredSource, Metadata, NodeKind, Property, RemovalError, Source, SourceEntry, Synthesis,
+    Timestamp, TreeBuilder, TreeError, Xattr, open,
 };
 
 const TIME: Timestamp = Timestamp::from_secs(1_700_000_000);
@@ -219,6 +219,120 @@ fn a_tree_read_from_an_image_is_written_again_entry_for_entry_by_another_family(
     );
 }
 
+/// An ext image whose `/lost+found` holds what a repair put there, or nothing at all.
+fn recovered(holding: bool) -> Vec<u8> {
+    let meta = |mode| Metadata::new(mode, TIME);
+    let mut source = TreeBuilder::new()
+        .file("/regular", b"kept\n".to_vec(), meta(0o644))
+        .file("/zz", b"last\n".to_vec(), meta(0o644));
+    if holding {
+        source = source
+            .directory("/lost+found", meta(0o711))
+            .file("/lost+found/#17", b"recovered\n".to_vec(), meta(0o600))
+            .directory("/lost+found/#18", meta(0o755))
+            .symlink("/lost+found/#18/link", "../#17", meta(0o777));
+    }
+    ext(source).expect("ext formats it")
+}
+
+/// The paths of an image's tree under its `/lost+found`, and that directory's own.
+fn lost_and_found(image: Vec<u8>) -> Vec<String> {
+    let FsReader::Ext(mut reader) = open(Cursor::new(image)).expect("the image opens") else {
+        panic!("an ext image");
+    };
+    reader
+        .walk()
+        .expect("the tree walks")
+        .iter()
+        .map(|e| String::from_utf8_lossy(&e.path).into_owned())
+        .filter(|path| path.starts_with("/lost+found"))
+        .collect()
+}
+
+#[test]
+fn a_lost_and_found_that_holds_something_is_in_every_tree_written_from_it() {
+    // Every ext filesystem makes the directory for itself, so an empty one is left out of what
+    // is written from an image. One holding anything holds files of the tree, and an archive,
+    // a host tree or another image without them is a tree with files missing. Both are asked
+    // of each consumer, since an empty directory alone cannot tell a filter on the directory
+    // from a filter on everything under it.
+    let held = [
+        "/lost+found",
+        "/lost+found/#17",
+        "/lost+found/#18",
+        "/lost+found/#18/link",
+    ];
+    for holding in [false, true] {
+        let image = recovered(holding);
+        let want: &[&str] = if holding { &held } else { &held[..1] };
+        assert_eq!(lost_and_found(image.clone()), want, "the fixture");
+
+        // Another image: of the same family, which holds the directory either way, and of one
+        // that makes none.
+        let again = ext(source_of(image.clone())).expect("ext formats it again");
+        assert_eq!(lost_and_found(again.clone()), want, "an image of it");
+        if holding {
+            assert_eq!(held_in(again), held_in(image.clone()), "metadata and all");
+        }
+        let other = held_in(btrfs(source_of(image.clone())).expect("btrfs formats it"));
+        assert!(other.contains_key(b"/zz".as_slice()));
+        assert_eq!(other.contains_key(b"/lost+found".as_slice()), holding);
+        assert_eq!(
+            other
+                .get(b"/lost+found/#17".as_slice())
+                .map(|e| e.bytes.as_deref()),
+            holding.then_some(Some(&b"recovered\n"[..]))
+        );
+
+        // An archive, read back as the source of another image.
+        #[cfg(feature = "tar")]
+        {
+            let FsReader::Ext(mut reader) = open(Cursor::new(image.clone())).expect("it opens")
+            else {
+                panic!("an ext image");
+            };
+            let mut archive = Vec::new();
+            let report = ferrosys::ArchiveSink::new(&mut archive)
+                .write_tree(&mut reader)
+                .expect("write the archive");
+            assert!(report.is_faithful());
+            let source = ferrosys::ArchiveSource::from_reader(&archive[..]).expect("read it");
+            let entries = source.into_entries();
+            let members = entries
+                .iter()
+                .filter(|e| String::from_utf8_lossy(&e.path).contains("lost+found"))
+                .count();
+            assert_eq!(members, if holding { held.len() } else { 0 });
+            let again = ext(entries).expect("ext formats the archive");
+            assert_eq!(lost_and_found(again), want, "the archive of it");
+        }
+
+        // And a host tree, walked as the source of another.
+        #[cfg(all(feature = "dir", any(target_os = "linux", target_os = "android")))]
+        {
+            let FsReader::Ext(mut reader) = open(Cursor::new(image)).expect("it opens") else {
+                panic!("an ext image");
+            };
+            let host = tempfile::tempdir().expect("temp dir");
+            ferrosys::DirectorySink::new(host.path())
+                .expect("an empty destination")
+                .skip_privileged()
+                .write_tree(&mut reader)
+                .expect("extract");
+            assert_eq!(host.path().join("lost+found").exists(), holding);
+            if holding {
+                assert_eq!(
+                    std::fs::read(host.path().join("lost+found/#17")).expect("the file"),
+                    b"recovered\n"
+                );
+            }
+            let source = ferrosys::DirectorySource::from_path(host.path()).expect("walk it");
+            let again = ext(source).expect("ext formats the tree");
+            assert_eq!(lost_and_found(again), want, "the tree of it");
+        }
+    }
+}
+
 #[test]
 fn a_family_recording_less_names_what_its_source_invented() {
     let meta = Metadata::new(0o755, TIME);
@@ -270,6 +384,109 @@ fn a_file_in_an_image_is_read_when_it_is_placed_and_no_sooner() {
         content.read_at(299_995, &mut window).is_err(),
         "past the end"
     );
+}
+
+/// A source that counts the bytes read of it.
+struct Counted {
+    inner: Cursor<Vec<u8>>,
+    read: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl std::io::Read for Counted {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let got = self.inner.read(buf)?;
+        self.read
+            .fetch_add(got as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(got)
+    }
+}
+
+impl std::io::Seek for Counted {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
+#[test]
+fn a_compressed_file_in_an_image_is_read_when_it_is_placed_and_no_sooner() {
+    // Several files stored compressed in resource forks of a size each, since what a source
+    // holds of one is a question about the sum of them. Building the source reads the image's
+    // records and none of the forks; placing the files reads the forks.
+    const FILES: usize = 6;
+    const EACH: usize = 1 << 20;
+    let meta = Metadata::new(0o644, TIME);
+    // A type 10 fork holds each chunk of 64 KiB as it is, behind an offset table and one byte.
+    let form = |content: &[u8]| {
+        let mut header = b"fpmc".to_vec();
+        header.extend_from_slice(&10u32.to_le_bytes());
+        header.extend_from_slice(&(content.len() as u64).to_le_bytes());
+        let chunks: Vec<&[u8]> = content.chunks(1 << 16).collect();
+        let mut at = 4 * (chunks.len() as u32 + 1);
+        let mut fork = at.to_le_bytes().to_vec();
+        for chunk in &chunks {
+            at += 1 + chunk.len() as u32;
+            fork.extend_from_slice(&at.to_le_bytes());
+        }
+        for chunk in chunks {
+            fork.push(0xCC);
+            fork.extend_from_slice(chunk);
+        }
+        CompressedFile::new(header, Some(fork.into()))
+    };
+    let entries: Vec<SourceEntry> = (0..FILES)
+        .map(|i| {
+            let content: Vec<u8> = (0..EACH)
+                .map(|b| (b * 7 + i * 13 + b / 997) as u8)
+                .collect();
+            let form = form(&content);
+            SourceEntry::new(format!("/f{i}"), EntryKind::File(content.into()), meta)
+                .with_darwin(Darwin::new(0).compressed(form))
+        })
+        .collect();
+    let image = apfs(entries.clone());
+
+    let read = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let so_far = || read.load(std::sync::atomic::Ordering::Relaxed);
+    let reader = Reader::open(Counted {
+        inner: Cursor::new(image.clone()),
+        read: std::sync::Arc::clone(&read),
+    })
+    .expect("opens");
+    let source = ImageSource::read(reader, &Synthesis::default()).expect("a source");
+    let built = so_far();
+    assert!(
+        built < EACH as u64 / 2,
+        "building the source read {built} bytes of {FILES} forks of {EACH}"
+    );
+    let held: usize = source
+        .entries()
+        .iter()
+        .filter_map(|e| e.darwin.as_ref()?.compressed.as_ref())
+        .map(|form| match &form.fork {
+            Some(FileContent::Image(file)) => {
+                assert!(file.len() > EACH as u64);
+                form.header.len()
+            }
+            other => panic!("a fork the source holds: {other:?}"),
+        })
+        .sum();
+    assert_eq!(held, FILES * 16, "the headers, and nothing else");
+
+    // Placed, they are the files they were: the same image again, from the forks, and each
+    // file's content on a family that stores it decoded.
+    let again = apfs(source);
+    assert!(so_far() - built >= (FILES * EACH) as u64);
+    assert_eq!(again, image, "the same image");
+    let decoded = held_in(ext(source_of(image)).expect("ext formats it"));
+    for entry in &entries {
+        let EntryKind::File(content) = &entry.kind else {
+            unreachable!()
+        };
+        assert_eq!(
+            decoded[&entry.path].bytes.as_deref(),
+            Some(content.read().expect("held").as_ref())
+        );
+    }
 }
 
 /// A tree whose top-level name carries `UF_HIDDEN`, as the system names of a Mac's volume do.
@@ -439,7 +656,7 @@ fn fork_form(content: &[u8]) -> CompressedFile {
     fork.extend_from_slice(&(8 + 1 + content.len() as u32).to_le_bytes());
     fork.push(0xCC);
     fork.extend_from_slice(content);
-    CompressedFile::new(header, Some(fork))
+    CompressedFile::new(header, Some(fork.into()))
 }
 
 #[test]
@@ -486,6 +703,31 @@ fn a_compressed_file_passes_through_as_stored_and_reads_as_its_content() {
         );
         assert_eq!(node.value.uncompressed_size, content.len());
         assert!(node.stream.is_none(), "no data stream");
+    }
+
+    // The fork read in parts is the fork, and a file without one has nothing to read.
+    for entry in &entries {
+        let node = reader.lookup(&entry.path).expect("the file");
+        let given = entry.darwin.as_ref().unwrap().compressed.as_ref().unwrap();
+        let form = reader
+            .compressed_form(&node)
+            .expect("reads")
+            .expect("a compressed file");
+        assert_eq!(form.header, given.header);
+        assert_eq!(form.fork_len, given.fork.as_ref().map(|f| f.len()));
+        let mut parts = Vec::new();
+        let mut window = [0u8; 700];
+        loop {
+            let got = reader
+                .read_fork(&node, parts.len() as u64, &mut window)
+                .expect("a part");
+            if got == 0 {
+                break;
+            }
+            parts.extend_from_slice(&window[..got]);
+        }
+        let held = given.fork.as_ref().map(|f| f.read().expect("held"));
+        assert_eq!(parts, held.unwrap_or_default().as_ref());
     }
 
     // Read back and written again it is the same; written to ext it is its content, decoded,

@@ -516,6 +516,9 @@ pub const DEFAULT_METADATA_PROFILE: Profile = Profile::Dup;
 /// How data block groups are replicated where a caller names nothing.
 pub const DEFAULT_DATA_PROFILE: Profile = Profile::Single;
 
+/// The algorithm checksums are in where a caller names none.
+pub const DEFAULT_CHECKSUM: ChecksumType = ChecksumType::Crc32c;
+
 /// What a caller states about the filesystem to be planned.
 ///
 /// Built from a volume length and refined by the methods below, each of which consumes and
@@ -540,6 +543,11 @@ pub struct PlanRequest {
     pub incompat_flags: IncompatFlags,
     /// Features a reader may ignore as long as it never writes.
     pub compat_ro_flags: CompatRoFlags,
+    /// The algorithm every checksum of the filesystem is in, metadata and file data alike.
+    ///
+    /// A part of the geometry because the checksum tree holds a digest for every sector of
+    /// file data, so the algorithm decides how large that tree is.
+    pub checksum: ChecksumType,
     /// What the filesystem will be given.
     pub content: Content,
 }
@@ -556,6 +564,7 @@ impl PlanRequest {
             data_profile: DEFAULT_DATA_PROFILE,
             incompat_flags: DEFAULT_INCOMPAT,
             compat_ro_flags: DEFAULT_COMPAT_RO,
+            checksum: DEFAULT_CHECKSUM,
             content: Content::EMPTY,
         }
     }
@@ -596,6 +605,13 @@ impl PlanRequest {
         self
     }
 
+    /// Name the checksum algorithm.
+    #[must_use]
+    pub const fn checksum(mut self, checksum: ChecksumType) -> Self {
+        self.checksum = checksum;
+        self
+    }
+
     /// Name what the filesystem will be given.
     #[must_use]
     pub const fn content(mut self, content: Content) -> Self {
@@ -620,6 +636,8 @@ pub struct BtrfsLayout {
     pub incompat_flags: IncompatFlags,
     /// Features a reader may ignore as long as it never writes.
     pub compat_ro_flags: CompatRoFlags,
+    /// The algorithm every checksum of the filesystem is in.
+    pub checksum: ChecksumType,
     /// Every chunk, in ascending logical order, with the device offset of each copy.
     ///
     /// The same shape the reader builds its map out of, so a plan can be translated through
@@ -725,6 +743,7 @@ pub fn plan_layout(request: &PlanRequest) -> Result<BtrfsLayout, GeometryError> 
         node_size,
         incompat_flags: incompat,
         compat_ro_flags: compat_ro,
+        checksum: request.checksum,
         chunks,
         superblock_mirrors,
         reservation,
@@ -1289,12 +1308,12 @@ fn reserve_metadata(
     )
     .saturating_add(subvolumes);
 
-    // The checksum tree: four bytes for every sector of data, packed into as few records as the
+    // The checksum tree: one digest for every sector of data, packed into as few records as the
     // leaves will hold.
     let csum_bytes = content
         .data_bytes
         .div_ceil(u64::from(sector_size))
-        .saturating_mul(CSUM_BYTES_PER_SECTOR);
+        .saturating_mul(request.checksum.digest_len() as u64);
     let csum_tree = blocks_for(
         csum_bytes.div_ceil(MAX_CSUM_RECORD),
         MAX_CSUM_RECORD,
@@ -1378,19 +1397,13 @@ fn reserve_system(
     Ok(needed_blocks)
 }
 
-/// Bytes of checksum a sector of data costs.
-///
-/// Read off the algorithm rather than written down, so a filesystem checksummed some other way
-/// moves this number by moving the algorithm.
-pub(crate) const CSUM_BYTES_PER_SECTOR: u64 =
-    ChecksumType::CRC32C.digest_len().expect("crc32c has one") as u64;
-
 /// The largest checksum record the writer emits, in bytes of checksum.
 ///
 /// Checksums for consecutive sectors pack into one record, and a record is capped so that a leaf
 /// holds more than one of them — at the smallest tree block the format defines, which is what
-/// makes this a constant rather than a function of the node size. It is the writer's cap as well
-/// as the bound's, so the reservation counts the records that are actually emitted.
+/// makes this a constant rather than a function of the node size. It is a whole number of
+/// digests under every algorithm. It is the writer's cap as well as the bound's, so the
+/// reservation counts the records that are actually emitted.
 pub(crate) const MAX_CSUM_RECORD: u64 = 2048;
 
 /// The bytes an extent record and its back-reference occupy together.
@@ -2021,6 +2034,92 @@ mod tests {
         }))
         .expect("plannable");
         assert!(named.reservation.metadata_blocks > base.reservation.metadata_blocks);
+    }
+
+    #[test]
+    fn a_wider_digest_reserves_the_metadata_its_checksum_tree_costs() {
+        // Sixteen gibibytes is 4,194,304 sectors, so a digest of four bytes costs 16 MiB of
+        // checksums, and one of thirty-two costs 128 MiB.
+        let blocks = |checksum| {
+            plan_layout(
+                &PlanRequest::new(64 * GIB)
+                    .checksum(checksum)
+                    .content(Content {
+                        files: 1,
+                        names: 1,
+                        data_bytes: 16 * GIB,
+                        data_extents: 16 * 1024,
+                        ..Content::EMPTY
+                    }),
+            )
+            .expect("plannable")
+            .reservation
+            .metadata_bytes()
+        };
+        let narrow = blocks(ChecksumType::Crc32c);
+        assert!(blocks(ChecksumType::Xxhash64) >= narrow + 16 * MIB);
+        assert!(blocks(ChecksumType::Sha256) >= narrow + 112 * MIB);
+        assert_eq!(
+            blocks(ChecksumType::Sha256),
+            blocks(ChecksumType::Blake2b),
+            "the two digests are as wide as each other"
+        );
+        // A filesystem with no file data holds no data checksum, whatever it would hold it in.
+        let empty = |checksum| {
+            plan_layout(&PlanRequest::new(GIB).checksum(checksum))
+                .expect("plannable")
+                .reservation
+        };
+        for &checksum in ChecksumType::NAMES {
+            assert_eq!(empty(checksum), empty(ChecksumType::Crc32c), "{checksum:?}");
+        }
+    }
+
+    #[test]
+    fn a_volume_that_holds_the_content_under_crc32c_is_refused_where_a_wider_digest_passes_it() {
+        // Forty gibibytes is 10,485,760 sectors: 40 MiB of checksums at four bytes each, which
+        // the first metadata chunk of 256 MiB holds beside the rest, and 320 MiB at thirty-two,
+        // which it does not.
+        let request = |checksum, bytes| {
+            PlanRequest::new(bytes).checksum(checksum).content(Content {
+                files: 1,
+                names: 1,
+                data_bytes: 40 * GIB,
+                data_extents: 40 * 1024,
+                ..Content::EMPTY
+            })
+        };
+        // The smallest volume the content plans in under each, by bisection over whole sectors.
+        let least = |checksum| {
+            let (mut short, mut holds) = (40 * GIB / 4096, 49 * GIB / 4096);
+            while holds - short > 1 {
+                let middle = short.midpoint(holds);
+                match plan_layout(&request(checksum, middle * 4096)) {
+                    Ok(_) => holds = middle,
+                    Err(_) => short = middle,
+                }
+            }
+            holds * 4096
+        };
+        let narrow = least(ChecksumType::Crc32c);
+        for wide in [ChecksumType::Sha256, ChecksumType::Blake2b] {
+            assert!(least(wide) > narrow, "{wide:?}");
+            assert!(
+                matches!(
+                    plan_layout(&request(wide, narrow)),
+                    Err(GeometryError::ContentTooLarge { .. })
+                ),
+                "{wide:?} at the size crc32c fits in exactly"
+            );
+        }
+    }
+
+    #[test]
+    fn a_checksum_record_holds_a_whole_number_of_digests_under_every_algorithm() {
+        for &checksum in ChecksumType::NAMES {
+            let digest = checksum.digest_len() as u64;
+            assert_eq!(MAX_CSUM_RECORD % digest, 0, "{checksum:?}");
+        }
     }
 
     #[test]

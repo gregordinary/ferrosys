@@ -20,6 +20,11 @@
 //! closes on a size that was placed successfully with the size one block below it proven
 //! not to be — which is the guarantee worth stating whether or not the function is
 //! monotone.
+//!
+//! The same steps leave smaller sizes that fit, below one that does not, and the search goes
+//! back for them. What the contents took at the size in hand is measured, and the least size
+//! whose own structures leave that much is a fixed point found by placing nothing but those
+//! structures. A size found that way is placed into like any other before it is the answer.
 
 use crate::extent::ExtentError;
 use crate::geometry::{
@@ -33,6 +38,8 @@ use crate::sizing::{Probe, Slack};
 pub(crate) struct Fitted {
     pub(crate) layout: Layout,
     pub(crate) journal_blocks: Option<u32>,
+    /// The blocks left free once the source was placed.
+    free: u64,
 }
 
 /// The largest block count the search will consider.
@@ -150,11 +157,128 @@ fn probe(
     Probe::Fits(Fitted {
         layout,
         journal_blocks,
+        free,
     })
 }
 
-/// Find the smallest filesystem that holds `model` with `slack` free, and return the
-/// geometry it planned.
+/// A filesystem of `blocks` blocks with nothing placed in it but the directories every one
+/// holds: the geometry it plans, and the blocks it leaves free. `None` where no filesystem of
+/// that size can be planned.
+///
+/// `empty` is that model. It is placed rather than summed, so what a filesystem's own
+/// structures take is the format's answer here as it is in a probe.
+fn vacant(empty: &FsModel, options: &FormatOptions, blocks: u64) -> Option<(Layout, u64)> {
+    let (layout, journal_blocks) = planned(empty, options, blocks)?;
+    let free = free_after_placing(&layout, options, journal_blocks, empty).ok()?;
+    Some((layout, free))
+}
+
+/// The geometry a filesystem of `blocks` blocks plans, or `None` where none can be planned.
+fn planned(model: &FsModel, options: &FormatOptions, blocks: u64) -> Option<(Layout, Option<u32>)> {
+    let size_bytes = blocks.saturating_mul(u64::from(options.feature.block_size));
+    plan_geometry(model, options, size_bytes).ok()
+}
+
+/// The first count in `from + 1 ..= to` that `holds`, where every later one does. `to` does.
+fn first_that(from: u64, to: u64, holds: impl Fn(u64) -> bool) -> u64 {
+    let (mut fails, mut held) = (from, to);
+    while held - fails > 1 {
+        let mid = fails + (held - fails) / 2;
+        if holds(mid) {
+            held = mid;
+        } else {
+            fails = mid;
+        }
+    }
+    held
+}
+
+/// The least size below `above` whose own structures leave `used` blocks and the slack besides,
+/// or `None` where there is none to be found.
+///
+/// What a filesystem's structures take grows with its size in steps: a block group, a row of
+/// inode-table blocks in every group, a larger journal. So the least size that leaves a given
+/// room is a fixed point, reached from below by asking what the structures take at a size and
+/// going on to the size that leaves the room beside that much. Each answer is at or below the
+/// fixed point while the structures of a smaller filesystem take no more than those of a larger
+/// one, so the first size that satisfies itself is the least.
+fn least_with_room(
+    empty: &FsModel,
+    options: &FormatOptions,
+    slack: Slack,
+    used: u64,
+    above: u64,
+) -> Option<u64> {
+    let block_size = u64::from(options.feature.block_size);
+    let mut blocks = slack.least_total(used, block_size).max(1);
+    if blocks < above && vacant(empty, options, blocks).is_none() {
+        // A size too small to plan says nothing of what its structures would take, and every
+        // smaller one is too small as well.
+        blocks = first_that(blocks, above, |n| vacant(empty, options, n).is_some());
+    }
+    while blocks < above {
+        let (layout, free) = vacant(empty, options, blocks)?;
+        let total = layout.total_blocks;
+        if total < blocks {
+            // The blocks past the last whole group are too few to make one, and are left off.
+            // Every size up to the first that keeps them is this smaller filesystem, which is
+            // below what the room takes.
+            let full = total.saturating_add(u64::from(layout.blocks_per_group));
+            let kept = |n| planned(empty, options, n).is_some_and(|(l, _)| l.total_blocks == n);
+            blocks = first_that(blocks, full.min(above), kept);
+            continue;
+        }
+        let own = total.checked_sub(free)?;
+        let next = slack.least_total(own.checked_add(used)?, block_size);
+        if next <= blocks {
+            return Some(blocks);
+        }
+        blocks = next;
+    }
+    None
+}
+
+/// Lower a size the bracket closed on to the least one this search knows how to find.
+///
+/// The bracket ends at a size that fits with one that does not below it, and where the room a
+/// filesystem leaves falls as it grows there can be smaller sizes still that fit: the last
+/// before a step in the structures leaves more than the first after it. What the source takes
+/// is nearly the same at every size, so the bracket's own answer measures it, and the least
+/// size that leaves that much beside its structures is where the search looks next. Only a size
+/// the source was placed into replaces the one in hand, and only with the size below it
+/// established not to fit, so what the search promises is what the bracket does.
+fn lower(
+    model: &FsModel,
+    options: &FormatOptions,
+    slack: Slack,
+    (mut blocks, mut fitted): (u64, Fitted),
+) -> Fitted {
+    let empty = model.without_entries();
+    let mut below_fails = true;
+    loop {
+        let used =
+            vacant(&empty, options, blocks).map(|(_, free)| free.saturating_sub(fitted.free));
+        let least = used.and_then(|used| least_with_room(&empty, options, slack, used, blocks));
+        // Where the size one below is still to be established, it is what is tried last.
+        let below = (!below_fails).then(|| blocks - 1);
+        let found =
+            least
+                .into_iter()
+                .chain(below)
+                .find_map(|n| match probe(model, options, slack, n) {
+                    Probe::Fits(smaller) => Some((n, smaller)),
+                    _ => None,
+                });
+        let Some(smaller) = found else {
+            return fitted;
+        };
+        (blocks, fitted) = smaller;
+        below_fails = false;
+    }
+}
+
+/// Find a size that holds `model` with `slack` free and whose predecessor does not, and return
+/// the geometry it planned.
 ///
 /// # Errors
 ///
@@ -198,7 +322,7 @@ pub(crate) fn search(
     // perfectly well and was merely too tight failed at nothing — so it gets an answer of
     // its own rather than the failure some far smaller size met.
     match probed {
-        Ok((_, fitted)) => Ok(fitted),
+        Ok(found) => Ok(lower(model, options, slack, found)),
         Err(Some(e)) => Err(e),
         Err(None) => Err(FormatError::DoesNotFit { ceiling }),
     }
@@ -272,6 +396,82 @@ mod tests {
             assert!(
                 format(tree(count, bytes), smaller, opts()).is_err(),
                 "{count}x{bytes}: one block below the fitted {size} bytes formatted too"
+            );
+        }
+    }
+
+    /// The model a fit of `source` searches with, its entries numbered as a format numbers them.
+    fn fitted_model(source: impl Source, options: &FormatOptions) -> FsModel {
+        let first = crate::materialize::first_user_inode(&options.feature);
+        build_model(
+            source,
+            ModelConfig::new(options.feature, first, options.time),
+        )
+        .expect("model")
+    }
+
+    #[test]
+    fn a_size_before_a_step_in_the_filesystems_own_structures_is_found() {
+        // At 32,768 blocks the journal goes from 1,024 blocks to 4,096, so the size one below
+        // leaves 29,653 free and the next 3,071 fewer, which it takes another 3,282 blocks to
+        // make up. The request is what the smaller one leaves.
+        let mut options = opts();
+        options.grow = GrowReservation::None;
+        let size = |blocks: u64| blocks * u64::from(options.feature.block_size);
+        for (free, blocks) in [(29_653, 32_767), (29_654, 36_050)] {
+            let plan = FormatPlan::fit(TreeBuilder::new(), options, Slack::Bytes(size(free)))
+                .expect("fit");
+            assert_eq!(plan.size_bytes(), size(blocks), "{free} blocks free");
+        }
+    }
+
+    #[test]
+    fn no_smaller_size_fits_over_every_size_there_is() {
+        // Held against every size, since a size that fits with one below it that does not says
+        // nothing of the sizes below that. The domain holds each kind of step: where a journal
+        // becomes possible, where a block group is added, where a row of inode-table blocks is
+        // added to every group. The room asked for is a count of blocks and a share.
+        const TOP: u64 = 9_500;
+        for (profile, grow) in [
+            (Profile::Ext2, GrowReservation::Max),
+            (Profile::Ext4, GrowReservation::None),
+        ] {
+            let mut options = opts().profile(profile);
+            options.feature = options.feature.with_block_size(1024);
+            options.grow = grow;
+            let model = fitted_model(tree(3, 10_000), &options);
+            // What every size leaves free, once the tree is placed.
+            let free: Vec<Option<u64>> = (0..TOP)
+                .map(
+                    |blocks| match probe(&model, &options, Slack::None, blocks) {
+                        Probe::Fits(fitted) => Some(fitted.free),
+                        _ => None,
+                    },
+                )
+                .collect();
+            let bytes = (0..).step_by(61).map(|blocks| Slack::Bytes(blocks * 1024));
+            let shares = (0..=Slack::MAX_SHARE).step_by(250).map(Slack::Share);
+            let mut steps = 0;
+            for slack in bytes.take(140).chain(shares) {
+                let held = |blocks: &u64| {
+                    free[*blocks as usize]
+                        .is_some_and(|free| free >= slack.required_free(*blocks, 1024))
+                };
+                // Asked of sizes whose least is in the domain with a size that does not fit
+                // above it or without one.
+                let Some(least) = (0..TOP).find(held) else {
+                    continue;
+                };
+                let fitted = search(&model, &options, slack).expect("a size that fits");
+                assert_eq!(
+                    fitted.layout.total_blocks, least,
+                    "{profile:?}, {grow:?}, {slack:?}"
+                );
+                steps += usize::from((least..TOP).any(|blocks| !held(&blocks)));
+            }
+            assert!(
+                steps > 2,
+                "{profile:?}: {steps} of them have a larger size that does not"
             );
         }
     }

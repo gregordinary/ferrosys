@@ -279,8 +279,12 @@ mod zstd {
 
     use super::{Algorithm, Error};
 
-    /// The smallest window the Zstandard format defines, which floors the clamp below.
-    const MIN_WINDOW: u64 = 1 << 10;
+    /// The window a frame may declare however little it decodes to, which floors the clamp
+    /// below: the longest run a filesystem here compresses as one frame. A writer that streams
+    /// declares the window it is set up with before it knows what it will be given, as the
+    /// window descriptor of RFC 8878 lets it, so a frame of a few bytes may declare the window
+    /// of a whole run.
+    const STREAMED_WINDOW: u64 = 128 << 10;
 
     /// Undo one Zstandard frame into `out`.
     ///
@@ -295,13 +299,13 @@ mod zstd {
         // A frame declares its own window, and the decoder allocates that declaration before
         // producing a byte — the one number in the stream that could otherwise buy an
         // allocation this module's contract says no image-supplied number buys. It is clamped
-        // to the caller's buffer: a stream never needs a window past what it decodes to, and
-        // an encoder that knows its input sizes the window down to the input's next power of
-        // two, so no frame a real writer produces is refused. The format's own floor is kept
-        // for the smallest buffers. The decoder holds each block's output to that window, as
-        // the format bounds a block, so the clamp bounds what a whole decode holds and not only
-        // its history.
-        let window_cap = (out.len() as u64).next_power_of_two().max(MIN_WINDOW);
+        // to the caller's buffer, or to the window of a whole run where that is larger: a stream
+        // never needs a window past what it decodes to, and an encoder that knows its input
+        // sizes the window down to the input's next power of two. The decoder produces a block
+        // at a time and holds what its sequences produce to that window, as the format bounds a
+        // block. The literals a block ends with it holds to the twenty bits the format gives
+        // their length, so a decode holds less than a mebibyte past the window.
+        let window_cap = (out.len() as u64).next_power_of_two().max(STREAMED_WINDOW);
         let mut decoder =
             ruzstd::decoding::StreamingDecoder::new_with_max_window_size(input, window_cap)
                 .map_err(|error| match error {
@@ -357,18 +361,24 @@ fn lifted(
     })
 }
 
-/// Write the `count` bytes from `distance` back at `at` of `out`, a byte at a time: a copy may
-/// reach into the run it is producing, so a distance of one and a count of ten is ten copies of
-/// one byte, and a block move would read bytes not yet written. `false`, copying nothing, where
-/// the distance is zero or reaches before the output's start. The caller holds `at + count` to
-/// the output's length.
+/// Write the `count` bytes from `distance` back at `at` of `out`, as a byte at a time would: a
+/// copy may reach into the run it is producing, so a distance of one and a count of ten is ten
+/// copies of one byte. `false`, copying nothing, where the distance is zero or reaches before
+/// the output's start. The caller holds `at + count` to the output's length.
 #[cfg(feature = "lzo")]
 fn copy_back(out: &mut [u8], at: usize, distance: usize, count: usize) -> bool {
     if distance == 0 || distance > at {
         return false;
     }
-    for i in at..at + count {
-        out[i] = out[i - distance];
+    let from = at - distance;
+    let mut done = 0;
+    // What is written repeats every `distance` bytes, so each move may take all of it that is
+    // there already, from the same place: twice as much each time, and never a byte of the run
+    // it is writing.
+    while done < count {
+        let run = (distance + done).min(count - done);
+        out.copy_within(from..from + run, at + done);
+        done += run;
     }
     true
 }
@@ -491,6 +501,30 @@ pub(crate) fn sweep_arbitrary_bytes<E>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "lzo")]
+    #[test]
+    fn a_copy_back_is_the_copy_a_byte_at_a_time_makes() {
+        for at in 0..12usize {
+            for distance in 0..=13 {
+                for count in 0..40 {
+                    let before: Vec<u8> = (0..60u8)
+                        .map(|i| if usize::from(i) < at { i } else { 0xee })
+                        .collect();
+                    let mut out = before.clone();
+                    let held = copy_back(&mut out, at, distance, count);
+                    assert_eq!(held, distance != 0 && distance <= at);
+                    let mut want = before;
+                    if held {
+                        for i in at..at + count {
+                            want[i] = want[i - distance];
+                        }
+                    }
+                    assert_eq!(out, want, "{count} from {distance} back at {at}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn every_algorithm_is_named_whether_or_not_this_build_decodes_it() {
@@ -617,21 +651,46 @@ mod tests {
     #[test]
     fn a_zstd_frame_declaring_a_giant_window_is_refused_at_the_header() {
         // Six bytes: the magic, a descriptor saying a window descriptor follows, and that
-        // descriptor naming a 64-mebibyte window. The record it would decode into holds four
-        // kibibytes, and a stream never needs a window past what it decodes to — so the
-        // declaration is refused at the header, before the decoder allocates what it names.
-        // The fault names the window specifically: reaching the generic header refusal here
-        // would mean the frame was *accepted* at the header and sixty-four mebibytes were
-        // bought by six bytes of input.
-        const FRAME: &[u8] = &[0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x80];
-        let mut out = vec![0u8; 4096];
-        assert_eq!(
-            decompress(Algorithm::Zstd, FRAME, &mut out),
-            Err(Error::Malformed {
-                algorithm: Algorithm::Zstd,
-                fault: "the frame declares a window larger than what it decodes into",
-            })
-        );
+        // descriptor naming a 64-mebibyte window, or one step past a whole run's. The record it
+        // would decode into holds four kibibytes, and a stream never needs a window past what
+        // it decodes to — so the declaration is refused at the header, before the decoder
+        // allocates what it names. The fault names the window specifically: reaching the
+        // generic header refusal here would mean the frame was *accepted* at the header and
+        // sixty-four mebibytes were bought by six bytes of input.
+        for window in [0x80, 0x39] {
+            let frame = [0x28, 0xb5, 0x2f, 0xfd, 0x00, window];
+            let mut out = vec![0u8; 4096];
+            assert_eq!(
+                decompress(Algorithm::Zstd, &frame, &mut out),
+                Err(Error::Malformed {
+                    algorithm: Algorithm::Zstd,
+                    fault: "the frame declares a window larger than what it decodes into",
+                }),
+                "{window:#x}"
+            );
+        }
+    }
+
+    #[cfg(feature = "zstd")]
+    #[test]
+    fn a_zstd_frame_may_declare_the_window_of_a_whole_run() {
+        // A frame as a streaming writer lays one out (RFC 8878): no content size, since it was
+        // not known, a window descriptor, and one raw block of five bytes. The window is each
+        // power of two up to a whole run's 128 KiB, whatever the frame decodes into.
+        for window in (0x00..=0x38).step_by(8) {
+            let mut frame = vec![0x28, 0xb5, 0x2f, 0xfd, 0x00, window, 0x29, 0x00, 0x00];
+            frame.extend_from_slice(b"hello");
+            for room in [5, 6, 4096] {
+                let mut out = vec![0u8; room];
+                assert_eq!(
+                    decompress(Algorithm::Zstd, &frame, &mut out),
+                    Ok(5),
+                    "a window of {} bytes into {room}",
+                    1024u32 << (window >> 3)
+                );
+                assert_eq!(&out[..5], b"hello");
+            }
+        }
     }
 
     #[cfg(feature = "zstd")]
@@ -642,13 +701,13 @@ mod tests {
         // sequence — the three codes each in RLE mode, a copy of 65,539 bytes at offset 1 —
         // whose bitstream is the marker bit over eighteen zero bits. The format bounds what one
         // block expands to by the frame's window, and the window clamp above bounds memory
-        // only because the decoder holds a block to it: a frame of a few kilobytes made of such
-        // sequences otherwise expands to gigabytes inside the decoder, before the record's
-        // declared size is ever compared. So the same block is refused under a four-kibibyte
-        // window as a frame that does not decode, which is the decoder's refusal, rather than
-        // as one that expands past the record, which is this module's after the block was
-        // produced; and it decodes under a window that holds it, which makes the frame well
-        // formed in everything else.
+        // only because the decoder holds a block's sequences to it: a frame of a few kilobytes
+        // made of such sequences otherwise expands to gigabytes inside the decoder, before the
+        // record's declared size is ever compared. So the same block is refused under a
+        // four-kibibyte window as a frame that does not decode, which is the decoder's refusal,
+        // rather than as one that expands past the record, which is this module's after the
+        // block was produced; and it decodes under a window that holds it, which makes the
+        // frame well formed in everything else.
         const fn frame(window: u8) -> [u8; 22] {
             [
                 0x28, 0xb5, 0x2f, 0xfd, 0x00, window, 0x08, 0x00, 0x00, b'A', 0x4d, 0x00, 0x00,

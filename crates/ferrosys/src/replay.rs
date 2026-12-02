@@ -645,6 +645,61 @@ mod tests {
     }
 
     #[test]
+    fn a_descriptors_tags_are_as_far_apart_as_its_checksums_make_them() {
+        // A descriptor block of four tags in each form, laid out as the pinned debugfs lays one
+        // out (observed): the blocks logged are 2000 to 2003, a UUID of zeros follows the first
+        // tag, and the last carries the last-tag flag. Under `csum_v2` a tag is two bytes
+        // longer than the fields it holds.
+        let forms: [(Checksums, bool, usize, &[u16]); 6] = [
+            (Checksums::V2, true, 14, &[0xe6b1, 0, 0, 0, 0]),
+            (Checksums::V2, false, 10, &[0x90d1, 0, 0]),
+            (Checksums::V3, true, 16, &[0, 0, 0, 0, 0xbead, 0xe6b1]),
+            (Checksums::V3, false, 16, &[0, 0, 0, 0, 0xbead, 0x90d1]),
+            (Checksums::None, true, 12, &[0, 0, 0, 0]),
+            (Checksums::None, false, 8, &[0, 0]),
+        ];
+        for (checksums, wide, size, rest) in forms {
+            let layout = Layout {
+                max_len: 64,
+                first: 1,
+                checksums,
+                wide,
+                seed: 0,
+            };
+            assert_eq!(layout.tag_size(), size, "{checksums:?}, {wide}");
+            let mut block = vec![0u8; BS];
+            let mut pos = HEADER;
+            for (i, home) in (2000u32..2004).enumerate() {
+                put_u32_be(&mut block, pos, home);
+                for (j, word) in rest.iter().enumerate() {
+                    block[pos + 4 + 2 * j..pos + 6 + 2 * j].copy_from_slice(&word.to_be_bytes());
+                }
+                // The flags: the second half of the word after the block, or the whole of it.
+                let flags = match i {
+                    0 => 0,
+                    3 => TAG_SAME_UUID | TAG_LAST,
+                    _ => TAG_SAME_UUID,
+                };
+                block[pos + 6..pos + 8].copy_from_slice(&(flags as u16).to_be_bytes());
+                pos += size + if i == 0 { TAG_UUID } else { 0 };
+            }
+            // What follows the last tag is no tag, whatever it holds.
+            block[pos..].fill(0x55);
+            let stored = match checksums {
+                Checksums::V2 => u32::from(rest[0]),
+                Checksums::V3 => 0xbead_0000 | u32::from(rest[5]),
+                Checksums::None => 0,
+            };
+            let want: Vec<_> = (2000..2004).map(|home| (home, false, stored)).collect();
+            assert_eq!(
+                tags(&layout, &block, 1).expect("four tags"),
+                want,
+                "{checksums:?}, {wide}"
+            );
+        }
+    }
+
+    #[test]
     fn an_empty_log_replays_nothing() {
         let mut j = journal(64);
         put_u32_be(&mut j.0[0], offset::START, 0);

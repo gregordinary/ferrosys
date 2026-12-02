@@ -139,14 +139,18 @@ fn held<R: Read + Seek>(reader: &mut Reader<R>) -> BTreeMap<Vec<u8>, Held> {
                 .map(|x| (x.name.clone(), hex(&Sha256::digest(&x.value))))
                 .collect();
             xattrs.sort();
-            let darwin = tree.darwin(&entry.node)?;
+            let darwin = tree.darwin(&entry.node).map_err(TreeError::from)?;
             let compressed = darwin
                 .as_ref()
                 .and_then(|d| d.compressed.as_ref())
                 .map(|c| {
+                    let fork = c
+                        .fork
+                        .as_ref()
+                        .map(|f| f.read().expect("a fork read whole"));
                     (
                         hex(&Sha256::digest(&c.header)),
-                        c.fork.as_ref().map(|f| hex(&Sha256::digest(f))),
+                        fork.map(|f| hex(&Sha256::digest(&f))),
                     )
                 });
             let content = match entry.kind {

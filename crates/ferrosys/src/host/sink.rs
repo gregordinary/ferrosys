@@ -11,21 +11,31 @@
 //! tree: each directory is created and then *opened*, and every file, link, and node beneath
 //! it is created through that open handle by its single-component name, checked to be one a
 //! directory can hold. A name that is not — one holding a separator, a `..`, or a NUL — is
-//! refused rather than resolved. So an entry cannot name a place outside the destination,
-//! and no directory this writes into is one it did not itself create.
+//! refused rather than resolved. So an entry cannot name a place outside the destination.
 //!
-//! One call is spelled as a path, because Linux has no `setxattr` that takes a directory
-//! handle before 6.13: an extended attribute on something that cannot be opened — a symbolic
-//! link, a device node — is set through `/proc/self/fd/<n>/<name>`, where `<n>` is the held
-//! handle to the directory the name is in. The kernel resolves that to the directory the
-//! handle already refers to, so the components between the destination and the entry are not
-//! walked again and nothing swapped into the tree mid-extraction can redirect the write.
+//! What is made is then changed through a handle to it. A file and a directory are opened as
+//! they are made. A symbolic link, a device node, a FIFO and a socket cannot be, so each is
+//! held by an `O_PATH` handle taken without following a link, and checked to be the kind of
+//! node that was made, with the one name it was made under. Its owner, mode, attributes and
+//! times are set through that handle, so a name another process swaps in afterwards is not
+//! what changes, and a name already swapped is [`HostError::Replaced`].
 //!
-//! That one call is therefore the module's single dependency on `/proc` being mounted. It is
-//! reached only for an attribute on a symbolic link or a special node, and where `/proc` is
-//! absent — a minimal container is where that happens — it fails as an ordinary I/O error
-//! against the entry, naming `ENOENT`. Every other operation goes through a handle and needs
-//! nothing mounted.
+//! Two calls reach such a node through `/proc/self/fd/<n>`, where `<n>` is the handle: setting
+//! the mode of a special node, and setting an extended attribute on it or on a symbolic link.
+//! Before Linux 5.8 a third does, setting the times of either. The kernel resolves that name to
+//! the node the handle refers to and to nothing else. They are the module's one dependency on
+//! `/proc` being mounted, and where it is absent they fail as an ordinary I/O error against the
+//! entry, naming `ENOENT`. Every other operation goes through a handle and needs nothing
+//! mounted.
+//!
+//! The destination itself is closed to every other user while it is written, as each directory
+//! beneath it is until its children are in place: its mode keeps its owner's permissions alone
+//! and takes the image's once the walk is done. A run that fails leaves it closed. A
+//! destination whose mode this process may not set, or that holds no mode of its own, is
+//! written as it stands. That leaves two to keep out of it, which no mode does: a process
+//! running as the same user, and where the extraction runs as root, the directory's owner. Both
+//! can put a tree of their own where this one is written, so a destination is a directory only
+//! the extraction's user controls.
 //!
 //! Symbolic links are a separate matter, and they are written exactly as the image records
 //! them: a link pointing at `/etc/passwd` or at `../../..` is that link, and reproducing it
@@ -75,10 +85,10 @@
 //! to the nanosecond, and read back: a destination keeps a time to a range and a fraction of
 //! its own, and one it holds as another time is an error naming the entry, or under
 //! [`skip_unsupported`](DirectorySink::skip_unsupported) is kept as the destination holds it
-//! and named in the [`ExtractReport`]. An ext filesystem's `/lost+found` is not written: every ext filesystem
-//! makes it for itself, and a tree carrying one is a tree the ext formatter refuses to read
-//! back. On every other family a directory of that name is the volume's own and is written
-//! like any other.
+//! and named in the [`ExtractReport`]. An ext filesystem's `/lost+found` is not written where
+//! it is an empty directory, since every ext filesystem makes one for itself. One that holds
+//! anything is written with what it holds, and so is a directory of that name on any other
+//! family.
 //!
 //! # Memory
 //!
@@ -91,19 +101,19 @@
 
 use std::collections::HashMap;
 use std::io::Write;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
 use rustix::fs::{AtFlags, FileType, Gid, Mode, OFlags, Timespec, Timestamps, Uid};
 
 use crate::fidelity::{Direction, FidelityReport, Property, Synthesis};
-use crate::host::{HostError, fd_path, io_at};
+use crate::host::{Attrs, HostError, fd_path, io_at, list_xattrs};
 use crate::path::{canonical_parts, is_hostile_component};
 use crate::source::Metadata;
 use crate::time::Timestamp;
 use crate::tree::{
     Attributes, BODY_WINDOW, FsTree, NodeKind, TreeEntry, TreeError, flags_not_carried,
-    made_by_the_format,
+    walk_contents,
 };
 use crate::xattr::Xattr;
 
@@ -120,6 +130,13 @@ const NAME_OR_TARGET: &str = "a name or a link target this long";
 /// place. Nothing else may enter it in between: the mode is narrower than most trees record,
 /// not wider.
 const BUILDING: Mode = Mode::from_bits_retain(0o700);
+
+/// The mode a file, a device node, a FIFO or a socket is created with, before its owner is set.
+///
+/// The mode the image records is for the owner it records. Until that owner is set, and where
+/// a failure in between leaves the node as it was made, it is this process's, and only this
+/// process's, to use.
+const BUILDING_NODE: Mode = Mode::from_bits_retain(0o600);
 
 /// What an extraction wrote, and what it left out.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
@@ -203,6 +220,8 @@ pub struct ExtractReport {
 /// The destination is an existing empty directory, and it becomes the filesystem's root: its
 /// mode, ownership, times, and extended attributes are set to the root directory's, and
 /// everything the filesystem holds appears beneath it at the path it holds inside the image.
+/// POSIX ACLs and `user` attributes the directory already had are removed. An attribute of its
+/// own in another namespace, a security label among them, is the host's and stays.
 ///
 /// ```no_run
 /// # use ferrosys::DirectorySink;
@@ -325,10 +344,10 @@ impl DirectorySink {
     /// Write the filesystem's whole tree into the destination.
     ///
     /// The destination directory takes the filesystem root's own mode, ownership, times, and
-    /// extended attributes; an ext filesystem's `/lost+found` and everything under it is
-    /// omitted, since the format makes it for itself. Every other
-    /// name the filesystem holds is written exactly once, with the second and later names for
-    /// one node created as hard links to the first.
+    /// extended attributes; an ext filesystem's `/lost+found` is omitted where it is an empty
+    /// directory, since the format makes it for itself. Every other name the filesystem holds
+    /// is written exactly once, with the second and later names for one node created as hard
+    /// links to the first.
     ///
     /// A directory's mode, ownership, and times are applied once its children are in place,
     /// so a directory the image records as read-only is still one its contents could be
@@ -353,13 +372,6 @@ impl DirectorySink {
     /// and [`HostError::Acl`] if a
     /// stored POSIX ACL does not decode.
     pub fn write_tree<T: FsTree>(self, tree: &mut T) -> Result<ExtractReport, HostError> {
-        // A default ACL on the destination is inherited by everything created beneath it,
-        // and by everything beneath that, as an access ACL the image does not record. The
-        // image's own directories take their ACLs once their children are written, so the
-        // destination's is the only one anything inherits.
-        let inherits_acls =
-            rustix::fs::fgetxattr(&self.root, crate::acl::Acl::DEFAULT_NAME, &mut [0u8; 0][..])
-                .is_ok();
         let mut state = Extraction {
             sink: &self,
             report: ExtractReport::default(),
@@ -367,7 +379,7 @@ impl DirectorySink {
             open: Vec::new(),
             held: Vec::new(),
             left_out: None,
-            inherits_acls,
+            window: Vec::new(),
         };
         let synthesis = self.synthesis;
 
@@ -376,10 +388,7 @@ impl DirectorySink {
         // before its children, which is what lets the open handles be a stack — and it opens
         // with the root, under the empty path, which is what every top-level entry's parent
         // is.
-        tree.walk_tree(|tree, entry| {
-            if made_by_the_format(&entry.path, tree.family()) {
-                return Ok(());
-            }
+        walk_contents(tree, |tree, entry| {
             if entry.path.is_empty() {
                 // The root has no name of its own, so the destination directory is what
                 // carries its mode, ownership, times, and attributes across. Its own metadata
@@ -387,6 +396,7 @@ impl DirectorySink {
                 let attrs = tree.stat(&entry.node, &synthesis)?;
                 state.note_synthesis(&attrs, b"/");
                 state.note_flags(tree, &entry.node, b"/")?;
+                state.settle_root()?;
                 state.open.push(OpenDir {
                     path: Vec::new(),
                     fd: rustix::fs::openat(
@@ -474,9 +484,10 @@ struct Extraction<'a> {
     /// The directory most recently left out because the destination refused its name. The
     /// walk reaches everything under it next, and there is no directory to create it in.
     left_out: Option<Vec<u8>>,
-    /// Whether the destination carries a default ACL, so every node created beneath it may
-    /// carry ACLs it inherited rather than ones the image records.
-    inherits_acls: bool,
+    /// The window file contents are copied through, kept from one file to the next and grown
+    /// to the largest any has needed, so an allocation is made for the tree's largest file
+    /// rather than for each of its files.
+    window: Vec<u8>,
 }
 
 impl Extraction<'_> {
@@ -528,28 +539,22 @@ impl Extraction<'_> {
         self.note_synthesis(&attrs, &entry.path);
         self.note_flags(tree, &entry.node, &entry.path)?;
 
-        // A regular file is the one kind that leaves a handle behind, since writing it is
-        // what opened one; its attributes and metadata go through that rather than through
-        // its name. Nothing else can be opened without either following it or having an
-        // effect of its own.
-        let handle = match entry.kind {
+        // Each kind leaves behind the handle its attributes and metadata go through, but for a
+        // directory, whose own is on the stack until its children are written. Nothing is left
+        // behind for an entry the destination refused.
+        let made = match entry.kind {
             NodeKind::Directory => {
                 if !self.make_directory(name, &entry.path, &attrs)? {
                     self.left_out = Some(entry.path.clone());
                     return Ok(());
                 }
-                None
+                Some(Made::Directory)
             }
-            NodeKind::File { size } => match self.write_file(tree, name, &entry, size)? {
-                Some(fd) => Some(fd),
-                None => return Ok(()),
-            },
+            NodeKind::File { size } => self.write_file(tree, name, &entry, size)?.map(Made::File),
             NodeKind::Symlink => {
                 let target = tree.link_target(&entry.node)?;
-                if !self.make_symlink(&target, name, &entry.path)? {
-                    return Ok(());
-                }
-                None
+                self.make_symlink(&target, name, &entry.path)?
+                    .map(Made::Symlink)
             }
             NodeKind::CharDevice { major, minor } | NodeKind::BlockDevice { major, minor } => {
                 let file_type = if matches!(entry.kind, NodeKind::CharDevice { .. }) {
@@ -557,32 +562,22 @@ impl Extraction<'_> {
                 } else {
                     FileType::BlockDevice
                 };
-                if !self.make_node(
-                    file_type,
-                    rustix::fs::makedev(major, minor),
-                    name,
-                    &entry.path,
-                    &attrs,
-                )? {
-                    return Ok(());
-                }
-                None
+                let dev = rustix::fs::makedev(major, minor);
+                self.make_node(file_type, dev, name, &entry.path)?
+                    .map(Made::Node)
             }
-            NodeKind::Fifo => {
-                if !self.make_node(FileType::Fifo, 0, name, &entry.path, &attrs)? {
-                    return Ok(());
-                }
-                None
-            }
+            NodeKind::Fifo => self
+                .make_node(FileType::Fifo, 0, name, &entry.path)?
+                .map(Made::Node),
             // Matched exhaustively on purpose: a `NodeKind` a later family adds is a
             // compile error here, which forces a decision about how to write it rather
             // than letting it fall into a wildcard that creates something else.
-            NodeKind::Socket => {
-                if !self.make_node(FileType::Socket, 0, name, &entry.path, &attrs)? {
-                    return Ok(());
-                }
-                None
-            }
+            NodeKind::Socket => self
+                .make_node(FileType::Socket, 0, name, &entry.path)?
+                .map(Made::Node),
+        };
+        let Some(made) = made else {
+            return Ok(());
         };
 
         // Now that the name exists, it is the one a later name for this node links from.
@@ -595,18 +590,12 @@ impl Extraction<'_> {
 
         // A directory's own metadata waits until its children are written; everything else
         // is finished the moment it exists.
-        match (entry.kind, &handle) {
-            (NodeKind::Directory, _) => {}
-            (_, Some(fd)) => {
-                self.finish_fd(fd, &attrs.meta, &attrs.xattrs, &entry.path, false)?;
-            }
-            (_, None) => self.finish_name(
-                name,
-                &attrs.meta,
-                &attrs.xattrs,
-                &entry.path,
-                matches!(entry.kind, NodeKind::Symlink),
-            )?,
+        let Attributes { meta, xattrs, .. } = &attrs;
+        match made {
+            Made::Directory => {}
+            Made::File(fd) => self.finish_fd(&fd, meta, xattrs, &entry.path, false)?,
+            Made::Symlink(pin) => self.finish_pinned(&pin, meta, xattrs, &entry.path, true)?,
+            Made::Node(pin) => self.finish_pinned(&pin, meta, xattrs, &entry.path, false)?,
         }
         self.report.written += 1;
         Ok(())
@@ -645,6 +634,69 @@ impl Extraction<'_> {
             .fidelity
             .record(Direction::Dropped, path, Property::BsdFlags);
         Ok(())
+    }
+
+    /// Make the destination the directory an extraction fills: closed to every other user, as
+    /// each directory beneath it is made, and without what it had that the image's root states
+    /// for itself.
+    ///
+    /// It is the one directory here this run did not make, so it can hold what a new one would
+    /// not. An access ACL is not what a mode replaces: its named entries stay behind the mode
+    /// that is set over them. A default ACL is inherited by everything created beneath it, and
+    /// by everything beneath that. And a `user` attribute the image does not record would be
+    /// one the next image built from the tree does. What the image's root records is set once
+    /// its children are written, with the rest of its metadata, so all of them come off here.
+    /// The namespaces left are the host's own: a security label is its policy for the
+    /// directory, whatever is written into it.
+    ///
+    /// Closed first. Taking an access ACL off leaves the owning group what the ACL's mask gave
+    /// the entries it named. The owner's permissions and the special bits stay as they are
+    /// until the mode the image records is set. A destination that refuses the mode, as one
+    /// whose modes are its mount's does, is left as it stands: closing it keeps others out of
+    /// what is written, and what this run changes it changes through handles whoever is there.
+    fn settle_root(&mut self) -> Result<(), HostError> {
+        let root = &self.sink.root;
+        let held = rustix::fs::fstat(root).map_err(|e| self.io(b"/", e.into()))?;
+        let mode = Mode::from_raw_mode(held.st_mode).difference(Mode::RWXG | Mode::RWXO);
+        match rustix::fs::fchmod(root, mode) {
+            Err(e) if !forbidden(e) && e != rustix::io::Errno::OPNOTSUPP => {
+                return Err(self.io(b"/", e.into()));
+            }
+            _ => {}
+        }
+        for name in list_xattrs(&Attrs::Open(root.as_fd()), &self.sink.root_path)? {
+            if !is_acl(&name) && !name.starts_with(b"user.") {
+                continue;
+            }
+            match rustix::fs::fremovexattr(root, &name[..]) {
+                Ok(()) | Err(rustix::io::Errno::NODATA) => {}
+                Err(e) => return Err(self.io(b"/", e.into())),
+            }
+        }
+        Ok(())
+    }
+
+    /// A handle to the node this run has just made under `name`, through which it is changed
+    /// from here on whatever the name comes to hold.
+    ///
+    /// The name is resolved once more to take the handle, and without following a link, so
+    /// what it finds is held to what was made: the kind of node, and the one name a new node
+    /// has. Anything else is a name another process replaced in between.
+    fn pin(&self, name: &[u8], made: FileType, path: &[u8]) -> Result<Pin, HostError> {
+        let fd = rustix::fs::openat(
+            self.dir(),
+            name,
+            OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| self.io(path, e.into()))?;
+        let stat = rustix::fs::fstat(&fd).map_err(|e| self.io(path, e.into()))?;
+        if FileType::from_raw_mode(stat.st_mode) != made || stat.st_nlink > 1 {
+            return Err(HostError::Replaced {
+                path: under_root(&self.sink.root_path, path),
+            });
+        }
+        Ok(Pin { fd, stat })
     }
 
     /// The handle the entry being written goes into.
@@ -755,7 +807,7 @@ impl Extraction<'_> {
             self.dir(),
             name,
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::from_bits_retain(0o600),
+            BUILDING_NODE,
         ) {
             Ok(fd) => fd,
             Err(e) => {
@@ -766,10 +818,13 @@ impl Extraction<'_> {
 
         let mut out = std::fs::File::from(fd);
         // The window is a ceiling, not the size: most entries in a root filesystem are a few
-        // hundred bytes, and a mebibyte allocated and zeroed for each of them is the cost of
-        // the tree rather than of the largest file in it.
+        // hundred bytes, and a mebibyte zeroed for a tree of them is the cost of the tree
+        // rather than of the largest file in it.
         let window = usize::try_from(size).unwrap_or(usize::MAX).min(BODY_WINDOW);
-        let mut buf = vec![0u8; window];
+        let mut buf = std::mem::take(&mut self.window);
+        if buf.len() < window {
+            buf.resize(window, 0);
+        }
         let mut offset = 0u64;
         // Bounded by the length the walk reported as well as by what the reads yield, so a
         // filesystem that keeps answering cannot write more than it said the file holds.
@@ -793,28 +848,33 @@ impl Extraction<'_> {
                 .map_err(|e| self.io(&entry.path, e))?;
             offset += filled as u64;
         }
+        self.window = buf;
         Ok(Some(OwnedFd::from(out)))
     }
 
-    /// Create a symbolic link holding exactly the target the image records. Reports whether
-    /// it was created, as [`make_directory`](Self::make_directory) does.
+    /// Create a symbolic link holding exactly the target the image records, and hold it — or
+    /// nothing, for a name the destination refuses, as for [`write_file`](Self::write_file).
     ///
     /// The target is written as it stands, absolute or `..`-relative or neither: reproducing
     /// the link is the whole point, and nothing here ever resolves one.
-    fn make_symlink(&mut self, target: &[u8], name: &[u8], path: &[u8]) -> Result<bool, HostError> {
+    fn make_symlink(
+        &mut self,
+        target: &[u8],
+        name: &[u8],
+        path: &[u8],
+    ) -> Result<Option<Pin>, HostError> {
         match rustix::fs::symlinkat(target, self.dir(), name) {
-            Ok(()) => Ok(true),
+            Ok(()) => self.pin(name, FileType::Symlink, path).map(Some),
             Err(e) => {
                 self.refused_name(e, path, NAME_OR_TARGET)?;
-                Ok(false)
+                Ok(None)
             }
         }
     }
 
-    /// Create a device node, FIFO, or socket. Reports whether it was created: a node this
-    /// process may not make is skipped rather than made under
-    /// [`DirectorySink::skip_privileged`], and a name the destination refuses under
-    /// [`DirectorySink::skip_unsupported`].
+    /// Create a device node, FIFO, or socket, and hold it — or nothing: a node this process
+    /// may not make is skipped rather than made under [`DirectorySink::skip_privileged`], and
+    /// a name the destination refuses under [`DirectorySink::skip_unsupported`].
     ///
     /// A device node is the one of the three that ordinarily needs a privilege, but all
     /// three answer a refusal the same way — a caller that asked for what it could have gets
@@ -825,13 +885,16 @@ impl Extraction<'_> {
         dev: rustix::fs::Dev,
         name: &[u8],
         path: &[u8],
-        attrs: &Attributes,
-    ) -> Result<bool, HostError> {
-        match rustix::fs::mknodat(self.dir(), name, file_type, mode_of(&attrs.meta), dev) {
-            Ok(()) if matches!(file_type, FileType::CharacterDevice | FileType::BlockDevice) => {
-                self.held_device(name, path, dev)
+    ) -> Result<Option<Pin>, HostError> {
+        match rustix::fs::mknodat(self.dir(), name, file_type, BUILDING_NODE, dev) {
+            Ok(()) => {
+                let pin = self.pin(name, file_type, path)?;
+                let device = matches!(file_type, FileType::CharacterDevice | FileType::BlockDevice);
+                if device && !self.held_device(&pin, name, path, dev)? {
+                    return Ok(None);
+                }
+                Ok(Some(pin))
             }
-            Ok(()) => Ok(true),
             Err(e) if forbidden(e) => {
                 if !self.sink.skip_privileged {
                     return Err(HostError::Unprivileged {
@@ -845,18 +908,17 @@ impl Extraction<'_> {
                     });
                 }
                 self.note_skipped(path);
-                Ok(false)
+                Ok(None)
             }
             Err(e) => {
                 self.refused_name(e, path, NAME)?;
-                Ok(false)
+                Ok(None)
             }
         }
     }
 
     /// Read back the number a device node was made with, and take the node out again where
-    /// the host made it as another device. Reports whether the node stays, as
-    /// [`make_node`](Self::make_node) does.
+    /// the host made it as another device. Reports whether the node stays.
     ///
     /// A device number is the image's, and another operating system's can be wider than this
     /// host holds: a node made from it is then a node for whatever device the host's own
@@ -866,13 +928,12 @@ impl Extraction<'_> {
     /// is an error naming the entry.
     fn held_device(
         &mut self,
+        pin: &Pin,
         name: &[u8],
         path: &[u8],
         dev: rustix::fs::Dev,
     ) -> Result<bool, HostError> {
-        let made = rustix::fs::statat(self.dir(), name, AtFlags::SYMLINK_NOFOLLOW)
-            .map_err(|e| self.io(path, e.into()))?
-            .st_rdev;
+        let made = pin.stat.st_rdev;
         let wanted = (rustix::fs::major(dev), rustix::fs::minor(dev));
         if (rustix::fs::major(made), rustix::fs::minor(made)) == wanted {
             return Ok(true);
@@ -893,9 +954,9 @@ impl Extraction<'_> {
     }
 
     /// Create another name for a file already written, from the path that first named it.
-    /// Reports whether it was created, as [`make_node`](Self::make_node) does: a link this
-    /// host refuses is skipped rather than made under [`DirectorySink::skip_privileged`], and
-    /// a name the destination refuses under [`DirectorySink::skip_unsupported`].
+    /// Reports whether it was created: a link this host refuses is skipped rather than made
+    /// under [`DirectorySink::skip_privileged`], and a name the destination refuses under
+    /// [`DirectorySink::skip_unsupported`].
     ///
     /// The first name's directory is re-opened one component at a time from the destination,
     /// since the walk has usually left it behind by the time a second name for it appears.
@@ -998,52 +1059,56 @@ impl Extraction<'_> {
     ) -> Result<(), HostError> {
         let owned = self.chown_fd(fd, meta, path)?;
         let (acls, others) = split_acls(xattrs);
-        self.drop_inherited_acls_on_fd(fd, &acls, directory, path)?;
-        self.set_xattrs_on_fd(fd, &others, path)?;
+        let holder = if directory {
+            Holder::Directory
+        } else {
+            Holder::File
+        };
+        self.set_xattrs_on_fd(fd, &others, path, holder)?;
         let mode = self.applied_mode(meta, owned, directory, path);
         rustix::fs::fchmod(fd, mode).map_err(|e| self.io(path, e.into()))?;
-        self.set_xattrs_on_fd(fd, &acls, path)?;
+        self.set_xattrs_on_fd(fd, &acls, path, holder)?;
         rustix::fs::futimens(fd, &times_of(meta)).map_err(|e| self.io(path, e.into()))?;
         let held = rustix::fs::fstat(fd).map_err(|e| self.io(path, e.into()))?;
         self.took_times(meta, held_times(&held), path)
     }
 
-    /// The same for a name in the current directory, which is what everything that cannot be
-    /// opened takes: a symbolic link, a device node, a FIFO, a socket.
+    /// The same for what cannot be opened: a symbolic link, a device node, a FIFO, a socket.
+    /// Every change is made through the handle that holds it, so none follows a link and none
+    /// reaches a node that has taken its name since.
     ///
     /// A symbolic link has no mode of its own, and its times and owner are set on the link
     /// rather than on what it points at.
-    fn finish_name(
+    fn finish_pinned(
         &mut self,
-        name: &[u8],
+        pin: &Pin,
         meta: &Metadata,
         xattrs: &[Xattr],
         path: &[u8],
         symlink: bool,
     ) -> Result<(), HostError> {
-        // Every call that takes one is told not to follow a symbolic link, whatever the node
-        // is: the name is one this run created a moment ago, and a name swapped for a link
-        // in between is then changed itself rather than what it points at.
-        let flags = AtFlags::SYMLINK_NOFOLLOW;
-        let owned = self.chown_at(name, meta, path, flags)?;
+        let owned = self.chown_pinned(pin, meta, path)?;
         let (acls, others) = split_acls(xattrs);
+        self.set_xattrs_on_pin(pin, &others, path)?;
         if !symlink {
-            self.drop_inherited_acls_by_name(name, &acls, path)?;
-        }
-        self.set_xattrs_by_name(name, &others, path)?;
-        if !symlink {
-            // No `SYMLINK_NOFOLLOW` here: Linux has no `fchmodat` that takes it — the call
-            // fails outright — and the name being changed is one this run created a moment
-            // ago, which is not a symbolic link.
+            // The node's own name in `/proc`, since no call sets the mode of what an `O_PATH`
+            // handle holds before Linux 6.6. It resolves to the node the handle refers to,
+            // which is not a symbolic link, so there is nothing for it to follow.
             let mode = self.applied_mode(meta, owned, false, path);
-            rustix::fs::chmodat(self.dir(), name, mode, AtFlags::empty())
+            rustix::fs::chmodat(rustix::fs::CWD, fd_path(&pin.fd), mode, AtFlags::empty())
                 .map_err(|e| self.io(path, e.into()))?;
         }
-        self.set_xattrs_by_name(name, &acls, path)?;
-        rustix::fs::utimensat(self.dir(), name, &times_of(meta), flags)
-            .map_err(|e| self.io(path, e.into()))?;
-        let held =
-            rustix::fs::statat(self.dir(), name, flags).map_err(|e| self.io(path, e.into()))?;
+        self.set_xattrs_on_pin(pin, &acls, path)?;
+        let times = times_of(meta);
+        match rustix::fs::utimensat(&pin.fd, c"", &times, AtFlags::EMPTY_PATH) {
+            // Linux takes the handle alone from 5.8.
+            Err(rustix::io::Errno::INVAL) => {
+                rustix::fs::utimensat(rustix::fs::CWD, fd_path(&pin.fd), &times, AtFlags::empty())
+            }
+            answer => answer,
+        }
+        .map_err(|e| self.io(path, e.into()))?;
+        let held = rustix::fs::fstat(&pin.fd).map_err(|e| self.io(path, e.into()))?;
         self.took_times(meta, held_times(&held), path)
     }
 
@@ -1094,16 +1159,12 @@ impl Extraction<'_> {
         }
     }
 
-    /// Set a name's recorded owner, honouring the skip policy. Answers whether it was set.
-    fn chown_at(
-        &mut self,
-        name: &[u8],
-        meta: &Metadata,
-        path: &[u8],
-        flags: AtFlags,
-    ) -> Result<bool, HostError> {
+    /// Set the recorded owner of what cannot be opened, honouring the skip policy. Answers
+    /// whether it was set.
+    fn chown_pinned(&mut self, pin: &Pin, meta: &Metadata, path: &[u8]) -> Result<bool, HostError> {
         let (uid, gid) = owner_of(meta, path)?;
-        let result = rustix::fs::chownat(self.dir(), name, Some(uid), Some(gid), flags);
+        let flags = AtFlags::EMPTY_PATH;
+        let result = rustix::fs::chownat(&pin.fd, c"", Some(uid), Some(gid), flags);
         self.took_ownership(result, path)
     }
 
@@ -1135,57 +1196,6 @@ impl Extraction<'_> {
         mode.difference(set_id)
     }
 
-    /// Remove the ACLs a node inherited from the destination where the image records none of
-    /// its own, so the node holds what the image says rather than what its parent passed on:
-    /// the access ACL, and on a directory the default ACL. `acls` is what the image records.
-    fn drop_inherited_acls_on_fd(
-        &mut self,
-        fd: &OwnedFd,
-        acls: &[&Xattr],
-        directory: bool,
-        path: &[u8],
-    ) -> Result<(), HostError> {
-        if !self.inherits_acls {
-            return Ok(());
-        }
-        for name in inherited(acls, directory) {
-            let result = rustix::fs::fremovexattr(fd, name);
-            self.took_removal(result, path)?;
-        }
-        Ok(())
-    }
-
-    /// The same for a node that cannot be opened: a device node, a FIFO, or a socket.
-    fn drop_inherited_acls_by_name(
-        &mut self,
-        name: &[u8],
-        acls: &[&Xattr],
-        path: &[u8],
-    ) -> Result<(), HostError> {
-        if !self.inherits_acls {
-            return Ok(());
-        }
-        let at_dir = fd_path(self.dir(), name);
-        for acl in inherited(acls, false) {
-            let result = rustix::fs::lremovexattr(&at_dir, acl);
-            self.took_removal(result, path)?;
-        }
-        Ok(())
-    }
-
-    /// Judge one removal of an inherited ACL: one that is not there, and a destination that
-    /// holds none, leave nothing to remove.
-    fn took_removal(
-        &mut self,
-        result: rustix::io::Result<()>,
-        path: &[u8],
-    ) -> Result<(), HostError> {
-        match result {
-            Ok(()) | Err(rustix::io::Errno::NODATA | rustix::io::Errno::OPNOTSUPP) => Ok(()),
-            Err(e) => Err(self.io(path, e.into())),
-        }
-    }
-
     /// Judge one ownership call: a refusal is the whole extraction's failure, or a recorded
     /// omission under [`DirectorySink::skip_privileged`]. Answers whether the owner was set.
     fn took_ownership(
@@ -1213,36 +1223,30 @@ impl Extraction<'_> {
         Ok(false)
     }
 
-    /// Set the extended attributes of a name in the current directory.
+    /// Set the extended attributes of what cannot be opened.
     ///
-    /// This is the path for everything that cannot be opened — a symbolic link most of all,
-    /// which cannot be opened without following it. `lsetxattr` does not follow the final
-    /// component, so the attributes land on the entry itself rather than on what it may
-    /// point at.
-    ///
-    /// It is the one call here that takes a path rather than a handle, because Linux has no
-    /// `setxattr` that takes a directory handle before 6.13. The path names the handle: the
-    /// kernel resolves `/proc/self/fd/<n>` to the directory that handle already refers to,
-    /// so nothing between the destination and this directory is walked a second time and the
-    /// only component resolved from a name is the entry itself.
-    fn set_xattrs_by_name(
+    /// It is the call here that takes a path rather than a handle: an `O_PATH` handle is not
+    /// one `fsetxattr` takes, and Linux has no `setxattr` that takes one before 6.13. The path
+    /// is the handle's own name in `/proc`, which the kernel resolves to the node the handle
+    /// refers to, a symbolic link itself rather than what it points at.
+    fn set_xattrs_on_pin(
         &mut self,
-        name: &[u8],
+        pin: &Pin,
         xattrs: &[&Xattr],
         path: &[u8],
     ) -> Result<(), HostError> {
         if xattrs.is_empty() {
             return Ok(());
         }
-        let at_dir = fd_path(self.dir(), name);
+        let node = fd_path(&pin.fd);
         for xattr in xattrs {
-            let result = rustix::fs::lsetxattr(
-                &at_dir,
+            let result = rustix::fs::setxattr(
+                &node,
                 &xattr.name[..],
                 &xattr.value,
                 rustix::fs::XattrFlags::empty(),
             );
-            self.took_xattr(result, path, &xattr.name, false)?;
+            self.took_xattr(result, path, &xattr.name, Holder::Other)?;
         }
         Ok(())
     }
@@ -1253,6 +1257,7 @@ impl Extraction<'_> {
         fd: &OwnedFd,
         xattrs: &[&Xattr],
         path: &[u8],
+        holder: Holder,
     ) -> Result<(), HostError> {
         for xattr in xattrs {
             let result = rustix::fs::fsetxattr(
@@ -1261,7 +1266,7 @@ impl Extraction<'_> {
                 &xattr.value,
                 rustix::fs::XattrFlags::empty(),
             );
-            self.took_xattr(result, path, &xattr.name, true)?;
+            self.took_xattr(result, path, &xattr.name, holder)?;
         }
         Ok(())
     }
@@ -1277,11 +1282,11 @@ impl Extraction<'_> {
     /// Two refusals arrive as the same errno and are not that. The kernel restricts a
     /// `user.*` attribute to a regular file or a directory, and a default POSIX ACL to a
     /// directory, by the *type* of what they are set on rather than by who is setting it —
-    /// so on a symbolic link or a device node they fail identically for root. Reported as a
-    /// missing privilege they would name a namespace the attribute is not in and prescribe a
-    /// privilege that would not help, so they are told apart here: `opened` is false exactly
-    /// for the kinds the rule applies to, since it is those that cannot be opened. They are
-    /// the destination's rule rather than the process's, and go with
+    /// so on a symbolic link or a device node, and for the ACL on a regular file, they fail
+    /// identically for root. Reported as a missing privilege they would name a namespace the
+    /// attribute is not in and prescribe a privilege that would not help, so they are told
+    /// apart here, by the attribute and by the kind of node `holder` is. They are the
+    /// destination's rule rather than the process's, and go with
     /// [`DirectorySink::skip_unsupported`].
     ///
     /// So does `EOPNOTSUPP`, the answer to a name in no namespace this host knows and to any
@@ -1294,14 +1299,12 @@ impl Extraction<'_> {
         result: rustix::io::Result<()>,
         path: &[u8],
         name: &[u8],
-        opened: bool,
+        holder: Holder,
     ) -> Result<(), HostError> {
         let why = match result {
             Ok(()) => return Ok(()),
             Err(e) if forbidden(e) => {
-                let by_kind = !opened
-                    && (name.starts_with(b"user.") || name == crate::acl::Acl::DEFAULT_NAME);
-                if !by_kind {
+                if !holder.refuses(name) {
                     if !self.sink.skip_privileged {
                         return Err(HostError::Unprivileged {
                             path: path.to_vec(),
@@ -1390,6 +1393,48 @@ impl Extraction<'_> {
         HostError::Io {
             path: under_root(&self.sink.root_path, path),
             source,
+        }
+    }
+}
+
+/// What one entry left behind to set its metadata through.
+enum Made {
+    /// Nothing: the directory's handle is on the stack, and its metadata waits for its
+    /// children.
+    Directory,
+    /// A regular file, through the handle that wrote it.
+    File(OwnedFd),
+    /// A symbolic link.
+    Symlink(Pin),
+    /// A device node, a FIFO, or a socket.
+    Node(Pin),
+}
+
+/// A node that cannot be opened, held by an `O_PATH` handle, and what it was found to be.
+struct Pin {
+    fd: OwnedFd,
+    stat: rustix::fs::Stat,
+}
+
+/// The kinds of node the kernel's rules about attributes tell apart.
+#[derive(Clone, Copy)]
+enum Holder {
+    Directory,
+    /// A regular file.
+    File,
+    /// A symbolic link, a device node, a FIFO or a socket.
+    Other,
+}
+
+impl Holder {
+    /// Whether no node of this kind holds the attribute `name`, whoever sets it: a default
+    /// POSIX ACL on anything but a directory, and a `user.*` attribute on anything but a
+    /// directory or a regular file.
+    fn refuses(self, name: &[u8]) -> bool {
+        match self {
+            Holder::Directory => false,
+            Holder::File => name == crate::acl::Acl::DEFAULT_NAME,
+            Holder::Other => name == crate::acl::Acl::DEFAULT_NAME || name.starts_with(b"user."),
         }
     }
 }
@@ -1483,20 +1528,12 @@ fn under_root(root: &Path, path: &[u8]) -> PathBuf {
 /// so an ACL set before the mode would not be the one the image records. And
 /// `security.capability` is set after the owner, since a change of owner clears it.
 fn split_acls(xattrs: &[Xattr]) -> (Vec<&Xattr>, Vec<&Xattr>) {
-    xattrs.iter().partition(|x| {
-        x.name == crate::acl::Acl::ACCESS_NAME || x.name == crate::acl::Acl::DEFAULT_NAME
-    })
+    xattrs.iter().partition(|x| is_acl(&x.name))
 }
 
-/// The ACL names a node may have inherited that `recorded`, the ACLs the image records for
-/// it, does not hold: the access ACL, and on a directory the default ACL.
-fn inherited<'a>(recorded: &[&Xattr], directory: bool) -> Vec<&'a [u8]> {
-    let mut names: Vec<&'a [u8]> = vec![crate::acl::Acl::ACCESS_NAME];
-    if directory {
-        names.push(crate::acl::Acl::DEFAULT_NAME);
-    }
-    names.retain(|name| !recorded.iter().any(|x| x.name == *name));
-    names
+/// Whether the attribute `name` is a POSIX ACL, as this host spells one.
+fn is_acl(name: &[u8]) -> bool {
+    name == crate::acl::Acl::ACCESS_NAME || name == crate::acl::Acl::DEFAULT_NAME
 }
 
 /// The permission and set-user/group/sticky bits of a recorded mode.
@@ -1584,7 +1621,7 @@ mod tests {
             open: Vec::new(),
             held: Vec::new(),
             left_out: None,
-            inherits_acls: false,
+            window: Vec::new(),
         }
     }
 
@@ -1613,6 +1650,120 @@ mod tests {
         }
     }
 
+    /// The destination's own directory on a run's stack, where a walk begins.
+    fn open_root(run: &mut Extraction<'_>) {
+        let fd = rustix::fs::openat(
+            &run.sink.root,
+            c".",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .expect("the destination");
+        run.open.push(OpenDir {
+            path: Vec::new(),
+            fd,
+            meta: Metadata::new(0o755, Timestamp::from_secs(0)),
+            xattrs: Vec::new(),
+        });
+    }
+
+    #[test]
+    fn a_node_whose_name_another_process_took_is_refused_or_changed_where_it_is() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        // What a process that can write into the destination does to a run: it takes the name
+        // of a node the run has just made, for something the run's privileges reach and its own
+        // do not. Taken before the run holds the node, the name is refused; taken after, it is
+        // the node that changes and not what holds its name.
+        let host = tempfile::tempdir().expect("temp dir");
+        let out = host.path().join("out");
+        std::fs::create_dir(&out).expect("the destination");
+        let sink = DirectorySink::new(&out).expect("an empty destination");
+        let mut run = extraction(&sink);
+        open_root(&mut run);
+
+        let victim = host.path().join("victim");
+        std::fs::write(&victim, b"").expect("a file outside the destination");
+        std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        let before = std::fs::metadata(&victim).expect("its metadata");
+        let fifo = |run: &Extraction<'_>, name: &str| {
+            rustix::fs::mknodat(run.dir(), name, FileType::Fifo, BUILDING_NODE, 0).expect("a FIFO");
+        };
+
+        // Before: a symbolic link, another kind of node, and another name for a FIFO of
+        // somebody else's.
+        fifo(&run, "elsewhere");
+        for swap in ["link", "file", "second"] {
+            fifo(&run, "node");
+            std::fs::remove_file(out.join("node")).expect("take the name");
+            match swap {
+                "link" => std::os::unix::fs::symlink(&victim, out.join("node")),
+                "file" => std::fs::write(out.join("node"), b""),
+                _ => std::fs::hard_link(out.join("elsewhere"), out.join("node")),
+            }
+            .expect("put something else there");
+            assert!(
+                matches!(
+                    run.pin(b"node", FileType::Fifo, b"/node"),
+                    Err(HostError::Replaced { path }) if path == out.join("node")
+                ),
+                "{swap}"
+            );
+            std::fs::remove_file(out.join("node")).expect("clear the name");
+        }
+
+        // After.
+        fifo(&run, "node");
+        let pin = run
+            .pin(b"node", FileType::Fifo, b"/node")
+            .expect("the node just made");
+        std::fs::rename(out.join("node"), out.join("moved")).expect("move the node");
+        std::os::unix::fs::symlink(&victim, out.join("node")).expect("take its name");
+        let id = |path: &Path| {
+            let held = std::fs::symlink_metadata(path).expect("metadata");
+            (held.uid(), held.gid())
+        };
+        let (uid, gid) = id(&out.join("moved"));
+        let meta = Metadata::new(0o4640, Timestamp::from_secs(1_600_000_000)).owned_by(uid, gid);
+        run.finish_pinned(&pin, &meta, &[], b"/node", false)
+            .expect("the node, under the name it moved to");
+        let moved = std::fs::symlink_metadata(out.join("moved")).expect("the node");
+        assert_eq!(moved.mode() & 0o7777, 0o4640);
+        assert_eq!(moved.mtime(), 1_600_000_000);
+        let after = std::fs::metadata(&victim).expect("its metadata");
+        assert_eq!(
+            (
+                after.mode(),
+                after.mtime(),
+                after.mtime_nsec(),
+                after.ctime_nsec()
+            ),
+            (
+                before.mode(),
+                before.mtime(),
+                before.mtime_nsec(),
+                before.ctime_nsec()
+            ),
+            "what the name leads to is as it was"
+        );
+
+        // And a symbolic link, whose own times are set and not those of what it names.
+        rustix::fs::symlinkat(victim.as_path(), run.dir(), "link").expect("a link");
+        let pin = run
+            .pin(b"link", FileType::Symlink, b"/link")
+            .expect("the link just made");
+        let meta = Metadata::new(0o777, Timestamp::from_secs(1_500_000_000)).owned_by(uid, gid);
+        run.finish_pinned(&pin, &meta, &[], b"/link", true)
+            .expect("the link itself");
+        let link = std::fs::symlink_metadata(out.join("link")).expect("the link");
+        assert_eq!(link.mtime(), 1_500_000_000);
+        let after = std::fs::metadata(&victim).expect("its metadata");
+        assert_eq!(
+            (after.mtime(), after.ctime_nsec()),
+            (before.mtime(), before.ctime_nsec())
+        );
+    }
+
     #[test]
     fn a_node_the_host_made_as_another_device_is_taken_out_again() {
         // Making a device node takes a privilege, so this asks the read-back of a node any
@@ -1624,18 +1775,7 @@ mod tests {
             let sink = DirectorySink::new(host.path()).expect("an empty destination");
             let sink = if skip { sink.skip_unsupported() } else { sink };
             let mut run = extraction(&sink);
-            run.open.push(OpenDir {
-                path: Vec::new(),
-                fd: rustix::fs::openat(
-                    &sink.root,
-                    c".",
-                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-                    Mode::empty(),
-                )
-                .expect("the destination"),
-                meta: Metadata::new(0o755, Timestamp::from_secs(0)),
-                xattrs: Vec::new(),
-            });
+            open_root(&mut run);
             rustix::fs::mknodat(
                 run.dir(),
                 "node",
@@ -1644,7 +1784,10 @@ mod tests {
                 0,
             )
             .expect("a FIFO");
-            let held = run.held_device(b"node", b"/node", wanted);
+            let pin = run
+                .pin(b"node", FileType::Fifo, b"/node")
+                .expect("the node just made");
+            let held = run.held_device(&pin, b"node", b"/node", wanted);
             if skip {
                 assert!(!held.expect("left out on request"));
                 assert_eq!(run.report.skipped, vec![b"/node".to_vec()]);
@@ -1727,7 +1870,7 @@ mod tests {
             let mut run = extraction(&sink);
             assert!(
                 matches!(
-                    run.took_xattr(Err(errno), b"/f", b"user.big", true),
+                    run.took_xattr(Err(errno), b"/f", b"user.big", Holder::File),
                     Err(HostError::UnsupportedAttribute { .. })
                 ),
                 "{errno:?} is refused by name"
@@ -1736,7 +1879,7 @@ mod tests {
                 .expect("an empty destination")
                 .skip_unsupported();
             let mut run = extraction(&sink);
-            run.took_xattr(Err(errno), b"/f", b"user.big", true)
+            run.took_xattr(Err(errno), b"/f", b"user.big", Holder::File)
                 .expect("left out on request");
             assert_eq!(run.report.dropped_xattrs, vec![b"user.big".to_vec()]);
         }
@@ -1746,9 +1889,101 @@ mod tests {
             .skip_unsupported();
         let mut run = extraction(&sink);
         assert!(matches!(
-            run.took_xattr(Err(Errno::IO), b"/f", b"user.big", true),
+            run.took_xattr(Err(Errno::IO), b"/f", b"user.big", Holder::File),
             Err(HostError::Io { .. })
         ));
+    }
+
+    #[test]
+    fn a_default_acl_on_a_file_is_the_destinations_refusal_rather_than_a_privilege() {
+        // Set for real, on a file and a FIFO this process owns: the kernel answers with the
+        // errno a missing privilege uses, for root as for anybody, since the list is one only
+        // a directory holds.
+        let host = tempfile::tempdir().expect("temp dir");
+        let root = host.path().join("out");
+        std::fs::create_dir(&root).expect("a destination");
+        let entry = |who, perm| crate::acl::AclEntry { who, perm };
+        let list = Xattr {
+            name: crate::acl::Acl::DEFAULT_NAME.to_vec(),
+            value: crate::acl::Acl::new(vec![
+                entry(crate::acl::AclQualifier::UserObj, 7),
+                entry(crate::acl::AclQualifier::GroupObj, 5),
+                entry(crate::acl::AclQualifier::Other, 5),
+            ])
+            .expect("a list")
+            .encode(),
+        };
+        let directory = OwnedFd::from(std::fs::File::open(&root).expect("the directory"));
+        if rustix::fs::fsetxattr(
+            &directory,
+            crate::acl::Acl::DEFAULT_NAME,
+            &list.value,
+            rustix::fs::XattrFlags::empty(),
+        )
+        .is_err()
+        {
+            eprintln!("SKIPPED: {} holds no ACLs", root.display());
+            return;
+        }
+        rustix::fs::fremovexattr(&directory, crate::acl::Acl::DEFAULT_NAME).expect("removed");
+        let file = OwnedFd::from(std::fs::File::create(host.path().join("file")).expect("a file"));
+
+        // As a run takes it, and leaving out either kind of refusal but not the other.
+        let sink = || DirectorySink::new(&root).expect("an empty destination");
+        for strict in [sink(), sink().skip_privileged()] {
+            let mut run = extraction(&strict);
+            assert!(matches!(
+                run.set_xattrs_on_fd(&file, &[&list], b"/file", Holder::File),
+                Err(HostError::UnsupportedAttribute { ref name, .. }) if *name == list.name
+            ));
+            assert!(run.report.dropped_xattrs.is_empty());
+        }
+        let lenient = sink().skip_unsupported();
+        let mut run = extraction(&lenient);
+        run.set_xattrs_on_fd(&file, &[&list], b"/file", Holder::File)
+            .expect("left out on request");
+        assert_eq!(run.report.dropped_xattrs, vec![list.name.clone()]);
+        // On a directory it is an attribute like any other.
+        let strict = sink();
+        let mut run = extraction(&strict);
+        run.set_xattrs_on_fd(&directory, &[&list], b"/", Holder::Directory)
+            .expect("a directory holds it");
+        assert!(run.report.dropped_xattrs.is_empty());
+    }
+
+    #[test]
+    fn the_rules_that_go_by_the_kind_of_node_are_told_from_a_missing_privilege() {
+        use rustix::io::Errno;
+        let host = tempfile::tempdir().expect("temp dir");
+        let sink = DirectorySink::new(host.path()).expect("an empty destination");
+        let default = crate::acl::Acl::DEFAULT_NAME;
+        for (holder, name, by_kind) in [
+            (Holder::Directory, default, false),
+            (Holder::Directory, b"user.note", false),
+            (Holder::File, default, true),
+            (Holder::File, b"user.note", false),
+            (Holder::File, crate::acl::Acl::ACCESS_NAME, false),
+            (Holder::Other, default, true),
+            (Holder::Other, b"user.note", true),
+            (Holder::Other, b"security.capability", false),
+        ] {
+            for errno in [Errno::PERM, Errno::ACCESS] {
+                let mut run = extraction(&sink);
+                let refused = run.took_xattr(Err(errno), b"/f", name, holder);
+                let what = String::from_utf8_lossy(name);
+                if by_kind {
+                    assert!(
+                        matches!(refused, Err(HostError::UnsupportedAttribute { .. })),
+                        "{what}: {refused:?}"
+                    );
+                } else {
+                    assert!(
+                        matches!(refused, Err(HostError::Unprivileged { .. })),
+                        "{what}: {refused:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

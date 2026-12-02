@@ -584,24 +584,30 @@ impl<R: Read + Seek> Reader<R> {
         Ok(want)
     }
 
-    /// Every byte of a regular file, gathered into memory.
+    /// Every byte of a regular file or a symbolic link's target, gathered into memory, and
+    /// nothing for a node of any other kind.
     ///
     /// Held to [`Limits::max_file_bytes`](crate::Limits::max_file_bytes), which defaults to no
     /// cap: a file's declared length is a number an image supplies, and a hole reads back as
     /// zeros, so an inode claiming a terabyte and mapping nothing costs a terabyte of them.
-    /// Behind the caller's cap sits the machine's — a buffer no allocation can represent is
-    /// refused with the same error, never attempted.
+    /// Behind the caller's cap sits the machine's: a buffer no allocation can represent is
+    /// refused with the same error, and one the allocator has no room for is an I/O failure
+    /// of kind [`OutOfMemory`](std::io::ErrorKind::OutOfMemory).
     ///
     /// # Errors
     ///
-    /// [`ReadError::FileTooLarge`] where the file is longer than that cap, and whatever
-    /// [`read_into`](Self::read_into) refuses.
+    /// [`ReadError::FileTooLarge`] where the file is longer than that cap, [`ReadError::Io`]
+    /// where there is no memory for it, and whatever [`read_into`](Self::read_into) refuses.
     pub fn read_data(&mut self, node: &Node) -> Result<Vec<u8>, ReadError> {
+        // Asked before the size is, since no other kind of node's size is the length of
+        // anything a read yields.
+        if !node.is_file() && !node.is_symlink() {
+            return Ok(Vec::new());
+        }
         let size = node.item.size;
         // The declared size is a number the image supplies. The caller's cap defaults to
         // trusting it, but a buffer is addressed in `isize`, so a size past that bound has no
-        // allocation to trust it into — asking would abort rather than fail, and every other
-        // value an image oversupplies is a refusal.
+        // allocation to trust it into.
         let cap = self.limits().max_file_bytes.min(isize::MAX as u64);
         if size > cap {
             return Err(ReadError::FileTooLarge {
@@ -611,7 +617,7 @@ impl<R: Read + Seek> Reader<R> {
                 cap,
             });
         }
-        let mut out = vec![0u8; size as usize];
+        let mut out = crate::io::file_buffer(size)?;
         let mut at = 0usize;
         while at < out.len() {
             let placed = self.read_into(node, at as u64, &mut out[at..])?;
@@ -664,17 +670,26 @@ impl<R: Read + Seek> Reader<R> {
     ///
     /// A link's target is its contents, and btrfs stores it as an inline extent — so this is a
     /// whole-file read with the length the inode declares, and nothing here resolves what comes
-    /// back.
+    /// back. A target longer than any path is refused rather than read: a link's length has a
+    /// ceiling a file's does not, so a crafted one is never an allocation.
     ///
     /// # Errors
     ///
-    /// [`ReadError::NotASymlink`] where the node is not one, and whatever reading its bytes
-    /// refuses.
+    /// [`ReadError::NotASymlink`] where the node is not one, [`ReadError::FileTooLarge`] where
+    /// its target is longer than `PATH_MAX`, and whatever reading its bytes refuses.
     pub fn link_target(&mut self, node: &Node) -> Result<Vec<u8>, ReadError> {
         if !node.is_symlink() {
             return Err(ReadError::NotASymlink {
                 tree: node.tree,
                 inode: node.inode,
+            });
+        }
+        if node.item.size > MAX_PATH as u64 {
+            return Err(ReadError::FileTooLarge {
+                tree: node.tree,
+                inode: node.inode,
+                size: node.item.size,
+                cap: MAX_PATH as u64,
             });
         }
         self.read_data(node)
@@ -851,6 +866,19 @@ impl<R: Read + Seek> Reader<R> {
                     .to_string(),
             );
         }
+        for (&logical, &owner) in self.volume.owned_by_another() {
+            scan.at(
+                Category::Tree,
+                Severity::Structural,
+                None,
+                Some(logical),
+                format!(
+                    "the block was reached through a tree that shares no block with another, and \
+                     records another as its owner: {}",
+                    tree_name(owner)
+                ),
+            );
+        }
         for (&logical, through) in self.volume.read_through() {
             scan.at(
                 Category::Tree,
@@ -1005,7 +1033,7 @@ impl<R: Read + Seek> Reader<R> {
             return Ok(());
         }
         let sector = u64::from(self.volume.superblock().sectorsize);
-        let csum_type = self.volume.superblock().csum_type;
+        let checksum = self.volume.checksum_type();
         let records = self.extent_records(node, 0, u64::MAX)?;
         for (at, item, _) in records {
             if item.kind.is_inline() || item.is_hole() || item.kind == ExtentKind::Prealloc {
@@ -1028,8 +1056,8 @@ impl<R: Read + Seek> Reader<R> {
                 let last = item
                     .offset
                     .checked_add(item.num_bytes)
+                    .and_then(|end| end.checked_next_multiple_of(sector))
                     .ok_or_else(bad)?
-                    .next_multiple_of(sector)
                     .min(item.disk_num_bytes.max(first));
                 (first, last - first)
             } else {
@@ -1044,7 +1072,7 @@ impl<R: Read + Seek> Reader<R> {
                 let recorded = self
                     .data_checksum(logical)?
                     .ok_or(ReadError::MissingDataChecksum { logical })?;
-                if csum_type.field(&buf[..take]) != Some(recorded) {
+                if checksum.field(&buf[..take]) != recorded {
                     return Err(ReadError::DataChecksum { logical });
                 }
                 logical += take as u64;
@@ -1069,9 +1097,7 @@ impl<R: Read + Seek> Reader<R> {
         logical: u64,
     ) -> Result<Option<[u8; super::ondisk::CSUM_FIELD_LEN]>, ReadError> {
         let sector = u64::from(self.volume.superblock().sectorsize);
-        let Some(digest) = self.volume.superblock().csum_type.digest_len() else {
-            return Ok(None);
-        };
+        let digest = self.volume.checksum_type().digest_len();
         let root = self.tree_root_of(objectid::CSUM_TREE)?;
         let wanted = DiskKey::new(objectid::EXTENT_CSUM, ItemType::EXTENT_CSUM, logical);
         let Some(found) = self.volume.tree(root).find_at_or_before(wanted)? else {
@@ -3008,6 +3034,36 @@ mod tests {
     }
 
     #[test]
+    fn a_share_of_an_extent_ending_where_no_sector_can_is_refused_rather_than_rounded() {
+        // The record's end is inside the address space and the sector holding it is not, so
+        // rounding it up has no answer. A share rounded past the space is a run of bytes at
+        // wherever the arithmetic came back round to.
+        for (offset, num_bytes) in [
+            (u64::MAX - 100, 50),
+            (u64::MAX - 100, 100),
+            (u64::MAX - 4094, 1),
+            // Past the space before it is rounded.
+            (u64::MAX - 100, 101),
+        ] {
+            let forge = a_filesystem_holding(a_file(
+                b"far",
+                MODE_REG | 0o644,
+                4096,
+                addressed_extent(ExtentKind::Regular, DATA_AT, 4096, offset, num_bytes),
+            ));
+            let mut reader = open(&forge);
+            let node = reader.lookup(b"/far").expect("the file");
+            assert!(
+                matches!(
+                    reader.verify_data(&node),
+                    Err(ReadError::BadExtent { inode: 257, .. })
+                ),
+                "{num_bytes} from {offset}"
+            );
+        }
+    }
+
+    #[test]
     fn a_record_over_part_of_an_extent_is_held_to_its_own_sectors() {
         // A write into part of a preallocated extent leaves a regular record over the written
         // sector, which carries a checksum, and a preallocated one over the rest, which does
@@ -3295,6 +3351,60 @@ mod tests {
     }
 
     #[test]
+    fn a_whole_read_allocates_nothing_for_a_size_that_is_not_a_files() {
+        // Under the default limits, which have no cap, so what is asked is what the kind of
+        // node decides and not what a caller refused.
+        let mut reader = open(&Forge::populated());
+        let mut root = reader.root().expect("the root");
+        root.item.size = u64::MAX;
+        assert_eq!(reader.read_data(&root).expect("no contents"), b"");
+
+        // A file's size is trusted as far as the allocator goes, and an answer that it has no
+        // room is a failure of the read rather than of the process.
+        let mut file = reader.lookup(b"/hello.txt").expect("the file");
+        file.item.size = 1 << 60;
+        assert!(matches!(
+            reader.read_data(&file),
+            Err(ReadError::Io {
+                kind: std::io::ErrorKind::OutOfMemory,
+                ..
+            })
+        ));
+        // And one no buffer can be is the cap a buffer has.
+        file.item.size = u64::MAX;
+        assert!(matches!(
+            reader.read_data(&file),
+            Err(ReadError::FileTooLarge { cap, .. }) if cap == isize::MAX as u64
+        ));
+    }
+
+    #[test]
+    fn a_link_target_longer_than_any_path_is_refused_before_it_is_read() {
+        let mut reader = open(&Forge::populated());
+        let mut link = reader.lookup_no_follow(b"/link").expect("the link");
+        assert!(link.is_symlink());
+        for size in [MAX_PATH as u64 + 1, 1 << 60, u64::MAX] {
+            link.item.size = size;
+            assert!(
+                matches!(
+                    reader.link_target(&link),
+                    Err(ReadError::FileTooLarge { size: s, cap, .. })
+                        if s == size && cap == MAX_PATH as u64
+                ),
+                "{size}"
+            );
+        }
+        link.item.size = MAX_PATH as u64;
+        assert_eq!(
+            reader
+                .link_target(&link)
+                .expect("a target of any path's length")
+                .len(),
+            MAX_PATH
+        );
+    }
+
+    #[test]
     fn a_whole_file_read_is_held_to_the_cap_the_caller_set() {
         // A file's declared length is a number the image supplies and a hole reads back as
         // zeros, so a whole-file read of an inode claiming more than the image holds costs
@@ -3446,6 +3556,115 @@ mod tests {
             .collect();
         assert_eq!(copies.len(), 2, "the block is mirrored");
         (root, copies, volume.node_size() as usize)
+    }
+
+    #[test]
+    fn a_block_recording_another_tree_as_its_owner_is_held_to_by_policy_and_by_every_scan() {
+        use crate::btrfs::Volume;
+        use crate::btrfs::ondisk::{Header, checksum};
+        use crate::{OpenOptions, ReadPolicy};
+
+        let time = crate::Timestamp::from_secs(1_700_000_000);
+        let tree = crate::source::TreeBuilder::new().file(
+            "/f",
+            vec![7; 5000],
+            crate::source::Metadata::new(0o644, time),
+        );
+        let options = crate::btrfs::FormatOptions::new([0x11; 16], time);
+        let healthy = crate::btrfs::format(tree, 128 << 20, options)
+            .expect("a formattable tree")
+            .into_bytes();
+        let mut volume = Volume::open(std::io::Cursor::new(&healthy[..])).expect("healthy");
+        let node = volume.node_size() as usize;
+        let roots = volume.tree_roots().expect("the root tree");
+        // `bytes` with `owner` as the owner every copy of the block at the top of `root` records.
+        let owned_by = |bytes: &mut [u8], root: TreeRoot, owner: u64| {
+            let chunk = volume.chunk_map().chunk_at(root.bytenr).expect("mapped");
+            for &copy in &chunk.copies {
+                let at = (copy + (root.bytenr - chunk.logical)) as usize;
+                let block = &mut bytes[at..at + node];
+                let mut header = Header::read_from(block).expect("a header");
+                header.owner = owner;
+                header.write_to(block);
+                let digest = checksum(block);
+                block[..4].copy_from_slice(&digest.to_le_bytes());
+            }
+        };
+        fn open(
+            bytes: &[u8],
+            policy: ReadPolicy,
+        ) -> Result<Reader<std::io::Cursor<&[u8]>>, ReadError> {
+            Reader::open_with(
+                std::io::Cursor::new(bytes),
+                &OpenOptions::new().policy(policy),
+            )
+        }
+        let expected = open(&healthy, ReadPolicy::Strict)
+            .expect("healthy")
+            .walk()
+            .expect("a walk");
+        let found = |report: &ScanReport, logical: u64| {
+            report
+                .anomalies()
+                .iter()
+                .filter(|a| a.logical == Some(logical) && a.detail.contains("as its owner"))
+                .count()
+        };
+
+        let mut bytes = healthy.clone();
+        let mut held = 0;
+        for &root in &roots {
+            // Recording its own tree is how the block was written.
+            owned_by(&mut bytes, root, root.objectid);
+            assert!(bytes == healthy, "{}", tree_name(root.objectid));
+            // Any other tree's number will do, so long as it is not this one's.
+            let owner = if root.objectid == objectid::CSUM_TREE {
+                objectid::EXTENT_TREE
+            } else {
+                objectid::CSUM_TREE
+            };
+            owned_by(&mut bytes, root, owner);
+            let name = tree_name(root.objectid);
+            let strict = open(&bytes, ReadPolicy::Strict);
+            let mut lenient = open(&bytes, ReadPolicy::Lenient).expect("read and reported");
+            assert_eq!(lenient.walk().expect("a walk"), expected, "{name}");
+            let shared = [objectid::FS_TREE, objectid::DATA_RELOC_TREE];
+            if shared.contains(&root.objectid) {
+                // A subvolume's tree may hold a block its snapshot shares with it.
+                let mut strict = strict.expect("a subvolume's tree");
+                assert_eq!(strict.walk().expect("a walk"), expected, "{name}");
+                assert_eq!(found(&strict.scan(), root.bytenr), 0, "{name}");
+                assert_eq!(found(&lenient.scan(), root.bytenr), 0, "{name}");
+                owned_by(&mut bytes, root, root.objectid);
+                continue;
+            }
+            held += 1;
+            assert_eq!(found(&lenient.scan(), root.bytenr), 1, "{name}");
+            let refused = |e: &ReadError| {
+                matches!(e, ReadError::BadTreeBlock { logical, .. } if *logical == root.bytenr)
+                    && e.to_string().contains("as its owner")
+            };
+            // A tree the open reads refuses the open, and any other the walk of it.
+            match strict {
+                Err(e) => assert!(refused(&e), "{name}: {e}"),
+                Ok(mut reader) => {
+                    let walked = reader.volume.tree(root).count_items();
+                    assert!(walked.as_ref().is_err_and(refused), "{name}: {walked:?}");
+                    let report = reader.scan();
+                    assert!(
+                        report
+                            .anomalies()
+                            .iter()
+                            .any(|a| a.tree == Some(root.objectid)
+                                && a.detail.contains("as its owner")),
+                        "{name}: {:?}",
+                        report.anomalies()
+                    );
+                }
+            }
+            owned_by(&mut bytes, root, root.objectid);
+        }
+        assert_eq!(held, 8, "every tree of the format's own this image has");
     }
 
     #[test]

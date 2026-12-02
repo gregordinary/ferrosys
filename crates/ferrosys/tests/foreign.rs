@@ -961,6 +961,76 @@ fn a_meta_bg_filesystem_takes_a_new_identity() {
     e2fsck_clean(&image).expect("a re-identified sparse_super2 image checks clean");
 }
 
+/// Two filesystems the pinned `mke2fs` formats whose UUID is theirs to keep: one whose group
+/// descriptors each carry a crc16 over it, and one declaring `stable_inodes`, whose UUID
+/// `ext4(5)` says `tune2fs` will not change.
+///
+/// Neither shows in the features a reader refuses, so what holds them is that the image is
+/// byte for byte what it was after the refusal, and that a label is still one to give them.
+#[test]
+fn a_foreign_filesystem_keeps_a_uuid_that_is_not_the_rewrites_to_move() {
+    use ferrosys::ext::IdentityError;
+    if !available("mke2fs") || !available("e2fsck") || !available("tune2fs") {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("temp dir");
+    let tree = dir.path().join("tree");
+    build_tree(&tree).expect("build source tree");
+    let stable = Case {
+        what: "ext4 with stable_inodes",
+        fs_type: "ext4",
+        block_size: 4096,
+        inode_size: 256,
+        features: "stable_inodes",
+    };
+    for case in [&UNINIT_BG_EXT4, &stable] {
+        let what = case.what;
+        let image = mke2fs(case, &tree, dir.path());
+        e2fsck_clean(&image).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let before = std::fs::read(&image).expect("read the image");
+        let open = || {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&image)
+                .expect("open for rewriting")
+        };
+
+        let mut change = ferrosys::ext::IdentityChange::new();
+        change.uuid = Some([0x6d; 16]);
+        change.volume_name = Some(*b"relabelled\0\0\0\0\0\0");
+        let err = ferrosys::ext::rewrite_identity(&mut open(), &change)
+            .expect_err("a UUID that is not the rewrite's to move");
+        if std::ptr::eq(case, &stable) {
+            assert!(matches!(err, IdentityError::UuidIsStable), "{what}: {err}");
+            // As the tool that edits a filesystem in place answers.
+            let out = tool("tune2fs")
+                .args(["-U", "6d6d6d6d-6d6d-6d6d-6d6d-6d6d6d6d6d6d"])
+                .arg(&image)
+                .output()
+                .expect("spawn tune2fs");
+            assert!(!out.status.success(), "{what}: tune2fs moved it");
+        } else {
+            assert!(
+                matches!(err, IdentityError::UuidWouldInvalidateDescriptors),
+                "{what}: {err}"
+            );
+        }
+        assert!(
+            std::fs::read(&image).expect("read the image") == before,
+            "{what}: the refusal wrote"
+        );
+
+        change.uuid = None;
+        ferrosys::ext::rewrite_identity(&mut open(), &change)
+            .unwrap_or_else(|e| panic!("{what}: a label alone: {e}"));
+        e2fsck_clean(&image).unwrap_or_else(|e| panic!("{what}: relabelled: {e}"));
+        let mut reader = Reader::open(std::fs::File::open(&image).expect("open the image"))
+            .unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(reader.verify_checksums(), Ok(()), "{what}");
+    }
+}
+
 /// A filesystem that has been *used*, not merely formatted.
 ///
 /// A freshly formatted image leaves untouched every field only a running kernel writes.

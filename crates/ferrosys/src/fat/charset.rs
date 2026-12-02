@@ -104,6 +104,11 @@ impl ShortNameCharset {
         }
     }
 
+    /// Whether a name read under this charset is text, every byte of it a character.
+    pub(crate) const fn interprets(self) -> bool {
+        self.table().is_some()
+    }
+
     /// The lowercase name of this charset, for a rendered report.
     #[must_use]
     pub const fn as_str(self) -> &'static str {

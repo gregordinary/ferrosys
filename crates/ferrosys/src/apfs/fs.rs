@@ -44,7 +44,9 @@ use crate::finding::{Family, Severity};
 use crate::policy::MAX_PATH;
 use crate::source::{Darwin, Metadata};
 use crate::time::Timestamp;
-use crate::tree::{Attributes, Bound, Child, FsTree, NodeKind, TreeEntry, TreeError, Usage};
+use crate::tree::{
+    Attributes, Bound, Child, CompressedForm, FsTree, NodeKind, TreeEntry, TreeError, Usage,
+};
 use crate::xattr::Xattr;
 use crate::{Limits, ReadPolicy};
 
@@ -593,16 +595,13 @@ impl<R: Read + Seek> Reader<R> {
         }
         let map = self.map_tree;
         let found = match self.container.resolve(&map, oid, xid) {
-            Ok((key, _)) => key.xid == xid,
-            Err(ReadError::MissingObject { .. }) => false,
+            Ok(found) if found.0.xid == xid => found,
+            Ok(_) | Err(ReadError::MissingObject { .. }) => return Ok(None),
             Err(e) => return Err(e),
         };
-        if !found {
-            return Ok(None);
-        }
-        let (_, object) =
-            self.container
-                .read_virtual(&map, oid, xid, &[kind::SNAPSHOT_EXTENSION], None)?;
+        let (_, object) = self
+            .container
+            .read_resolved(found, &[kind::SNAPSHOT_EXTENSION], None)?;
         let extension = SnapshotExtension::read_from(&object)?;
         Ok((extension.xid == xid).then_some(extension.uuid))
     }
@@ -954,22 +953,7 @@ impl<R: Read + Seek> Reader<R> {
                 id: stream,
                 stream: ds,
             } => {
-                let held = self
-                    .container
-                    .superblock()
-                    .block_count
-                    .saturating_mul(u64::from(self.container.block_size()));
-                let limit = self.limits().max_file_bytes.min(held);
-                let fits = usize::try_from(ds.size).is_ok_and(|n| isize::try_from(n).is_ok());
-                if ds.size > limit || !fits {
-                    return Err(ReadError::AttributeTooLarge {
-                        inode: id,
-                        name: name.to_vec(),
-                        size: ds.size,
-                        limit,
-                    });
-                }
-                self.attribute_runs(stream, 0, ds.size)?;
+                self.check_attribute(id, name, stream, ds.size)?;
                 let mut out = Vec::new();
                 while (out.len() as u64) < ds.size {
                     let at = out.len();
@@ -986,6 +970,35 @@ impl<R: Read + Seek> Reader<R> {
                 Ok(out)
             }
         }
+    }
+
+    /// Refuse the value of inode `id`'s attribute `name`, held in `stream` and `size` bytes long,
+    /// where it is past the read's cap or the container's own size, or its extents do not hold
+    /// every byte of it.
+    fn check_attribute(
+        &mut self,
+        id: u64,
+        name: &[u8],
+        stream: u64,
+        size: u64,
+    ) -> Result<(), ReadError> {
+        let held = self
+            .container
+            .superblock()
+            .block_count
+            .saturating_mul(u64::from(self.container.block_size()));
+        let limit = self.limits().max_file_bytes.min(held);
+        let fits = usize::try_from(size).is_ok_and(|n| isize::try_from(n).is_ok());
+        if size > limit || !fits {
+            return Err(ReadError::AttributeTooLarge {
+                inode: id,
+                name: name.to_vec(),
+                size,
+                limit,
+            });
+        }
+        self.attribute_runs(stream, 0, size)?;
+        Ok(())
     }
 
     /// Every attribute record of inode `id`: name, flags, and the record's data.
@@ -1051,6 +1064,9 @@ impl<R: Read + Seek> Reader<R> {
     /// a compressed file its compression header and its resource fork as stored, the bytes a
     /// read decodes its content from. [`None`] for a node with no BSD flag set.
     ///
+    /// The fork is read whole. [`compressed_form`](Self::compressed_form) gives its length, and
+    /// [`read_fork`](Self::read_fork) reads it in parts.
+    ///
     /// # Errors
     ///
     /// [`ReadError::BadRecord`] where a compressed file's attribute does not parse, and what
@@ -1061,24 +1077,97 @@ impl<R: Read + Seek> Reader<R> {
             return Ok(None);
         }
         let mut darwin = Darwin::new(bsd_flags);
-        if node.is_compressed() {
-            let mut stored = |name: &[u8]| -> Result<Option<Vec<u8>>, ReadError> {
-                match self.xattr_record(node.inode, name)? {
-                    Some((flags, data)) => {
-                        Ok(Some(self.xattr_bytes(node.inode, name, flags, &data)?))
-                    }
-                    None => Ok(None),
+        if let Some(form) = self.compressed_form(node)? {
+            let fork = match self.xattr_record(node.inode, RESOURCE_FORK_XATTR)? {
+                Some((flags, data)) => {
+                    Some(self.xattr_bytes(node.inode, RESOURCE_FORK_XATTR, flags, &data)?)
                 }
+                None => None,
             };
-            let header = stored(DECMPFS_XATTR)?.ok_or_else(|| ReadError::BadRecord {
-                id: node.inode,
-                kind: record_kind::XATTR,
-                fault: "a compressed file has no compression header".to_string(),
-            })?;
-            let fork = stored(RESOURCE_FORK_XATTR)?;
-            darwin.compressed = Some(crate::CompressedFile::new(header, fork));
+            let fork = fork.map(crate::FileContent::Owned);
+            darwin.compressed = Some(crate::CompressedFile::new(form.header, fork));
         }
         Ok(Some(darwin))
+    }
+
+    /// The stored form of compressed file `node`: its compression header, and the length of its
+    /// resource fork where it has one, which [`read_fork`](Self::read_fork) reads. [`None`] for
+    /// a node that is not a compressed file.
+    ///
+    /// # Errors
+    ///
+    /// [`ReadError::BadRecord`] where the node has no compression header or an attribute of its
+    /// does not parse, [`ReadError::BadCompressed`] where the header is longer than one holding
+    /// content is, [`ReadError::AttributeTooLarge`] where the fork is past the read's cap, and
+    /// what reading the header or the fork's extents does.
+    pub fn compressed_form(&mut self, node: &Node) -> Result<Option<CompressedForm>, ReadError> {
+        if !node.is_compressed() {
+            return Ok(None);
+        }
+        let id = node.inode;
+        let (flags, data) =
+            self.xattr_record(id, DECMPFS_XATTR)?
+                .ok_or_else(|| ReadError::BadRecord {
+                    id,
+                    kind: record_kind::XATTR,
+                    fault: "a compressed file has no compression header".to_string(),
+                })?;
+        // The header is held whole for as long as whatever asked for it, and content kept in it
+        // is one chunk.
+        if Stored::of(id, flags, &data)?.size() > decmpfs::HEADER_LEN as u64 + MAX_CHUNK {
+            return Err(ReadError::BadCompressed {
+                inode: id,
+                fault: "the compression header is longer than one holding a chunk".into(),
+            });
+        }
+        let header = self.xattr_bytes(id, DECMPFS_XATTR, flags, &data)?;
+        let fork_len = match self.xattr_record(id, RESOURCE_FORK_XATTR)? {
+            Some((flags, data)) => {
+                let fork = Stored::of(id, flags, &data)?;
+                if let Stored::Stream { id: stream, .. } = &fork {
+                    self.check_attribute(id, RESOURCE_FORK_XATTR, *stream, fork.size())?;
+                }
+                Some(fork.size())
+            }
+            None => None,
+        };
+        Ok(Some(CompressedForm::new(header, fork_len)))
+    }
+
+    /// Fill `buf` from the resource fork of compressed file `node`, starting `offset` bytes into
+    /// it, and answer how many bytes were placed: none past its end, or for a node with no fork
+    /// that [`compressed_form`](Self::compressed_form) gives.
+    ///
+    /// # Errors
+    ///
+    /// [`ReadError::BadRecord`] where the attribute does not parse, and what reading its
+    /// stream's extents does.
+    pub fn read_fork(
+        &mut self,
+        node: &Node,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, ReadError> {
+        if !node.is_compressed() {
+            return Ok(0);
+        }
+        let Some((flags, data)) = self.xattr_record(node.inode, RESOURCE_FORK_XATTR)? else {
+            return Ok(0);
+        };
+        match Stored::of(node.inode, flags, &data)? {
+            Stored::Embedded(bytes) => {
+                let rest = usize::try_from(offset)
+                    .ok()
+                    .and_then(|at| bytes.get(at..))
+                    .unwrap_or_default();
+                let take = rest.len().min(buf.len());
+                buf[..take].copy_from_slice(&rest[..take]);
+                Ok(take)
+            }
+            Stored::Stream { id, stream } => {
+                self.read_stream_into(id, stream.size, offset, buf, Holes::Refused)
+            }
+        }
     }
 
     /// The target of symbolic link `node`, as the bytes are stored.
@@ -1508,8 +1597,9 @@ impl<R: Read + Seek> Reader<R> {
     ///
     /// # Errors
     ///
-    /// [`ReadError::FileTooLarge`] where the file is larger than the read's cap, and whatever
-    /// [`read_into`](Self::read_into) does.
+    /// [`ReadError::FileTooLarge`] where the file is larger than the read's cap,
+    /// [`ReadError::Io`] of kind [`OutOfMemory`](std::io::ErrorKind::OutOfMemory) where the
+    /// allocator has no room for it, and whatever [`read_into`](Self::read_into) does.
     pub fn read_data(&mut self, node: &Node) -> Result<Vec<u8>, ReadError> {
         if !node.is_file() {
             return Ok(Vec::new());
@@ -1520,7 +1610,7 @@ impl<R: Read + Seek> Reader<R> {
             self.read_data_to(node, &mut out)?;
             return Ok(out);
         }
-        let mut buf = vec![0u8; size];
+        let mut buf = crate::io::file_buffer(size as u64)?;
         let got = self.read_into(node, 0, &mut buf)?;
         buf.truncate(got);
         Ok(buf)
@@ -4025,8 +4115,12 @@ impl<R: Read + Seek> FsTree for Reader<R> {
         Ok(Reader::link_target(self, node)?)
     }
 
-    fn darwin(&mut self, node: &Node) -> Result<Option<Darwin>, TreeError> {
-        Ok(Reader::darwin(self, node)?)
+    fn compressed_form(&mut self, node: &Node) -> Result<Option<CompressedForm>, TreeError> {
+        Ok(Reader::compressed_form(self, node)?)
+    }
+
+    fn read_fork(&mut self, node: &Node, offset: u64, buf: &mut [u8]) -> Result<usize, TreeError> {
+        Ok(Reader::read_fork(self, node, offset, buf)?)
     }
 
     fn bsd_flags(&mut self, node: &Node) -> Result<u32, TreeError> {
@@ -4535,6 +4629,28 @@ mod tests {
         let node = reader.lookup(b"/packed").expect("found");
         assert_eq!(node.size(), len, "the size the header records");
         (reader, node)
+    }
+
+    #[test]
+    fn a_compression_header_longer_than_one_chunk_takes_is_refused_before_it_is_read() {
+        // The header is held whole by whatever asks for the form, and an attribute in a stream
+        // is as long as its container has room for. One holding a chunk of content is read, at
+        // the most a chunk takes; a byte more is no header a read decodes.
+        let most = (decmpfs::HEADER_LEN as u64 + MAX_CHUNK) as usize;
+        for (len, read) in [(most, true), (most + 1, false)] {
+            let mut forge = Forge::populated();
+            let stored = vec![0xCC; len - decmpfs::HEADER_LEN];
+            forge.inline_compressed_file(b"packed", 24, 9, 100, &stored, Some(DATA_AT + 10));
+            let mut reader = open(&forge);
+            let node = reader.lookup(b"/packed").expect("found");
+            match reader.compressed_form(&node) {
+                Ok(Some(form)) if read => {
+                    assert_eq!((form.header.len(), form.fork_len), (len, None));
+                }
+                Err(ReadError::BadCompressed { inode: 24, .. }) if !read => {}
+                other => panic!("{len} bytes: {other:?}"),
+            }
+        }
     }
 
     #[test]

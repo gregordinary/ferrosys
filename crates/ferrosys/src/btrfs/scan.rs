@@ -210,6 +210,10 @@ pub(super) fn mirror_anomaly(state: Mirror, live: u64) -> Option<(Severity, &'st
             Severity::Integrity,
             "a copy of the superblock fails its own checksum",
         )),
+        Mirror::Unverifiable { .. } => Some((
+            Severity::Integrity,
+            "a copy of the superblock names a checksum algorithm the format does not define",
+        )),
         Mirror::Misplaced { .. } => Some((
             Severity::Integrity,
             "a copy of the superblock records another place as its own, which is what an image \
@@ -351,6 +355,7 @@ mod tests {
             Mirror::Truncated,
             Mirror::Absent,
             Mirror::Damaged,
+            Mirror::Unverifiable { csum_type: 9 },
             Mirror::Misplaced { bytenr: 0 },
             Mirror::Diverged { generation: 8 },
         ] {

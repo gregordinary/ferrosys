@@ -4542,8 +4542,9 @@ fn spell(chunk: &ferrosys::btrfs::MappedChunk) -> String {
 ///
 /// A covering array rather than a cross product: every profile pairing appears, every sector
 /// and node size appears, the volume length runs from the smallest the profiles admit to a
-/// quarter of a terabyte, and the two feature switches that change which trees exist appear —
-/// but the rows are eleven rather than the several hundred crossing them would be. The volume
+/// quarter of a terabyte, the two feature switches that change which trees exist appear, and
+/// so does every checksum algorithm — in a few rows rather than the several hundred crossing
+/// them would be. The volume
 /// length crosses the fifty-gibibyte threshold in both directions, since that is where a
 /// replicated metadata chunk's ceiling steps.
 ///
@@ -4609,6 +4610,21 @@ const PLANNER_MATRIX: &[(&str, u64, &[&str])] = &[
         256 << 30,
         &["-s", "4096", "-O", "^block-group-tree"],
     ),
+    (
+        "xxhash64 checksums",
+        1 << 30,
+        &["-s", "4096", "--csum", "xxhash64"],
+    ),
+    (
+        "sha256 checksums over the smallest tree block",
+        1 << 30,
+        &["-s", "4096", "-n", "4096", "--csum", "sha256"],
+    ),
+    (
+        "blake2b checksums over the largest tree block",
+        17 << 30,
+        &["-s", "4096", "-n", "65536", "--csum", "blake2b"],
+    ),
 ];
 
 /// Build the request that describes what a row asked the baseline for.
@@ -4661,6 +4677,12 @@ fn request_for(bytes: u64, args: &[&str]) -> ferrosys::btrfs::PlanRequest {
         .features(DEFAULT_INCOMPAT, compat_ro);
     if let Some(node) = value_after("-n") {
         request = request.node_size(NodeSize::Bytes(node.parse().expect("a node size")));
+    }
+    if let Some(word) = value_after("--csum") {
+        request = request.checksum(
+            ferrosys::btrfs::ondisk::ChecksumType::from_name(word)
+                .expect("a word this crate and the baseline both take"),
+        );
     }
     request
 }
@@ -5452,13 +5474,27 @@ mod populated {
         }
     }
 
-    /// This crate's image of `source`, at `sector` bytes to a sector and `node` to a tree block.
+    /// This crate's image of `source`, at `sector` bytes to a sector and `node` to a tree block,
+    /// checksummed in the crate's default algorithm.
     fn populated_by_ferrosys(
         lab: &Lab,
         name: &str,
         source: &Path,
         sector: u32,
         node: u32,
+    ) -> PathBuf {
+        let checksum = ferrosys::btrfs::DEFAULT_CHECKSUM;
+        checksummed_by_ferrosys(lab, name, source, sector, node, checksum)
+    }
+
+    /// The same, checksummed in `checksum`.
+    fn checksummed_by_ferrosys(
+        lab: &Lab,
+        name: &str,
+        source: &Path,
+        sector: u32,
+        node: u32,
+        checksum: ferrosys::btrfs::ondisk::ChecksumType,
     ) -> PathBuf {
         use ferrosys::btrfs::{NodeSize, PlanRequest, SectorSize, format_to};
 
@@ -5470,7 +5506,8 @@ mod populated {
             .expect("open the destination this gate just created");
         let plan = PlanRequest::new(bytes)
             .sector_size(SectorSize::Bytes(sector))
-            .node_size(NodeSize::Bytes(node));
+            .node_size(NodeSize::Bytes(node))
+            .checksum(checksum);
         let walked = ferrosys::DirectorySource::from_path(source).expect("walk the shared tree");
         format_to(file, walked, bytes, writer_options().plan(plan))
             .unwrap_or_else(|e| panic!("this crate refused a tree the baseline takes: {e}"));
@@ -5494,21 +5531,110 @@ mod populated {
         // The two block sizes a populated image's records depend on: the sector decides which files
         // live inside the metadata and how the checksum tree is keyed, and the node decides how many
         // records a leaf holds and therefore how tall each tree is.
+        //
+        // And every checksum algorithm at each: how wide a digest is decides how many records
+        // the checksum tree holds and where each begins.
         for (sector, node) in [(4096u32, 16384u32), (4096, 4096), (16384, 16384)] {
-            let image = populated_by_ferrosys(
-                &lab,
-                &format!("pop-{sector}-{node}.img"),
-                &source,
-                sector,
-                node,
-            );
-            btrfs_check_clean(&image, &[]).unwrap_or_else(|e| {
-                panic!("the checker rejected a {sector}/{node} filesystem this crate wrote: {e}")
-            });
-            btrfs_check_clean(&image, &["--check-data-csum"]).unwrap_or_else(|e| {
-                panic!("the data pass rejected a {sector}/{node} filesystem this crate wrote: {e}")
-            });
+            for &checksum in ferrosys::btrfs::ondisk::ChecksumType::NAMES {
+                let word = checksum.as_str();
+                let what = format!("{sector}/{node}/{word}");
+                let image = checksummed_by_ferrosys(
+                    &lab,
+                    &format!("pop-{sector}-{node}-{word}.img"),
+                    &source,
+                    sector,
+                    node,
+                    checksum,
+                );
+                assert_eq!(
+                    u16_at(&primary(&image), sb::CSUM_TYPE),
+                    checksum.to_u16(),
+                    "{what}"
+                );
+                btrfs_check_clean(&image, &[]).unwrap_or_else(|e| {
+                    panic!("the checker rejected a {what} filesystem this crate wrote: {e}")
+                });
+                btrfs_check_clean(&image, &["--check-data-csum"]).unwrap_or_else(|e| {
+                    panic!("the data pass rejected a {what} filesystem this crate wrote: {e}")
+                });
+            }
         }
+    }
+
+    /// Every digest this crate records for a sector of file data is one the baseline records
+    /// for the same tree, in every algorithm the format defines.
+    ///
+    /// Compared as a multiset and not by address, because the two put their files at different
+    /// addresses: the baseline writes them in the order the host's `readdir` gave them. The
+    /// tree is the same, so the sectors are, and a digest over anything but the sector whole —
+    /// a sector short, or one padded with something other than zeros — is a digest the
+    /// baseline has not got.
+    #[test]
+    fn every_data_digest_this_crate_records_is_one_the_baseline_records() {
+        if !suite_ready() {
+            return;
+        }
+        let lab = Lab::new();
+        let source = shared_tree(&lab);
+        for &checksum in ferrosys::btrfs::ondisk::ChecksumType::NAMES {
+            let word = checksum.as_str();
+            let mine = checksummed_by_ferrosys(
+                &lab,
+                &format!("digests-{word}.img"),
+                &source,
+                4096,
+                16384,
+                checksum,
+            );
+            let theirs = lab.formatted(
+                &format!("digests-{word}-baseline.img"),
+                ORDINARY,
+                &[
+                    "-s",
+                    "4096",
+                    "-n",
+                    "16384",
+                    "--csum",
+                    word,
+                    "-r",
+                    source.to_str().expect("a UTF-8 scratch path"),
+                ],
+            );
+            assert_eq!(
+                u16_at(&primary(&mine), sb::CSUM_TYPE),
+                u16_at(&primary(&theirs), sb::CSUM_TYPE),
+                "{word}: the algorithm the superblock records"
+            );
+            let (ours, baseline) = (digests_of(&mine), digests_of(&theirs));
+            // Twenty-two mebibytes of files, a sector each 4 KiB, and the rest of the tree: a
+            // comparison of two lists that came out empty would pass and say nothing.
+            assert!(ours.len() > 5632, "{word}: {} digests", ours.len());
+            let width = 2 + 2 * checksum.digest_len();
+            assert!(
+                ours.iter().all(|digest| digest.len() == width),
+                "{word}: a digest is not {width} characters wide"
+            );
+            assert!(
+                ours == baseline,
+                "{word}: this crate's {} data digests are not the baseline's {}",
+                ours.len(),
+                baseline.len()
+            );
+        }
+    }
+
+    /// Every digest `image`'s checksum tree records, as the baseline prints it, in order of
+    /// value: the word after each sector's bracketed address.
+    fn digests_of(image: &Path) -> Vec<String> {
+        let dump = inspect(image, &["dump-tree", "--csum-items", "-t", "csum"]);
+        let words: Vec<&str> = dump.split_whitespace().collect();
+        let mut digests: Vec<String> = words
+            .windows(2)
+            .filter(|pair| pair[0].starts_with('[') && pair[0].ends_with(']'))
+            .map(|pair| pair[1].to_owned())
+            .collect();
+        digests.sort_unstable();
+        digests
     }
 
     /// A filesystem this crate populated, altered in a file's own bytes, is rejected by the data
@@ -5523,17 +5649,28 @@ mod populated {
         }
         let lab = Lab::new();
         let source = shared_tree(&lab);
-        let image = populated_by_ferrosys(&lab, "control.img", &source, 4096, 16384);
-        // Located by searching for the file's own bytes rather than by translating an address, so
-        // the control does not assume the single-device mapping is the identity.
-        let at = find_pattern(&image, &[0x5au8; 64]).expect("the file's bytes are in the image");
-        flip_byte(&image, at);
+        for &checksum in ferrosys::btrfs::ondisk::ChecksumType::NAMES {
+            let word = checksum.as_str();
+            let image = checksummed_by_ferrosys(
+                &lab,
+                &format!("control-{word}.img"),
+                &source,
+                4096,
+                16384,
+                checksum,
+            );
+            // Located by searching for the file's own bytes rather than by translating an
+            // address, so the control does not assume the single-device mapping is the identity.
+            let at =
+                find_pattern(&image, &[0x5au8; 64]).expect("the file's bytes are in the image");
+            flip_byte(&image, at);
 
-        btrfs_check_clean(&image, &[]).expect("plain check is clean on altered file bytes");
-        assert!(
-            btrfs_check_clean(&image, &["--check-data-csum"]).is_err(),
-            "the data pass accepted a file whose bytes were altered"
-        );
+            btrfs_check_clean(&image, &[]).expect("plain check is clean on altered file bytes");
+            assert!(
+                btrfs_check_clean(&image, &["--check-data-csum"]).is_err(),
+                "{word}: the data pass accepted a file whose bytes were altered"
+            );
+        }
     }
 
     /// Where `pattern` first occurs in `image`, or [`None`].

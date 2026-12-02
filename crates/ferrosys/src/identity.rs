@@ -28,6 +28,12 @@
 //! and every existing checksum stays valid. It is opt-in because it sets an incompatible
 //! feature: a kernel that does not know `metadata_csum_seed` will not mount the result.
 //!
+//! Under `uninit_bg` without `metadata_csum`, each group descriptor carries a crc16 over the
+//! UUID and nothing records a seed for it, so a new UUID is refused. A label is free.
+//!
+//! A filesystem carrying `stable_inodes` promises that its UUID does not change, whatever its
+//! checksums derive from, and a new UUID is refused there too.
+//!
 //! # The journal keeps its own record
 //!
 //! The log records the filesystem's UUID as its own, so a new UUID goes there too. A log
@@ -46,7 +52,9 @@ use crate::geometry::carries_superblock;
 use crate::io::{Bounded, offset_of, read_exact_at};
 use crate::journal;
 use crate::ondisk::{SuperBlock, superblock_checksum};
-use crate::read::{INCOMPAT_RECOVER, OpenOptions, ReadError, Reader};
+use crate::read::{
+    COMPAT_STABLE_INODES, INCOMPAT_RECOVER, OpenOptions, RO_COMPAT_GDT_CSUM, ReadError, Reader,
+};
 
 /// What to change about an image's identity. Every field left unset is left alone.
 ///
@@ -118,6 +126,20 @@ pub enum IdentityError {
          UUID itself — set the checksum seed to keep them valid"
     )]
     UuidWouldInvalidateChecksums,
+    /// The UUID would change on a filesystem whose group descriptors each carry a crc16 over
+    /// it: `uninit_bg` without `metadata_csum`.
+    #[error(
+        "changing the UUID would invalidate every group descriptor's checksum: this filesystem \
+         has uninit_bg without metadata_csum, so each is a crc16 over the UUID itself"
+    )]
+    UuidWouldInvalidateDescriptors,
+    /// The UUID would change on a filesystem carrying `stable_inodes`, the feature that says
+    /// its UUID does not change.
+    #[error(
+        "this filesystem has stable_inodes, which says its UUID and its inode numbers do not \
+         change"
+    )]
+    UuidIsStable,
     /// The checksum seed was asked for on a filesystem whose metadata carries no checksums,
     /// so there is nothing for a seed to keep valid.
     #[error(
@@ -257,12 +279,15 @@ pub enum IdentityError {
 ///
 /// [`IdentityError::Read`] if the image is not a readable ext filesystem;
 /// [`IdentityError::SuperblockChecksumMismatch`] if its primary superblock is damaged;
-/// [`IdentityError::UuidWouldInvalidateChecksums`] if the UUID seeds the filesystem's
-/// checksums and [`set_checksum_seed`](IdentityChange::set_checksum_seed) was not asked
-/// for; [`IdentityError::ChecksumSeedPointless`] if it was asked for on a filesystem without
-/// `metadata_csum`;
+/// [`IdentityError::UuidWouldInvalidateChecksums`] if the UUID would change, it seeds the
+/// filesystem's checksums, and [`set_checksum_seed`](IdentityChange::set_checksum_seed) was not
+/// asked for; [`IdentityError::UuidWouldInvalidateDescriptors`] if the UUID would change and
+/// the group descriptors' checksums cover it; [`IdentityError::UuidIsStable`] if the UUID would
+/// change on a filesystem with `stable_inodes`; [`IdentityError::ChecksumSeedPointless`] if a
+/// seed was asked for on a filesystem without `metadata_csum`;
 /// [`IdentityError::BackupNotASuperblock`] if a backup copy is missing;
-/// [`IdentityError::JournalChecksumMismatch`] if the journal superblock is damaged;
+/// [`IdentityError::JournalChecksumMismatch`] if the journal superblock is damaged, and
+/// [`IdentityError::Read`] if the journal's first block is not a journal superblock;
 /// [`IdentityError::JournalChecksumUnsupported`] if the log declares a checksum that is not
 /// crc32c; [`IdentityError::NeedsRecovery`] if the filesystem's journal needs recovery; and
 /// [`IdentityError::Io`] if the image cannot be read or written.
@@ -361,6 +386,7 @@ fn plan_rewrite<F: Read + Write + Seek>(
 
     let checksummed = feature.has_metadata_csum();
     let seeded = feature.has_csum_seed();
+    check_uuid_may_change(change, &sb, checksummed)?;
     let seed_to_set = decide_checksum_seed(change, &sb, checksummed, seeded)?;
 
     // The image's own length in blocks, which is what bounds the loop below. The group
@@ -445,6 +471,9 @@ fn plan_rewrite<F: Read + Write + Seek>(
                 blocks: source_blocks,
             })?;
             let mut bytes = read_exact_at(image, base + offset, journal::SUPERBLOCK_SIZE)?;
+            // Where the journal's map leads is not what is there: a damaged map leads to a
+            // block of something else, inside the filesystem and as readable as any other.
+            journal::JournalSuperblock::read_from(&bytes).map_err(ReadError::from)?;
             patch_journal(&mut bytes, uuid)?;
             writes.push((offset, bytes));
             true
@@ -460,6 +489,34 @@ fn plan_rewrite<F: Read + Write + Seek>(
             checksum_seed_set: seed_turned_on,
         },
     })
+}
+
+/// Whether `change` gives the filesystem a UUID other than the one it carries. Writing the one
+/// it carries again moves nothing that derives from it.
+fn moves_uuid(change: &IdentityChange, sb: &SuperBlock) -> bool {
+    change.uuid.is_some_and(|uuid| uuid != sb.uuid)
+}
+
+/// Refuse a new UUID on a filesystem that says its UUID does not change, or whose group
+/// descriptors are checksummed over it.
+///
+/// Neither is a question of whether the filesystem can be read. `stable_inodes` is a compatible
+/// feature, which a reader need not know, and `uninit_bg` a read-only one.
+fn check_uuid_may_change(
+    change: &IdentityChange,
+    sb: &SuperBlock,
+    checksummed: bool,
+) -> Result<(), IdentityError> {
+    if !moves_uuid(change, sb) {
+        return Ok(());
+    }
+    if sb.feature_compat & COMPAT_STABLE_INODES != 0 {
+        return Err(IdentityError::UuidIsStable);
+    }
+    if !checksummed && sb.feature_ro_compat & RO_COMPAT_GDT_CSUM != 0 {
+        return Err(IdentityError::UuidWouldInvalidateDescriptors);
+    }
+    Ok(())
 }
 
 /// The seed every copy is to record, with `metadata_csum_seed` set beside it, or `None` when
@@ -493,7 +550,7 @@ fn decide_checksum_seed(
         // image carries now. Recording it is what lets the UUID move without them.
         return Ok(Some(crc32c(!0, &sb.uuid)));
     }
-    if change.uuid.is_some() {
+    if moves_uuid(change, sb) {
         return Err(IdentityError::UuidWouldInvalidateChecksums);
     }
     Ok(None)
@@ -969,6 +1026,130 @@ mod tests {
             .expect_err("a filesystem needing recovery is refused");
         assert!(matches!(err, IdentityError::NeedsRecovery), "{err:?}");
         assert!(bytes == before, "nothing was written");
+    }
+
+    /// Set bits in one of the primary's feature words, and the superblock's checksum over them
+    /// where the filesystem carries one.
+    fn set_feature(bytes: &mut [u8], word: usize, bits: u32) {
+        let held = get_u32(bytes, 1024 + word);
+        put_u32(bytes, word, held | bits);
+        let ro_compat = get_u32(bytes, 1024 + 0x64);
+        if ro_compat & crate::feature::RoCompat::METADATA_CSUM.bits() != 0 {
+            let checksum = superblock_checksum(&bytes[1024..2048]);
+            put_u32(bytes, SuperBlock::CHECKSUM_OFFSET, checksum);
+        }
+    }
+
+    /// Hold `bytes` to refusing a UUID of its own, unchanged, and to taking the UUID it carries
+    /// and a label.
+    fn holds_its_uuid(bytes: &[u8], what: &str, refused: impl Fn(&IdentityError) -> bool) {
+        let mut change = IdentityChange::new();
+        change.uuid = Some([0x5a; 16]);
+        // With a label beside it, so a refusal that came after the label was written shows.
+        change.volume_name = Some(*b"relabelled\0\0\0\0\0\0");
+        let mut image = bytes.to_vec();
+        let err = rewrite_identity(&mut Cursor::new(&mut image), &change)
+            .expect_err("a new UUID is refused");
+        assert!(refused(&err), "{what}: {err:?}");
+        assert!(image == bytes, "{what}: the refusal wrote");
+
+        change.uuid = None;
+        rewrite_identity(&mut Cursor::new(&mut image), &change)
+            .unwrap_or_else(|e| panic!("{what}: a label alone: {e}"));
+        change.uuid = Some([0x11; 16]);
+        rewrite_identity(&mut Cursor::new(&mut image), &change)
+            .unwrap_or_else(|e| panic!("{what}: the UUID it carries: {e}"));
+        let reader = Reader::open(Cursor::new(image.as_slice())).expect("open");
+        assert_eq!(reader.superblock().uuid, [0x11; 16], "{what}");
+        assert_eq!(
+            &reader.superblock().volume_name,
+            b"relabelled\0\0\0\0\0\0",
+            "{what}"
+        );
+    }
+
+    #[test]
+    fn a_filesystem_whose_uuid_is_stable_keeps_it_and_takes_a_label() {
+        // The feature is compatible, so every reader opens the filesystem, and the checksums
+        // say nothing of it: each of the three policies, and the seeded one is the one whose
+        // checksums leave the UUID free.
+        for (policy, options) in policies() {
+            let mut bytes = multi_group_image(options);
+            set_feature(&mut bytes, 0x5c, COMPAT_STABLE_INODES);
+            holds_its_uuid(&bytes, policy, |e| matches!(e, IdentityError::UuidIsStable));
+        }
+    }
+
+    #[test]
+    fn a_crc16_over_the_uuid_keeps_it_and_takes_a_label() {
+        let mut bytes = image(Profile::Ext3);
+        set_feature(&mut bytes, 0x64, RO_COMPAT_GDT_CSUM);
+        holds_its_uuid(&bytes, "uninit_bg", |e| {
+            matches!(e, IdentityError::UuidWouldInvalidateDescriptors)
+        });
+
+        // Beside `metadata_csum` a descriptor carries the crc32c that supersedes it, and the
+        // recorded seed is what that derives from.
+        let mut bytes = image(Profile::Ext4);
+        set_feature(&mut bytes, 0x64, RO_COMPAT_GDT_CSUM);
+        let mut change = IdentityChange::new();
+        change.uuid = Some([0x5a; 16]);
+        rewrite_identity(&mut Cursor::new(&mut bytes), &change).expect("a seeded filesystem");
+    }
+
+    #[test]
+    fn the_uuid_a_filesystem_carries_is_not_a_change_to_it() {
+        // Seeded from its UUID, a filesystem refuses another one and has nothing to refuse in
+        // its own.
+        for (policy, options) in policies() {
+            let before = multi_group_image(options);
+            let mut bytes = before.clone();
+            let mut change = IdentityChange::new();
+            change.uuid = Some([0x11; 16]);
+            rewrite_identity(&mut Cursor::new(&mut bytes), &change)
+                .unwrap_or_else(|e| panic!("{policy}: {e}"));
+            assert!(bytes == before, "{policy}: the same bytes");
+        }
+    }
+
+    #[test]
+    fn a_journal_that_is_not_one_is_refused_and_the_image_untouched() {
+        // Where the journal's map leads is inside the filesystem, which is all the map says of
+        // it. The block there is held to being a journal superblock before its UUID moves.
+        for profile in [Profile::Ext3, Profile::Ext4] {
+            let good = image(profile);
+            let mut reader = Reader::open(Cursor::new(good.as_slice())).expect("open");
+            let block = reader
+                .journal_superblock_block()
+                .expect("the journal's map")
+                .expect("a journal");
+            let at = usize::try_from(block * u64::from(reader.feature().block_size))
+                .expect("an offset in memory");
+            // The magic, and the block type after it.
+            for word in [0, 4] {
+                let mut bytes = good.clone();
+                bytes[at + word..at + word + 4].copy_from_slice(b"data");
+                let before = bytes.clone();
+                let mut change = IdentityChange::new();
+                change.uuid = Some([0x5a; 16]);
+                change.volume_name = Some(*b"relabelled\0\0\0\0\0\0");
+                let err = rewrite_identity(&mut Cursor::new(&mut bytes), &change)
+                    .expect_err("a block that is not a journal superblock is refused");
+                assert!(
+                    matches!(err, IdentityError::Read(ReadError::Parse(_))),
+                    "{profile:?}, word {word}: {err:?}"
+                );
+                assert!(
+                    bytes == before,
+                    "{profile:?}, word {word}: the refusal wrote"
+                );
+
+                // A label is not the journal's to hold, so it is not refused for it.
+                change.uuid = None;
+                rewrite_identity(&mut Cursor::new(&mut bytes), &change)
+                    .expect("a label leaves the journal alone");
+            }
+        }
     }
 
     #[test]

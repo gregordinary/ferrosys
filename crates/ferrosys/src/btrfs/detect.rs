@@ -62,10 +62,9 @@ fn classify(bytes: &[u8]) -> bool {
     // format does not define names none, and a filesystem carrying one is still btrfs and is
     // still classified: the magic and a parse are what say so, and the reader is where the
     // value is named as the reason it cannot be read.
-    if superblock.csum_type.digest_len().is_none() {
-        return true;
-    }
-    superblock.csum_type.holds(bytes)
+    superblock
+        .checksum_type()
+        .is_none_or(|checksum| checksum.holds(bytes))
 }
 
 #[cfg(test)]
@@ -140,7 +139,7 @@ mod tests {
         // names the value as the reason it cannot be read.
         let mut bytes = a_superblock();
         let mut sb = SuperBlock::read_from(&bytes).expect("a superblock");
-        sb.csum_type = ondisk::ChecksumType::from_value(0x7f);
+        sb.csum_type = 0x7f;
         sb.write_to(&mut bytes);
         assert!(
             classify(&bytes),
@@ -152,25 +151,17 @@ mod tests {
     fn a_superblock_is_held_to_whichever_algorithm_it_names() {
         // Sealed in each algorithm, a superblock classifies; naming another one than it was
         // sealed in, it does not, as a damaged crc32c one never has.
-        for csum_type in [
-            ondisk::ChecksumType::CRC32C,
-            ondisk::ChecksumType::XXHASH64,
-            ondisk::ChecksumType::SHA256,
-            ondisk::ChecksumType::BLAKE2B,
-        ] {
+        for &checksum in ondisk::ChecksumType::NAMES {
             let mut bytes = a_superblock();
             let mut sb = SuperBlock::read_from(&bytes).expect("a superblock");
-            sb.csum_type = csum_type;
+            sb.csum_type = checksum.to_u16();
             sb.write_to(&mut bytes);
-            let field = csum_type
-                .field(&bytes[ondisk::CHECKSUM_COVERED_FROM..])
-                .expect("a defined algorithm");
-            bytes[..ondisk::CSUM_FIELD_LEN].copy_from_slice(&field);
-            assert!(classify(&bytes), "{csum_type:?}");
+            checksum.seal(&mut bytes);
+            assert!(classify(&bytes), "{checksum:?}");
             bytes[ondisk::CSUM_FIELD_LEN] ^= 1;
             assert!(
                 !classify(&bytes),
-                "{csum_type:?}, a byte past the field changed"
+                "{checksum:?}, a byte past the field changed"
             );
         }
     }

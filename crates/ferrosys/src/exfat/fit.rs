@@ -107,7 +107,8 @@ pub(crate) struct Fitted {
     pub(crate) used_clusters: u32,
 }
 
-/// The smallest volume that holds `tree` with `slack` free, and what it planned.
+/// A volume that holds `tree` with `slack` free and a sector less of which does not, and what
+/// it planned.
 ///
 /// # Errors
 ///

@@ -23,9 +23,10 @@
 //!   [`RootRef`]** — what a filesystem tree holds: a file's metadata, the names it is known
 //!   by, where its bytes are, and how a subvolume is reachable. Several of these pack into one
 //!   item, and [`for_each_packed`] is the one place that framing is bounded.
-//! - **[`checksum`] and [`seal`]** — the recipe covering the tree blocks, which the format
-//!   arranges to be one recipe by giving a superblock and a tree block the same first field,
-//!   and the writing of it that is the last thing done to either.
+//! - **[`ChecksumType`]** — the algorithms a filesystem may be checksummed with, and the recipe
+//!   covering the superblock and the tree blocks, which the format arranges to be one recipe by
+//!   giving both the same first field: [`holds`](ChecksumType::holds) verifies an object, and
+//!   [`seal`](ChecksumType::seal) writes its checksum, the last thing done to either.
 //!
 //! # What is not here
 //!
@@ -63,7 +64,7 @@ mod superblock;
 pub use chunk::{BlockGroupFlags, Chunk, DevExtent, DevItem, DevStats, Stripe};
 pub use csum::{
     CHECKSUM_COVERED_FROM, CSUM_FIELD_LEN, ChecksumType, checksum, crc32c_over, padding_is_clear,
-    seal, stored_crc32c,
+    stored_crc32c,
 };
 pub use dir::{DirEntryType, DirItem, RootRef};
 pub use extent::{

@@ -877,14 +877,15 @@ pub struct CompressedFile {
     /// The compression header, which names the method and the decoded length and, for small
     /// content, holds it.
     pub header: Vec<u8>,
-    /// The resource fork holding the compressed content, where the header does not.
-    pub fork: Option<Vec<u8>>,
+    /// The resource fork holding the compressed content, where the header does not: its bytes,
+    /// or where a format reads them from when it places the file, as a file's content is.
+    pub fork: Option<FileContent>,
 }
 
 impl CompressedFile {
     /// A compressed form of `header` and, where the content is held there, `fork`.
     #[must_use]
-    pub const fn new(header: Vec<u8>, fork: Option<Vec<u8>>) -> Self {
+    pub const fn new(header: Vec<u8>, fork: Option<FileContent>) -> Self {
         Self { header, fork }
     }
 }

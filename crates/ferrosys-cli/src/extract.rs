@@ -59,7 +59,7 @@ mod ext;
 mod fat;
 
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use ferrosys::ArchiveSink;
@@ -126,17 +126,19 @@ const SPARSE_HEADROOM: u64 = 16;
 /// Read the filesystem the arguments name.
 pub fn run(args: ExtractArgs) -> Result<(), Error> {
     let image = args.image.display().to_string();
-    let file = File::open(&args.image).map_err(|e| Error::io(&args.image, e))?;
+    let mut file = File::open(&args.image).map_err(|e| Error::io(&args.image, e))?;
     // The default is derived rather than absent. The library's own default is no cap, which
     // is right for a caller that knows what it opened; this tool is most often pointed at an
     // image someone else produced, so it starts from what the image could plausibly hold.
     let max_file_bytes = match args.max_file_bytes {
         Some(max) => max,
         None => {
+            // Where the source ends rather than the length its metadata gives, which for a
+            // block device is zero. Every reader addresses the source from its start, so
+            // where this leaves the handle is nothing to it.
             let len = file
-                .metadata()
+                .seek(SeekFrom::End(0))
                 .map_err(|e| Error::io(&args.image, e))?
-                .len()
                 .saturating_sub(args.offset);
             // The filesystem's share of the file, which is the region's where one is named.
             let len = args.length.map_or(len, |length| length.min(len));
@@ -749,7 +751,10 @@ fn acl_text(xattr: &Xattr) -> Option<String> {
     if xattr.name != Acl::ACCESS_NAME && xattr.name != Acl::DEFAULT_NAME {
         return None;
     }
-    Acl::decode(&xattr.value).ok().map(|acl| render::acl(&acl))
+    Acl::decode(&xattr.value)
+        .ok()
+        .flatten()
+        .map(|acl| render::acl(&acl))
 }
 
 /// A timestamp as two integers: the whole seconds, which reach back past the epoch and so

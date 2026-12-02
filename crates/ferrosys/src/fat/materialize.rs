@@ -685,7 +685,8 @@ impl FormatPlan {
         })
     }
 
-    /// The smallest volume that holds `source` with `slack` free, planned and ready to write.
+    /// A volume sized to hold `source` with `slack` free, planned and ready to write: one
+    /// sector less does not hold it.
     ///
     /// The size is searched for rather than computed. How many clusters a volume has depends
     /// on its cluster size, its table, and its reserved region, and all three follow from the
@@ -699,9 +700,9 @@ impl FormatPlan {
     /// ones the layout it carries describes. No file is read at any point.
     ///
     /// [`volume_bytes`](Self::volume_bytes) is the size to create, and for a fitted plan it
-    /// is exactly the filesystem's own extent: the smallest volume that holds a tree is one
-    /// where the last cluster is used, which is never inside the range the planner shortens
-    /// a volume out of.
+    /// is exactly the filesystem's own extent: a volume one sector less of which does not hold
+    /// the tree is one where the last cluster is used, which is never inside the range the
+    /// planner shortens a volume out of.
     ///
     /// # Errors
     ///
@@ -850,7 +851,7 @@ pub fn format(
     // cast would silently size the buffer to the low bits of the count and write a filesystem
     // into the wrong number of bytes.
     let buffer =
-        crate::io::image_buffer(bytes).ok_or(FormatError::ImageTooLargeInMemory { bytes })?;
+        crate::io::zeroed_buffer(bytes).ok_or(FormatError::ImageTooLargeInMemory { bytes })?;
     let mut sink = std::io::Cursor::new(buffer);
     let layout = plan.write_to(&mut sink)?;
     Ok(Image {

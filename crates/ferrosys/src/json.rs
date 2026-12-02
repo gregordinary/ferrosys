@@ -129,7 +129,7 @@ impl<'a> Object<'a> {
             if i > 0 {
                 self.out.push(',');
             }
-            self.out.push_str(&v.to_string());
+            let _ = write!(self.out, "{v}");
         }
         self.out.push(']');
     }

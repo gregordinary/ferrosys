@@ -123,18 +123,18 @@ $ ferrosys format --size auto --from-dir staging \
       --uuid "$(uuidgen)" --time 1700000000 rootfs.img
 ```
 
-It finds the smallest filesystem that holds the contents by planning candidate sizes and
-placing the contents into each. The size it settles on is therefore one that formats, and
-one allocation unit less does not. Nothing is written while it searches, so a size that
-cannot be found leaves the destination untouched like any other planning failure. Pair it
-with `--dry-run` to learn the number without writing anything at all.
+It plans candidate sizes and places the contents into each. The size it settles on is
+therefore one that formats, and one allocation unit less does not. Nothing is written while
+it searches, so a size that cannot be found leaves the destination untouched like any other
+planning failure. Pair it with `--dry-run` to learn the number without writing anything at
+all.
 
 It works for every family, and each measures itself in its own unit. An ext filesystem and
 an APFS container are searched a block at a time. A FAT volume, an exFAT volume and a btrfs
 are searched a sector at a time. A cluster or a chunk is derived from the size there, rather
 than given.
 
-The smallest filesystem holding something is one with nothing left in it. That is right
+A filesystem that just holds something has nothing left in it. That is right
 for an image that will only be read, and useless for one that will be written to.
 `--slack` says how much must stay free:
 
@@ -207,8 +207,9 @@ once everything has been read, so it carries out the same command.
 
 A family's layout can be decided by more than its size. Where it is, the choice is spelled
 out for the family that records it in its own superblock and reads it back as identity.
-btrfs takes `--sector-size`, `--node-size`, and the two replication profiles. ext takes
-`--block-size` and `--inode-size` for the same reason, and APFS takes `--block-size`.
+btrfs takes `--sector-size`, `--node-size`, `--checksum`, and the two replication profiles.
+ext takes `--block-size` and `--inode-size` for the same reason, and APFS takes
+`--block-size`.
 
 FAT and exFAT derive their cluster size, table count, reserved sectors, and root capacity
 from the volume's size, by the rules their reference formatters use. The command line does
@@ -519,7 +520,7 @@ $ ferrosys extract card.img --cat /DCIM/IMG_0001.JPG
 $ ferrosys extract card.img --cat /dcim/img_0001.jpg   # the same file
 ```
 
-`--size auto` finds the smallest volume that holds the contents. Its cluster is the
+`--size auto` sizes the volume to hold the contents. Its cluster is the
 conventional one for the size it settles on, which grows at 7 MiB, past 256 MiB and past
 32 GiB. A tree of many small files that fits below one of those steps is fitted there. Past
 each of the first two steps a small file takes eight times the room, and past 32 GiB four
@@ -596,7 +597,7 @@ than silently written as two files.
 encoding, so what you supply is what every reader of the image sees. A label the field
 cannot hold is refused rather than truncated, as everywhere else.
 
-The geometry is four options. `--sector-size` is the smallest addressable unit of file data,
+The geometry is five options. `--sector-size` is the smallest addressable unit of file data,
 and `--node-size` is the size of a tree block. Each is a power of two from 4K to 64K, or
 `auto`, the default: 4096 for the sector size and 16K for the node. The node size decides
 how much a leaf holds, and so how large a file can be before it stops fitting inside the
@@ -606,6 +607,13 @@ metadata.
 `dup` writes two copies on the one device, which is what protects the trees against a bad
 sector, and `single` writes one. Metadata defaults to `dup` and data to `single`, which is
 what the format's own tooling does on one device.
+
+`--checksum` is the algorithm every checksum on the volume is in, of the metadata and of
+every sector of file data. It is `crc32c`, the default, or `xxhash64`, `sha256`, or
+`blake2b`. A kernel verifies each one as it reads. The checksums of file data take four
+bytes a sector under `crc32c`, eight under `xxhash64`, and thirty-two under the other two.
+A volume that holds a tree under the first can therefore be too small for it under the
+last. `--size auto` sizes for the algorithm named.
 
 Unlike the other three families, **nothing is lost on the way in**. btrfs has a field for
 every property a source states:
@@ -621,7 +629,7 @@ every property a source states:
 `--accept-loss` is therefore not an option this family takes, and a build here never refuses
 a tree for what it cannot hold. The format summary says so in a line rather than by silence.
 
-`--size auto` finds the smallest filesystem that holds the contents, never below the minimum
+`--size auto` sizes the filesystem to hold the contents, never below the minimum
 of its profiles.
 
 The smallest a btrfs can be is 109 MiB at the default profile pairing, and 45 MiB at
@@ -910,6 +918,7 @@ Generation:                 42
 Bytes used:                 1735983104
 Sector size:                4096
 Tree block size:            16384
+Checksum algorithm:         crc32c
 Filesystem features:        free-space-tree free-space-tree-valid block-group-tree ...
 Superblock copies:          present, present, outside the device
 
@@ -1180,11 +1189,14 @@ $ ferrosys extract rootfs.img --to-tar rootfs.tar
 $ ferrosys extract rootfs.img --to-tar - | tar -tv
 ```
 
-The archive opens with a `./` member describing the root directory and omits an ext
-filesystem's `/lost+found`, which the format makes for itself. On every other family a
-directory of that name is the volume's own and is written like any other. What comes out is what
-`format --from-tar` reads back in, so a filesystem survives a round trip through the
+The archive opens with a `./` member describing the root directory. It omits an ext
+filesystem's `/lost+found` where that is empty, since the format makes one for itself. One
+that holds anything is written with what it holds, like any other directory. What comes out is
+what `format --from-tar` reads back in, so a filesystem survives a round trip through the
 archive unchanged.
+
+A name that is not UTF-8 is written as the bytes it is. Its member says so in a
+`hdrcharset=BINARY` record, and a reader that converts names takes the bytes as they are.
 
 A socket is the one kind of node tar cannot express, because it has no entry type for one. An
 image holding a socket is a typed error rather than an archive quietly missing a file.
@@ -1225,10 +1237,20 @@ Names written:          1284
 
 The destination is made if it is not there, and it must be empty. An extraction states what
 the filesystem holds. A name already present would be an entry that could not be created,
-found part-way through with the tree half written. The destination takes the filesystem
-root's own mode, ownership, times, and extended attributes. Everything the filesystem holds
-appears beneath it at the path it holds inside the image. An ext filesystem's `/lost+found`
-is not written, so the tree is one `format --from-dir` reads straight back.
+found part-way through with the tree half written.
+
+The destination takes the filesystem root's own mode, ownership, times, and extended
+attributes. Everything the filesystem holds appears beneath it at the path it holds inside the
+image. An ext filesystem's `/lost+found` is not written where it is empty. The tree is one
+`format --from-dir` reads straight back.
+
+A POSIX ACL or a `user` attribute the destination already had is removed. A security label is
+the host's, and stays.
+
+The destination is closed to every other user until the tree is written, and a run that fails
+leaves it closed. Another process running as the same user can still put a tree of its own
+there. So can the directory's owner, where the run is root's. Extract into a directory only
+the extracting user controls.
 
 Everything the archive carries is carried here too, set on the files themselves. That is
 modes, ownership, symlinks, hard links, device and FIFO nodes, extended attributes, and
@@ -1393,7 +1415,8 @@ The path is a path *inside the image*, taken as the bytes you typed, because an 
 need not be text. Symbolic links are followed against the image's own root, so `/lib/modules`
 resolves on a merged-`/usr` tree where `/lib` is a link into `/usr`. A `..` component
 ascends, whether you wrote it or a link in the image stores it. `/usr/lib64 -> ../lib` is
-the shape a multiarch root filesystem has.
+the shape a multiarch root filesystem has. A path ending in `/` or `/.` names a directory, so
+`/etc/hostname/` names nothing where `/etc/hostname` is a file.
 
 At the root there is nothing to ascend to, so a run of them stays there. Every path names
 something inside the image, and nothing here reaches the machine reading it.
@@ -1608,7 +1631,8 @@ so the log stays one the kernel will load.
 
 A journal whose stored checksum does not match its contents is refused, as a damaged
 filesystem superblock is. Writing a correct checksum over wrong bytes would replace a fault
-a checker finds with one it does not.
+a checker finds with one it does not. So is a journal whose first block is not a journal
+superblock at all.
 
 A filesystem needing journal recovery is refused too. Recovery at its next mount would write
 the journal's copy of the superblock back over the new identity. Mount it, or run `e2fsck`,
@@ -1649,6 +1673,15 @@ will not mount the result.
 
 Images `ferrosys format` writes carry `metadata_csum_seed` already, so this is a question
 about filesystems made elsewhere.
+
+### When the UUID is the filesystem's to keep
+
+Two features refuse a new UUID outright. A label changes on either.
+
+Under `uninit_bg` without `metadata_csum`, each group descriptor carries a checksum over the
+UUID, and nothing records a seed for it. Filesystems formatted before `metadata_csum` was a
+default carry it. Under `stable_inodes`, the filesystem says its UUID does not change, whatever
+its checksums derive from.
 
 ## A round trip, end to end
 

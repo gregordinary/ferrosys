@@ -148,6 +148,7 @@
 #[non_exhaustive] pub struct ferrosys::Child<N>
 #[non_exhaustive] pub struct ferrosys::Civil
 #[non_exhaustive] pub struct ferrosys::CompressedFile
+#[non_exhaustive] pub struct ferrosys::CompressedForm
 #[non_exhaustive] pub struct ferrosys::Darwin
 #[non_exhaustive] pub struct ferrosys::DetectOptions
 #[non_exhaustive] pub struct ferrosys::FidelityRecord
@@ -193,6 +194,7 @@ impl Clone for ferrosys::Bound
 impl Clone for ferrosys::Child
 impl Clone for ferrosys::Civil
 impl Clone for ferrosys::CompressedFile
+impl Clone for ferrosys::CompressedForm
 impl Clone for ferrosys::Darwin
 impl Clone for ferrosys::DetectError
 impl Clone for ferrosys::DetectOptions
@@ -396,6 +398,7 @@ impl Debug for ferrosys::Bound
 impl Debug for ferrosys::Child
 impl Debug for ferrosys::Civil
 impl Debug for ferrosys::CompressedFile
+impl Debug for ferrosys::CompressedForm
 impl Debug for ferrosys::Darwin
 impl Debug for ferrosys::DetectError
 impl Debug for ferrosys::DetectOptions
@@ -574,6 +577,7 @@ impl Eq for ferrosys::Bound
 impl Eq for ferrosys::Child
 impl Eq for ferrosys::Civil
 impl Eq for ferrosys::CompressedFile
+impl Eq for ferrosys::CompressedForm
 impl Eq for ferrosys::Darwin
 impl Eq for ferrosys::DetectError
 impl Eq for ferrosys::DetectOptions
@@ -746,6 +750,7 @@ impl PartialEq for ferrosys::Bound
 impl PartialEq for ferrosys::Child
 impl PartialEq for ferrosys::Civil
 impl PartialEq for ferrosys::CompressedFile
+impl PartialEq for ferrosys::CompressedForm
 impl PartialEq for ferrosys::Darwin
 impl PartialEq for ferrosys::DetectError
 impl PartialEq for ferrosys::DetectOptions
@@ -1048,7 +1053,8 @@ pub const fn ferrosys::AcceptedLoss::is_empty(self) -> bool
 pub const fn ferrosys::AcceptedLoss::without(self, property: Property) -> Self
 pub const fn ferrosys::Civil::at_secs(secs: i64) -> Self
 pub const fn ferrosys::Civil::to_secs(self) -> i64
-pub const fn ferrosys::CompressedFile::new(header: Vec<u8>, fork: Option<Vec<u8>>) -> Self
+pub const fn ferrosys::CompressedFile::new(header: Vec<u8>, fork: Option<FileContent>) -> Self
+pub const fn ferrosys::CompressedForm::new(header: Vec<u8>, fork_len: Option<u64>) -> Self
 pub const fn ferrosys::Darwin::new(bsd_flags: u32) -> Self
 pub const fn ferrosys::Darwin::stated_flags(&self) -> u32
 pub const fn ferrosys::DetectOptions::base(self, base: u64) -> Self
@@ -1144,6 +1150,7 @@ pub enum ferrosys::apfs::BlockSize
 pub enum ferrosys::apfs::ondisk::Storage
 pub ferrosys::AclEntry::perm: u16
 pub ferrosys::AclEntry::who: AclQualifier
+pub ferrosys::AclError::DefaultOnNonDirectory
 pub ferrosys::AclError::Duplicate::tag: &'static str
 pub ferrosys::AclError::InvalidPerm::perm: u16
 pub ferrosys::AclError::Malformed::reason: &'static str
@@ -1171,8 +1178,10 @@ pub ferrosys::Civil::minute: u32
 pub ferrosys::Civil::month: u32
 pub ferrosys::Civil::second: u32
 pub ferrosys::Civil::year: i64
-pub ferrosys::CompressedFile::fork: Option<Vec<u8>>
+pub ferrosys::CompressedFile::fork: Option<FileContent>
 pub ferrosys::CompressedFile::header: Vec<u8>
+pub ferrosys::CompressedForm::fork_len: Option<u64>
+pub ferrosys::CompressedForm::header: Vec<u8>
 pub ferrosys::Darwin::bsd_flags: u32
 pub ferrosys::Darwin::compressed: Option<CompressedFile>
 pub ferrosys::DetectError::Io::kind: std::io::ErrorKind
@@ -1915,7 +1924,7 @@ pub ferrosys::apfs::ondisk::VolumeSuperblock::uuid: [u8; 16]
 pub ferrosys::apfs::ondisk::VolumeSuperblock::volume_group: [u8; 16]
 pub ferrosys::apfs::ondisk::XattrValue::data: &'a [u8]
 pub ferrosys::apfs::ondisk::XattrValue::flags: u16
-pub fn ferrosys::Acl::decode(bytes: &[u8]) -> Result<Self, AclError>
+pub fn ferrosys::Acl::decode(bytes: &[u8]) -> Result<Option<Self>, AclError>
 pub fn ferrosys::Acl::encode(&self) -> Vec<u8>
 pub fn ferrosys::Acl::entries(&self) -> &[AclEntry]
 pub fn ferrosys::Acl::new(entries: Vec<AclEntry>) -> Result<Self, AclError>
@@ -1956,13 +1965,14 @@ pub fn ferrosys::FindingReport::worst_severity(&self) -> Option<Severity>
 pub fn ferrosys::FsReader::family(&self) -> crate::finding::Family
 pub fn ferrosys::FsTree::bsd_flags(&mut self, node: &<Self as >::Node) -> Result<u32, TreeError>
 pub fn ferrosys::FsTree::check_file_size(&self, path: &[u8], size: u64) -> Result<(), TreeError>
-pub fn ferrosys::FsTree::darwin(&mut self, node: &<Self as >::Node) -> Result<Option<Darwin>, TreeError>
+pub fn ferrosys::FsTree::compressed_form(&mut self, node: &<Self as >::Node) -> Result<Option<CompressedForm>, TreeError>
 pub fn ferrosys::FsTree::family(&self) -> Family /* required */
 pub fn ferrosys::FsTree::find(&mut self, path: &[u8]) -> Result<Child<<Self as >::Node>, TreeError> /* required */
 pub fn ferrosys::FsTree::link_target(&mut self, node: &<Self as >::Node) -> Result<Vec<u8>, TreeError> /* required */
 pub fn ferrosys::FsTree::list(&mut self, dir: &<Self as >::Node) -> Result<Vec<Child<<Self as >::Node>>, TreeError> /* required */
 pub fn ferrosys::FsTree::max_file_bytes(&self) -> u64 /* required */
 pub fn ferrosys::FsTree::read_bytes(&mut self, node: &<Self as >::Node, offset: u64, buf: &mut [u8]) -> Result<usize, TreeError> /* required */
+pub fn ferrosys::FsTree::read_fork(&mut self, node: &<Self as >::Node, offset: u64, buf: &mut [u8]) -> Result<usize, TreeError>
 pub fn ferrosys::FsTree::stat(&mut self, node: &<Self as >::Node, synthesis: &Synthesis) -> Result<Attributes, TreeError> /* required */
 pub fn ferrosys::FsTree::usage(&mut self) -> Result<Usage, TreeError> /* required */
 pub fn ferrosys::FsTree::walk_tree<E, F>(&mut self, visit: F) -> Result<(), E> where E: From<TreeError>, F: FnMut(&mut Self, TreeEntry<<Self as >::Node>) -> Result<(), E> /* required */
@@ -2049,6 +2059,7 @@ pub fn ferrosys::apfs::ProgramName::as_bytes(&self) -> &[u8]
 pub fn ferrosys::apfs::ProgramName::new(name: &[u8]) -> Result<Self, NameError>
 pub fn ferrosys::apfs::ReadPolicy::is_fatal(self, severity: Severity) -> bool
 pub fn ferrosys::apfs::Reader::at_snapshot(self, name: &[u8]) -> Result<Self, ReadError>
+pub fn ferrosys::apfs::Reader::compressed_form(&mut self, node: &Node) -> Result<Option<CompressedForm>, ReadError>
 pub fn ferrosys::apfs::Reader::container(&self) -> &Container<R>
 pub fn ferrosys::apfs::Reader::darwin(&mut self, node: &Node) -> Result<Option<Darwin>, ReadError>
 pub fn ferrosys::apfs::Reader::find_entry(&mut self, dir: &Node, name: &[u8]) -> Result<Option<Entry>, ReadError>
@@ -2065,6 +2076,7 @@ pub fn ferrosys::apfs::Reader::policy(&self) -> ReadPolicy
 pub fn ferrosys::apfs::Reader::read_data(&mut self, node: &Node) -> Result<Vec<u8>, ReadError>
 pub fn ferrosys::apfs::Reader::read_data_to(&mut self, node: &Node, out: impl Write) -> Result<u64, ReadError>
 pub fn ferrosys::apfs::Reader::read_dir(&mut self, dir: &Node) -> Result<Vec<Entry>, ReadError>
+pub fn ferrosys::apfs::Reader::read_fork(&mut self, node: &Node, offset: u64, buf: &mut [u8]) -> Result<usize, ReadError>
 pub fn ferrosys::apfs::Reader::read_into(&mut self, node: &Node, offset: u64, buf: &mut [u8]) -> Result<usize, ReadError>
 pub fn ferrosys::apfs::Reader::root(&mut self) -> Result<Node, ReadError>
 pub fn ferrosys::apfs::Reader::scan(&mut self) -> ScanReport

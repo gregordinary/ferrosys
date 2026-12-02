@@ -28,6 +28,14 @@
 //! nothing outside the filesystem it is reading**: an absolute link target restarts at this
 //! image's root and never the host's, and no run of `..` climbs past it.
 //!
+//! # `.` is a question, not a name
+//!
+//! A path component of `.` names the directory reached so far, so it moves nothing and asks
+//! that there be one. A path ending in a separator asks the same, as though a `.` followed it:
+//! `/etc/hostname/` names nothing where `/etc/hostname` is a file, and a symbolic link with a
+//! separator after it is followed however the last component is asked for. Both hold for a
+//! link's target as for the path a caller writes.
+//!
 //! # What is bounded, and by what
 //!
 //! - **A cycle of links.** `/a` pointing at `/b` pointing at `/a` expands without end, so a
@@ -51,7 +59,7 @@
 
 use std::collections::VecDeque;
 
-use crate::path::canonical_parts;
+use crate::path::lookup_parts;
 use crate::policy::MAX_SYMLINK_HOPS;
 
 /// What a path resolution needs of a filesystem's reader.
@@ -132,7 +140,8 @@ pub(crate) trait Resolve {
 /// before it always are, because a path cannot continue through a link without going where it
 /// points. A distribution's root filesystem is what makes that obligatory rather than a
 /// nicety: `/bin`, `/lib`, and `/sbin` are links into `/usr` on every current one, so a
-/// resolver that stopped at a link would find nothing under any of them.
+/// resolver that stopped at a link would find nothing under any of them. A component a
+/// separator follows is one of those before the last, so a link there is expanded too.
 ///
 /// # Errors
 ///
@@ -144,10 +153,8 @@ where
 {
     // Owned, because a link's target is a buffer read out of the image and gone by the next
     // iteration: the queue cannot borrow the bytes it was split from.
-    let mut pending: VecDeque<Vec<u8>> = canonical_parts(path)
-        .into_iter()
-        .map(<[u8]>::to_vec)
-        .collect();
+    let mut pending: VecDeque<Vec<u8>> =
+        lookup_parts(path).into_iter().map(<[u8]>::to_vec).collect();
     let mut node = reader.root_node()?;
     // Empty exactly when `node` is the root, which is what makes `..` at the root a no-op
     // rather than a read.
@@ -157,6 +164,9 @@ where
     while let Some(part) = pending.pop_front() {
         if !reader.is_directory(&node) {
             return Err(reader.not_a_directory(&node, path));
+        }
+        if part == b"." {
+            continue;
         }
         if part == b".." {
             if let Some(ancestor) = descended.pop() {
@@ -189,7 +199,7 @@ where
                 descended.clear();
                 node = reader.root_node()?;
             }
-            for component in canonical_parts(&target).into_iter().rev() {
+            for component in lookup_parts(&target).into_iter().rev() {
                 pending.push_front(component.to_vec());
             }
             continue;
@@ -283,6 +293,9 @@ mod tests {
                     (b"bin", 6),
                     (b"here", 7),
                     (b"there", 8),
+                    (b"name", 12),
+                    (b"dir", 13),
+                    (b"file", 14),
                 ]),
                 // 1: /usr
                 Kind::Dir(vec![(b"bin", 2), (b"lib", 3)]),
@@ -305,6 +318,12 @@ mod tests {
                 Kind::File,
                 // 11: /usr/lib/libc.so
                 Kind::File,
+                // 12: /name, a link to a file
+                Kind::Link(b"etc/hostname"),
+                // 13: /dir, whose target asks for a directory and finds one
+                Kind::Link(b"usr/lib/"),
+                // 14: /file, whose target asks for a directory and finds a file
+                Kind::Link(b"etc/hostname/."),
             ],
         }
     }
@@ -317,8 +336,7 @@ mod tests {
     fn a_parent_component_ascends_through_what_was_descended() {
         assert_eq!(at(b"/usr/bin/../lib/libc.so"), Ok(11));
         assert_eq!(at(b"/usr/bin/.."), Ok(1));
-        // Interleaved with `.`, which carries no meaning and is dropped before the driver
-        // ever sees it.
+        // Interleaved with `.`, which moves nothing.
         assert_eq!(at(b"/usr/./bin/./../lib"), Ok(3));
     }
 
@@ -359,6 +377,38 @@ mod tests {
         // Including an ascent: `..` is a component like any other, and a file has no parent
         // to give.
         assert_eq!(at(b"/etc/hostname/.."), Err(Refused::NotADirectory));
+    }
+
+    #[test]
+    fn a_path_ending_in_a_separator_or_a_dot_names_a_directory_or_nothing() {
+        // Over a file, a directory, and a path that goes on past either.
+        for tail in ["/", "//", "/.", "/./", "/.//."] {
+            let ending = |path: &str| [path, tail].concat().into_bytes();
+            assert_eq!(
+                at(&ending("/etc/hostname")),
+                Err(Refused::NotADirectory),
+                "{tail}"
+            );
+            assert_eq!(at(&ending("/usr/lib")), Ok(3), "{tail}");
+            assert_eq!(at(&ending("/nothing")), Err(Refused::NotFound), "{tail}");
+            // A link at the end, followed or not: the tail is what follows it either way, so
+            // what it leads to is what has to be a directory.
+            for follow in [false, true] {
+                let through = |path: &str| drive(&mut tree(), &ending(path), follow);
+                assert_eq!(through("/bin"), Ok(2), "{tail}");
+                assert_eq!(through("/name"), Err(Refused::NotADirectory), "{tail}");
+                assert_eq!(through("/here"), Err(Refused::TooManyLinks), "{tail}");
+            }
+        }
+        // Without the tail the last component is what it is.
+        assert_eq!(drive(&mut tree(), b"/name", false), Ok(12));
+        assert_eq!(at(b"/name"), Ok(5));
+
+        // A requirement a link's target states is one the path takes on.
+        assert_eq!(at(b"/dir"), Ok(3));
+        assert_eq!(at(b"/dir/libc.so"), Ok(11));
+        assert_eq!(at(b"/file"), Err(Refused::NotADirectory));
+        assert_eq!(drive(&mut tree(), b"/file", false), Ok(14));
     }
 
     #[test]

@@ -651,10 +651,27 @@ pub(crate) struct Inode {
 /// What a stream holds: a file's bytes, or an attribute's value.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) enum StreamBytes {
-    /// A file's content, read when it is placed.
+    /// A file's content, or the resource fork it is stored compressed in, read when it is
+    /// placed.
     File(FileContent),
     /// An attribute's value.
     Held(Vec<u8>),
+}
+
+/// An attribute's value as a source gives it.
+enum Value<'a> {
+    Held(&'a [u8]),
+    /// A compressed file's resource fork, read when it is placed.
+    Fork(&'a FileContent),
+}
+
+impl Value<'_> {
+    fn len(&self) -> u64 {
+        match self {
+            Value::Held(bytes) => bytes.len() as u64,
+            Value::Fork(content) => content.len(),
+        }
+    }
 }
 
 /// A run of bytes the volume holds in blocks of their own: a file's data, or an attribute too
@@ -930,7 +947,7 @@ impl Builder {
             bsd_flags: root_darwin.map_or(0, Darwin::stated_flags),
             compressed: false,
         };
-        root.xattrs = self.xattrs(inode_number::ROOT, &root_xattrs, false);
+        root.xattrs = self.xattrs(inode_number::ROOT, &root_xattrs, None);
 
         // The walk: each directory's entries in record order, a directory entered as soon as it
         // is met.
@@ -1058,20 +1075,7 @@ impl Builder {
                 // A compressed file's stored form joins its attributes, and the flag a read takes
                 // its content through the form by is the form's to give: set on a file written
                 // compressed and on no other, whatever the source states of it.
-                let mut given = entry.xattrs.clone();
-                if let Some(form) = compressed {
-                    given.push(Xattr {
-                        name: DECMPFS_XATTR.to_vec(),
-                        value: form.header.clone(),
-                    });
-                    if let Some(fork) = &form.fork {
-                        given.push(Xattr {
-                            name: RESOURCE_FORK_XATTR.to_vec(),
-                            value: fork.clone(),
-                        });
-                    }
-                }
-                let xattrs = self.xattrs(id, &given, compressed.is_some());
+                let xattrs = self.xattrs(id, &entry.xattrs, compressed);
                 let bsd_flags = darwin.map_or(0, Darwin::stated_flags)
                     | if compressed.is_some() {
                         Darwin::COMPRESSED
@@ -1167,41 +1171,61 @@ impl Builder {
     }
 
     /// The attributes of inode `id`, in record order, each held in its record or given a
-    /// stream and the next identifier.
-    fn xattrs(&mut self, id: u64, given: &[Xattr], compressed: bool) -> Vec<ModelXattr> {
-        let mut sorted: Vec<&Xattr> = given.iter().collect();
-        sorted.sort_by(|a, b| a.name.cmp(&b.name));
+    /// stream and the next identifier: the ones `given`, and those of a file written as the
+    /// stored form `compressed`.
+    fn xattrs(
+        &mut self,
+        id: u64,
+        given: &[Xattr],
+        compressed: Option<&CompressedFile>,
+    ) -> Vec<ModelXattr> {
+        let mut sorted: Vec<(&[u8], Value<'_>)> = given
+            .iter()
+            .map(|xattr| (&xattr.name[..], Value::Held(&xattr.value)))
+            .collect();
+        if let Some(form) = compressed {
+            sorted.push((DECMPFS_XATTR, Value::Held(&form.header)));
+            let fork = form.fork.as_ref();
+            sorted.extend(fork.map(|fork| (RESOURCE_FORK_XATTR, Value::Fork(fork))));
+        }
+        sorted.sort_by_key(|(name, _)| *name);
         sorted
             .into_iter()
-            .map(|xattr| {
+            .map(|(name, value)| {
                 // A resource fork, and a compressed file's header, are kept as the file system
                 // keeps them: a fork always in a stream, a header in its record up to
                 // MAX_EMBEDDED_HEADER bytes, each stream recording its length as written.
-                let header = compressed && xattr.name == DECMPFS_XATTR;
-                let fork = xattr.name == RESOURCE_FORK_XATTR || header;
+                let header = compressed.is_some() && name == DECMPFS_XATTR;
+                let fork = name == RESOURCE_FORK_XATTR || header;
                 let limit = if header {
                     MAX_EMBEDDED_HEADER
                 } else {
                     MAX_EMBEDDED_XATTR
                 };
-                if (header || !fork) && xattr.value.len() <= limit {
+                if let Value::Held(value) = value
+                    && (header || !fork)
+                    && value.len() <= limit
+                {
                     return ModelXattr::Embedded {
-                        name: xattr.name.clone(),
-                        value: xattr.value.clone(),
+                        name: name.to_vec(),
+                        value: value.to_vec(),
                         flags: super::ondisk::xattr_flags::EMBEDDED,
                     };
                 }
                 let stream = self.take();
-                let len = xattr.value.len() as u64;
+                let len = value.len();
                 self.attribute_streams.push(Stream {
                     id: stream,
                     owner: id,
                     len,
-                    bytes: StreamBytes::Held(xattr.value.clone()),
+                    bytes: match value {
+                        Value::Held(value) => StreamBytes::Held(value.to_vec()),
+                        Value::Fork(content) => StreamBytes::File(content.clone()),
+                    },
                     written: if fork { len } else { 0 },
                 });
                 ModelXattr::Stream {
-                    name: xattr.name.clone(),
+                    name: name.to_vec(),
                     stream,
                     flags: if fork {
                         super::ondisk::xattr_flags::STREAM
@@ -1325,15 +1349,21 @@ impl Builder {
                     });
                 }
             }
-            for (name, value) in [
-                (DECMPFS_XATTR, Some(&form.header)),
-                (RESOURCE_FORK_XATTR, form.fork.as_ref()),
+            if matches!(form.fork, Some(FileContent::Declared { .. })) {
+                return Err(ModelError::ContentsNotHeld { path: path() });
+            }
+            for (name, bytes) in [
+                (DECMPFS_XATTR, form.header.len() as u64),
+                (
+                    RESOURCE_FORK_XATTR,
+                    form.fork.as_ref().map_or(0, FileContent::len),
+                ),
             ] {
-                if let Some(value) = value.filter(|v| v.len() as u64 > MAX_XATTR_VALUE) {
+                if bytes > MAX_XATTR_VALUE {
                     return Err(ModelError::XattrTooLarge {
                         path: path(),
                         name: name.to_vec(),
-                        bytes: value.len() as u64,
+                        bytes,
                     });
                 }
             }
@@ -1780,7 +1810,7 @@ mod tests {
     #[test]
     fn a_compressed_form_contradicting_its_file_is_refused_by_what_it_contradicts() {
         let held = 70_000u64;
-        let fork = Some(vec![0; 16]);
+        let fork = Some(FileContent::from(vec![0; 16]));
         let cases: [(CompressedFile, u64, Option<CompressedFault>); 9] = [
             (
                 CompressedFile::new(header(10, held, &[]), fork.clone()),

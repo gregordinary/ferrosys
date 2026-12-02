@@ -17,8 +17,8 @@
 //!
 //! # A size found from the contents
 //!
-//! `--size auto` asks the library for the smallest volume that holds the contents, with
-//! `--slack` free, and writes that.
+//! `--size auto` asks the library for a volume sized to hold the contents, with `--slack`
+//! free, and writes that.
 
 use ferrosys::exfat::{ExfatLayout, FormatOptions, FormatPlan, VolumeLabel};
 use ferrosys::{FidelityReport, Slack, Source};

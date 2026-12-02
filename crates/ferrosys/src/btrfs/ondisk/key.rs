@@ -241,6 +241,28 @@ pub mod objectid {
     /// The highest id a subvolume or an inode may take.
     pub const LAST_FREE: u64 = u64::MAX - 255;
 
+    /// Whether the tree `objectid` names is one that shares no block with another, so that
+    /// every block of it records it as its owner.
+    ///
+    /// A block's header records the tree it belongs to. A snapshot begins as its subvolume's
+    /// own blocks, which go on recording the subvolume, so a subvolume's tree may hold another
+    /// tree's blocks. These nine are never snapshotted, and the pinned `btrfs check` refuses a
+    /// block of any of them that records another owner (observed).
+    pub(crate) const fn shares_no_block(objectid: u64) -> bool {
+        matches!(
+            objectid,
+            ROOT_TREE
+                | EXTENT_TREE
+                | CHUNK_TREE
+                | DEV_TREE
+                | CSUM_TREE
+                | QUOTA_TREE
+                | UUID_TREE
+                | FREE_SPACE_TREE
+                | BLOCK_GROUP_TREE
+        )
+    }
+
     /// The name this id is known by, or [`None`] where it is an inode number, a subvolume, or
     /// a chunk's logical start rather than one of the format's own.
     ///
@@ -283,6 +305,17 @@ pub mod objectid {
 /// **This is crc32c with a seed of its own and no final inversion**, where a checksum in this
 /// filesystem seeds with all-ones and inverts. Two constructions over one polynomial, and a
 /// lookup built on the wrong one finds nothing on a filesystem nothing is wrong with.
+///
+/// What comes back is the 32-bit register of the reflected CRC-32C, started at `0xFFFF_FFFE`
+/// and fed the name's bytes as they are, in the low half of the result; the high half is zero.
+///
+/// ```
+/// use ferrosys::btrfs::ondisk::name_hash;
+///
+/// // The name of the entry in the root tree's directory that names the default subvolume.
+/// assert_eq!(name_hash(b"default"), 2_378_154_706);
+/// assert_eq!(name_hash(b""), 0xFFFF_FFFE);
+/// ```
 #[must_use]
 pub fn name_hash(name: &[u8]) -> u64 {
     u64::from(crate::crc32c(!1, name))

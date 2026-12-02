@@ -18,7 +18,6 @@ use std::collections::BTreeMap;
 use std::io::{Read, Result as IoResult, Seek, SeekFrom, Write};
 
 use crate::Timestamp;
-use crate::bytes::put_arr;
 
 use super::ondisk::{
     self, BlockGroupFlags, CSUM_FIELD_LEN, ChecksumType, Chunk, CompatFlags, CompatRoFlags,
@@ -226,7 +225,7 @@ impl Forge {
             let mut sb = superblock(self.root_level, self.device_bytes);
             sb.bytenr = at;
             sb.write_to(&mut bytes);
-            seal(&mut bytes);
+            ChecksumType::Crc32c.seal(&mut bytes);
             self.device.write_at(at, &bytes);
         }
         self
@@ -281,7 +280,7 @@ impl Forge {
         let at = self.physical(logical);
         let mut block = self.device.read_at(at, NODE_SIZE);
         edit(&mut block);
-        seal(&mut block);
+        ChecksumType::Crc32c.seal(&mut block);
         self.device.write_at(at, &block);
         self
     }
@@ -307,7 +306,7 @@ impl Forge {
             SuperBlock::read_from(&bytes).expect("the forge wrote a superblock at this mirror");
         edit(&mut sb);
         sb.write_to(&mut bytes);
-        seal(&mut bytes);
+        ChecksumType::Crc32c.seal(&mut bytes);
         self.device.write_at(at, &bytes);
         self
     }
@@ -328,6 +327,13 @@ impl Forge {
     pub fn copy_superblock(&mut self, from: usize, to: usize) -> &mut Self {
         let bytes = self.device.read_at(MIRRORS[from], SUPER_INFO_SIZE);
         self.device.write_at(MIRRORS[to], &bytes);
+        self
+    }
+
+    /// Write zeros over the superblock at `mirror`, as a device that never held one there has.
+    pub fn erase_superblock(&mut self, mirror: usize) -> &mut Self {
+        self.device
+            .write_at(MIRRORS[mirror], &vec![0; SUPER_INFO_SIZE]);
         self
     }
 
@@ -426,7 +432,7 @@ fn superblock(root_level: u8, device_bytes: u64) -> SuperBlock {
             | IncompatFlags::EXTENDED_IREF
             | IncompatFlags::SKINNY_METADATA
             | IncompatFlags::NO_HOLES,
-        csum_type: ChecksumType::CRC32C,
+        csum_type: ChecksumType::Crc32c.to_u16(),
         root_level,
         chunk_root_level: 0,
         log_root_level: 0,
@@ -478,7 +484,7 @@ pub fn leaf(logical: u64, owner: u64, items: &[(DiskKey, Vec<u8>)]) -> Vec<u8> {
         "a forged leaf's array and its data do not meet"
     );
     header(logical, owner, 0, items.len() as u32).write_to(&mut block);
-    seal(&mut block);
+    ChecksumType::Crc32c.seal(&mut block);
     block
 }
 
@@ -495,7 +501,7 @@ pub fn node(logical: u64, owner: u64, level: u8, children: &[(DiskKey, u64)]) ->
         .write_to(&mut block[Header::SIZE + index * KeyPtr::SIZE..]);
     }
     header(logical, owner, level, children.len() as u32).write_to(&mut block);
-    seal(&mut block);
+    ChecksumType::Crc32c.seal(&mut block);
     block
 }
 
@@ -828,12 +834,4 @@ pub fn addressed_extent(
     }
     .write_to(&mut record);
     record
-}
-
-/// Write an object's own checksum over it, which is the last thing done to every block and
-/// every superblock the format writes.
-pub fn seal(object: &mut [u8]) {
-    let digest = ondisk::checksum(object);
-    put_arr(object, 0, &digest.to_le_bytes());
-    object[4..CSUM_FIELD_LEN].fill(0);
 }

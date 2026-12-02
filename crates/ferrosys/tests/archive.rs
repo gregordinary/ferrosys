@@ -186,7 +186,7 @@ fn archive_source_round_trips_and_checks_clean() {
         .find(|x| x.name == Acl::ACCESS_NAME)
         .expect("access ACL present")
         .value;
-    let acl = Acl::decode(&acl_value).expect("valid ACL");
+    let acl = Acl::decode(&acl_value).expect("valid ACL").expect("a list");
     assert!(
         acl.entries()
             .iter()
@@ -716,7 +716,9 @@ fn a_binary_posix_acl_xattr_is_translated_to_ext4s_form() {
         value, v2,
         "the ACL survives the round trip as the ACL it was"
     );
-    let acl = Acl::decode(&value).expect("the boundary form");
+    let acl = Acl::decode(&value)
+        .expect("the boundary form")
+        .expect("a list");
     assert!(
         acl.entries()
             .iter()
@@ -727,21 +729,315 @@ fn a_binary_posix_acl_xattr_is_translated_to_ext4s_form() {
 #[test]
 fn a_default_acl_on_a_non_directory_is_rejected() {
     // A default ACL is inherited by a directory's children, so only a directory carries
-    // one; on a file it is a state no kernel produces.
+    // one; on a file it is a state no kernel produces. The archive reads; the format,
+    // which holds every list to the entry it is stated for, refuses it.
     let mut b = Builder::new(Vec::new());
     b.append_pax_extensions([("SCHILY.acl.default", &b"u::rwx,g::r-x,o::r--"[..])])
         .unwrap();
     let data = b"x";
     let mut h = file_header(0o644, 0, 0, data.len());
-    h.set_path("etc/f").unwrap();
+    h.set_path("f").unwrap();
     h.set_cksum();
     b.append(&h, &data[..]).unwrap();
     let tar_bytes = b.into_inner().unwrap();
 
+    let source = ArchiveSource::from_reader(&tar_bytes[..]).expect("the archive reads");
+    let err = match format(source, 16 * MIB, opts()) {
+        Err(e) => e,
+        Ok(_) => panic!("a default ACL on a file must be rejected"),
+    };
     assert!(
-        ArchiveSource::from_reader(&tar_bytes[..]).is_err(),
-        "a default ACL on a file must be rejected"
+        err.to_string().contains("default ACL"),
+        "the error names the rule: {err}"
     );
+}
+
+/// Append a regular-file member carrying `records`.
+fn append_file(
+    b: &mut Builder<Vec<u8>>,
+    path: &str,
+    mode: u32,
+    data: &[u8],
+    records: &[(&str, &[u8])],
+) {
+    if !records.is_empty() {
+        b.append_pax_extensions(records.iter().copied()).unwrap();
+    }
+    let mut h = file_header(mode, 0, 0, data.len());
+    h.set_path(path).unwrap();
+    h.set_cksum();
+    b.append(&h, data).unwrap();
+}
+
+/// The list an image holds under `name` for `path`, decoded, or `None` where it holds none.
+fn image_acl(image: &[u8], path: &[u8], name: &[u8]) -> (u16, Option<Acl>) {
+    let mut r = Reader::open(std::io::Cursor::new(image)).unwrap();
+    let tree = walk_tree(&mut r);
+    let inode = &tree[&path.to_vec()];
+    let acl = r
+        .xattrs(inode)
+        .unwrap()
+        .into_iter()
+        .find(|x| x.name == name)
+        .map(|x| {
+            Acl::decode(&x.value)
+                .expect("the boundary form")
+                .expect("a stored value states a list")
+        });
+    (inode.mode, acl)
+}
+
+/// The named users and groups a list grants to, in order.
+fn named(acl: &Acl) -> Vec<AclQualifier> {
+    acl.entries()
+        .iter()
+        .map(|e| e.who)
+        .filter(|w| matches!(w, AclQualifier::User(_) | AclQualifier::Group(_)))
+        .collect()
+}
+
+/// `u::rw-,u:<uid>:r--,g::r--,m::rw-,o::r--` in the binary form `getxattr` returns.
+fn binary_list(uid: u32) -> Vec<u8> {
+    use ferrosys::AclEntry;
+    let entry = |who, perm| AclEntry { who, perm };
+    Acl::new(vec![
+        entry(AclQualifier::UserObj, Acl::READ | Acl::WRITE),
+        entry(AclQualifier::User(uid), Acl::READ),
+        entry(AclQualifier::GroupObj, Acl::READ),
+        entry(AclQualifier::Mask, Acl::READ | Acl::WRITE),
+        entry(AclQualifier::Other, Acl::READ),
+    ])
+    .unwrap()
+    .encode()
+}
+
+#[test]
+fn a_binary_record_beside_a_text_one_is_the_list_in_either_order() {
+    // GNU tar's `--acls --xattrs` writes both, with names in the text where its host could
+    // name the account. The binary record holds the ids `getxattr` returned, so it is the
+    // list; a name in the text nothing here defines is no error, and the order the two
+    // records arrive in does not matter.
+    let binary = binary_list(5000);
+    let text = &b"user::rw-\nuser:nobody-here:r--\ngroup::r--\nmask::rw-\nother::r--\n"[..];
+    for records in [
+        [
+            ("SCHILY.xattr.system.posix_acl_access", &binary[..]),
+            ("SCHILY.acl.access", text),
+        ],
+        [
+            ("SCHILY.acl.access", text),
+            ("SCHILY.xattr.system.posix_acl_access", &binary[..]),
+        ],
+    ] {
+        let mut b = Builder::new(Vec::new());
+        append_file(&mut b, "f", 0o644, b"x", &records);
+        let tar_bytes = b.into_inner().unwrap();
+        let source = ArchiveSource::from_reader(&tar_bytes[..]).expect("the binary record is read");
+        let image = format(source, 16 * MIB, opts()).expect("format");
+        let (_, acl) = image_acl(image.as_bytes(), b"/f", Acl::ACCESS_NAME);
+        assert_eq!(named(&acl.expect("a list")), vec![AclQualifier::User(5000)]);
+    }
+
+    // A binary record that does not decode still refuses the member, whatever text sits
+    // beside it.
+    let mut b = Builder::new(Vec::new());
+    append_file(
+        &mut b,
+        "f",
+        0o644,
+        b"x",
+        &[
+            ("SCHILY.acl.access", &b"u::rw-,g::r--,o::r--"[..]),
+            (
+                "SCHILY.xattr.system.posix_acl_access",
+                &b"\x02\x00\x00\x00\x01"[..],
+            ),
+        ],
+    );
+    let tar_bytes = b.into_inner().unwrap();
+    assert!(matches!(
+        ArchiveSource::from_reader(&tar_bytes[..]),
+        Err(ArchiveError::Acl { .. })
+    ));
+}
+
+/// An archive whose `etc/passwd` and `etc/group` define `www-data` and `staff`, holding a
+/// file whose text-only list names both — the database placed after the file, so a name
+/// resolves wherever the archive holds it.
+fn named_text_archive(list: &[u8]) -> Vec<u8> {
+    named_text_archive_at(b"etc/passwd", b"etc/group", list)
+}
+
+/// The same, the two databases' paths spelled as given.
+fn named_text_archive_at(passwd: &[u8], group: &[u8], list: &[u8]) -> Vec<u8> {
+    let mut b = Builder::new(Vec::new());
+    b.append(&dir_header("etc/", 0o755), io::empty()).unwrap();
+    append_file(&mut b, "etc/f", 0o644, b"x", &[("SCHILY.acl.access", list)]);
+    append_file(
+        &mut b,
+        "etc/passwd",
+        0o644,
+        b"root:x:0:0:root:/root:/bin/sh\nwww-data:x:33:33::/var/www:/usr/sbin/nologin\n",
+        &[("path", passwd)],
+    );
+    append_file(
+        &mut b,
+        "etc/group",
+        0o644,
+        b"root:x:0:\nstaff:x:50:\n",
+        &[("path", group)],
+    );
+    b.into_inner().unwrap()
+}
+
+const NAMED_TEXT: &[u8] =
+    b"user::rw-\nuser:www-data:r--\ngroup::r--\ngroup:staff:rw-\nmask::rw-\nother::r--\n";
+
+#[test]
+fn a_text_record_alone_names_accounts_through_the_archives_own_databases() {
+    let tar_bytes = named_text_archive(NAMED_TEXT);
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all(&tar_bytes).unwrap();
+    file.flush().unwrap();
+    // Both parsers: the whole archive in memory, and one whose databases stay on disk.
+    for source in [
+        ArchiveSource::from_reader(&tar_bytes[..]).expect("the names resolve"),
+        ArchiveSource::from_path(file.path()).expect("the names resolve"),
+    ] {
+        let image = format(source, 16 * MIB, opts()).expect("format");
+        let (_, acl) = image_acl(image.as_bytes(), b"/etc/f", Acl::ACCESS_NAME);
+        assert_eq!(
+            named(&acl.expect("a list")),
+            vec![AclQualifier::User(33), AclQualifier::Group(50)]
+        );
+    }
+
+    // A caller's table is read first.
+    let names = ferrosys::AccountNames::new().user("www-data", 99);
+    let source = ArchiveSource::from_reader_with_names(&tar_bytes[..], &names).expect("resolves");
+    let image = format(source, 16 * MIB, opts()).expect("format");
+    let (_, acl) = image_acl(image.as_bytes(), b"/etc/f", Acl::ACCESS_NAME);
+    assert_eq!(
+        named(&acl.expect("a list")),
+        vec![AclQualifier::User(99), AclQualifier::Group(50)]
+    );
+}
+
+#[test]
+fn an_archives_databases_are_found_however_their_paths_are_spelled() {
+    for (passwd, group) in [
+        (&b"./etc/passwd"[..], &b"/etc/group"[..]),
+        (b"/./etc/passwd", b"/././etc/./group"),
+        (b"././etc//passwd", b"//etc/group/."),
+    ] {
+        let tar_bytes = named_text_archive_at(passwd, group, NAMED_TEXT);
+        let source = ArchiveSource::from_reader(&tar_bytes[..]).unwrap_or_else(|e| {
+            panic!(
+                "{} and {}: {e}",
+                String::from_utf8_lossy(passwd),
+                String::from_utf8_lossy(group)
+            )
+        });
+        let image = format(source, 16 * MIB, opts()).expect("format");
+        let (_, acl) = image_acl(image.as_bytes(), b"/etc/f", Acl::ACCESS_NAME);
+        assert_eq!(
+            named(&acl.expect("a list")),
+            vec![AclQualifier::User(33), AclQualifier::Group(50)]
+        );
+    }
+}
+
+#[test]
+fn a_name_nothing_defines_is_named_with_its_member() {
+    let tar_bytes =
+        named_text_archive(b"user::rw-\nuser:lisa:r--\ngroup::r--\nmask::rw-\nother::r--\n");
+    let err = match ArchiveSource::from_reader(&tar_bytes[..]) {
+        Err(e) => e,
+        Ok(_) => panic!("an account nothing defines must be refused"),
+    };
+    assert!(
+        matches!(&err, ArchiveError::AclNameUnresolved { path, account: "user", name, .. }
+            if path == b"/etc/f" && name == "lisa"),
+        "{err:?}"
+    );
+    let message = err.to_string();
+    assert!(
+        message.contains("/etc/f") && message.contains("lisa"),
+        "{message}"
+    );
+}
+
+#[test]
+fn an_empty_text_record_states_no_list() {
+    // GNU tar writes an empty `SCHILY.acl.default` beside a directory's access list when
+    // the directory has no default list (observed, GNU tar 1.35).
+    let mut b = Builder::new(Vec::new());
+    b.append_pax_extensions([
+        (
+            "SCHILY.acl.access",
+            &b"user::rwx\nuser:4242:rwx\ngroup::rwx\nmask::rwx\nother::r-x\n"[..],
+        ),
+        ("SCHILY.acl.default", &b""[..]),
+    ])
+    .unwrap();
+    b.append(&dir_header("d/", 0o775), io::empty()).unwrap();
+    let tar_bytes = b.into_inner().unwrap();
+    let source = ArchiveSource::from_reader(&tar_bytes[..]).expect("an empty record reads");
+    let image = format(source, 16 * MIB, opts()).expect("format");
+    assert!(
+        image_acl(image.as_bytes(), b"/d", Acl::ACCESS_NAME)
+            .1
+            .is_some()
+    );
+    assert!(
+        image_acl(image.as_bytes(), b"/d", Acl::DEFAULT_NAME)
+            .1
+            .is_none()
+    );
+}
+
+#[test]
+fn an_access_list_and_the_mode_agree_in_the_image() {
+    // A stored list's bits are the mode's, as `setxattr` leaves them: 0644 with a mask of
+    // rw- is 0664. A minimal list is no attribute at all, and its bits are the mode.
+    let mut b = Builder::new(Vec::new());
+    append_file(
+        &mut b,
+        "named",
+        0o644,
+        b"x",
+        &[(
+            "SCHILY.acl.access",
+            &b"u::rw-,u:1000:r--,g::r--,m::rw-,o::r--"[..],
+        )],
+    );
+    append_file(
+        &mut b,
+        "minimal",
+        0o600,
+        b"x",
+        &[("SCHILY.acl.access", &b"u::rw-,g::r--,o::r--"[..])],
+    );
+    let tar_bytes = b.into_inner().unwrap();
+    let source = ArchiveSource::from_reader(&tar_bytes[..]).expect("parse archive");
+    let image = format(source, 16 * MIB, opts()).expect("format");
+
+    let (mode, acl) = image_acl(image.as_bytes(), b"/named", Acl::ACCESS_NAME);
+    assert_eq!(mode, 0o100664);
+    assert_eq!(named(&acl.expect("a list")), vec![AclQualifier::User(1000)]);
+    let (mode, acl) = image_acl(image.as_bytes(), b"/minimal", Acl::ACCESS_NAME);
+    assert_eq!(mode, 0o100644);
+    assert!(
+        acl.is_none(),
+        "a minimal list is the mode, not an attribute"
+    );
+
+    if available("e2fsck") {
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        f.write_all(image.as_bytes()).unwrap();
+        f.flush().unwrap();
+        e2fsck_clean(f.path()).expect("the image checks clean");
+    }
 }
 
 #[test]
@@ -883,7 +1179,9 @@ fn a_pax_value_containing_a_newline_is_read_intact() {
         .iter()
         .find(|x| x.name == Acl::ACCESS_NAME)
         .expect("access ACL present");
-    let acl = Acl::decode(&acl.value).expect("the boundary form");
+    let acl = Acl::decode(&acl.value)
+        .expect("the boundary form")
+        .expect("a list");
     assert!(
         acl.entries()
             .iter()
@@ -1253,4 +1551,311 @@ fn a_device_number_a_pax_record_carries_is_the_one_read() {
         ArchiveSource::from_reader(&tar_bytes[..]),
         Err(ArchiveError::Bad { .. })
     ));
+}
+
+/// `u::rwx,u:4242:r-x,g::r--,g:4243:rw-,m::rwx,o::---`: the owner keeps search permission,
+/// so a directory carrying it can still be read into.
+fn two_named() -> Acl {
+    use ferrosys::AclEntry;
+    let entry = |who, perm| AclEntry { who, perm };
+    Acl::new(vec![
+        entry(AclQualifier::UserObj, Acl::READ | Acl::WRITE | Acl::EXEC),
+        entry(AclQualifier::User(4242), Acl::READ | Acl::EXEC),
+        entry(AclQualifier::GroupObj, Acl::READ),
+        entry(AclQualifier::Group(4243), Acl::READ | Acl::WRITE),
+        entry(AclQualifier::Mask, Acl::READ | Acl::WRITE | Acl::EXEC),
+        entry(AclQualifier::Other, 0),
+    ])
+    .unwrap()
+}
+
+#[test]
+fn an_owner_past_a_headers_octal_is_read_from_its_record_by_every_reader() {
+    use ferrosys::{ArchiveSink, Metadata, TreeBuilder};
+
+    // A user namespace's ids are past the seven octal digits a header holds, and a time past
+    // 2242 is past the eleven. Each is in a record whole.
+    let t = Timestamp::from_secs(9_000_000_000);
+    let src = TreeBuilder::new().file(
+        "/f",
+        "x",
+        Metadata::new(0o644, t).owned_by(3_000_000, u32::MAX - 1),
+    );
+    let image = format(src, 16 * MIB, opts()).expect("format");
+    let mut reader = Reader::open(std::io::Cursor::new(image.as_bytes())).unwrap();
+    let mut archive = Vec::new();
+    ArchiveSink::new(&mut archive)
+        .write_tree(&mut reader)
+        .expect("write the archive");
+    let again = ArchiveSource::from_reader(&archive[..]).expect("our archive reads");
+    let again = format(again, 16 * MIB, opts()).expect("format");
+    let mut reader = Reader::open(std::io::Cursor::new(again.as_bytes())).unwrap();
+    let (_, inode) = reader.lookup(b"/f").expect("the file");
+    assert_eq!((inode.uid, inode.gid), (3_000_000, u32::MAX - 1));
+    assert_eq!(inode.mtime.secs, 9_000_000_000);
+
+    if !available("tar") {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("a.tar");
+    std::fs::write(&path, &archive).expect("write");
+    let listed = util::tool("tar")
+        .args(["--numeric-owner", "--utc", "--full-time", "-tvf"])
+        .arg(&path)
+        .output()
+        .expect("tar");
+    let said = String::from_utf8_lossy(&listed.stdout);
+    let line = said
+        .lines()
+        .find(|l| l.ends_with("./f"))
+        .unwrap_or_default();
+    assert!(
+        line.contains("3000000/4294967294") && line.contains("2255-03-14"),
+        "{said}"
+    );
+}
+
+#[test]
+fn a_member_whose_name_is_not_text_says_so_before_it_names_itself() {
+    use ferrosys::{ArchiveSink, Metadata, TreeBuilder};
+
+    // A `path` or `linkpath` record is UTF-8 by default, and a member that states the bytes of
+    // a name in no encoding states that first. A name that is text states nothing.
+    let t = Timestamp::from_secs(FAKE as i64);
+    let m = |mode| Metadata::new(mode, t);
+    let src = TreeBuilder::new()
+        .file(&b"/caf\xff.txt"[..], "bytes", m(0o644))
+        .file("/caf\u{e9}.txt", "text", m(0o644))
+        .directory(&b"/dir\xfe"[..], m(0o755))
+        .symlink("/link", &b"dir\xfe"[..], m(0o777))
+        .hardlink("/second", &b"/caf\xff.txt"[..], m(0o644));
+    let image = format(src, 16 * MIB, opts()).expect("format");
+    let mut reader = Reader::open(std::io::Cursor::new(image.as_bytes())).unwrap();
+    let mut archive = Vec::new();
+    ArchiveSink::new(&mut archive)
+        .write_tree(&mut reader)
+        .expect("write the archive");
+
+    // The records themselves, in the order each member states them.
+    let mut members = Vec::new();
+    for entry in tar::Archive::new(&archive[..]).entries().expect("entries") {
+        let mut entry = entry.expect("a member");
+        let name = entry.path_bytes().into_owned();
+        let target = entry.link_name_bytes().map(std::borrow::Cow::into_owned);
+        let keys: Vec<(String, Vec<u8>)> = entry
+            .pax_extensions()
+            .expect("records")
+            .expect("every member has them")
+            .map(|r| {
+                let r = r.expect("a record");
+                (
+                    r.key().expect("a key").to_string(),
+                    r.value_bytes().to_vec(),
+                )
+            })
+            .collect();
+        let text = [Some(&name), target.as_ref()]
+            .into_iter()
+            .flatten()
+            .all(|value| std::str::from_utf8(value).is_ok());
+        let charset: Vec<_> = keys.iter().filter(|(k, _)| k == "hdrcharset").collect();
+        if text {
+            assert!(charset.is_empty(), "{name:x?}: {charset:?}");
+        } else {
+            assert_eq!(charset.len(), 1, "{name:x?}");
+            assert_eq!(
+                keys[0],
+                ("hdrcharset".into(), b"BINARY".to_vec()),
+                "{name:x?}"
+            );
+        }
+        members.push((name, text));
+    }
+    members.sort();
+    assert_eq!(
+        members,
+        [
+            (&b"./"[..], true),
+            (b"./caf\xc3\xa9.txt", true),
+            (b"./caf\xff.txt", false),
+            (b"./dir\xfe/", false),
+            (b"./link", false),
+            (b"./second", false),
+        ]
+        .map(|(name, text)| (name.to_vec(), text))
+    );
+
+    // Every name comes back as it was, read here and by others. What another reader says of
+    // the record is its own business; what it makes of the name is the test.
+    let again = ArchiveSource::from_reader(&archive[..]).expect("our archive reads");
+    let again = format(again, 16 * MIB, opts()).expect("format");
+    assert_eq!(again.as_bytes(), image.as_bytes(), "the same image");
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("a.tar");
+    std::fs::write(&path, &archive).expect("write");
+    for reader in ["tar", "bsdtar"] {
+        // `bsdtar` converts names from UTF-8, and is asked where a machine has it: it fails a
+        // member whose name is not UTF-8 and does not say so (observed, 3.8.9).
+        if reader == "bsdtar" && util::tool(reader).arg("--version").output().is_err() {
+            continue;
+        }
+        if reader == "tar" && !available(reader) {
+            return;
+        }
+        let out = dir.path().join(format!("by-{reader}"));
+        std::fs::create_dir(&out).expect("a destination");
+        // A locale that holds the one name that is text, which a conversion goes into.
+        let run = util::tool(reader)
+            .env("LC_ALL", "C.UTF-8")
+            .arg("-xf")
+            .arg(&path)
+            .arg("-C")
+            .arg(&out)
+            .output()
+            .expect("spawn");
+        assert!(
+            run.status.success(),
+            "{reader}: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        use std::os::unix::ffi::OsStrExt;
+        let at = |name: &[u8]| out.join(std::ffi::OsStr::from_bytes(name));
+        let read = |name: &[u8]| std::fs::read(at(name)).expect("the member");
+        assert_eq!(read(b"caf\xff.txt"), b"bytes", "{reader}");
+        assert_eq!(read(b"second"), b"bytes", "{reader}");
+        assert_eq!(read(b"caf\xc3\xa9.txt"), b"text", "{reader}");
+        assert!(at(b"dir\xfe").is_dir(), "{reader}");
+        let target = std::fs::read_link(at(b"link")).expect("the link");
+        assert_eq!(target.as_os_str().as_bytes(), b"dir\xfe", "{reader}");
+    }
+}
+
+#[test]
+fn an_archive_we_write_carries_each_list_in_both_forms_and_gnu_tar_applies_them() {
+    use ferrosys::{ArchiveSink, Metadata, TreeBuilder};
+
+    // A file with an access list, and a directory with an access list and a default one.
+    let t = Timestamp::from_secs(FAKE as i64);
+    let src = TreeBuilder::new()
+        .directory("/d", Metadata::new(0o775, t))
+        .xattr(Acl::ACCESS_NAME.to_vec(), two_named().encode())
+        .xattr(Acl::DEFAULT_NAME.to_vec(), two_named().encode())
+        .file("/d/f", "x", Metadata::new(0o644, t))
+        .xattr(Acl::ACCESS_NAME.to_vec(), two_named().encode());
+    let image = format(src, 16 * MIB, opts()).expect("format");
+    let mut reader = Reader::open(std::io::Cursor::new(image.as_bytes())).unwrap();
+    let mut archive = Vec::new();
+    ArchiveSink::new(&mut archive)
+        .write_tree(&mut reader)
+        .expect("write the archive");
+    let lists = [
+        (&b"/d"[..], Acl::ACCESS_NAME),
+        (&b"/d"[..], Acl::DEFAULT_NAME),
+        (&b"/d/f"[..], Acl::ACCESS_NAME),
+    ];
+
+    // Each list is in a text record, by numeric id, beside the binary one. Searched for in
+    // the archive's bytes: a binary value is a PAX record the `tar` crate does not frame.
+    let written =
+        &b"user::rwx\nuser:4242:r-x\ngroup::r--\ngroup:4243:rw-\nmask::rwx\nother::---\n"[..];
+    let count = |needle: &[u8]| {
+        archive
+            .windows(needle.len())
+            .filter(|w| *w == needle)
+            .count()
+    };
+    let record = |key: &[u8], value: &[u8]| [key, b"=", value].concat();
+    assert_eq!(count(&record(b"SCHILY.acl.access", written)), 2);
+    assert_eq!(count(&record(b"SCHILY.acl.default", written)), 1);
+    let binary = two_named().encode();
+    assert_eq!(
+        count(&record(b"SCHILY.xattr.system.posix_acl_access", &binary)),
+        2
+    );
+    assert_eq!(
+        count(&record(b"SCHILY.xattr.system.posix_acl_default", &binary)),
+        1
+    );
+
+    // The archive reads back as the lists it was written from: the binary record is read.
+    let again = ArchiveSource::from_reader(&archive[..]).expect("our archive reads");
+    let again = format(again, 16 * MIB, opts()).expect("format");
+    for (path, name) in lists {
+        assert_eq!(
+            image_acl(again.as_bytes(), path, name),
+            image_acl(image.as_bytes(), path, name),
+            "{}",
+            String::from_utf8_lossy(path)
+        );
+    }
+
+    // GNU tar applies only the text records (observed, GNU tar 1.35), and extracts the
+    // lists from them.
+    if !available("tar") || !available("getfattr") || !available("setfattr") {
+        return;
+    }
+    let out = tempfile::tempdir().unwrap();
+    // A destination that holds no list, or a user namespace that maps none of these ids,
+    // cannot take what the archive carries; that is the destination, not the archive.
+    let probe = out.path().join("probe");
+    std::fs::write(&probe, b"").unwrap();
+    let hex: String = two_named()
+        .encode()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let set = util::tool("setfattr")
+        .args(["-n", "system.posix_acl_access", "-v"])
+        .arg(format!("0x{hex}"))
+        .arg(&probe)
+        .output()
+        .expect("spawn setfattr");
+    if !set.status.success() {
+        eprintln!(
+            "SKIPPED: {} holds no list naming 4242 and 4243: {}",
+            out.path().display(),
+            String::from_utf8_lossy(&set.stderr)
+        );
+        return;
+    }
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all(&archive).unwrap();
+    file.flush().unwrap();
+    let extracted = util::tool("tar")
+        .args(["--acls", "-xf"])
+        .arg(file.path())
+        .arg("-C")
+        .arg(out.path())
+        .output()
+        .expect("spawn tar");
+    assert!(
+        extracted.status.success(),
+        "GNU tar could not extract our archive:\n{}",
+        String::from_utf8_lossy(&extracted.stderr)
+    );
+    for (path, name) in lists {
+        let on_host = out.path().join(std::str::from_utf8(&path[1..]).unwrap());
+        let got = util::tool("getfattr")
+            .args(["--only-values", "-n"])
+            .arg(std::str::from_utf8(name).unwrap())
+            .arg(&on_host)
+            .output()
+            .expect("spawn getfattr");
+        assert!(
+            got.status.success(),
+            "{} carries no {} after GNU tar:\n{}",
+            on_host.display(),
+            String::from_utf8_lossy(name),
+            String::from_utf8_lossy(&got.stderr)
+        );
+        assert_eq!(
+            Acl::decode(&got.stdout).expect("the kernel's form"),
+            Some(two_named()),
+            "{} {}",
+            on_host.display(),
+            String::from_utf8_lossy(name)
+        );
+    }
 }

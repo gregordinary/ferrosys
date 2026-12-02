@@ -92,7 +92,7 @@ fn leaves_room(layout: &ApfsLayout, slack: Slack, block_size: u64) -> bool {
                 + slack.required_free(layout.block_count, block_size)
 }
 
-/// A smallest container that holds `models` with the room `slack` asks for, formatted with
+/// A container that holds `models` with the room `slack` asks for, formatted with
 /// `options` at `time`, and what it planned: one block smaller does not hold them.
 ///
 /// # Errors

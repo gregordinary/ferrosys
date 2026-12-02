@@ -386,7 +386,7 @@ impl ProgramName {
     /// The most bytes the name may have.
     pub const MAX_BYTES: usize = PROGRAM_NAME_FIELD - 1;
 
-    /// This crate's name and version, as `ferrosys (0.8.0)`.
+    /// This crate's name and version, as `ferrosys (0.9.0)`.
     pub const THIS_CRATE: Self = {
         let text = concat!("ferrosys (", env!("CARGO_PKG_VERSION"), ")").as_bytes();
         assert!(
@@ -880,9 +880,8 @@ impl FormatPlan {
         Self::planned(source, container_bytes, options, |_| {})
     }
 
-    /// A smallest container that holds `source` with the room `slack` asks for, formatted with
-    /// `options` and planned ready to write: one block smaller does not hold it, and where a
-    /// larger container keeps another volume slot, a smaller size past that step may.
+    /// A container sized to hold `source` with the room `slack` asks for, formatted with
+    /// `options` and planned ready to write: one block less does not hold it.
     ///
     /// The size is searched for rather than computed. A container's checkpoint areas, its
     /// space manager and its internal pool all follow from its size, so a candidate is planned
@@ -894,8 +893,8 @@ impl FormatPlan {
     /// [`ApfsLayout::writable_blocks`](super::ApfsLayout::writable_blocks) counts: a container
     /// fitted with a slack of 8 MiB takes 8 MiB written a mebibyte or less at a time, however
     /// its files grow, and each file's records take room beside its data, about a block for
-    /// every sixteen files. [`Slack::None`] asks for no room, and gives a smallest container,
-    /// one macOS mounts and may refuse every change to: the shape of an image that is only read.
+    /// every sixteen files. [`Slack::None`] asks for no room, and gives a container macOS mounts
+    /// and may refuse every change to: the shape of an image that is only read.
     ///
     /// The source is modelled once and each candidate places that model, so no file is read
     /// during the search. [`container_bytes`](Self::container_bytes) is a whole number of
@@ -1053,7 +1052,7 @@ pub fn format(
     // without first asking for its size in memory.
     let plan = FormatPlan::new(source, container_bytes, options)?;
     let buffer =
-        crate::io::image_buffer(container_bytes).ok_or(FormatError::ImageTooLargeInMemory {
+        crate::io::zeroed_buffer(container_bytes).ok_or(FormatError::ImageTooLargeInMemory {
             bytes: container_bytes,
         })?;
     let mut image = Cursor::new(buffer);
@@ -1491,8 +1490,9 @@ fn map_records(entries: &[(u64, u64)], xid: u64, block_size: u32) -> Vec<Record>
         .collect()
 }
 
-/// Write each stream `model` holds into the blocks `volume` gives it: a file's bytes a window
-/// at a time, an attribute's at once. The rest of a stream's last block is left as the sink holds it, zero.
+/// Write each stream `model` holds into the blocks `volume` gives it: a file's bytes and its
+/// resource fork's a window at a time, any other attribute's at once. The rest of a stream's
+/// last block is left as the sink holds it, zero.
 fn write_streams<W: Write + Seek>(
     sink: &mut ByteSink<W>,
     model: &ApfsModel,

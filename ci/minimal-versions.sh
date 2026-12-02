@@ -11,9 +11,11 @@
 # This resolves each direct dependency of the workspace to the lowest version its
 # requirement admits, with everything beneath them resolved to the newest as usual, and
 # type-checks every target with every feature against that graph. Resolving that way is
-# nightly-only (`-Z direct-minimal-versions`), so it runs under the nightly the public API
-# gate pins. It works on a copy of the tree, so the committed lockfile is never the one
-# rewritten.
+# nightly-only (`-Z direct-minimal-versions`), so the resolution runs under the nightly the
+# public API gate pins. The check runs under the toolchain the tree pins: a dependency beneath
+# a direct one may ask the compiler its version and use what that release made stable, which a
+# nightly from part-way through the release's cycle reports the version of and does not have.
+# It works on a copy of the tree, so the committed lockfile is never the one rewritten.
 #
 #   ci/minimal-versions.sh        resolve to the floors and check the workspace there
 set -euo pipefail
@@ -37,4 +39,4 @@ tar -C "$root" --exclude=target --exclude=crates/ferrosys/fuzz \
 cd "$copy"
 cargo "+$NIGHTLY" update -Z direct-minimal-versions --quiet
 CARGO_TARGET_DIR="$work/target" \
-    cargo "+$NIGHTLY" check --workspace --all-features --all-targets --quiet
+    cargo check --workspace --all-features --all-targets --quiet

@@ -7,6 +7,201 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 While the version is below `1.0`, the minor version is the breaking axis: a
 breaking change bumps the minor, and the patch covers backward-compatible fixes.
 
+## [Unreleased]
+
+A host tree is read with its extended attributes whichever release of rustix a build resolves,
+where 0.8.0 built against 1.1.6 read none. POSIX ACLs pass between ferrosys and GNU tar in both
+directions, and an image carries the mode and the lists a Linux kernel would have left. A btrfs
+is written in any of the four checksum algorithms. A crafted size costs a refusal where it cost
+an allocation, and an archive holds a file past 8 GiB in the form every reader frames.
+
+A breaking release, and these are the changes a caller can see:
+
+- `Acl::decode` returns `Result<Option<Acl>, AclError>`. `Ok(None)` is a value with no
+  entries, the version header alone or no bytes at all, which states that the entry has no
+  list, as `setxattr` reads it.
+- An ext or btrfs image built from an entry with an access list carries the list's bits in
+  its mode, and a minimal list as the mode alone. An image can differ from the one 0.8.0
+  wrote from the same inputs, under a fixed feature set as well.
+- A default list on anything but a directory is refused when the format is planned, as
+  `AclError::DefaultOnNonDirectory` inside the family's `ModelError::Acl`. `ArchiveSource`
+  reads such a member.
+- A strict read of a btrfs refuses a block of a system tree that records another tree as its
+  owner. A lenient read reads it, and a scan names it under either policy.
+- An extraction to a directory reports a default ACL on a regular file as
+  `HostError::UnsupportedAttribute`, which `skip_unsupported` leaves out, where it was
+  `HostError::Unprivileged`.
+- The LZFSE decoder refuses a block whose literals want more bits than their payload holds.
+- `CompressedFile::fork` is an `Option<FileContent>`, and `CompressedFile::new` takes one.
+  `FsTree::darwin` is `FsTree::compressed_form` and `FsTree::read_fork`.
+- `rewrite_identity` refuses a new UUID on an ext filesystem with `stable_inodes`, and on one
+  with `uninit_bg` and without `metadata_csum`.
+- An extraction writes an ext filesystem's `/lost+found` where it holds anything, and an ext
+  format takes a source's `/lost+found`.
+- An extraction to a directory closes the destination to every other user until the tree is
+  written, and removes the POSIX ACLs and `user` attributes the destination already had.
+- A path ending in `/` or `/.` resolves to a directory or to nothing.
+- `FormatPlan::fit` on ext can settle on a smaller size than 0.8.0 did for the same source.
+- `btrfs::ondisk::ChecksumType` is an enum of the four algorithms the format defines.
+  `SuperBlock::csum_type` is the value on disk, and `SuperBlock::checksum_type` is the
+  algorithm it names, where it names one.
+- `btrfs::ondisk::seal` is `ChecksumType::seal`, which names the algorithm.
+
+To migrate: a caller of `Acl::decode` handles `Ok(None)` as an entry with no list. A
+`CompressedFile` is given its fork as a `FileContent`, which a `Vec<u8>` converts into. A caller
+of `FsTree::darwin` reads the flags from `FsTree::bsd_flags` and the stored form from
+`FsTree::compressed_form`, or calls `apfs::Reader::darwin`. `seal(object)` is
+`ChecksumType::Crc32c.seal(object)`.
+
+A caller of `ChecksumType` writes `CRC32C`, `XXHASH64`, `SHA256` and `BLAKE2B` as `Crc32c`,
+`Xxhash64`, `Sha256` and `Blake2b`, `value` as `to_u16`, and `name` as `as_str`, which returns
+the word. `from_value` is `from_u16`, which returns `None` for a value the format does not
+define. `digest_len` and `field` return what they returned inside an `Option`. The algorithm
+an open filesystem is checksummed in is `Volume::checksum_type`.
+
+### Added
+
+- **`AccountNames`**, and `ArchiveSource::from_reader_with_names` and
+  `ArchiveSource::from_path_with_names`. A `SCHILY.acl.*` text record that names a user or
+  group by name resolves through the caller's table, then through the archive's own
+  `etc/passwd` and `etc/group`, wherever the archive holds them. A name neither defines is
+  `ArchiveError::AclNameUnresolved`, naming the member and the account. A fourth-field id is
+  the entry's id whenever the record carries one.
+- **`ArchiveSink` writes each list twice**: as the binary `SCHILY.xattr.system.posix_acl_*`
+  record and as `SCHILY.acl.access` or `SCHILY.acl.default` text naming every user and group
+  by number. GNU tar applies the text form when it extracts with `--acls`, so an archive
+  ferrosys writes extracts there with its lists.
+- **A btrfs is written in any of the four checksum algorithms the format defines**: crc32c,
+  which is the default, xxhash64, SHA-256 and BLAKE2b. `PlanRequest::checksum` names it and
+  `BtrfsLayout::checksum` carries it. The planner bounds the checksum tree by the digest's
+  width, so a volume that holds a tree under crc32c can be refused under SHA-256.
+  `FormatPlan::fit` sizes for the one named. `format -t btrfs --checksum` takes the same four
+  names, the format's receipt records the choice, and `inspect` prints the algorithm of any
+  btrfs.
+- **`ChecksumType::seal`**, its `NamedChoice` implementation, and `Serialize` for the type.
+- **`btrfs::Volume::checksum_type`** and **`btrfs::ondisk::SuperBlock::checksum_type`**.
+- **`btrfs::FormatOptions::features`** replaces the two feature words in one call.
+- **`btrfs::ModelError::Acl`**: a btrfs format holds each list to the same rules as ext.
+- **`FsTree::compressed_form` and `FsTree::read_fork`**, and `apfs::Reader` methods of the same
+  names: a compressed file's header and its resource fork's length, and the fork read in parts.
+- **`ext::IdentityError::UuidIsStable` and `UuidWouldInvalidateDescriptors`**, the two refusals
+  of a new UUID above. A label changes on either filesystem, and so does rewriting the UUID it
+  already carries.
+- **`btrfs::Mirror::Unverifiable`**: a copy of the superblock that names a checksum algorithm
+  the format does not define.
+
+### Changed
+
+- **The `dir` feature's floor is rustix 1.1.6**, the release RUSTSEC-2026-0486 names.
+- **`btrfs::FormatOptions` documents the smallest volume each replication takes**, `format` that
+  it returns the image's bytes, and `ondisk::name_hash` the register it returns.
+- **A FAT directory read costs what the directory's chain holds.** Each one allocated a bit
+  for every cluster of the volume, up to 32 MiB. FAT and exFAT share one sparse set.
+- **LZVN, LZFSE and LZO copy a match in block moves**, which shortens the decode of a long run
+  most.
+- **A `ustar` header ferrosys writes holds octal in every field.** A size past 8 GiB has a PAX
+  `size` record, and a number its field cannot hold is in a record whole: the field holds the
+  largest it can for an owner, a group or a time, and zero for a size.
+- **An `ImageSource` of an APFS volume holds no compressed file's resource fork.** Each is read
+  when its file is placed, as the content of every other file is.
+- **A FAT short name's numeric tail is found where the last search left off.** A directory of
+  names that shorten alike asked after every tail again for each name, which grew with the
+  square of the names. The names written are the same.
+- **A member whose name or link target is not UTF-8 opens its PAX records with
+  `hdrcharset=BINARY`.** A reader that converts names from UTF-8 refused such a member.
+- **`FormatPlan::fit` documents one guarantee in every family**: the size it returns formats,
+  and one allocation unit less does not.
+
+### Fixed
+
+- **A host tree is read with every extended attribute it holds.** Built against rustix 1.1.6,
+  0.8.0 asked for the attributes' size with a call that answers zero, and read a file as having
+  none. `format --from-dir` and `DirectorySource` wrote a tree without its ACLs, file
+  capabilities and `user` attributes, and reported nothing. A build that resolved its
+  dependencies on or after 2026-10-27 has that release of rustix. A build from the lockfile
+  0.8.0 was published with does not.
+- **An ext UUID change leaves every group descriptor's checksum valid, or is refused.** Under
+  `uninit_bg` without `metadata_csum` each descriptor's checksum covers the UUID, and the change
+  was made without them.
+- **An ext UUID change leaves a filesystem with `stable_inodes` as it is.** The feature says the
+  UUID does not change.
+- **An ext UUID change patches a journal superblock or nothing.** Where the journal's map led to
+  a block of something else, sixteen bytes of it were overwritten. The image is refused
+  untouched. `identity` exits 4 for a damaged journal superblock, as for a damaged superblock,
+  where it exited 8.
+- **An ext superblock whose block count wraps its inode total is refused.** The total is held
+  to the inodes per group times the groups, and the product was taken in 64 bits without a
+  check. A crafted block count panicked a build with overflow checks, and a build without them
+  opened the filesystem where the product wrapped onto its total.
+- **An extraction changes the node it made and not what holds its name.** A special node's mode
+  was set through its name, which a process able to write into the destination could replace
+  with a symbolic link. Each link and special node is held from the moment it is made and
+  changed through that handle, and a name already replaced is `HostError::Replaced`.
+- **An archive, a host tree and an image source hold what an ext `/lost+found` holds.** The
+  directory was left out with everything in it.
+- **How many findings a report may hold does not decide whether a strict exFAT open accepts a
+  volume.** A deviation past `Limits::max_findings` was dropped before the policy saw it. At a
+  cap of zero a volume whose boot checksum fails opened, and one with a second up-case table
+  opened with none.
+- **An extraction into an existing directory leaves nothing of what it held.** A `user`
+  attribute the image does not record stayed, and so did an access ACL with no default ACL
+  beside it.
+- **A FAT lookup matches a long name in any case of its letters**, as the writer and a scan
+  compare two. It matched the ASCII letters alone, so `/CAFÉ.TXT` did not find `/Café.txt`.
+- **A path ending in a separator names a directory.** `/etc/hostname/` and `/etc/hostname/.`
+  resolved to the file, and a symbolic link followed by a separator was not followed where the
+  last component was asked for as it is.
+- **`FormatPlan::fit` on ext finds a size below a step in the filesystem's own structures.** The
+  size one block below a larger journal, another block group or another row of inode-table
+  blocks leaves more free than the one after it, and a request it met could be answered with a
+  size up to 16 MiB larger.
+- **A btrfs whose checksum algorithm the format does not define is
+  `ReadError::UnsupportedChecksum`.** It was reported as damaged, its checksum never having been
+  computed. A refusal names the copy of the superblock it is about, where it named the first.
+- **An archive GNU tar writes with `--acls --xattrs` reads.** A member carrying both forms
+  of a list reads as its binary record, wherever the two sit among its records, and the text
+  beside it is not read. A member whose list named an account the writing host could name
+  (`user:root:r--`) was refused.
+- **An empty `SCHILY.acl.*` record states no list.** GNU tar writes an empty
+  `SCHILY.acl.default` for a directory that has an access list and no default list, and such
+  a member was refused.
+- **The text grammar is libacl's.** An empty permission field (`o::`) is refused. Whitespace
+  inside an entry is refused, and whitespace around a separator is accepted. A `#` comment
+  runs to the end of its line, so a comma-separated record holding one reads the entries
+  libacl and GNU tar read. A mask or other entry naming somebody, a fifth field, and an id
+  past thirty-two bits, signed or prefixed are refused.
+- **A binary list's tags are in the kernel's order.** A value whose tags are out of the
+  order `setxattr` requires is `AclError::Malformed`, where it was sorted and accepted. Named
+  ids within their run may arrive in any order, and are written in ascending order.
+- **A btrfs format refuses a `system.posix_acl_*` value that is not a list**, where it was
+  stored as given.
+- **`HostError::Acl` says what an undefined id means.** A host tree read inside a user
+  namespace hands back a list naming an id the namespace does not map with the reserved
+  undefined id, and the message says so.
+- **A whole-file read is held to what it is a read of.** `btrfs::Reader::read_data` of a
+  directory allocated the size its inode records, and `link_target` of a link whatever length
+  its inode gives; a directory has no contents, and a target longer than any path is refused.
+  Where the allocator has no room for a file, ext, btrfs and APFS return an I/O error of kind
+  `OutOfMemory`, and the process goes on.
+- **`btrfs::Reader::verify_data` refuses a record whose end no sector can hold.** Rounding it
+  up left the address space, which panicked in a build that checks arithmetic.
+- **An LZFSE command payload is read to its last bit.** A block whose last commands were read
+  from bits already held was refused.
+- **A zstd frame declaring the window of a whole 128 KiB run is read**, whatever it decodes
+  into, as a writer that streams declares one. A btrfs extent holding such a frame was refused.
+- **`extract` reads a block device under its default cap.** The default `--max-file-bytes` is a
+  multiple of the image's length, which came from metadata and is zero for a block device, so
+  every file with contents was refused.
+- **An extraction makes a device node, a FIFO and a socket for its own process alone**, and
+  gives each its recorded mode once its owner is set.
+- **A PAX record of a one-byte key and an empty value is read**, where it was refused as
+  malformed.
+- **`Civil::to_secs` answers for every date.** One past the instants an `i64` counts is the
+  last of them, where the arithmetic overflowed, and a year before 0 is written to four digits
+  after its sign.
+- **The command line prints every path in a failure escaped**: one the filesystem does not
+  hold, and one that is not a regular file, were printed as their bytes.
+
 ## [0.8.0] - 2026-11-10
 
 The library's default build compiles this project's code under MIT OR Apache-2.0 alone, and

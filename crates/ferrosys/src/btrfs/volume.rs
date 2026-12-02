@@ -122,6 +122,12 @@ pub enum Mirror {
     Absent,
     /// A superblock whose checksum does not cover it.
     Damaged,
+    /// A superblock naming a checksum algorithm the format does not define, so whether its
+    /// checksum covers it is not something to be computed.
+    Unverifiable {
+        /// The on-disk value.
+        csum_type: u16,
+    },
     /// A superblock that records a different location as its own, which is what an image
     /// carved out of a disk at the wrong offset looks like — the checksum still verifies,
     /// because the address it disagrees about is inside what the checksum covers.
@@ -205,12 +211,17 @@ pub struct Volume<R> {
     /// order of magnitude larger than every other family's, and the enum that holds one of
     /// each is as large as its largest variant.
     superblock: Box<SuperBlock>,
+    /// The algorithm the superblock verified in.
+    checksum: ChecksumType,
     mirrors: [Mirror; MIRRORS.len()],
     chunks: ChunkMap,
     /// Tree blocks already read and verified. See [`TREE_CACHE_BYTES`].
     cache: BlockCache<TreeBlock>,
     /// Tree blocks read through a later copy. See [`read_through`](Self::read_through).
     read_through: BTreeMap<u64, ReadThrough>,
+    /// Tree blocks recording another tree as their owner, under a lenient read. See
+    /// [`owned_by_another`](Self::owned_by_another).
+    owned_by_another: BTreeMap<u64, u64>,
     /// Chunks the chunk tree maps differently from the bootstrap array, under a lenient read.
     /// See [`bootstrap_conflicts`](Self::bootstrap_conflicts).
     bootstrap_conflicts: Vec<u64>,
@@ -258,7 +269,9 @@ impl<R: Read + Seek> Volume<R> {
         let base = options.base;
         let mut src = Bounded::new(src, base, options.len);
         let mut found = [Mirror::Absent; MIRRORS.len()];
-        let mut candidates: [Option<SuperBlock>; MIRRORS.len()] = [None, None, None];
+        // Each copy that verifies, with the algorithm it verified in.
+        let mut candidates: [Option<(SuperBlock, ChecksumType)>; MIRRORS.len()] =
+            [None, None, None];
         // Each candidate's bytes, so the copies that were not chosen can be held against the
         // one that was.
         let mut records: [Option<Vec<u8>>; MIRRORS.len()] = [None, None, None];
@@ -286,7 +299,13 @@ impl<R: Read + Seek> Volume<R> {
                 found[index] = Mirror::Absent;
                 continue;
             };
-            if !checksum_holds(&bytes, superblock.csum_type) {
+            let Some(checksum) = superblock.checksum_type() else {
+                found[index] = Mirror::Unverifiable {
+                    csum_type: superblock.csum_type,
+                };
+                continue;
+            };
+            if !checksum.holds(&bytes) {
                 found[index] = Mirror::Damaged;
                 continue;
             }
@@ -299,7 +318,7 @@ impl<R: Read + Seek> Volume<R> {
             found[index] = Mirror::Present {
                 generation: superblock.generation,
             };
-            candidates[index] = Some(superblock);
+            candidates[index] = Some((superblock, checksum));
             records[index] = Some(bytes);
         }
 
@@ -310,12 +329,12 @@ impl<R: Read + Seek> Volume<R> {
         // observed, the pinned `mkfs.btrfs` leaves a copy at 256 GiB in place when it formats
         // a smaller filesystem on a larger device — and the newest of those is no copy of
         // this one. Where the primary does not verify, the copies are all there is.
-        if let Some(primary) = &candidates[0] {
+        if let Some((primary, _)) = &candidates[0] {
             let (fsid, device) = (primary.fsid, primary.dev_item.total_bytes);
             for (index, &at) in MIRRORS.iter().enumerate().skip(1) {
                 let state = match &candidates[index] {
                     Some(_) if !holds_mirror(device, at) => Mirror::OutsideDevice,
-                    Some(copy) if copy.fsid != fsid => Mirror::Foreign,
+                    Some((copy, _)) if copy.fsid != fsid => Mirror::Foreign,
                     _ => continue,
                 };
                 found[index] = state;
@@ -329,33 +348,35 @@ impl<R: Read + Seek> Volume<R> {
         let chosen = candidates
             .iter()
             .enumerate()
-            .filter_map(|(index, sb)| sb.as_ref().map(|sb| (index, sb)))
+            .filter_map(|(index, copy)| copy.as_ref().map(|(sb, _)| (index, sb)))
             .max_by_key(|(index, sb)| (sb.generation, std::cmp::Reverse(*index)))
             .map(|(index, _)| index);
         let Some(chosen) = chosen else {
-            // Nothing usable. Which of the two things went wrong is worth telling apart: a
-            // source with no btrfs in it is a different answer from a btrfs whose superblock
-            // has been damaged, and a caller pointed at the wrong file wants the first.
-            return Err(
-                match found.iter().find(|m| {
-                    !matches!(
-                        m,
-                        Mirror::Absent | Mirror::OutsideDevice | Mirror::Truncated
-                    )
-                }) {
-                    Some(Mirror::Damaged) => ReadError::BadChecksum {
+            // Nothing usable. Which of these went wrong is worth telling apart: a source with
+            // no btrfs in it is a different answer from a btrfs whose superblock has been
+            // damaged, or from one checksummed in a way nothing here computes, and a caller
+            // pointed at the wrong file wants the first. The first copy there is anything to
+            // say of is the one the answer is about, at the place it was read from.
+            return Err(found
+                .iter()
+                .zip(MIRRORS)
+                .find_map(|(state, at)| match *state {
+                    Mirror::Damaged => Some(ReadError::BadChecksum {
                         object: "superblock",
-                        at: MIRRORS[0],
-                    },
-                    Some(&Mirror::Misplaced { bytenr }) => ReadError::MisplacedSuperblock {
-                        expected: MIRRORS[0],
+                        at,
+                    }),
+                    Mirror::Unverifiable { csum_type } => {
+                        Some(ReadError::UnsupportedChecksum { csum_type })
+                    }
+                    Mirror::Misplaced { bytenr } => Some(ReadError::MisplacedSuperblock {
+                        expected: at,
                         bytenr,
-                    },
-                    _ => ReadError::NotBtrfs,
-                },
-            );
+                    }),
+                    _ => None,
+                })
+                .unwrap_or(ReadError::NotBtrfs));
         };
-        let superblock = candidates[chosen]
+        let (superblock, checksum) = candidates[chosen]
             .take()
             .expect("the chosen copy was parsed");
 
@@ -395,6 +416,10 @@ impl<R: Read + Seek> Volume<R> {
                     Mirror::Truncated => "the source is shorter than the device it describes",
                     Mirror::Absent => "a copy of the superblock is missing",
                     Mirror::Damaged => "a copy of the superblock fails its checksum",
+                    Mirror::Unverifiable { .. } => {
+                        "a copy of the superblock names a checksum algorithm the format does not \
+                         define"
+                    }
                     Mirror::Misplaced { .. } => {
                         "a copy of the superblock records another place as its own"
                     }
@@ -428,10 +453,12 @@ impl<R: Read + Seek> Volume<R> {
             policy: options.policy,
             limits: options.limits,
             superblock: Box::new(superblock),
+            checksum,
             mirrors: found,
             chunks,
             cache,
             read_through: BTreeMap::new(),
+            owned_by_another: BTreeMap::new(),
             bootstrap_conflicts: Vec::new(),
             source_bytes,
         };
@@ -443,6 +470,12 @@ impl<R: Read + Seek> Volume<R> {
     #[must_use]
     pub fn superblock(&self) -> &SuperBlock {
         &self.superblock
+    }
+
+    /// The algorithm every checksum of the filesystem is in.
+    #[must_use]
+    pub fn checksum_type(&self) -> ChecksumType {
+        self.checksum
     }
 
     /// What was found at each of the three superblock locations, in the order [`MIRRORS`]
@@ -660,7 +693,7 @@ impl<R: Read + Seek> Volume<R> {
             offset_of(self.base, physical, 1).ok_or(ReadError::UnmappedLogical { logical, len })?;
         let bytes = read_exact_at(&mut self.src, offset, len as usize)?;
 
-        if !checksum_holds(&bytes, self.superblock.csum_type) {
+        if !self.checksum.holds(&bytes) {
             return Err(ReadError::BadChecksum {
                 object: "tree block",
                 at: logical,
@@ -705,6 +738,19 @@ impl<R: Read + Seek> Volume<R> {
     /// refuses the block instead.
     pub(super) fn read_through(&self) -> &BTreeMap<u64, ReadThrough> {
         &self.read_through
+    }
+
+    /// Record that the block at `logical`, reached through a tree that shares no block with
+    /// another, records `owner` as the tree it belongs to.
+    pub(super) fn found_owned_by(&mut self, logical: u64, owner: u64) {
+        self.owned_by_another.insert(logical, owner);
+    }
+
+    /// Every block this volume has read that records another tree than the one it was reached
+    /// through as its owner, by logical address, and the owner it records. Only a lenient read
+    /// reads one; a strict one refuses it.
+    pub(super) fn owned_by_another(&self) -> &BTreeMap<u64, u64> {
+        &self.owned_by_another
     }
 
     /// The logical start of every chunk the chunk tree maps differently from the superblock's
@@ -1082,19 +1128,6 @@ impl TreeBlock {
     }
 }
 
-/// Whether an object's stored checksum covers the bytes it was read as.
-///
-/// The bytes are the ones that came off the device, never a value re-serialized through this
-/// crate's own types: a structure whose coverage of a format is partial cannot reproduce a
-/// foreign tool's bytes, and a verifier built on one would report every filesystem it did not
-/// write as damaged.
-///
-/// A value the format does not define answers `false` — but a filesystem carrying one never
-/// reaches here, because [`check_readable`] refuses it by its number at open.
-fn checksum_holds(object: &[u8], csum_type: ChecksumType) -> bool {
-    csum_type.holds(object)
-}
-
 /// Whether two superblock records are copies of one: the same bytes outside the checksum
 /// field and the location each records as its own, which are the two fields every copy a
 /// transaction writes has to itself.
@@ -1111,11 +1144,6 @@ fn same_record(a: &[u8], b: &[u8]) -> bool {
 /// Each refusal names what it would take to read it rather than reporting an unexpected value,
 /// because every one of these is a filesystem that is *fine* and simply beyond this reader.
 fn check_readable(sb: &SuperBlock) -> Result<(), ReadError> {
-    if sb.csum_type.digest_len().is_none() {
-        return Err(ReadError::UnsupportedChecksum {
-            csum_type: sb.csum_type.value(),
-        });
-    }
     let unsupported = sb.incompat_flags.without(SUPPORTED_INCOMPAT);
     if !unsupported.is_empty() {
         let mut names = String::new();
@@ -1733,7 +1761,7 @@ mod tests {
             compat_flags: CompatFlags::NONE,
             compat_ro_flags: CompatRoFlags::NONE,
             incompat_flags: IncompatFlags::MIXED_BACKREF,
-            csum_type: ChecksumType::CRC32C,
+            csum_type: ChecksumType::Crc32c.to_u16(),
             root_level: 0,
             chunk_root_level: 0,
             log_root_level: 0,
@@ -1848,30 +1876,6 @@ mod tests {
     }
 
     #[test]
-    fn every_checksum_algorithm_the_format_defines_is_read_and_another_is_named() {
-        // Each of the four is computed, so a filesystem checksummed by any of them opens.
-        for value in [0u16, 1, 2, 3] {
-            let sb = SuperBlock {
-                csum_type: ChecksumType::from_value(value),
-                ..a_superblock()
-            };
-            check_readable(&sb).unwrap_or_else(|e| panic!("checksum type {value}: {e}"));
-        }
-        // A value past them names no digest at all, and comparing bytes against one would
-        // report every block of the filesystem as damaged, which says nothing true about it.
-        for value in [4u16, 9, u16::MAX] {
-            let sb = SuperBlock {
-                csum_type: ChecksumType::from_value(value),
-                ..a_superblock()
-            };
-            assert!(matches!(
-                check_readable(&sb),
-                Err(ReadError::UnsupportedChecksum { .. })
-            ));
-        }
-    }
-
-    #[test]
     fn a_superblock_describing_another_filesystems_device_is_refused() {
         let mut sb = a_superblock();
         sb.dev_item.fsid = [0x22; 16];
@@ -1976,7 +1980,14 @@ mod tests {
         /// say about it.
         type Damage = (&'static str, Box<dyn Fn(&mut Forge)>, Mirror);
 
-        let damage: [Damage; 5] = [
+        let damage: [Damage; 6] = [
+            (
+                "a checksum algorithm the format does not define",
+                Box::new(|f: &mut Forge| {
+                    f.amend_superblock(1, |sb| sb.csum_type = 9);
+                }),
+                Mirror::Unverifiable { csum_type: 9 },
+            ),
             (
                 "a checksum that no longer covers it",
                 Box::new(|f: &mut Forge| {
@@ -2037,6 +2048,87 @@ mod tests {
                 super::super::forge::GENERATION
             );
         }
+    }
+
+    #[test]
+    fn what_no_copy_of_the_superblock_can_be_read_for_is_named_where_it_is() {
+        // An algorithm the format does not define is not a checksum that failed: nothing was
+        // computed, and a newer format's filesystem is not a damaged one. Comparing bytes
+        // against no digest would report every block of it as damaged, which says nothing true
+        // about it. Through the opener, under either policy.
+        let unknown = |sb: &mut SuperBlock| sb.csum_type = 9;
+        type Apply = fn(&mut Forge, &dyn Fn(&mut SuperBlock));
+        let cases: [(&str, Apply, ReadError); 5] = [
+            (
+                "both copies name it",
+                |f, unknown| {
+                    f.amend_superblock(0, unknown).amend_superblock(1, unknown);
+                },
+                ReadError::UnsupportedChecksum { csum_type: 9 },
+            ),
+            (
+                "the first names it and the second is damaged",
+                |f, unknown| {
+                    f.amend_superblock(0, unknown).break_superblock(1);
+                },
+                ReadError::UnsupportedChecksum { csum_type: 9 },
+            ),
+            (
+                "the first is damaged",
+                |f, _| {
+                    f.break_superblock(0).break_superblock(1);
+                },
+                ReadError::BadChecksum {
+                    object: "superblock",
+                    at: MIRRORS[0],
+                },
+            ),
+            (
+                "the first is not there and the second is damaged",
+                |f, _| {
+                    f.erase_superblock(0).break_superblock(1);
+                },
+                ReadError::BadChecksum {
+                    object: "superblock",
+                    at: MIRRORS[1],
+                },
+            ),
+            (
+                "the first is not there and the second is the first's",
+                |f, _| {
+                    f.copy_superblock(0, 1).erase_superblock(0);
+                },
+                ReadError::MisplacedSuperblock {
+                    expected: MIRRORS[1],
+                    bytenr: MIRRORS[0],
+                },
+            ),
+        ];
+        for (what, apply, expected) in cases {
+            let mut forge = Forge::of_size(TWO_MIRRORS);
+            apply(&mut forge, &unknown);
+            for policy in [ReadPolicy::Strict, ReadPolicy::Lenient] {
+                let options = OpenOptions::new().policy(policy);
+                let err = Volume::open_with(forge.source(), options).err();
+                assert_eq!(
+                    err.map(|e| format!("{e:?}")),
+                    Some(format!("{expected:?}")),
+                    "{what}, {policy:?}"
+                );
+            }
+        }
+
+        // And where one copy names it and another verifies, the filesystem is read through
+        // the other.
+        let mut forge = Forge::of_size(TWO_MIRRORS);
+        forge.amend_superblock(0, unknown);
+        let volume = Volume::open_with(
+            forge.source(),
+            OpenOptions::new().policy(ReadPolicy::Lenient),
+        )
+        .expect("the second copy is intact");
+        assert_eq!(volume.mirrors()[0], Mirror::Unverifiable { csum_type: 9 });
+        assert!(matches!(volume.mirrors()[1], Mirror::Present { .. }));
     }
 
     #[test]
@@ -2176,29 +2268,5 @@ mod tests {
         // neither refused nor recorded.
         let clean = Volume::open(Forge::new().source()).expect("the forged filesystem");
         assert!(clean.bootstrap_conflicts().is_empty());
-    }
-
-    #[test]
-    fn a_checksum_is_only_held_to_hold_for_the_algorithm_that_produced_it() {
-        let mut object = vec![0u8; SUPER_INFO_SIZE];
-        object[64..72].copy_from_slice(&ondisk::MAGIC);
-        let digest = ondisk::checksum(&object);
-        object[..4].copy_from_slice(&digest.to_le_bytes());
-        assert!(checksum_holds(&object, ChecksumType::CRC32C));
-
-        // A byte anywhere past the field changes it.
-        object[100] ^= 0xff;
-        assert!(!checksum_holds(&object, ChecksumType::CRC32C));
-        object[100] ^= 0xff;
-        assert!(checksum_holds(&object, ChecksumType::CRC32C));
-
-        // Something in the padding behind a four-byte digest is a field written by a tool
-        // that did not agree about the algorithm.
-        object[7] = 1;
-        assert!(!checksum_holds(&object, ChecksumType::CRC32C));
-        object[7] = 0;
-
-        // And an algorithm this crate does not compute never answers "it holds".
-        assert!(!checksum_holds(&object, ChecksumType::SHA256));
     }
 }

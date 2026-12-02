@@ -47,7 +47,9 @@
 use std::collections::BTreeSet;
 use std::io::{Read, Seek};
 
-use super::ondisk::DiskKey;
+use crate::finding::Severity;
+
+use super::ondisk::{DiskKey, objectid};
 use super::volume::{ReadError, TreeBlock, TreeRoot, Volume};
 
 /// One item, taken out of the tree that held it.
@@ -250,13 +252,14 @@ impl<'a, R: Read + Seek> Tree<'a, R> {
     /// The child at `index` of `parent`, with every guard a descent applies to one, and the
     /// bound the child's own children sit below.
     ///
-    /// Five of them, and each catches something the others cannot: an address already visited
+    /// Six of them, and each catches something the others cannot: an address already visited
     /// is a tree that is not one, a block from another transaction than the pointer records is
     /// not the committed one, a child that is not exactly one level below its parent is a
-    /// descent with no decreasing measure, a leaf whose items are not packed hands back one
-    /// record's bytes under another record's key, and keys out of order or out of the place
-    /// the parent's keys give them steer a search past what the tree holds. Every descent in
-    /// this module goes through here so that none of the five can be forgotten in one of them.
+    /// descent with no decreasing measure, a block recording another tree as its owner is not
+    /// this tree's, a leaf whose items are not packed hands back one record's bytes under
+    /// another record's key, and keys out of order or out of the place the parent's keys give
+    /// them steer a search past what the tree holds. Every descent in this module goes through
+    /// here so that none of the six can be forgotten in one of them.
     ///
     /// `below` is the bound `parent` itself sits under — the key its own parent records for
     /// the block after it, or none at the right edge of the tree.
@@ -292,9 +295,32 @@ impl<'a, R: Read + Seek> Tree<'a, R> {
                 parent: level,
             });
         }
+        self.check_owner(&child)?;
         child.check_leaf_packing()?;
         child.check_keys(Some(pointer.key), child_below)?;
         Ok((child, child_below))
+    }
+
+    /// Hold `block` to recording this tree as its owner, where the tree is one that shares no
+    /// block with another.
+    ///
+    /// Nothing a descent depends on is at stake, so a block that passes every other guard is
+    /// damage a strict read refuses, and that a lenient one reads and leaves for a scan to
+    /// report.
+    fn check_owner(&mut self, block: &TreeBlock) -> Result<(), ReadError> {
+        let owner = block.header().owner;
+        if owner == self.root.objectid || !objectid::shares_no_block(self.root.objectid) {
+            return Ok(());
+        }
+        let logical = block.header().bytenr;
+        if self.volume.policy().is_fatal(Severity::Structural) {
+            return Err(ReadError::BadTreeBlock {
+                logical,
+                fault: "the block records another tree as its owner",
+            });
+        }
+        self.volume.found_owned_by(logical, owner);
+        Ok(())
     }
 
     /// How many items the tree holds, having read and verified every block on the way.
@@ -328,6 +354,7 @@ impl<'a, R: Read + Seek> Tree<'a, R> {
                 parent: self.root.level,
             });
         }
+        self.check_owner(&block)?;
         block.check_leaf_packing()?;
         block.check_keys(None, None)?;
         Ok(block)
@@ -456,9 +483,8 @@ mod tests {
     use super::*;
     use crate::btrfs::forge::{
         CHUNK_LENGTH, CHUNK_LOGICAL, FIRST_FREE_AT, Forge, NODE_SIZE, ROOT_TREE_AT, leaf, node,
-        seal,
     };
-    use crate::btrfs::ondisk::{Header, Item, ItemType, objectid};
+    use crate::btrfs::ondisk::{ChecksumType, Header, Item, ItemType, objectid};
     use crate::{Limits, OpenOptions};
 
     /// A key in the root tree's own namespace, so a forged tree sorts the way a real one does.
@@ -1072,11 +1098,10 @@ mod tests {
             volume.tree(root).count_items().expect("a well-formed tree"),
             39
         );
-        // And the seal the forge applies is the format's own recipe, not a second spelling of
-        // it: a block resealed by hand verifies exactly as one the forge wrote does.
+        // And a block sealed by hand verifies exactly as one the forge wrote does.
         let mut block = leaf(FIRST_FREE_AT, objectid::ROOT_TREE, &items(1..4));
         block[Header::SIZE] ^= 0xff;
-        seal(&mut block);
+        ChecksumType::Crc32c.seal(&mut block);
         forge.block(FIRST_FREE_AT, &block);
         let mut volume = Volume::open(forge.source()).expect("a well-formed filesystem");
         assert!(volume.read_block(FIRST_FREE_AT).is_ok());

@@ -285,6 +285,20 @@ pub enum ModelError {
         /// The target it names.
         target: Vec<u8>,
     },
+    /// An entry carries a `system.posix_acl_*` attribute whose value is not a POSIX ACL, or a
+    /// default ACL on something other than a directory.
+    #[error(
+        "{}: has an invalid ACL: {source}",
+        crate::escape::printable(.path)
+    )]
+    #[non_exhaustive]
+    Acl {
+        /// The entry's path.
+        path: Vec<u8>,
+        /// What is wrong with the list.
+        #[source]
+        source: crate::acl::AclError,
+    },
     /// An attribute's name is empty, holds a NUL, or is longer than the 255 bytes `xattr(7)`
     /// documents for a Linux attribute name: a host and an archive take a name as a C string,
     /// which ends at its first NUL. Observed: the pinned `btrfs check` refuses a 305-byte name
@@ -983,6 +997,25 @@ impl Builder {
                 path,
             });
         }
+        // Each POSIX ACL is held to the rules the kernel keeps when it stores one, which may
+        // set the mode's permission bits. btrfs stores a list in the form every boundary
+        // speaks. A hard link's mode is its target's and is not taken; its lists are settled
+        // the same way so they compare with the target's.
+        let settled = crate::acl::settle(
+            meta.mode,
+            matches!(kind, EntryKind::Directory),
+            &xattrs,
+            crate::acl::Acl::encode,
+        )
+        .map_err(|source| ModelError::Acl {
+            path: path.clone(),
+            source,
+        })?;
+        let meta = crate::source::Metadata {
+            mode: settled.mode,
+            ..meta
+        };
+        let xattrs = settled.xattrs;
         let key = canonical_key(&path);
 
         // The root directory of the top-level subvolume already exists; a source naming it says
@@ -1561,6 +1594,60 @@ mod tests {
         assert_eq!(model.content.directories, 1);
         assert_eq!(model.content.files, 0);
         assert!(model.fidelity.is_faithful());
+    }
+
+    #[test]
+    fn an_access_list_and_the_mode_are_held_to_the_kernels_rules() {
+        use crate::acl::{Acl, AclEntry, AclQualifier};
+        let entry = |who, perm| AclEntry { who, perm };
+        let named = Acl::new(vec![
+            entry(AclQualifier::UserObj, Acl::READ | Acl::WRITE),
+            entry(AclQualifier::User(1000), Acl::READ),
+            entry(AclQualifier::GroupObj, Acl::READ),
+            entry(AclQualifier::Mask, Acl::READ | Acl::WRITE),
+            entry(AclQualifier::Other, Acl::READ),
+        ])
+        .expect("a list");
+        let minimal = Acl::new(vec![
+            entry(AclQualifier::UserObj, Acl::READ | Acl::WRITE),
+            entry(AclQualifier::GroupObj, Acl::READ),
+            entry(AclQualifier::Other, 0),
+        ])
+        .expect("a list");
+        let model = model_of(
+            TreeBuilder::new()
+                .file(b"/named".to_vec(), b"x", meta())
+                .xattr(Acl::ACCESS_NAME.to_vec(), named.encode())
+                .file(b"/minimal".to_vec(), b"x", meta())
+                .xattr(Acl::ACCESS_NAME.to_vec(), minimal.encode()),
+        );
+        // The stored list's bits are the mode's, its group bits the mask's; btrfs stores the
+        // list in the form every boundary speaks.
+        let file = object(&model, 0, 258);
+        assert_eq!(file.meta.mode, 0o664);
+        assert_eq!(file.xattrs.len(), 1);
+        assert_eq!(file.xattrs[0].value, named.encode());
+        // A minimal list is the mode, and no attribute.
+        let file = object(&model, 0, 257);
+        assert_eq!(file.meta.mode, 0o640);
+        assert!(file.xattrs.is_empty());
+
+        // Only a directory carries a default list.
+        let err = error_of(
+            TreeBuilder::new()
+                .file(b"/f".to_vec(), b"x", meta())
+                .xattr(Acl::DEFAULT_NAME.to_vec(), minimal.encode()),
+        );
+        assert!(
+            matches!(
+                &err,
+                ModelError::Acl {
+                    source: crate::acl::AclError::DefaultOnNonDirectory,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
     }
 
     #[test]

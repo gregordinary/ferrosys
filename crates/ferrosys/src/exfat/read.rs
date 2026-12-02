@@ -63,6 +63,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::ops::ControlFlow;
 
 use crate::bytes::{get_u16, get_u32, get_u64};
+use crate::cluster_set::ClusterSet;
 use crate::fidelity::Synthesis;
 use crate::finding::{Family, Finding, Findings, Severity};
 use crate::io::{Bounded, offset_of, read_exact_at};
@@ -1615,6 +1616,31 @@ enum OnDeviation<'a> {
     },
 }
 
+/// The deviations an open meets, each held to the policy as it is met.
+///
+/// What the policy refuses is kept apart from what a report will carry, so how many deviations
+/// a caller has room for decides how many it is told of and not whether the volume opens.
+struct Deviations {
+    policy: ReadPolicy,
+    /// The first deviation the policy makes fatal.
+    refused: Option<ReadError>,
+    /// The others, bounded as a scan's report is: what an open holds of them is the caller's
+    /// limit and not the volume's to choose.
+    kept: Findings<Anomaly>,
+}
+
+impl Deviations {
+    /// Record `err` as a deviation the open met.
+    fn push(&mut self, err: ReadError) {
+        let anomaly = err.anomaly();
+        if self.policy.is_fatal(anomaly.severity) {
+            self.refused.get_or_insert(err);
+        } else {
+            self.kept.push(anomaly);
+        }
+    }
+}
+
 /// The allocation a benign entry describes: a primary or secondary entry this reader does not
 /// interpret, carrying `AllocationPossible` in the generic template's flags (documented). A
 /// scan claims its clusters as it claims a stream's, so they are neither lost nor free to
@@ -1793,29 +1819,24 @@ impl<R: Read + Seek> Reader<R> {
             chain_cursor: None,
         };
 
-        // Bounded as a scan's report is, so what an open holds of the deviations it meets is
-        // the caller's limit and not the volume's to choose.
-        let mut deviations = Findings::new(options.limits.max_findings);
+        let mut deviations = Deviations {
+            policy: options.policy,
+            refused: None,
+            kept: Findings::new(options.limits.max_findings),
+        };
         reader.check_boot_regions(&mut deviations)?;
         reader.check_revision(&mut deviations);
         reader.check_volume_state(&mut deviations);
         reader.root_bytes = reader.measure_root()?;
         reader.load_residents(&mut deviations)?;
 
-        // The policy is applied once, after everything an open reads has been read, so a
+        // The policy's verdict is drawn once, after everything an open reads has been read, so a
         // strict open reports the first deviation in the order the volume is laid out rather
         // than in the order this happens to check.
-        let (deviations, truncated) = deviations.into_parts();
-        for err in deviations {
-            let anomaly = err.anomaly();
-            if options.policy.is_fatal(anomaly.severity) {
-                return Err(err);
-            }
-            reader.open_anomalies.push(anomaly);
+        if let Some(err) = deviations.refused {
+            return Err(err);
         }
-        if truncated {
-            reader.open_anomalies.is_full();
-        }
+        reader.open_anomalies = deviations.kept;
         Ok(reader)
     }
 
@@ -1903,7 +1924,7 @@ impl<R: Read + Seek> Reader<R> {
     /// The main region is preferred whatever the backup says. A reader that fell back to the
     /// backup would open a volume under a geometry no driver uses, and every driver reads
     /// sector 0.
-    fn check_boot_regions(&mut self, out: &mut Findings<ReadError>) -> Result<(), ReadError> {
+    fn check_boot_regions(&mut self, out: &mut Deviations) -> Result<(), ReadError> {
         for region in [MAIN_BOOT_REGION_SECTOR, BOOT_REGION_SECTORS] {
             // The eleven sectors the checksum covers, then the sector holding it.
             let covered = self.read_sectors(region, CHECKSUM_SECTOR)?;
@@ -1953,12 +1974,7 @@ impl<R: Read + Seek> Reader<R> {
     /// One report per region rather than one per sector: eight sectors that were zeroed
     /// together are one fact about the region, and a scan that spent eight findings on it
     /// would have that much less room for the rest of the volume.
-    fn check_extended_boot_sectors(
-        &self,
-        region: u64,
-        covered: &[u8],
-        out: &mut Findings<ReadError>,
-    ) {
+    fn check_extended_boot_sectors(&self, region: u64, covered: &[u8], out: &mut Deviations) {
         let bytes_per_sector = self.layout.bytes_per_sector as usize;
         for n in 0..EXTENDED_BOOT_SECTORS {
             let at = (EXTENDED_BOOT_FIRST_SECTOR + n) as usize * bytes_per_sector;
@@ -2060,7 +2076,7 @@ impl<R: Read + Seek> Reader<R> {
     /// to the volume, so the message says what each means rather than which field held it: a
     /// caller told "the volume was not cleanly unmounted" knows what to do, and one told that
     /// a flag word is `0x0002` does not.
-    fn check_volume_state(&self, out: &mut Findings<ReadError>) {
+    fn check_volume_state(&self, out: &mut Deviations) {
         if self.volume_dirty() {
             out.push(ReadError::VolumeDirty);
         }
@@ -2075,7 +2091,7 @@ impl<R: Read + Seek> Reader<R> {
     /// judged, so the classifier and the reader answer together. The minor half is the weaker
     /// case the format asks an implementation to honour: every structure is the one this
     /// reader knows, and something in the volume may mean more than it appears to.
-    fn check_revision(&self, out: &mut Findings<ReadError>) {
+    fn check_revision(&self, out: &mut Deviations) {
         let minor = self.boot.minor_revision();
         if minor != FILE_SYSTEM_MINOR_REVISION {
             out.push(ReadError::UnknownMinorRevision { minor });
@@ -2118,7 +2134,7 @@ impl<R: Read + Seek> Reader<R> {
     /// table's, and the volume label's. The first two are what a driver must have before it can
     /// allocate anything or compare any name, which is why a volume missing either is refused
     /// rather than reported as an empty tree.
-    fn load_residents(&mut self, out: &mut Findings<ReadError>) -> Result<(), ReadError> {
+    fn load_residents(&mut self, out: &mut Deviations) -> Result<(), ReadError> {
         let root = self.root();
         let mut bitmap: Option<AllocationBitmapEntry> = None;
         let mut upcase: Option<UpcaseTableEntry> = None;
@@ -2250,7 +2266,7 @@ impl<R: Read + Seek> Reader<R> {
     /// An over-long count on an unnamed volume is what makes the second check earn its place.
     /// The field of an unnamed volume is eleven zero units, so clamping alone would turn "no
     /// name" into a name of eleven NULs.
-    fn label_of(&self, entry: &VolumeLabelEntry, out: &mut Findings<ReadError>) -> Option<Vec<u8>> {
+    fn label_of(&self, entry: &VolumeLabelEntry, out: &mut Deviations) -> Option<Vec<u8>> {
         let mut count = usize::from(entry.character_count);
         if count > MAX_LABEL_UNITS {
             out.push(ReadError::LabelTooLong {
@@ -2289,7 +2305,7 @@ impl<R: Read + Seek> Reader<R> {
     fn load_upcase(
         &mut self,
         entry: &UpcaseTableEntry,
-        out: &mut Findings<ReadError>,
+        out: &mut Deviations,
     ) -> Result<UpcaseTable, ReadError> {
         if entry.data_length > MAX_UPCASE_BYTES {
             out.push(ReadError::UpcaseTooLong {
@@ -4235,63 +4251,6 @@ impl PendingSet {
     }
 }
 
-/// A set over the volume's clusters, one bit each, kept a 64-cluster word at a time and only
-/// for the words that hold a member.
-///
-/// Bounded by the count the boot sector records, which the geometry has already held to the
-/// heap fitting inside the source — so the widest set this reaches is one bit per cluster of a
-/// volume that exists — and costing what is in it below that: a directory's chain walk holds
-/// the clusters of that chain, and a scan's set the clusters it reached.
-///
-/// This is the one answer to "which clusters has this been to", and every question of that
-/// shape asks it: the chain a directory follows, the chain the root's length is measured from,
-/// the directories a scan has descended into, and the clusters a scan has claimed. The domain
-/// is the same in all four — a cluster number of this volume — and a second structure over it
-/// would be a second answer to keep in step.
-struct ClusterSet {
-    /// The set's words, by index: word `w` holds clusters `64 * w` to `64 * w + 63`. Only a
-    /// word holding a member is kept, so a set costs memory in proportion to what is in it
-    /// rather than to the volume: a directory of one cluster on a volume of four billion is
-    /// one word, where a word per 64 clusters of the volume would be half a gibibyte for every
-    /// directory read.
-    words: std::collections::HashMap<u32, u64>,
-    clusters: u32,
-}
-
-impl ClusterSet {
-    fn new(clusters: u32) -> Self {
-        Self {
-            words: std::collections::HashMap::new(),
-            clusters,
-        }
-    }
-
-    /// Whether `cluster` is one this set covers.
-    fn holds(&self, cluster: u32) -> bool {
-        cluster >= FIRST_CLUSTER && cluster - FIRST_CLUSTER < self.clusters
-    }
-
-    /// Add `cluster`, answering whether it was not already there.
-    fn insert(&mut self, cluster: u32) -> bool {
-        if !self.holds(cluster) {
-            return true;
-        }
-        let word = self.words.entry(cluster / 64).or_default();
-        let bit = 1u64 << (cluster % 64);
-        let was = *word & bit != 0;
-        *word |= bit;
-        !was
-    }
-
-    fn contains(&self, cluster: u32) -> bool {
-        self.holds(cluster)
-            && self
-                .words
-                .get(&(cluster / 64))
-                .is_some_and(|word| word & (1u64 << (cluster % 64)) != 0)
-    }
-}
-
 /// The three instants a file entry records, with each one's recorded zone applied.
 ///
 /// The packed words are a *local* time and the byte beside them says which locality, so the
@@ -5852,6 +5811,51 @@ mod tests {
         // under a geometry nothing else uses.
         let r = lenient(&bytes);
         assert_eq!(r.boot_sector().partition_offset, bytes_u64(&bytes, 64));
+    }
+
+    #[test]
+    fn how_many_findings_a_report_may_hold_does_not_decide_whether_a_volume_opens() {
+        // The cap is on what a scan reports. A strict open refuses what it refuses whatever the
+        // cap, with the same error, and a lenient one opens and reports as many as it may.
+        let mut checksum = image();
+        checksum[64] ^= 0x01;
+        // A second up-case table in the root directory, which an open meets reading it.
+        let mut duplicate = image();
+        let root = cluster_at(
+            &duplicate,
+            reader(&duplicate).layout().first_cluster_of_root,
+        );
+        let slots = reader(&duplicate).layout().bytes_per_cluster as usize / DIR_ENTRY_SIZE;
+        let at = |n: usize| root + n * DIR_ENTRY_SIZE;
+        let upcase = (0..slots)
+            .find(|n| duplicate[at(*n)] == EntryType::UPCASE_TABLE.0)
+            .expect("the up-case table's entry");
+        let end = (0..slots)
+            .find(|n| duplicate[at(*n)] == 0)
+            .expect("a free slot");
+        duplicate.copy_within(at(upcase)..at(upcase + 1), at(end));
+
+        for (what, bytes) in [("a checksum", &checksum), ("a duplicate", &duplicate)] {
+            let strict = open_err(bytes, ReadPolicy::Strict);
+            for cap in [0, 1, 2, usize::MAX] {
+                let options = OpenOptions::new().limits(Limits::new().max_findings(cap));
+                let Err(err) = Reader::open_with(Cursor::new(&bytes[..]), &options) else {
+                    panic!("{what}: a strict open accepted it at a cap of {cap}");
+                };
+                assert_eq!(err, strict, "{what}, a cap of {cap}");
+
+                let options = options.policy(ReadPolicy::Lenient);
+                let Ok(mut r) = Reader::open_with(Cursor::new(&bytes[..]), &options) else {
+                    panic!("{what}: a lenient open refused it at a cap of {cap}");
+                };
+                let report = r.scan();
+                assert!(report.anomalies().len() <= cap, "{what}, a cap of {cap}");
+                assert_eq!(report.anomalies().is_empty(), cap == 0, "{what}");
+                assert!(cap > 0 || report.is_truncated(), "{what}");
+                // Opened leniently, it is read through what it holds whatever the cap.
+                assert!(!r.walk().expect("a lenient walk").is_empty(), "{what}");
+            }
+        }
     }
 
     #[test]

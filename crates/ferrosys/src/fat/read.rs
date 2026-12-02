@@ -64,6 +64,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::ops::ControlFlow;
 
 use crate::bytes::get_u16;
+use crate::cluster_set::ClusterSet;
 use crate::fidelity::Synthesis;
 use crate::finding::{Family, Finding, Findings, Severity};
 use crate::io::{Bounded, offset_of, read_exact_at};
@@ -1100,7 +1101,19 @@ impl<R: Read + Seek> crate::resolve::Resolve for Reader<R> {
         // on to the end. A directory a driver wrote holds no name that is another entry's
         // alias, so the order decides nothing there; it is what keeps an exact match ahead
         // of a folded one, and a long name ahead of a short one, in a directory that does.
+        //
+        // Folded as `lookup_keys` folds it, so what a lookup takes for one name is what a scan
+        // reports two entries sharing.
         let policy = self.policy;
+        let decoded = self.charset.interprets();
+        let wanted = fold_key(name, true);
+        let is_wanted = |held: &[u8], text: bool| {
+            if !text || (held.is_ascii() && name.is_ascii()) {
+                held.eq_ignore_ascii_case(name)
+            } else {
+                fold_key(held, true) == wanted
+            }
+        };
         let mut exact = None;
         let mut exact_alias = None;
         let mut folded = None;
@@ -1117,10 +1130,10 @@ impl<R: Read + Seek> crate::resolve::Resolve for Reader<R> {
                 if exact_alias.is_none() && e.short_name == name {
                     exact_alias = Some(e.node);
                 }
-                if folded.is_none() && e.name.eq_ignore_ascii_case(name) {
+                if folded.is_none() && is_wanted(&e.name, e.has_long_name || decoded) {
                     folded = Some(e.node);
                 }
-                if folded_alias.is_none() && e.short_name.eq_ignore_ascii_case(name) {
+                if folded_alias.is_none() && is_wanted(&e.short_name, decoded) {
                     folded_alias = Some(e.node);
                 }
                 Ok(ControlFlow::Continue(()))
@@ -2071,8 +2084,8 @@ impl<R: Read + Seek> Reader<R> {
         // spend gigabytes that way. A repeat is a cycle whatever it costs, so it ends the
         // chain the moment it is seen.
         //
-        // The set is the volume's own domain, one bit per cluster, which is the answer this
-        // file gives that question everywhere it is asked.
+        // The set is the answer this file gives that question everywhere it is asked, and
+        // costs what the chain holds rather than what the volume does.
         let mut visited = ClusterSet::new(self.layout.clusters);
         if let Storage::Chain(start) = node.storage {
             visited.insert(start);
@@ -2178,12 +2191,13 @@ impl<R: Read + Seek> Reader<R> {
         // directory is read, since `deviations` is the parser's while it runs.
         let mut names: std::collections::HashMap<Vec<u8>, u32> = std::collections::HashMap::new();
         let mut repeats = Vec::new();
+        let decoded = self.charset.interprets();
         self.parse_entries(node, placement, deviations, |_, entry, at| {
             if out.len() >= cap {
                 return Err(ReadError::WalkTooLarge { limit: cap });
             }
             let index = at.entry.unwrap_or_default();
-            let keys = lookup_keys(&entry);
+            let keys = lookup_keys(&entry, decoded);
             if let Some(&first) = keys.iter().find_map(|key| names.get(key)) {
                 repeats.push((at, ReadError::IndistinguishableNames { index, first }));
             }
@@ -3544,53 +3558,6 @@ struct Slot {
     sector: u32,
 }
 
-/// A dense set over the volume's clusters, one bit each.
-///
-/// Sized from the count the parameter block reaches, which is a bound rather than a claim:
-/// the geometry refuses a count above what the type addresses and one whose sectors do not
-/// fit in the source, so the widest set this reaches is
-/// [`MAX_CLUSTERS_FAT32`](super::geometry::MAX_CLUSTERS_FAT32) bits — a thirty-second of the
-/// one copy of the table such a volume must carry to describe those clusters at all.
-///
-/// This is the one answer to "which clusters has this been to", and every question of that
-/// shape asks it: the chain a directory follows, the directories a scan has descended into,
-/// and the clusters a scan has claimed. The domain is the same in all three — a cluster number
-/// of this volume — and a second structure over it would be a second answer to keep in step.
-struct ClusterSet {
-    bits: Vec<u64>,
-    clusters: u32,
-}
-
-impl ClusterSet {
-    fn new(clusters: u32) -> Self {
-        // Clusters number from 2, so the set is sized for the highest number rather than
-        // for the count.
-        let highest = clusters as usize + 2;
-        Self {
-            bits: vec![0u64; highest.div_ceil(64)],
-            clusters,
-        }
-    }
-
-    /// Add `cluster`, answering whether it was not already there.
-    fn insert(&mut self, cluster: u32) -> bool {
-        if cluster < 2 || cluster - 2 >= self.clusters {
-            return true;
-        }
-        let (word, bit) = (cluster as usize / 64, cluster as usize % 64);
-        let was = self.bits[word] & (1 << bit) != 0;
-        self.bits[word] |= 1 << bit;
-        !was
-    }
-
-    fn contains(&self, cluster: u32) -> bool {
-        if cluster < 2 || cluster - 2 >= self.clusters {
-            return false;
-        }
-        self.bits[cluster as usize / 64] & (1 << (cluster as usize % 64)) != 0
-    }
-}
-
 /// What a run of long-name entries came to.
 enum LongRun {
     /// There was none.
@@ -3874,18 +3841,26 @@ fn is_volume_label(attributes: DirAttributes) -> bool {
         && !attributes.contains(DirAttributes::DIRECTORY)
 }
 
-/// The names a driver finds `entry` by, each folded as it compares them: its name, and its
-/// short name where that is a second one.
+/// `name` folded to the one case a driver compares it in.
 ///
-/// The fold is the writer's, `fat/name.rs`'s `folded`, so a pair this reports is a pair the
-/// writer refuses. A name that is not UTF-8 — a short name read under no code page — is
-/// folded in its ASCII letters alone.
-fn lookup_keys(entry: &Entry) -> Vec<Vec<u8>> {
-    let fold = |name: &[u8]| {
-        super::name::folded(name).map_or_else(|| name.to_ascii_lowercase(), String::into_bytes)
-    };
-    let name = fold(&entry.name);
-    let short = fold(&entry.short_name);
+/// `text` is whether the name is text: a long name, which the format stores as UTF-16, or a
+/// short name read under the code page a caller named. Text folds as the writer's does,
+/// through `fat/name.rs`'s `folded`, so two names that fold alike here are a pair the writer
+/// refuses. A short name read under no code page is bytes whose letters above ASCII the volume
+/// does not say, and folds in its ASCII letters alone.
+fn fold_key(name: &[u8], text: bool) -> Vec<u8> {
+    match super::name::folded(name) {
+        Some(folded) if text => folded.into_bytes(),
+        _ => name.to_ascii_lowercase(),
+    }
+}
+
+/// The names a driver finds `entry` by, each folded as it compares them: its name, and its
+/// short name where that is a second one. `decoded` is whether short names are read under a
+/// code page.
+fn lookup_keys(entry: &Entry, decoded: bool) -> Vec<Vec<u8>> {
+    let name = fold_key(&entry.name, entry.has_long_name || decoded);
+    let short = fold_key(&entry.short_name, decoded);
     if short == name {
         vec![name]
     } else {
@@ -4277,6 +4252,111 @@ mod tests {
                 assert_eq!(&buf[..got], &whole[start..start + got], "{what}");
             }
         }
+    }
+
+    #[test]
+    fn a_lookup_takes_for_one_name_what_the_directory_holds_to_be_one() {
+        // A long name is text, and matches in any case of its letters, as the writer and a scan
+        // take two of them for one. The volume is written with one of each pair, and the other
+        // is how a lookup spells it.
+        let m = Metadata::new(0o644, TIME);
+        let names = [
+            ("Café.txt", "CAFÉ.TXT"),
+            ("Straße Ω", "STRAßE ω"),
+            ("ПРИВЕТ.md", "привет.MD"),
+            // A letter above ASCII whose other case is an ASCII one: the Kelvin sign.
+            ("\u{212a}elvin.dat", "kelvin.DAT"),
+        ];
+        let mut source = TreeBuilder::new();
+        for (held, _) in names {
+            source = source.file(format!("/{held}"), held.as_bytes().to_vec(), m);
+        }
+        let image = format(source, 16 << 20, options()).expect("format");
+        let mut r = reader(&image);
+        for (held, other) in names {
+            for spelled in [held, other] {
+                let node = r
+                    .lookup(format!("/{spelled}").as_bytes())
+                    .unwrap_or_else(|e| panic!("{spelled}: {e}"));
+                assert_eq!(r.read_data(&node).expect("its bytes"), held.as_bytes());
+                // And a pair a lookup takes for one is a pair the writer refuses.
+                if spelled != held {
+                    let pair = TreeBuilder::new()
+                        .file(format!("/{held}"), b"1".to_vec(), m)
+                        .file(format!("/{other}"), b"2".to_vec(), m);
+                    assert!(
+                        format(pair, 16 << 20, options()).is_err(),
+                        "{held}, {other}"
+                    );
+                }
+            }
+        }
+        // Another letter is another name.
+        assert!(matches!(
+            r.lookup("/Cafe.txt".as_bytes()),
+            Err(ReadError::NotFound { .. })
+        ));
+    }
+
+    #[test]
+    fn a_short_name_read_under_no_code_page_matches_in_its_ascii_letters_alone() {
+        // A short name above ASCII with no long one beside it. Its bytes are `É.TXT` in the
+        // encoding this test happens to spell it in and something else in a code page, and the
+        // volume says neither, so nothing but its ASCII letters has another case.
+        let m = Metadata::new(0o644, TIME);
+        let source = TreeBuilder::new()
+            .file("/XXA.TXT", b"held".to_vec(), m)
+            .file("/YYA.TXT", b"also".to_vec(), m);
+        let mut image = format(source, 16 << 20, options())
+            .expect("format")
+            .into_bytes();
+        let at = image
+            .windows(11)
+            .position(|w| w == b"XXA     TXT")
+            .expect("its entry");
+        image[at..at + 2].copy_from_slice("É".as_bytes());
+        let open = |charset: ShortNameCharset| {
+            let options = OpenOptions::new()
+                .policy(ReadPolicy::Lenient)
+                .charset(charset);
+            Reader::open_with(Cursor::new(image.as_slice()), &options).expect("open")
+        };
+        let mut verbatim = open(ShortNameCharset::Verbatim);
+        for (spelled, found) in [
+            (&b"/\xc3\x89A.TXT"[..], true),
+            (b"/\xc3\x89a.txt", true),
+            // `é`, were the two bytes UTF-8.
+            (b"/\xc3\xa9A.TXT", false),
+        ] {
+            assert_eq!(verbatim.lookup(spelled).is_ok(), found, "{spelled:x?}");
+        }
+        // And a name that would be its other case is another name, which a scan says no more
+        // of: two of them in one directory are two entries a lookup tells apart.
+        let at = image
+            .windows(11)
+            .position(|w| w == b"YYA     TXT")
+            .expect("its entry");
+        let mut pair = image.clone();
+        pair[at..at + 2].copy_from_slice("é".as_bytes());
+        let options = OpenOptions::new().policy(ReadPolicy::Lenient);
+        let mut r = Reader::open_with(Cursor::new(pair.as_slice()), &options).expect("open");
+        assert!(r.lookup(b"/\xc3\xa9A.TXT").is_ok());
+        for anomaly in r.scan().anomalies() {
+            assert_eq!(
+                anomaly.severity,
+                Severity::Conformance,
+                "the bytes above ASCII, and nothing else: {}",
+                anomaly.detail
+            );
+        }
+
+        // Under a page, it is the text the page says, in either case of every letter: 0xC3 and
+        // 0x89 are `├` and `ë` in code page 437.
+        let mut named = open(ShortNameCharset::Cp437);
+        for spelled in ["/├ëA.TXT", "/├Ëa.txt"] {
+            assert!(named.lookup(spelled.as_bytes()).is_ok(), "{spelled}");
+        }
+        assert!(named.lookup(b"/\xc3\x89A.TXT").is_err());
     }
 
     #[test]
@@ -4760,10 +4840,10 @@ mod tests {
     fn a_lookup_finds_a_name_however_its_letters_are_cased() {
         let image = image(64, FatTypeRequest::Exactly(FatType::Fat16));
         let mut r = reader(&image);
-        // Two rules meet in these spellings, and they are separate. The separators and `.`
-        // elements carry no meaning to *any* path in this crate, so a volume drops them
-        // because it splits through the one shared rule rather than because this reader
-        // reimplemented it — asserted here against `canonical_key`, so a splitter that
+        // Two rules meet in these spellings, and they are separate. A repeated separator and a
+        // `.` element inside a path carry no meaning to *any* path in this crate, so a volume
+        // passes over them because it splits through the shared rule rather than because this
+        // reader reimplemented it — asserted here against `canonical_key`, so a splitter that
         // drifted would make a model key an entry at a path this reader could no longer
         // reach. The case of the letters is FAT's own business, which is why the shared key
         // does not fold it and this assertion uppercases before comparing.
@@ -4773,7 +4853,7 @@ mod tests {
             b"/EFI/boot/BootX64.efi",
             b"//EFI//BOOT//BOOTX64.EFI",
             b"/./EFI/BOOT/BOOTX64.EFI",
-            b"/EFI/BOOT/BOOTX64.EFI/",
+            b"/EFI/BOOT/./BOOTX64.EFI",
             b"EFI/BOOT/BOOTX64.EFI",
         ] {
             let node = r
@@ -4784,6 +4864,23 @@ mod tests {
                 crate::path::canonical_key(path).to_ascii_uppercase(),
                 b"EFI/BOOT/BOOTX64.EFI",
                 "{}: one path to a model as well as to a lookup",
+                String::from_utf8_lossy(path)
+            );
+        }
+        // At the end of one, either asks for a directory.
+        for (path, directory) in [
+            (&b"/efi/boot/"[..], true),
+            (b"/efi/boot/.", true),
+            (b"/EFI/BOOT/BOOTX64.EFI/", false),
+            (b"/EFI/BOOT/BOOTX64.EFI/.", false),
+        ] {
+            let answer = r.lookup(path);
+            assert!(
+                matches!(
+                    (&answer, directory),
+                    (Ok(_), true) | (Err(ReadError::NotADirectory { .. }), false)
+                ),
+                "{}: {answer:?}",
                 String::from_utf8_lossy(path)
             );
         }

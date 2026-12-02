@@ -46,6 +46,11 @@ db-urls = ["https://github.com/rustsec/advisory-db"]
 # workspace alone: an unmaintained crate three levels down is still a crate this build
 # compiles and ships.
 unmaintained = "all"
+# The same reach for a crate flagged as unsound, which is the more serious of the two.
+unsound = "all"
+# A release withdrawn from the registry is refused, since the lockfile is what would go on
+# naming it.
+yanked = "deny"
 # Advisories accepted deliberately. Every entry is an advisory id and the reason it does
 # not apply here; an empty list is the only state that needs no argument.
 ignore = []

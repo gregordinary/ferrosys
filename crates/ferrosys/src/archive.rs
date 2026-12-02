@@ -6,11 +6,18 @@
 //! consumes, carrying the fidelity a package-built rootfs needs: ownership and mode
 //! bits, access/change/modification times (the latter two from PAX records), fast
 //! and slow symlinks, hard links, device / FIFO nodes, extended attributes from
-//! `SCHILY.xattr.*` records, and POSIX ACLs — from the text form of a
-//! `SCHILY.acl.access` / `SCHILY.acl.default` record, or from the binary version-2
-//! form of a `system.posix_acl_*` attribute — which arrive as one [`Acl`] whichever
-//! form carried them and leave as the version-2 `posix_acl_xattr` bytes every boundary
-//! speaks. Narrowing that to whatever a filesystem stores is the family's own work.
+//! `SCHILY.xattr.*` records, and POSIX ACLs — from the binary version-2 form of a
+//! `system.posix_acl_*` attribute, or the text form of a `SCHILY.acl.access` /
+//! `SCHILY.acl.default` record — which arrive as one [`Acl`] whichever form carried them
+//! and leave as the version-2 `posix_acl_xattr` bytes every boundary speaks. Narrowing
+//! that to whatever a filesystem stores is the family's own work.
+//!
+//! A member may carry a list in both forms, as GNU tar's `--acls --xattrs` writes it. The
+//! binary record is the list then, wherever it sits among the member's records: its ids
+//! are the ones `getxattr` returned where the archive was made, and a text record beside
+//! it is not read. A text record alone is the list, and a user or group it names by name
+//! is resolved through the [`AccountNames`] the caller supplies and then the archive's own
+//! `etc/passwd` and `etc/group`.
 //!
 //! An archive's own root member (`./`) describes the filesystem root: its mode,
 //! ownership, times, and extended attributes become the root directory's.
@@ -41,15 +48,19 @@ use std::sync::Arc;
 
 use tar::EntryType;
 
-use crate::acl::{Acl, AclEntry, AclQualifier};
+use crate::acl::Acl;
 use crate::source::{EntryKind, FileContent, FileRange, Metadata, Source, SourceEntry};
 use crate::time::Timestamp;
 use crate::xattr::Xattr;
 
+mod acl_text;
 mod blocks;
+mod names;
 mod sink;
 
+use acl_text::TextError;
 use blocks::{Member, MemberBody, PaxRecord};
+pub use names::AccountNames;
 pub use sink::ArchiveSink;
 
 /// A failure reading or interpreting a tar archive.
@@ -104,8 +115,8 @@ pub enum ArchiveError {
         /// `bzip2`, `lz4`, `lzma`, `lzop`, or `compress`.
         format: &'static str,
     },
-    /// A `SCHILY.acl.*` record could not be translated into a valid ACL, or an entry's
-    /// stored ACL could not be translated into one.
+    /// A `system.posix_acl_*` or `SCHILY.acl.*` record could not be translated into a valid
+    /// ACL, or an entry's stored ACL could not be translated into one.
     #[error(
         "archive entry {} has an invalid ACL: {source}",
         crate::escape::printable(path)
@@ -116,6 +127,25 @@ pub enum ArchiveError {
         path: Vec<u8>,
         /// The underlying ACL error.
         source: crate::acl::AclError,
+    },
+    /// A `SCHILY.acl.*` text record names a user or group by a name that neither the
+    /// [`AccountNames`] the caller supplied nor the archive's own `etc/passwd` and
+    /// `etc/group` define, and carries no id for it.
+    #[error(
+        "archive entry {}: its ACL names {account} {}, which neither the supplied account \
+         names nor the archive's own etc/{} define",
+        crate::escape::printable(path),
+        crate::escape::printable(name.as_bytes()),
+        if *account == "user" { "passwd" } else { "group" }
+    )]
+    #[non_exhaustive]
+    AclNameUnresolved {
+        /// The offending entry's path.
+        path: Vec<u8>,
+        /// Which kind of account the entry names: `user` or `group`.
+        account: &'static str,
+        /// The name as the record spells it.
+        name: String,
     },
     /// The filesystem being written out could not be read.
     #[error(transparent)]
@@ -217,10 +247,21 @@ impl ArchiveSource {
     /// An [`ArchiveError`] if the stream cannot be read or an entry cannot be
     /// represented.
     pub fn from_reader<R: Read>(reader: R) -> Result<Self, ArchiveError> {
-        let entries = blocks::read_members(reader)?
-            .into_iter()
-            .map(|m| parse_entry(m, None))
-            .collect::<Result<Vec<_>, _>>()?;
+        Self::from_reader_with_names(reader, &AccountNames::new())
+    }
+
+    /// [`from_reader`](Self::from_reader), resolving a name an ACL's text record names a
+    /// user or group by through `names` before the archive's own `etc/passwd` and
+    /// `etc/group`.
+    ///
+    /// # Errors
+    ///
+    /// As [`from_reader`](Self::from_reader).
+    pub fn from_reader_with_names<R: Read>(
+        reader: R,
+        names: &AccountNames,
+    ) -> Result<Self, ArchiveError> {
+        let entries = parse_members(blocks::read_members(reader)?, None, names)?;
         Ok(Self { entries })
     }
 
@@ -251,14 +292,24 @@ impl ArchiveSource {
     /// An [`ArchiveError`] if `path` cannot be opened, the archive cannot be read, or an
     /// entry cannot be represented.
     pub fn from_path(path: impl AsRef<Path>) -> Result<Self, ArchiveError> {
+        Self::from_path_with_names(path, &AccountNames::new())
+    }
+
+    /// [`from_path`](Self::from_path), resolving a name an ACL's text record names a user
+    /// or group by through `names` before the archive's own `etc/passwd` and `etc/group`.
+    ///
+    /// # Errors
+    ///
+    /// As [`from_path`](Self::from_path).
+    pub fn from_path_with_names(
+        path: impl AsRef<Path>,
+        names: &AccountNames,
+    ) -> Result<Self, ArchiveError> {
         let path = path.as_ref();
         let file = File::open(path)?;
         let members = blocks::read_members_seeking(&file)?;
         let backing = (Arc::new(file), path.to_path_buf());
-        let entries = members
-            .into_iter()
-            .map(|m| parse_entry(m, Some(&backing)))
-            .collect::<Result<Vec<_>, _>>()?;
+        let entries = parse_members(members, Some(&backing), names)?;
         Ok(Self { entries })
     }
 
@@ -283,8 +334,8 @@ impl Source for ArchiveSource {
 }
 
 /// The PAX records this source understands, gathered before the entry body is read.
-/// The two ACLs are parsed as they are collected, since a record may carry either the
-/// text or the binary form of one.
+/// Each ACL is chosen once every record is seen, since a member may carry it in the
+/// binary form, the text form, or both.
 #[derive(Default)]
 struct Pax {
     uid: Option<u64>,
@@ -320,31 +371,81 @@ fn negative_header_time(field: &[u8; 12]) -> Option<i64> {
     i64::try_from(value).ok()
 }
 
-/// Parse one archive member into a [`SourceEntry`].
+/// Parse every member into a [`SourceEntry`].
+///
+/// Every member's records are read before any body is taken, so a name an ACL's text
+/// record spells resolves through the archive's own `etc/passwd` and `etc/group` wherever
+/// in the archive those sit. They are read once, and only when a member carries a text
+/// record that names an account its caller's table does not define.
 ///
 /// `backing` is the open archive a located body is read from later, present only for a
 /// source built by [`ArchiveSource::from_path`].
+fn parse_members(
+    members: Vec<Member>,
+    backing: Option<&(Arc<File>, PathBuf)>,
+    names: &AccountNames,
+) -> Result<Vec<SourceEntry>, ArchiveError> {
+    let mut own: Option<AccountNames> = None;
+    let mut paxes = Vec::with_capacity(members.len());
+    for m in &members {
+        let path = member_path(&m.path);
+        let mut failed: Option<std::io::Error> = None;
+        let mut resolve = |account, name: &str| {
+            if let Some(id) = names.lookup(account, name) {
+                return Some(id);
+            }
+            if own.is_none() {
+                match names::own_names(&members, backing) {
+                    Ok(table) => own = Some(table),
+                    Err(e) => {
+                        failed = Some(e);
+                        return None;
+                    }
+                }
+            }
+            own.as_ref().and_then(|table| table.lookup(account, name))
+        };
+        let pax = collect_pax(&m.records, &path, &mut resolve);
+        if let Some(e) = failed {
+            return Err(ArchiveError::Io(e));
+        }
+        paxes.push(pax?);
+    }
+    members
+        .into_iter()
+        .zip(paxes)
+        .map(|(m, pax)| parse_entry(m, pax, backing))
+        .collect()
+}
+
+/// The filesystem path a member names: its archive path made absolute, with the
+/// archive's root member (`./`) naming the filesystem root.
+fn member_path(raw: &[u8]) -> Vec<u8> {
+    normalize(raw).unwrap_or_else(|| b"/".to_vec())
+}
+
+/// Parse one archive member, its records already read, into a [`SourceEntry`].
 fn parse_entry(
     member: Member,
+    pax: Pax,
     backing: Option<&(Arc<File>, PathBuf)>,
 ) -> Result<SourceEntry, ArchiveError> {
     let Member {
         header,
         path: raw_path,
         link,
-        records,
         body,
+        ..
     } = member;
     // The archive's root member (`./`) describes the filesystem root, which already
     // exists: the model applies its metadata to inode 2 rather than creating an inode.
-    let path = normalize(&raw_path).unwrap_or_else(|| b"/".to_vec());
+    let path = member_path(&raw_path);
 
-    let pax = collect_pax(&records, &path)?;
     let mode = (header.mode()? & 0o7777) as u16;
     // A PAX `uid`/`gid` record is authoritative over the header field, so ownership is
     // read from the record when the archive carries one and falls back to the header
     // otherwise — the same precedence the mtime path uses, taken from the record directly
-    // rather than left to the tar layer to fold into the header. ext4 stores 32-bit ids,
+    // rather than left to the tar layer to fold into the header. An owner is a 32-bit id,
     // so whichever source supplies the id is refused past that rather than truncated,
     // which would silently reassign ownership (e.g. 2^32 to root).
     let uid = match pax.uid {
@@ -353,7 +454,7 @@ fn parse_entry(
     };
     let uid = u32::try_from(uid).map_err(|_| ArchiveError::Bad {
         path: path.clone(),
-        reason: "uid exceeds the 32-bit range ext4 stores",
+        reason: "the uid is past the 32 bits an owner holds",
     })?;
     let gid = match pax.gid {
         Some(id) => id,
@@ -361,7 +462,7 @@ fn parse_entry(
     };
     let gid = u32::try_from(gid).map_err(|_| ArchiveError::Bad {
         path: path.clone(),
-        reason: "gid exceeds the 32-bit range ext4 stores",
+        reason: "the gid is past the 32 bits a group holds",
     })?;
     // The header carries whole-second mtime; a PAX record refines it (and adds
     // sub-second precision). PAX atime/ctime fall back to the modification time. A
@@ -374,12 +475,12 @@ fn parse_entry(
                 path: path.clone(),
                 reason: "malformed modification time",
             })?;
-            // The header carries an unsigned second count; a value past the signed range
-            // ext4 stores is refused rather than truncated, which would silently reassign
-            // a far-future time to a 1901-1969 date (the same guard the uid/gid path uses).
+            // The header carries an unsigned second count; a value past the signed seconds a
+            // timestamp holds is refused rather than truncated, which would silently reassign
+            // a far-future time to one before 1970 (the same guard the uid/gid path uses).
             let secs = i64::try_from(secs).map_err(|_| ArchiveError::Bad {
                 path: path.clone(),
-                reason: "modification time exceeds the range ext4 stores",
+                reason: "the modification time is past the seconds a timestamp holds",
             })?;
             Timestamp::from_secs(secs)
         }
@@ -391,8 +492,7 @@ fn parse_entry(
     );
 
     let kind = match header.entry_type() {
-        // A regular file. Its body is held whole in memory, bounded by the file's own
-        // physical bytes in the archive, so peak memory stays the sum of the files' sizes.
+        // A regular file: its bytes, or where a seekable archive holds them.
         EntryType::Regular | EntryType::Continuous => EntryKind::File(match body {
             MemberBody::Bytes(bytes) => FileContent::Owned(bytes),
             MemberBody::Range { offset, len } => {
@@ -429,27 +529,19 @@ fn parse_entry(
     };
 
     // Whichever form an ACL arrived in — a binary version-2 attribute or SCHILY text — it
-    // leaves here as the one form every boundary speaks, and the family narrows it.
+    // leaves here as the one form every boundary speaks, and the family narrows it and
+    // holds it to the mode and the kind of entry it is stated for.
     let mut xattrs = pax.xattrs;
-    if let Some(acl) = &pax.acl_access {
-        xattrs.push(Xattr {
-            name: Acl::ACCESS_NAME.to_vec(),
-            value: acl.encode(),
-        });
-    }
-    if let Some(acl) = &pax.acl_default {
-        // A default ACL supplies the ACL children inherit, so only a directory can
-        // carry one; a default ACL on any other kind is a state no kernel produces.
-        if !matches!(kind, EntryKind::Directory) {
-            return Err(ArchiveError::Bad {
-                path,
-                reason: "a default ACL on a non-directory",
+    for (name, acl) in [
+        (Acl::ACCESS_NAME, &pax.acl_access),
+        (Acl::DEFAULT_NAME, &pax.acl_default),
+    ] {
+        if let Some(acl) = acl {
+            xattrs.push(Xattr {
+                name: name.to_vec(),
+                value: acl.encode(),
             });
         }
-        xattrs.push(Xattr {
-            name: Acl::DEFAULT_NAME.to_vec(),
-            value: acl.encode(),
-        });
     }
 
     Ok(SourceEntry {
@@ -490,9 +582,64 @@ fn device(header: &tar::Header, pax: &Pax, path: &[u8]) -> Result<(u32, u32), Ar
     Ok((major, minor))
 }
 
+/// The records one list may arrive in: the binary version-2 attribute and the text form.
+/// A repeated record takes its last value, as every PAX field does.
+#[derive(Default)]
+struct AclRecords<'a> {
+    binary: Option<&'a [u8]>,
+    text: Option<&'a [u8]>,
+}
+
+impl AclRecords<'_> {
+    /// Whether either record is present.
+    fn any(&self) -> bool {
+        self.binary.is_some() || self.text.is_some()
+    }
+
+    /// The list the records state: the binary record's where there is one, and the text
+    /// record's otherwise. A text record a binary one stands beside is not read, so a name
+    /// in it that nothing resolves is no error. A record with no entries states no list.
+    fn choose(
+        &self,
+        path: &[u8],
+        resolve: &mut dyn FnMut(acl_text::Account, &str) -> Option<u32>,
+    ) -> Result<Option<Acl>, ArchiveError> {
+        if let Some(bytes) = self.binary {
+            return Acl::decode(bytes).map_err(|source| ArchiveError::Acl {
+                path: path.to_vec(),
+                source,
+            });
+        }
+        let Some(text) = self.text else {
+            return Ok(None);
+        };
+        acl_text::parse(text, resolve).map_err(|e| match e {
+            TextError::Bad(reason) => ArchiveError::Bad {
+                path: path.to_vec(),
+                reason,
+            },
+            TextError::Unresolved { account, name } => ArchiveError::AclNameUnresolved {
+                path: path.to_vec(),
+                account: account.as_str(),
+                name,
+            },
+            TextError::Acl(source) => ArchiveError::Acl {
+                path: path.to_vec(),
+                source,
+            },
+        })
+    }
+}
+
 /// Interpret a member's PAX records into the typed values the model consumes.
-fn collect_pax(records: &[PaxRecord], path: &[u8]) -> Result<Pax, ArchiveError> {
+fn collect_pax(
+    records: &[PaxRecord],
+    path: &[u8],
+    resolve: &mut dyn FnMut(acl_text::Account, &str) -> Option<u32>,
+) -> Result<Pax, ArchiveError> {
     let mut pax = Pax::default();
+    let mut access = AclRecords::default();
+    let mut default = AclRecords::default();
     // `libarchive` (bsdtar) writes each attribute twice: a `SCHILY.xattr.NAME` record
     // with the raw value and a `LIBARCHIVE.xattr.<percent-encoded>` record with a base64
     // one. The percent-decoded names are held until the whole set is read, then each is
@@ -521,13 +668,12 @@ fn collect_pax(records: &[PaxRecord], path: &[u8]) -> Result<Pax, ArchiveError> 
             libarchive_names.push(percent_decode(name));
         } else if let Some(name) = key.strip_prefix(b"SCHILY.xattr.") {
             // A `system.posix_acl_*` attribute holds the version-2 ACL form the syscall
-            // boundary uses, but ext4 stores the compact version-1 form; passing the
-            // bytes through verbatim would write an ACL the kernel misparses. It is
-            // decoded here and re-encoded with the ACL the text records produce.
+            // boundary uses. It is held beside any text record for the same list, and the
+            // two are chosen between once every record is seen.
             if name == Acl::ACCESS_NAME {
-                pax.acl_access = Some(decode_acl_xattr(value, path)?);
+                access.binary = Some(value);
             } else if name == Acl::DEFAULT_NAME {
-                pax.acl_default = Some(decode_acl_xattr(value, path)?);
+                default.binary = Some(value);
             } else {
                 // Duplicate xattr names last-win: a later record replaces an earlier
                 // one's value, so the region the model sees never carries a name twice.
@@ -543,9 +689,9 @@ fn collect_pax(records: &[PaxRecord], path: &[u8]) -> Result<Pax, ArchiveError> 
                 }
             }
         } else if key == b"SCHILY.acl.access" {
-            pax.acl_access = Some(parse_acl_text(value, path)?);
+            access.text = Some(value);
         } else if key == b"SCHILY.acl.default" {
-            pax.acl_default = Some(parse_acl_text(value, path)?);
+            default.text = Some(value);
         } else if key == b"SCHILY.devmajor" {
             pax.devmajor = Some(parse_pax_device(value, path)?);
         } else if key == b"SCHILY.devminor" {
@@ -568,8 +714,8 @@ fn collect_pax(records: &[PaxRecord], path: &[u8]) -> Result<Pax, ArchiveError> 
     // which this crate does not decode, so it is refused rather than silently dropped.
     for name in libarchive_names {
         let carried = placed.contains_key(&name)
-            || (name == Acl::ACCESS_NAME && pax.acl_access.is_some())
-            || (name == Acl::DEFAULT_NAME && pax.acl_default.is_some());
+            || (name == Acl::ACCESS_NAME && access.any())
+            || (name == Acl::DEFAULT_NAME && default.any());
         if !carried {
             return Err(ArchiveError::Bad {
                 path: path.to_vec(),
@@ -577,6 +723,8 @@ fn collect_pax(records: &[PaxRecord], path: &[u8]) -> Result<Pax, ArchiveError> 
             });
         }
     }
+    pax.acl_access = access.choose(path, resolve)?;
+    pax.acl_default = default.choose(path, resolve)?;
     Ok(pax)
 }
 
@@ -612,8 +760,8 @@ fn hex_digit(b: u8) -> Option<u8> {
     }
 }
 
-/// Parse a PAX `uid`/`gid` record: an unsigned decimal id. The narrowing to the 32 bits
-/// ext4 stores happens at the call site, so the header and PAX paths share one bound.
+/// Parse a PAX `uid`/`gid` record: an unsigned decimal id. The narrowing to the 32 bits an
+/// owner holds happens at the call site, so the header and PAX paths share one bound.
 fn parse_pax_id(value: &[u8], reason: &'static str, path: &[u8]) -> Result<u64, ArchiveError> {
     std::str::from_utf8(value)
         .ok()
@@ -692,133 +840,14 @@ fn parse_pax_time(value: &[u8], path: &[u8]) -> Result<Option<Timestamp>, Archiv
     Ok(Some(Timestamp { secs, nanos }))
 }
 
-/// Parse a binary `system.posix_acl_*` attribute — the version-2 form an archiver
-/// copies straight from `getxattr` — into an ACL.
-fn decode_acl_xattr(value: &[u8], path: &[u8]) -> Result<Acl, ArchiveError> {
-    Acl::decode(value).map_err(|source| ArchiveError::Acl {
-        path: path.to_vec(),
-        source,
-    })
-}
-
-/// Parse a `SCHILY.acl.*` text record into an ACL.
-///
-/// The record is a comma-separated list of entries in the POSIX text form, tags
-/// either spelled out (`user`) or abbreviated (`u`), named users and groups
-/// carrying a numeric id: `u::rwx,u:1000:rw-,g::r-x,m::rwx,o::r--`.
-fn parse_acl_text(value: &[u8], path: &[u8]) -> Result<Acl, ArchiveError> {
-    let bad = |reason: &'static str| ArchiveError::Bad {
-        path: path.to_vec(),
-        reason,
-    };
-    let text = std::str::from_utf8(value).map_err(|_| bad("non-UTF-8 ACL text"))?;
-    let mut entries = Vec::new();
-    for token in text.split([',', '\n']) {
-        let token = token.trim();
-        if token.is_empty() {
-            continue;
-        }
-        // Drop any "#effective:..." comment the text form may append.
-        let token = token.split('#').next().unwrap_or(token).trim();
-        let fields: Vec<&str> = token.split(':').map(str::trim).collect();
-        // Every entry is tag:qualifier:perms; a missing permissions field (e.g. a bare
-        // `u:1000` or `mask`) is malformed, not a zero-permission entry.
-        if fields.len() < 3 {
-            return Err(bad("ACL entry missing its permissions field"));
-        }
-        let tag = fields[0];
-        let qualifier = fields[1];
-        let perm = parse_acl_perm(fields[2]).ok_or(bad("invalid ACL permissions"))?;
-        // Some producers append a fourth numeric-id field to a named qualifier
-        // (`user:lisa:rw-:502`); when present it is the authoritative id.
-        let extra_id = fields.get(3).copied();
-        let who = match tag {
-            "user" | "u" => named_qualifier(
-                qualifier,
-                extra_id,
-                AclQualifier::UserObj,
-                AclQualifier::User,
-                || bad("invalid or unresolved ACL user"),
-            )?,
-            "group" | "g" => named_qualifier(
-                qualifier,
-                extra_id,
-                AclQualifier::GroupObj,
-                AclQualifier::Group,
-                || bad("invalid or unresolved ACL group"),
-            )?,
-            "mask" | "m" => AclQualifier::Mask,
-            "other" | "o" => AclQualifier::Other,
-            _ => return Err(bad("unknown ACL tag")),
-        };
-        entries.push(AclEntry { who, perm });
-    }
-    Acl::new(entries).map_err(|source| ArchiveError::Acl {
-        path: path.to_vec(),
-        source,
-    })
-}
-
-/// Resolve a user/group ACL qualifier to its typed form. A fourth numeric-id field is
-/// authoritative when present (so a named entry carrying its id, or an empty-qualifier
-/// entry with an id, resolves to the id); otherwise an empty qualifier is the object
-/// entry and a numeric qualifier is that id. A named qualifier with no numeric id
-/// cannot be resolved without a name service, so it is an error.
-fn named_qualifier(
-    qualifier: &str,
-    extra_id: Option<&str>,
-    object: AclQualifier,
-    named: fn(u32) -> AclQualifier,
-    err: impl Fn() -> ArchiveError,
-) -> Result<AclQualifier, ArchiveError> {
-    if let Some(id) = extra_id {
-        return Ok(named(id.parse().map_err(|_| err())?));
-    }
-    if qualifier.is_empty() {
-        return Ok(object);
-    }
-    match qualifier.parse() {
-        Ok(id) => Ok(named(id)),
-        Err(_) => Err(err()),
-    }
-}
-
-/// Parse an ACL permission field: the letters `rwx` (with `-` for an absent bit).
-fn parse_acl_perm(text: &str) -> Option<u16> {
-    let mut perm = 0u16;
-    for c in text.chars() {
-        match c {
-            'r' => perm |= Acl::READ,
-            'w' => perm |= Acl::WRITE,
-            'x' => perm |= Acl::EXEC,
-            '-' => {}
-            _ => return None,
-        }
-    }
-    Some(perm)
-}
-
 /// Normalize an archive path to an absolute filesystem path, or `None` when it names
-/// the archive root and so has no components. Leading `./` and `/` and trailing `/`
-/// are stripped and a single leading `/` is added.
+/// the archive root and so has no components. Which elements of a path carry meaning is
+/// [`canonical_parts`](crate::path::canonical_parts)'s answer, so an archive's spelling of a
+/// path and a model's are one: `./etc/hostname`, `/./etc//hostname` and `etc/hostname` name
+/// one file.
 fn normalize(raw: &[u8]) -> Option<Vec<u8>> {
-    let mut p = raw;
-    while let Some(rest) = p.strip_prefix(b"./") {
-        p = rest;
-    }
-    while let Some(rest) = p.strip_prefix(b"/") {
-        p = rest;
-    }
-    while p.last() == Some(&b'/') {
-        p = &p[..p.len() - 1];
-    }
-    if p.is_empty() || p == b"." {
-        return None;
-    }
-    let mut out = Vec::with_capacity(p.len() + 1);
-    out.push(b'/');
-    out.extend_from_slice(p);
-    Some(out)
+    let key = crate::path::canonical_key(raw);
+    (!key.is_empty()).then(|| [b"/", key.as_slice()].concat())
 }
 
 #[cfg(test)]
@@ -830,9 +859,17 @@ mod tests {
         assert_eq!(normalize(b"./etc/hostname").unwrap(), b"/etc/hostname");
         assert_eq!(normalize(b"bin/sh").unwrap(), b"/bin/sh");
         assert_eq!(normalize(b"var/log/").unwrap(), b"/var/log");
-        assert_eq!(normalize(b"."), None);
-        assert_eq!(normalize(b"./"), None);
-        assert_eq!(normalize(b"/"), None);
+        assert_eq!(normalize(b"/./etc/passwd").unwrap(), b"/etc/passwd");
+        assert_eq!(
+            normalize(b"././/./etc//./passwd/.").unwrap(),
+            b"/etc/passwd"
+        );
+        for root in [&b""[..], b".", b"./", b"/", b"/.", b"/./", b"././/"] {
+            assert_eq!(normalize(root), None, "{}", String::from_utf8_lossy(root));
+        }
+        // A parent is for the model to refuse, so it is kept; so is a name opening with dots.
+        assert_eq!(normalize(b"./../etc").unwrap(), b"/../etc");
+        assert_eq!(normalize(b"..etc/.x").unwrap(), b"/..etc/.x");
     }
 
     #[test]
@@ -842,28 +879,6 @@ mod tests {
         assert_eq!(t.nanos, 500_000_000);
         let t = parse_pax_time(b"42", b"/x").unwrap().unwrap();
         assert_eq!(t, Timestamp::from_secs(42));
-    }
-
-    #[test]
-    fn acl_text_parses_abbreviated_and_full() {
-        let acl = parse_acl_text(b"u::rwx,u:1000:rw-,g::r-x,m::rwx,o::r--", b"/x").unwrap();
-        let entries = acl.entries();
-        assert_eq!(entries[0].who, AclQualifier::UserObj);
-        assert_eq!(entries[0].perm, Acl::READ | Acl::WRITE | Acl::EXEC);
-        assert!(entries.iter().any(|e| e.who == AclQualifier::User(1000)));
-        // The full spelling parses the same.
-        let full = parse_acl_text(b"user::rwx,group::r-x,other::r--", b"/x").unwrap();
-        assert_eq!(full.entries().len(), 3);
-    }
-
-    #[test]
-    fn acl_perm_rejects_junk() {
-        assert_eq!(
-            parse_acl_perm("rwx"),
-            Some(Acl::READ | Acl::WRITE | Acl::EXEC)
-        );
-        assert_eq!(parse_acl_perm("r--"), Some(Acl::READ));
-        assert_eq!(parse_acl_perm("rwq"), None);
     }
 
     #[test]
@@ -925,33 +940,5 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!((t.secs, t.nanos), (i64::MIN, 0));
-    }
-
-    #[test]
-    fn acl_text_resolves_named_and_four_field_qualifiers() {
-        // A four-field entry carries the numeric id, so a named user resolves to it and
-        // an empty-qualifier-with-id is that user, not the owner entry.
-        let acl = parse_acl_text(b"u::rwx,u:lisa:rw-:502,g::r-x,m::rwx,o::r--", b"/x").unwrap();
-        assert!(
-            acl.entries()
-                .iter()
-                .any(|e| e.who == AclQualifier::User(502))
-        );
-        let acl = parse_acl_text(b"u::rwx,u::rw-:502,g::r-x,m::rwx,o::r--", b"/x").unwrap();
-        // 502 is a distinct user entry, not a second owner entry.
-        assert!(
-            acl.entries()
-                .iter()
-                .any(|e| e.who == AclQualifier::User(502))
-        );
-    }
-
-    #[test]
-    fn acl_text_rejects_a_missing_permissions_field_and_unresolved_name() {
-        // A two-field entry has no permissions field; a bare `mask` has none either.
-        assert!(parse_acl_text(b"u::rwx,u:1000,g::r-x,m::rwx,o::r--", b"/x").is_err());
-        assert!(parse_acl_text(b"u::rwx,mask,g::r-x,o::r--", b"/x").is_err());
-        // A named user with no numeric id cannot be resolved without a name service.
-        assert!(parse_acl_text(b"u::rwx,u:lisa:rw-,g::r-x,m::rwx,o::r--", b"/x").is_err());
     }
 }

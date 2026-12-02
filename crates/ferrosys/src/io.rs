@@ -360,14 +360,20 @@ pub(crate) const fn offset_of(base: u64, index: u64, unit: u64) -> Option<u64> {
     }
 }
 
-/// A zeroed buffer of `bytes` to build an image in, or `None` where this platform cannot
-/// address that many bytes or the allocator will not provide them.
+/// A zeroed buffer of `bytes`, or `None` where this platform cannot address that many bytes or
+/// the allocator will not provide them.
 ///
-/// An in-memory format holds its whole image, so its size is a request for that much memory.
-/// A size past what a `usize` addresses is refused, and so is one the allocator answers it has
-/// no room for, which is the multi-tebibyte request a 64-bit platform addresses and no machine
-/// holds; asking for it directly would abort the process rather than refuse. The buffer that
-/// is handed back is the zeroed allocation, whose untouched pages cost nothing until written.
+/// For a buffer whose length is somebody else's number: an image built in memory is its whole
+/// size, and a file read into memory is the size its filesystem records. A size past what a
+/// `usize` addresses is refused, and so is one the allocator answers it has no room for, which
+/// is the multi-tebibyte request a 64-bit platform addresses and no machine holds; asking for
+/// it directly would abort the process rather than refuse. The buffer that is handed back is
+/// the zeroed allocation, whose untouched pages cost nothing until written.
+///
+/// The refusal is the allocator's answer to a request made and given back just before the one
+/// that is kept, since the standard library's zeroed allocation has no form that answers. A
+/// machine that runs out between the two, or that promises memory it does not have, still
+/// ends the process.
 #[cfg(any(
     feature = "ext",
     feature = "fat",
@@ -375,10 +381,22 @@ pub(crate) const fn offset_of(base: u64, index: u64, unit: u64) -> Option<u64> {
     feature = "btrfs",
     feature = "apfs"
 ))]
-pub(crate) fn image_buffer(bytes: u64) -> Option<Vec<u8>> {
+pub(crate) fn zeroed_buffer(bytes: u64) -> Option<Vec<u8>> {
     let len = usize::try_from(bytes).ok()?;
     Vec::<u8>::new().try_reserve_exact(len).ok()?;
     Some(vec![0u8; len])
+}
+
+/// A zeroed buffer for the whole of a file of `bytes`, whose size is a number its image
+/// supplies, or the error every reader reports where there is no memory for one.
+#[cfg(any(feature = "ext", feature = "btrfs", feature = "apfs"))]
+pub(crate) fn file_buffer(bytes: u64) -> Result<Vec<u8>> {
+    zeroed_buffer(bytes).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::OutOfMemory,
+            format!("there is no memory for the {bytes} bytes the file records"),
+        )
+    })
 }
 
 /// What every error in this crate records about an [`std::io::Error`]: how it classified
@@ -468,6 +486,24 @@ impl Seek for Counting {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[cfg(any(feature = "ext", feature = "btrfs", feature = "apfs"))]
+    #[test]
+    fn a_buffer_there_is_no_room_for_is_refused_rather_than_aborted_on() {
+        assert_eq!(zeroed_buffer(5), Some(vec![0; 5]));
+        assert_eq!(zeroed_buffer(0), Some(Vec::new()));
+        // Past what a process addresses, and past what a buffer may be.
+        for bytes in [1 << 60, i64::MAX as u64, u64::MAX] {
+            assert_eq!(zeroed_buffer(bytes), None, "{bytes}");
+            let refused = file_buffer(bytes).expect_err("no room");
+            assert_eq!(refused.kind(), std::io::ErrorKind::OutOfMemory);
+            assert!(
+                refused.to_string().contains(&bytes.to_string()),
+                "{refused}"
+            );
+        }
+        assert_eq!(file_buffer(3).expect("three bytes"), [0; 3]);
+    }
 
     // `ByteSink` is the write side, so these are compiled where a materializer is rather
     // than wherever this module is -- which is every family that writes one.

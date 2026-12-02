@@ -869,14 +869,6 @@ impl<A> Findings<A> {
         self.truncated |= other.truncated;
     }
 
-    /// The deviations held, in the order they were recorded, and whether any was dropped.
-    ///
-    /// Gated as [`extend_from`](Self::extend_from) is, for the same family.
-    #[cfg(feature = "exfat")]
-    pub(crate) fn into_parts(self) -> (Vec<A>, bool) {
-        (self.anomalies, self.truncated)
-    }
-
     /// How many deviations are held, and whether any was dropped: what a gate on the bound
     /// itself asks.
     #[cfg(all(test, feature = "exfat"))]

@@ -98,16 +98,17 @@ skip|crates/ferrosys-lzfse/src/lzfse.rs:from_le_bytes([buf[|the decoder's crate 
 
 # --- decoding -------------------------------------------------------------------------
 
-# A copy from earlier in a decoder's output is one loop and one distance check: a byte at a
-# time, since it may reach into the run it produces, and never from before the output's start.
-rule|crates/ferrosys/src/compress.rs|code|compress::copy_back|\bout\[[a-z_]+ - [a-z_]+\]
+# A copy from earlier in a decoder's output is one loop and one distance check: what a byte at
+# a time would write, since it may reach into the run it produces, and never from before the
+# output's start.
+rule|crates/ferrosys/src/compress.rs|code|compress::copy_back|\bout\[[a-z_]+ - [a-z_]+\]|\bout\.copy_within\(
 # LZBITMAP mixes literals into a copy bit by bit under a mask, and its distance is held to a
 # rule of its own, so its loop is not the copy every other decoder shares.
 skip|crates/ferrosys/src/compress/lzbitmap.rs:out[at - distance]|a step takes each byte from its literals or from the output by a mask bit, and its distance is held to its own step
 # The LZVN and LZFSE decoders' copy is the same rule in `ferrosys-lzfse`, a crate `ferrosys`
 # depends on and which cannot depend on `ferrosys` in turn, and the two decoders there share
 # that crate's one copy.
-skip|crates/ferrosys-lzfse/src/lib.rs:out[i - distance]|the decoder crate's own home for the copy, shared by its two decoders; it cannot reach `compress::copy_back`, since `ferrosys` depends on it
+skip|crates/ferrosys-lzfse/src/lib.rs:out.copy_within(|the decoder crate's own home for the copy, shared by its two decoders; it cannot reach `compress::copy_back`, since `ferrosys` depends on it
 
 # --- time -----------------------------------------------------------------------------
 

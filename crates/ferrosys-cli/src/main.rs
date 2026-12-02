@@ -1,5 +1,5 @@
 //! `ferrosys` — write, inspect, and read back ext2/3/4 filesystems, FAT12/16/32 volumes,
-//! exFAT volumes, and btrfs filesystems.
+//! exFAT volumes, btrfs filesystems, and APFS containers.
 //!
 //! The binary is a shell around the `ferrosys` library: it parses a command line,
 //! opens files, and renders results. Every decision about what a filesystem *is* belongs
@@ -36,10 +36,11 @@
 //! # Determinism
 //!
 //! Everything an image's bytes depend on is an input the tool is given. A format's identity
-//! is required — the UUID for ext, a volume serial number for FAT and for exFAT, and the
-//! filesystem id for btrfs — its time is required for every family whose format records one
-//! (or comes from `SOURCE_DATE_EPOCH`), and ext's hash seed defaults to the UUID's bytes. So
-//! two runs given the same inputs write the same bytes, always.
+//! is required — the UUID for ext, a volume serial number for FAT and for exFAT, the
+//! filesystem id for btrfs, and the container and volume UUIDs for APFS — its time is required
+//! for every family whose format records one (or comes from `SOURCE_DATE_EPOCH`), and ext's
+//! hash seed defaults to the UUID's bytes. So two runs given the same inputs write the same
+//! bytes, always.
 
 // The tool inherits the library's bar: there is no `unsafe` here, ever.
 #![forbid(unsafe_code)]
@@ -336,7 +337,7 @@ pub enum Error {
     #[error("reading the image: {0}")]
     ImageIo(String),
     /// A path the filesystem does not have.
-    #[error("no such path in the filesystem: {}", String::from_utf8_lossy(.0))]
+    #[error("no such path in the filesystem: {}", render::printable(.0))]
     NoSuchPath(Vec<u8>),
     /// A filesystem was read, and it is bad.
     #[error("the filesystem is malformed: {0}")]
@@ -388,7 +389,7 @@ pub enum Error {
         first: String,
     },
     /// `--cat` named something that is not a regular file.
-    #[error("{}: not a regular file", String::from_utf8_lossy(.0))]
+    #[error("{}: not a regular file", render::printable(.0))]
     NotAFile(Vec<u8>),
 }
 
@@ -466,13 +467,13 @@ impl Error {
             Error::Archive(ArchiveError::Acl { .. } | ArchiveError::ShortRead { .. }) => {
                 exit::IMAGE_BAD
             }
-            // Re-identifying splits the same way. A superblock that does not check, a
-            // backup copy that is not one, and a filesystem longer than its image are
-            // verdicts about the image, the last the one `inspect` fails the same image on; a
-            // UUID that would invalidate the checksums, and a seed asked for where it does
-            // nothing, are verdicts about the *request* — the filesystem is sound and the
-            // change cannot be made — so they read as a command that could not be carried
-            // out.
+            // Re-identifying splits the same way. A superblock that does not check, the
+            // journal's as well as the filesystem's, a backup copy that is not one, and a
+            // filesystem longer than its image are verdicts about the image, the last the one
+            // `inspect` fails the same image on; a UUID the filesystem says is stable or that
+            // would invalidate its checksums, and a seed asked for where it does nothing, are
+            // verdicts about the *request* — the filesystem is sound and the change cannot be
+            // made — so they read as a command that could not be carried out.
             Error::Identity { source, .. } => match source {
                 IdentityError::Read(ReadError::Io { .. }) | IdentityError::Io(_) => {
                     exit::OPERATIONAL
@@ -480,7 +481,8 @@ impl Error {
                 IdentityError::Read(_)
                 | IdentityError::BackupNotASuperblock { .. }
                 | IdentityError::BackupPastEnd { .. }
-                | IdentityError::SuperblockChecksumMismatch { .. } => exit::IMAGE_BAD,
+                | IdentityError::SuperblockChecksumMismatch { .. }
+                | IdentityError::JournalChecksumMismatch { .. } => exit::IMAGE_BAD,
                 _ => exit::OPERATIONAL,
             },
             // Extraction to a host tree splits along the same line as extraction to an
@@ -539,9 +541,14 @@ impl Error {
     }
 
     /// Whether this is a family refusing an image it recognized, which a read retried
-    /// leniently might get past, rather than a failure of the source or of the command line.
+    /// leniently might get past, rather than a failure of the source or of the command line,
+    /// or an image no family recognizes, which is the same under either policy.
     fn is_a_refusal(&self) -> bool {
-        matches!(self, Error::NotAFilesystem { .. } | Error::Apfs { .. })
+        match self {
+            Error::NotAFilesystem { source, .. } => matches!(source, OpenError::Refused { .. }),
+            Error::Apfs { source, .. } => !matches!(source, ferrosys::apfs::ReadError::Io { .. }),
+            _ => false,
+        }
     }
 
     /// An I/O failure against a named file.
@@ -821,8 +828,7 @@ SOURCE_DATE_EPOCH supplies --time when it is set.
 required:
   --size SIZE|auto     the filesystem's size: a byte count, optionally suffixed K, M, G,
                        or T — or `auto`, which sizes the filesystem to what goes in it.
-                       `auto` finds the smallest filesystem that holds the contents by
-                       planning candidate sizes and placing the contents into each, so
+                       `auto` plans candidate sizes and places the contents into each, so
                        the size it settles on is one that formats, and one allocation
                        unit less does not. Use --slack to leave room in it
   --uuid HEX           (ext) the filesystem UUID, dashed or bare (32 hex digits). The tool
@@ -1075,6 +1081,11 @@ geometry (btrfs):
                        64K, or `auto` (the default), which is 16K or the sector size where
                        that is larger. It decides how much a leaf holds, and so how large
                        a file may be before it stops fitting inside the metadata
+  --checksum crc32c|xxhash64|sha256|blake2b
+                       the algorithm every checksum on the volume is in, of the metadata and
+                       of every sector of file data (default crc32c). The wider a digest is,
+                       the more of the volume the checksums of file data take: four bytes a
+                       sector for crc32c, eight for xxhash64, thirty-two for the other two
   --metadata-profile single|dup
                        how metadata and system block groups are replicated (default dup).
                        `dup` writes two copies on the one device, which is what protects
@@ -1208,7 +1219,9 @@ exactly one of:
                        empty. Everything the archive carries is carried here too, set on
                        the files themselves; DIR takes the filesystem root's own mode,
                        ownership, times, and attributes, and an ext filesystem's
-                       `/lost+found` is not written.
+                       `/lost+found` is not written where it is empty. An ACL or a `user`
+                       attribute DIR already had is removed. DIR is closed to every other
+                       user until the tree is written, and a run that fails leaves it so.
                        A device node needs CAP_MKNOD and a recorded owner needs CAP_CHOWN
                        (and, in a user namespace, an id it maps), so an unprivileged run
                        stops at the first of either unless
@@ -1293,10 +1306,10 @@ options:
 Reading holds no whole file: --cat streams to the standard output and --to-tar streams each
 member into the archive, so a multi-gigabyte file costs a working set rather than its size.
 
-The archive holds a `./` member for the root and skips an ext filesystem's `/lost+found`,
-which the format makes for itself, so what comes out is what `ferrosys format --from-tar`
-reads back in; --to-dir writes the tree the same way, so `format --from-dir` reads that one
-back.
+The archive holds a `./` member for the root and skips an ext filesystem's `/lost+found`
+where it is empty, which the format makes for itself, so what comes out is what
+`ferrosys format --from-tar` reads back in; --to-dir writes the tree the same way, so
+`format --from-dir` reads that one back.
 
 A JSON mode's `mode` field is the permission bits as a decimal number, since JSON has no
 octal literal — 509 is 0o775 — and `mode_octal` beside it carries the usual spelling.
@@ -1376,12 +1389,70 @@ That is refused, and --set-checksum-seed is the way through: it records the seed
 current UUID implies, after which the UUID moves and every existing checksum stays valid.
 It sets an incompatible feature, so a kernel that does not know metadata_csum_seed will
 not mount the result — which is why it is asked for rather than assumed.
+
+A new UUID is refused where the filesystem holds its own: under stable_inodes, which says
+the UUID does not change, and under uninit_bg without metadata_csum, whose group descriptors
+each carry a checksum over it. A label changes on either.
 ";
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use ferrosys::ext::{FormatOptions, Reader, Timestamp, TreeBuilder};
+
+    #[test]
+    fn a_path_in_a_failure_is_shown_with_nothing_a_terminal_acts_on() {
+        let path = b"/etc\x1b[2J\n\xe2\x80\xae".to_vec();
+        for said in [
+            Error::NoSuchPath(path.clone()).to_string(),
+            Error::NotAFile(path.clone()).to_string(),
+        ] {
+            assert!(said.contains(&render::printable(&path)), "{said}");
+            assert!(!said.contains(['\x1b', '\n', '\u{202e}']), "{said:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_family_refusing_an_image_it_recognized_is_read_again_leniently() {
+        let detect = |source: DetectError| Error::NotAFilesystem {
+            path: "blob".into(),
+            source: source.into(),
+        };
+        let io = || io::Error::from(io::ErrorKind::PermissionDenied);
+        // No policy changes which family an image is, or whether its source can be read.
+        assert!(!detect(DetectError::Unrecognized).is_a_refusal());
+        assert!(!detect(io().into()).is_a_refusal());
+        let apfs = |source| Error::Apfs {
+            path: "blob".into(),
+            source,
+        };
+        assert!(!apfs(io().into()).is_a_refusal());
+        assert!(!Error::io("blob", io()).is_a_refusal());
+        // A family's own refusal is one, whichever way its error is carried: an ext image
+        // naming a feature the format has not defined, and a block that is no container.
+        let mut image = ferrosys::ext::format(
+            TreeBuilder::new(),
+            16 << 20,
+            FormatOptions::new([7; 16], Timestamp::from_secs(1), [0; 16]),
+        )
+        .expect("an image")
+        .into_bytes();
+        // The top bit of the superblock's word of incompatible features.
+        image[1024 + 0x60 + 3] |= 0x80;
+        let source = ferrosys::open(io::Cursor::new(&image))
+            .err()
+            .expect("refused");
+        assert!(matches!(source, OpenError::Refused { .. }), "{source:?}");
+        assert!(
+            Error::NotAFilesystem {
+                path: "blob".into(),
+                source,
+            }
+            .is_a_refusal()
+        );
+        let refused = ferrosys::apfs::Container::open(io::Cursor::new(vec![0; 1 << 16]));
+        assert!(apfs(refused.err().expect("no container")).is_a_refusal());
+    }
 
     #[test]
     fn every_failure_names_the_exit_code_it_reports() {

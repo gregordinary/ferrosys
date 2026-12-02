@@ -17,7 +17,7 @@ sections on FAT, exFAT, btrfs, and APFS say what differs for each.
 A `TreeBuilder` collects the entries to place in the filesystem, each with its ownership,
 mode, and times. Those entries are directories, files, symlinks, hard links, device, FIFO
 and socket nodes, and their extended attributes. The root directory and `/lost+found`
-always exist and are not added:
+always exist. Adding either describes it, and adding to `/lost+found` fills it:
 
 ```rust
 # extern crate ferrosys;
@@ -41,18 +41,19 @@ bytes and a hard link to a directory are two such inputs.
 
 The builder also places device, FIFO, and socket nodes and attaches extended
 attributes and POSIX ACLs. `xattr` applies to the entry added just before it, and
-an ACL is encoded and attached under its `system.posix_acl_*` name:
+an ACL is encoded with `Acl::encode` and attached under its `system.posix_acl_*` name:
 
 ```rust
 # extern crate ferrosys;
-use ferrosys::ext::ondisk::encode_acl;
 use ferrosys::{Acl, AclEntry, AclQualifier, Metadata, Timestamp, TreeBuilder};
 
 let time = Timestamp::from_secs(1_700_000_000);
 let acl = Acl::new(vec![
     AclEntry { who: AclQualifier::UserObj, perm: Acl::READ | Acl::WRITE | Acl::EXEC },
+    AclEntry { who: AclQualifier::User(1000), perm: Acl::READ | Acl::EXEC },
     AclEntry { who: AclQualifier::GroupObj, perm: Acl::READ | Acl::EXEC },
-    AclEntry { who: AclQualifier::Other, perm: Acl::READ },
+    AclEntry { who: AclQualifier::Mask, perm: Acl::READ | Acl::EXEC },
+    AclEntry { who: AclQualifier::Other, perm: Acl::READ | Acl::EXEC },
 ])
 .unwrap();
 let source = TreeBuilder::new()
@@ -61,9 +62,18 @@ let source = TreeBuilder::new()
     .file(b"/ping".to_vec(), b"ELF".to_vec(), Metadata::new(0o755, time))
     .xattr(b"security.capability".to_vec(), vec![0u8; 20])
     .directory(b"/srv".to_vec(), Metadata::new(0o755, time))
-    .xattr(Acl::ACCESS_NAME.to_vec(), encode_acl(&acl));
+    .xattr(Acl::ACCESS_NAME.to_vec(), acl.encode());
 # let _ = source;
 ```
+
+A Linux kernel reads the lists ext and btrfs store. Those two families write each list as
+the kernel leaves it after the same `setxattr` call. An image therefore carries the mode and
+the lists a running system would.
+
+An access list's bits become the mode's permission bits, the group bits taken from its mask
+entry. A list that names no one beyond the owner, the owning group and other is the mode
+alone, and is not stored. Only a directory carries a default list. The `/srv` above is
+therefore written with mode `0755`, and keeps the list.
 
 Each entry's access, change, and modification times default to the one timestamp
 passed to `Metadata::new`. `Metadata::with_times` sets them independently. A
@@ -80,6 +90,13 @@ field at all, and APFS refuses one before 1970, which macOS will not read.
 With the `tar` feature enabled, an `ArchiveSource` parses a tar archive into the same
 entries a `TreeBuilder` produces. The rest of the pipeline is therefore identical. It reads
 the archive's PAX timestamps, `SCHILY.xattr.*` attributes, and `SCHILY.acl.*` ACL records.
+
+GNU tar's `--acls --xattrs` writes each list twice, as the binary `system.posix_acl_*`
+attribute and as `SCHILY.acl.*` text. The binary record is the list then, since its ids are
+the ones the source filesystem held. A text record on its own names some users and groups by
+name. Each name resolves through the archive's own `etc/passwd` and `etc/group`. Where the accounts are defined elsewhere, such as in
+another layer, `from_reader_with_names` and `from_path_with_names` take an `AccountNames`
+table that is consulted first.
 
 It has two constructors, and they differ only in where a regular file's *contents*
 live. `ArchiveSource::from_reader` takes any stream and reads every body into memory.
@@ -533,7 +550,7 @@ instead, from the source:
 use ferrosys::Slack;
 use ferrosys::ext::FormatPlan;
 
-// The smallest filesystem that holds the source, with a fifth of it still free.
+// A filesystem sized to the source, with a fifth of it still free.
 let plan = FormatPlan::fit(source, options, Slack::Share(2000))?;
 println!("{} bytes", plan.size_bytes());
 plan.write_to(std::fs::File::create("rootfs.img")?)?;
@@ -556,16 +573,16 @@ not**. The search closes a bracket whose ends are both established by placing. I
 holding a size that was placed successfully. It also holds the size one block below that,
 which was not.
 
-Fit is not monotone in size. A filesystem one block larger can need another block group,
-and so have less room than the one below it. That is therefore *a* smallest size rather
-than provably *the* smallest.
+Fit is not monotone in size. A filesystem one block larger can need another block group, or
+earn a larger journal, and so have less room than the one below it. The search goes back for
+the sizes below such a step. It places the source into what it finds there.
 
-`Slack` says how much must be left free once the source is written. The smallest
-filesystem holding a source is one with nothing left in it:
+`Slack` says how much must be left free once the source is written. A filesystem that just
+holds a source has nothing left in it:
 
 | | |
 |---|---|
-| `Slack::None` | the floor: `plan.size_bytes()` is then the minimum size for this source |
+| `Slack::None` | nothing beyond the source |
 | `Slack::Bytes(64 << 20)` | at least 64 MiB free, rounded up to whole blocks |
 | `Slack::Share(2000)` | at least a fifth of the filesystem free, in hundredths of one percent, rounded up to whole blocks |
 
@@ -896,7 +913,12 @@ With the `tar` feature enabled, `ArchiveSink` is that loop already written.
 `ArchiveSink::new(writer).write_tree(&mut reader)` streams the whole filesystem out as a
 tar archive, with each member's body streamed rather than buffered. Ownership, modes, times
 to the nanosecond, symlinks, hard links, device and FIFO nodes, extended attributes, and
-POSIX ACLs are all carried in PAX records.
+POSIX ACLs are all carried in PAX records. Each ACL is written twice: as the binary
+attribute, and as `SCHILY.acl.*` text naming every user and group by number. GNU tar applies
+the text record when it extracts with `--acls`.
+
+A name or a link target that is not UTF-8 is written as the bytes it is. Its member opens with
+a `hdrcharset=BINARY` record, so a reader that converts names takes the bytes as they are.
 
 An archive that makes the round trip through `ArchiveSource` describes the same filesystem
 at both ends. A socket has no tar entry type at all. A filesystem holding one is therefore
@@ -963,10 +985,14 @@ println!("{} names written", report.written);
 
 The destination must exist and be empty. It takes the filesystem root's own mode, ownership,
 times, and extended attributes, and everything the filesystem holds appears beneath it. An
-ext filesystem's `/lost+found` is omitted, since the format makes it, so the tree is one
-`DirectorySource` reads straight back. On every other family a directory of that name is the
-volume's own and is written like any other. A file's bytes are streamed a window at a time,
+ext filesystem's `/lost+found` is omitted where it is empty, since the format makes one for
+itself. One that holds anything is written with what it holds. The tree is one
+`DirectorySource` reads straight back. A file's bytes are streamed a window at a time,
 so a tree far larger than memory costs a working set.
+
+POSIX ACLs and `user` attributes the destination already had are removed, and an attribute in
+another namespace is the host's and stays. The destination is closed to every other user until
+the tree is written, and an extraction that fails leaves it closed.
 
 **The image is untrusted, and a name in it is not a path to resolve**. Every directory is
 created and then opened. Everything beneath it is created through that open handle by its
@@ -978,6 +1004,9 @@ It is the second of two checks. A reader refuses such a name where it resolves i
 walk hands one over in the first place. Symbolic links are written exactly as recorded,
 absolute targets included. That is safe because nothing here ever follows one: every handle
 is opened `O_NOFOLLOW` and every attribute is set on the link itself.
+
+Each node is changed through a handle to what was made. A name another process takes in
+between is `HostError::Replaced`, or is not what changes.
 
 The destination is resolved once. The handle is taken first and both questions asked of it,
 which are that it is a directory and that it holds nothing. What a sink accepted and what it
@@ -1732,7 +1761,7 @@ the file's size again, which is why `FormatPlan` exists. The
 report is readable before the destination is touched, so a caller finds out what a build
 will cost rather than discovering it.
 
-`FormatPlan::fit` finds the smallest volume that holds a source, with a `Slack` of free
+`FormatPlan::fit` sizes a volume to hold a source, with a `Slack` of free
 clusters left in it, where `FormatPlan::new` is told the size. Under `ClusterSize::Auto` it
 takes the conventional cluster for the size it settles on, and a pinned cluster size is kept.
 The sizes between two steps of that cluster are searched in turn, smallest first. A tree of
@@ -2352,8 +2381,8 @@ byte that is nothing in particular.
 
 `ferrosys::btrfs::plan_layout` answers, as a pure function, where every chunk of a btrfs of a
 given shape sits. It takes a volume length, a sector and node size, and how each kind of
-block group is replicated. It also takes the feature words, and how much content the
-filesystem will be given.
+block group is replicated. It also takes the feature words, the checksum algorithm, and how
+much content the filesystem will be given.
 
 It returns every chunk in ascending logical order with the device offset of each copy. It
 returns which superblock locations the device has room for, and a bound on the metadata the
@@ -2413,7 +2442,7 @@ complete btrfs:
   filesystem, checksum, UUID, free-space, block-group, and data-relocation trees.
 - Every block checksummed.
 - Every allocated block recorded in the extent tree, with the tree that owns it.
-- A crc32c beside every sector of file data.
+- A checksum beside every sector of file data, in the algorithm the plan names.
 - Every superblock copy the device has room for, written last.
 
 ```rust
@@ -2457,13 +2486,48 @@ reader.verify_data(&node)?;
 
 An empty filesystem is `TreeBuilder::new()`, which is a source with no entries in it.
 
+What the geometry must be is `FormatOptions::plan`, and a feature word has a method of its
+own. The smallest volume depends on how metadata is replicated. It is 109 MiB where
+metadata is kept twice, which is the default, and 45 MiB where it is kept once:
+
+```rust
+# extern crate ferrosys;
+use ferrosys::btrfs::ondisk::{ChecksumType, CompatRoFlags};
+use ferrosys::btrfs::{
+    DEFAULT_COMPAT_RO, DEFAULT_INCOMPAT, FormatOptions, PlanRequest, Profile, Reader, format,
+    minimum_volume_bytes,
+};
+use ferrosys::{Timestamp, TreeBuilder};
+
+let smallest = minimum_volume_bytes(Profile::Single, Profile::Single);
+assert_eq!(smallest, 45 << 20);
+
+let options = FormatOptions::new([0x11; 16], Timestamp::from_secs(1_700_000_000))
+    .plan(
+        PlanRequest::new(smallest)
+            .metadata_profile(Profile::Single)
+            // Every checksum on the volume, of the metadata and of the file data.
+            .checksum(ChecksumType::Sha256),
+    )
+    // A filesystem a kernel older than 6.1 mounts.
+    .features(
+        DEFAULT_INCOMPAT,
+        DEFAULT_COMPAT_RO.without(CompatRoFlags::BLOCK_GROUP_TREE),
+    );
+let image = format(TreeBuilder::new(), smallest, options)?;
+
+let reader = Reader::open(std::io::Cursor::new(image.as_bytes()))?;
+assert_eq!(reader.volume().checksum_type(), ChecksumType::Sha256);
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
 `format_to` streams the same bytes into any `Write + Seek` destination instead of collecting
 them. Only the blocks the filesystem occupies are written and nothing is read back, so a file
 destination stays sparse. An empty btrfs is a few hundred kibibytes of metadata whatever the
 volume's length. What a format costs beyond the file data therefore does not grow with the
 volume at all.
 
-`FormatPlan::fit` finds the smallest filesystem that holds a source instead, never below its
+`FormatPlan::fit` sizes a filesystem to hold a source instead, never below its
 profiles' minimum. Its `Slack` is room for file data. That is the space left in the data
 chunks, and the device space no chunk claims shared out between the data profile's copies.
 
@@ -2737,7 +2801,7 @@ large. That change asks for 256 blocks beside them, and a transaction held at mo
 refusal. The writable count leaves all of it out, so no write of the room misses.
 
 Each file's records take room beside its data, about a block for every sixteen files.
-`Slack::None` asks for no room. It gives the smallest container, which macOS mounts and
+`Slack::None` asks for no room. It gives a container macOS mounts and
 refuses a new file in.
 
 ```rust
@@ -2751,7 +2815,7 @@ let volume = VolumeRequest::new(VolumeName::new("ramdisk")?, [0x22; 16])
 let options = FormatOptions::new([0x11; 16], time, volume);
 let source = TreeBuilder::new().file("/hello", "hello\n", Metadata::new(0o644, time));
 
-// The smallest container that holds the source with a mebibyte of it still free.
+// A container sized to the source with a mebibyte of it still free.
 let plan = FormatPlan::fit(source, options, Slack::Bytes(1 << 20))?;
 assert!(plan.layout().free_blocks() >= 256);
 assert_eq!(plan.container_bytes() % 4096, 0);

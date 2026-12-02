@@ -1100,8 +1100,8 @@ mod fat {
         all(feature = "dir", any(target_os = "linux", target_os = "android"))
     ))]
     fn a_lost_and_found_the_volume_holds_is_written_out_like_any_directory() {
-        // An ext filesystem makes `/lost+found` for itself, which is why a sink leaves an ext
-        // one out. A FAT volume makes nothing of the kind, so a directory of that name is the
+        // An ext filesystem makes `/lost+found` for itself, which is why a sink leaves an empty
+        // ext one out. A FAT volume makes nothing of the kind, so a directory of that name is the
         // volume's own, and leaving it out would drop it and everything in it in silence.
         use ferrosys::fat::{FatType, FatTypeRequest, FormatOptions, PlanRequest, format};
 

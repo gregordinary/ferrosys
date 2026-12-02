@@ -7,7 +7,8 @@
 //! from a Darwin filesystem its BSD flags and a compressed file's stored form. A second name
 //! for a node is a hard link to the first name the walk met. A regular file's
 //! content is an [`ImageFile`], which reads the file from the image when a format places it,
-//! so what a source of a large image costs in memory is its entry records, as it is for a host
+//! and so is the resource fork a compressed file is stored in. What a source of a large image
+//! costs in memory is its entry records, with their extended attributes, as it is for a host
 //! directory, and not the bytes of its files.
 //!
 //! # What was read and what was invented
@@ -28,10 +29,11 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::fidelity::{Direction, FidelityReport, Synthesis};
-use crate::source::{EntryKind, FileContent, Source, SourceEntry};
-use crate::tree::{FsTree, NodeKind, TreeError, made_by_the_format};
+use crate::source::{CompressedFile, Darwin, EntryKind, FileContent, Source, SourceEntry};
+use crate::tree::{FsTree, NodeKind, TreeError, walk_contents};
 
-/// A regular file's bytes in an image this crate reads, read when the file is placed.
+/// A regular file's bytes in an image this crate reads, read when the file is placed: its
+/// content, or the resource fork its content is stored compressed in.
 ///
 /// Clones share the reader they read through, and a read names its own offset, so two reads of
 /// one file, or of two files of one image, never disturb each other: each holds the reader for
@@ -40,13 +42,40 @@ use crate::tree::{FsTree, NodeKind, TreeError, made_by_the_format};
 pub struct ImageFile {
     reader: Arc<Mutex<dyn ReadNode>>,
     index: usize,
+    part: Part,
     len: u64,
+}
+
+/// Where a regular file's bytes are, for the [`ImageFile`]s made once every node is gathered.
+struct Found {
+    /// The index of its node.
+    index: usize,
+    /// The length of its content.
+    len: u64,
+    /// The length of the resource fork its content is stored in, where it is stored in one.
+    fork: Option<u64>,
+}
+
+/// Which of a file's bytes an [`ImageFile`] reads.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Part {
+    /// Its content.
+    Content,
+    /// The resource fork its content is stored compressed in, as stored.
+    Fork,
 }
 
 /// A reader holding the nodes of the files a source names, reading one by its index.
 trait ReadNode: Send {
-    /// Fill `buf` from `offset` of the file at `index`, returning how many bytes were placed.
-    fn read_node(&mut self, index: usize, offset: u64, buf: &mut [u8]) -> Result<usize, TreeError>;
+    /// Fill `buf` from `offset` of `part` of the file at `index`, returning how many bytes were
+    /// placed.
+    fn read_node(
+        &mut self,
+        index: usize,
+        part: Part,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, TreeError>;
 }
 
 /// A family's reader and the node of every file a source of it names, by index.
@@ -60,8 +89,17 @@ where
     T: FsTree + Send,
     T::Node: Send,
 {
-    fn read_node(&mut self, index: usize, offset: u64, buf: &mut [u8]) -> Result<usize, TreeError> {
-        self.tree.read_bytes(&self.nodes[index], offset, buf)
+    fn read_node(
+        &mut self,
+        index: usize,
+        part: Part,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, TreeError> {
+        match part {
+            Part::Content => self.tree.read_bytes(&self.nodes[index], offset, buf),
+            Part::Fork => self.tree.read_fork(&self.nodes[index], offset, buf),
+        }
     }
 }
 
@@ -103,7 +141,7 @@ impl ImageFile {
         let mut done = 0;
         while done < buf.len() {
             let n = reader
-                .read_node(self.index, at + done as u64, &mut buf[done..])
+                .read_node(self.index, self.part, at + done as u64, &mut buf[done..])
                 .map_err(io_error)?;
             if n == 0 {
                 return Err(std::io::Error::new(
@@ -130,9 +168,10 @@ fn io_error(e: TreeError) -> std::io::Error {
 }
 
 impl PartialEq for ImageFile {
-    /// One file of one image: the same reader and the same node.
+    /// One part of one file of one image: the same reader and the same node.
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.reader, &other.reader) && self.index == other.index
+        Arc::ptr_eq(&self.reader, &other.reader)
+            && (self.index, self.part) == (other.index, other.part)
     }
 }
 
@@ -142,6 +181,7 @@ impl std::fmt::Debug for ImageFile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ImageFile")
             .field("index", &self.index)
+            .field("part", &self.part)
             .field("len", &self.len)
             .finish_non_exhaustive()
     }
@@ -166,13 +206,14 @@ pub struct ImageSource {
 
 impl ImageSource {
     /// Every entry `tree` walks, as the source that would write it again: the root first,
-    /// then each entry in the order the walk meets it. What the family's format makes for
-    /// itself, an ext filesystem's `/lost+found`, is not among them, as no sink writes it out.
+    /// then each entry in the order the walk meets it. An ext filesystem's `/lost+found` is not
+    /// among them where it is an empty directory, which the format makes for itself, as no sink
+    /// writes it out.
     ///
     /// A property the family's format does not record is filled from `synthesis`, as the
     /// reader's [`stat`](FsTree::stat) fills it, and recorded in
     /// [`fidelity`](Self::fidelity). A regular file's content is an [`ImageFile`] reading from
-    /// `tree`, which the source keeps.
+    /// `tree`, which the source keeps, and so is the resource fork of one stored compressed.
     ///
     /// # Errors
     ///
@@ -186,13 +227,10 @@ impl ImageSource {
         let mut tree = tree;
         let mut fidelity = FidelityReport::new();
         let mut nodes: Vec<T::Node> = Vec::new();
-        // Each entry, and where it is a regular file, the index and length of its content.
-        let mut found: Vec<(SourceEntry, Option<(usize, u64)>)> = Vec::new();
+        // Each entry, and where it is a regular file, where its bytes are.
+        let mut found: Vec<(SourceEntry, Option<Found>)> = Vec::new();
         let mut first_name: HashMap<u64, Vec<u8>> = HashMap::new();
-        tree.walk_tree(|tree, entry| -> Result<(), TreeError> {
-            if made_by_the_format(&entry.path, tree.family()) {
-                return Ok(());
-            }
+        walk_contents(&mut tree, |tree, entry| -> Result<(), TreeError> {
             let path = if entry.path.is_empty() {
                 b"/".to_vec()
             } else {
@@ -218,7 +256,17 @@ impl ImageSource {
                 return Ok(());
             }
             let attributes = tree.stat(&entry.node, synthesis)?;
-            let darwin = tree.darwin(&entry.node)?;
+            let mut fork = None;
+            let mut darwin = match tree.bsd_flags(&entry.node)? {
+                0 => None,
+                flags => Some(Darwin::new(flags)),
+            };
+            if let Some(darwin) = &mut darwin
+                && let Some(form) = tree.compressed_form(&entry.node)?
+            {
+                fork = form.fork_len;
+                darwin.compressed = Some(CompressedFile::new(form.header, None));
+            }
             for property in &attributes.synthesized {
                 fidelity.record(Direction::Synthesized, &path, *property);
             }
@@ -227,7 +275,11 @@ impl ImageSource {
                 NodeKind::Directory => EntryKind::Directory,
                 NodeKind::File { size } => {
                     tree.check_file_size(&path, size)?;
-                    content = Some((nodes.len(), size));
+                    content = Some(Found {
+                        index: nodes.len(),
+                        len: size,
+                        fork,
+                    });
                     nodes.push(entry.node);
                     EntryKind::File(FileContent::Owned(Vec::new()))
                 }
@@ -247,12 +299,19 @@ impl ImageSource {
         let entries = found
             .into_iter()
             .map(|(mut entry, content)| {
-                if let Some((index, len)) = content {
-                    entry.kind = EntryKind::File(FileContent::Image(ImageFile {
-                        reader: Arc::clone(&reader),
-                        index,
-                        len,
-                    }));
+                if let Some(Found { index, len, fork }) = content {
+                    let file = |part, len| {
+                        FileContent::Image(ImageFile {
+                            reader: Arc::clone(&reader),
+                            index,
+                            part,
+                            len,
+                        })
+                    };
+                    entry.kind = EntryKind::File(file(Part::Content, len));
+                    if let Some(form) = entry.darwin.as_mut().and_then(|d| d.compressed.as_mut()) {
+                        form.fork = fork.map(|len| file(Part::Fork, len));
+                    }
                 }
                 entry
             })

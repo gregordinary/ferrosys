@@ -37,62 +37,60 @@ pub const CHECKSUM_COVERED_FROM: usize = CSUM_FIELD_LEN;
 /// Which algorithm fills the checksum field of every object in one filesystem.
 ///
 /// The choice is made at format time, recorded in the superblock, and never mixed within a
-/// filesystem. Every algorithm the format defines is computed here, by
-/// [`field`](Self::field); a value it does not define is named by its number.
+/// filesystem. These are the algorithms the format defines, and each is computed here, by
+/// [`field`](Self::field). A superblock may hold a value the format does not define:
+/// [`SuperBlock::csum_type`](super::SuperBlock::csum_type) is the value it holds, and
+/// [`SuperBlock::checksum_type`](super::SuperBlock::checksum_type) the algorithm it names.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct ChecksumType(u16);
+#[non_exhaustive]
+pub enum ChecksumType {
+    /// Reflected CRC-32C, four bytes. The default, and what the pinned baseline writes.
+    Crc32c,
+    /// xxhash64, eight bytes.
+    Xxhash64,
+    /// SHA-256, thirty-two bytes.
+    Sha256,
+    /// BLAKE2b-256, thirty-two bytes.
+    Blake2b,
+}
 
 impl ChecksumType {
-    /// Reflected CRC-32C, four bytes. The default, and what the pinned baseline writes.
-    pub const CRC32C: Self = Self(0);
-    /// xxhash64, eight bytes.
-    pub const XXHASH64: Self = Self(1);
-    /// SHA-256, thirty-two bytes.
-    pub const SHA256: Self = Self(2);
-    /// BLAKE2b-256, thirty-two bytes.
-    pub const BLAKE2B: Self = Self(3);
-
     /// The on-disk value.
     #[must_use]
-    pub const fn value(self) -> u16 {
-        self.0
+    pub const fn to_u16(self) -> u16 {
+        match self {
+            Self::Crc32c => 0,
+            Self::Xxhash64 => 1,
+            Self::Sha256 => 2,
+            Self::Blake2b => 3,
+        }
     }
 
-    /// Wrap an on-disk value, whatever it holds.
+    /// The algorithm an on-disk value names, or [`None`] for one the format does not define.
     #[must_use]
-    pub const fn from_value(value: u16) -> Self {
-        Self(value)
+    pub const fn from_u16(value: u16) -> Option<Self> {
+        match value {
+            0 => Some(Self::Crc32c),
+            1 => Some(Self::Xxhash64),
+            2 => Some(Self::Sha256),
+            3 => Some(Self::Blake2b),
+            _ => None,
+        }
     }
 
-    /// The name the algorithm is known by, or [`None`] where the value is one this release of
-    /// the format has not defined.
-    #[must_use]
-    pub const fn name(self) -> Option<&'static str> {
-        Some(match self {
-            Self::CRC32C => "crc32c",
-            Self::XXHASH64 => "xxhash64",
-            Self::SHA256 => "sha256",
-            Self::BLAKE2B => "blake2b",
-            _ => return None,
-        })
-    }
-
-    /// How many bytes of the field this algorithm fills, or [`None`] where the value is
-    /// undefined.
+    /// How many bytes of the field this algorithm fills.
     ///
-    /// The remainder of the field is zero, and is not part of the comparison.
+    /// The remainder of the field is zero, and is not part of the digest.
     #[must_use]
-    pub const fn digest_len(self) -> Option<usize> {
-        Some(match self {
-            Self::CRC32C => 4,
-            Self::XXHASH64 => 8,
-            Self::SHA256 | Self::BLAKE2B => 32,
-            _ => return None,
-        })
+    pub const fn digest_len(self) -> usize {
+        match self {
+            Self::Crc32c => 4,
+            Self::Xxhash64 => 8,
+            Self::Sha256 | Self::Blake2b => 32,
+        }
     }
 
-    /// The checksum field this algorithm writes for `covered`, or [`None`] where the value is
-    /// undefined.
+    /// The checksum field this algorithm writes for `covered`.
     ///
     /// The digest sits at the front of the field and zeros fill the rest, so one comparison of
     /// the whole field holds an object to its digest and to its padding at once. Observed on
@@ -106,20 +104,22 @@ impl ChecksumType {
     /// For a metadata object `covered` is everything past its own field; for a sector of file
     /// data it is the sector.
     #[must_use]
-    pub fn field(self, covered: &[u8]) -> Option<[u8; CSUM_FIELD_LEN]> {
+    pub fn field(self, covered: &[u8]) -> [u8; CSUM_FIELD_LEN] {
         let mut field = [0u8; CSUM_FIELD_LEN];
         match self {
-            Self::CRC32C => put_u32(&mut field, 0, crc32c_over(covered)),
-            Self::XXHASH64 => put_u64(&mut field, 0, crate::digest::xxh64(0, covered)),
-            Self::SHA256 => field = crate::digest::sha256(covered),
-            Self::BLAKE2B => field = crate::digest::blake2b::<CSUM_FIELD_LEN>(covered),
-            _ => return None,
+            Self::Crc32c => put_u32(&mut field, 0, crc32c_over(covered)),
+            Self::Xxhash64 => put_u64(&mut field, 0, crate::digest::xxh64(0, covered)),
+            Self::Sha256 => field = crate::digest::sha256(covered),
+            Self::Blake2b => field = crate::digest::blake2b::<CSUM_FIELD_LEN>(covered),
         }
-        Some(field)
+        field
     }
 
     /// Whether `object`'s own checksum field is the one this algorithm writes for everything
-    /// past it: the digest, and the zeros behind it. An undefined algorithm holds nothing.
+    /// past it: the digest, and the zeros behind it.
+    ///
+    /// `object` is the bytes as they came off the device. A structure read and written back
+    /// through a type that models part of it is not the bytes another tool checksummed.
     ///
     /// # Panics
     ///
@@ -131,10 +131,40 @@ impl ChecksumType {
             "a checksummed object is longer than the field holding its checksum: got {} bytes",
             object.len()
         );
-        self.field(&object[CHECKSUM_COVERED_FROM..])
-            .is_some_and(|field| object[..CSUM_FIELD_LEN] == field)
+        object[..CSUM_FIELD_LEN] == self.field(&object[CHECKSUM_COVERED_FROM..])
+    }
+
+    /// Write `object`'s own checksum into the field it begins with, as [`field`](Self::field)
+    /// computes it: the digest, and zeros in the rest of the field. What this writes is what
+    /// [`holds`](Self::holds) answers `true` for.
+    ///
+    /// The last thing done to every tree block and every superblock the format writes, and it
+    /// is last because the checksum covers everything after the field: a field set before the
+    /// object is finished is a field covering bytes that then changed.
+    ///
+    /// # Panics
+    ///
+    /// Where `object` is not longer than the checksum field it begins with.
+    pub fn seal(self, object: &mut [u8]) {
+        assert!(
+            object.len() > CHECKSUM_COVERED_FROM,
+            "a checksummed object is longer than the field holding its checksum: got {} bytes",
+            object.len()
+        );
+        let field = self.field(&object[CHECKSUM_COVERED_FROM..]);
+        object[..CSUM_FIELD_LEN].copy_from_slice(&field);
     }
 }
+
+// The words the format's own tooling takes and prints, in the order of their on-disk values.
+crate::naming::named_choice!(ChecksumType {
+    ChecksumType::Crc32c => "crc32c",
+    ChecksumType::Xxhash64 => "xxhash64",
+    ChecksumType::Sha256 => "sha256",
+    ChecksumType::Blake2b => "blake2b",
+});
+
+crate::naming::serialize_as_name!(ChecksumType);
 
 /// The crc32c checksum of a metadata object, in the seeding and finalization btrfs uses.
 ///
@@ -166,25 +196,6 @@ pub fn checksum(object: &[u8]) -> u32 {
 #[must_use]
 pub fn crc32c_over(bytes: &[u8]) -> u32 {
     crc32c(!0, bytes) ^ !0
-}
-
-/// Write an object's own checksum into the field it begins with.
-///
-/// The last thing done to every tree block and every superblock the format writes, and it is
-/// last because the checksum covers everything after the field: a field set before the object
-/// is finished is a field covering bytes that then changed.
-///
-/// The four bytes of a crc32c go in little-endian and the twenty-eight behind them are cleared,
-/// which is what [`padding_is_clear`] then finds. A wider algorithm fills more of the field, and
-/// this crate writes the one the format's own default writes.
-///
-/// # Panics
-///
-/// Where `object` is shorter than the checksum field it begins with.
-pub fn seal(object: &mut [u8]) {
-    let digest = checksum(object);
-    put_u32(object, 0, digest);
-    object[4..CSUM_FIELD_LEN].fill(0);
 }
 
 /// The checksum an object records for itself, read out of its own first bytes.
@@ -271,23 +282,75 @@ mod tests {
     }
 
     #[test]
-    fn every_algorithm_the_format_defines_is_named_and_sized_and_no_other_is() {
-        for (ty, name, len) in [
-            (ChecksumType::CRC32C, "crc32c", 4),
-            (ChecksumType::XXHASH64, "xxhash64", 8),
-            (ChecksumType::SHA256, "sha256", 32),
-            (ChecksumType::BLAKE2B, "blake2b", 32),
-        ] {
-            assert_eq!(ty.name(), Some(name));
-            assert_eq!(ty.digest_len(), Some(len));
+    fn a_sealed_object_is_one_its_algorithm_holds_and_no_other_does() {
+        for &ty in ChecksumType::NAMES {
+            let mut object = [0x5au8; 4096];
+            ty.seal(&mut object);
+            assert!(ty.holds(&object), "{ty:?}");
+            // The digest, and zeros in the rest of the field, over whatever the field held.
+            assert!(padding_is_clear(&object, ty.digest_len()), "{ty:?}");
+            for &other in ChecksumType::NAMES {
+                assert_eq!(other.holds(&object), other == ty, "{other:?} over {ty:?}");
+            }
+            // Sealing again writes the same field: the field is not among what it covers.
+            let sealed = object;
+            ty.seal(&mut object);
+            assert_eq!(object, sealed, "{ty:?}");
+            object[4095] ^= 1;
+            assert!(!ty.holds(&object), "{ty:?}");
         }
-        let unknown = ChecksumType::from_value(4);
-        assert_eq!(unknown.name(), None);
-        assert_eq!(
-            unknown.digest_len(),
-            None,
-            "a length nothing defined is not a length"
-        );
-        assert_eq!(unknown.value(), 4);
+    }
+
+    #[test]
+    fn the_crc32c_a_seal_writes_is_the_one_a_crc32c_reader_takes() {
+        let mut object = [0x5au8; 64];
+        ChecksumType::Crc32c.seal(&mut object);
+        assert_eq!(stored_crc32c(&object), checksum(&object));
+    }
+
+    #[test]
+    fn something_in_the_padding_behind_a_digest_is_not_a_checksum_that_holds() {
+        // The field built from the recipe rather than by a seal, so the two are held to each
+        // other as well.
+        let mut object = [0u8; 4096];
+        object[64..72].copy_from_slice(&super::super::MAGIC);
+        let digest = checksum(&object);
+        object[..4].copy_from_slice(&digest.to_le_bytes());
+        assert!(ChecksumType::Crc32c.holds(&object));
+
+        // A byte anywhere past the field changes it.
+        object[100] ^= 0xff;
+        assert!(!ChecksumType::Crc32c.holds(&object));
+        object[100] ^= 0xff;
+        assert!(ChecksumType::Crc32c.holds(&object));
+
+        // Something in the padding behind a four-byte digest is a field written by a tool
+        // that did not agree about the algorithm.
+        object[7] = 1;
+        assert!(!ChecksumType::Crc32c.holds(&object));
+    }
+
+    #[test]
+    fn every_algorithm_the_format_defines_is_numbered_named_and_sized_and_no_other_is() {
+        let table = [
+            (ChecksumType::Crc32c, 0, "crc32c", 4),
+            (ChecksumType::Xxhash64, 1, "xxhash64", 8),
+            (ChecksumType::Sha256, 2, "sha256", 32),
+            (ChecksumType::Blake2b, 3, "blake2b", 32),
+        ];
+        for (ty, value, name, len) in table {
+            assert_eq!(ty.to_u16(), value);
+            assert_eq!(ty.as_str(), name);
+            assert_eq!(ty.digest_len(), len);
+            assert_eq!(ChecksumType::from_name(name), Some(ty));
+        }
+        assert_eq!(ChecksumType::NAMES, table.map(|(ty, ..)| ty));
+        // Over the whole register: a value names an algorithm that answers for it, or none.
+        for value in 0..=u16::MAX {
+            let expected = table.iter().find(|row| row.1 == value).map(|row| row.0);
+            assert_eq!(ChecksumType::from_u16(value), expected, "{value}");
+        }
+        assert_eq!(ChecksumType::from_name("xxhash"), None);
+        assert_eq!(ChecksumType::from_name(""), None);
     }
 }

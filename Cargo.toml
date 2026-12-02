@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/ferrosys-cli", "crates/ferrosys", "crates/ferrosys-ucd", "crates/ferrosys-lzfse"]
 
 [workspace.package]
-version = "0.8.0"
+version = "0.9.0"
 edition = "2024"
 # Minimum supported Rust version: the floor a consumer must have. Development
 # builds on the newer toolchain pinned in rust-toolchain.toml; a dedicated CI job
@@ -56,7 +56,7 @@ tar = { version = "0.4.46", default-features = false }
 # default-features off, `std` + `fs` on: the directory, node, ownership and
 # extended-attribute calls the host-directory source and sink need, over the
 # direct-syscall backend, with no C library in the tree.
-rustix = { version = "1.1.5", default-features = false, features = ["std", "fs"] }
+rustix = { version = "1.1.6", default-features = false, features = ["std", "fs"] }
 # default-features off, `std` + `derive` on: the `Serialize` implementations the `serde`
 # feature adds, and nothing else — no deserialization, no runtime format.
 serde = { version = "1.0.229", default-features = false, features = ["std", "derive"] }
@@ -67,14 +67,16 @@ serde = { version = "1.0.229", default-features = false, features = ["std", "der
 miniz_oxide = { version = "0.9.1", default-features = false }
 # Zstandard decoding, behind the `zstd` feature. default-features off leaves `std` on and
 # `hash` off, which drops the `twox-hash` dependency along with the frame checksum it
-# verifies: btrfs records its own crc32c over every sector of the compressed bytes, so what
+# verifies: btrfs records its own checksum over every sector of the compressed bytes, so what
 # a frame's own checksum would cover is already covered by the checksum the reader verifies.
 # It carries `unsafe` in a hand-written ring buffer, which is a departure from this crate's
 # own bar and is stated here rather than left to be discovered. The feature is in the
 # default build, so a consumer that wants none of it turns the default off and leaves `zstd`
 # out of the features it names. The floor is above 0.9.0, the last release RUSTSEC-2026-0344
-# applies to: 0.9.1 holds each block's output to the frame's window, which is what makes the
-# reader's window clamp a bound on what a decode holds.
+# applies to: 0.9.1 holds what a block's sequences produce to the frame's window, where one
+# block expanded to gigabytes. It holds the literals a block ends with to the twenty bits the
+# format gives their length and not to the window, so a decode holds less than a mebibyte past
+# the window the reader clamps.
 ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 # The `serde` feature's gate reads what the derives emit, so the shape a consumer sees is
 # asserted rather than assumed. A development dependency only; never shipped.
@@ -93,14 +95,14 @@ lzokay = { version = "2.0.1", default-features = false, features = ["compress", 
 sha2 = { version = "0.11.1", default-features = false }
 # The version is required alongside the path so `cargo publish` accepts the
 # dependency: a published crate cannot carry a path-only dependency. At `0.x` the
-# minor is the breaking axis, so `"0.8"` resolves `>=0.8.0, <0.9.0` — the published
+# minor is the breaking axis, so `"0.9"` resolves `>=0.9.0, <0.10.0` — the published
 # `ferrosys` a released `ferrosys-cli` builds against, and it moves with every
 # version bump.
-ferrosys = { path = "crates/ferrosys", version = "0.8" }
+ferrosys = { path = "crates/ferrosys", version = "0.9" }
 # The two crates holding code under licenses of their own, each reached through a feature of
 # `ferrosys`. Each is released with the workspace's version and required at exactly that
 # version: a table row decides which hash an APFS name is stored under, and a decoder decides a
 # file's bytes, so a `ferrosys` release reads with the tables and decoders it was checked
 # against. The requirement moves with every version bump, as the one above does.
-ferrosys-ucd = { path = "crates/ferrosys-ucd", version = "=0.8.0" }
-ferrosys-lzfse = { path = "crates/ferrosys-lzfse", version = "=0.8.0" }
+ferrosys-ucd = { path = "crates/ferrosys-ucd", version = "=0.9.0" }
+ferrosys-lzfse = { path = "crates/ferrosys-lzfse", version = "=0.9.0" }

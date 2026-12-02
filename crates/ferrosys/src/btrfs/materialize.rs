@@ -60,9 +60,8 @@ use crate::source::{CONTENT_WINDOW, Source};
 use super::MappedChunk;
 use super::btree::levels_above;
 use super::geometry::{
-    BtrfsLayout, CSUM_BYTES_PER_SECTOR, GeometryError, MAX_CSUM_RECORD, MIRROR_WINDOW, PlanRequest,
-    Pool, RESERVED_HEAD, ReservationExceeded, STRIPE_LEN, Slack, block_sizes, mirror_windows,
-    plan_layout,
+    BtrfsLayout, GeometryError, MAX_CSUM_RECORD, MIRROR_WINDOW, PlanRequest, Pool, RESERVED_HEAD,
+    ReservationExceeded, STRIPE_LEN, Slack, block_sizes, mirror_windows, plan_layout,
 };
 use super::model::{
     BtrfsModel, DirEntry, EntryTarget, MAX_EXTENT_BYTES, ModelError, ModelObject, ModelSubvolume,
@@ -75,7 +74,7 @@ use super::ondisk::{
     FreeSpaceInfo, HEADER_FLAG_WRITTEN, Header, IncompatFlags, InlineRef, InodeExtref, InodeFlags,
     InodeItem, InodeRef, Item, ItemType, KeyPtr, LABEL_SIZE, MAGIC, MIRRORS, RootBackup, RootFlags,
     RootItem, RootRef, SUPER_INFO_SIZE, SYS_CHUNK_ARRAY_SIZE, Stripe, SuperBlock, SuperFlags,
-    crc32c_over, extref_hash, name_hash, objectid, seal, uuid_key,
+    extref_hash, name_hash, objectid, uuid_key,
 };
 
 /// The transaction every filesystem this crate writes is at.
@@ -245,6 +244,27 @@ pub enum LabelError {
 /// here, which is what makes two formats of the same parameters produce the same bytes. There
 /// are five: the filesystem's id, the chunk tree's own id that every tree block repeats, the
 /// device's id, the top-level subvolume's id, and one instant.
+///
+/// # The smallest volume
+///
+/// At its defaults a filesystem takes a volume of at least 109 MiB, 64 MiB of which is for
+/// keeping its metadata twice, which is [`Profile::Dup`](super::Profile::Dup). Metadata kept
+/// once, which [`PlanRequest::metadata_profile`] asks for, takes 45 MiB.
+/// [`minimum_volume_bytes`](super::minimum_volume_bytes) answers for any pair of profiles.
+///
+/// ```
+/// use ferrosys::btrfs::{FormatOptions, PlanRequest, Profile, format, minimum_volume_bytes};
+/// use ferrosys::{Timestamp, TreeBuilder};
+///
+/// let smallest = minimum_volume_bytes(Profile::Single, Profile::Single);
+/// assert_eq!(smallest, 45 << 20);
+///
+/// let options = FormatOptions::new([0x11; 16], Timestamp::from_secs(1_700_000_000))
+///     .plan(PlanRequest::new(smallest).metadata_profile(Profile::Single));
+/// let image: Vec<u8> = format(TreeBuilder::new(), smallest, options)?.into_bytes();
+/// assert_eq!(image.len() as u64, smallest);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Clone, PartialEq, Eq, Debug)]
 #[non_exhaustive]
 pub struct FormatOptions {
@@ -367,6 +387,33 @@ impl FormatOptions {
     #[must_use]
     pub fn plan(mut self, plan: PlanRequest) -> Self {
         self.plan = plan;
+        self
+    }
+
+    /// These options with the geometry request's two feature words replaced, as
+    /// [`PlanRequest::features`] replaces them.
+    ///
+    /// A filesystem that does without a feature takes the default word without its bit:
+    ///
+    /// ```
+    /// use ferrosys::btrfs::ondisk::{CompatRoFlags, IncompatFlags};
+    /// use ferrosys::btrfs::{DEFAULT_COMPAT_RO, DEFAULT_INCOMPAT, FormatOptions, format};
+    /// use ferrosys::{Timestamp, TreeBuilder};
+    ///
+    /// // Block groups in a tree of their own rest on holes recorded by their absence, so a
+    /// // filesystem without the second does without the first.
+    /// let options = FormatOptions::new([0x11; 16], Timestamp::from_secs(1_700_000_000)).features(
+    ///     DEFAULT_INCOMPAT.without(IncompatFlags::NO_HOLES),
+    ///     DEFAULT_COMPAT_RO.without(CompatRoFlags::BLOCK_GROUP_TREE),
+    /// );
+    /// let image = format(TreeBuilder::new(), 128 << 20, options)?;
+    /// assert!(!image.layout().incompat_flags.contains(IncompatFlags::NO_HOLES));
+    /// assert!(!image.layout().compat_ro_flags.contains(CompatRoFlags::BLOCK_GROUP_TREE));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[must_use]
+    pub fn features(mut self, incompat: IncompatFlags, compat_ro: CompatRoFlags) -> Self {
+        self.plan = self.plan.features(incompat, compat_ro);
         self
     }
 
@@ -608,8 +655,8 @@ impl FormatPlan {
         })
     }
 
-    /// The smallest filesystem that holds `source` with `slack` free, planned and ready to
-    /// write.
+    /// A filesystem sized to hold `source` with `slack` free, planned and ready to write: one
+    /// sector less does not hold it.
     ///
     /// The tree is built once and the geometry planned for each candidate size, which is
     /// arithmetic: no file is read. What a candidate leaves free is what a writer could still
@@ -690,7 +737,9 @@ impl FormatPlan {
 }
 
 /// Format a btrfs filesystem of `volume_bytes` populated from `source`, collecting it into
-/// memory.
+/// memory: [`Image::into_bytes`] is the whole volume as a `Vec<u8>`.
+///
+/// The smallest volume depends on how metadata is replicated; see [`FormatOptions`].
 ///
 /// # Example
 ///
@@ -742,7 +791,7 @@ pub fn format(
     // fails without first asking for the volume's worth of memory.
     let plan = FormatPlan::new(source, volume_bytes, options)?;
     let buffer =
-        crate::io::image_buffer(volume_bytes).ok_or(FormatError::ImageTooLargeInMemory {
+        crate::io::zeroed_buffer(volume_bytes).ok_or(FormatError::ImageTooLargeInMemory {
             bytes: volume_bytes,
         })?;
     let mut image = Cursor::new(buffer);
@@ -756,15 +805,18 @@ pub fn format(
 }
 
 /// Format a btrfs filesystem of `volume_bytes` populated from `source`, streaming its bytes into
-/// `sink` and returning the layout they realize.
+/// `sink` and returning the layout they realize. [`format()`] is the same filesystem in memory.
+///
+/// The smallest volume depends on how metadata is replicated; see [`FormatOptions`].
 ///
 /// Only the blocks the filesystem occupies are written and nothing is read back, so a file
 /// destination stays sparse and the image never exists in memory. What this costs in memory is
 /// the source's entry records, the records of every tree built from them, and one window of a
 /// file's bytes — a file named by range is read a mebibyte at a time as it is placed. Of those
-/// trees, the checksum tree grows with the bytes the files hold, four bytes for each sector of
-/// them, and the rest with the number of entries. None of it grows with the volume, so a volume
-/// far larger than this machine's memory is a file that stays sparse.
+/// trees, the checksum tree grows with the bytes the files hold, one digest of the filesystem's
+/// checksum algorithm for each sector of them, and the rest with the number of entries. None of
+/// it grows with the volume, so a volume far larger than this machine's memory is a file that
+/// stays sparse.
 ///
 /// The sink is extended to `volume_bytes`, and every byte of it that is not written must read
 /// back as zero — a freshly created file, or one truncated to zero length, satisfies that.
@@ -1256,9 +1308,10 @@ fn plan_data(
 /// One record per run of consecutive addresses, capped at [`MAX_CSUM_RECORD`] bytes of checksum
 /// so that a leaf holds more than one. The cap is the same constant the reservation counted
 /// against, which is what makes that count exact rather than an approximation of this.
-fn csum_records(data: &DataPlan, sector_size: u32) -> Vec<Record> {
+fn csum_records(data: &DataPlan, sector_size: u32, checksum: ChecksumType) -> Vec<Record> {
     let sector = u64::from(sector_size);
-    let per_record = MAX_CSUM_RECORD / CSUM_BYTES_PER_SECTOR;
+    let digest = checksum.digest_len() as u64;
+    let per_record = MAX_CSUM_RECORD / digest;
     let mut records: Vec<Record> = Vec::new();
     // One past the last address the record being filled covers, so a run that begins here
     // continues it and a run that begins anywhere else starts a record of its own.
@@ -1267,9 +1320,7 @@ fn csum_records(data: &DataPlan, sector_size: u32) -> Vec<Record> {
         let mut at = extent.logical;
         while at < extent.logical_end() {
             let room = match records.last() {
-                Some(last) if at == covered => {
-                    per_record - last.data.len() as u64 / CSUM_BYTES_PER_SECTOR
-                }
+                Some(last) if at == covered => per_record - last.data.len() as u64 / digest,
                 _ => 0,
             };
             if room == 0 {
@@ -1281,12 +1332,10 @@ fn csum_records(data: &DataPlan, sector_size: u32) -> Vec<Record> {
             let last = records
                 .last_mut()
                 .expect("a record was just pushed or found");
-            let room = per_record - last.data.len() as u64 / CSUM_BYTES_PER_SECTOR;
+            let room = per_record - last.data.len() as u64 / digest;
             let sectors = ((extent.logical_end() - at) / sector).min(room);
-            last.data.resize(
-                last.data.len() + (sectors * CSUM_BYTES_PER_SECTOR) as usize,
-                0,
-            );
+            last.data
+                .resize(last.data.len() + (sectors * digest) as usize, 0);
             at += sectors * sector;
             covered = at;
         }
@@ -1300,21 +1349,25 @@ fn csum_records(data: &DataPlan, sector_size: u32) -> Vec<Record> {
 /// construction — and [`finish`](Self::finish) is what says so rather than leaving it assumed.
 struct CsumFill<'a> {
     records: &'a mut [Record],
+    checksum: ChecksumType,
     at: usize,
     offset: usize,
 }
 
 impl<'a> CsumFill<'a> {
-    fn new(records: &'a mut [Record]) -> Self {
+    fn new(records: &'a mut [Record], checksum: ChecksumType) -> Self {
         Self {
             records,
+            checksum,
             at: 0,
             offset: 0,
         }
     }
 
-    /// Record one sector's checksum.
-    fn push(&mut self, digest: u32) {
+    /// Record one sector's checksum: the digest, without the zeros a metadata object's field
+    /// pads it with.
+    fn push(&mut self, sector: &[u8]) {
+        let (field, len) = (self.checksum.field(sector), self.checksum.digest_len());
         while self
             .records
             .get(self.at)
@@ -1324,8 +1377,8 @@ impl<'a> CsumFill<'a> {
             self.offset = 0;
         }
         let record = &mut self.records[self.at];
-        crate::bytes::put_u32(&mut record.data, self.offset, digest);
-        self.offset += CSUM_BYTES_PER_SECTOR as usize;
+        record.data[self.offset..self.offset + len].copy_from_slice(&field[..len]);
+        self.offset += len;
     }
 
     /// Assert that every checksum the records were sized for was supplied.
@@ -1387,7 +1440,7 @@ fn write_data<W: Write + Seek>(
                     buffer.resize(n as usize, 0);
                     content.read_at(from, &mut buffer[..held as usize])?;
                     for at in (0..buffer.len()).step_by(sector) {
-                        csums.push(crc32c_over(&buffer[at..at + sector]));
+                        csums.push(&buffer[at..at + sector]);
                     }
                     for offset in copies_of(layout, extent.logical) {
                         sink.write_at(offset + done, &buffer)?;
@@ -1696,7 +1749,9 @@ fn lay_out(
                 objectid::DEV_TREE => dev_tree_records(layout, options),
                 objectid::DATA_RELOC_TREE => relocation_tree_records(options, layout.node_size),
                 objectid::UUID_TREE => uuid_tree_records(model),
-                objectid::CSUM_TREE => csum_records(&placed.data, layout.sector_size),
+                objectid::CSUM_TREE => {
+                    csum_records(&placed.data, layout.sector_size, layout.checksum)
+                }
                 objectid::BLOCK_GROUP_TREE => block_group_records(layout, &allocation),
                 objectid::FREE_SPACE_TREE => {
                     free_space_tree_settled(layout, &allocation, extent_blocks, model, options)?
@@ -2790,7 +2845,7 @@ fn write_filesystem<W: Write + Seek>(
         .position(|tree| tree.objectid == objectid::CSUM_TREE)
         .expect("every filesystem has a checksum tree");
     let mut csum_records = std::mem::take(&mut filesystem.trees[csum_at].records);
-    let mut fill = CsumFill::new(&mut csum_records);
+    let mut fill = CsumFill::new(&mut csum_records, layout.checksum);
     write_data(&mut sink, model, layout, &data, &mut fill)?;
     fill.finish();
     filesystem.trees[csum_at].records = csum_records;
@@ -2819,14 +2874,14 @@ fn write_filesystem<W: Write + Seek>(
                 keys.push(if level == 0 {
                     let from: usize = tree.shape.leaves[..within].iter().sum();
                     let records = &tree.records[from..from + tree.shape.leaves[within]];
-                    write_leaf(&mut block, &header, records)
+                    write_leaf(&mut block, &header, records, layout.checksum)
                 } else {
                     let range = children_range(below.len(), addresses.len(), within);
                     let children: Vec<(DiskKey, u64)> = range
                         .clone()
                         .map(|at| (below[at], tree.levels[level - 1][at]))
                         .collect();
-                    write_node(&mut block, &header, &children)
+                    write_node(&mut block, &header, &children, layout.checksum)
                 });
                 // A block goes to every copy of the logical space holding it, which is what
                 // makes a replicated block group protect anything at all.
@@ -2864,7 +2919,7 @@ fn write_filesystem<W: Write + Seek>(
         copy.bytenr = at;
         copy.write_to(&mut bytes);
         backup.write_to(&mut bytes[RootBackup::offset_of(0).expect("the first of the ring")..]);
-        seal(&mut bytes);
+        layout.checksum.seal(&mut bytes);
         sink.write_at(at, &bytes)?;
     }
     sink.extend_to(volume_bytes)?;
@@ -2896,7 +2951,12 @@ fn copies_of(layout: &BtrfsLayout, logical: u64) -> impl Iterator<Item = u64> + 
 
 /// Fill a leaf the way the format fills one: the item array growing forward from the header,
 /// and the item data growing backward from the end of the block. Answers its lowest key.
-fn write_leaf(block: &mut [u8], header: &Header, records: &[Record]) -> DiskKey {
+fn write_leaf(
+    block: &mut [u8],
+    header: &Header,
+    records: &[Record],
+    checksum: ChecksumType,
+) -> DiskKey {
     let mut head = *header;
     head.nritems = records.len() as u32;
     head.write_to(block);
@@ -2916,12 +2976,17 @@ fn write_leaf(block: &mut [u8], header: &Header, records: &[Record]) -> DiskKey 
         Header::SIZE + records.len() * Item::SIZE <= data_end,
         "a leaf's item array and its data met, which the shaping exists to prevent"
     );
-    seal(block);
+    checksum.seal(block);
     records.first().map_or(DiskKey::MIN, |record| record.key)
 }
 
 /// Fill an internal node with its children. Answers its lowest key, which is its first child's.
-fn write_node(block: &mut [u8], header: &Header, children: &[(DiskKey, u64)]) -> DiskKey {
+fn write_node(
+    block: &mut [u8],
+    header: &Header,
+    children: &[(DiskKey, u64)],
+    checksum: ChecksumType,
+) -> DiskKey {
     assert!(
         Header::SIZE + children.len() * KeyPtr::SIZE <= block.len(),
         "an internal node was given more children than a block holds, which the fan-out the          shaping divided by exists to prevent"
@@ -2937,7 +3002,7 @@ fn write_node(block: &mut [u8], header: &Header, children: &[(DiskKey, u64)]) ->
         }
         .write_to(&mut block[Header::SIZE + index * KeyPtr::SIZE..]);
     }
-    seal(block);
+    checksum.seal(block);
     children.first().map_or(DiskKey::MIN, |&(key, _)| key)
 }
 
@@ -3012,7 +3077,7 @@ fn superblock(
         compat_flags: CompatFlags::NONE,
         compat_ro_flags: layout.compat_ro_flags,
         incompat_flags: incompat,
-        csum_type: ChecksumType::CRC32C,
+        csum_type: layout.checksum.to_u16(),
         root_level: root.shape.level(),
         chunk_root_level: chunk.shape.level(),
         log_root_level: 0,
@@ -3961,6 +4026,65 @@ mod tests {
             reader.verify_data(&big),
             Err(super::super::ReadError::DataChecksum { .. })
         ));
+    }
+
+    #[test]
+    fn a_filesystem_is_checksummed_throughout_in_the_algorithm_asked_for() {
+        // Two sectors past a mebibyte of file data, over enough files that the checksum tree
+        // holds several records and, at the wider digests, more than one leaf.
+        let meta = Metadata::new(0o644, TIME);
+        let mut source = populated();
+        for n in 0..40u32 {
+            let bytes: Vec<u8> = (0..MIB + 8192)
+                .map(|at| (at * 7 + u64::from(n)) as u8)
+                .collect();
+            source = source.file(format!("/wide{n:02}").into_bytes(), bytes, meta);
+        }
+        for &checksum in ChecksumType::NAMES {
+            let options = options().plan(PlanRequest::new(0).checksum(checksum));
+            let image = format(source.clone(), GIB, options.clone()).expect("a formattable tree");
+            assert_eq!(image.layout().checksum, checksum);
+
+            // Every superblock copy, held by this algorithm and recording it.
+            for &at in &image.layout().superblock_mirrors {
+                let copy = &image.as_bytes()[at as usize..at as usize + SUPER_INFO_SIZE];
+                assert!(checksum.holds(copy), "{checksum:?} at {at}");
+            }
+            let mut reader = read(&image);
+            assert_eq!(reader.volume().checksum_type(), checksum);
+
+            // Every tree block, by the read that reaches it, and every sector of file data.
+            let mut verified = 0;
+            for entry in reader.walk().expect("a walk") {
+                if entry.node.is_file() {
+                    reader.verify_data(&entry.node).unwrap_or_else(|e| {
+                        panic!("{checksum:?} {}: {e}", String::from_utf8_lossy(&entry.path))
+                    });
+                    verified += 1;
+                }
+            }
+            assert!(verified > 40, "{verified} files verified");
+            let report = reader.scan();
+            assert!(report.is_clean(), "{checksum:?}: {:?}", report.anomalies());
+
+            // Two formats of one input are the same bytes, in every algorithm.
+            let again = format(source.clone(), GIB, options).expect("a formattable tree");
+            assert!(image.as_bytes() == again.as_bytes(), "{checksum:?}");
+
+            // A byte of file data altered is caught, so the verification above is one.
+            let mut bytes = image.into_bytes();
+            let at = image_data_offset(&bytes);
+            bytes[at] ^= 0xff;
+            let mut reader = Reader::open(Cursor::new(&bytes[..])).expect("still readable");
+            let damaged = reader.walk().expect("a walk").into_iter().any(|entry| {
+                entry.node.is_file()
+                    && matches!(
+                        reader.verify_data(&entry.node),
+                        Err(super::super::ReadError::DataChecksum { .. })
+                    )
+            });
+            assert!(damaged, "{checksum:?}: an altered byte verified");
+        }
     }
 
     /// Where the first data extent of an image built from [`populated`] begins, on the device.

@@ -37,12 +37,17 @@
 //! each command is a triplet: copy `L` of those literals, then `M` bytes from `D` back. An `L`,
 //! `M` or `D` symbol stands for a base value plus a number of bits read after the state's own; a
 //! `D` of zero repeats the distance before. Both bit streams are read backwards, from the last
-//! byte of their payload, and each is opened with the count of bits its last byte holds.
+//! byte of their payload, each opened with the count of bits its last byte holds, and neither
+//! takes a bit from outside its payload. A literal payload may be any length, and none at all
+//! where every literal is one symbol, whose states read no bits. A command payload is at least
+//! the bytes a stream's first read takes, which the reference decoder requires of it.
 //!
 //! # What a match may point at
 //!
 //! As for LZVN: backwards into what the stream has produced, and never before its start. The
-//! first command of a stream has no distance before it to repeat.
+//! first command of a block has no distance before it to repeat. The distance is held to both
+//! whatever the command's match length, so a command matching no bytes states one it could
+//! have used, as the reference decoder requires.
 
 use crate::{Error, lzvn};
 
@@ -67,6 +72,14 @@ fn get_u32(buf: &[u8], at: usize) -> u32 {
 /// The little-endian 64-bit word at `at` of `buf`: each of a packed header's three bit fields.
 fn get_u64(buf: &[u8], at: usize) -> u64 {
     u64::from(get_u32(buf, at)) | u64::from(get_u32(buf, at + 4)) << 32
+}
+
+/// `bytes`, at most eight of them, as a little-endian number: what a bit stream takes at once.
+fn little_endian(bytes: &[u8]) -> u64 {
+    bytes
+        .iter()
+        .rev()
+        .fold(0, |word, byte| word << 8 | u64::from(*byte))
 }
 
 const END: u32 = u32::from_le_bytes(*b"bvx$");
@@ -325,13 +338,13 @@ impl Block {
         let end = end.ok_or_else(|| overrun(out))?;
 
         // The literals, four decoders taking turns, read backwards from the end of their
-        // payload. The stream may begin as early as the start of the input.
+        // payload.
         let symbols = SymbolTable::new(LITERAL_STATES, &self.literal_freq)?;
-        let mut bits = Bits::open(input, 0, literal_end, self.literal_bits)?;
+        let mut bits = Bits::open(&input[literal_start..literal_end], self.literal_bits)?;
         let mut states = self.literal_states;
         let mut literals = vec![0u8; self.literals];
         for quad in literals.chunks_mut(4) {
-            bits.refill()?;
+            bits.refill();
             for (byte, state) in quad.iter_mut().zip(states.iter_mut()) {
                 *byte = symbols.step(state, &mut bits)?;
             }
@@ -341,13 +354,18 @@ impl Block {
         let l = ValueTable::new(L_STATES, &self.l_freq, &L_EXTRA, &L_BASE)?;
         let m = ValueTable::new(M_STATES, &self.m_freq, &M_EXTRA, &M_BASE)?;
         let d = ValueTable::new(D_STATES, &self.d_freq, &D_EXTRA, &D_BASE)?;
-        let mut bits = Bits::open(input, literal_end, command_end, self.command_bits)?;
+        if self.command_bytes < first_read(self.command_bits) {
+            return Err(malformed(
+                "a command payload is shorter than its stream's first read",
+            ));
+        }
+        let mut bits = Bits::open(&input[literal_end..command_end], self.command_bits)?;
         let (mut l_state, mut m_state, mut d_state) = (self.l_state, self.m_state, self.d_state);
         let mut lit = 0usize;
         let mut at = dst;
         let mut distance: Option<usize> = None;
         for _ in 0..self.matches {
-            bits.refill()?;
+            bits.refill();
             let length = l.step(&mut l_state, &mut bits)? as usize;
             let matched = m.step(&mut m_state, &mut bits)? as usize;
             let new = d.step(&mut d_state, &mut bits)? as usize;
@@ -506,69 +524,50 @@ impl ValueTable {
     }
 }
 
+/// The bytes a bit stream's first read takes where its payload has them: the most that leave it
+/// holding 63 bits or fewer, its last byte holding `last` bits (stored as the count less one).
+const fn first_read(last: u32) -> usize {
+    if last == 7 { 7 } else { 8 }
+}
+
 /// A bit stream read backwards: bytes are taken from the end of its payload towards the start,
 /// and bits from the top of what has been taken.
 struct Bits<'a> {
-    input: &'a [u8],
-    /// The earliest byte the stream may take.
-    floor: usize,
-    /// The next byte to take is the one before this.
-    at: usize,
+    /// The payload's bytes not yet taken, the next of them the last.
+    rest: &'a [u8],
     accum: u64,
     held: u32,
 }
 
 impl<'a> Bits<'a> {
-    /// Open the stream whose payload ends at `end`, with its last byte holding `last` bits
-    /// (stored as the count less one, so 0 to 7 stands for 1 to 8), taking no byte before
-    /// `floor`. It begins holding 56 to 63 bits.
-    fn open(input: &'a [u8], floor: usize, end: usize, last: u32) -> Result<Self, Error> {
-        let short = || malformed("a bit stream is shorter than its first read");
+    /// Open the stream whose payload is `payload`, its last byte holding `last` bits (stored
+    /// as the count less one, so 0 to 7 stands for 1 to 8). It begins holding 56 to 63 bits,
+    /// or every bit of a payload of fewer.
+    fn open(payload: &'a [u8], last: u32) -> Result<Self, Error> {
+        let (rest, taken) = payload.split_at(payload.len().saturating_sub(first_read(last)));
         // The stored count is the bits beyond a whole number of bytes, offset by seven.
-        let missing = 7 - last;
-        let take = if missing == 0 { 7 } else { 8 };
-        let at = end
-            .checked_sub(take)
-            .filter(|at| *at >= floor)
-            .ok_or_else(short)?;
-        let mut accum = 0u64;
-        for (i, byte) in input[at..end].iter().enumerate() {
-            accum |= u64::from(*byte) << (8 * i);
-        }
-        let held = 8 * take as u32 - missing;
-        if !(56..64).contains(&held) || accum >> held != 0 {
+        let held = (8 * taken.len() as u32).checked_sub(7 - last);
+        let held = held.ok_or_else(|| {
+            malformed("a bit stream of no bytes is said to hold bits in its last")
+        })?;
+        let accum = little_endian(taken);
+        if accum >> held != 0 {
             return Err(malformed(
                 "a bit stream's first byte holds bits it says it does not",
             ));
         }
-        Ok(Bits {
-            input,
-            floor,
-            at,
-            accum,
-            held,
-        })
+        Ok(Bits { rest, accum, held })
     }
 
-    /// Take whole bytes until 56 to 63 bits are held.
-    fn refill(&mut self) -> Result<(), Error> {
-        let bytes = ((63 - self.held) / 8) as usize;
-        if bytes == 0 {
-            return Ok(());
-        }
-        let at = self
-            .at
-            .checked_sub(bytes)
-            .filter(|at| *at >= self.floor)
-            .ok_or_else(|| malformed("a bit stream runs past the start of its payload"))?;
-        let mut incoming = 0u64;
-        for (i, byte) in self.input[at..self.at].iter().enumerate() {
-            incoming |= u64::from(*byte) << (8 * i);
-        }
-        self.accum = (self.accum << (8 * bytes)) | incoming;
-        self.held += 8 * bytes as u32;
-        self.at = at;
-        Ok(())
+    /// Take whole bytes until 56 to 63 bits are held, or every bit the payload has left is.
+    fn refill(&mut self) {
+        let bytes = (63 - self.held) / 8;
+        let (rest, taken) = self
+            .rest
+            .split_at(self.rest.len().saturating_sub(bytes as usize));
+        self.accum = (self.accum << (8 * taken.len())) | little_endian(taken);
+        self.held += 8 * taken.len() as u32;
+        self.rest = rest;
     }
 
     /// The next `n` bits, the highest held first.
@@ -788,6 +787,165 @@ mod tests {
             decode(&ended(the_block(12, 8, 8)), 16),
             Err(Error::Malformed { .. })
         ));
+    }
+
+    /// A packed block's count of bits in a payload's last byte, set to `last`: the literals'
+    /// where `word` is 8 and the commands' where it is 16, the offset of the packed word.
+    fn with_last_bits(mut block: Vec<u8>, word: usize, last: u64) -> Vec<u8> {
+        let v = get_u64(&block, word) & !(7 << 60) | last << 60;
+        block[word..word + 8].copy_from_slice(&v.to_le_bytes());
+        block
+    }
+
+    /// Eight raw bytes, then a packed block of `commands` commands and no literals, each
+    /// repeating one byte from one back and reading one bit, its payload `bytes` bytes of
+    /// zeros whose last holds `last` bits.
+    fn one_bit_commands(commands: u32, bytes: usize, last: u64) -> Vec<u8> {
+        let l: [u16; L_SYMBOLS] = table(&[(0, 64)]);
+        let m: [u16; M_SYMBOLS] = table(&[(1, 64)]);
+        let d: [u16; D_SYMBOLS] = table(&[(0, 128), (1, 128)]);
+        let lit: [u16; LITERAL_SYMBOLS] = table(&[(usize::from(b'a'), 1024)]);
+        let block = packed_block(
+            commands,
+            0,
+            u64::from(commands),
+            [0; 4],
+            (&l, &m, &d, &lit),
+            &[],
+            &vec![0; bytes],
+        );
+        let mut block = with_last_bits(block, 16, last);
+        // The distance decoder starts in the first state of symbol 1, a distance of one, and
+        // with every bit zero moves to symbol 0, which repeats it.
+        let v2 = get_u64(&block, 24) | 128 << 52;
+        block[24..32].copy_from_slice(&v2.to_le_bytes());
+        let mut stream = b"bvx-\x08\0\0\0abcdefgh".to_vec();
+        stream.extend_from_slice(&block);
+        ended(stream)
+    }
+
+    #[test]
+    fn a_command_payload_is_read_to_its_last_bit_and_no_further() {
+        // Payloads whose commands end inside the first read, at its last bit, and past it, and
+        // at the payload's last bit: the reference decoder reads every one (observed).
+        for (bytes, last) in [(7, 7), (8, 3), (8, 6), (9, 7), (12, 2), (20, 0)] {
+            let bits = (8 * bytes + last as usize - 7) as u32;
+            for commands in [1, 5, 40, 55, bits - 1, bits] {
+                let mut want = b"abcdefgh".to_vec();
+                want.resize(8 + commands as usize, b'h');
+                assert_eq!(
+                    decode(&one_bit_commands(commands, bytes, last), 512),
+                    Ok(want),
+                    "{commands} commands over {bits} bits"
+                );
+            }
+            // One command more than the payload holds bits for.
+            assert_eq!(
+                decode(&one_bit_commands(bits + 1, bytes, last), 512),
+                Err(malformed("a bit stream runs out mid-symbol")),
+                "{bits} bits"
+            );
+        }
+        // A payload shorter than the first read is refused, as the reference decoder refuses
+        // one (observed).
+        for (bytes, last) in [(0, 7), (6, 7), (7, 6), (7, 0)] {
+            assert_eq!(
+                decode(&one_bit_commands(1, bytes, last), 512),
+                Err(malformed(
+                    "a command payload is shorter than its stream's first read"
+                )),
+                "{bytes} bytes"
+            );
+        }
+    }
+
+    /// The block of [`the_block`] with a distance of one, its literal payload `payload`.
+    fn with_literal_payload(literal: &[(usize, u16)], payload: &[u8]) -> Vec<u8> {
+        let l: [u16; L_SYMBOLS] = table(&[(8, 64)]);
+        let m: [u16; M_SYMBOLS] = table(&[(4, 64)]);
+        let d: [u16; D_SYMBOLS] = table(&[(1, 256)]);
+        let lit: [u16; LITERAL_SYMBOLS] = table(literal);
+        packed_block(
+            12,
+            8,
+            1,
+            [300, 600, 0, 812],
+            (&l, &m, &d, &lit),
+            payload,
+            &[0; 7],
+        )
+    }
+
+    #[test]
+    fn a_literal_payload_is_any_length_that_holds_its_bits() {
+        // Eight literals of two symbols read eight bits, so one byte is a whole payload, and
+        // so is every longer one.
+        let two = [(usize::from(b'a'), 512), (usize::from(b'b'), 512)];
+        for n in 1..=9 {
+            let block = with_literal_payload(&two, &vec![0; n]);
+            assert_eq!(
+                decode(&ended(block), 16),
+                Ok(b"ababbaabbbbb".to_vec()),
+                "{n} bytes"
+            );
+        }
+        // Literals of one symbol read none, so no payload is a whole one.
+        let one = [(usize::from(b'a'), 1024)];
+        for n in 0..=9 {
+            let block = with_literal_payload(&one, &vec![0; n]);
+            assert_eq!(
+                decode(&ended(block), 16),
+                Ok(b"aaaaaaaaaaaa".to_vec()),
+                "{n} bytes"
+            );
+        }
+        // Bits wanted that the payload does not hold are not taken from the header before it.
+        let seven_of_eight = with_last_bits(with_literal_payload(&two, &[0]), 8, 6);
+        for block in [with_literal_payload(&two, &[]), seven_of_eight] {
+            assert_eq!(
+                decode(&ended(block), 16),
+                Err(malformed("a bit stream runs out mid-symbol"))
+            );
+        }
+        // A payload of no bytes has no last byte to hold bits in.
+        let block = with_last_bits(with_literal_payload(&one, &[]), 8, 6);
+        assert_eq!(
+            decode(&ended(block), 16),
+            Err(malformed(
+                "a bit stream of no bytes is said to hold bits in its last"
+            ))
+        );
+    }
+
+    #[test]
+    fn a_command_matching_no_bytes_still_states_a_distance_it_could_use() {
+        // The reference decoder refuses the first two and reads the third (observed): it holds
+        // a command's distance to the output before it looks at the match length.
+        let refused = || Err(malformed("a match reaches before the start of the output"));
+        let m: [u16; M_SYMBOLS] = table(&[(0, 64)]);
+        let l: [u16; L_SYMBOLS] = table(&[(8, 64)]);
+        let lit: [u16; LITERAL_SYMBOLS] =
+            table(&[(usize::from(b'a'), 512), (usize::from(b'b'), 512)]);
+        for (d_symbol, want) in [
+            // No distance, and none before it to repeat.
+            (0, refused()),
+            // Twelve back from the eighth byte.
+            (8, refused()),
+            // Four back.
+            (4, Ok(b"ababbaab".to_vec())),
+        ] {
+            let d: [u16; D_SYMBOLS] = table(&[(d_symbol, 256)]);
+            let block = packed_block(
+                8,
+                8,
+                1,
+                [300, 600, 0, 812],
+                (&l, &m, &d, &lit),
+                &[0; 7],
+                &[0; 7],
+            );
+            assert_eq!(decode(&ended(block), 16), want, "symbol {d_symbol}");
+        }
     }
 
     #[test]

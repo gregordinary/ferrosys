@@ -608,10 +608,19 @@ fn an_image_built_from_an_archive_checks_clean() {
 }
 
 /// Assert `e2fsck -fn` finds nothing to fault, reporting both streams labeled.
+///
+/// The verdict is what the checker said as well as how it exited: under `-n` it passes over
+/// some faults, a group descriptor checksum among them, and a run that met nothing else exits
+/// zero (observed). A healthy filesystem's report is the passes and the line that totals them.
 fn e2fsck_clean(image: &Path) {
-    if let Err(report) = checked(tool("e2fsck").args(["-f", "-n"]).arg(image), "e2fsck") {
-        panic!("e2fsck faulted the image\n{report}");
-    }
+    let report = match checked(tool("e2fsck").args(["-f", "-n"]).arg(image), "e2fsck") {
+        Ok(report) => report,
+        Err(report) => panic!("e2fsck faulted the image\n{report}"),
+    };
+    let fault = report.lines().find(|line| {
+        !line.is_empty() && !line.starts_with("Pass ") && !line.contains(" non-contiguous), ")
+    });
+    assert!(fault.is_none(), "e2fsck passed over a fault\n{report}");
 }
 
 /// Run a checker and hand back what it said, or the whole of its complaint when it refused.
@@ -5059,7 +5068,7 @@ fn every_identifier_and_every_geometry_knob_reaches_the_image() {
 
     // Each identifier a distinct value, so a field written out of the wrong one is visible
     // rather than a coincidence of zeros — and a geometry that is not the default at any of
-    // its four knobs, so a knob that was read and dropped is a difference rather than a match.
+    // its knobs, so a knob that was read and dropped is a difference rather than a match.
     let out = run(&[
         "format",
         "--size",
@@ -5080,6 +5089,8 @@ fn every_identifier_and_every_geometry_knob_reaches_the_image() {
         "4096",
         "--node-size",
         "4096",
+        "--checksum",
+        "xxhash64",
         "--metadata-profile",
         "single",
         "--data-profile",
@@ -5102,6 +5113,7 @@ fn every_identifier_and_every_geometry_knob_reaches_the_image() {
         assert!(receipt.contains(uuid), "{uuid} is not in {receipt}");
     }
     assert!(receipt.contains("\"node_size\":4096"), "{receipt}");
+    assert!(receipt.contains("\"checksum\":\"xxhash64\""), "{receipt}");
     // A profile decides how many copies of a chunk the device carries, and this line asks for
     // them the other way round from the defaults — so a run that ignored both options would
     // still differ from one that ignored only one.
@@ -5117,6 +5129,55 @@ fn every_identifier_and_every_geometry_knob_reaches_the_image() {
     assert_eq!(copies("metadata"), 1, "unreplicated metadata is one copy");
     assert_eq!(copies("system"), 1, "the system chunk follows the metadata");
     assert_eq!(copies("data"), 2, "replicated data is two copies");
+}
+
+#[test]
+fn every_checksum_algorithm_the_format_defines_is_written_and_the_word_for_it_read_back() {
+    if !available("mkfs.btrfs") {
+        return;
+    }
+    let dir = scratch();
+    let tree = esp_tree(&dir);
+    for word in ["crc32c", "xxhash64", "sha256", "blake2b"] {
+        let image = at(&dir, &format!("{word}.img"));
+        let path = image.to_str().expect("a text path");
+        let out = run(&[
+            "format",
+            "--size",
+            BTRFS_WRITTEN_BYTES,
+            "-t",
+            "btrfs",
+            "--fsid",
+            FSID,
+            "--checksum",
+            word,
+            "--from-dir",
+            tree.to_str().expect("a text path"),
+            "--time",
+            TIME,
+            path,
+        ]);
+        assert_eq!(code(&out), OK, "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            String::from_utf8_lossy(&out.stderr)
+                .contains(&format!("Checksum algorithm:     {word}\n")),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        btrfs_check_clean(&image);
+
+        // The word `inspect` prints is the word `--checksum` took, in both renderings.
+        let report = String::from_utf8_lossy(&ok(&["inspect", path])).into_owned();
+        assert!(
+            report.contains(&format!("Checksum algorithm:         {word}\n")),
+            "{report}"
+        );
+        let document = String::from_utf8_lossy(&ok(&["inspect", "--json", path])).into_owned();
+        assert!(
+            document.contains(&format!("\"checksum\":\"{word}\"")),
+            "{document}"
+        );
+    }
 }
 
 #[test]
@@ -5187,6 +5248,48 @@ fn a_btrfs_format_this_tool_refuses_says_which_word_it_refused_and_writes_nothin
     assert_eq!(code(&out), USAGE);
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(said.contains("--uuid") && said.contains("btrfs"), "{said}");
+
+    // An algorithm the format does not define is refused with the ones it does, and the option
+    // is refused for a family that has no such choice.
+    let out = run(&[
+        "format",
+        "--size",
+        BTRFS_WRITTEN_BYTES,
+        "-t",
+        "btrfs",
+        "--fsid",
+        FSID,
+        "--checksum",
+        "md5",
+        "--time",
+        TIME,
+        image.to_str().expect("a text path"),
+    ]);
+    assert_eq!(code(&out), USAGE);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        said.contains("--checksum") && said.contains("crc32c, xxhash64, sha256, blake2b"),
+        "{said}"
+    );
+    let out = run(&[
+        "format",
+        "--size",
+        "64M",
+        "--uuid",
+        UUID,
+        "--checksum",
+        "crc32c",
+        "--time",
+        TIME,
+        image.to_str().expect("a text path"),
+    ]);
+    assert_eq!(code(&out), USAGE);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        said.contains("--checksum") && said.contains("btrfs family"),
+        "{said}"
+    );
+    assert!(!image.exists(), "a refused line wrote nothing");
 }
 
 #[test]

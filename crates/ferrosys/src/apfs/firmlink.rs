@@ -10,6 +10,8 @@
 //! volume, a tab, and the target's path relative to the Data volume, each line ending in a
 //! newline. [`Firmlinks::parse`] reads that and nothing looser.
 
+use std::collections::HashMap;
+
 use crate::path::{canonical_key, canonical_parts};
 use crate::source::{Darwin, EntryKind, SourceEntry};
 use crate::xattr::Xattr;
@@ -135,7 +137,8 @@ impl Firmlinks {
             return Err(FirmlinksError::NoFinalNewline);
         };
         let mut links: Vec<Firmlink> = Vec::new();
-        let mut keys: Vec<Vec<u8>> = Vec::new();
+        // The line that named each directory first.
+        let mut lines = HashMap::new();
         for (line, bytes) in (1..).zip(body.split(|b| *b == b'\n')) {
             if bytes.contains(&0) {
                 return Err(FirmlinksError::Nul { line });
@@ -160,13 +163,9 @@ impl Firmlinks {
                     len: target.len(),
                 });
             }
-            if let Some(first) = keys.iter().position(|k| *k == key) {
-                return Err(FirmlinksError::Repeated {
-                    line,
-                    first: first + 1,
-                });
+            if let Some(first) = lines.insert(key, line) {
+                return Err(FirmlinksError::Repeated { line, first });
             }
-            keys.push(key);
             links.push(Firmlink {
                 directory: directory.to_vec(),
                 target: target.to_vec(),
@@ -210,12 +209,27 @@ pub(super) fn mark(
     links: &Firmlinks,
     fold: bool,
 ) -> Result<usize, FormatError> {
+    let keys: Vec<_> = links
+        .links
+        .iter()
+        .map(|link| compared(&link.directory, fold))
+        .collect();
+    // Where each directory a line names is among the entries, found in one pass over them: the
+    // first entry at its path.
+    let mut at: HashMap<_, Option<usize>> = keys.iter().map(|key| (key, None)).collect();
+    if !at.is_empty() {
+        for (index, entry) in entries.iter().enumerate() {
+            if let Some(found) = at.get_mut(&compared(&entry.path, fold)) {
+                found.get_or_insert(index);
+            }
+        }
+    }
     let mut marked = 0;
-    for link in &links.links {
-        let key = compared(&link.directory, fold);
-        let Some(entry) = entries.iter_mut().find(|e| compared(&e.path, fold) == key) else {
+    for (link, key) in links.links.iter().zip(&keys) {
+        let Some(index) = at[key] else {
             continue;
         };
+        let entry = &mut entries[index];
         if !matches!(entry.kind, EntryKind::Directory) {
             return Err(FormatError::FirmlinkNotDirectory {
                 path: link.directory.clone(),

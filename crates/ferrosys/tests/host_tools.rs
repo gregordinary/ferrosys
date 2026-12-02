@@ -176,6 +176,79 @@ fn format_file(
 }
 
 #[test]
+fn a_lost_and_found_a_source_fills_is_the_one_mke2fs_makes_of_it() {
+    if !available("e2fsck") || !available("mke2fs") {
+        return;
+    }
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    // The pinned `mke2fs -d` gives inode 11 what the source's `lost+found` is, and puts what it
+    // holds there. The same tree here: one entry, enough of them that the directory takes an
+    // index and is still short of the 16 KiB an empty one is given, and enough to pass that.
+    for count in [1usize, 300, 1200] {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let tree = dir.path().join("tree");
+        let lost = tree.join("lost+found");
+        std::fs::create_dir_all(&lost).expect("the tree");
+        for i in 0..count {
+            std::fs::write(lost.join(format!("#{i:06}")), format!("{i}\n")).expect("a file");
+        }
+        std::fs::set_permissions(&lost, std::fs::Permissions::from_mode(0o711)).expect("chmod");
+        let host = std::fs::metadata(&lost).expect("its metadata");
+
+        let theirs = dir.path().join("theirs.img");
+        let out = tool("mke2fs")
+            .args(["-q", "-F", "-t", "ext4", "-b", "4096", "-d"])
+            .arg(&tree)
+            .arg(&theirs)
+            .arg("64M")
+            .output()
+            .expect("spawn mke2fs");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let time = Timestamp::from_secs(host.mtime());
+        let meta = |mode| Metadata::new(mode, time).owned_by(host.uid(), host.gid());
+        let mut source = TreeBuilder::new().directory(b"/lost+found".to_vec(), meta(0o711));
+        for i in 0..count {
+            source = source.file(
+                format!("/lost+found/#{i:06}"),
+                format!("{i}\n"),
+                meta(0o644),
+            );
+        }
+        let ours = format_file(source, 64 * MIB, options());
+        for (whose, image) in [("mke2fs", theirs.as_path()), ("ferrosys", ours.path())] {
+            let what = format!("{whose}, {count} entries");
+            e2fsck_clean(image).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let file = std::fs::File::open(image).expect("open the image");
+            let mut reader = Reader::open(file).expect("it opens");
+            let lf = reader.inode(11).expect("inode 11");
+            assert_eq!(lf.mode, 0o040711, "{what}");
+            assert_eq!((lf.uid, lf.gid), (host.uid(), host.gid()), "{what}");
+            assert_eq!(lf.mtime.secs, host.mtime(), "{what}");
+            let held = reader
+                .walk()
+                .expect("walk")
+                .iter()
+                .filter(|e| e.path.starts_with(b"/lost+found/"))
+                .count();
+            assert_eq!(held, count, "{what}");
+            let (_, inode) = reader
+                .lookup(format!("/lost+found/#{:06}", count - 1).as_bytes())
+                .expect("the last entry");
+            assert_eq!(
+                reader.read_data(&inode).expect("its bytes"),
+                format!("{}\n", count - 1).into_bytes(),
+                "{what}"
+            );
+        }
+    }
+}
+
+#[test]
 fn e2fsck_gate() {
     if !available("e2fsck") {
         return;

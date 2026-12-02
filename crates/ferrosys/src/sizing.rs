@@ -13,9 +13,9 @@
 
 /// Room to leave beyond what the source needs, when a filesystem is sized to fit one.
 ///
-/// A fit search with no slack finds the smallest filesystem the source fits in, which is a
-/// filesystem with nothing left in it — correct for an image that will only ever be read,
-/// and useless for one that will be written to. This states how much must remain.
+/// A fit search with no slack ends at a filesystem the source just fits in, with nothing left
+/// in it — correct for an image that will only ever be read, and useless for one that will be
+/// written to. This states how much must remain.
 ///
 /// The measure is the room the finished filesystem leaves free, in whatever unit it accounts
 /// for space in, and each family's `FormatPlan::fit` states the one it holds this to. For
@@ -28,7 +28,7 @@
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 #[non_exhaustive]
 pub enum Slack {
-    /// Nothing beyond the source: the smallest filesystem that holds it.
+    /// Nothing beyond the source: a filesystem that holds it, one unit less of which does not.
     #[default]
     None,
     /// At least this many bytes free, rounded up to whole allocation units.
@@ -71,6 +71,24 @@ impl Slack {
             Self::None => 0,
             Self::Bytes(bytes) => bytes.div_ceil(unit_bytes),
             Self::Share(hundredths) => Self::share_of(total_units, hundredths),
+        }
+    }
+
+    /// The fewest units of which `used` can be taken and this still be left: the least total
+    /// whose [`required_free`](Self::required_free) is no more than what `used` leaves of it.
+    ///
+    /// Compiled where the ext family is, whose search goes back below its own structures' steps.
+    #[cfg(feature = "ext")]
+    pub(crate) fn least_total(self, used: u64, unit_bytes: u64) -> u64 {
+        match self {
+            Self::None | Self::Bytes(_) => used.saturating_add(self.required_free(0, unit_bytes)),
+            // What a share leaves of `n` units, rounded down as the share is rounded up, is at
+            // least `used` from here on. The share is bounded below the whole.
+            Self::Share(hundredths) => {
+                let left = u128::from(10_000u16.saturating_sub(hundredths).max(1));
+                let total = (u128::from(used) * 10_000).div_ceil(left);
+                u64::try_from(total).unwrap_or(u64::MAX)
+            }
         }
     }
 
@@ -133,8 +151,8 @@ pub(crate) enum Probe<T, E> {
     Impossible(E),
 }
 
-/// The smallest count in `floor ..= ceiling` that probes as [`Probe::Fits`], with the count
-/// one below it proven not to.
+/// A count in `floor ..= ceiling` that probes as [`Probe::Fits`], with the count one below it
+/// proven not to.
 ///
 /// Brackets by doubling and then bisects. It brackets rather than solving because fit is not
 /// monotone in size for any family that has been measured: a filesystem one unit larger can
@@ -194,15 +212,13 @@ where
                     }
                 }
             }
-            Probe::Tight | Probe::TooSmall(_) if candidate == ceiling => {
-                return Err(match probe(ceiling) {
-                    Probe::TooSmall(e) => Some(e),
-                    _ => None,
-                });
-            }
+            Probe::Tight if candidate == ceiling => return Err(None),
+            Probe::TooSmall(e) if candidate == ceiling => return Err(Some(e)),
             Probe::Tight | Probe::TooSmall(_) => {
                 lo = candidate;
-                candidate = candidate.saturating_mul(2).min(ceiling);
+                // Twice a count is more than it for every count but none, which a floor of
+                // zero is.
+                candidate = candidate.saturating_mul(2).max(1).min(ceiling);
             }
         }
     };
@@ -266,6 +282,28 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "ext")]
+    #[test]
+    fn the_least_total_is_the_first_that_leaves_what_is_used() {
+        let shares = [0, 1, 150, 2000, 3333, 5000, Slack::MAX_SHARE].map(Slack::Share);
+        let bytes = [0, 1, 4096, 4097, 1 << 20].map(Slack::Bytes);
+        for slack in shares.into_iter().chain(bytes).chain([Slack::None]) {
+            for used in [0, 1, 2, 3, 7, 100, 4096, 99_999] {
+                let leaves = |total: u64| {
+                    total
+                        .checked_sub(slack.required_free(total, 4096))
+                        .is_some_and(|left| left >= used)
+                };
+                let total = slack.least_total(used, 4096);
+                assert!(leaves(total), "{slack:?}, {used}: {total} is too few");
+                assert!(
+                    total == 0 || !leaves(total - 1),
+                    "{slack:?}, {used}: {total} is more than it takes"
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_floor_above_the_answer_is_the_answer() {
         // The floor is a candidate, not a value already ruled out: a tree whose contents
@@ -281,6 +319,49 @@ mod tests {
             Err(Some("below the threshold"))
         ));
         assert!(matches!(bracket(10, 5, threshold(1, u64::MAX)), Err(None)));
+    }
+
+    #[test]
+    fn a_floor_of_none_climbs_from_it() {
+        for least in [0u64, 1, 2, 5, 1000] {
+            let (n, carried) = bracket(0, 1 << 30, threshold(least, u64::MAX)).expect("fits");
+            assert_eq!((n, carried), (least, least));
+        }
+        assert!(matches!(
+            bracket(0, 0, threshold(1, u64::MAX)),
+            Err(Some("below the threshold"))
+        ));
+        assert!(matches!(
+            bracket(0, 4, threshold(1, 0)),
+            Err(Some("past the top"))
+        ));
+    }
+
+    #[test]
+    fn no_count_is_probed_twice() {
+        // A probe is a whole layout, so one that is asked again is one laid out again.
+        for (floor, ceiling, least, top) in [
+            (1, 50, 51, u64::MAX),
+            (10, 10, 11, u64::MAX),
+            (1, 1 << 20, 700, u64::MAX),
+            (3, 1 << 20, 9, 11),
+            (1, 64, 1000, 40),
+        ] {
+            let mut asked = std::collections::BTreeSet::new();
+            let mut answer = threshold(least, top);
+            let _ = bracket(floor, ceiling, |n| {
+                assert!(asked.insert(n), "{n} of {floor}..={ceiling}");
+                answer(n)
+            });
+        }
+        // And with nothing said of why, which the ceiling's own verdict decides.
+        let mut asked = 0;
+        let r: Result<(u64, ()), Option<()>> = bracket(5, 5, |_| {
+            asked += 1;
+            Probe::Tight
+        });
+        assert!(matches!(r, Err(None)));
+        assert_eq!(asked, 1);
     }
 
     #[test]

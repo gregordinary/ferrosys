@@ -14,7 +14,7 @@ or by editing `Cargo.toml`:
 
 ```toml
 [dependencies]
-ferrosys = "0.8"
+ferrosys = "0.9"
 ```
 
 The build is pure Rust, and features shape it: the first five are the filesystem families.
@@ -24,7 +24,7 @@ Linux kernel mounts, a compressed btrfs root included. It depends on `thiserror`
 
 ```toml
 [dependencies]
-ferrosys = { version = "0.8", features = ["apfs", "lzvn", "lzfse", "lzbitmap"] }
+ferrosys = { version = "0.9", features = ["apfs", "lzvn", "lzfse", "lzbitmap"] }
 ```
 
 A build that names its own features takes only the families it names. A consumer that wants
@@ -81,7 +81,7 @@ families and not the others:
 
 ```toml
 [dependencies]
-ferrosys = { version = "0.8", default-features = false, features = ["ext", "tar"] }
+ferrosys = { version = "0.9", default-features = false, features = ["ext", "tar"] }
 ```
 
 None of `tar`, `dir`, or `serde` names a family. A source feeds whichever family the writer
@@ -92,7 +92,7 @@ both sources names the two beside them:
 
 ```toml
 [dependencies]
-ferrosys = { version = "0.8", features = ["tar", "dir"] }
+ferrosys = { version = "0.9", features = ["tar", "dir"] }
 ```
 
 Cargo unifies features across a dependency graph. Naming a subset is therefore a property

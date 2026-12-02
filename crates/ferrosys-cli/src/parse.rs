@@ -19,6 +19,7 @@ use ferrosys::apfs::{
     BlockSize as ApfsBlockSize, NameKind, ProgramName, ReleaseProfile, RootSnapshot, VolumeGroup,
     VolumeName, VolumeRequest,
 };
+use ferrosys::btrfs::ondisk::ChecksumType as BtrfsChecksum;
 use ferrosys::btrfs::ondisk::{CompatRoFlags as BtrfsCompatRo, IncompatFlags as BtrfsIncompat};
 use ferrosys::btrfs::{Profile as BtrfsProfile, SubvolumeRequest, VolumeLabel as BtrfsVolumeLabel};
 use ferrosys::exfat::VolumeLabel as ExFatVolumeLabel;
@@ -868,7 +869,7 @@ pub fn label(bytes: &[u8]) -> Result<[u8; 16], ValueError> {
 /// [`ValueError::NotAnExFatLabel`] if they are text the field cannot hold.
 pub fn exfat_label(bytes: &[u8]) -> Result<ExFatVolumeLabel, ValueError> {
     let text = std::str::from_utf8(bytes)
-        .map_err(|_| ValueError::NotTextLabel(String::from_utf8_lossy(bytes).into_owned()))?;
+        .map_err(|_| ValueError::NotTextLabel(crate::render::printable(bytes)))?;
     Ok(ExFatVolumeLabel::new(text)?)
 }
 
@@ -1067,6 +1068,15 @@ pub fn program_name(v: &OsStr) -> Result<ProgramName, ValueError> {
 ///
 /// [`ValueError::NotOneOf`] if the text names neither.
 pub fn btrfs_profile(v: &OsStr) -> Result<BtrfsProfile, ValueError> {
+    named(v)
+}
+
+/// The algorithm a btrfs is checksummed in: `crc32c`, `xxhash64`, `sha256` or `blake2b`.
+///
+/// # Errors
+///
+/// [`ValueError::NotOneOf`] if the text names none of them.
+pub fn btrfs_checksum(v: &OsStr) -> Result<BtrfsChecksum, ValueError> {
     named(v)
 }
 

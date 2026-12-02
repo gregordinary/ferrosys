@@ -77,7 +77,7 @@ use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::ffi::{CStr, CString, OsStr};
 use std::fs::File;
-use std::os::fd::{AsFd, AsRawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -130,7 +130,15 @@ pub enum HostError {
         path: PathBuf,
     },
     /// A `system.posix_acl_*` attribute on the host holds bytes that are not a POSIX ACL.
-    #[error("{}: has an invalid ACL: {source}", printable_path(.path))]
+    ///
+    /// Read inside a user namespace, a list naming a user or group the namespace does not
+    /// map arrives carrying the reserved undefined id, and is this error with
+    /// [`AclError::UndefinedId`](crate::AclError::UndefinedId); the message says so.
+    #[error(
+        "{}: has an invalid ACL: {source}{}",
+        printable_path(.path),
+        unmapped_hint(.source)
+    )]
     #[non_exhaustive]
     Acl {
         /// The offending path on the host.
@@ -406,17 +414,19 @@ pub enum HostError {
         /// The path the directory was already reached by.
         first: PathBuf,
     },
-    /// A name was replaced while the tree was walked: what the walk opened through it is not
-    /// what it found there a moment before.
+    /// A name was replaced while this run was using it: what the run opened through it is not
+    /// what it found there, or made there, a moment before.
     ///
-    /// The walk reads each name's metadata through a handle to the name itself, and then
-    /// opens a directory to list it or a file to read its attributes. The two are the same
-    /// object unless something renamed another into place in between, and recording one
-    /// object's metadata beside another's contents describes neither. A tree being edited
-    /// while it is walked is a failure of the tree, so this is distinct from
-    /// [`Io`](Self::Io): walking it again once it settles is the answer.
+    /// A walk of a host tree reads each name's metadata through a handle to the name itself,
+    /// and then opens a directory to list it or a file to read its attributes. The two are the
+    /// same object unless something renamed another into place in between, and recording one
+    /// object's metadata beside another's contents describes neither. An extraction makes a
+    /// symbolic link or a special node and then takes hold of it, and setting an owner and a
+    /// mode on what took its place would change something the image says nothing of. A tree
+    /// another process is editing is a failure of the tree, so this is distinct from
+    /// [`Io`](Self::Io): running again once it settles is the answer.
     #[error(
-        "{}: was replaced while the tree was walked",
+        "{}: was replaced while this run was using it",
         printable_path(.path)
     )]
     #[non_exhaustive]
@@ -505,7 +515,7 @@ impl DirectorySource {
             e => io_at(root)(e.into()),
         })?;
         let meta = root_dir.metadata().map_err(io_at(root))?;
-        let xattrs = xattrs_of(&Attrs::Open(&root_dir), root)?;
+        let xattrs = xattrs_of(&Attrs::Open(root_dir.as_fd()), root)?;
         let names = names_in(&root_dir).map_err(io_at(root))?;
         let root_dir = Arc::new(root_dir);
 
@@ -585,7 +595,7 @@ impl DirectorySource {
                 )
                 .map(File::from)
                 .map_err(|e| io_at(&host_path)(e.into()))?;
-                let xattrs = xattrs_of(&Attrs::Open(&dir), &host_path)?;
+                let xattrs = xattrs_of(&Attrs::Open(dir.as_fd()), &host_path)?;
                 let names = names_in(&dir).map_err(io_at(&host_path))?;
                 child = Some(Frame {
                     dir: Arc::new(dir),
@@ -608,7 +618,7 @@ impl DirectorySource {
                 (EntryKind::File(FileContent::Range(range)), xattrs)
             } else {
                 let kind = kind_of(&node, &meta, &host_path)?;
-                let named = fd_path(&*frame.dir, name.to_bytes());
+                let named = path_in(&*frame.dir, name.to_bytes());
                 (kind, xattrs_of(&Attrs::Named(&named), &host_path)?)
             };
             found.push(Found {
@@ -834,20 +844,40 @@ fn names_in(dir: &File) -> std::io::Result<Vec<CString>> {
     Ok(names)
 }
 
-/// The path that names `name` inside the directory `dir` refers to, without resolving the
-/// directory again: `/proc/self/fd/<n>/<name>`, with `<n>` the handle.
+/// The kernel's own name for an open handle: `/proc/self/fd/<n>`, with `<n>` the handle.
 ///
-/// `/proc/self/fd/<n>` is the kernel's own name for an open handle: resolving it yields the
-/// file that handle refers to, whatever the path it was opened by has since become. Joining a
-/// single component onto it therefore reaches exactly what an `*at` call on `dir` would, and
-/// nothing swapped in above the directory can redirect it. Used with a call that does not
-/// follow its final component, the only name resolved from a string is the entry itself.
-/// Both directions use it, for the one call Linux takes no directory handle for before 6.13:
-/// an extended attribute on something that cannot be opened.
-fn fd_path(dir: impl AsFd, name: &[u8]) -> PathBuf {
-    let mut path = PathBuf::from(format!("/proc/self/fd/{}", dir.as_fd().as_raw_fd()));
+/// Resolving it yields the node that handle refers to, whatever the path it was opened by has
+/// since become. Both directions use it, for the calls Linux takes no handle for: an extended
+/// attribute on something that cannot be opened, before 6.13, and the mode of one.
+fn fd_path(fd: impl AsFd) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}", fd.as_fd().as_raw_fd()))
+}
+
+/// The path that names `name` inside the directory `dir` refers to, without resolving the
+/// directory again.
+///
+/// Joining a single component onto [`fd_path`] reaches exactly what an `*at` call on `dir`
+/// would, and nothing swapped in above the directory can redirect it. Used with a call that
+/// does not follow its final component, the only name resolved from a string is the entry
+/// itself.
+fn path_in(dir: impl AsFd, name: &[u8]) -> PathBuf {
+    let mut path = fd_path(dir);
     path.push(OsStr::from_bytes(name));
     path
+}
+
+/// What an undefined id in a host's list means, appended to [`HostError::Acl`]'s message:
+/// `getxattr` inside a user namespace hands back a named entry the namespace does not map
+/// carrying the reserved id (observed), so the list is the tree's and the reader's
+/// namespace is what cannot name it.
+fn unmapped_hint(source: &crate::acl::AclError) -> &'static str {
+    match source {
+        crate::acl::AclError::UndefinedId { .. } => {
+            "; read inside a user namespace, a list naming an id the namespace does not map \
+             arrives this way"
+        }
+        _ => "",
+    }
 }
 
 /// Attach a path to an I/O failure, so every message names the file it concerns. Both
@@ -941,14 +971,22 @@ fn device_numbers(rdev: u64) -> (u32, u32) {
 /// Where an entry's extended attributes are read from.
 enum Attrs<'a> {
     /// A handle to the entry itself.
-    Open(&'a File),
+    Open(BorrowedFd<'a>),
     /// A path that reaches the entry without following it: the held handle to its directory,
-    /// spelled through `/proc/self/fd`, and its own name. See [`fd_path`].
+    /// spelled through `/proc/self/fd`, and its own name. See [`path_in`].
     Named(&'a Path),
 }
 
 impl Attrs<'_> {
-    /// The entry's attribute names, run together: the size of the list when `buf` is empty.
+    /// The length of the entry's attribute names, run together.
+    fn list_size(&self) -> rustix::io::Result<usize> {
+        match self {
+            Self::Open(file) => rustix::fs::flistxattr_query(file),
+            Self::Named(path) => rustix::fs::llistxattr_query(*path),
+        }
+    }
+
+    /// The entry's attribute names, run together, into `buf`.
     fn list(&self, buf: &mut [u8]) -> rustix::io::Result<usize> {
         match self {
             Self::Open(file) => rustix::fs::flistxattr(file, buf),
@@ -956,7 +994,15 @@ impl Attrs<'_> {
         }
     }
 
-    /// One attribute's value: its size when `buf` is empty.
+    /// The length of one attribute's value.
+    fn get_size(&self, name: &CStr) -> rustix::io::Result<usize> {
+        match self {
+            Self::Open(file) => rustix::fs::fgetxattr_query(file, name),
+            Self::Named(path) => rustix::fs::lgetxattr_query(*path, name),
+        }
+    }
+
+    /// One attribute's value, into `buf`.
     fn get(&self, name: &CStr, buf: &mut [u8]) -> rustix::io::Result<usize> {
         match self {
             Self::Open(file) => rustix::fs::fgetxattr(file, name, buf),
@@ -992,10 +1038,10 @@ fn file_xattrs(
                     path: host_path.to_path_buf(),
                 });
             }
-            xattrs_of(&Attrs::Open(&file), host_path)
+            xattrs_of(&Attrs::Open(file.as_fd()), host_path)
         }
         Err(Errno::ACCESS | Errno::PERM) => {
-            xattrs_of(&Attrs::Named(&fd_path(dir, name.to_bytes())), host_path)
+            xattrs_of(&Attrs::Named(&path_in(dir, name.to_bytes())), host_path)
         }
         Err(e) => Err(io_at(host_path)(e.into())),
     }
@@ -1021,11 +1067,18 @@ fn xattrs_of(attrs: &Attrs<'_>, host_path: &Path) -> Result<Vec<Xattr>, HostErro
         // speaks. It is parsed anyway: a value the kernel cannot mean is worth refusing here,
         // where the path that holds it is still in hand, rather than at whichever family's
         // edge eventually narrows it.
-        if name == Acl::ACCESS_NAME || name == Acl::DEFAULT_NAME {
-            Acl::decode(&value).map_err(|source| HostError::Acl {
-                path: host_path.to_path_buf(),
-                source,
-            })?;
+        //
+        // A value with no entries states no list, as the kernel reads it, so the entry
+        // carries none.
+        if (name == Acl::ACCESS_NAME || name == Acl::DEFAULT_NAME)
+            && Acl::decode(&value)
+                .map_err(|source| HostError::Acl {
+                    path: host_path.to_path_buf(),
+                    source,
+                })?
+                .is_none()
+        {
+            continue;
         }
         xattrs.push(Xattr { name, value });
     }
@@ -1047,7 +1100,7 @@ const XATTR_ATTEMPTS: usize = 4;
 fn list_xattrs(attrs: &Attrs<'_>, host_path: &Path) -> Result<Vec<Vec<u8>>, HostError> {
     for _ in 0..XATTR_ATTEMPTS {
         // A zero-length buffer asks for the size rather than the value.
-        let size = match attrs.list(&mut []) {
+        let size = match attrs.list_size() {
             Ok(size) => size,
             Err(e) if unsupported(e) => return Ok(Vec::new()),
             Err(e) => return Err(io_at(host_path)(e.into())),
@@ -1092,7 +1145,7 @@ fn get_xattr(
         source: std::io::Error::other("an extended-attribute name holds a NUL byte"),
     })?;
     for _ in 0..XATTR_ATTEMPTS {
-        let size = match attrs.get(&name, &mut []) {
+        let size = match attrs.get_size(&name) {
             Ok(size) => size,
             Err(e) if gone(e) => return Ok(None),
             Err(e) if unsupported(e) => return Ok(None),
@@ -1526,5 +1579,88 @@ mod tests {
         .to_string();
         assert!(said.contains("/staging/rootfs/mnt"), "{said}");
         assert!(said.contains("/staging/rootfs"), "{said}");
+    }
+
+    /// The variable that tells [`an_id_a_user_namespace_does_not_map_is_named_as_that`] it is
+    /// the copy running inside the namespace, and where the tree it reads is.
+    const UNMAPPED_TREE: &str = "FERROSYS_TEST_UNMAPPED_TREE";
+
+    #[test]
+    fn an_id_a_user_namespace_does_not_map_is_named_as_that() {
+        use crate::acl::{AclEntry, AclQualifier};
+
+        // Inside the namespace: read the tree, and say what was found.
+        if let Some(tree) = std::env::var_os(UNMAPPED_TREE) {
+            let err = DirectorySource::from_path(&tree)
+                .err()
+                .expect("a list naming an id this namespace does not map is refused");
+            assert!(
+                matches!(
+                    err,
+                    HostError::Acl {
+                        source: crate::acl::AclError::UndefinedId { tag: "named-user" },
+                        ..
+                    }
+                ),
+                "{err:?}"
+            );
+            let said = err.to_string();
+            assert!(said.contains("user namespace"), "{said}");
+            return;
+        }
+
+        // Outside it: a tree holding a file whose list names user 4242, which a namespace
+        // mapping only this process's own id leaves unmapped.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let file = dir.path().join("f");
+        std::fs::write(&file, b"x").expect("write");
+        let entry = |who, perm| AclEntry { who, perm };
+        let list = Acl::new(vec![
+            entry(AclQualifier::UserObj, Acl::READ | Acl::WRITE),
+            entry(AclQualifier::User(4242), Acl::READ),
+            entry(AclQualifier::GroupObj, Acl::READ),
+            entry(AclQualifier::Mask, Acl::READ),
+            entry(AclQualifier::Other, 0),
+        ])
+        .expect("a well-formed ACL");
+        if let Err(e) = rustix::fs::lsetxattr(
+            &file,
+            "system.posix_acl_access",
+            &list.encode(),
+            rustix::fs::XattrFlags::empty(),
+        ) {
+            // A filesystem holding no lists, or a namespace this suite already runs in that
+            // does not map 4242, cannot hold the list this test reads.
+            eprintln!(
+                "SKIPPED: {} holds no list naming user 4242: {e}",
+                file.display()
+            );
+            return;
+        }
+        let made = std::process::Command::new("unshare")
+            .args(["-r", "true"])
+            .output();
+        if !made.as_ref().is_ok_and(|out| out.status.success()) {
+            eprintln!("SKIPPED: no user namespace can be made here: {made:?}");
+            return;
+        }
+        let exe = std::env::current_exe().expect("this test binary has a path");
+        let out = std::process::Command::new("unshare")
+            .arg("-r")
+            .arg(exe)
+            .args([
+                "--exact",
+                "host::tests::an_id_a_user_namespace_does_not_map_is_named_as_that",
+                "--nocapture",
+            ])
+            .env(UNMAPPED_TREE, dir.path())
+            .output()
+            .expect("spawn the test inside a user namespace");
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && said.contains("1 passed"),
+            "inside the namespace:\n{said}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }

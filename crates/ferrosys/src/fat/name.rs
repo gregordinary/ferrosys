@@ -26,7 +26,7 @@
 //! some firmware. Once a long name is present every driver uses it, which is the property
 //! worth having.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::path::is_reserved_name_char;
 
@@ -49,9 +49,12 @@ const EXT_LEN: usize = 3;
 /// below what those entries could carry.
 pub const MAX_NAME_UNITS: usize = 255;
 
-/// The highest numeric tail this crate will assign. Seven characters of `~999999` leave one
-/// of the base, which is as far as the field goes.
-const MAX_TAIL: u32 = 999_999;
+/// The most digits a numeric tail has. The seven characters of `~999999` leave one of the
+/// base, which is as far as the field goes.
+const MAX_TAIL_DIGITS: u32 = 6;
+
+/// The highest numeric tail this crate will assign.
+const MAX_TAIL: u32 = 10u32.pow(MAX_TAIL_DIGITS) - 1;
 
 /// Characters a *short* name may not contain, beyond those a long name also excludes. Every
 /// one of these is legal in a long name, so an entry carrying one keeps it there and takes an
@@ -216,6 +219,14 @@ impl PlacedName {
 #[derive(Default, Debug)]
 pub(crate) struct DirNames {
     used: HashSet<[u8; SHORT_NAME_LEN]>,
+    /// The lowest tail that may be free, for every set of names that differ in the tail alone:
+    /// what is left of the base, the extension, and how many digits the tail has. Every lower
+    /// one is taken, since nothing gives a short name back.
+    next_tail: HashMap<([u8; SHORT_NAME_LEN], u32), u32>,
+    /// How many tails have been asked after, for the test that holds what a directory of them
+    /// costs.
+    #[cfg(test)]
+    asked: u64,
 }
 
 impl DirNames {
@@ -257,26 +268,32 @@ impl DirNames {
     }
 
     /// The first `BASE~n` form of this stem no entry here holds.
+    ///
+    /// The search goes on from where the last one through the same names left off, so a
+    /// directory of names that shorten alike asks after each tail once rather than once for
+    /// every name placed after it. Which names those are changes with the digits: a tail with
+    /// one more leaves one less of the base, and stems that differed there share the next.
     fn with_tail(&mut self, base: &[u8], ext: &[u8]) -> Result<[u8; SHORT_NAME_LEN], NameError> {
-        for n in 1..=MAX_TAIL {
-            let mut tail = [0u8; BASE_LEN];
-            let mut at = 0;
-            tail[at] = b'~';
-            at += 1;
-            for digit in n.to_string().bytes() {
-                tail[at] = digit;
-                at += 1;
-            }
-            let tail = &tail[..at];
+        for digits in 1..=MAX_TAIL_DIGITS {
             // The tail is what must survive, so the base is what gives way. A base shorter
             // than the room left keeps all of itself.
-            let keep = base.len().min(BASE_LEN - tail.len());
-            let mut tailed = Vec::with_capacity(BASE_LEN);
-            tailed.extend_from_slice(&base[..keep]);
-            tailed.extend_from_slice(tail);
-            let candidate = assemble(&tailed, ext);
-            if self.used.insert(candidate) {
-                return Ok(candidate);
+            let kept = &base[..base.len().min(BASE_LEN - 1 - digits as usize)];
+            let first = 10u32.pow(digits - 1);
+            let next = self
+                .next_tail
+                .entry((assemble(kept, ext), digits))
+                .or_insert(first);
+            while *next < first * 10 {
+                let tailed = [kept, b"~", next.to_string().as_bytes()].concat();
+                let candidate = assemble(&tailed, ext);
+                *next += 1;
+                #[cfg(test)]
+                {
+                    self.asked += 1;
+                }
+                if self.used.insert(candidate) {
+                    return Ok(candidate);
+                }
             }
         }
         Err(NameError::TailsExhausted {
@@ -581,6 +598,94 @@ mod tests {
             &reversed.place(names[0].as_bytes()).expect("place").short,
             b"ALONGF~1TXT"
         );
+    }
+
+    /// The tail a search from `~1` gives, which is what the numbering is defined as.
+    fn searched(
+        used: &mut HashSet<[u8; SHORT_NAME_LEN]>,
+        base: &[u8],
+        ext: &[u8],
+    ) -> [u8; SHORT_NAME_LEN] {
+        (1..=MAX_TAIL)
+            .map(|n| {
+                let tail = format!("~{n}");
+                let keep = base.len().min(BASE_LEN - tail.len());
+                assemble(&[&base[..keep], tail.as_bytes()].concat(), ext)
+            })
+            .find(|candidate| used.insert(*candidate))
+            .expect("a tail left")
+    }
+
+    #[test]
+    fn a_tail_is_the_first_one_free_whatever_was_placed_before_it() {
+        // The numbering goes into the image, so where the search starts may not decide where it
+        // ends. Every name here is placed against a search from the beginning: stems alike in
+        // all eight characters and in fewer, so a tail with another digit brings them into one
+        // set; short stems, which keep all of themselves; extensions, which are sets of their
+        // own; and names that are themselves a tail of one of those stems, placed before,
+        // between and after the names that would have taken it.
+        let mut offered: Vec<String> = Vec::new();
+        for i in 0..1500 {
+            offered.push(format!("log-file-{i:04}.txt"));
+            offered.push(format!("log-fil{}-{i:04}.txt", i % 7));
+            match i % 10 {
+                0 => offered.push(format!("ab {i}")),
+                1 => offered.push(format!("log-file-{i:04}.dat")),
+                2 => offered.push(format!("LOG-FI~{}.TXT", i % 9 + 1)),
+                3 => offered.push(format!("LOG-F~{}.TXT", 10 + i % 90)),
+                4 => offered.push(format!("LOG-~{}.TXT", 100 + i % 900)),
+                5 => offered.push(format!("LOG~{}.TXT", 1000 + i)),
+                6 => offered.push(format!("AB~{i}")),
+                7 => offered.push(format!("stem{:04}-{i}.x", i / 2)),
+                8 => offered.push(format!("stem{:04}-{i}.x", i / 2)),
+                _ => {}
+            }
+        }
+        let mut names = DirNames::new();
+        let mut used = HashSet::new();
+        let mut tailed = 0;
+        for name in &offered {
+            let (base, ext) = stem(name);
+            let plain = assemble(&base, &ext);
+            let want = if used.insert(plain) {
+                plain
+            } else {
+                tailed += 1;
+                searched(&mut used, &base, &ext)
+            };
+            let placed = names
+                .place(name.as_bytes())
+                .expect("a name the format holds");
+            assert_eq!(placed.short, want, "{name}");
+        }
+        assert!(tailed > 3000, "{tailed}");
+    }
+
+    #[test]
+    fn a_directory_of_names_that_shorten_alike_costs_what_it_holds() {
+        // One prefix, the shape a directory of logs has, and many stems that shorten alike only
+        // once a tail takes their last characters. Asked after from `~1` for every name, either
+        // is a count of tails that grows with the square of the names.
+        for (shape, name) in [
+            (
+                "one stem",
+                (|i| format!("log-file-{i:06}.txt")) as fn(usize) -> String,
+            ),
+            ("many stems", |i| format!("l{:07}-{i}.txt", i / 2)),
+        ] {
+            let mut names = DirNames::new();
+            let count = 4000;
+            for i in 0..count {
+                names
+                    .place(name(i).as_bytes())
+                    .expect("a name the format holds");
+            }
+            assert!(
+                names.asked <= 2 * count as u64,
+                "{shape}: {} tails asked after over {count} names",
+                names.asked
+            );
+        }
     }
 
     #[test]

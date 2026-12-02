@@ -90,7 +90,7 @@ const ORPHAN_INO: u32 = FIRST_USER_INO;
 
 /// The inode number a source's entries start at: the first past `/lost+found`, moved up
 /// by the inodes the feature set claims for itself at format time.
-fn first_user_inode(feature: &FeatureSet) -> u32 {
+pub(crate) fn first_user_inode(feature: &FeatureSet) -> u32 {
     if feature.has_orphan_file() {
         ORPHAN_INO + 1
     } else {
@@ -588,7 +588,7 @@ pub fn format(
     // a 32-bit target holds no 4 GiB image, and a cast would silently size the buffer to
     // the low bits of the count and write a filesystem into the wrong number of bytes.
     let image_bytes = plan.layout.total_blocks * u64::from(plan.layout.block_size);
-    let buffer = crate::io::image_buffer(image_bytes)
+    let buffer = crate::io::zeroed_buffer(image_bytes)
         .ok_or(FormatError::ImageTooLargeInMemory { bytes: image_bytes })?;
     let mut sink = std::io::Cursor::new(buffer);
     let layout = plan.write_to(&mut sink)?;
@@ -719,8 +719,8 @@ impl FormatPlan {
         })
     }
 
-    /// Plan the smallest filesystem that holds `source` with `slack` left free, deciding
-    /// the size as well as everything else.
+    /// Plan a filesystem sized to hold `source` with `slack` left free, deciding the size as
+    /// well as everything else.
     ///
     /// [`new`](Self::new) is given a size; this one finds it. The floor is not a formula —
     /// how much room a filesystem has depends on how many groups it has, how large its
@@ -732,10 +732,12 @@ impl FormatPlan {
     ///
     /// **The size returned formats, and one block less does not.** The search closes a
     /// bracket whose ends are both established by placing: it ends holding a size that was
-    /// placed successfully and the size one block below it that was not. Fit is not
-    /// monotone in size — a filesystem one block larger can need another group, and so have
-    /// less room than the one below it — so that is a smallest size rather than provably
-    /// *the* smallest, and it is the guarantee worth having either way.
+    /// placed successfully and the size one block below it that was not.
+    ///
+    /// Fit is not monotone in size: a filesystem one block larger can need another group, or
+    /// earn a larger journal, and so have less room than the one below it. So the search also
+    /// goes back for the sizes below such a step, and places the source into what it finds
+    /// there. What it promises of the answer is the guarantee above.
     ///
     /// The source is consumed once and the model built from it is kept, so the finished
     /// plan is ready to [`write_to`](Self::write_to) with no second walk of the source.
@@ -744,9 +746,9 @@ impl FormatPlan {
     /// # What the search costs
     ///
     /// A handful of placements rather than one: a bracket found by doubling from what the
-    /// contents occupy, then a bisection within it. No file's bytes are read and no block is
-    /// written at any of them — a probe places, and the destination it places into keeps
-    /// nothing.
+    /// contents occupy, a bisection within it, and a few of an empty filesystem to look below
+    /// the answer. No file's bytes are read and no block is written at any of them — a probe
+    /// places, and the destination it places into keeps nothing.
     ///
     /// A probe's memory is a format's at that size, because it is a format's own placement:
     /// the allocator's bitmap, at one bit per block. So the search costs what formatting the
@@ -758,7 +760,7 @@ impl FormatPlan {
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// # let source = TreeBuilder::new();
     /// let options = FormatOptions::new([0x11; 16], Timestamp::from_secs(1_700_000_000), [0; 16]);
-    /// // The smallest filesystem holding the source, with a fifth of it still free.
+    /// // A filesystem sized to the source, with a fifth of it still free.
     /// let plan = FormatPlan::fit(source, options, Slack::Share(2000))?;
     /// println!("{} bytes", plan.size_bytes());
     /// plan.write_to(std::fs::File::create("rootfs.img")?)?;
@@ -800,9 +802,8 @@ impl FormatPlan {
 
     /// The filesystem's size in bytes: its block count times its block size.
     ///
-    /// This is what [`fit`](Self::fit) decided, and with [`Slack::None`] it is the smallest
-    /// filesystem that holds the source. For a plan from [`new`](Self::new) it is the size
-    /// that was asked for, rounded down to a whole number of blocks.
+    /// This is what [`fit`](Self::fit) decided. For a plan from [`new`](Self::new) it is the
+    /// size that was asked for, rounded down to a whole number of blocks.
     #[must_use]
     pub fn size_bytes(&self) -> u64 {
         self.layout.total_blocks * u64::from(self.layout.block_size)
@@ -1517,10 +1518,13 @@ impl<'a, S: Sink> Writer<'a, S> {
                     })
                     .collect();
                 let mut blocks = self.dir.build_blocks(&entries, self.block_size)?;
-                // /lost+found is preallocated to 16 KiB so a repair has room to
-                // reconnect orphaned inodes. Its entries fit in one block, so it is
-                // never indexed and the padding is plain entry blocks.
-                if minode.number == LOST_FOUND_INO {
+                let indexed = blocks
+                    .iter()
+                    .any(|b| matches!(b.kind, DirBlockKind::Index { .. }));
+                // /lost+found is preallocated to 16 KiB so a repair has room to reconnect
+                // orphaned inodes. One a source filled past a block is indexed, and takes no
+                // padding: every entry block of an indexed directory is one its index names.
+                if minode.number == LOST_FOUND_INO && !indexed {
                     let min_blocks = (16 * 1024usize).div_ceil(self.block_size);
                     while blocks.len() < min_blocks {
                         blocks.push(DirBlock {
@@ -1529,9 +1533,6 @@ impl<'a, S: Sink> Writer<'a, S> {
                         });
                     }
                 }
-                let indexed = blocks
-                    .iter()
-                    .any(|b| matches!(b.kind, DirBlockKind::Index { .. }));
                 self.write_dir_checksums(minode.number, &mut blocks);
                 let bytes: Vec<Vec<u8>> = blocks.into_iter().map(|b| b.bytes).collect();
                 self.place_blocks(minode.number, &mut inode, bytes.iter())?;

@@ -16,8 +16,17 @@
 //! This module is pure: it converts between an [`Acl`] value and its bytes, with no I/O.
 //! A caller attaches an ACL by encoding it and adding it as the corresponding extended
 //! attribute (see [`Acl::ACCESS_NAME`] and [`Acl::DEFAULT_NAME`]).
+//!
+//! ext and btrfs, whose lists a Linux kernel reads, write an entry's lists as that kernel
+//! leaves them after the same `setxattr` calls. An access list's bits become the mode's
+//! permission bits, the group bits taken from its mask entry where it has one. A minimal
+//! list — the owner, the owning group and other, and nothing else — is the mode alone, and
+//! is not stored. A value with no entries states no list. A default list is stored minimal
+//! or not, and only a directory carries one.
 
 use crate::bytes::{get_u16, get_u32};
+#[cfg(any(feature = "ext", feature = "btrfs"))]
+use crate::xattr::Xattr;
 
 /// The version of the `posix_acl_xattr` form used at the `getxattr`/`setxattr`
 /// boundary, which is what an archive carries in a binary `system.posix_acl_*`
@@ -74,20 +83,31 @@ pub enum AclError {
     },
     /// A named user or group carries the id the encoding reserves for "nobody in
     /// particular" (`ACL_UNDEFINED_ID`, `u32::MAX`), which the kernel refuses to parse.
+    ///
+    /// It is also what a reader inside a user namespace is handed for an id its namespace
+    /// does not map: `getxattr` there returns the named entry carrying the reserved id
+    /// (observed), so a host tree read from inside a namespace that maps fewer ids than the
+    /// tree's lists name meets this error.
     #[error("ACL names a {tag} with the reserved undefined id")]
     #[non_exhaustive]
     UndefinedId {
         /// Which kind of entry carried it: `named-user` or `named-group`.
         tag: &'static str,
     },
-    /// The encoded ACL was truncated, or its header names a version other than the 2 its
-    /// entries are read in.
+    /// The encoded ACL was truncated, its header names a version other than the 2 its
+    /// entries are read in, a tag is unknown, or its entries are out of the tag order the
+    /// kernel requires.
     #[error("encoded ACL is malformed: {reason}")]
     #[non_exhaustive]
     Malformed {
         /// What about the encoding is wrong.
         reason: &'static str,
     },
+    /// A default ACL is stated for something other than a directory. A default list is the
+    /// one a directory's new children inherit, so only a directory carries one, and
+    /// `setxattr` refuses one anywhere else.
+    #[error("a default ACL is carried only by a directory")]
+    DefaultOnNonDirectory,
 }
 
 /// Who an [`AclEntry`] grants permissions to.
@@ -199,7 +219,8 @@ impl Acl {
         &self.entries
     }
 
-    /// Check the required-entry and mask rules the kernel enforces.
+    /// Check the required-entry and mask rules the kernel enforces, over `entries` in
+    /// canonical order, where two entries for one id are side by side.
     fn validate(entries: &[AclEntry]) -> Result<(), AclError> {
         let count =
             |pred: fn(&AclQualifier) -> bool| entries.iter().filter(|e| pred(&e.who)).count();
@@ -235,35 +256,22 @@ impl Acl {
         // Named users and groups must have distinct ids, and their presence requires
         // a mask entry.
         let mut named = false;
-        let mut users: Vec<u32> = Vec::new();
-        let mut groups: Vec<u32> = Vec::new();
+        let mut last = None;
         for e in entries {
-            match e.who {
-                AclQualifier::User(id) => {
-                    named = true;
-                    // The encoding spells "no id" as `u32::MAX`, so a named entry
-                    // carrying it is one the kernel's own parser refuses (`EINVAL`) —
-                    // exactly the ACL-the-kernel-cannot-parse state this type exists to
-                    // make unrepresentable.
-                    if id == ACL_UNDEFINED_ID {
-                        return Err(AclError::UndefinedId { tag: "named-user" });
-                    }
-                    if users.contains(&id) {
-                        return Err(AclError::Duplicate { tag: "named-user" });
-                    }
-                    users.push(id);
-                }
-                AclQualifier::Group(id) => {
-                    named = true;
-                    if id == ACL_UNDEFINED_ID {
-                        return Err(AclError::UndefinedId { tag: "named-group" });
-                    }
-                    if groups.contains(&id) {
-                        return Err(AclError::Duplicate { tag: "named-group" });
-                    }
-                    groups.push(id);
-                }
-                _ => {}
+            let (tag, id) = match e.who {
+                AclQualifier::User(id) => ("named-user", id),
+                AclQualifier::Group(id) => ("named-group", id),
+                _ => continue,
+            };
+            named = true;
+            // The encoding spells "no id" as `u32::MAX`, so a named entry carrying it is
+            // one the kernel's own parser refuses (`EINVAL`) — exactly the
+            // ACL-the-kernel-cannot-parse state this type exists to make unrepresentable.
+            if id == ACL_UNDEFINED_ID {
+                return Err(AclError::UndefinedId { tag });
+            }
+            if last.replace((tag, id)) == Some((tag, id)) {
+                return Err(AclError::Duplicate { tag });
             }
         }
         if named && mask == 0 {
@@ -303,17 +311,24 @@ impl Acl {
     /// version header followed by fixed 8-byte entries, each carrying an id field even
     /// for the tags that do not use one.
     ///
-    /// The entries are re-sorted into canonical POSIX order, so an ACL whose entries
-    /// arrive out of order parses into a canonical [`Acl`] rather than being reported as
-    /// malformed. The returned value reflects the ACL's meaning, not the byte order it
-    /// arrived in.
+    /// A value with no entries — the version header alone, or no bytes at all — states
+    /// that the entry has no list, which is what `setxattr` makes of it: the kernel accepts
+    /// it and removes any list the file had. That is `Ok(None)`.
+    ///
+    /// The entries' tags arrive in the kernel's order — owner, named users, owning group,
+    /// named groups, mask, other — or the value is refused, as `setxattr` refuses it. The
+    /// named users, and the named groups, may arrive in any order among themselves, and
+    /// the returned [`Acl`] holds them in ascending id order.
     ///
     /// # Errors
     ///
     /// [`AclError::Malformed`] if the version is not 2, the bytes are truncated or stop
-    /// part-way through an entry, or a tag is unknown; or a validity error from
-    /// [`new`](Self::new).
-    pub fn decode(bytes: &[u8]) -> Result<Self, AclError> {
+    /// part-way through an entry, a tag is unknown, or the tags are out of order; or a
+    /// validity error from [`new`](Self::new).
+    pub fn decode(bytes: &[u8]) -> Result<Option<Self>, AclError> {
+        if bytes.is_empty() {
+            return Ok(None);
+        }
         if bytes.len() < 4 {
             return Err(AclError::Malformed {
                 reason: "shorter than the version header",
@@ -331,7 +346,11 @@ impl Acl {
                 reason: "truncated entry",
             });
         }
+        if body.is_empty() {
+            return Ok(None);
+        }
         let mut entries = Vec::with_capacity(body.len() / XATTR_ENTRY_LEN);
+        let mut last_tag = 0;
         for e in body.as_chunks::<XATTR_ENTRY_LEN>().0 {
             let tag = get_u16(e, 0);
             let perm = get_u16(e, 2);
@@ -341,10 +360,112 @@ impl Acl {
             let who = AclQualifier::from_tag(tag, id).ok_or(AclError::Malformed {
                 reason: "unknown tag",
             })?;
+            // The six tag values ascend in the order the kernel requires, so a tag
+            // smaller than the one before it is out of order (observed: `setxattr`
+            // answers `EINVAL`). A repeated tag is in order here, and is a duplicate or
+            // a second named entry, which `new` judges.
+            if tag < last_tag {
+                return Err(AclError::Malformed {
+                    reason: "entries out of tag order",
+                });
+            }
+            last_tag = tag;
             entries.push(AclEntry { who, perm });
         }
-        Self::new(entries)
+        Self::new(entries).map(Some)
     }
+
+    /// Whether this is a minimal list: the owner, the owning group and other, and nothing
+    /// else. A minimal list says no more than a mode's permission bits do.
+    #[cfg(any(feature = "ext", feature = "btrfs"))]
+    pub(crate) fn is_minimal(&self) -> bool {
+        self.entries.len() == 3
+    }
+
+    /// The permission bits of a mode that agrees with this list: owner from the owner
+    /// entry, group from the mask entry where the list has one and from the owning-group
+    /// entry where it does not, other from the other entry. This is the mode `setxattr`
+    /// leaves a file with when it stores the list (observed).
+    #[cfg(any(feature = "ext", feature = "btrfs"))]
+    pub(crate) fn mode_bits(&self) -> u16 {
+        let perm = |want: fn(&AclQualifier) -> bool| {
+            self.entries
+                .iter()
+                .find(|e| want(&e.who))
+                .map_or(0, |e| e.perm)
+        };
+        let group = if self.entries.iter().any(|e| e.who == AclQualifier::Mask) {
+            perm(|w| *w == AclQualifier::Mask)
+        } else {
+            perm(|w| *w == AclQualifier::GroupObj)
+        };
+        (perm(|w| *w == AclQualifier::UserObj) << 6)
+            | (group << 3)
+            | perm(|w| *w == AclQualifier::Other)
+    }
+}
+
+/// An entry's mode and attributes once its POSIX ACLs are held to the rules the kernel
+/// keeps when it stores them.
+#[cfg(any(feature = "ext", feature = "btrfs"))]
+pub(crate) struct Settled {
+    /// The mode, its permission bits the access list's where the entry has one.
+    pub(crate) mode: u16,
+    /// The attributes, each ACL in the form the caller's encoder gives it and the lists
+    /// that state nothing a mode does not left out.
+    pub(crate) xattrs: Vec<Xattr>,
+}
+
+/// Hold an entry's ACLs to what the kernel makes of the same `setxattr` calls, so an image
+/// carries the mode and the lists a running system would have left (all observed):
+///
+/// - a value with no entries states no list, and the entry carries none;
+/// - a minimal access list is not stored, and its bits become the mode's;
+/// - any other access list is stored, and its bits replace the mode's permission bits —
+///   owner, mask (or the owning group where it has no mask), other — so `stat` and the
+///   list agree; set-user-ID, set-group-ID and sticky are kept;
+/// - a default list is stored, minimal or not, and only a directory carries one.
+///
+/// Every list leaves through `encode` — the version-2 form a family stores as given, or the
+/// one it narrows that to — from its canonical order, named ids ascending, so an image is a
+/// function of the lists a source states and not of the order it spelled them.
+///
+/// # Errors
+///
+/// An [`AclError`] for a value [`Acl::decode`] refuses, and
+/// [`AclError::DefaultOnNonDirectory`] for a default list on anything but a directory.
+#[cfg(any(feature = "ext", feature = "btrfs"))]
+pub(crate) fn settle(
+    mode: u16,
+    directory: bool,
+    xattrs: &[Xattr],
+    encode: fn(&Acl) -> Vec<u8>,
+) -> Result<Settled, AclError> {
+    let mut mode = mode;
+    let mut kept = Vec::with_capacity(xattrs.len());
+    for x in xattrs {
+        let access = x.name == Acl::ACCESS_NAME;
+        if !access && x.name != Acl::DEFAULT_NAME {
+            kept.push(x.clone());
+            continue;
+        }
+        let Some(acl) = Acl::decode(&x.value)? else {
+            continue;
+        };
+        if access {
+            mode = (mode & !0o777) | acl.mode_bits();
+            if acl.is_minimal() {
+                continue;
+            }
+        } else if !directory {
+            return Err(AclError::DefaultOnNonDirectory);
+        }
+        kept.push(Xattr {
+            name: x.name.clone(),
+            value: encode(&acl),
+        });
+    }
+    Ok(Settled { mode, xattrs: kept })
 }
 
 #[cfg(test)]
@@ -457,7 +578,9 @@ mod tests {
             0x10, 0x00, 0x07, 0x00, 0xff, 0xff, 0xff, 0xff, // MASK rwx
             0x20, 0x00, 0x04, 0x00, 0xff, 0xff, 0xff, 0xff, // OTHER r--
         ];
-        let acl = Acl::decode(&v2).expect("valid version-2 ACL");
+        let acl = Acl::decode(&v2)
+            .expect("valid version-2 ACL")
+            .expect("a list");
         assert_eq!(acl, sample());
     }
 
@@ -481,7 +604,7 @@ mod tests {
         // The two directions are inverses, so an ACL read from a filesystem and written
         // back out to a syscall-boundary consumer is the ACL that was stored.
         let acl = sample();
-        assert_eq!(Acl::decode(&acl.encode()).unwrap(), acl);
+        assert_eq!(Acl::decode(&acl.encode()).unwrap(), Some(acl));
     }
 
     #[test]
@@ -530,5 +653,219 @@ mod tests {
             Acl::decode(&truncated),
             Err(AclError::Malformed { .. })
         ));
+    }
+
+    /// One version-2 entry: tag, permissions, id, little-endian.
+    fn entry(tag: u16, perm: u16, id: u32) -> Vec<u8> {
+        let mut e = tag.to_le_bytes().to_vec();
+        e.extend_from_slice(&perm.to_le_bytes());
+        e.extend_from_slice(&id.to_le_bytes());
+        e
+    }
+
+    /// A version-2 value from its entries.
+    fn value(entries: &[Vec<u8>]) -> Vec<u8> {
+        let mut v = vec![0x02, 0x00, 0x00, 0x00];
+        for e in entries {
+            v.extend_from_slice(e);
+        }
+        v
+    }
+
+    const NONE: u32 = u32::MAX;
+
+    #[test]
+    fn a_value_with_no_entries_states_no_list() {
+        // `setxattr` accepts the header alone, and a zero-length value, and removes any
+        // list the file had (observed).
+        assert_eq!(Acl::decode(&[0x02, 0x00, 0x00, 0x00]), Ok(None));
+        assert_eq!(Acl::decode(&[]), Ok(None));
+        // Anything between is a header cut short.
+        assert!(matches!(
+            Acl::decode(&[0x02, 0x00]),
+            Err(AclError::Malformed { .. })
+        ));
+    }
+
+    #[test]
+    fn tags_out_of_the_kernels_order_are_refused() {
+        // Both refused by `setxattr` with EINVAL (observed): other before the owning
+        // group, and the mask before a named user.
+        let other_first = value(&[
+            entry(TAG_USER_OBJ, 6, NONE),
+            entry(TAG_OTHER, 4, NONE),
+            entry(TAG_GROUP_OBJ, 4, NONE),
+        ]);
+        let mask_first = value(&[
+            entry(TAG_USER_OBJ, 6, NONE),
+            entry(TAG_MASK, 6, NONE),
+            entry(TAG_USER, 4, 1000),
+            entry(TAG_GROUP_OBJ, 4, NONE),
+            entry(TAG_OTHER, 4, NONE),
+        ]);
+        for bytes in [other_first, mask_first] {
+            assert_eq!(
+                Acl::decode(&bytes),
+                Err(AclError::Malformed {
+                    reason: "entries out of tag order"
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn an_id_named_twice_is_found_wherever_the_two_entries_are() {
+        // Given in any order, with other entries between the two, and one id a user and a
+        // group both have is two entries and not one twice.
+        let one = |who, perm| AclEntry { who, perm };
+        let named = |users: &[u32], groups: &[u32]| {
+            let mut entries = vec![
+                one(AclQualifier::Other, 0),
+                one(AclQualifier::Mask, Acl::READ),
+            ];
+            entries.extend(
+                groups
+                    .iter()
+                    .map(|g| one(AclQualifier::Group(*g), Acl::READ)),
+            );
+            entries.extend(users.iter().map(|u| one(AclQualifier::User(*u), Acl::READ)));
+            entries.push(one(AclQualifier::GroupObj, 0));
+            entries.push(one(AclQualifier::UserObj, 0));
+            Acl::new(entries)
+        };
+        assert!(named(&[0, 7, 9], &[9, 7, 0]).is_ok());
+        let twice = |tag| Err(AclError::Duplicate { tag });
+        assert_eq!(named(&[7, 3, 9, 1, 7], &[7]), twice("named-user"));
+        assert_eq!(named(&[7, 3], &[0, 5, 0]), twice("named-group"));
+        let every: Vec<u32> = (0..8000).rev().collect();
+        assert_eq!(
+            named(&every, &every).map(|acl| acl.entries().len()),
+            Ok(16_004)
+        );
+    }
+
+    #[test]
+    fn named_ids_in_any_order_decode_to_ascending_order() {
+        // `setxattr` stores named users in descending order as given (observed); the list
+        // they state is the same list, and it leaves here canonical.
+        let descending = value(&[
+            entry(TAG_USER_OBJ, 6, NONE),
+            entry(TAG_USER, 4, 2000),
+            entry(TAG_USER, 4, 1000),
+            entry(TAG_GROUP_OBJ, 4, NONE),
+            entry(TAG_MASK, 6, NONE),
+            entry(TAG_OTHER, 4, NONE),
+        ]);
+        let ascending = value(&[
+            entry(TAG_USER_OBJ, 6, NONE),
+            entry(TAG_USER, 4, 1000),
+            entry(TAG_USER, 4, 2000),
+            entry(TAG_GROUP_OBJ, 4, NONE),
+            entry(TAG_MASK, 6, NONE),
+            entry(TAG_OTHER, 4, NONE),
+        ]);
+        let acl = Acl::decode(&descending).unwrap().expect("a list");
+        assert_eq!(acl.encode(), ascending);
+        // The same user twice is in tag order, and is a duplicate.
+        let twice = value(&[
+            entry(TAG_USER_OBJ, 6, NONE),
+            entry(TAG_USER, 4, 1000),
+            entry(TAG_USER, 4, 1000),
+            entry(TAG_GROUP_OBJ, 4, NONE),
+            entry(TAG_MASK, 6, NONE),
+            entry(TAG_OTHER, 4, NONE),
+        ]);
+        assert_eq!(
+            Acl::decode(&twice),
+            Err(AclError::Duplicate { tag: "named-user" })
+        );
+    }
+
+    #[cfg(any(feature = "ext", feature = "btrfs"))]
+    mod settle {
+        use super::*;
+
+        fn attr(name: &[u8], value: Vec<u8>) -> Xattr {
+            Xattr {
+                name: name.to_vec(),
+                value,
+            }
+        }
+
+        fn minimal(user: u16, group: u16, other: u16) -> Vec<u8> {
+            value(&[
+                entry(TAG_USER_OBJ, user, NONE),
+                entry(TAG_GROUP_OBJ, group, NONE),
+                entry(TAG_OTHER, other, NONE),
+            ])
+        }
+
+        #[test]
+        fn a_stored_access_list_sets_the_modes_permission_bits() {
+            // u::rw-,u:1000:r--,g::r--,m::rw-,o::r-- on a 0644 file leaves it 0664: the
+            // group bits are the mask's. Set-user-ID survives, as `setxattr` keeps it.
+            let list = value(&[
+                entry(TAG_USER_OBJ, 6, NONE),
+                entry(TAG_USER, 4, 1000),
+                entry(TAG_GROUP_OBJ, 4, NONE),
+                entry(TAG_MASK, 6, NONE),
+                entry(TAG_OTHER, 4, NONE),
+            ]);
+            let settled = settle(
+                0o4644,
+                false,
+                &[attr(Acl::ACCESS_NAME, list.clone())],
+                Acl::encode,
+            )
+            .expect("a valid list");
+            assert_eq!(settled.mode, 0o4664);
+            assert_eq!(settled.xattrs, vec![attr(Acl::ACCESS_NAME, list)]);
+        }
+
+        #[test]
+        fn a_list_without_a_mask_takes_the_group_bits_from_the_owning_group() {
+            // A named entry needs a mask, so the only list without one is minimal: it is
+            // not stored, and its bits are the mode.
+            let settled = settle(
+                0o1777,
+                true,
+                &[
+                    attr(b"user.note", b"v".to_vec()),
+                    attr(Acl::ACCESS_NAME, minimal(7, 5, 0)),
+                ],
+                Acl::encode,
+            )
+            .expect("a valid list");
+            assert_eq!(settled.mode, 0o1750);
+            assert_eq!(settled.xattrs, vec![attr(b"user.note", b"v".to_vec())]);
+        }
+
+        #[test]
+        fn a_value_stating_no_list_is_not_stored_and_leaves_the_mode() {
+            let settled = settle(
+                0o640,
+                false,
+                &[attr(Acl::ACCESS_NAME, value(&[]))],
+                Acl::encode,
+            )
+            .expect("no list");
+            assert_eq!(settled.mode, 0o640);
+            assert!(settled.xattrs.is_empty());
+        }
+
+        #[test]
+        fn a_default_list_is_kept_on_a_directory_minimal_or_not() {
+            // A minimal default list is stored, unlike an access list (observed), and it
+            // says nothing about the directory's own mode.
+            let default = attr(Acl::DEFAULT_NAME, minimal(7, 5, 5));
+            let settled =
+                settle(0o700, true, std::slice::from_ref(&default), Acl::encode).expect("kept");
+            assert_eq!(settled.mode, 0o700);
+            assert_eq!(settled.xattrs, vec![default.clone()]);
+            assert_eq!(
+                settle(0o644, false, &[default], Acl::encode).err(),
+                Some(AclError::DefaultOnNonDirectory)
+            );
+        }
     }
 }

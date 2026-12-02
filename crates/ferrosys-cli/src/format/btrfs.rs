@@ -19,8 +19,8 @@
 //!
 //! # A size found from the contents
 //!
-//! `--size auto` asks the library for the smallest filesystem that holds the contents, with
-//! `--slack` of room for file data left in it, and writes that.
+//! `--size auto` asks the library for a filesystem sized to hold the contents, with `--slack`
+//! of room for file data left in it, and writes that.
 
 use ferrosys::btrfs::ondisk::BlockGroupFlags;
 use ferrosys::btrfs::{
@@ -74,6 +74,7 @@ pub fn run(args: &FormatArgs, target: &BtrfsTarget) -> Result<(), Error> {
 /// this tool invented would be a value the caller could not state.
 fn options(args: &FormatArgs, target: &BtrfsTarget) -> FormatOptions {
     let mut request = PlanRequest::new(0)
+        .checksum(target.checksum)
         .metadata_profile(target.metadata_profile)
         .data_profile(target.data_profile)
         .features(target.features.incompat, target.features.compat_ro);
@@ -163,6 +164,7 @@ fn summary(
     line("Filesystem type:", "btrfs".to_string());
     line("Bytes per sector:", layout.sector_size.to_string());
     line("Bytes per tree block:", layout.node_size.to_string());
+    line("Checksum algorithm:", layout.checksum.as_str().to_string());
     line("Total bytes:", layout.volume_bytes.to_string());
     line(
         "Device bytes allocated:",
@@ -254,6 +256,7 @@ fn receipt(
         o.i64("created", args.stamp().secs);
         o.u64("sector_size", u64::from(layout.sector_size));
         o.u64("node_size", u64::from(layout.node_size));
+        o.str("checksum", layout.checksum.as_str());
         o.u64("total_bytes", layout.volume_bytes);
         o.u64("device_bytes_allocated", layout.device_bytes_used());
         o.u64s("superblock_mirrors", &layout.superblock_mirrors);

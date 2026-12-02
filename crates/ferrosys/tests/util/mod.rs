@@ -407,19 +407,27 @@ pub fn apfs_corpus() -> Option<PathBuf> {
 /// the reader objects to is the reader's fault — and, run over an image this crate
 /// wrote, the foreign verdict on the writer. The error carries everything the checker
 /// said, both streams labeled.
+///
+/// The verdict is what the checker said as well as how it exited. Under `-n` the pinned
+/// `e2fsck` passes over some faults, a group descriptor checksum among them, and a run that
+/// met nothing else exits zero (observed). A healthy filesystem's report is the five passes
+/// and the line that totals them.
 pub fn e2fsck_clean(path: &Path) -> Result<(), String> {
     let out = tool("e2fsck")
         .args(["-f", "-n"])
         .arg(path)
         .output()
         .map_err(|e| format!("spawn e2fsck: {e}"))?;
-    if out.status.success() {
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let fault = stdout.lines().find(|line| {
+        !line.is_empty() && !line.starts_with("Pass ") && !line.contains(" non-contiguous), ")
+    });
+    if out.status.success() && fault.is_none() {
         Ok(())
     } else {
         Err(format!(
-            "e2fsck exited {:?}\nstdout:\n{}\nstderr:\n{}",
+            "e2fsck exited {:?}, first complaint {fault:?}\nstdout:\n{stdout}\nstderr:\n{}",
             out.status.code(),
-            String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         ))
     }

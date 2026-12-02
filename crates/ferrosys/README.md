@@ -27,8 +27,8 @@ cargo add ferrosys --features apfs,lzvn,lzfse,lzbitmap    # and APFS, with every
 
 Formatting runs in two phases: a planner computes the complete on-disk layout as an
 in-memory value, and a materializer writes bytes against that plan. In every family,
-`FormatPlan::fit` plans the smallest image that holds a source with the room asked for left
-free. The UUID, hash seed, and timestamps are inputs the caller supplies, so the same inputs
+`FormatPlan::fit` plans an image sized to hold a source with the room asked for left free. The
+UUID, hash seed, and timestamps are inputs the caller supplies, so the same inputs
 produce the same image byte for byte. The crate builds on Rust 1.88 or newer.
 
 > **Status:** ferrosys is under active development. The version numbers follow the `0.x`
@@ -317,10 +317,11 @@ This crate reads a btrfs in full, and writes one from a source tree:
   target. A descent with a decreasing measure and a visited set. A superblock copy that
   records another place as its own.
 - **A source tree written whole, in one transaction**. Ten trees and one more per
-  subvolume, every block checksummed, and a crc32c beside every sector of file data. Every
-  allocated block is recorded in the extent tree with the tree that owns it. So is every
-  superblock copy the device has room for. A caller names which of the source's
-  directories become subvolumes, and which one a mount that names none lands in.
+  subvolume, every block checksummed, and a checksum beside every sector of file data.
+  The caller names which of the format's four algorithms they are in. Every allocated
+  block is recorded in the extent tree with the tree that owns it. So is every superblock
+  copy the device has room for. A caller names which of the source's directories become
+  subvolumes, and which one a mount that names none lands in.
 - **A write that stays sparse**. It streams into a seekable destination and touches only
   the blocks it occupies. A volume far larger than memory therefore becomes a file that
   stays sparse. The five values a formatter would conventionally invent are inputs, so two
@@ -365,8 +366,8 @@ This crate reads an APFS container, and writes one from a source tree:
   block size. That holds on macOS 14, 15, 26 and 27. The identifiers and the one instant are
   inputs, so two formats of the same options are the same bytes. Each volume folds case or
   keeps it, and a container holds as many volumes as it has slots for.
-- **A container sized to its contents**. `FormatPlan::fit` finds the smallest container
-  that holds a source with the room asked for left free. It plans candidate sizes and places
+- **A container sized to its contents**. `FormatPlan::fit` finds a container that holds a
+  source with the room asked for left free. It plans candidate sizes and places
   every volume's content into each. The size it returns places, and the block below it does
   not.
 

@@ -684,6 +684,17 @@ fn access_acl(uid: u32) -> Vec<u8> {
     .encode()
 }
 
+/// The mode a file is written with: an access ACL's bits replace the stated permission bits,
+/// as `setxattr` leaves them — `rw-` from the owner entry, `r-x` from the mask, nothing for
+/// other — and the set-id and sticky bits stay.
+fn stored_mode(item: &RawItem) -> u16 {
+    if item.acl {
+        (item.mode & 0o7000) | 0o650
+    } else {
+        item.mode
+    }
+}
+
 /// The default ACL a directory carries alongside its access ACL.
 fn default_acl() -> Vec<u8> {
     Acl::new(vec![
@@ -835,7 +846,7 @@ fn realize(spec: &Spec) -> (TreeBuilder, BTreeMap<Vec<u8>, ExpectedEntry>) {
                     ExpectedEntry {
                         kind: Expected::File {
                             content,
-                            mode: item.mode,
+                            mode: stored_mode(item),
                             uid: item.uid,
                             gid: item.gid,
                         },
@@ -1289,7 +1300,7 @@ proptest! {
     /// The generator's whole space is in play: every block size, every profile, every
     /// grow reservation, and inode counts and reserved shares that move where the floor is.
     #[test]
-    fn a_fitted_size_is_the_smallest_that_formats(spec in compact_spec()) {
+    fn a_fitted_size_formats_and_the_one_below_it_does_not(spec in compact_spec()) {
         let options = spec.geo.options();
         let block_size = u64::from(options.feature.block_size);
         let (source, _) = realize(&spec);

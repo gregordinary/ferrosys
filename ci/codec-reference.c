@@ -35,6 +35,13 @@
 #include "lzvn_decode_base.h"
 #include "libzbitmap.h"
 
+/* The reference reads its bit streams 64 bits at a time, as lzfse does on both of Apple's 64-bit
+ * architectures. A build that read them 32 bits at a time would refuse a different set of
+ * streams cut short; `build-codec-reference.sh` says how the width is chosen. */
+#if !FSE_IOSTREAM_64
+#error "lzfse is built with 32-bit bit streams; the reference is the 64-bit build"
+#endif
+
 #ifndef CODEC_REFERENCE_LZFSE
 #error "the build names the lzfse revision it links"
 #endif

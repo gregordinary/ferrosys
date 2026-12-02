@@ -525,7 +525,8 @@ fn assert_recorded_times_reached_the_tree<R: io::Read + io::Seek>(
     let root = reader.inode(2).expect("the root inode");
     let mut entries = vec![(out.to_path_buf(), root)];
     for entry in reader.walk().expect("walk the image") {
-        // Every filesystem makes `/lost+found` for itself, and no extraction writes it.
+        // Every filesystem makes `/lost+found` for itself, and no extraction writes an empty
+        // one.
         if entry.path == b"/lost+found" || entry.path.starts_with(b"/lost+found/") {
             continue;
         }
@@ -1159,6 +1160,50 @@ fn an_attribute_this_host_will_not_hold_on_this_kind_is_named_as_that() {
 }
 
 #[test]
+fn a_node_the_run_could_not_finish_is_left_to_the_process_that_made_it() {
+    // A FIFO takes the mode the image records once its owner is set. A run that stops between
+    // the two, here at an attribute no FIFO holds, leaves the node as it was made, which is
+    // nobody's but this process's whatever the image says of it.
+    use std::os::unix::fs::PermissionsExt;
+    let time = Timestamp::from_secs(FAKE);
+    let (uid, gid) = own_ids();
+    let source = ferrosys::ext::TreeBuilder::new()
+        .fifo(
+            b"/pipe".to_vec(),
+            ferrosys::ext::Metadata::new(0o666, time).owned_by(uid, gid),
+        )
+        .xattr(b"user.note".to_vec(), b"x".to_vec());
+    let image = format(source, 16 * MIB, opts()).expect("format the image");
+    let host = tempfile::tempdir().expect("temp dir");
+    let mode = |out: &Path| {
+        let meta = std::fs::symlink_metadata(out.join("pipe")).expect("the pipe");
+        meta.permissions().mode() & 0o7777
+    };
+
+    let stopped = destination(&host, "stopped");
+    let mut reader = Reader::open(io::Cursor::new(image.as_bytes())).expect("open");
+    let outcome = DirectorySink::new(&stopped)
+        .expect("open the destination")
+        .write_tree(&mut reader);
+    assert!(
+        matches!(outcome, Err(HostError::UnsupportedAttribute { .. })),
+        "{outcome:?}"
+    );
+    assert_eq!(mode(&stopped), 0o600);
+
+    // And a run that finishes it gives it the recorded mode, whatever this process's mask.
+    let finished = destination(&host, "finished");
+    let mut reader = Reader::open(io::Cursor::new(image.as_bytes())).expect("open");
+    DirectorySink::new(&finished)
+        .expect("open the destination")
+        .skip_privileged()
+        .skip_unsupported()
+        .write_tree(&mut reader)
+        .expect("leaving the attribute out");
+    assert_eq!(mode(&finished), 0o666);
+}
+
+#[test]
 fn an_attribute_in_no_namespace_this_host_knows_is_refused_or_left_out_by_name() {
     // Another operating system names its attributes without a Linux namespace —
     // `com.apple.quarantine` is on nearly every file a Mac has downloaded — and a Linux
@@ -1479,6 +1524,106 @@ fn acls_the_destination_passes_down_do_not_reach_the_tree() {
         !held(".", Acl::DEFAULT_NAME),
         "the root takes the image's ACLs too"
     );
+}
+
+#[test]
+fn what_the_destination_had_is_not_in_the_tree() {
+    // A destination is empty when it holds no entry, and it can still hold what the image's
+    // root states for itself: attributes, and an access ACL without a default one, whose named
+    // entries a mode set over them leaves in place.
+    use ferrosys::ext::{Metadata, TreeBuilder};
+    use ferrosys::{Acl, AclEntry, AclQualifier};
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let entry = |who, perm| AclEntry { who, perm };
+    let access = Acl::new(vec![
+        entry(AclQualifier::UserObj, Acl::READ | Acl::WRITE | Acl::EXEC),
+        entry(
+            AclQualifier::User(54_321),
+            Acl::READ | Acl::WRITE | Acl::EXEC,
+        ),
+        entry(AclQualifier::GroupObj, 0),
+        entry(AclQualifier::Mask, Acl::READ | Acl::WRITE | Acl::EXEC),
+        entry(AclQualifier::Other, 0),
+    ])
+    .expect("a valid ACL");
+    let set = |path: &Path, name: &[u8], value: &[u8]| {
+        rustix::fs::setxattr(path, name, value, rustix::fs::XattrFlags::empty()).is_ok()
+    };
+    let get = |path: &Path, name: &[u8]| {
+        let mut value = [0u8; 256];
+        let len = rustix::fs::getxattr(path, name, &mut value[..]).ok()?;
+        Some(value[..len].to_vec())
+    };
+
+    let host = tempfile::tempdir().expect("temp dir");
+    let out = destination(&host, "unpacked");
+    let attributes = set(&out, b"user.marker", b"the destination's")
+        && set(&out, b"user.kept", b"the destination's");
+    let acls = set(&out, Acl::ACCESS_NAME, &access.encode());
+    if !attributes && !acls {
+        // A destination holding neither has nothing to leave behind.
+        return;
+    }
+
+    let time = Timestamp::from_secs(FAKE);
+    let mut source = TreeBuilder::new().directory(b"/".to_vec(), Metadata::new(0o750, time));
+    if attributes {
+        source = source.xattr(b"user.kept".to_vec(), b"the image's".to_vec());
+    }
+    let image = format(source, 16 * MIB, opts()).expect("format the image");
+    let mut reader = Reader::open(io::Cursor::new(image.as_bytes())).expect("open");
+    DirectorySink::new(&out)
+        .expect("open the destination")
+        .skip_privileged()
+        .write_tree(&mut reader)
+        .expect("write the tree");
+    assert_eq!(get(&out, b"user.marker"), None, "the destination's own");
+    assert_eq!(get(&out, Acl::ACCESS_NAME), None, "the destination's list");
+    if attributes {
+        assert_eq!(
+            get(&out, b"user.kept").as_deref(),
+            Some(&b"the image's"[..])
+        );
+    }
+    let mode = std::fs::metadata(&out)
+        .expect("metadata")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o7777, 0o750, "the image's mode");
+}
+
+#[test]
+fn a_destination_is_closed_to_others_until_the_tree_is_written() {
+    // The destination is a directory being filled, and closed while it is as each one beneath
+    // it is. A run that stops partway is where that shows: the directory keeps its owner's
+    // permissions and nobody else's, where an extraction that finishes takes the image's.
+    use ferrosys::ext::{Metadata, TreeBuilder};
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let time = Timestamp::from_secs(FAKE);
+    let source = TreeBuilder::new()
+        .directory(b"/".to_vec(), Metadata::new(0o755, time))
+        .file(b"/a".to_vec(), vec![b'x'; 64], Metadata::new(0o644, time));
+    let image = format(source, 16 * MIB, opts()).expect("format the image");
+    let host = tempfile::tempdir().expect("temp dir");
+    let mode = |path: &Path| {
+        let held = std::fs::metadata(path).expect("metadata");
+        held.permissions().mode() & 0o7777
+    };
+    for (cap, finishes) in [(63, false), (64, true)] {
+        let out = destination(&host, if finishes { "whole" } else { "part" });
+        std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o1777)).expect("chmod");
+        let options = OpenOptions::new().limits(Limits::new().max_file_bytes(cap));
+        let mut reader =
+            Reader::open_with(io::Cursor::new(image.as_bytes()), &options).expect("open");
+        let wrote = DirectorySink::new(&out)
+            .expect("open the destination")
+            .skip_privileged()
+            .write_tree(&mut reader);
+        assert_eq!(wrote.is_ok(), finishes, "{wrote:?}");
+        assert_eq!(mode(&out), if finishes { 0o755 } else { 0o1700 });
+    }
 }
 
 #[test]

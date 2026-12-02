@@ -26,6 +26,7 @@
 #[non_exhaustive] pub enum ferrosys::btrfs::ReadError
 #[non_exhaustive] pub enum ferrosys::btrfs::ReadPolicy
 #[non_exhaustive] pub enum ferrosys::btrfs::SectorSize
+#[non_exhaustive] pub enum ferrosys::btrfs::ondisk::ChecksumType
 #[non_exhaustive] pub enum ferrosys::btrfs::ondisk::Compression
 #[non_exhaustive] pub enum ferrosys::btrfs::ondisk::DirEntryType
 #[non_exhaustive] pub enum ferrosys::btrfs::ondisk::ExtentKind
@@ -58,6 +59,7 @@
 #[non_exhaustive] pub ferrosys::btrfs::GeometryError::VolumeTooSmall
 #[non_exhaustive] pub ferrosys::btrfs::LabelError::NulByte
 #[non_exhaustive] pub ferrosys::btrfs::LabelError::TooLong
+#[non_exhaustive] pub ferrosys::btrfs::ModelError::Acl
 #[non_exhaustive] pub ferrosys::btrfs::ModelError::BsdFlagsNotHeld
 #[non_exhaustive] pub ferrosys::btrfs::ModelError::ContentsNotHeld
 #[non_exhaustive] pub ferrosys::btrfs::ModelError::DefaultSubvolumeUnknown
@@ -129,6 +131,7 @@
 #[non_exhaustive] pub struct ferrosys::Child<N>
 #[non_exhaustive] pub struct ferrosys::Civil
 #[non_exhaustive] pub struct ferrosys::CompressedFile
+#[non_exhaustive] pub struct ferrosys::CompressedForm
 #[non_exhaustive] pub struct ferrosys::Darwin
 #[non_exhaustive] pub struct ferrosys::DetectOptions
 #[non_exhaustive] pub struct ferrosys::FidelityRecord
@@ -184,6 +187,7 @@ impl Clone for ferrosys::Bound
 impl Clone for ferrosys::Child
 impl Clone for ferrosys::Civil
 impl Clone for ferrosys::CompressedFile
+impl Clone for ferrosys::CompressedForm
 impl Clone for ferrosys::Darwin
 impl Clone for ferrosys::DetectError
 impl Clone for ferrosys::DetectOptions
@@ -372,6 +376,7 @@ impl Debug for ferrosys::Bound
 impl Debug for ferrosys::Child
 impl Debug for ferrosys::Civil
 impl Debug for ferrosys::CompressedFile
+impl Debug for ferrosys::CompressedForm
 impl Debug for ferrosys::Darwin
 impl Debug for ferrosys::DetectError
 impl Debug for ferrosys::DetectOptions
@@ -527,6 +532,7 @@ impl Eq for ferrosys::Bound
 impl Eq for ferrosys::Child
 impl Eq for ferrosys::Civil
 impl Eq for ferrosys::CompressedFile
+impl Eq for ferrosys::CompressedForm
 impl Eq for ferrosys::Darwin
 impl Eq for ferrosys::DetectError
 impl Eq for ferrosys::DetectOptions
@@ -673,6 +679,7 @@ impl Hash for ferrosys::btrfs::ondisk::DiskKey
 impl Hash for ferrosys::btrfs::ondisk::ItemType
 impl NamedChoice for ferrosys::Severity
 impl NamedChoice for ferrosys::btrfs::Profile
+impl NamedChoice for ferrosys::btrfs::ondisk::ChecksumType
 impl Ord for ferrosys::Severity
 impl Ord for ferrosys::btrfs::ondisk::DiskKey
 impl Ord for ferrosys::btrfs::ondisk::ItemType
@@ -690,6 +697,7 @@ impl PartialEq for ferrosys::Bound
 impl PartialEq for ferrosys::Child
 impl PartialEq for ferrosys::Civil
 impl PartialEq for ferrosys::CompressedFile
+impl PartialEq for ferrosys::CompressedForm
 impl PartialEq for ferrosys::Darwin
 impl PartialEq for ferrosys::DetectError
 impl PartialEq for ferrosys::DetectOptions
@@ -814,6 +822,7 @@ pub const ferrosys::Slack::MAX_SHARE: u16
 pub const ferrosys::Timestamp::NANOS_PER_SEC: u32
 pub const ferrosys::btrfs::BOOTSTRAP_SYSTEM_CHUNK: u64
 pub const ferrosys::btrfs::Content::EMPTY: Self
+pub const ferrosys::btrfs::DEFAULT_CHECKSUM: super::ondisk::ChecksumType
 pub const ferrosys::btrfs::DEFAULT_COMPAT_RO: super::ondisk::CompatRoFlags
 pub const ferrosys::btrfs::DEFAULT_DATA_PROFILE: Profile
 pub const ferrosys::btrfs::DEFAULT_INCOMPAT: super::ondisk::IncompatFlags
@@ -857,10 +866,7 @@ pub const ferrosys::btrfs::ondisk::BlockGroupFlags::TYPE_MASK: Self
 pub const ferrosys::btrfs::ondisk::BlockGroupItem::SIZE: usize
 pub const ferrosys::btrfs::ondisk::CHECKSUM_COVERED_FROM: usize
 pub const ferrosys::btrfs::ondisk::CSUM_FIELD_LEN: usize
-pub const ferrosys::btrfs::ondisk::ChecksumType::BLAKE2B: Self
-pub const ferrosys::btrfs::ondisk::ChecksumType::CRC32C: Self
-pub const ferrosys::btrfs::ondisk::ChecksumType::SHA256: Self
-pub const ferrosys::btrfs::ondisk::ChecksumType::XXHASH64: Self
+pub const ferrosys::btrfs::ondisk::ChecksumType::NAMES: &'static [Self]
 pub const ferrosys::btrfs::ondisk::Chunk::SIZE: usize
 pub const ferrosys::btrfs::ondisk::CompatFlags::NONE: Self
 pub const ferrosys::btrfs::ondisk::CompatRoFlags::BLOCK_GROUP_TREE: Self
@@ -1035,7 +1041,8 @@ pub const fn ferrosys::AcceptedLoss::is_empty(self) -> bool
 pub const fn ferrosys::AcceptedLoss::without(self, property: Property) -> Self
 pub const fn ferrosys::Civil::at_secs(secs: i64) -> Self
 pub const fn ferrosys::Civil::to_secs(self) -> i64
-pub const fn ferrosys::CompressedFile::new(header: Vec<u8>, fork: Option<Vec<u8>>) -> Self
+pub const fn ferrosys::CompressedFile::new(header: Vec<u8>, fork: Option<FileContent>) -> Self
+pub const fn ferrosys::CompressedForm::new(header: Vec<u8>, fork_len: Option<u64>) -> Self
 pub const fn ferrosys::Darwin::new(bsd_flags: u32) -> Self
 pub const fn ferrosys::Darwin::stated_flags(&self) -> u32
 pub const fn ferrosys::DetectOptions::base(self, base: u64) -> Self
@@ -1083,6 +1090,7 @@ pub const fn ferrosys::btrfs::OpenOptions::len(self, len: u64) -> Self
 pub const fn ferrosys::btrfs::OpenOptions::limits(self, limits: Limits) -> Self
 pub const fn ferrosys::btrfs::OpenOptions::new() -> Self
 pub const fn ferrosys::btrfs::OpenOptions::policy(self, policy: ReadPolicy) -> Self
+pub const fn ferrosys::btrfs::PlanRequest::checksum(self, checksum: ChecksumType) -> Self
 pub const fn ferrosys::btrfs::PlanRequest::content(self, content: Content) -> Self
 pub const fn ferrosys::btrfs::PlanRequest::data_profile(self, profile: Profile) -> Self
 pub const fn ferrosys::btrfs::PlanRequest::features(self, incompat: IncompatFlags, compat_ro: CompatRoFlags) -> Self
@@ -1109,10 +1117,10 @@ pub const fn ferrosys::btrfs::ondisk::BlockGroupFlags::is_mirrored(self) -> bool
 pub const fn ferrosys::btrfs::ondisk::BlockGroupFlags::is_striped(self) -> bool
 pub const fn ferrosys::btrfs::ondisk::BlockGroupFlags::profile_name(self) -> Option<&'static str>
 pub const fn ferrosys::btrfs::ondisk::BlockGroupFlags::without(self, other: Self) -> Self
-pub const fn ferrosys::btrfs::ondisk::ChecksumType::digest_len(self) -> Option<usize>
-pub const fn ferrosys::btrfs::ondisk::ChecksumType::from_value(value: u16) -> Self
-pub const fn ferrosys::btrfs::ondisk::ChecksumType::name(self) -> Option<&'static str>
-pub const fn ferrosys::btrfs::ondisk::ChecksumType::value(self) -> u16
+pub const fn ferrosys::btrfs::ondisk::ChecksumType::as_str(self) -> &'static str
+pub const fn ferrosys::btrfs::ondisk::ChecksumType::digest_len(self) -> usize
+pub const fn ferrosys::btrfs::ondisk::ChecksumType::from_u16(value: u16) -> Option<Self>
+pub const fn ferrosys::btrfs::ondisk::ChecksumType::to_u16(self) -> u16
 pub const fn ferrosys::btrfs::ondisk::Chunk::encoded_len(&self) -> usize
 pub const fn ferrosys::btrfs::ondisk::CompatFlags::bits(self) -> u64
 pub const fn ferrosys::btrfs::ondisk::CompatFlags::contains(self, other: Self) -> bool
@@ -1167,6 +1175,7 @@ pub const fn ferrosys::btrfs::ondisk::RootFlags::contains(self, other: Self) -> 
 pub const fn ferrosys::btrfs::ondisk::RootFlags::from_bits(bits: u64) -> Self
 pub const fn ferrosys::btrfs::ondisk::RootFlags::is_empty(self) -> bool
 pub const fn ferrosys::btrfs::ondisk::RootFlags::without(self, other: Self) -> Self
+pub const fn ferrosys::btrfs::ondisk::SuperBlock::checksum_type(&self) -> Option<ChecksumType>
 pub const fn ferrosys::btrfs::ondisk::SuperFlags::bits(self) -> u64
 pub const fn ferrosys::btrfs::ondisk::SuperFlags::contains(self, other: Self) -> bool
 pub const fn ferrosys::btrfs::ondisk::SuperFlags::from_bits(bits: u64) -> Self
@@ -1178,6 +1187,7 @@ pub enum ferrosys::AclQualifier
 pub enum ferrosys::Severity
 pub ferrosys::AclEntry::perm: u16
 pub ferrosys::AclEntry::who: AclQualifier
+pub ferrosys::AclError::DefaultOnNonDirectory
 pub ferrosys::AclError::Duplicate::tag: &'static str
 pub ferrosys::AclError::InvalidPerm::perm: u16
 pub ferrosys::AclError::Malformed::reason: &'static str
@@ -1205,8 +1215,10 @@ pub ferrosys::Civil::minute: u32
 pub ferrosys::Civil::month: u32
 pub ferrosys::Civil::second: u32
 pub ferrosys::Civil::year: i64
-pub ferrosys::CompressedFile::fork: Option<Vec<u8>>
+pub ferrosys::CompressedFile::fork: Option<FileContent>
 pub ferrosys::CompressedFile::header: Vec<u8>
+pub ferrosys::CompressedForm::fork_len: Option<u64>
+pub ferrosys::CompressedForm::header: Vec<u8>
 pub ferrosys::Darwin::bsd_flags: u32
 pub ferrosys::Darwin::compressed: Option<CompressedFile>
 pub ferrosys::DetectError::Io::kind: std::io::ErrorKind
@@ -1334,6 +1346,7 @@ pub ferrosys::btrfs::Anomaly::detail: String
 pub ferrosys::btrfs::Anomaly::logical: Option<u64>
 pub ferrosys::btrfs::Anomaly::severity: crate::finding::Severity
 pub ferrosys::btrfs::Anomaly::tree: Option<u64>
+pub ferrosys::btrfs::BtrfsLayout::checksum: super::ondisk::ChecksumType
 pub ferrosys::btrfs::BtrfsLayout::chunks: Vec<super::MappedChunk>
 pub ferrosys::btrfs::BtrfsLayout::compat_ro_flags: super::ondisk::CompatRoFlags
 pub ferrosys::btrfs::BtrfsLayout::incompat_flags: super::ondisk::IncompatFlags
@@ -1421,6 +1434,10 @@ pub ferrosys::btrfs::Mirror::OutsideDevice
 pub ferrosys::btrfs::Mirror::Present
 pub ferrosys::btrfs::Mirror::Present::generation: u64
 pub ferrosys::btrfs::Mirror::Truncated
+pub ferrosys::btrfs::Mirror::Unverifiable
+pub ferrosys::btrfs::Mirror::Unverifiable::csum_type: u16
+pub ferrosys::btrfs::ModelError::Acl::path: Vec<u8>
+pub ferrosys::btrfs::ModelError::Acl::source: crate::acl::AclError
 pub ferrosys::btrfs::ModelError::BsdFlagsNotHeld::flags: u32
 pub ferrosys::btrfs::ModelError::BsdFlagsNotHeld::path: Vec<u8>
 pub ferrosys::btrfs::ModelError::ContentsNotHeld::path: Vec<u8>
@@ -1476,6 +1493,7 @@ pub ferrosys::btrfs::OpenOptions::base: u64
 pub ferrosys::btrfs::OpenOptions::len: Option<u64>
 pub ferrosys::btrfs::OpenOptions::limits: Limits
 pub ferrosys::btrfs::OpenOptions::policy: ReadPolicy
+pub ferrosys::btrfs::PlanRequest::checksum: super::ondisk::ChecksumType
 pub ferrosys::btrfs::PlanRequest::compat_ro_flags: super::ondisk::CompatRoFlags
 pub ferrosys::btrfs::PlanRequest::content: Content
 pub ferrosys::btrfs::PlanRequest::data_profile: Profile
@@ -1607,6 +1625,10 @@ pub ferrosys::btrfs::WalkEntry::path: Vec<u8>
 pub ferrosys::btrfs::ondisk::BlockGroupItem::chunk_objectid: u64
 pub ferrosys::btrfs::ondisk::BlockGroupItem::flags: super::BlockGroupFlags
 pub ferrosys::btrfs::ondisk::BlockGroupItem::used: u64
+pub ferrosys::btrfs::ondisk::ChecksumType::Blake2b
+pub ferrosys::btrfs::ondisk::ChecksumType::Crc32c
+pub ferrosys::btrfs::ondisk::ChecksumType::Sha256
+pub ferrosys::btrfs::ondisk::ChecksumType::Xxhash64
 pub ferrosys::btrfs::ondisk::Chunk::io_align: u32
 pub ferrosys::btrfs::ondisk::Chunk::io_width: u32
 pub ferrosys::btrfs::ondisk::Chunk::length: u64
@@ -1787,7 +1809,7 @@ pub ferrosys::btrfs::ondisk::SuperBlock::chunk_root_level: u8
 pub ferrosys::btrfs::ondisk::SuperBlock::compat_flags: CompatFlags
 pub ferrosys::btrfs::ondisk::SuperBlock::compat_ro_flags: CompatRoFlags
 pub ferrosys::btrfs::ondisk::SuperBlock::csum: [u8; 32]
-pub ferrosys::btrfs::ondisk::SuperBlock::csum_type: super::ChecksumType
+pub ferrosys::btrfs::ondisk::SuperBlock::csum_type: u16
 pub ferrosys::btrfs::ondisk::SuperBlock::dev_item: super::DevItem
 pub ferrosys::btrfs::ondisk::SuperBlock::flags: SuperFlags
 pub ferrosys::btrfs::ondisk::SuperBlock::fsid: [u8; 16]
@@ -1813,7 +1835,7 @@ pub ferrosys::btrfs::ondisk::SuperBlock::sys_chunk_array: [u8; 2048]
 pub ferrosys::btrfs::ondisk::SuperBlock::sys_chunk_array_size: u32
 pub ferrosys::btrfs::ondisk::SuperBlock::total_bytes: u64
 pub ferrosys::btrfs::ondisk::SuperBlock::uuid_tree_generation: u64
-pub fn ferrosys::Acl::decode(bytes: &[u8]) -> Result<Self, AclError>
+pub fn ferrosys::Acl::decode(bytes: &[u8]) -> Result<Option<Self>, AclError>
 pub fn ferrosys::Acl::encode(&self) -> Vec<u8>
 pub fn ferrosys::Acl::entries(&self) -> &[AclEntry]
 pub fn ferrosys::Acl::new(entries: Vec<AclEntry>) -> Result<Self, AclError>
@@ -1854,13 +1876,14 @@ pub fn ferrosys::FindingReport::worst_severity(&self) -> Option<Severity>
 pub fn ferrosys::FsReader::family(&self) -> crate::finding::Family
 pub fn ferrosys::FsTree::bsd_flags(&mut self, node: &<Self as >::Node) -> Result<u32, TreeError>
 pub fn ferrosys::FsTree::check_file_size(&self, path: &[u8], size: u64) -> Result<(), TreeError>
-pub fn ferrosys::FsTree::darwin(&mut self, node: &<Self as >::Node) -> Result<Option<Darwin>, TreeError>
+pub fn ferrosys::FsTree::compressed_form(&mut self, node: &<Self as >::Node) -> Result<Option<CompressedForm>, TreeError>
 pub fn ferrosys::FsTree::family(&self) -> Family /* required */
 pub fn ferrosys::FsTree::find(&mut self, path: &[u8]) -> Result<Child<<Self as >::Node>, TreeError> /* required */
 pub fn ferrosys::FsTree::link_target(&mut self, node: &<Self as >::Node) -> Result<Vec<u8>, TreeError> /* required */
 pub fn ferrosys::FsTree::list(&mut self, dir: &<Self as >::Node) -> Result<Vec<Child<<Self as >::Node>>, TreeError> /* required */
 pub fn ferrosys::FsTree::max_file_bytes(&self) -> u64 /* required */
 pub fn ferrosys::FsTree::read_bytes(&mut self, node: &<Self as >::Node, offset: u64, buf: &mut [u8]) -> Result<usize, TreeError> /* required */
+pub fn ferrosys::FsTree::read_fork(&mut self, node: &<Self as >::Node, offset: u64, buf: &mut [u8]) -> Result<usize, TreeError>
 pub fn ferrosys::FsTree::stat(&mut self, node: &<Self as >::Node, synthesis: &Synthesis) -> Result<Attributes, TreeError> /* required */
 pub fn ferrosys::FsTree::usage(&mut self) -> Result<Usage, TreeError> /* required */
 pub fn ferrosys::FsTree::walk_tree<E, F>(&mut self, visit: F) -> Result<(), E> where E: From<TreeError>, F: FnMut(&mut Self, TreeEntry<<Self as >::Node>) -> Result<(), E> /* required */
@@ -1919,6 +1942,7 @@ pub fn ferrosys::btrfs::ChunkMap::translate(&self, logical: u64, len: u64) -> Re
 pub fn ferrosys::btrfs::FormatOptions::chunk_tree_uuid(self, uuid: [u8; 16]) -> Self
 pub fn ferrosys::btrfs::FormatOptions::default_subvolume(self, path: impl Into<Vec<u8>>) -> Self
 pub fn ferrosys::btrfs::FormatOptions::device_uuid(self, uuid: [u8; 16]) -> Self
+pub fn ferrosys::btrfs::FormatOptions::features(self, incompat: IncompatFlags, compat_ro: CompatRoFlags) -> Self
 pub fn ferrosys::btrfs::FormatOptions::label(self, label: VolumeLabel) -> Self
 pub fn ferrosys::btrfs::FormatOptions::metadata_uuid(self, uuid: Option<[u8; 16]>) -> Self
 pub fn ferrosys::btrfs::FormatOptions::plan(self, plan: PlanRequest) -> Self
@@ -1983,6 +2007,7 @@ pub fn ferrosys::btrfs::TreeBlock::item(&self, index: usize) -> Result<ondisk::I
 pub fn ferrosys::btrfs::TreeBlock::item_data(&self, index: usize) -> Result<&[u8], ReadError>
 pub fn ferrosys::btrfs::TreeBlock::key_at(&self, index: usize) -> Result<DiskKey, ReadError>
 pub fn ferrosys::btrfs::TreeBlock::key_ptr(&self, index: usize) -> Result<ondisk::KeyPtr, ReadError>
+pub fn ferrosys::btrfs::Volume::checksum_type(&self) -> ChecksumType
 pub fn ferrosys::btrfs::Volume::chunk_map(&self) -> &ChunkMap
 pub fn ferrosys::btrfs::Volume::chunk_tree(&self) -> TreeRoot
 pub fn ferrosys::btrfs::Volume::limits(&self) -> Limits
@@ -2006,8 +2031,10 @@ pub fn ferrosys::btrfs::format(source: impl Source, volume_bytes: u64, options: 
 pub fn ferrosys::btrfs::format_to<W: Write + Seek>(sink: W, source: impl Source, volume_bytes: u64, options: FormatOptions) -> Result<super::geometry::BtrfsLayout, FormatError>
 pub fn ferrosys::btrfs::ondisk::BlockGroupItem::read_from(buf: &[u8]) -> Result<Self, ParseError>
 pub fn ferrosys::btrfs::ondisk::BlockGroupItem::write_to(&self, buf: &mut [u8])
-pub fn ferrosys::btrfs::ondisk::ChecksumType::field(self, covered: &[u8]) -> Option<[u8; 32]>
+pub fn ferrosys::btrfs::ondisk::ChecksumType::field(self, covered: &[u8]) -> [u8; 32]
+pub fn ferrosys::btrfs::ondisk::ChecksumType::from_name(name: &str) -> Option<Self>
 pub fn ferrosys::btrfs::ondisk::ChecksumType::holds(self, object: &[u8]) -> bool
+pub fn ferrosys::btrfs::ondisk::ChecksumType::seal(self, object: &mut [u8])
 pub fn ferrosys::btrfs::ondisk::Chunk::read_from(buf: &[u8]) -> Result<Self, ParseError>
 pub fn ferrosys::btrfs::ondisk::Chunk::stripe_at(&self, buf: &[u8], index: u16) -> Result<Stripe, ParseError>
 pub fn ferrosys::btrfs::ondisk::Chunk::write_to(&self, buf: &mut [u8])
@@ -2076,7 +2103,6 @@ pub fn ferrosys::btrfs::ondisk::for_each_packed<T: Packed, F>(data: &[u8], visit
 pub fn ferrosys::btrfs::ondisk::name_hash(name: &[u8]) -> u64
 pub fn ferrosys::btrfs::ondisk::padding_is_clear(object: &[u8], digest_len: usize) -> bool
 pub fn ferrosys::btrfs::ondisk::read_timespec(buf: &[u8], off: usize) -> crate::Timestamp
-pub fn ferrosys::btrfs::ondisk::seal(object: &mut [u8])
 pub fn ferrosys::btrfs::ondisk::stored_crc32c(object: &[u8]) -> u32
 pub fn ferrosys::btrfs::ondisk::uuid_key(uuid: [u8; 16]) -> (u64, u64)
 pub fn ferrosys::btrfs::ondisk::write_timespec(buf: &mut [u8], off: usize, time: crate::Timestamp)
@@ -2138,7 +2164,6 @@ pub struct ferrosys::btrfs::Volume<R> { /* private fields */ }
 pub struct ferrosys::btrfs::VolumeLabel(/* private */)
 pub struct ferrosys::btrfs::ondisk::BlockGroupFlags(/* private */)
 pub struct ferrosys::btrfs::ondisk::BlockGroupItem
-pub struct ferrosys::btrfs::ondisk::ChecksumType(/* private */)
 pub struct ferrosys::btrfs::ondisk::Chunk
 pub struct ferrosys::btrfs::ondisk::CompatFlags(/* private */)
 pub struct ferrosys::btrfs::ondisk::CompatRoFlags(/* private */)

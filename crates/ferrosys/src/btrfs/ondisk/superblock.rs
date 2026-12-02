@@ -261,8 +261,9 @@ pub struct SuperBlock {
     pub compat_ro_flags: CompatRoFlags,
     /// Offset 188. Features a reader must understand.
     pub incompat_flags: IncompatFlags,
-    /// Offset 196. Which algorithm fills every checksum field in the filesystem.
-    pub csum_type: ChecksumType,
+    /// Offset 196. Which algorithm fills every checksum field in the filesystem, as the value
+    /// recorded, which [`checksum_type`](Self::checksum_type) names the algorithm of.
+    pub csum_type: u16,
     /// Offset 198. The root tree's height, zero where its root block is a leaf.
     pub root_level: u8,
     /// Offset 199. The chunk tree's height.
@@ -360,7 +361,7 @@ impl SuperBlock {
             compat_flags: CompatFlags::from_bits(get_u64(buf, 172)),
             compat_ro_flags: CompatRoFlags::from_bits(get_u64(buf, 180)),
             incompat_flags: IncompatFlags::from_bits(get_u64(buf, 188)),
-            csum_type: ChecksumType::from_value(get_u16(buf, 196)),
+            csum_type: get_u16(buf, 196),
             root_level: get_u8(buf, 198),
             chunk_root_level: get_u8(buf, 199),
             log_root_level: get_u8(buf, 200),
@@ -424,7 +425,7 @@ impl SuperBlock {
         put_u64(buf, 172, self.compat_flags.bits());
         put_u64(buf, 180, self.compat_ro_flags.bits());
         put_u64(buf, 188, self.incompat_flags.bits());
-        put_u16(buf, 196, self.csum_type.value());
+        put_u16(buf, 196, self.csum_type);
         buf[198] = self.root_level;
         buf[199] = self.chunk_root_level;
         buf[200] = self.log_root_level;
@@ -454,6 +455,13 @@ impl SuperBlock {
         } else {
             self.fsid
         }
+    }
+
+    /// The algorithm [`csum_type`](Self::csum_type) names, or [`None`] where it is a value the
+    /// format does not define.
+    #[must_use]
+    pub const fn checksum_type(&self) -> Option<ChecksumType> {
+        ChecksumType::from_u16(self.csum_type)
     }
 
     /// The label as it was stored, with the NUL padding removed.
@@ -691,7 +699,7 @@ mod tests {
                 | IncompatFlags::EXTENDED_IREF
                 | IncompatFlags::SKINNY_METADATA
                 | IncompatFlags::NO_HOLES,
-            csum_type: ChecksumType::CRC32C,
+            csum_type: ChecksumType::Crc32c.to_u16(),
             root_level: 21,
             chunk_root_level: 22,
             log_root_level: 23,
@@ -736,6 +744,20 @@ mod tests {
         // those two words are.
         assert_eq!(sb.compat_ro_flags.bits(), 0xb);
         assert_eq!(sb.incompat_flags.bits(), 0x361);
+    }
+
+    #[test]
+    fn a_checksum_value_the_format_does_not_define_round_trips_and_names_no_algorithm() {
+        for value in [0, 1, 2, 3, 4, 9, u16::MAX] {
+            let mut sb = a_superblock();
+            sb.csum_type = value;
+            let mut buf = [0u8; SuperBlock::SIZE];
+            sb.write_to(&mut buf);
+            let read = SuperBlock::read_from(&buf).expect("a full superblock");
+            assert_eq!(read.csum_type, value);
+            assert_eq!(read.checksum_type(), ChecksumType::from_u16(value));
+            assert_eq!(read.checksum_type().is_some(), value < 4, "{value}");
+        }
     }
 
     #[test]

@@ -136,7 +136,8 @@ fn probe(
     Probe::Fits(layout)
 }
 
-/// The smallest volume that holds `tree` with `slack` free, in sectors, and what it planned.
+/// A volume that holds `tree` with `slack` free and a sector less of which does not, and what
+/// it planned.
 ///
 /// # Errors
 ///
@@ -162,9 +163,9 @@ pub(crate) fn search(
     let floor = content_floor(tree, options).max(1);
     let mut last: Option<FormatError> = None;
 
-    // Smallest band first, and the first success wins: within a band the bracket returns the
-    // smallest fitting size, and the bands ascend, so the first answer is the smallest there
-    // is. A band that refuses does not stop the search — the next one may hold the tree.
+    // Smallest band first, and the first success wins, so a tree that fits in one is not
+    // answered from a larger one. A band that refuses does not stop the search — the next one
+    // may hold the tree.
     for (lo, hi) in bands(&options.plan, floor) {
         match crate::sizing::bracket(lo, hi, |sectors| probe(tree, options, slack, sectors)) {
             Ok((_, layout)) => return settle(tree, options, layout),

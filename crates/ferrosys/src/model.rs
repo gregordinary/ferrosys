@@ -16,7 +16,6 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use crate::acl::Acl;
 use crate::feature::{FeatureSet, LARGE_FILE_MIN_SIZE};
 use crate::ondisk::{
     FileType, Inode, has_empty_name, longest_stored_name, split_for_storage, xattr_block_len,
@@ -182,8 +181,12 @@ pub enum ModelError {
         /// The path whose parent is not a directory.
         path: Vec<u8>,
     },
-    /// An entry uses a path the filesystem reserves (such as `/lost+found`).
-    #[error("path {} is reserved", crate::escape::printable(.path))]
+    /// An entry at `/lost+found` is something other than a directory, which is what every ext
+    /// filesystem holds there.
+    #[error(
+        "path {} is reserved: an ext filesystem holds a directory there",
+        crate::escape::printable(.path)
+    )]
     #[non_exhaustive]
     ReservedPath {
         /// The reserved path.
@@ -583,6 +586,25 @@ pub struct FsModel {
 }
 
 impl FsModel {
+    /// This model with nothing in it but the directories every filesystem holds, each empty.
+    pub(crate) fn without_entries(&self) -> Self {
+        let inodes = [ROOT_INO, LOST_FOUND_INO]
+            .into_iter()
+            .filter_map(|number| {
+                let mut inode = self.inodes.get(&number)?.clone();
+                inode.xattrs.clear();
+                if let Content::Directory(children) = &mut inode.content {
+                    children.retain(|child| child.name == b"." || child.name == b"..");
+                }
+                Some((number, inode))
+            })
+            .collect();
+        Self {
+            inodes,
+            first_free_inode: self.first_free_inode,
+        }
+    }
+
     /// Inodes in use: every number below [`first_free_inode`](Self::first_free_inode).
     #[must_use]
     pub fn used_inode_count(&self) -> u32 {
@@ -763,29 +785,27 @@ impl ModelConfig {
 /// for the same reason — a name the on-disk format cannot represent as a distinct,
 /// addressable entry is rejected rather than written into a set that would silently lose
 /// attributes.
-/// The attribute set as ext stores it, narrowing each POSIX ACL from the form every
-/// boundary speaks into the compact one this format packs it into.
+/// An entry's mode and attribute set as ext stores them: each POSIX ACL held to the rules
+/// the kernel keeps ([`crate::acl::settle`]), which may set the mode's permission bits, and
+/// narrowed from the form every boundary speaks into the compact one this format packs it
+/// into.
 ///
 /// This runs before [`validate_xattrs`] rather than after, because the compact form is
 /// shorter than the one it came from: sizing the set that arrived would refuse attribute
 /// sets that fit, and would size the spill block against bytes no inode ever holds.
-fn stored_xattrs(path: &[u8], xattrs: &[Xattr]) -> Result<Vec<Xattr>, ModelError> {
-    xattrs
-        .iter()
-        .map(|x| {
-            if x.name != Acl::ACCESS_NAME && x.name != Acl::DEFAULT_NAME {
-                return Ok(x.clone());
-            }
-            let acl = Acl::decode(&x.value).map_err(|source| ModelError::Acl {
-                path: path.to_vec(),
-                source,
-            })?;
-            Ok(Xattr {
-                name: x.name.clone(),
-                value: crate::ondisk::encode_acl(&acl),
-            })
-        })
-        .collect()
+fn stored_xattrs(
+    path: &[u8],
+    mode: u16,
+    directory: bool,
+    xattrs: &[Xattr],
+) -> Result<(u16, Vec<Xattr>), ModelError> {
+    let settled = crate::acl::settle(mode, directory, xattrs, crate::ondisk::encode_acl).map_err(
+        |source| ModelError::Acl {
+            path: path.to_vec(),
+            source,
+        },
+    )?;
+    Ok((settled.mode, settled.xattrs))
 }
 
 fn validate_xattrs(path: &[u8], xattrs: &[Xattr], config: &ModelConfig) -> Result<(), ModelError> {
@@ -973,9 +993,9 @@ pub fn build_model(source: impl Source, config: ModelConfig) -> Result<FsModel, 
             let times = config.times(&entry.meta, &entry.path)?;
             validate_mode(&entry.path, entry.meta.mode)?;
             validate_darwin(&entry.path, entry.darwin.as_ref())?;
-            let xattrs = stored_xattrs(&entry.path, &entry.xattrs)?;
+            let (mode, xattrs) = stored_xattrs(&entry.path, entry.meta.mode, true, &entry.xattrs)?;
             validate_xattrs(&entry.path, &xattrs, &config)?;
-            let mut root = dir_inode(ROOT_INO, 0o040000 | entry.meta.mode, times, xattrs);
+            let mut root = dir_inode(ROOT_INO, 0o040000 | mode, times, xattrs);
             root.uid = entry.meta.uid;
             root.gid = entry.meta.gid;
             root
@@ -1017,10 +1037,13 @@ pub fn build_model(source: impl Source, config: ModelConfig) -> Result<FsModel, 
 
     // Non-hard-link entries first: they create the inodes hard links later reference.
     let mut next_ino = config.first_user_inode;
+    let mut lost_found_stated = false;
     for n in &normalized {
-        // `/lost+found` is the filesystem's own directory, so neither it nor anything
-        // beneath it may come from the source — a hard link's name no more than any other.
-        if n.parts.first().map(Vec::as_slice) == Some(b"lost+found".as_slice()) {
+        // `/lost+found` is there whatever the source says, and a source naming it says what its
+        // own was: its metadata, as the root's entry gives the root's. Observed: the pinned
+        // `mke2fs -d` gives inode 11 the mode, owner, times and attributes of the source's.
+        let lost_found = matches!(&n.parts[..], [name] if name == b"lost+found");
+        if lost_found && !matches!(n.entry.kind, EntryKind::Directory) {
             return Err(ModelError::ReservedPath {
                 path: n.entry.path.clone(),
             });
@@ -1029,19 +1052,26 @@ pub fn build_model(source: impl Source, config: ModelConfig) -> Result<FsModel, 
             continue;
         }
         let path_key = key(&n.parts);
-        if path_ino.contains_key(&path_key) {
+        if path_ino.contains_key(&path_key) && (!lost_found || lost_found_stated) {
             return Err(ModelError::Duplicate {
                 path: n.entry.path.clone(),
             });
         }
         let (parent_ino, name) = resolve_parent(&n.parts, &path_ino, &dirs, &n.entry.path)?;
-        let ino = next_ino;
-        next_ino += 1;
+        let ino = if lost_found {
+            lost_found_stated = true;
+            LOST_FOUND_INO
+        } else {
+            let ino = next_ino;
+            next_ino += 1;
+            ino
+        };
         let meta = &n.entry.meta;
         let times = config.times(meta, &n.entry.path)?;
         validate_mode(&n.entry.path, meta.mode)?;
         validate_darwin(&n.entry.path, n.entry.darwin.as_ref())?;
-        let xattrs = stored_xattrs(&n.entry.path, &n.entry.xattrs)?;
+        let directory = matches!(n.entry.kind, EntryKind::Directory);
+        let (mode, xattrs) = stored_xattrs(&n.entry.path, meta.mode, directory, &n.entry.xattrs)?;
         validate_xattrs(&n.entry.path, &xattrs, &config)?;
         // Every kind but a directory shares this leaf construction; a directory's
         // content and link count are filled in during finalization.
@@ -1060,7 +1090,7 @@ pub fn build_model(source: impl Source, config: ModelConfig) -> Result<FsModel, 
         };
         match &n.entry.kind {
             EntryKind::Directory => {
-                let mut dir = dir_inode(ino, 0o040000 | meta.mode, times, xattrs.clone());
+                let mut dir = dir_inode(ino, 0o040000 | mode, times, xattrs.clone());
                 dir.uid = meta.uid;
                 dir.gid = meta.gid;
                 inodes.insert(ino, dir);
@@ -1083,10 +1113,7 @@ pub fn build_model(source: impl Source, config: ModelConfig) -> Result<FsModel, 
                 // describe is refused here — naming its path — whether its bytes are in
                 // memory or still on the host.
                 validate_file_size(&n.entry.path, content.len(), &config)?;
-                inodes.insert(
-                    ino,
-                    leaf(0o100000 | meta.mode, Content::File(content.clone())),
-                );
+                inodes.insert(ino, leaf(0o100000 | mode, Content::File(content.clone())));
             }
             EntryKind::Symlink(target) => {
                 if target.is_empty() {
@@ -1125,7 +1152,7 @@ pub fn build_model(source: impl Source, config: ModelConfig) -> Result<FsModel, 
                     major: *major,
                     minor: *minor,
                 };
-                inodes.insert(ino, leaf(0o020000 | meta.mode, content));
+                inodes.insert(ino, leaf(0o020000 | mode, content));
             }
             EntryKind::BlockDevice { major, minor } => {
                 check_device(&n.entry.path, *major, *minor)?;
@@ -1133,15 +1160,19 @@ pub fn build_model(source: impl Source, config: ModelConfig) -> Result<FsModel, 
                     major: *major,
                     minor: *minor,
                 };
-                inodes.insert(ino, leaf(0o060000 | meta.mode, content));
+                inodes.insert(ino, leaf(0o060000 | mode, content));
             }
             EntryKind::Fifo => {
-                inodes.insert(ino, leaf(0o010000 | meta.mode, Content::Special));
+                inodes.insert(ino, leaf(0o010000 | mode, Content::Special));
             }
             EntryKind::Socket => {
-                inodes.insert(ino, leaf(0o140000 | meta.mode, Content::Special));
+                inodes.insert(ino, leaf(0o140000 | mode, Content::Special));
             }
             EntryKind::HardLink { .. } => unreachable!("hard links handled in the second pass"),
+        }
+        if lost_found {
+            // It has its name in the root already.
+            continue;
         }
         let file_type = inodes[&ino].file_type();
         path_ino.insert(path_key, ino);
@@ -1191,7 +1222,8 @@ pub fn build_model(source: impl Source, config: ModelConfig) -> Result<FsModel, 
         // and anything else is refused rather than half-applied. Compared in stored form,
         // so the same list stated two ways is the same list.
         if !n.entry.xattrs.is_empty() {
-            let stated = stored_xattrs(&n.entry.path, &n.entry.xattrs)?;
+            let (_, stated) =
+                stored_xattrs(&n.entry.path, n.entry.meta.mode, false, &n.entry.xattrs)?;
             if !crate::xattr::same_xattrs(&stated, &inodes[&target_ino].xattrs) {
                 return Err(ModelError::LinkCarriesXattrs {
                     path: n.entry.path.clone(),
@@ -1383,6 +1415,7 @@ fn resolve_parent(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::acl::Acl;
     use crate::source::{Metadata, TreeBuilder};
 
     fn config() -> ModelConfig {
@@ -1419,6 +1452,22 @@ mod tests {
                 who: AclQualifier::Other,
                 perm: Acl::READ,
             },
+        ])
+        .expect("a well-formed ACL")
+        .encode()
+    }
+
+    /// `u::rw-,u:1000:r--,g::r--,m::rw-,o::r--`: a list naming a user, which a file
+    /// stores, in the boundary form.
+    fn named_acl() -> Vec<u8> {
+        use crate::acl::{AclEntry, AclQualifier};
+        let entry = |who, perm| AclEntry { who, perm };
+        Acl::new(vec![
+            entry(AclQualifier::UserObj, Acl::READ | Acl::WRITE),
+            entry(AclQualifier::User(1000), Acl::READ),
+            entry(AclQualifier::GroupObj, Acl::READ),
+            entry(AclQualifier::Mask, Acl::READ | Acl::WRITE),
+            entry(AclQualifier::Other, Acl::READ),
         ])
         .expect("a well-formed ACL")
         .encode()
@@ -1860,10 +1909,51 @@ mod tests {
     }
 
     #[test]
+    fn a_source_describes_lost_and_found_and_fills_it() {
+        // Stated, it is inode 11 with the source's metadata; unstated, inode 11 as the format
+        // makes it. What is under it goes into it either way, a second name among the rest, and
+        // it takes no inode of its own from the source's.
+        let filled = |source: TreeBuilder| {
+            source
+                .file(b"/lost+found/#14".to_vec(), b"1".to_vec(), meta(0o644))
+                .directory(b"/lost+found/#15".to_vec(), meta(0o755))
+                .hardlink(b"/z".to_vec(), b"/lost+found/#14".to_vec(), meta(0o644))
+        };
+        let stated = TreeBuilder::new()
+            .directory(b"/lost+found".to_vec(), meta(0o711).owned_by(5, 6))
+            .xattr(b"user.note".to_vec(), b"kept".to_vec());
+        for (source, mode, owner, xattrs) in [
+            (filled(stated), 0o040711, (5, 6), 1),
+            (filled(TreeBuilder::new()), 0o040700, (0, 0), 0),
+        ] {
+            let m = build_model(source, config()).expect("a source holding a lost+found");
+            let lf = &m.inodes[&LOST_FOUND_INO];
+            assert_eq!((lf.mode, (lf.uid, lf.gid)), (mode, owner));
+            assert_eq!(lf.xattrs.len(), xattrs);
+            assert_eq!(
+                lf.links_count, 3,
+                "its own, its name, and one subdirectory's"
+            );
+            let Content::Directory(children) = &lf.content else {
+                panic!("a directory");
+            };
+            let names: Vec<&[u8]> = children.iter().map(|c| c.name.as_slice()).collect();
+            assert_eq!(names, [&b"."[..], b"..", b"#14", b"#15"]);
+            assert_eq!(children[1].inode, ROOT_INO);
+            let Content::Directory(root) = &m.inodes[&ROOT_INO].content else {
+                panic!("a directory");
+            };
+            let named = root.iter().filter(|c| c.name == b"lost+found").count();
+            assert_eq!(named, 1, "it is in the root once");
+            assert_eq!(m.first_free_inode, config().first_user_inode + 2);
+        }
+    }
+
+    #[test]
     fn reserved_and_duplicate_and_dotdot_paths_are_rejected() {
         assert!(matches!(
             build_model(
-                TreeBuilder::new().directory(b"/lost+found".to_vec(), meta(0o700)),
+                TreeBuilder::new().file(b"/lost+found".to_vec(), b"1".to_vec(), meta(0o600)),
                 config()
             ),
             Err(ModelError::ReservedPath { .. })
@@ -1873,10 +1963,20 @@ mod tests {
             build_model(
                 TreeBuilder::new()
                     .file(b"/a".to_vec(), b"1".to_vec(), meta(0o644))
-                    .hardlink(b"/lost+found/x".to_vec(), b"/a".to_vec(), meta(0o644)),
+                    .hardlink(b"/lost+found".to_vec(), b"/a".to_vec(), meta(0o644)),
                 config()
             ),
             Err(ModelError::ReservedPath { .. })
+        ));
+        // A directory there is the filesystem's own, described once.
+        assert!(matches!(
+            build_model(
+                TreeBuilder::new()
+                    .directory(b"/lost+found".to_vec(), meta(0o700))
+                    .directory(b"lost+found/".to_vec(), meta(0o755)),
+                config()
+            ),
+            Err(ModelError::Duplicate { .. })
         ));
         assert!(matches!(
             build_model(
@@ -2149,7 +2249,7 @@ mod tests {
         build_model(
             TreeBuilder::new()
                 .file(b"/f".to_vec(), b"data".to_vec(), meta(0o644))
-                .xattr(b"system.posix_acl_access".to_vec(), minimal_acl()),
+                .xattr(b"system.posix_acl_access".to_vec(), named_acl()),
             config(),
         )
         .expect("a whole-name ACL attribute is a valid, non-empty name");
@@ -2163,21 +2263,62 @@ mod tests {
         let m = model(
             TreeBuilder::new()
                 .file(b"/f".to_vec(), b"data".to_vec(), meta(0o644))
-                .xattr(Acl::ACCESS_NAME.to_vec(), minimal_acl()),
+                .xattr(Acl::ACCESS_NAME.to_vec(), named_acl()),
         );
-        let stored = &m
+        let inode = m
             .inodes
             .values()
             .find(|i| i.xattrs.iter().any(|x| x.name == Acl::ACCESS_NAME))
-            .expect("the file carries the ACL")
-            .xattrs[0];
-        assert_eq!(
-            stored.value,
-            crate::ondisk::encode_acl(&Acl::decode(&minimal_acl()).expect("the stated ACL"))
-        );
+            .expect("the file carries the ACL");
+        let stored = &inode.xattrs[0];
+        let stated = Acl::decode(&named_acl())
+            .expect("the stated ACL")
+            .expect("a list");
+        assert_eq!(stored.value, crate::ondisk::encode_acl(&stated));
         assert!(
-            stored.value.len() < minimal_acl().len(),
+            stored.value.len() < named_acl().len(),
             "the stored form is the narrower one"
+        );
+        // The mode's group bits are the mask's, as `setxattr` leaves them.
+        assert_eq!(inode.mode, 0o100664);
+    }
+
+    #[test]
+    fn a_minimal_access_list_is_the_mode_and_is_not_stored() {
+        // `setxattr` stores nothing for a minimal list and gives the file its bits
+        // (observed), so the image carries what a running system would.
+        let m = model(
+            TreeBuilder::new()
+                .file(b"/f".to_vec(), b"data".to_vec(), meta(0o4600))
+                .xattr(Acl::ACCESS_NAME.to_vec(), minimal_acl()),
+        );
+        let file = m
+            .inodes
+            .values()
+            .find(|i| i.mode & 0o170000 == 0o100000)
+            .expect("the file");
+        assert_eq!(file.mode, 0o104644, "the list's bits, set-user-ID kept");
+        assert!(file.xattrs.is_empty(), "{:?}", file.xattrs);
+    }
+
+    #[test]
+    fn a_default_list_on_a_file_is_refused() {
+        let err = build_model(
+            TreeBuilder::new()
+                .file(b"/f".to_vec(), b"data".to_vec(), meta(0o644))
+                .xattr(Acl::DEFAULT_NAME.to_vec(), minimal_acl()),
+            config(),
+        )
+        .expect_err("only a directory carries a default list");
+        assert!(
+            matches!(
+                err,
+                ModelError::Acl {
+                    source: crate::acl::AclError::DefaultOnNonDirectory,
+                    ..
+                }
+            ),
+            "{err:?}"
         );
     }
 
@@ -2188,7 +2329,8 @@ mod tests {
         // carries is a caller stating the wrong form, and narrowing it again would pack a
         // header and entries that were never a boundary ACL. It is the one confusion
         // available between the two, so it is refused by name rather than misread.
-        let compact = crate::ondisk::encode_acl(&Acl::decode(&minimal_acl()).expect("an ACL"));
+        let compact =
+            crate::ondisk::encode_acl(&Acl::decode(&named_acl()).expect("an ACL").expect("a list"));
         let err = build_model(
             TreeBuilder::new()
                 .file(b"/f".to_vec(), b"data".to_vec(), meta(0o644))

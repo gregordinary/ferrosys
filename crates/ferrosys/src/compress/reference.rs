@@ -354,10 +354,11 @@ fn pinned() -> String {
     )
 }
 
-#[test]
-fn every_decoder_agrees_with_its_reference_wherever_it_decodes() {
+/// Whether the differential was asked for, having checked that the reference on `PATH` is the
+/// pinned one.
+fn asked_for() -> bool {
     if std::env::var_os("FERROSYS_CODEC_DIFFERENTIAL").is_none() {
-        return;
+        return false;
     }
     let banner = Command::new("codec-reference")
         .arg("--version")
@@ -370,6 +371,92 @@ fn every_decoder_agrees_with_its_reference_wherever_it_decodes() {
         "the decoder differential needs `{pin}` on PATH, built by ci/build-codec-reference.sh; \
          it found {banner:?}"
     );
+    true
+}
+
+/// `stream`, whose first block is packed, with `by` bytes taken from the start of that block's
+/// command payload, and the length its header records with them. The reference encoder opens
+/// each command payload with eight bytes of zeros no command reads.
+fn tightened(stream: &[u8], by: usize) -> Option<Vec<u8>> {
+    if !stream.starts_with(b"bvx2") {
+        return None;
+    }
+    let word = |at: usize| u64::from_le_bytes(stream[at..at + 8].try_into().expect("a word"));
+    let literal_bytes = (word(8) >> 20 & 0xf_ffff) as usize;
+    let command_bytes = (word(16) >> 40 & 0xf_ffff) as usize;
+    let at = (word(24) & 0xffff_ffff) as usize + literal_bytes;
+    assert_eq!(stream[at..at + 8], [0; 8], "the padding");
+    let shorter = command_bytes.checked_sub(by)? as u64;
+    let mut out = stream.to_vec();
+    out.drain(at..at + by);
+    let v1 = word(16) & !(0xf_ffff << 40) | shorter << 40;
+    out[16..24].copy_from_slice(&v1.to_le_bytes());
+    Some(out)
+}
+
+#[test]
+fn a_command_payload_decodes_without_its_padding_wherever_the_reference_decodes_it() {
+    if !asked_for() {
+        return;
+    }
+    let mut rng = Rng(0x7469_6768);
+    let mut plains = Vec::new();
+    for len in [4096, 8192, 10_000, 32_768, 65_536] {
+        for kind in 0..6 {
+            plains.push(plaintext(&mut rng, kind, len));
+        }
+    }
+    let encodes: Vec<Request> = plains
+        .iter()
+        .map(|p| Request {
+            codec: Codec::Lzfse,
+            encode: true,
+            room: p.len() * 2 + 4096,
+            input: p.clone(),
+        })
+        .collect();
+    let mut cases = Vec::new();
+    let mut wants = Vec::new();
+    for (plain, (status, stream)) in plains.iter().zip(ask(&encodes)) {
+        assert_eq!(status, Status::Done);
+        for by in 0..=8 {
+            if let Some(input) = tightened(&stream, by) {
+                cases.push(Request {
+                    codec: Codec::Lzfse,
+                    encode: false,
+                    room: plain.len() + 1,
+                    input,
+                });
+                wants.push((plain, by));
+            }
+        }
+    }
+    let mut decoded = 0;
+    for ((case, (plain, by)), (status, theirs)) in cases.iter().zip(wants).zip(ask(&cases)) {
+        let mut out = vec![0u8; case.room];
+        let ours = Codec::Lzfse.decode(&case.input, &mut out);
+        match status {
+            Status::Done => {
+                assert_eq!(&theirs, plain, "{by} bytes off {} bytes", plain.len());
+                let n = ours.unwrap_or_else(|e| panic!("{by} bytes off {}: {e:?}", plain.len()));
+                assert_eq!(&out[..n], &plain[..], "{by} bytes off {}", plain.len());
+                decoded += 1;
+            }
+            _ => assert!(ours.is_err(), "{by} bytes off {}", plain.len()),
+        }
+    }
+    assert_eq!(
+        (cases.len(), decoded),
+        (270, 263),
+        "what the pinned reference gives"
+    );
+}
+
+#[test]
+fn every_decoder_agrees_with_its_reference_wherever_it_decodes() {
+    if !asked_for() {
+        return;
+    }
     let mut problems = Vec::new();
     let mut tallies = Vec::new();
     for (codec, seed) in [
@@ -393,14 +480,18 @@ fn every_decoder_agrees_with_its_reference_wherever_it_decodes() {
         ),
         (
             Codec::Lzfse,
-            (426, 57_602, 9_301, 0),
+            (426, 57_602, 9_126, 0),
             &[
-                ("a bit stream runs past the start of its payload", 5),
+                (
+                    "a bit stream of no bytes is said to hold bits in its last",
+                    4,
+                ),
+                ("a bit stream runs out mid-symbol", 202),
                 ("a block holding more than a block may", 34),
                 ("a block produces more than it records", 98),
                 ("a block produces other than it records", 491),
                 ("a command copies more literals than the block holds", 1_337),
-                ("a state no symbol was given", 100),
+                ("a state no symbol was given", 74),
                 ("overrun", 448),
             ][..],
         ),

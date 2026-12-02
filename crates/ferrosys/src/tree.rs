@@ -23,7 +23,7 @@
 
 use crate::fidelity::{Property, Synthesis};
 use crate::finding::Family;
-use crate::source::{Darwin, Metadata};
+use crate::source::Metadata;
 use crate::xattr::Xattr;
 
 /// The most bytes of a file a sink asks [`FsTree::read_bytes`] for at a time. Large enough
@@ -552,26 +552,45 @@ pub trait FsTree {
         buf: &mut [u8],
     ) -> Result<usize, TreeError>;
 
-    /// What a Darwin filesystem records of the node beyond what [`stat`](Self::stat)
-    /// answers: its BSD flags, and a compressed file's content as stored. [`None`] on every
-    /// family but those, which is every family's answer unless it says otherwise.
-    ///
-    /// # Errors
-    ///
-    /// A [`TreeError`] if the node's record or its compressed form cannot be read.
-    fn darwin(&mut self, node: &Self::Node) -> Result<Option<Darwin>, TreeError> {
-        let _ = node;
-        Ok(None)
-    }
-
-    /// The node's BSD flags, as [`darwin`](Self::darwin) answers them, without reading a
-    /// compressed file's stored form: 0 on every family but a Darwin one.
+    /// The node's BSD flags, which a Darwin filesystem records: 0 on every family but those,
+    /// which is every family's answer unless it says otherwise.
     ///
     /// # Errors
     ///
     /// A [`TreeError`] if the node's record cannot be read.
     fn bsd_flags(&mut self, node: &Self::Node) -> Result<u32, TreeError> {
-        Ok(self.darwin(node)?.map_or(0, |darwin| darwin.bsd_flags))
+        let _ = node;
+        Ok(0)
+    }
+
+    /// A compressed file's content as a Darwin filesystem stores it: its compression header,
+    /// and how long its resource fork is, whose bytes [`read_fork`](Self::read_fork) reads.
+    /// [`None`] for any other node, and on every family but those.
+    ///
+    /// # Errors
+    ///
+    /// A [`TreeError`] if the node's record or its compressed form cannot be read.
+    fn compressed_form(&mut self, node: &Self::Node) -> Result<Option<CompressedForm>, TreeError> {
+        let _ = node;
+        Ok(None)
+    }
+
+    /// Fill `buf` from a compressed file's resource fork, starting `offset` bytes into it,
+    /// returning how many bytes were placed, as [`read_bytes`](Self::read_bytes) does for the
+    /// file's content. Nothing for a node with no fork that
+    /// [`compressed_form`](Self::compressed_form) gives.
+    ///
+    /// # Errors
+    ///
+    /// A [`TreeError`] if the fork's bytes cannot be read.
+    fn read_fork(
+        &mut self,
+        node: &Self::Node,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, TreeError> {
+        let (_, _, _) = (node, offset, buf);
+        Ok(0)
     }
 
     /// A symbolic link's target, exactly as the filesystem records it.
@@ -671,30 +690,78 @@ pub trait FsTree {
     }
 }
 
-/// Whether `path` is one `family`'s format makes for itself, which a sink and an image source
-/// therefore leave out: `/lost+found` and everything under it, on an ext filesystem.
+/// Whether an entry is a directory `family`'s format makes for itself: `/lost+found`, on an ext
+/// filesystem.
 ///
-/// Every ext filesystem holds that directory from its first format, and the ext formatter
-/// refuses a source that names it, so a tree carrying one is a tree that does not format back.
-/// No other family's format makes one, and there a directory of that name is the volume's own,
-/// written out like any other.
-pub(crate) fn made_by_the_format(path: &[u8], family: Family) -> bool {
+/// Every ext filesystem holds that directory from its first format. No other family's format
+/// makes one, and there a directory of that name is the volume's own.
+fn made_by_the_format(path: &[u8], kind: NodeKind, family: Family) -> bool {
     #[cfg(feature = "ext")]
     if family == Family::Ext {
-        return path == b"/lost+found" || path.starts_with(b"/lost+found/");
+        return path == b"/lost+found" && kind == NodeKind::Directory;
     }
-    let _ = (family, path);
+    let _ = (path, kind, family);
     false
 }
 
+/// Walk what `tree` holds, as a sink writes it out and an image source reads it in: every entry
+/// but a directory the format makes for itself, where that directory is empty.
+///
+/// An ext filesystem's `/lost+found` is there from the first format, so an empty one says
+/// nothing of the tree and every filesystem it is written into next makes its own. One holding
+/// anything holds what a repair recovered, or what somebody put there, and is the tree's like
+/// any other directory. Which of the two it is shows at the entry after it: a walk is
+/// depth-first with a directory ahead of what it holds, so the directory waits for that one.
+pub(crate) fn walk_contents<T, E, F>(tree: &mut T, mut visit: F) -> Result<(), E>
+where
+    T: FsTree,
+    E: From<TreeError>,
+    F: FnMut(&mut T, TreeEntry<T::Node>) -> Result<(), E>,
+{
+    let mut waiting: Option<TreeEntry<T::Node>> = None;
+    tree.walk_tree(|tree, entry| {
+        if made_by_the_format(&entry.path, entry.kind, tree.family()) {
+            waiting = Some(entry);
+            return Ok(());
+        }
+        if let Some(dir) = waiting.take()
+            && entry.path.starts_with(&dir.path)
+            && entry.path.get(dir.path.len()) == Some(&b'/')
+        {
+            visit(tree, dir)?;
+        }
+        visit(tree, entry)
+    })
+}
+
+/// A compressed file's content as a Darwin filesystem stores it, but for the bytes of its
+/// resource fork: what [`FsTree::compressed_form`] answers.
+#[derive(Clone, PartialEq, Eq, Debug)]
+#[non_exhaustive]
+pub struct CompressedForm {
+    /// The compression header, the `com.apple.decmpfs` attribute, whole.
+    pub header: Vec<u8>,
+    /// The length of the resource fork in bytes, where the content is held in one.
+    pub fork_len: Option<u64>,
+}
+
+impl CompressedForm {
+    /// A form of `header`, and of a resource fork `fork_len` bytes long where it has one.
+    #[must_use]
+    pub const fn new(header: Vec<u8>, fork_len: Option<u64>) -> Self {
+        Self { header, fork_len }
+    }
+}
+
 /// The BSD flags of `node` an extraction does not carry, since no destination it writes holds
-/// them: every one the node records but [`Darwin::COMPRESSED`], whose content a read decodes.
+/// them: every one the node records but [`Darwin::COMPRESSED`](crate::Darwin::COMPRESSED),
+/// whose content a read decodes.
 #[cfg(any(
     feature = "tar",
     all(feature = "dir", any(target_os = "linux", target_os = "android"))
 ))]
 pub(crate) fn flags_not_carried<T: FsTree>(tree: &mut T, node: &T::Node) -> Result<u32, TreeError> {
-    Ok(Darwin::new(tree.bsd_flags(node)?).stated_flags())
+    Ok(crate::source::Darwin::new(tree.bsd_flags(node)?).stated_flags())
 }
 
 /// Every failure a walk through [`FsTree::walk_tree`] can have, kept apart until the walk
@@ -758,14 +825,18 @@ mod tests {
         )
     ))]
     #[test]
-    fn lost_and_found_is_the_formats_own_on_ext_with_its_contents() {
+    fn lost_and_found_is_the_formats_own_on_ext_where_it_is_a_directory() {
         use super::made_by_the_format;
         use crate::finding::Family;
-        assert!(made_by_the_format(b"/lost+found", Family::Ext));
-        assert!(made_by_the_format(b"/lost+found/17", Family::Ext));
-        // A name that merely begins the same way is a different file.
-        assert!(!made_by_the_format(b"/lost+found-old", Family::Ext));
-        assert!(!made_by_the_format(b"/etc/lost+found", Family::Ext));
+        let made = |path: &[u8], kind| made_by_the_format(path, kind, Family::Ext);
+        assert!(made(b"/lost+found", NodeKind::Directory));
+        // What it holds is the tree's, and so is anything else of its name.
+        assert!(!made(b"/lost+found/17", NodeKind::Directory));
+        assert!(!made(b"/lost+found", NodeKind::File { size: 0 }));
+        assert!(!made(b"/lost+found", NodeKind::Symlink));
+        // A name that merely begins the same way is a different directory.
+        assert!(!made(b"/lost+found-old", NodeKind::Directory));
+        assert!(!made(b"/etc/lost+found", NodeKind::Directory));
     }
 
     #[cfg(all(
@@ -779,11 +850,12 @@ mod tests {
     fn lost_and_found_is_the_volumes_own_where_the_format_makes_none() {
         use super::made_by_the_format;
         use crate::finding::Family;
+        let made = |family| made_by_the_format(b"/lost+found", NodeKind::Directory, family);
         #[cfg(feature = "fat")]
-        assert!(!made_by_the_format(b"/lost+found", Family::Fat));
+        assert!(!made(Family::Fat));
         #[cfg(feature = "exfat")]
-        assert!(!made_by_the_format(b"/lost+found/kept", Family::ExFat));
+        assert!(!made(Family::ExFat));
         #[cfg(feature = "btrfs")]
-        assert!(!made_by_the_format(b"/lost+found", Family::Btrfs));
+        assert!(!made(Family::Btrfs));
     }
 }

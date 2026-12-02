@@ -5,8 +5,8 @@
 //! is eager: it reads each member's body as owned bytes, so no seeking is required and
 //! the peak memory is the sum of the members' bodies rather than the archive's size.
 //! [`read_members_seeking`] instead records where each body lies and seeks past it,
-//! which needs a seekable source and leaves the peak memory independent of what the
-//! archive holds.
+//! which needs a seekable source and leaves the peak memory to the members' headers and
+//! records, whatever their files hold.
 //!
 //! A tar stream is a sequence of 512-byte blocks. Each member is one header block
 //! followed by its body padded up to a block boundary. Four header types carry no
@@ -128,9 +128,7 @@ pub(super) fn read_members_seeking<R: Read + Seek>(
             .checked_next_multiple_of(BLOCK as u64)
             .and_then(|padded| offset.checked_add(padded))
             .filter(|&next| next <= end)
-            .ok_or(ArchiveError::Malformed {
-                reason: "archive ends inside a member body",
-            })?;
+            .ok_or(ENDS_IN_A_BODY)?;
         r.seek(SeekFrom::Start(next))?;
         Ok(MemberBody::Range { offset, len: size })
     })
@@ -205,9 +203,9 @@ fn read_members_with<R: Read>(
             // A GNU volume label (`tar --label`) names the archive itself, not a
             // file in it, so it is passed over the way every extractor passes it
             // over. A label carries no body, but a producer that writes one is
-            // consumed anyway to keep the framing aligned.
+            // consumed anyway to keep the framing aligned, and none of it is kept.
             t if t.as_byte() == b'V' => {
-                read_body(&mut reader, stored)?;
+                pass_body(&mut reader, stored)?;
             }
             _ => {
                 let mut member = Member {
@@ -315,24 +313,36 @@ fn read_body<R: Read>(reader: &mut R, size: u64) -> Result<Vec<u8>, ArchiveError
     let mut data = Vec::new();
     reader.by_ref().take(size).read_to_end(&mut data)?;
     if data.len() as u64 != size {
-        return Err(ArchiveError::Malformed {
-            reason: "archive ends inside a member body",
-        });
+        return Err(ENDS_IN_A_BODY);
     }
-    let mut padding = (BLOCK - (data.len() % BLOCK)) % BLOCK;
-    let mut sink = [0u8; BLOCK];
-    while padding > 0 {
-        match reader.read(&mut sink[..padding])? {
-            0 => {
-                return Err(ArchiveError::Malformed {
-                    reason: "archive ends inside a member body",
-                });
-            }
-            n => padding -= n,
-        }
-    }
+    pass(reader, padding(size))?;
     Ok(data)
 }
+
+/// Consume a body of `size` bytes and its padding, keeping none of it.
+fn pass_body<R: Read>(reader: &mut R, size: u64) -> Result<(), ArchiveError> {
+    pass(reader, size)?;
+    pass(reader, padding(size))
+}
+
+/// The bytes between the end of a body of `size` bytes and the next block boundary.
+const fn padding(size: u64) -> u64 {
+    (BLOCK as u64 - size % BLOCK as u64) % BLOCK as u64
+}
+
+/// Consume exactly `bytes` of the stream.
+fn pass<R: Read>(reader: &mut R, bytes: u64) -> Result<(), ArchiveError> {
+    let passed = std::io::copy(&mut reader.by_ref().take(bytes), &mut std::io::sink())?;
+    if passed != bytes {
+        return Err(ENDS_IN_A_BODY);
+    }
+    Ok(())
+}
+
+/// What a stream that ends inside a member's body or its padding is.
+const ENDS_IN_A_BODY: ArchiveError = ArchiveError::Malformed {
+    reason: "archive ends inside a member body",
+};
 
 /// Check a header block's checksum: the unsigned sum of every byte, with the
 /// checksum field itself counted as eight spaces.
@@ -392,9 +402,9 @@ fn parse_records(body: &[u8]) -> Result<Vec<PaxRecord>, ArchiveError> {
             .filter(|&l| l <= rest.len())
             .ok_or_else(malformed)?;
         // The record must hold its own length prefix, the space, a `KEY=VALUE` of at
-        // least three bytes and the newline. The lower bound also guarantees the
-        // walk advances.
-        if len < space + 5 {
+        // least two bytes, since a value may be empty, and the newline. The lower bound
+        // also guarantees the walk advances.
+        if len < space + 4 {
             return Err(malformed());
         }
         let record = &rest[..len];
@@ -455,6 +465,61 @@ mod tests {
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].key, key);
         assert_eq!(records[0].value, value);
+    }
+
+    #[test]
+    fn a_record_may_hold_a_key_of_one_byte_and_no_value() {
+        // The shortest record there is. The format gives an empty value a meaning of its own,
+        // that the field it names is deleted, so a producer may write one under any key.
+        let records = parse_records(b"5 a=\n6 b=x\n5 c=\n").unwrap();
+        let pairs: Vec<_> = records.iter().map(|r| (&r.key[..], &r.value[..])).collect();
+        assert_eq!(
+            pairs,
+            [
+                (&b"a"[..], &b""[..]),
+                (&b"b"[..], &b"x"[..]),
+                (&b"c"[..], &b""[..])
+            ]
+        );
+        for short in [&b"4 =\n"[..], b"4 a\n", b"3 =\n", b"2 \n", b"1 ", b"0 a=\n"] {
+            assert!(parse_records(short).is_err(), "{short:?}");
+        }
+    }
+
+    #[test]
+    fn a_volume_label_with_a_body_is_framed_past_it() {
+        // A label is passed over whole, body and padding, in both modes; one whose body the
+        // archive does not hold is where the archive ends.
+        for (declared, held) in [(0, 0), (1, 512), (512, 512), (700, 1024), (513, 512)] {
+            let mut label = Header::new_gnu();
+            label.set_entry_type(EntryType::new(b'V'));
+            label.set_mode(0o644);
+            label.set_size(declared);
+            label.set_path("backup").unwrap();
+            label.set_cksum();
+            let mut archive = label.as_bytes().to_vec();
+            archive.resize(512 + held, 0xab);
+            let whole = held as u64 >= declared.next_multiple_of(512);
+            if whole {
+                let mut file = Header::new_gnu();
+                file.set_entry_type(EntryType::Regular);
+                file.set_size(0);
+                file.set_path("f").unwrap();
+                file.set_cksum();
+                archive.extend_from_slice(file.as_bytes());
+            }
+            let eager = read_members(&archive[..]);
+            let seeking = read_members_seeking(std::io::Cursor::new(&archive));
+            for members in [eager, seeking] {
+                if whole {
+                    let members = members.unwrap();
+                    assert_eq!(members.len(), 1, "a label of {declared} bytes");
+                    assert_eq!(members[0].path, b"f");
+                } else {
+                    assert!(matches!(members, Err(ArchiveError::Malformed { .. })));
+                }
+            }
+        }
     }
 
     #[test]

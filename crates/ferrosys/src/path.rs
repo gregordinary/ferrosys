@@ -52,6 +52,34 @@ pub(crate) fn canonical_parts(path: &[u8]) -> Vec<&[u8]> {
         .collect()
 }
 
+/// The components of `path` as a resolution takes them, in order: [`canonical_parts`], with the
+/// `.` elements kept and one more after a path that ends in a separator.
+///
+/// A `.` names the directory reached so far, so what it adds is that there is one: `f/.` names
+/// nothing where `f` is a file. A trailing separator says the same of the component before it,
+/// and is documented as resolving as though a `.` followed it (POSIX, XBD 4.16 "Pathname
+/// Resolution"). A source's keys are told apart by neither, which is why this is a second
+/// answer beside the first rather than the first with more in it.
+///
+/// Compiled where a family is: with none there is nothing to resolve in.
+#[cfg(any(
+    feature = "ext",
+    feature = "fat",
+    feature = "exfat",
+    feature = "btrfs",
+    feature = "apfs"
+))]
+pub(crate) fn lookup_parts(path: &[u8]) -> Vec<&[u8]> {
+    let mut parts: Vec<&[u8]> = path
+        .split(|&b| b == b'/')
+        .filter(|part| !part.is_empty())
+        .collect();
+    if path.ends_with(b"/") && !parts.is_empty() {
+        parts.push(b".");
+    }
+    parts
+}
+
 /// The canonical key for `path`: its meaningful components joined by single separators, with
 /// no leading or trailing one.
 ///

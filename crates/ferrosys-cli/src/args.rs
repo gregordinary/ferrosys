@@ -19,6 +19,7 @@ use ferrosys::apfs::{
     BlockSize as ApfsBlockSize, ProgramName, ReleaseProfile, RootSnapshot, VolumeGroup,
     VolumeRequest as ApfsVolumeRequest,
 };
+use ferrosys::btrfs::ondisk::ChecksumType as BtrfsChecksum;
 use ferrosys::btrfs::{
     DEFAULT_COMPAT_RO, DEFAULT_INCOMPAT, Profile as BtrfsProfile, SubvolumeRequest,
     VolumeLabel as BtrfsVolumeLabel,
@@ -147,8 +148,8 @@ pub enum Contents {
 pub enum Size {
     /// The byte count `--size` named.
     Bytes(u64),
-    /// `--size auto`: the smallest filesystem that holds the contents with the room
-    /// `--slack` asks for left free.
+    /// `--size auto`: a filesystem sized to hold the contents with the room `--slack` asks for
+    /// left free.
     Fit(Slack),
 }
 
@@ -321,6 +322,8 @@ pub struct BtrfsTarget {
     pub sector_size: Option<u32>,
     /// The size of a tree block, or `None` for the planner's default.
     pub node_size: Option<u32>,
+    /// The algorithm every checksum of the filesystem is in.
+    pub checksum: BtrfsChecksum,
     /// How metadata and system block groups are replicated.
     pub metadata_profile: BtrfsProfile,
     /// How data block groups are replicated.
@@ -985,6 +988,7 @@ fn format(args: &mut Args, source_date_epoch: Option<OsString>) -> Result<Comman
     let mut subvolume_uuid = [0u8; 16];
     let mut sector_size: Option<u32> = None;
     let mut node_size: Option<u32> = None;
+    let mut checksum = ferrosys::btrfs::DEFAULT_CHECKSUM;
     let mut metadata_profile = ferrosys::btrfs::DEFAULT_METADATA_PROFILE;
     let mut data_profile = ferrosys::btrfs::DEFAULT_DATA_PROFILE;
     let mut subvolumes: Vec<SubvolumeRequest> = Vec::new();
@@ -1135,6 +1139,11 @@ fn format(args: &mut Args, source_date_epoch: Option<OsString>) -> Result<Comman
                     "node-size" => {
                         family_only.push(("--node-size", BTRFS));
                         node_size = parse::btrfs_block_size(&args.value(&flag, attached)?)
+                            .map_err(value_err(&flag))?;
+                    }
+                    "checksum" => {
+                        family_only.push(("--checksum", BTRFS));
+                        checksum = parse::btrfs_checksum(&args.value(&flag, attached)?)
                             .map_err(value_err(&flag))?;
                     }
                     "metadata-profile" => {
@@ -1599,8 +1608,8 @@ fn format(args: &mut Args, source_date_epoch: Option<OsString>) -> Result<Comman
                 {
                     return Err(UsageError::SubvolumeUuidRepeated {
                         uuid: crate::render::uuid(&request.uuid),
-                        first: String::from_utf8_lossy(&other.path).into_owned(),
-                        second: String::from_utf8_lossy(&request.path).into_owned(),
+                        first: crate::render::printable(&other.path),
+                        second: crate::render::printable(&request.path),
                     });
                 }
             }
@@ -1628,6 +1637,7 @@ fn format(args: &mut Args, source_date_epoch: Option<OsString>) -> Result<Comman
                 label,
                 sector_size,
                 node_size,
+                checksum,
                 metadata_profile,
                 data_profile,
                 features,

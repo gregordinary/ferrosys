@@ -89,17 +89,23 @@ pub fn decompress_lzfse(input: &[u8], out: &mut [u8]) -> Result<usize, Error> {
     lzfse::decompress(input, out)
 }
 
-/// Write the `count` bytes from `distance` back at `at` of `out`, a byte at a time: a copy may
-/// reach into the run it is producing, so a distance of one and a count of ten is ten copies of
-/// one byte, and a block move would read bytes not yet written. `false`, copying nothing, where
-/// the distance is zero or reaches before the output's start. The caller holds `at + count` to
-/// the output's length.
+/// Write the `count` bytes from `distance` back at `at` of `out`, as a byte at a time would: a
+/// copy may reach into the run it is producing, so a distance of one and a count of ten is ten
+/// copies of one byte. `false`, copying nothing, where the distance is zero or reaches before
+/// the output's start. The caller holds `at + count` to the output's length.
 fn copy_back(out: &mut [u8], at: usize, distance: usize, count: usize) -> bool {
     if distance == 0 || distance > at {
         return false;
     }
-    for i in at..at + count {
-        out[i] = out[i - distance];
+    let from = at - distance;
+    let mut done = 0;
+    // What is written repeats every `distance` bytes, so each move may take all of it that is
+    // there already, from the same place: twice as much each time, and never a byte of the run
+    // it is writing.
+    while done < count {
+        let run = (distance + done).min(count - done);
+        out.copy_within(from..from + run, at + done);
+        done += run;
     }
     true
 }
@@ -146,5 +152,33 @@ fn sweep_changes_of(
     }
     for len in 0..stream.len() {
         held(&stream[..len], &|| format!("the first {len} bytes"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_copy_back_is_the_copy_a_byte_at_a_time_makes() {
+        for at in 0..12usize {
+            for distance in 0..=13 {
+                for count in 0..40 {
+                    let before: Vec<u8> = (0..60u8)
+                        .map(|i| if usize::from(i) < at { i } else { 0xee })
+                        .collect();
+                    let mut out = before.clone();
+                    let held = copy_back(&mut out, at, distance, count);
+                    assert_eq!(held, distance != 0 && distance <= at);
+                    let mut want = before;
+                    if held {
+                        for i in at..at + count {
+                            want[i] = want[i - distance];
+                        }
+                    }
+                    assert_eq!(out, want, "{count} from {distance} back at {at}");
+                }
+            }
+        }
     }
 }

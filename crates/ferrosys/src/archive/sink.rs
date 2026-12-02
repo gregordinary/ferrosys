@@ -10,7 +10,10 @@
 //! Ownership, mode bits, symlinks, hard links, device and FIFO nodes come out in the header;
 //! the times (to the nanosecond, and negative where the file predates the epoch), the paths,
 //! the ids, the extended attributes, and the POSIX ACLs come out in PAX records, because the
-//! header cannot hold them. A socket has no tar entry type at all, so a filesystem holding
+//! header cannot hold them. A POSIX ACL is written twice: as the binary
+//! `SCHILY.xattr.system.posix_acl_*` record a `getxattr` value makes, and as the
+//! `SCHILY.acl.access` or `SCHILY.acl.default` text record, which names every user and group
+//! by its numeric id, for a reader that applies only the text. A socket has no tar entry type at all, so a filesystem holding
 //! one is a typed error rather than an archive quietly missing a file. A device number is
 //! written into the header exactly — eight octal digits filling the field where seven do not
 //! hold it — and one past what eight digits hold is a typed error too.
@@ -23,6 +26,12 @@
 //! delimited by the count and not by the newline that ends the record. A filesystem holding a
 //! name with a newline in it therefore round-trips: the length says where the value stops.
 //!
+//! A `path` or `linkpath` record is UTF-8 unless the member says otherwise, so a member whose
+//! name or link target is not UTF-8 opens its records with `hdrcharset=BINARY`, the standard's
+//! name for a value that is bytes in no encoding. A reader that converts names takes the bytes
+//! as they are. GNU tar 1.35, which converts none, names the record on its standard error as
+//! one it does not know and extracts the member (observed).
+//!
 //! # Any family, and what that costs a value
 //!
 //! The source is any [`FsTree`], so the same sink drains whatever `open` hands back. A
@@ -34,10 +43,10 @@
 //! # What comes out is what goes back in
 //!
 //! The archive opens with a `./` member describing the root directory, which is how the
-//! root's own metadata survives a round trip. It omits an ext filesystem's `/lost+found`,
-//! which every ext filesystem makes for itself and which the ext formatter refuses to be told
-//! to make; on every other family a directory of that name is the volume's own and is written
-//! like any other.
+//! root's own metadata survives a round trip. It omits an ext filesystem's `/lost+found` where
+//! that is an empty directory, since every ext filesystem makes one for itself. One that holds
+//! anything is written with what it holds, and so is a directory of that name on any other
+//! family.
 //!
 //! # Memory
 //!
@@ -51,12 +60,14 @@ use std::io::{Read, Write};
 
 use tar::{Builder, EntryType, Header};
 
+use crate::acl::Acl;
 use crate::archive::ArchiveError;
 use crate::fidelity::{Direction, FidelityReport, Property, Synthesis};
+use crate::source::Metadata;
 use crate::time::Timestamp;
 use crate::tree::{
     Attributes, BODY_WINDOW, FsTree, NodeKind, TreeEntry, TreeError, flags_not_carried,
-    made_by_the_format,
+    walk_contents,
 };
 
 /// Writes a filesystem's contents out as a tar archive with PAX extensions.
@@ -108,8 +119,8 @@ impl<W: Write> ArchiveSink<W> {
     /// Write the filesystem's whole tree, then finish the archive.
     ///
     /// The archive's first member is `./`, the root directory, so the root's own metadata
-    /// and attributes survive; an ext filesystem's `/lost+found` and everything under it is
-    /// omitted, since the format makes it for itself. Every other
+    /// and attributes survive; an ext filesystem's `/lost+found` is omitted where it is an
+    /// empty directory, since the format makes it for itself. Every other
     /// name the filesystem holds appears exactly once, with the second and later names for
     /// one node written as hard links to the first.
     ///
@@ -138,10 +149,7 @@ impl<W: Write> ArchiveSink<W> {
         // own error vocabulary, so a member that cannot be written and a directory that
         // cannot be read both stop it as themselves. The root arrives first, under the empty
         // path, which is what becomes the `./` member.
-        tree.walk_tree(|tree, entry| {
-            if made_by_the_format(&entry.path, tree.family()) {
-                return Ok(());
-            }
+        walk_contents(tree, |tree, entry| {
             let member = Member::of(tree, entry, &mut named, &synthesis, &mut fidelity)?;
             self.append(tree, &member)
         })?;
@@ -185,19 +193,50 @@ impl<W: Write> ArchiveSink<W> {
         // can go into both: the record is authoritative, and every reader that honours it —
         // GNU tar, bsdtar, and this crate's own archive source among them — reads the exact
         // value whatever the header says.
-        let mut records: Vec<(String, Vec<u8>)> = vec![
+        let mut records: Vec<(String, Vec<u8>)> = Vec::new();
+        // First, since it says how the values after it are read.
+        if [Some(&name), target]
+            .into_iter()
+            .flatten()
+            .any(|value| std::str::from_utf8(value).is_err())
+        {
+            records.push(("hdrcharset".to_string(), b"BINARY".to_vec()));
+        }
+        records.extend([
             ("path".to_string(), name.clone()),
             ("atime".to_string(), pax_time(meta.atime).into()),
             ("ctime".to_string(), pax_time(meta.ctime).into()),
             ("mtime".to_string(), pax_time(meta.mtime).into()),
             ("uid".to_string(), meta.uid.to_string().into()),
             ("gid".to_string(), meta.gid.to_string().into()),
-        ];
+        ]);
         if let Some(target) = target {
             records.push(("linkpath".to_string(), target.clone()));
         }
+        // A regular file's bytes are streamed out of the filesystem rather than held: the
+        // reader fills the archive from the blocks as it goes. Everything else has no body
+        // at all — a hard link's contents belong to the node the first name wrote.
+        //
+        // The size declared is the length the body will actually run to, which is what the
+        // walk reported rather than what any size field claims. A header promising more than
+        // the body carries is an archive a reader that trusts it mis-frames.
+        let size = match m.kind {
+            NodeKind::File { size } if m.hardlink.is_none() => size,
+            _ => 0,
+        };
+        // What an archive *writes* is driven entirely by a length the filesystem declares,
+        // and a hole reads back as zeros — so an inode claiming terabytes and mapping
+        // nothing costs terabytes of members, from an image of a few kilobytes. The cap a
+        // caller set on what a read will return governs that too, checked before a byte of
+        // the member is written and against the same declared length a whole-file read would
+        // have refused.
+        tree.check_file_size(&m.path, size)?;
+        records.extend(size_record(size));
         for xattr in &m.attrs.xattrs {
             records.push((pax_xattr_key(&m.path, &xattr.name)?, xattr.value.clone()));
+            if let Some(record) = acl_text_record(&m.path, xattr)? {
+                records.push(record);
+            }
         }
         let borrowed: Vec<(&str, &[u8])> = records
             .iter()
@@ -210,12 +249,7 @@ impl<W: Write> ArchiveSink<W> {
         let mut header = Header::new_ustar();
         header.set_entry_type(entry_type);
         header.set_mode(u32::from(meta.mode & 0o7777));
-        header.set_uid(u64::from(meta.uid));
-        header.set_gid(u64::from(meta.gid));
-        // The header's time is unsigned whole seconds, so a file older than the epoch or one
-        // carrying a sub-second time cannot be written there. The PAX record above holds the
-        // real value; this is the approximation a reader that ignores it would see.
-        header.set_mtime(u64::try_from(meta.mtime.secs).unwrap_or(0));
+        set_numbers(&mut header, meta, size);
         if let NodeKind::CharDevice { major, minor } | NodeKind::BlockDevice { major, minor } =
             m.kind
             && let Some(ustar) = header.as_ustar_mut()
@@ -239,24 +273,6 @@ impl<W: Write> ArchiveSink<W> {
             let _ = header.set_link_name(text);
         }
 
-        // A regular file's bytes are streamed out of the filesystem rather than held: the
-        // reader fills the archive from the blocks as it goes. Everything else has no body
-        // at all — a hard link's contents belong to the node the first name wrote.
-        //
-        // The size declared is the length the body will actually run to, which is what the
-        // walk reported rather than what any size field claims. A header promising more than
-        // the body carries is an archive a reader that trusts it mis-frames.
-        let size = match m.kind {
-            NodeKind::File { size } if m.hardlink.is_none() => size,
-            _ => 0,
-        };
-        // What an archive *writes* is driven entirely by a length the filesystem declares,
-        // and a hole reads back as zeros — so an inode claiming terabytes and mapping
-        // nothing costs terabytes of members, from an image of a few kilobytes. The cap a
-        // caller set on what a read will return governs that too, checked before a byte is
-        // written and against the same declared length a whole-file read would have refused.
-        tree.check_file_size(&m.path, size)?;
-        header.set_size(size);
         header.set_cksum();
         if size == 0 {
             return self
@@ -468,6 +484,41 @@ fn device_field(field: &mut [u8; 8], value: u32) -> bool {
     true
 }
 
+/// The largest number a `ustar` header's owner and group fields hold: seven octal digits and
+/// the byte that ends them.
+const MAX_OCTAL_ID: u64 = 0o777_7777;
+
+/// The largest its size and modification time fields hold: eleven digits.
+const MAX_OCTAL_LONG: u64 = 0o777_7777_7777;
+
+/// The PAX record a body of `size` bytes needs: its length, where the header has no room for
+/// it. The record is what a reader frames the archive by.
+fn size_record(size: u64) -> Option<(String, Vec<u8>)> {
+    (size > MAX_OCTAL_LONG).then(|| ("size".to_string(), size.to_string().into()))
+}
+
+/// Write a member's numbers into its header, each as the octal digits a `ustar` field holds.
+///
+/// Every number the field has no room for is in a PAX record as well, and the record is
+/// authoritative, so what the field holds is for a reader that ignores it:
+///
+/// - an owner or a group past the field is the largest the field holds, which is nobody's on
+///   most systems and root's on none;
+/// - a time past it is the latest the field holds, and one before the epoch, or the part of one
+///   below a second, is the epoch and the second;
+/// - a size past it is zero, which is what GNU tar writes beside the same record (observed),
+///   and which such a reader stops at rather than reading past.
+fn set_numbers(header: &mut Header, meta: &Metadata, size: u64) {
+    header.set_uid(u64::from(meta.uid).min(MAX_OCTAL_ID));
+    header.set_gid(u64::from(meta.gid).min(MAX_OCTAL_ID));
+    header.set_mtime(
+        u64::try_from(meta.mtime.secs)
+            .unwrap_or(0)
+            .min(MAX_OCTAL_LONG),
+    );
+    header.set_size(if size > MAX_OCTAL_LONG { 0 } else { size });
+}
+
 /// The name a path takes inside an archive: `/etc/hostname` becomes `./etc/hostname`, and
 /// the root becomes `./`.
 ///
@@ -522,6 +573,32 @@ fn pax_time(t: Timestamp) -> String {
     format!("{}.{:09}", t.secs, t.nanos)
 }
 
+/// The text record that states a POSIX ACL attribute's list a second time, for a reader that
+/// applies only the text form, or `None` for any other attribute and for a value that
+/// states no list.
+///
+/// GNU tar applies a `SCHILY.acl.access` or `SCHILY.acl.default` record on extraction and
+/// not the binary `SCHILY.xattr.system.posix_acl_*` one (observed, GNU tar 1.35), so an
+/// archive carrying only the binary form extracts there without its lists. Both are
+/// written, and the archive source reads the binary one where both are present.
+fn acl_text_record(
+    path: &[u8],
+    xattr: &crate::xattr::Xattr,
+) -> Result<Option<(String, Vec<u8>)>, ArchiveError> {
+    let key = if xattr.name == Acl::ACCESS_NAME {
+        "SCHILY.acl.access"
+    } else if xattr.name == Acl::DEFAULT_NAME {
+        "SCHILY.acl.default"
+    } else {
+        return Ok(None);
+    };
+    let acl = Acl::decode(&xattr.value).map_err(|source| ArchiveError::Acl {
+        path: path.to_vec(),
+        source,
+    })?;
+    Ok(acl.map(|acl| (key.to_string(), super::acl_text::write(&acl))))
+}
+
 /// The PAX keyword for an extended attribute, `SCHILY.xattr.<name>`.
 ///
 /// A PAX record's keyword is text and cannot hold an `=` (its key/value delimiter) or a
@@ -545,6 +622,51 @@ fn pax_xattr_key(path: &[u8], name: &[u8]) -> Result<String, ArchiveError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_number_a_header_has_no_octal_for_is_bounded_there_and_whole_in_its_record() {
+        // Every field, at the largest value it holds, one past it, and far past it: digits
+        // and the byte that ends them, whatever the value, and the value itself up to the
+        // largest.
+        let field = |bytes: &[u8]| {
+            let (end, digits) = bytes.split_last().expect("a field");
+            assert_eq!(*end, 0, "{bytes:?}");
+            assert!(
+                digits.iter().all(|d| (b'0'..=b'7').contains(d)),
+                "{bytes:?}"
+            );
+            u64::from_str_radix(std::str::from_utf8(digits).expect("digits"), 8).expect("octal")
+        };
+        for id in [0, 1000, 2_097_151, 2_097_152, 3_000_000, u32::MAX] {
+            for secs in [
+                0,
+                1 << 32,
+                8_589_934_591,
+                8_589_934_592,
+                i64::MAX,
+                -1,
+                i64::MIN,
+            ] {
+                for size in [0, 5, 8_589_934_591, 8_589_934_592, u64::MAX] {
+                    let meta = Metadata::new(0o644, Timestamp::from_secs(secs)).owned_by(id, id);
+                    let mut header = Header::new_ustar();
+                    set_numbers(&mut header, &meta, size);
+                    let old = header.as_old();
+                    let want_id = u64::from(id).min(2_097_151);
+                    assert_eq!(field(&old.uid), want_id);
+                    assert_eq!(field(&old.gid), want_id);
+                    assert_eq!(
+                        field(&old.mtime),
+                        u64::try_from(secs).unwrap_or(0).min(8_589_934_591)
+                    );
+                    let held = size <= 8_589_934_591;
+                    assert_eq!(field(&old.size), if held { size } else { 0 });
+                    let record = (!held).then(|| ("size".into(), size.to_string().into_bytes()));
+                    assert_eq!(size_record(size), record);
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_member_is_named_relative_to_the_archive_root() {

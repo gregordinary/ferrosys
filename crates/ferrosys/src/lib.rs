@@ -238,6 +238,12 @@ mod bytes;
 #[cfg(any(feature = "ext", feature = "btrfs", feature = "apfs"))]
 mod cache;
 
+// Which clusters a read has been to. FAT and exFAT number a volume's storage the same way and
+// both follow chains an image supplies, so one set answers for both; what a repeat means, and
+// what it is reported as, stays with the family.
+#[cfg(any(feature = "fat", feature = "exfat"))]
+mod cluster_set;
+
 // The byte boundary, in both directions. Deciding what a byte is, and finding the structure
 // that holds it, belong to the family; seeking to an offset and moving exactly that many
 // bytes is the same operation for every one of them, and so is the checked arithmetic that
@@ -389,7 +395,9 @@ pub use fidelity::{AcceptedLoss, Direction, FidelityRecord, FidelityReport, Prop
 // The extraction surface: the four operations a sink needs of any family's reader, and the
 // one behavioural trait the families share.
 mod tree;
-pub use tree::{Attributes, Bound, Child, FsTree, NodeKind, TreeEntry, TreeError, Usage};
+pub use tree::{
+    Attributes, Bound, Child, CompressedForm, FsTree, NodeKind, TreeEntry, TreeError, Usage,
+};
 
 // A tree this crate reads, handed back to the write side as a source.
 mod image_source;
@@ -429,7 +437,7 @@ pub use acl::{Acl, AclEntry, AclError, AclQualifier};
 #[cfg(feature = "tar")]
 mod archive;
 #[cfg(feature = "tar")]
-pub use archive::{ArchiveError, ArchiveSink, ArchiveSource};
+pub use archive::{AccountNames, ArchiveError, ArchiveSink, ArchiveSource};
 #[cfg(all(feature = "dir", any(target_os = "linux", target_os = "android")))]
 mod host;
 #[cfg(all(feature = "dir", any(target_os = "linux", target_os = "android")))]

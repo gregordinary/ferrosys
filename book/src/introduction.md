@@ -107,7 +107,8 @@ filesystem recorded for them, which is a check no other family here can make.
 Writing puts a source tree into a complete btrfs:
 
 - Ten trees, and one more per subvolume
-- Every block checksummed, and a crc32c beside every sector of file data
+- Every block checksummed, and a checksum beside every sector of file data, in any of the
+  four algorithms the format defines
 - Every allocated block recorded in the extent tree with the tree that owns it
 - Every superblock copy the device has room for
 
