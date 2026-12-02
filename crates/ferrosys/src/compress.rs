@@ -401,15 +401,7 @@ mod reference;
 /// Arbitrary bytes seldom get past a format's first length field, so a sweep of them reaches
 /// the header and little after it. A stream the decoder reads whole, changed one byte at a
 /// time, reaches every field after the header: a table, a count, a distance, the last block.
-#[cfg(all(
-    test,
-    any(
-        feature = "lzo",
-        feature = "zlib",
-        feature = "zstd",
-        feature = "lzbitmap"
-    )
-))]
+#[cfg(all(test, any(feature = "zlib", feature = "lzbitmap")))]
 pub(crate) fn sweep_changes_of<E>(
     stream: &[u8],
     room: usize,

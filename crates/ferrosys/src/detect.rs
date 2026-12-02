@@ -501,6 +501,8 @@ mod every_family {
     ///
     /// Each is built only where its family is compiled in, which is what lets the cases below
     /// run unchanged in a build carrying one family, two, or all of them.
+    // A build carrying one family pushes once, which reads as a literal to the lint.
+    #[allow(clippy::vec_init_then_push)]
     fn images() -> Vec<(Filesystem, Vec<u8>)> {
         let mut out = Vec::new();
         #[cfg(feature = "ext")]

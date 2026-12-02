@@ -42,7 +42,9 @@ jobs:
       # the one configuration in which nothing a consumer can turn off is off. A reference
       # that names a gated item from code gated differently passes all three and fails for
       # the consumer who selected the narrower build. This lints the configurations where
-      # something is missing, including the default one `cargo add ferrosys` gives.
+      # something is missing, including the default one `cargo add ferrosys` gives, and
+      # lints the library's tests in each, so a test file names a family only behind that
+      # family's gate.
       - name: Library lints clean in every configuration it offers
         run: ci/lint-features.sh
 

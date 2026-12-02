@@ -49,6 +49,9 @@
 //! Every gate here declares the tools it needs and reports a loud skip when one is
 //! absent, except where `FERROSYS_REQUIRE_HOST_TOOLS` is set, which is how CI refuses to
 //! pass by not consulting an oracle.
+// The offset tables below are read in full only by the gates that hold this crate's own
+// reading against them, and those are compiled where the family is.
+#![cfg_attr(not(feature = "btrfs"), allow(dead_code))]
 
 mod util;
 
@@ -599,6 +602,7 @@ fn the_baseline_reports_the_features_and_profiles_it_wrote() {
 /// this suite's `-O` names are behind build switches `ci/build-btrfs-progs.sh` deliberately
 /// does not take, and one needs a geometry this gate does not lay out; a run that reached
 /// none of the names would otherwise be a run that checked nothing and said `ok`.
+#[cfg(feature = "btrfs")]
 #[test]
 fn every_feature_word_this_crate_reads_selects_the_bit_the_baseline_selects() {
     // The vocabulary is what is under test, so it is named; the bits it is held against are
@@ -740,6 +744,7 @@ fn every_feature_word_this_crate_reads_selects_the_bit_the_baseline_selects() {
 /// apart from one that follows the page size, and an aarch64 kernel is built at 4, 16, or 64
 /// KiB pages. Every gate below names the sector size explicitly for that reason, and this is
 /// the one that says why.
+#[cfg(feature = "btrfs")]
 #[test]
 fn the_baselines_default_geometry_is_the_one_its_documentation_gives() {
     if !suite_ready() {

@@ -50,6 +50,7 @@
 //! Every gate here declares the tool it needs and reports a loud skip when it is absent,
 //! except where `FERROSYS_REQUIRE_HOST_TOOLS` is set, which is how CI refuses to pass by
 //! not consulting an oracle.
+#![cfg(feature = "exfat")]
 
 mod util;
 

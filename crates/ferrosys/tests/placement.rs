@@ -183,6 +183,7 @@ fn a_btrfs_file_longer_than_a_window_is_placed_whole_from_a_range() {
 }
 
 /// The tree every refusal below is given: one file declared by its length alone.
+#[cfg(any(feature = "ext", feature = "fat", feature = "btrfs"))]
 fn declared() -> TreeBuilder {
     let meta = Metadata::new(0o644, Timestamp::from_secs(TIME));
     TreeBuilder::new().file(

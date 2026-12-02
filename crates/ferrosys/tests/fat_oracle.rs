@@ -3287,6 +3287,7 @@ mod foreign {
 /// search itself stops being absorbed by slack that happened to be there. On FAT32 the
 /// checker also cross-checks the information sector's free count against the table it walks,
 /// which is a foreign reading of the exact quantity `Slack` is measured in.
+#[cfg(feature = "fat")]
 mod fitted {
     use super::{available, fsck_fat_clean};
     use ferrosys::fat::{

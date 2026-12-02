@@ -9,6 +9,7 @@
 //! The domain: the six tag layouts — journal checksums v3, v2, or none, each with and without
 //! 64-bit block numbers — on an `mke2fs` filesystem; the default layout on one this crate
 //! wrote; and, across them, every scenario in [`SCENARIOS`].
+#![cfg(feature = "ext")]
 
 mod util;
 

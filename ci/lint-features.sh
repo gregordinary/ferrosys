@@ -13,6 +13,11 @@
 #   ci/lint-features.sh          clippy and rustdoc over the whole matrix
 #   ci/lint-features.sh --list   print the configurations without building
 #
+# The library's tests are linted with it. A test file that names one family's items builds
+# only where that family is, so a test missing its gate is a `cargo test` that fails to
+# compile for the consumer who selected the narrower build, and every run that names
+# `--lib` or every feature passes over it.
+#
 # `--all-features` is deliberately not a row: the workspace clippy and rustdoc gates
 # already build it, and with `--all-targets` and every crate, which is more than this
 # does. This covers what those two cannot reach.
@@ -61,7 +66,7 @@ for row in "${CONFIGS[@]}"; do
     log="$(mktemp)"
     # Word splitting is what turns the flag string into separate arguments.
     # shellcheck disable=SC2086
-    if cargo clippy -p ferrosys --lib $flags -- -D warnings >"$log" 2>&1 &&
+    if cargo clippy -p ferrosys --lib --tests $flags -- -D warnings >"$log" 2>&1 &&
         # `--document-private-items` because most of the crate is private and a broken
         # link in a private item renders nowhere, so a run without it sees none of them.
         # shellcheck disable=SC2086
@@ -79,9 +84,9 @@ done
 if [ "$status" != 0 ]; then
     cat >&2 <<'EOF'
 
-The library does not lint clean in every configuration it offers. An item that resolves
-under --all-features and not here is one a consumer selecting that configuration cannot
-build against.
+The library and its tests do not lint clean in every configuration the library offers. An
+item that resolves under --all-features and not here is one a consumer selecting that
+configuration cannot build against.
 EOF
 fi
 exit "$status"

@@ -1525,6 +1525,7 @@ fn the_compacted_generator_mostly_produces_filesystems_that_fit() {
 // asserts nothing.
 
 /// One FAT sizing case: the geometry knobs and the tree to fit into it.
+#[cfg(feature = "fat")]
 #[derive(Clone, Debug)]
 struct FatFitSpec {
     bytes_per_sector: u32,
@@ -1536,6 +1537,7 @@ struct FatFitSpec {
     slack: Slack,
 }
 
+#[cfg(feature = "fat")]
 impl FatFitSpec {
     fn options(&self) -> ferrosys::fat::FormatOptions {
         use ferrosys::fat::{ClusterSize, FormatOptions, PlanRequest, Timestamp};
@@ -1566,6 +1568,7 @@ impl FatFitSpec {
     }
 }
 
+#[cfg(feature = "fat")]
 fn fat_fit_spec() -> impl Strategy<Value = FatFitSpec> {
     use ferrosys::fat::{FatType, FatTypeRequest};
     (
@@ -1599,6 +1602,7 @@ fn fat_fit_spec() -> impl Strategy<Value = FatFitSpec> {
 /// Whether a refusal is the search reporting that this family accepts no such volume, as
 /// against a defect. A pinned cluster with a pinned type is a narrow domain, and a tree may
 /// genuinely have no volume in it.
+#[cfg(feature = "fat")]
 fn fat_refusal_is_a_capacity_answer(e: &ferrosys::fat::FormatError) -> bool {
     use ferrosys::fat::{FormatError, GeometryError};
     matches!(
@@ -1617,6 +1621,7 @@ fn fat_refusal_is_a_capacity_answer(e: &ferrosys::fat::FormatError) -> bool {
     )
 }
 
+#[cfg(feature = "fat")]
 proptest! {
     #![proptest_config(config(24))]
 
@@ -1680,6 +1685,7 @@ proptest! {
 /// from both ends and a pinned cluster size narrows every band, so this generator refuses far
 /// more often than ext's — and the property returns early on every refusal. Without this,
 /// a change that made most of the space unreachable would make the tier vacuous and green.
+#[cfg(feature = "fat")]
 #[test]
 fn the_fat_generator_mostly_produces_volumes_that_fit() {
     use ferrosys::fat::FormatPlan;
