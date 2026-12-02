@@ -17,7 +17,7 @@
 //!
 //! This module is pure apart from reading the one sector it classifies.
 
-use std::io::{ErrorKind, Read, Seek, SeekFrom};
+use std::io::{ErrorKind, Read, Seek};
 
 use crate::detect::{DetectError, DetectOptions, Filesystem};
 use crate::fat::geometry::{FatType, layout_from_boot};
@@ -26,18 +26,14 @@ use crate::io::read_exact_at;
 
 /// Whether the FAT family claims the image, and as what.
 ///
-/// `Ok(None)` is "not ours". An I/O failure is the source's rather than the image's and
-/// stops detection rather than moving on, since every later probe would fail the same way —
-/// but a source too short to hold a boot sector is an answer about the image, so it is
-/// "not ours" rather than a failure.
+/// `Ok(None)` is "not ours". An I/O failure is the source's rather than the image's and stops
+/// detection rather than moving on, since every later probe would fail the same way — but a
+/// source too short to hold a boot sector is an answer about the image, so it is "not ours"
+/// rather than a failure.
 pub(crate) fn claim<R: Read + Seek>(
     mut src: R,
     options: &DetectOptions,
 ) -> Result<Option<Filesystem>, DetectError> {
-    let end = src.seek(SeekFrom::End(0))?;
-    let Some(available) = end.checked_sub(options.base) else {
-        return Ok(None);
-    };
     let sector = match read_exact_at(&mut src, options.base, BootSector::SIZE) {
         Ok(sector) => sector,
         // A source too short to hold a boot sector is an answer about the image rather than
@@ -46,24 +42,20 @@ pub(crate) fn claim<R: Read + Seek>(
         Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    Ok(classify(&sector, available).map(Filesystem::Fat))
+    Ok(classify(&sector).map(Filesystem::Fat))
 }
 
 /// The type a boot sector classifies to, or `None` where the sector is not a FAT volume's.
 ///
 /// The evidence is [`layout_from_boot`], which is the crate's single definition of "these
-/// bytes are a FAT volume" and is what the reader opens through as well. Detection needs
-/// only the type it arrived at and discards the rest; that the two go through one function
-/// is what makes it impossible for detection to claim an image the reader then refuses, or
-/// for the reader to open one detection called unrecognized.
+/// bytes are a FAT volume" and is what the reader opens through as well. Detection needs only the type it arrived at and discards the rest.
 ///
-/// `available` is how many bytes the source holds from the volume's start, which is what
-/// makes "the sector count fits" answerable. A volume may be smaller than the region it sits
-/// in — a partition is usually larger than its filesystem — so the test is that the count
-/// fits, not that it matches.
-fn classify(sector: &[u8], available: u64) -> Option<FatType> {
+/// The sector is the whole of the evidence. A source ending before the sector count the
+/// sector gives is a FAT volume cut short, which is still one: the claim is made, and the read
+/// that opens it says where the source ends.
+fn classify(sector: &[u8]) -> Option<FatType> {
     let boot = BootSector::read_from(sector).ok()?;
-    layout_from_boot(&boot, available).ok().map(|l| l.fat_type)
+    layout_from_boot(&boot).ok().map(|l| l.fat_type)
 }
 
 #[cfg(test)]
@@ -149,13 +141,13 @@ mod tests {
 
     #[test]
     fn a_planned_volume_of_each_type_is_classified_as_that_type() {
-        for (expected, (sector, size)) in [
+        for (expected, (sector, _)) in [
             (FatType::Fat12, fat12()),
             (FatType::Fat16, fat16()),
             (FatType::Fat32, fat32()),
         ] {
             assert_eq!(
-                classify(&sector, size),
+                classify(&sector),
                 Some(expected),
                 "a planned {expected} was not classified as one"
             );
@@ -170,12 +162,12 @@ mod tests {
         let mut mbr = [0u8; BootSector::SIZE];
         mbr[510] = 0x55;
         mbr[511] = 0xAA;
-        assert_eq!(classify(&mbr, 1 << 30), None);
+        assert_eq!(classify(&mbr), None);
 
         // And a sector that is nothing but the signature and a plausible jump is still not
         // enough, because every other field is zero.
         mbr[0..3].copy_from_slice(&[0xEB, 0x3C, 0x90]);
-        assert_eq!(classify(&mbr, 1 << 30), None);
+        assert_eq!(classify(&mbr), None);
     }
 
     #[test]
@@ -183,8 +175,8 @@ mod tests {
         // Each damage is applied to a volume that classifies cleanly, so a refusal is
         // attributable to the damage rather than to the fixture. A field that could not
         // refuse anything would be a check that does no work.
-        let (clean, size) = fat16();
-        assert!(classify(&clean, size).is_some());
+        let (clean, _) = fat16();
+        assert!(classify(&clean).is_some());
 
         /// One field's damage: what it breaks, and how.
         type Damage<'a> = (&'a str, &'a dyn Fn(&mut [u8; BootSector::SIZE]));
@@ -223,7 +215,7 @@ mod tests {
             let mut sector = clean;
             damage(&mut sector);
             assert_eq!(
-                classify(&sector, size),
+                classify(&sector),
                 None,
                 "{what} was damaged and the image was still claimed as FAT"
             );
@@ -231,15 +223,25 @@ mod tests {
     }
 
     #[test]
-    fn a_volume_larger_than_its_source_is_refused() {
-        // A sector count the source cannot hold is the check that stops a plausible-looking
-        // header in the middle of some other file from being claimed.
+    fn a_volume_cut_short_of_its_sector_count_is_still_claimed() {
+        // The sector is the evidence, and a source ending before the sectors it counts is a
+        // FAT volume cut short: the claim is made and the open says where the source ends.
         let (sector, size) = fat16();
-        assert!(classify(&sector, size).is_some());
-        assert_eq!(classify(&sector, size - 512), None);
-        // A source larger than the volume is fine: a partition is usually larger than its
-        // filesystem.
-        assert!(classify(&sector, size + (1 << 20)).is_some());
+        let mut image = vec![0u8; size as usize];
+        image[..sector.len()].copy_from_slice(&sector);
+        for held in [image.len(), image.len() - 1, sector.len()] {
+            let claimed = claim(std::io::Cursor::new(&image[..held]), &DetectOptions::new());
+            assert!(
+                matches!(claimed, Ok(Some(Filesystem::Fat(FatType::Fat16)))),
+                "{held} bytes: {claimed:?}"
+            );
+        }
+        // Short of a boot sector there is nothing to claim.
+        let none = claim(
+            std::io::Cursor::new(&image[..sector.len() - 1]),
+            &DetectOptions::new(),
+        );
+        assert!(matches!(none, Ok(None)), "{none:?}");
     }
 
     #[test]
@@ -248,7 +250,7 @@ mod tests {
         // mainstream driver reads it as FAT32 all the same, because a zero 16-bit table size
         // is what they test first. Classifying it by the count would name a filesystem
         // nothing sees.
-        let (sector, size) = sector_for(
+        let (sector, _) = sector_for(
             &PlanRequest::new(8 << 20)
                 .cluster_size(ClusterSize::Sectors(1))
                 .reserved_sectors(ReservedSectors::Count(32))
@@ -264,24 +266,24 @@ mod tests {
             "this fixture is meant to be below the FAT32 minimum"
         );
         assert_eq!(FatType::of_cluster_count(clusters), FatType::Fat16);
-        assert_eq!(classify(&sector, size), Some(FatType::Fat32));
+        assert_eq!(classify(&sector), Some(FatType::Fat32));
     }
 
     #[test]
     fn the_two_tails_check_each_other() {
         // A FAT32 volume claiming root entries, and a FAT12/16 volume claiming none, are
         // each self-contradictory -- and each is the other shape's strongest check.
-        let (mut sector, size) = fat32();
+        let (mut sector, _) = fat32();
         sector[17..19].copy_from_slice(&512u16.to_le_bytes());
-        assert_eq!(classify(&sector, size), None);
+        assert_eq!(classify(&sector), None);
 
         // A FAT32 root cluster that does not exist leaves a driver nowhere to start.
-        let (mut sector, size) = fat32();
+        let (mut sector, _) = fat32();
         sector[44..48].copy_from_slice(&0u32.to_le_bytes());
-        assert_eq!(classify(&sector, size), None);
-        let (mut sector, size) = fat32();
+        assert_eq!(classify(&sector), None);
+        let (mut sector, _) = fat32();
         sector[44..48].copy_from_slice(&50_000_000u32.to_le_bytes());
-        assert_eq!(classify(&sector, size), None);
+        assert_eq!(classify(&sector), None);
     }
 
     #[test]
@@ -335,7 +337,7 @@ mod tests {
             let total = overhead + clusters;
             sector[32..36].copy_from_slice(&total.to_le_bytes()); // BPB_TotSec32
             assert_eq!(
-                classify(&sector, u64::from(total) * 512),
+                classify(&sector),
                 expected,
                 "{clusters} clusters under a 12/16 tail",
             );

@@ -8,8 +8,9 @@
 //! regions, the backup first and the main boot sector last, each region carrying its own
 //! computed checksum.
 //!
-//! Every byte a reader or a prober could consult is written, so what the destination held
-//! before does not matter. [`format()`] collects the bytes into an in-memory [`Image`];
+//! Every byte a reader of the volume consults is written, and so is the place each family
+//! this crate reads keeps its first signature, so a destination that held one of them reads
+//! as this volume alone. [`format()`] collects the bytes into an in-memory [`Image`];
 //! [`format_to`] streams them to any seekable writer and reads nothing back, so a volume far
 //! larger than memory can be created into a file that stays sparse across the free clusters
 //! of its heap. [`FormatPlan::stages`] hands the same write back as pieces, for a caller that
@@ -87,6 +88,13 @@ const BITMAP_BATCH_BYTES: usize = 16 << 10;
 /// prober reads both ends. The allocator fills the heap from the front, so this much of the
 /// end is free on any volume that is not nearly full.
 const TAIL_BYTES: u64 = 1 << 20;
+
+/// How far from a volume's start a format zeroes its free clusters, which is where the
+/// furthest first signature of a family this crate reads ends: the four kibibytes of a btrfs
+/// superblock, sixty-four kibibytes in. A heap that begins before that holds, in its free
+/// clusters and past the end of what its other clusters store, whatever the destination held
+/// there.
+const HEAD_BYTES: u64 = (64 << 10) + (4 << 10);
 
 /// Zero bytes written in one call, so zeroing a long run costs one constant buffer.
 const ZERO_BATCH_BYTES: usize = 64 << 10;
@@ -960,12 +968,13 @@ fn boot_sector(
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[non_exhaustive]
 pub enum StageKind {
-    /// Zeros over every byte before the cluster heap and over the end of the volume.
+    /// Zeros over every byte before the cluster heap, over the volume's first sixty-eight
+    /// kibibytes where the heap begins before that, and over the end of the volume.
     ///
-    /// This is what makes the destination's earlier contents irrelevant. Both boot regions of
-    /// an earlier exFAT volume, and a signature another format keeps before the heap or in the
-    /// volume's last mebibyte, are gone before anything new is written, so an interruption
-    /// after this stage leaves nothing a driver mounts or a prober recognizes.
+    /// Both boot regions of an earlier exFAT volume, and the first signature of each family
+    /// this crate reads, are gone before anything new is written, as is what the volume's
+    /// last mebibyte held, so an interruption after this stage leaves nothing a driver mounts
+    /// and none of those signatures.
     Invalidate,
     /// The allocation table's head, the allocation bitmap, the up-case table, and every
     /// directory and file.
@@ -1207,7 +1216,8 @@ fn stage_runs(plan: &FormatPlan, kind: StageKind) -> Result<Vec<Run<'_>>, Format
     })
 }
 
-/// The zeros that come first: everything before the cluster heap, and the end of the volume.
+/// The zeros that come first: everything before the cluster heap, the volume's first
+/// [`HEAD_BYTES`] where the heap begins before that, and the end of the volume.
 ///
 /// The end runs from the first free cluster or a mebibyte before the volume's last sector,
 /// whichever is later — but never from past the heap's end, so the clusters the heap has no
@@ -1221,7 +1231,10 @@ fn invalidate_runs(plan: &FormatPlan) -> Vec<Run<'_>> {
     let free_from =
         heap_at + u64::from(plan.model.used_clusters) * u64::from(layout.bytes_per_cluster);
     let tail_from = free_from.max(heap_end.min(layout.total_bytes().saturating_sub(TAIL_BYTES)));
-    [(0, heap_at), (tail_from, plan.volume_bytes)]
+    // The head runs into the heap where the heap begins early. What the heap holds there is
+    // written by the stage after this one, over the zeros.
+    let head_to = heap_at.max(HEAD_BYTES).min(plan.volume_bytes);
+    [(0, head_to), (tail_from.max(head_to), plan.volume_bytes)]
         .into_iter()
         .filter(|(from, to)| to > from)
         .map(|(offset, to)| {
@@ -1581,12 +1594,12 @@ const fn stream_flags(run: ClusterRun) -> u8 {
 mod tests {
     use super::*;
     use crate::bytes::{get_u16, get_u32, get_u64};
-    use crate::exfat::ClusterSize;
     use crate::exfat::geometry::FIRST_CLUSTER;
     use crate::exfat::ondisk::{
         BOOT_SIGNATURE, EXTENDED_BOOT_SIGNATURE, FileAttributes, MAX_NAME_UNITS,
         MUST_BE_ZERO_RANGE, checksum_sector_value, extended_boot_signature, upcase_checksum,
     };
+    use crate::exfat::{BoundaryAlign, ClusterSize};
     use crate::fidelity::{Direction, Property};
     use crate::source::{Metadata, TreeBuilder};
     use crate::time::Timestamp;
@@ -2644,6 +2657,45 @@ mod tests {
             // with the same bytes in it, and a scan of the whole volume finds nothing at all.
             assert_eq!(read_back(what, &written), expected, "{what}");
         }
+    }
+
+    #[test]
+    fn a_heap_beginning_early_is_cleared_through_the_first_signatures_of_the_other_families() {
+        // A volume aligned to its sector has a cluster heap that begins well before the
+        // sixty-fourth kibibyte, which is where one family this crate reads keeps its first
+        // superblock. The free clusters there are zeroed, so a destination that held that
+        // signature reads as this volume and nothing else.
+        let size = 8u64 << 20;
+        let options = FormatOptions::new(7).plan(
+            PlanRequest::new(0)
+                .cluster_size(ClusterSize::Bytes(4096))
+                .boundary_align(BoundaryAlign::Bytes(512)),
+        );
+        let plan = FormatPlan::new(TreeBuilder::new(), size, options).expect("plan");
+        let layout = plan.layout();
+        let heap_at = u64::from(layout.cluster_heap_offset) * u64::from(layout.bytes_per_sector);
+        assert!(heap_at < 64 << 10, "the fixture's heap begins at {heap_at}");
+
+        let mut destination = vec![0xFFu8; size as usize];
+        // Where a btrfs superblock keeps its magic.
+        let magic = (64 << 10) + 0x40;
+        destination[magic..magic + 8].copy_from_slice(b"_BHRfS_M");
+        let mut sink = Cursor::new(destination);
+        plan.write_to(&mut sink).expect("write");
+        let written = sink.into_inner();
+
+        let fresh = format(TreeBuilder::new(), size, options)
+            .expect("format")
+            .into_bytes();
+        let head = HEAD_BYTES as usize;
+        assert!(
+            written[..head] == fresh[..head],
+            "a byte of the volume's first {head} is the destination's"
+        );
+        assert!(
+            written[head..].contains(&0xFF),
+            "free clusters past them are left as they were, which keeps a destination sparse"
+        );
     }
 
     #[test]

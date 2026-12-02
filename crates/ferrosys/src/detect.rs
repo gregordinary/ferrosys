@@ -521,8 +521,9 @@ mod every_family {
     #[test]
     fn detection_reads_nothing_past_the_region_it_is_given() {
         // The same filesystem a mebibyte into a disk, followed by the bytes of whatever comes
-        // next. A region holding it whole is detected as it; one ending a sector in holds no
-        // family's header whole, and nothing past its end is read to complete one.
+        // next. A region holding it whole is detected as it; one ending a byte short of a
+        // sector holds no family's header whole, and nothing past its end is read to complete
+        // one.
         const BASE: u64 = 1 << 20;
         for (want, bytes) in images() {
             let len = bytes.len() as u64;
@@ -542,11 +543,11 @@ mod every_family {
                 matches!(
                     detect_with(
                         Cursor::new(&disk),
-                        &DetectOptions::new().base(BASE).len(512)
+                        &DetectOptions::new().base(BASE).len(511)
                     ),
                     Err(DetectError::Unrecognized)
                 ),
-                "{want:?} was claimed from a region of one sector"
+                "{want:?} was claimed from a region short of one sector"
             );
         }
     }

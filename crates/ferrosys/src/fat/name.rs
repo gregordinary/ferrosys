@@ -219,6 +219,9 @@ impl PlacedName {
 #[derive(Default, Debug)]
 pub(crate) struct DirNames {
     used: HashSet<[u8; SHORT_NAME_LEN]>,
+    /// The short names this directory's entries are named, each held for the entry named it:
+    /// a tail given to another name passes over them, whichever of the two is placed first.
+    reserved: HashSet<[u8; SHORT_NAME_LEN]>,
     /// The lowest tail that may be free, for every set of names that differ in the tail alone:
     /// what is left of the base, the extension, and how many digits the tail has. Every lower
     /// one is taken, since nothing gives a short name back.
@@ -239,6 +242,15 @@ impl DirNames {
         Self::default()
     }
 
+    /// An empty set for a directory whose entries are named `reserved`, each as
+    /// [`own_short_name`] gives it.
+    pub fn reserving(reserved: HashSet<[u8; SHORT_NAME_LEN]>) -> Self {
+        Self {
+            reserved,
+            ..Self::default()
+        }
+    }
+
     /// Place `name` in this directory, assigning a short name no other entry here has.
     ///
     /// # Errors
@@ -250,11 +262,14 @@ impl DirNames {
         let text = core::str::from_utf8(name).map_err(|_| NameError::NotUtf8)?;
         let (base, ext) = stem(text);
 
-        // The plain form first: an entry whose name is already a short name takes the slot
-        // that name would otherwise be shortened into, which is what keeps a literal
-        // `ALONGF~1.TXT` from being shadowed by a tail assigned to some other name.
+        // The plain form is the name's own where reaching it lost nothing but the case of
+        // its letters, and a name that lost anything else takes a numeric tail whether or not
+        // the plain form is free, as the pinned `mcopy` names it (observed). A name shortened
+        // into a plain form would hold the name a sibling is called: `document (1).pdf`
+        // would answer to `DOCUMENT.PDF` beside the file of that name.
         let plain = assemble(&base, &ext);
-        let short = if self.used.insert(plain) {
+        let own = render(&plain).eq_ignore_ascii_case(text);
+        let short = if own && self.used.insert(plain) {
             plain
         } else {
             self.with_tail(&base, &ext)?
@@ -291,7 +306,7 @@ impl DirNames {
                 {
                     self.asked += 1;
                 }
-                if self.used.insert(candidate) {
+                if !self.reserved.contains(&candidate) && self.used.insert(candidate) {
                     return Ok(candidate);
                 }
             }
@@ -409,6 +424,19 @@ fn assemble(base: &[u8], ext: &[u8]) -> [u8; SHORT_NAME_LEN] {
     name
 }
 
+/// The short name `name` is already, up to the case of its letters, or `None` where
+/// shortening it loses anything else or the format cannot hold it.
+///
+/// The field such an entry is named in is its own name, which no tail derived for another
+/// name in its directory may take.
+pub(crate) fn own_short_name(name: &[u8]) -> Option<[u8; SHORT_NAME_LEN]> {
+    long_name_units(name).ok()?;
+    let text = core::str::from_utf8(name).ok()?;
+    let (base, ext) = stem(text);
+    let plain = assemble(&base, &ext);
+    render(&plain).eq_ignore_ascii_case(text).then_some(plain)
+}
+
 /// The name an eleven-byte field renders back to: the base, then a dot and the extension
 /// where there is one.
 ///
@@ -432,12 +460,31 @@ pub(crate) fn render(short: &[u8; SHORT_NAME_LEN]) -> String {
 /// directory holding both is ambiguous however well-formed each entry is. The model refuses
 /// such a pair, and this is the comparison it refuses on.
 ///
-/// The folding is Unicode's rather than ASCII's, which errs toward refusing: whether two
-/// non-ASCII names collide depends on the code page a driver was mounted with, and refusing
-/// a pair that might have been distinct is the safe direction when the alternative is a
-/// directory with two entries a lookup cannot choose between.
+/// The folding is Unicode's rather than ASCII's, a character at a time and through both cases,
+/// which errs toward refusing. A driver compares names a code unit at a time in upper case,
+/// so two letters with one capital are one name there while their lower-case forms stay two
+/// (the dotless `ı` beside `i`, the long `ſ` beside `s`, a final `ς` beside `σ`). Upper-casing
+/// first joins such a pair, and lower-casing after joins the letters that have two capitals.
+/// A letter whose other case is more than one character has none a driver's table holds, and
+/// keeps its own: `ß` is not `SS`. Whether two non-ASCII names collide for a given driver
+/// depends on the code page it was mounted with, and refusing a pair that might have been
+/// distinct is the safe direction when the alternative is a directory with two entries a
+/// lookup cannot choose between.
 pub(crate) fn folded(name: &[u8]) -> Option<String> {
-    core::str::from_utf8(name).ok().map(str::to_lowercase)
+    /// The one character `cased` yields, or `None` where it yields another count.
+    fn single(mut cased: impl Iterator<Item = char>) -> Option<char> {
+        let first = cased.next()?;
+        cased.next().is_none().then_some(first)
+    }
+    let text = core::str::from_utf8(name).ok()?;
+    Some(
+        text.chars()
+            .map(|ch| {
+                let upper = single(ch.to_uppercase()).unwrap_or(ch);
+                single(upper.to_lowercase()).unwrap_or(upper)
+            })
+            .collect(),
+    )
 }
 
 #[cfg(test)]
@@ -470,9 +517,9 @@ mod tests {
         // Each is legal in a long name and reserved in a short one, 0x7F among them: the
         // pinned checker refuses it in a short name, and a long name keeps it.
         for (name, short) in [
-            ("a+b.txt", "A_B     TXT"),
-            ("a[b].txt", "A_B_    TXT"),
-            ("a\u{7f}b.txt", "A_B     TXT"),
+            ("a+b.txt", "A_B~1   TXT"),
+            ("a[b].txt", "A_B_~1  TXT"),
+            ("a\u{7f}b.txt", "A_B~1   TXT"),
         ] {
             assert_eq!(short_of(name), short, "{name:?}");
             assert!(
@@ -530,27 +577,30 @@ mod tests {
 
     #[test]
     fn the_derivation_folds_strips_substitutes_and_truncates() {
-        // Each rule of the derivation, one at a time, pinned rather than inherited.
+        // Each rule of the derivation, one at a time, pinned rather than inherited. A name
+        // that loses nothing but the case of its letters is its own short name, and one that
+        // loses anything else carries a numeric tail, as the pinned `mcopy` names both
+        // (observed).
         assert_eq!(short_of("readme.txt"), "README  TXT");
         assert_eq!(short_of("Makefile"), "MAKEFILE   ");
         // Longer than the field: the base truncates and so does the extension.
-        assert_eq!(short_of("configuration.yaml"), "CONFIGURYAM");
+        assert_eq!(short_of("configuration.yaml"), "CONFIG~1YAM");
         // Dots inside the name are dropped and the last one is the separator.
-        assert_eq!(short_of("archive.tar.gz"), "ARCHIVETGZ ");
+        assert_eq!(short_of("archive.tar.gz"), "ARCHIV~1GZ ");
         // Spaces are dropped rather than substituted: a trailing one is padding, so an
         // embedded one would make the field ambiguous.
-        assert_eq!(short_of("my file.txt"), "MYFILE  TXT");
+        assert_eq!(short_of("my file.txt"), "MYFILE~1TXT");
         // A character the short field cannot hold but a long name can.
-        assert_eq!(short_of("a+b,c;d.txt"), "A_B_C_D TXT");
+        assert_eq!(short_of("a+b,c;d.txt"), "A_B_C_~1TXT");
         // A leading dot does not begin an extension.
-        assert_eq!(short_of(".config"), "CONFIG     ");
-        assert_eq!(short_of(".gitignore"), "GITIGNOR   ");
+        assert_eq!(short_of(".config"), "CONFIG~1   ");
+        assert_eq!(short_of(".gitignore"), "GITIGN~1   ");
         // Not ASCII: one underscore per character, not per byte.
-        assert_eq!(short_of("é.txt"), "_       TXT");
-        assert_eq!(short_of("日本語.txt"), "___     TXT");
+        assert_eq!(short_of("é.txt"), "_~1     TXT");
+        assert_eq!(short_of("日本語.txt"), "___~1   TXT");
         // The leading strip runs before the separator is looked for, so a name whose only
         // dots are leading ones has no extension at all rather than an empty base.
-        assert_eq!(short_of(". .txt"), "TXT        ");
+        assert_eq!(short_of(". .txt"), "TXT~1      ");
         // Every one of these needed a long name, which is the other half of the claim.
         for name in [
             "readme.txt",
@@ -570,7 +620,8 @@ mod tests {
         // Deterministic given the order, and the model sorts by path before it places
         // anything — which is what makes two formats of one tree byte-identical.
         // All three shorten to `ALONGFIL` before any tail, which is what makes them collide:
-        // the spaces are dropped and the first eight characters of what is left agree.
+        // the spaces are dropped and the first eight characters of what is left agree. None
+        // is its own short name, so each takes a tail.
         let mut dir = DirNames::new();
         let names = [
             "A Long File Name.txt",
@@ -584,7 +635,7 @@ mod tests {
                     .expect("ASCII")
             })
             .collect();
-        assert_eq!(shorts, ["ALONGFILTXT", "ALONGF~1TXT", "ALONGF~2TXT"]);
+        assert_eq!(shorts, ["ALONGF~1TXT", "ALONGF~2TXT", "ALONGF~3TXT"]);
 
         // Offered in a different order they take the tails in *that* order, so the numbering
         // is a function of the sequence and of nothing hidden — and the model's sort by path
@@ -592,11 +643,11 @@ mod tests {
         let mut reversed = DirNames::new();
         assert_eq!(
             &reversed.place(names[2].as_bytes()).expect("place").short,
-            b"ALONGFILTXT"
+            b"ALONGF~1TXT"
         );
         assert_eq!(
             &reversed.place(names[0].as_bytes()).expect("place").short,
-            b"ALONGF~1TXT"
+            b"ALONGF~2TXT"
         );
     }
 
@@ -647,7 +698,8 @@ mod tests {
         for name in &offered {
             let (base, ext) = stem(name);
             let plain = assemble(&base, &ext);
-            let want = if used.insert(plain) {
+            let own = render(&plain).eq_ignore_ascii_case(name);
+            let want = if own && used.insert(plain) {
                 plain
             } else {
                 tailed += 1;
@@ -697,15 +749,54 @@ mod tests {
             &dir.place(b"ALONGF~1.TXT").expect("place").short,
             b"ALONGF~1TXT"
         );
+        // A name that shortens reaches for a tail, and `~1` is the literal file's, so it
+        // passes to `~2`.
         let placed = dir.place(b"A Long File Name.txt").expect("place");
-        assert_eq!(&placed.short, b"ALONGFILTXT");
-        // This one does collide, so it reaches for a tail — and `~1` is the literal file's,
-        // so it must skip to `~2` rather than shadow it.
-        let next = dir.place(b"A Long File Name Also.txt").expect("place");
         assert_eq!(
-            &next.short, b"ALONGF~2TXT",
+            &placed.short, b"ALONGF~2TXT",
             "the taken tail was not skipped"
         );
+        let next = dir.place(b"A Long File Name Also.txt").expect("place");
+        assert_eq!(&next.short, b"ALONGF~3TXT");
+    }
+
+    #[test]
+    fn a_short_name_held_for_its_entry_is_passed_over_before_the_entry_is_placed() {
+        // The same directory in the order a sort gives it: the name that shortens comes
+        // first, and the field the literal file is named is held for it all the same.
+        let literal = own_short_name(b"alongf~1.txt").expect("a short name up to its case");
+        assert_eq!(&literal, b"ALONGF~1TXT");
+        let mut dir = DirNames::reserving(HashSet::from([literal]));
+        assert_eq!(
+            &dir.place(b"A Long File Name.txt").expect("place").short,
+            b"ALONGF~2TXT"
+        );
+        let own = dir.place(b"alongf~1.txt").expect("place");
+        assert_eq!(&own.short, b"ALONGF~1TXT");
+        assert!(own.long.is_some(), "its lower case is kept in a long name");
+    }
+
+    #[test]
+    fn a_name_is_its_own_short_name_only_up_to_the_case_of_its_letters() {
+        for (name, own) in [
+            ("README.TXT", true),
+            ("ReadMe.txt", true),
+            ("config", true),
+            ("DOCUME~1.PDF", true),
+            // Shortened, stripped, substituted or cut: each loses more than case.
+            ("document (1).pdf", false),
+            (".config", false),
+            ("a b.txt", false),
+            ("a+b.txt", false),
+            ("configuration.yaml", false),
+            ("archive.tar.gz", false),
+            ("é.txt", false),
+            // A name the format refuses has no short name to hold.
+            ("a:b", false),
+            ("..", false),
+        ] {
+            assert_eq!(own_short_name(name.as_bytes()).is_some(), own, "{name}");
+        }
     }
 
     #[test]
@@ -853,7 +944,7 @@ mod tests {
         let units = placed.long.expect("a long name");
         assert_eq!(units.len(), 5, "one surrogate pair, a dot, and two letters");
         assert_eq!(String::from_utf16(&units).expect("utf16"), "🦀.rs");
-        assert_eq!(&placed.short, b"_       RS ");
+        assert_eq!(&placed.short, b"_~1     RS ");
     }
 
     #[test]
@@ -866,6 +957,23 @@ mod tests {
         // The folding is Unicode's, which errs toward refusing a pair whose distinctness
         // would depend on the code page a driver was mounted with.
         assert_eq!(folded("Ä.txt".as_bytes()), folded("ä.txt".as_bytes()));
+        // Through both cases: two letters with one capital are one name to a comparison made
+        // in upper case, and stay two when only lower-cased.
+        for (one, other) in [
+            ("\u{131}", "i"),
+            ("\u{17f}", "s"),
+            ("\u{b5}", "\u{3bc}"),
+            ("\u{3c2}", "\u{3c3}"),
+        ] {
+            assert_ne!(one.to_lowercase(), other.to_lowercase());
+            assert_eq!(
+                folded(one.as_bytes()),
+                folded(other.as_bytes()),
+                "{one} {other}"
+            );
+        }
+        // A letter whose capital is two characters keeps its own, as a driver's table does.
+        assert_ne!(folded("Stra\u{df}e".as_bytes()), folded(b"STRASSE"));
         // A name with no text form has no folded form, and is refused by `place` anyway.
         assert_eq!(folded(&[0xFF]), None);
     }

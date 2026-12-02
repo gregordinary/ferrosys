@@ -36,7 +36,7 @@
 //! [`FormatOptions`](crate::fat::FormatOptions) carries alike, since a field the writer
 //! accepts and this refuses breaks the round trip as surely as a misplaced cluster would.
 //! It holds for the deliberately non-conformant geometries too: an undersized FAT32 is
-//! something this crate emits on request, and so is remarked on rather than refused.
+//! something this crate emits on request, and so is read as the FAT32 it is laid out as.
 //!
 //! The line runs both ways. Where a value has a set the format defines and this reader
 //! enforces it — the media descriptor is the one such field — the writer refuses what falls
@@ -406,6 +406,21 @@ pub enum ReadError {
         /// The cluster named.
         cluster: u32,
     },
+    /// The volume counts more sectors than its source holds from where it begins: an image
+    /// cut short, or a volume longer than the region it was opened in.
+    ///
+    /// A scan reports it, at [`Severity::Structural`]: the sectors past the source's end are
+    /// sectors the volume counts on and does not have. Opening does not refuse it, under
+    /// either policy, since every sector the source does hold reads as it is; a read that
+    /// reaches past the end fails there.
+    #[error("the volume counts {sectors} sectors and its source holds {held}")]
+    #[non_exhaustive]
+    SourceTooShort {
+        /// The sectors the parameter block counts.
+        sectors: u32,
+        /// The whole sectors the source holds from where the volume begins.
+        held: u32,
+    },
     /// A structure names a sector past the volume's own sector count.
     #[error("sector {sector} is past the volume's {total_sectors} sectors")]
     #[non_exhaustive]
@@ -602,11 +617,27 @@ pub enum ReadError {
         /// Which of the three times, in the format's own words.
         field: &'static str,
     },
+    /// An entry's modification time is wholly zero.
+    ///
+    /// The format gives every entry the field and defines no date of zero, and a volume
+    /// written where no clock ran carries one in every entry: the pinned `fsck.fat` accepts
+    /// it (observed). A read hands back the instant the arithmetic reaches, and this remark
+    /// says the field was never set. A field holding anything else the calendar lacks is
+    /// [`MalformedTimestamp`](Self::MalformedTimestamp).
+    #[error("the {field} at entry {index} is zero, which records no time")]
+    #[non_exhaustive]
+    UnsetTimestamp {
+        /// The entry's index within its directory.
+        index: u32,
+        /// Which of the times, in the format's own words.
+        field: &'static str,
+    },
     /// A short name carries a byte above ASCII and no code page was named, so what
     /// character it stands for is not something the volume records.
     ///
     /// Name a [`ShortNameCharset`] to interpret it. The name is still read under a lenient
-    /// policy, with its bytes exactly as they sit on disk.
+    /// policy, with its bytes exactly as they sit on disk. The volume label is held in the
+    /// same field and to the same question.
     #[error(
         "the short name at entry {index} carries byte {byte:#04x}, above ASCII, and this \
          volume records no code page; name one to interpret it"
@@ -702,6 +733,24 @@ pub enum ReadError {
     CrossLinkedDirectory {
         /// The cluster both chains reach.
         cluster: u32,
+    },
+    /// The files a walk has reached record more clusters between them than the volume has.
+    ///
+    /// FAT has no holes and a cluster is one file's, so the lengths a tree's entries record
+    /// come to no more than the volume's clusters. A tree recording more names storage two
+    /// of its files share or one of them lacks, and a read of every file to its length would
+    /// hand out more bytes than the volume holds. A strict read stops at the directory whose
+    /// entries pass the count.
+    #[error(
+        "the entries reached record {clusters} clusters of file between them, and the volume \
+         has {limit}"
+    )]
+    #[non_exhaustive]
+    FilesPastVolume {
+        /// The clusters the lengths reached so far come to.
+        clusters: u64,
+        /// The clusters the volume has.
+        limit: u32,
     },
     /// An entry records a length and no first cluster.
     ///
@@ -892,6 +941,11 @@ impl ReadError {
                 Category::BootSector,
                 at(Some(0), None, None),
             ),
+            ReadError::SourceTooShort { .. } => (
+                Severity::Structural,
+                Category::BootSector,
+                Location::default(),
+            ),
             // Valid, and read the way the specification and Linux read it — but a volume no
             // formatter should write, because the other mainstream driver reads it
             // differently.
@@ -978,6 +1032,13 @@ impl ReadError {
                 Category::BootSector,
                 at(Some(0), None, None),
             ),
+            // A field never set, which the format's own checker reads past: the entry is
+            // whole and what it says of its time is that none was kept.
+            ReadError::UnsetTimestamp { index, .. } => (
+                Severity::Cosmetic,
+                Category::Directory,
+                at(None, None, Some(*index)),
+            ),
             ReadError::MediaFailure => (
                 Severity::Cosmetic,
                 Category::AllocationTable,
@@ -1027,6 +1088,12 @@ impl ReadError {
                 Severity::Integrity,
                 Category::Directory,
                 at(None, Some(*cluster), None),
+            ),
+            // Every entry parses, and the lengths they record are more than the volume holds.
+            ReadError::FilesPastVolume { .. } => (
+                Severity::Integrity,
+                Category::Directory,
+                Location::default(),
             ),
             // Two names a lookup cannot tell apart: every entry parses, and the directory
             // answers one name with two entries.
@@ -1544,6 +1611,8 @@ pub struct Reader<R> {
     /// reading each directory's chain whole would cost the directories times the clusters
     /// they share.
     walk_dirs: Option<ClusterSet>,
+    /// The clusters the lengths of the files the walk in progress has reached come to.
+    walk_clusters: u64,
 }
 
 /// What a directory parse does with a deviation it meets.
@@ -1614,6 +1683,40 @@ impl OnDeviation<'_> {
         }
     }
 
+    /// Answer for a name field holding a byte above ASCII, which only a code page gives a
+    /// meaning: the field of an entry handed back by its short name, and the volume label's.
+    ///
+    /// Naming a charset is what makes the bytes recognized, so the same volume is a
+    /// conformance deviation under [`ShortNameCharset::Verbatim`] and a cosmetic remark once
+    /// a caller has said how to read it.
+    fn above_ascii(
+        &mut self,
+        charset: ShortNameCharset,
+        at: Location,
+        index: u32,
+        field: &[u8],
+    ) -> Result<(), ReadError> {
+        let Some(byte) = field.iter().copied().find(|b| *b >= 0x80) else {
+            return Ok(());
+        };
+        let err = ReadError::UninterpretedShortName { index, byte };
+        if charset == ShortNameCharset::Verbatim {
+            return self.record(at, err);
+        }
+        if let OnDeviation::Collect(findings) = self {
+            let mut anomaly = err.anomaly();
+            anomaly.severity = Severity::Cosmetic;
+            anomaly.detail = format!(
+                "the short name at entry {index} carries byte {byte:#04x}, above ASCII, read \
+                 as code page {}",
+                charset.as_str()
+            );
+            anomaly.location = anomaly.location.or(at);
+            findings.push(anomaly);
+        }
+        Ok(())
+    }
+
     /// Answer for `fault`, which ended a directory's chain after the clusters already read.
     ///
     /// A read holds it to the policy as it holds any deviation. A scan claims every chain
@@ -1655,15 +1758,29 @@ impl<R: Read + Seek> Reader<R> {
         let available = end.saturating_sub(options.common.base);
         let sector = read_exact_at(&mut src, options.common.base, BootSector::SIZE)?;
         let boot = BootSector::read_from(&sector)?;
-        let layout = layout_from_boot(&boot, available).map_err(|d| ReadError::BadBootSector {
+        let layout = layout_from_boot(&boot).map_err(|d| ReadError::BadBootSector {
             field: d.field,
             value: d.value,
         })?;
 
+        let mut open_anomalies = Vec::new();
+        // A source ending before the sectors the block counts. Every sector it does hold
+        // reads as it is, so the volume opens and the scan says how far short it is.
+        let held = available / u64::from(layout.bytes_per_sector);
+        if let Ok(held) = u32::try_from(held)
+            && held < layout.total_sectors
+        {
+            open_anomalies.push(
+                ReadError::SourceTooShort {
+                    sectors: layout.total_sectors,
+                    held,
+                }
+                .anomaly(),
+            );
+        }
         // The one deviation the geometry itself carries. A count in the disputed band is
         // read the way the specification and Linux read it, and said to be one no formatter
         // should have written — which under a strict policy is where the open stops.
-        let mut open_anomalies = Vec::new();
         if layout.fat_type == FatType::Fat16
             && layout.clusters > MAX_CLUSTERS_FAT12
             && layout.clusters < MIN_CLUSTERS_FAT16
@@ -1699,6 +1816,7 @@ impl<R: Read + Seek> Reader<R> {
             media_failure: false,
             chain_cursor: None,
             walk_dirs: None,
+            walk_clusters: 0,
         };
         reader.read_volume_state();
         Ok(reader)
@@ -1872,7 +1990,14 @@ impl<R: Read + Seek> Reader<R> {
             }
             return Ok(Some(self.charset.decode(&label)));
         }
-        let stored = self.boot.tail.volume().label;
+        // The boot sector holds a label where its extended signature says the field is
+        // there. Without the signature the eleven bytes are whatever the sector holds at
+        // that offset, boot code on a volume old enough to lack them (documented).
+        let volume = self.boot.tail.volume();
+        if volume.ext_boot_signature != super::ondisk::EXTENDED_BOOT_SIGNATURE {
+            return Ok(None);
+        }
+        let stored = volume.label;
         if stored == super::ondisk::VolumeInfo::NO_NAME {
             return Ok(None);
         }
@@ -1891,13 +2016,8 @@ impl<R: Read + Seek> Reader<R> {
     /// Checked, for the reason every address in this crate is: `base` is the caller's and a
     /// sector number is the volume's, so a sum near the top of the range wraps into a small
     /// offset — which is not a read that fails but a successful read of the wrong bytes.
-    ///
-    /// What makes it unreachable today is `layout_from_boot`, which refuses a volume whose
-    /// sectors do not fit the bytes the source holds from `base` onward: every sector this is
-    /// asked for is therefore inside a source that already ends at or below `u64::MAX`. The
-    /// check remains because that is a bound another function applies, held on the far side
-    /// of the parameter block, and nothing here should depend on it — an overflow in a
-    /// filesystem's addressing is silent, and the only cost of refusing one is a branch.
+    /// A volume may count sectors its source does not hold, so nothing bounds the sum but
+    /// this.
     fn sector_offset(&self, sector: u32) -> Option<u64> {
         offset_of(
             self.base,
@@ -2355,7 +2475,7 @@ impl<R: Read + Seek> Reader<R> {
                 entry: Some(index),
             };
             last_slot = Some((at, index));
-            slots = index + 1;
+            slots = index.saturating_add(1);
             // The format bounds the directory's own size, so the first slot past it is the
             // finding wherever it lies: a used entry, a free one, or one past the end marker.
             // The read goes on, as a driver's does.
@@ -2486,6 +2606,9 @@ impl<R: Read + Seek> Reader<R> {
                     if entry.name[0] == b' ' {
                         deviations.record(at, ReadError::LabelBeginsWithSpace { index })?;
                     }
+                    // The label is read under the code page a short name is, and a byte
+                    // above ASCII in it is the same question asked of the same field.
+                    deviations.above_ascii(charset, at, index, &entry.name)?;
                 }
                 // A run in front of the label belongs to nothing: the format hangs a long
                 // name off an ordinary entry alone, and the label is not a name in the
@@ -2576,27 +2699,7 @@ impl<R: Read + Seek> Reader<R> {
                 None => {
                     // Falling back to the short name is where its code page matters, so the
                     // deviation is raised for the name that is actually handed back.
-                    if let Some(byte) = short_name.iter().copied().find(|b| *b >= 0x80) {
-                        let err = ReadError::UninterpretedShortName { index, byte };
-                        // Naming a charset is what makes the bytes recognized, so the same
-                        // volume is a conformance deviation under `Verbatim` and a cosmetic
-                        // remark once a caller has said how to read it.
-                        if charset == ShortNameCharset::Verbatim {
-                            deviations.record(at, err)?;
-                        } else {
-                            let mut anomaly = err.anomaly();
-                            anomaly.severity = Severity::Cosmetic;
-                            anomaly.detail = format!(
-                                "the short name at entry {index} carries byte {byte:#04x}, \
-                                 above ASCII, read as code page {}",
-                                charset.as_str()
-                            );
-                            if let OnDeviation::Collect(findings) = deviations {
-                                anomaly.location = anomaly.location.or(at);
-                                findings.push(anomaly);
-                            }
-                        }
-                    }
+                    deviations.above_ascii(charset, at, index, &short_name)?;
                     charset.decode(&short_name)
                 }
             };
@@ -2730,8 +2833,11 @@ impl<R: Read + Seek> Reader<R> {
     /// Components are matched exactly first and, failing that, without regard to the case of
     /// their ASCII letters — which is how every FAT driver finds a name, since the eleven-byte
     /// short name field is upper case by construction and a long name preserves a case no
-    /// driver requires a caller to reproduce. Bytes above ASCII are compared as they stand,
-    /// because folding them would need the code page the volume does not record.
+    /// driver requires a caller to reproduce. A long name, and a short name read under a code
+    /// page the caller named, is text and is matched without regard to the case of its other
+    /// letters as well. A short name read under no code page is compared in its bytes above
+    /// ASCII as they stand, because folding them would need the code page the volume does
+    /// not record.
     ///
     /// A `..` component ascends to the directory the resolution descended from, staying at the
     /// root where there is nothing to ascend to — so nothing outside the volume can be named.
@@ -2920,6 +3026,7 @@ impl<R: Read + Seek> Reader<R> {
         mut visit: impl FnMut(&mut Self, WalkEntry) -> Result<(), E>,
     ) -> Result<(), E> {
         self.walk_dirs = Some(ClusterSet::new(self.layout.clusters));
+        self.walk_clusters = 0;
         let walked = crate::walk::drive(self, |reader, placed: Placed| visit(reader, placed.entry));
         self.walk_dirs = None;
         walked
@@ -2967,7 +3074,33 @@ impl<R: Read + Seek> Reader<R> {
         let mut read = self.walk_dirs.take();
         let entries = self.parse_dir(node, placement, &mut deviations, read.as_mut());
         self.walk_dirs = read;
-        entries
+        let entries = entries?;
+        let sizes = entries.iter().map(|entry| entry.node.size);
+        let (clusters, past) = self.files_past_volume(self.walk_clusters, sizes);
+        self.walk_clusters = clusters;
+        if let Some(past) = past {
+            deviations.record(Location::default(), past)?;
+        }
+        Ok(entries)
+    }
+
+    /// `reached` and the clusters files of `sizes` bytes need, and the deviation that sum is
+    /// where it first passes the volume's clusters.
+    fn files_past_volume(
+        &self,
+        reached: u64,
+        sizes: impl Iterator<Item = u32>,
+    ) -> (u64, Option<ReadError>) {
+        let bytes_per_cluster = u64::from(self.layout.bytes_per_cluster()).max(1);
+        let limit = self.layout.clusters;
+        let clusters = sizes.fold(reached, |sum, size| {
+            sum.saturating_add(u64::from(size).div_ceil(bytes_per_cluster))
+        });
+        let passed = reached <= u64::from(limit) && clusters > u64::from(limit);
+        (
+            clusters,
+            passed.then_some(ReadError::FilesPastVolume { clusters, limit }),
+        )
     }
 
     /// What the `..` of a directory listed in `node` must name: `node`'s first cluster, or
@@ -3421,6 +3554,8 @@ impl<R: Read + Seek> Reader<R> {
             visited.insert(start);
         }
         let mut names = 0usize;
+        // The clusters the lengths of the files reached so far come to.
+        let mut recorded = 0u64;
         let cap = self.limits.max_walk_entries.min(self.max_names());
 
         while let Some((label, node, parent)) = queue.pop() {
@@ -3456,6 +3591,12 @@ impl<R: Read + Seek> Reader<R> {
                             continue;
                         }
                     };
+                let sizes = entries.iter().map(|entry| entry.node.size);
+                let (clusters, past) = self.files_past_volume(recorded, sizes);
+                recorded = clusters;
+                if let Some(past) = past {
+                    findings.push(past.anomaly());
+                }
                 let here = self.parent_mark(&node);
                 for entry in entries {
                     names += 1;
@@ -3698,12 +3839,16 @@ enum LongRun {
 ///
 /// The entries sit immediately before their short entry and in reverse order, so the first
 /// one a forward reader meets carries the name's last characters and is flagged as the last
-/// in the sequence. Chunks are placed by their ordinal rather than appended, so a run whose
-/// ordinals skip or repeat comes out incomplete rather than silently reordered.
+/// in the sequence. Each entry after it carries the ordinal one below the entry before, down
+/// to one (documented), so a run whose ordinals skip, repeat, or arrive in another order comes
+/// out incomplete rather than silently reordered.
 #[derive(Default)]
 struct LongName {
     chunks: Vec<Option<[u16; LFN_CHARS_PER_ENTRY]>>,
     checksum: Option<u8>,
+    /// The ordinal the next entry of the run carries, counting down from the last-in-sequence
+    /// entry's.
+    next: usize,
     broken: bool,
 }
 
@@ -3711,6 +3856,7 @@ impl LongName {
     fn clear(&mut self) {
         self.chunks.clear();
         self.checksum = None;
+        self.next = 0;
         self.broken = false;
     }
 
@@ -3733,16 +3879,16 @@ impl LongName {
             }
             self.chunks = vec![None; ordinal];
             self.checksum = Some(entry.checksum);
+            self.next = ordinal;
         }
-        if ordinal == 0 || ordinal > self.chunks.len() || self.checksum != Some(entry.checksum) {
-            self.broken = true;
-            return discarded;
-        }
-        if self.chunks[ordinal - 1].is_some() {
+        // The one ordinal the run's order allows here, which is also what holds it inside
+        // the run and to one entry each.
+        if ordinal == 0 || ordinal != self.next || self.checksum != Some(entry.checksum) {
             self.broken = true;
             return discarded;
         }
         self.chunks[ordinal - 1] = Some(entry.name);
+        self.next = ordinal - 1;
         discarded
     }
 
@@ -3938,14 +4084,11 @@ fn check_times(
         time: entry.write_time,
         tenth: 0,
     };
-    if !write.is_well_formed() {
-        deviations.record(
-            at,
-            ReadError::MalformedTimestamp {
-                index,
-                field: "modification time",
-            },
-        )?;
+    let field = "modification time";
+    if write == DosTimestamp::default() {
+        deviations.record(at, ReadError::UnsetTimestamp { index, field })?;
+    } else if !write.is_well_formed() {
+        deviations.record(at, ReadError::MalformedTimestamp { index, field })?;
     }
     Ok(())
 }
@@ -4650,6 +4793,79 @@ mod tests {
     }
 
     #[test]
+    fn a_boot_sector_without_its_extended_signature_states_no_label() {
+        // A volume with no label entry answers from the boot sector's field, which is there
+        // where the extended signature says so. Without the signature the eleven bytes at
+        // that offset are the sector's own, boot code on a volume old enough to lack them.
+        let image = format(
+            tree(),
+            64 << 20,
+            options().plan(PlanRequest::new(0).fat_type(FatTypeRequest::Exactly(FatType::Fat16))),
+        )
+        .expect("format");
+        let mut bytes = image.into_bytes();
+        // The FAT12 and FAT16 tail: the signature at 38, the label at 43.
+        assert_eq!(bytes[38], crate::fat::ondisk::EXTENDED_BOOT_SIGNATURE);
+        bytes[43..54].copy_from_slice(b"BOOT CODE  ");
+        let label = |bytes: &[u8]| {
+            Reader::open(Cursor::new(bytes))
+                .expect("open")
+                .volume_label()
+                .expect("a label read")
+        };
+        assert_eq!(label(&bytes), Some(b"BOOT CODE".to_vec()));
+        bytes[38] = 0;
+        assert_eq!(label(&bytes), None);
+    }
+
+    #[test]
+    fn a_long_name_whose_entries_are_out_of_order_is_not_reassembled() {
+        // A name of three long-name entries, which sit before its short entry counting down:
+        // the third and last-flagged, the second, the first. The second and first are
+        // exchanged. Every entry is still present and carries the right checksum, so placing
+        // each by its ordinal would rebuild the name from a run the format does not write;
+        // the run is named and the entry answers to its short name.
+        let long = "a name of thirty characters.txt";
+        assert_eq!(long.encode_utf16().count().div_ceil(13), 3);
+        let m = |mode| Metadata::new(mode, TIME);
+        let image = format(
+            TreeBuilder::new().file(format!("/{long}").into_bytes(), b"x".to_vec(), m(0o644)),
+            64 << 20,
+            options().plan(PlanRequest::new(0).fat_type(FatTypeRequest::Exactly(FatType::Fat16))),
+        )
+        .expect("format");
+        let short = entry_of(&image, b"ANAMEO~1TXT");
+        let mut bytes = image.into_bytes();
+        let (second, first) = (short - 2 * DIR_ENTRY_SIZE, short - DIR_ENTRY_SIZE);
+        assert_eq!((bytes[second], bytes[first]), (2, 1), "the run counts down");
+        let (head, tail) = bytes.split_at_mut(first);
+        head[second..second + DIR_ENTRY_SIZE].swap_with_slice(&mut tail[..DIR_ENTRY_SIZE]);
+
+        let (strict, report) = walked_and_scanned(&bytes);
+        let err = strict.expect_err("a strict walk refuses it");
+        assert!(matches!(err, ReadError::OrphanedLongName { .. }), "{err:?}");
+        assert!(
+            report
+                .anomalies()
+                .iter()
+                .any(|a| a.detail == err.to_string()),
+            "{}",
+            report.to_report().to_table()
+        );
+        let names: Vec<Vec<u8>> = Reader::open_with(
+            Cursor::new(bytes.as_slice()),
+            &OpenOptions::new().policy(ReadPolicy::Lenient),
+        )
+        .expect("open")
+        .walk()
+        .expect("a lenient walk")
+        .into_iter()
+        .map(|e| e.path)
+        .collect();
+        assert_eq!(names, vec![b"/ANAMEO~1.TXT".to_vec()]);
+    }
+
+    #[test]
     fn an_access_date_of_zero_is_a_date_not_kept() {
         // Zero is how the format records a date not kept, as it is for the creation field: it
         // is no date in the format's own range. So the node has no access time, and what the
@@ -4673,6 +4889,65 @@ mod tests {
                 .contains(&crate::fidelity::Property::AccessTime)
         );
         assert_eq!(stat.meta.atime, stat.meta.mtime);
+    }
+
+    #[test]
+    fn a_label_holding_a_byte_above_ascii_is_held_to_the_question_a_short_name_is() {
+        // The label entry's field patched to hold two bytes above ASCII, as a label written
+        // in an OEM code page does. With no code page named the bytes have no reading, which
+        // a strict walk stops at and a scan names; with one named they are read under it and
+        // remarked on.
+        let image = image(64, FatTypeRequest::Exactly(FatType::Fat16));
+        let mut bytes = image.as_bytes().to_vec();
+        let at = bytes
+            .windows(12)
+            .position(|w| w == b"FERROSYS   \x08")
+            .expect("the label entry");
+        bytes[at..at + 2].copy_from_slice(&[0x8E, 0x99]);
+
+        let (strict, report) = walked_and_scanned(&bytes);
+        let err = strict.expect_err("a strict walk refuses it");
+        assert!(
+            matches!(err, ReadError::UninterpretedShortName { byte: 0x8E, .. }),
+            "{err:?}"
+        );
+        assert!(
+            report
+                .anomalies()
+                .iter()
+                .any(|a| a.detail == err.to_string() && a.severity == Severity::Conformance),
+            "{}",
+            report.to_report().to_table()
+        );
+
+        let mut named = Reader::open_with(
+            Cursor::new(bytes.as_slice()),
+            &OpenOptions::new().charset(ShortNameCharset::Cp850),
+        )
+        .expect("open");
+        assert_eq!(
+            named.walk().expect("a strict walk under a code page").len(),
+            7
+        );
+        assert_eq!(
+            named.volume_label().expect("a label read"),
+            Some("\u{c4}\u{d6}RROSYS".as_bytes().to_vec())
+        );
+        let report = named.scan();
+        assert!(
+            report
+                .anomalies()
+                .iter()
+                .all(|a| a.severity == Severity::Cosmetic)
+        );
+        assert!(
+            report
+                .anomalies()
+                .iter()
+                .any(|a| a.detail.contains("read as code page cp850")),
+            "{}",
+            report.to_report().to_table()
+        );
     }
 
     #[test]
@@ -4866,7 +5141,7 @@ mod tests {
     }
 
     #[test]
-    fn an_undersized_fat32_is_remarked_on_and_not_refused() {
+    fn an_undersized_fat32_is_read_as_the_fat32_it_is_laid_out_as() {
         // The opt-in small FAT32 volume: below the format's own cluster minimum, written on
         // request, and read as FAT32 by every mainstream driver. This crate emits it, so a
         // strict read must accept it.
@@ -4923,7 +5198,7 @@ mod tests {
     }
 
     #[test]
-    fn a_volume_longer_than_its_region_is_refused_and_one_inside_it_opens() {
+    fn a_volume_longer_than_its_region_opens_and_a_scan_says_how_far_short_the_region_is() {
         // The same volume, with a neighbour's bytes after it on the disk.
         const BASE: u64 = 1 << 20;
         let image = image(64, FatTypeRequest::Exactly(FatType::Fat16));
@@ -4931,20 +5206,32 @@ mod tests {
         let mut disk = vec![0u8; BASE as usize];
         disk.extend_from_slice(image.as_bytes());
         disk.extend(vec![0xee; 1 << 20]);
-        // A partition a byte short of the volume: the parameter block records more sectors
-        // than the source holds, under either policy. Without the partition's end, the
-        // neighbour's bytes would make up the difference.
+        // A partition a byte short of the volume: the parameter block counts one sector more
+        // than the source holds whole. Every sector it does hold reads as it is, so the
+        // volume opens under either policy, the tree is the tree, and the scan says how far
+        // short the source is. Without the partition's end, the neighbour's bytes would make
+        // up the difference and nothing would be said.
+        let sectors = image.layout().total_sectors;
         for policy in [ReadPolicy::Strict, ReadPolicy::Lenient] {
-            assert!(matches!(
-                Reader::open_with(
-                    Cursor::new(&disk),
-                    &OpenOptions::new().base(BASE).len(len - 1).policy(policy)
-                ),
-                Err(ReadError::BadBootSector {
-                    field: "BPB_TotSec32",
-                    ..
-                })
-            ));
+            let mut r = Reader::open_with(
+                Cursor::new(&disk),
+                &OpenOptions::new().base(BASE).len(len - 1).policy(policy),
+            )
+            .expect("a volume cut short opens");
+            assert_eq!(r.walk().expect("walk").len(), 7);
+            let report = r.scan();
+            let short = ReadError::SourceTooShort {
+                sectors,
+                held: sectors - 1,
+            };
+            assert!(
+                report
+                    .anomalies()
+                    .iter()
+                    .any(|a| a.detail == short.to_string() && a.severity == Severity::Structural),
+                "{policy:?}: {}",
+                report.to_report().to_table()
+            );
         }
         // The partition that holds it whole, and the disk with no partition named.
         for options in [
@@ -5155,6 +5442,26 @@ mod tests {
             ),
             "{err}"
         );
+
+        // The modification time zeroed whole: the field of a volume written where no clock
+        // ran, which the pinned `fsck.fat` accepts (observed). A strict read goes on, and a
+        // scan remarks that the field was never set.
+        let mut bytes = image.as_bytes().to_vec();
+        bytes[entry + 22..entry + 26].copy_from_slice(&0u32.to_le_bytes());
+        let (strict, report) = walked_and_scanned(&bytes);
+        strict.expect("a field never set stops no read");
+        let unset = ReadError::UnsetTimestamp {
+            index: 0,
+            field: "modification time",
+        };
+        let said: Vec<&Anomaly> = report
+            .anomalies()
+            .iter()
+            .filter(|a| a.detail.ends_with("is zero, which records no time"))
+            .collect();
+        assert_eq!(said.len(), 1, "{}", report.to_report().to_table());
+        assert_eq!(said[0].severity, unset.anomaly().severity);
+        assert_eq!(said[0].severity, Severity::Cosmetic);
     }
 
     #[test]
@@ -5989,7 +6296,19 @@ mod tests {
                 code: 0x2b,
             },
             ReadError::IndistinguishableNames { index: 3, first: 2 },
+            ReadError::UnsetTimestamp {
+                index: 0,
+                field: "modification time",
+            },
             ReadError::RepeatedDirectory { cluster: 3 },
+            ReadError::FilesPastVolume {
+                clusters: 9,
+                limit: 8,
+            },
+            ReadError::SourceTooShort {
+                sectors: 9,
+                held: 8,
+            },
             ReadError::CrossLinkedDirectory { cluster: 3 },
             ReadError::SizeWithoutAllocation { index: 0, size: 1 },
             ReadError::DirectoryWithoutAllocation { index: 0 },
@@ -6173,6 +6492,47 @@ mod tests {
             .unwrap_or_else(|| panic!("no lost clusters: {}", report.to_report().to_table()));
         let past_the_break = (whole.len() - 1) + (200 - in_first);
         assert_eq!(lost as usize, past_the_break);
+    }
+
+    #[test]
+    fn files_recording_more_than_the_volume_between_them_are_refused_strictly_and_named() {
+        // Three entries each made to record most of the volume. Each length alone is one the
+        // volume could hold, so no entry is at fault by itself, and together they record
+        // more clusters than the volume has: a read of each to its length would hand out
+        // more than the volume holds.
+        let image = image(64, FatTypeRequest::Exactly(FatType::Fat16));
+        let layout = *image.layout();
+        let most =
+            (u64::from(layout.clusters) * u64::from(layout.bytes_per_cluster()) / 10 * 4) as u32;
+        let mut bytes = image.as_bytes().to_vec();
+        for name in [b"README  TXT", b"A-LONG~1TEX", b"BOOTX64 EFI"] {
+            let entry = entry_of(&image, name);
+            bytes[entry + 28..entry + 32].copy_from_slice(&most.to_le_bytes());
+        }
+
+        let (strict, report) = walked_and_scanned(&bytes);
+        let err = strict.expect_err("a strict walk refuses it");
+        assert!(
+            matches!(err, ReadError::FilesPastVolume { limit, .. } if limit == layout.clusters),
+            "{err:?}"
+        );
+        let said = report
+            .anomalies()
+            .iter()
+            .filter(|a| a.detail.contains("clusters of file between them"))
+            .count();
+        assert_eq!(said, 1, "{}", report.to_report().to_table());
+
+        // A lenient walk lists the tree, and what bounds an extraction of it is the caller's.
+        let names = Reader::open_with(
+            Cursor::new(bytes.as_slice()),
+            &OpenOptions::new().policy(ReadPolicy::Lenient),
+        )
+        .expect("open")
+        .walk()
+        .expect("a lenient walk")
+        .len();
+        assert_eq!(names, 7);
     }
 
     #[test]

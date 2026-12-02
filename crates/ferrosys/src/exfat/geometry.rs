@@ -698,10 +698,9 @@ pub enum BootDefect {
 /// Recover a layout from a volume's Main Boot Sector, checking it against itself.
 ///
 /// This is the crate's single definition of "these bytes are an exFAT volume", and it is
-/// what both the classifier and the reader go through. `available` is how many bytes the
-/// source holds from the volume's start, which is what makes "the volume fits" answerable: a
-/// volume may be smaller than the region it sits in — a partition is usually larger than its
-/// filesystem — so the test is that the recorded length fits, not that it matches.
+/// what both the classifier and the reader go through. It asks nothing of the source: whether
+/// the source holds the length the sector records is the reader's question, asked once the
+/// volume is known to be one, since a volume cut short is still an exFAT volume.
 ///
 /// The three residents are not recovered, because nothing in the boot sector records where
 /// they are: the allocation bitmap and the up-case table are found by reading the root
@@ -712,10 +711,7 @@ pub enum BootDefect {
 /// # Errors
 ///
 /// [`BootDefect`], naming which of the sector's fields does not agree with the others.
-pub(crate) fn layout_from_boot(
-    boot: &MainBootSector,
-    available: u64,
-) -> Result<ExfatLayout, BootDefect> {
+pub(crate) fn layout_from_boot(boot: &MainBootSector) -> Result<ExfatLayout, BootDefect> {
     // Asked first, and of the major half alone. Every field below is a field of *this*
     // revision's boot sector, so a volume claiming another has not agreed to be read that
     // far; a minor revision above zero is a volume this reader is asked to honour, and the
@@ -753,12 +749,6 @@ pub(crate) fn layout_from_boot(
             why: "the length in bytes does not fit in 64 bits",
         });
     };
-    if volume_bytes > available {
-        return Err(BootDefect::VolumeLength {
-            sectors: volume_length,
-            why: "the source does not hold that many",
-        });
-    }
 
     // Every region, in order, each held to beginning behind the one before it and ending
     // within the volume. Computed in bytes because the products are what overflow.
@@ -1101,8 +1091,7 @@ mod tests {
             let what = row.what;
             let planned = plan_layout(&row.request()).expect("plan");
             let boot = boot_for(&planned);
-            let recovered =
-                layout_from_boot(&boot, row.volume_bytes).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let recovered = layout_from_boot(&boot).unwrap_or_else(|e| panic!("{what}: {e}"));
 
             // Every field the boot sector records. The residents are not among them — the
             // root directory is what says where those are — so they are compared where the
@@ -1294,64 +1283,56 @@ mod tests {
     fn a_boot_sector_that_does_not_agree_with_itself_is_refused_by_name() {
         let planned = plan_layout(&PlanRequest::new(64 << 20)).expect("plan");
         let good = boot_for(&planned);
-        let available = planned.total_bytes();
-        assert!(layout_from_boot(&good, available).is_ok());
+        assert!(layout_from_boot(&good).is_ok());
 
         // Each field damaged on its own, so a refusal names the field that was damaged
         // rather than the first check that happened to notice.
         let mut sector_shift = good;
         sector_shift.bytes_per_sector_shift = 13;
         assert!(matches!(
-            layout_from_boot(&sector_shift, available),
+            layout_from_boot(&sector_shift),
             Err(BootDefect::SectorShift { shift: 13 })
         ));
 
         let mut cluster_shift = good;
         cluster_shift.sectors_per_cluster_shift = 20;
         assert!(matches!(
-            layout_from_boot(&cluster_shift, available),
+            layout_from_boot(&cluster_shift),
             Err(BootDefect::ClusterShift { .. })
-        ));
-
-        let mut long = good;
-        long.volume_length = good.volume_length * 2;
-        assert!(matches!(
-            layout_from_boot(&long, available),
-            Err(BootDefect::VolumeLength { .. })
         ));
 
         let mut short = good;
         short.volume_length = 4;
         assert!(matches!(
-            layout_from_boot(&short, available),
+            layout_from_boot(&short),
             Err(BootDefect::VolumeLength { .. })
         ));
 
         let mut table_in_boot = good;
         table_in_boot.fat_offset = 4;
         assert!(matches!(
-            layout_from_boot(&table_in_boot, available),
+            layout_from_boot(&table_in_boot),
             Err(BootDefect::RegionOutsideVolume { .. })
         ));
 
         let mut table_over_heap = good;
         table_over_heap.fat_length = good.cluster_heap_offset;
         assert!(matches!(
-            layout_from_boot(&table_over_heap, available),
+            layout_from_boot(&table_over_heap),
             Err(BootDefect::RegionOutsideVolume { .. })
         ));
 
         let mut heap_past_end = good;
         heap_past_end.cluster_heap_offset = u32::try_from(good.volume_length).expect("fits");
         assert!(matches!(
-            layout_from_boot(&heap_past_end, available),
+            layout_from_boot(&heap_past_end),
             Err(BootDefect::RegionOutsideVolume { .. })
         ));
 
         let mut too_many = good;
         too_many.cluster_count = good.cluster_count * 4;
         assert!(matches!(
-            layout_from_boot(&too_many, available),
+            layout_from_boot(&too_many),
             Err(BootDefect::RegionOutsideVolume { .. })
         ));
 
@@ -1365,7 +1346,7 @@ mod tests {
         )
         .expect("fits");
         assert!(matches!(
-            layout_from_boot(&short_table, available),
+            layout_from_boot(&short_table),
             Err(BootDefect::TableTooShort { .. })
         ));
 
@@ -1374,7 +1355,7 @@ mod tests {
             root.first_cluster_of_root = cluster;
             assert!(
                 matches!(
-                    layout_from_boot(&root, available),
+                    layout_from_boot(&root),
                     Err(BootDefect::RootOutsideHeap { .. })
                 ),
                 "a root at cluster {cluster} is outside the heap"

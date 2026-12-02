@@ -1832,19 +1832,19 @@ mod populated {
             short: "README.TXT",
         },
         // Long enough to span two long-name entries, with spaces the short name drops.
-        // These two shorten to the same eight characters, so the second one placed takes a
-        // numeric tail — the part of the derivation a foreign reader can see. Which of them
-        // is second is decided by the sort the model applies before it places anything, and
-        // a space sorts below a dot, so `Also` takes the plain name.
+        // Neither is its own short name, so each takes a numeric tail — the part of the
+        // derivation a foreign reader can see — and the two shorten to the same characters,
+        // so the tails differ. Which is first is decided by the sort the model applies
+        // before it places anything, and a space sorts below a dot, so `Also` takes `~1`.
         Entry {
             path: "/A Long File Name Also.txt",
             bytes: 100,
-            short: "ALONGFIL.TXT",
+            short: "ALONGF~1.TXT",
         },
         Entry {
             path: "/A Long File Name.txt",
             bytes: 100,
-            short: "ALONGF~1.TXT",
+            short: "ALONGF~2.TXT",
         },
         // Several clusters, so a chain is followed rather than a single entry read.
         Entry {
@@ -2195,7 +2195,7 @@ mod populated {
             .as_chunks::<32>()
             .0
             .iter()
-            .position(|e| e.starts_with(b"ALONGFIL"))
+            .position(|e| e.starts_with(b"ALONGF~1"))
             .expect("the short entry is in the first sixteen slots");
         let at = short * 32 + 26;
         let cluster = u16::from_le_bytes([entries[at], entries[at + 1]]);

@@ -17,7 +17,7 @@
 //!
 //! This module is pure apart from reading the one sector it classifies.
 
-use std::io::{ErrorKind, Read, Seek, SeekFrom};
+use std::io::{ErrorKind, Read, Seek};
 
 use crate::detect::{DetectError, DetectOptions, Filesystem};
 use crate::exfat::geometry::{ExfatLayout, layout_from_boot};
@@ -34,10 +34,6 @@ pub(crate) fn claim<R: Read + Seek>(
     mut src: R,
     options: &DetectOptions,
 ) -> Result<Option<Filesystem>, DetectError> {
-    let end = src.seek(SeekFrom::End(0))?;
-    let Some(available) = end.checked_sub(options.base) else {
-        return Ok(None);
-    };
     let sector = match read_exact_at(&mut src, options.base, MainBootSector::SIZE) {
         Ok(sector) => sector,
         // A source too short to hold a boot sector is an answer about the image rather than
@@ -46,25 +42,20 @@ pub(crate) fn claim<R: Read + Seek>(
         Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    Ok(classify(&sector, available).map(|_| Filesystem::ExFat))
+    Ok(classify(&sector).map(|_| Filesystem::ExFat))
 }
 
-/// The layout a boot sector classifies to, or `None` where the sector is not an exFAT
-/// volume's.
+/// The layout a boot sector classifies to, or `None` where the sector is not an exFAT volume's.
 ///
 /// The evidence is [`layout_from_boot`], which is the crate's single definition of "these
-/// bytes are an exFAT volume". Detection needs only that it answered and discards the layout;
-/// that the two go through one function is what makes it impossible for detection to claim an
-/// image the reader then refuses, or for the reader to open one detection called
-/// unrecognized.
+/// bytes are an exFAT volume" and is what the reader opens through as well. Detection needs only that it answered and discards the layout.
 ///
-/// `available` is how many bytes the source holds from the volume's start, which is what
-/// makes "the recorded length fits" answerable. A volume may be smaller than the region it
-/// sits in — a partition is usually larger than its filesystem — so the test is that the
-/// length fits, not that it matches.
-fn classify(sector: &[u8], available: u64) -> Option<ExfatLayout> {
+/// The sector is the whole of the evidence. A source ending before the recorded length the
+/// sector gives is an exFAT volume cut short, which is still one: the claim is made, and the read
+/// that opens it says where the source ends.
+fn classify(sector: &[u8]) -> Option<ExfatLayout> {
     let boot = MainBootSector::read_from(sector).ok()?;
-    layout_from_boot(&boot, available).ok()
+    layout_from_boot(&boot).ok()
 }
 
 #[cfg(test)]
@@ -110,9 +101,9 @@ mod tests {
             PlanRequest::new(512 << 20).cluster_size(crate::exfat::ClusterSize::Bytes(512)),
             PlanRequest::new(8 << 30).cluster_size(crate::exfat::ClusterSize::Bytes(128 << 10)),
         ] {
-            let (sector, bytes) = sector_for(&request);
+            let (sector, _) = sector_for(&request);
             assert!(
-                classify(&sector, bytes).is_some(),
+                classify(&sector).is_some(),
                 "the classifier refused a volume the planner produced: {request:?}"
             );
         }
@@ -134,30 +125,40 @@ mod tests {
         fat[21] = 0xF8; // BPB_Media
         fat[510..512].copy_from_slice(&0xAA55u16.to_le_bytes());
 
-        assert!(classify(&fat, 512 << 20).is_none());
+        assert!(classify(&fat).is_none());
     }
 
     #[test]
     fn a_sector_of_zeroes_and_a_sector_of_noise_are_not_claimed() {
         // The 53-byte run is zero in both, so what refuses them is everything else: no
         // magic, no signature, and no geometry that agrees with itself.
-        assert!(classify(&[0u8; MainBootSector::SIZE], 512 << 20).is_none());
+        assert!(classify(&[0u8; MainBootSector::SIZE]).is_none());
         let noise: Vec<u8> = (0..MainBootSector::SIZE)
             .map(|i| (i as u8).wrapping_mul(31).wrapping_add(7))
             .collect();
-        assert!(classify(&noise, 512 << 20).is_none());
+        assert!(classify(&noise).is_none());
     }
 
     #[test]
-    fn a_volume_larger_than_the_source_holding_it_is_not_claimed() {
-        // A volume may be smaller than the region it sits in and never larger, so a recorded
-        // length the source cannot hold is a boot sector that does not describe what is
-        // there — a truncated image, or a sector that landed somewhere by accident.
+    fn a_volume_cut_short_of_its_recorded_length_is_still_claimed() {
+        // The sector is the evidence, and a source ending before the length it records is an
+        // exFAT volume cut short: the claim is made and the open says where the source ends.
         let (sector, bytes) = sector_for(&PlanRequest::new(64 << 20));
-        assert!(classify(&sector, bytes).is_some());
-        assert!(classify(&sector, bytes - 1).is_none());
-        // Larger is fine: a partition is usually larger than its filesystem.
-        assert!(classify(&sector, bytes * 4).is_some());
+        let mut image = vec![0u8; bytes as usize];
+        image[..sector.len()].copy_from_slice(&sector);
+        for held in [image.len(), image.len() - 1, sector.len()] {
+            let claimed = claim(std::io::Cursor::new(&image[..held]), &DetectOptions::new());
+            assert!(
+                matches!(claimed, Ok(Some(Filesystem::ExFat))),
+                "{held} bytes: {claimed:?}"
+            );
+        }
+        // Short of a boot sector there is nothing to claim.
+        let none = claim(
+            std::io::Cursor::new(&image[..sector.len() - 1]),
+            &DetectOptions::new(),
+        );
+        assert!(matches!(none, Ok(None)), "{none:?}");
     }
 
     #[test]

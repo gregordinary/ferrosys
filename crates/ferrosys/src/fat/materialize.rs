@@ -95,24 +95,38 @@ impl VolumeLabel {
     ///
     /// Lower-case ASCII is folded up, because the label lives in a directory entry's name
     /// field and that field has no case: a driver reading a lower-case byte there gets a name
-    /// no other tool will match. Every other byte is taken as it stands, so a label in a code
-    /// page this crate does not interpret still reaches the image.
+    /// no other tool will match.
+    ///
+    /// The label is ASCII. The field holds bytes of an OEM code page, and a character
+    /// outside ASCII has one byte there that depends on the page, where its UTF-8 form is
+    /// two or more bytes that spell other characters in every page: the pinned `fsck.fat`
+    /// removes a label holding them (observed). [`from_bytes`](Self::from_bytes) takes a
+    /// label a caller has encoded.
     ///
     /// # Errors
     ///
     /// [`LabelError::TooLong`] beyond eleven bytes, [`LabelError::Empty`] for no bytes at all,
-    /// and [`LabelError::InvalidByte`] for a byte a directory entry's name field cannot hold,
-    /// a space first among them.
+    /// [`LabelError::NotAscii`] for a character outside ASCII, and
+    /// [`LabelError::InvalidByte`] for a byte a directory entry's name field cannot hold, a
+    /// space first among them.
     pub fn new(name: &str) -> Result<Self, LabelError> {
+        if let Some((at, ch)) = name.char_indices().find(|(_, ch)| !ch.is_ascii()) {
+            return Err(LabelError::NotAscii { ch, at });
+        }
         Self::from_bytes(name.as_bytes())
     }
 
-    /// The label `name`'s bytes state, upper-cased and space-padded, for a caller whose label
-    /// is already in an OEM code page rather than in UTF-8.
+    /// The label `name`'s bytes state, space-padded and with its ASCII letters upper-cased,
+    /// for a caller whose label is already in an OEM code page.
+    ///
+    /// A byte above ASCII is taken as it stands. What character it is, and whether that
+    /// character is one a label may hold, depends on the code page, which the volume does
+    /// not record and this crate does not choose.
     ///
     /// # Errors
     ///
-    /// As [`new`](Self::new).
+    /// [`LabelError::TooLong`], [`LabelError::Empty`] and [`LabelError::InvalidByte`], as
+    /// [`new`](Self::new).
     pub fn from_bytes(name: &[u8]) -> Result<Self, LabelError> {
         if name.is_empty() {
             return Err(LabelError::Empty);
@@ -189,6 +203,19 @@ pub enum LabelError {
     /// [`FormatOptions::label`] left unset.
     #[error("a volume label of no bytes is no label: leave the label unset")]
     Empty,
+    /// A character outside ASCII, in a label given as text. The field holds bytes of an OEM
+    /// code page, which the text's own encoding is not.
+    #[error(
+        "{ch:?} at byte {at} is outside ASCII, and a volume label is stored in an OEM code \
+         page: give ASCII"
+    )]
+    #[non_exhaustive]
+    NotAscii {
+        /// The character.
+        ch: char,
+        /// Its byte offset in the label as given.
+        at: usize,
+    },
     /// A byte a directory entry's name field cannot hold, which is where the label is
     /// stored.
     #[error("byte {byte:#04x} at position {at} is not one a volume label may contain")]
@@ -2433,6 +2460,23 @@ mod tests {
         assert_eq!(VolumeLabel::new("A B").unwrap().as_bytes(), b"A B        ");
         // No bytes is no label, which is a label left unset.
         assert_eq!(VolumeLabel::new(""), Err(LabelError::Empty));
+        // Text outside ASCII has no one spelling in the field: its UTF-8 bytes are other
+        // characters in every OEM code page, lower-case ones among them, and the pinned
+        // `fsck.fat` removes a label written from them (observed). Bytes a caller has
+        // encoded are taken as they stand.
+        assert_eq!(
+            VolumeLabel::new("A\u{c4}\u{d6}"),
+            Err(LabelError::NotAscii {
+                ch: '\u{c4}',
+                at: 1
+            })
+        );
+        assert_eq!(
+            VolumeLabel::from_bytes(&[b'a', 0x8E, 0x99])
+                .unwrap()
+                .as_bytes(),
+            b"A\x8e\x99        "
+        );
     }
 
     #[test]

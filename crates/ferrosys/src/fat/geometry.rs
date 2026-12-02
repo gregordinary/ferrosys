@@ -242,7 +242,10 @@ pub enum RootEntries {
     /// on FAT32.
     #[default]
     Auto,
-    /// Exactly this many, before the rounding that aligns the region to a cluster boundary.
+    /// Room for this many. The region is whole sectors, and the count a volume records is
+    /// what its sectors hold (documented: the count times 32 is a multiple of the sector
+    /// size), so a count that does not fill its last sector, or a region rounded up to a
+    /// cluster boundary, records more than was asked for.
     Count(u32),
 }
 
@@ -1064,16 +1067,17 @@ pub fn plan_layout(request: &PlanRequest) -> Result<FatLayout, GeometryError> {
     // driver recomputes the region's size from it, and a count naming fewer sectors than were
     // left for it would put the start of the data region somewhere the formatter did not.
     //
-    // On a volume small enough that the regions are not aligned, the region is exactly the
-    // requested count's worth and that count is what is recorded, so a caller who asked for
-    // 224 entries has 224. On one large enough to align, the region's full capacity is
-    // recorded instead: the alignment has already spent the sectors, and a count naming fewer
-    // of them would leave part of a region the data region does not begin until after.
-    let root_entries = if aligning {
-        root_aligned * (bytes_per_sector / 32)
+    // The region's full capacity is what is recorded, whichever rounding made it: the
+    // sectors are spent, and the format has the count fill them (documented), which the
+    // pinned `fsck.fat` holds a volume to (observed). A caller who asked for 224 entries of
+    // a 512-byte sector has 224, and one who asked for 100 has the 112 that seven sectors
+    // hold.
+    let root_sectors = if aligning {
+        root_aligned
     } else {
-        root_entries_requested
+        root_dir_sectors_unaligned
     };
+    let root_entries = root_sectors * (bytes_per_sector / 32);
     if root_entries > u32::from(u16::MAX) {
         return Err(GeometryError::RootEntriesUnsupported {
             root_entries,
@@ -1256,21 +1260,20 @@ pub(crate) struct BootDefect {
 /// The layout a boot sector describes, or the field that stops it describing one.
 ///
 /// **This is the single definition of "these bytes are a FAT volume".** Detection and the
-/// reader both go through it, so a reader can never refuse an image detection claimed, and
-/// detection can never claim one the reader cannot open — the false-negative pairing that a
-/// classifier and a reader written separately produce by default.
+/// reader both go through it, so what detection claims is what the reader takes for a FAT
+/// volume and what the reader opens is what detection claimed — the pairing a classifier and
+/// a reader written separately lose by default.
 ///
-/// `available` is how many bytes the source holds from the volume's start, which is what
-/// makes "the sector count fits" answerable. A volume may be smaller than the region it sits
-/// in, since a partition is usually larger than its filesystem, so the test is that the count
-/// fits rather than that it matches.
+/// It asks nothing of the source. Whether the source holds the sectors the block counts is
+/// the reader's question, asked once the volume is known to be one: a volume cut short is
+/// still a FAT volume, and what a read makes of the cut is the read policy's.
 ///
 /// Every check is the parameter block agreeing with itself. FAT carries no magic — the two
 /// bytes at the end of sector 0 are the boot signature, which is on every bootable sector
 /// ever written, including the master boot record of a disk whose partitions hold something
 /// else — so the evidence is the fields being jointly possible. Each check is weak alone; a
 /// sector that is really a master boot record fails several.
-pub(crate) fn layout_from_boot(boot: &BootSector, available: u64) -> Result<FatLayout, BootDefect> {
+pub(crate) fn layout_from_boot(boot: &BootSector) -> Result<FatLayout, BootDefect> {
     let defect = |field: &'static str, value: u64| BootDefect { field, value };
 
     // A boot sector begins with a jump over the parameter block. Both encodings are in use:
@@ -1311,10 +1314,6 @@ pub(crate) fn layout_from_boot(boot: &BootSector, available: u64) -> Result<FatL
     let total_sectors = boot.total_sectors();
     if total_sectors == 0 {
         return Err(defect("BPB_TotSec32", 0));
-    }
-    let volume_bytes = u64::from(total_sectors) * u64::from(boot.bytes_per_sector);
-    if volume_bytes > available {
-        return Err(defect("BPB_TotSec32", volume_bytes));
     }
 
     let fat_sectors = boot.fat_sectors();
@@ -1962,9 +1961,10 @@ mod tests {
             }
         }
 
-        // On a volume too small to align, the count is exactly what was asked for. A region
-        // sized for a caller's count and then reported as larger hands over slots the caller
-        // did not ask for, and the two conventional formatters do not do that either.
+        // On a volume too small to align, the count is what the region's sectors hold. The
+        // format has the count fill its last sector (documented), and the pinned `fsck.fat`
+        // stops at one that does not: "Root directory (200 entries) doesn't span an integral
+        // number of sectors" (observed, of a volume the pinned `mkfs.fat -r 200` wrote).
         let layout = plan_layout(
             &PlanRequest::new(2 << 20)
                 .cluster_size(ClusterSize::Sectors(1))
@@ -1972,8 +1972,16 @@ mod tests {
         )
         .expect("plan");
         assert!(layout.total_sectors <= ALIGNMENT_THRESHOLD_SECTORS);
-        assert_eq!(layout.root_entries, 200);
         assert_eq!(layout.root_dir_sectors, 13);
+        assert_eq!(layout.root_entries, 13 * 512 / 32);
+        // A count that fills its sectors is recorded as asked.
+        let exact = plan_layout(
+            &PlanRequest::new(2 << 20)
+                .cluster_size(ClusterSize::Sectors(1))
+                .root_entries(RootEntries::Count(224)),
+        )
+        .expect("plan");
+        assert_eq!(exact.root_entries, 224);
     }
 
     #[test]
@@ -2399,15 +2407,15 @@ mod tests {
         //
         // The table is sized to hold an entry per cluster at *either* width, so what refuses
         // the volume is the derivation rather than a table that does not fit.
-        let (boot, available) = fat1216_counting(MIN_CLUSTERS_FAT32, 512);
-        let defect = layout_from_boot(&boot, available).expect_err("the shape is refused");
+        let (boot, _) = fat1216_counting(MIN_CLUSTERS_FAT32, 512);
+        let defect = layout_from_boot(&boot).expect_err("the shape is refused");
         assert_eq!(defect.value, u64::from(MIN_CLUSTERS_FAT32));
 
         // One cluster fewer is the same header at the largest count FAT16 addresses, and it
         // is an ordinary FAT16 volume — which is what says the refusal is about the band and
         // not about the shape.
-        let (boot, available) = fat1216_counting(MAX_CLUSTERS_FAT16, 512);
-        let layout = layout_from_boot(&boot, available).expect("an ordinary FAT16 volume");
+        let (boot, _) = fat1216_counting(MAX_CLUSTERS_FAT16, 512);
+        let layout = layout_from_boot(&boot).expect("an ordinary FAT16 volume");
         assert_eq!(layout.fat_type, FatType::Fat16);
         assert_eq!(layout.clusters, MAX_CLUSTERS_FAT16);
         assert_layout_is_coherent(&layout, "a recovered FAT16");
@@ -2420,14 +2428,14 @@ mod tests {
         // would be read as ending there, so a file would truncate at a cluster boundary and
         // the short read would come back as success.
         let over = MAX_CLUSTERS_FAT32 + 1;
-        let (boot, available) = fat32_counting(over, 2_097_152);
-        let defect = layout_from_boot(&boot, available).expect_err("the count is refused");
+        let (boot, _) = fat32_counting(over, 2_097_152);
+        let defect = layout_from_boot(&boot).expect_err("the count is refused");
         assert_eq!(defect.value, u64::from(over));
 
         // The maximum itself is a volume, which is where the bound sits rather than one
         // short of it.
-        let (boot, available) = fat32_counting(MAX_CLUSTERS_FAT32, 2_097_152);
-        let layout = layout_from_boot(&boot, available).expect("the largest FAT32 there is");
+        let (boot, _) = fat32_counting(MAX_CLUSTERS_FAT32, 2_097_152);
+        let layout = layout_from_boot(&boot).expect("the largest FAT32 there is");
         assert_eq!(layout.fat_type, FatType::Fat32);
         assert_eq!(layout.clusters, MAX_CLUSTERS_FAT32);
         assert_layout_is_coherent(&layout, "a recovered FAT32");

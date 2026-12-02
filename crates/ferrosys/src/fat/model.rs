@@ -40,7 +40,7 @@
 //! of the tree rather than of the order a source happened to yield it in. Two models of one
 //! tree are the same model.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::fidelity::{Direction, FidelityReport, LossPolicy, Property, WRITE_BITS};
 use crate::path::canonical_key;
@@ -51,7 +51,7 @@ use crate::source::{
 use crate::time::{DosTimestamp, Timestamp};
 
 use super::geometry::FatLayout;
-use super::name::{DirNames, NameError, PlacedName, folded};
+use super::name::{DirNames, NameError, PlacedName, SHORT_NAME_LEN, folded, own_short_name};
 use super::ondisk::{Attributes, DIR_ENTRY_SIZE};
 
 /// The largest file the format records a length for: the length field is 32 bits.
@@ -540,6 +540,9 @@ struct Builder<'a> {
     dir_of: HashMap<Vec<u8>, usize>,
     /// The short names each directory has handed out.
     names: Vec<DirNames>,
+    /// The short names each directory's entries are named, by the directory's path, from
+    /// when the tree is classified until the directory is reached.
+    reserved: HashMap<Vec<u8>, HashSet<[u8; SHORT_NAME_LEN]>>,
     /// The case-folded names each directory holds, and the path that took each, so a pair a
     /// driver cannot distinguish names both of them.
     folded: Vec<HashMap<String, Vec<u8>>>,
@@ -561,6 +564,7 @@ impl<'a> Builder<'a> {
             classes: BTreeMap::new(),
             dir_of: HashMap::from([(Vec::new(), 0usize)]),
             names: vec![DirNames::new()],
+            reserved: HashMap::new(),
             folded: vec![HashMap::new()],
         }
     }
@@ -578,6 +582,7 @@ impl<'a> Builder<'a> {
         entries.sort_by_key(|entry| canonical_key(&entry.path));
 
         self.classify(&entries)?;
+        self.reserve_short_names(&entries);
         for entry in entries {
             self.place(entry)?;
         }
@@ -630,6 +635,38 @@ impl<'a> Builder<'a> {
             }
         })?;
         Ok(())
+    }
+
+    /// Hold, for every directory, the short names its entries are named, before any name is
+    /// shortened.
+    ///
+    /// A name that is not a short name is given one with a numeric tail, and the tail is the
+    /// first free. Which are free has to be known for the whole directory first: an entry
+    /// named `DOCUME~1.PDF` owns that field whether it sorts before or after the
+    /// `document (1).pdf` that would otherwise shorten into it.
+    fn reserve_short_names(&mut self, entries: &[SourceEntry]) {
+        for entry in entries {
+            let key = canonical_key(&entry.path);
+            // An entry the format cannot hold leaves no name behind.
+            if !matches!(
+                self.classes.get(&key),
+                Some(Class::Dir | Class::File { .. } | Class::Link(_))
+            ) {
+                continue;
+            }
+            let (parent, name) = match key.iter().rposition(|&b| b == b'/') {
+                Some(at) => (&key[..at], &key[at + 1..]),
+                None => (&[][..], &key[..]),
+            };
+            if let Some(short) = own_short_name(name) {
+                self.reserved
+                    .entry(parent.to_vec())
+                    .or_default()
+                    .insert(short);
+            }
+        }
+        let root = self.reserved.remove(&[][..]).unwrap_or_default();
+        self.names[0] = DirNames::reserving(root);
     }
 
     /// Add one source entry to the tree.
@@ -745,7 +782,8 @@ impl<'a> Builder<'a> {
                     times: EntryTimes::default(),
                     run: ClusterRun::default(),
                 });
-                self.names.push(DirNames::new());
+                let reserved = self.reserved.remove(key).unwrap_or_default();
+                self.names.push(DirNames::reserving(reserved));
                 self.folded.push(HashMap::new());
                 self.dir_of.insert(key.to_vec(), index);
                 Ok(Some(Node::Dir(index)))
@@ -852,17 +890,12 @@ impl<'a> Builder<'a> {
             })?;
 
         // A derived short name is a name in the directory too, and every driver that reads
-        // the volume matches a lookup against *either* namespace. So one directory holding
-        // `A Long File Name.txt` and `ALONGFIL.TXT` is ambiguous even though neither name
-        // collides with the other in its own namespace: the first takes the plain short name
-        // `ALONGFIL.TXT`, and opening that name returns whichever entry the driver reaches
-        // first while the other is unreachable by its own name.
-        //
-        // Real Windows cannot reach this state, because creating a file goes through a
-        // lookup that would have found the first entry. A formatter writing a directory
-        // wholesale has no such lookup, so it does the cross-namespace check itself. Only
-        // where the rendered short name differs from the name it was derived from: where the
-        // two are the same, the check above already made it.
+        // the volume matches a lookup against *either* namespace. A name given a tail is
+        // given one no entry of the directory is named, since those are held before any name
+        // is shortened, so the derived name and every entry's own name are distinct by
+        // construction. The derived name is entered among the folded names all the same, and
+        // an entry found there is refused: two entries one name reaches is a directory a
+        // lookup cannot answer for, and the cost of holding the invariant here is one lookup.
         let rendered = crate::fat::name::render(&placed.short);
         if let Some(key) = folded(rendered.as_bytes())
             && folded(name).as_deref() != Some(key.as_str())
@@ -1496,35 +1529,63 @@ mod tests {
     }
 
     #[test]
-    fn a_derived_short_name_that_is_another_entrys_name_is_refused() {
-        // The ambiguity across the two namespaces rather than within one. Neither name
-        // collides with the other as given: one is long and one is 8.3. But the long one is
-        // *shortened* to exactly the other, and every driver — Linux vfat and Windows both —
-        // matches a lookup against either namespace. Sorted order places the long name
-        // first, so it takes the plain short name and the literal file is pushed to a tail:
-        // opening `ALONGFIL.TXT` then returns the wrong file's contents, and the right one
-        // is unreachable by its own name.
-        //
-        // Real Windows cannot reach this state, because creating a file goes through a
-        // lookup that would have found the first entry. A formatter writing a directory
-        // wholesale has no such lookup, so it makes the check itself.
-        let source = TreeBuilder::new()
-            .file(b"/A Long File Name.txt".to_vec(), b"a", meta(0o644))
-            .file(b"/ALONGFIL.TXT".to_vec(), b"b", meta(0o644));
-        assert!(
-            matches!(
-                model_of(source, AcceptedLoss::ALL),
-                Err(ModelError::Indistinguishable { .. })
+    fn a_name_that_shortens_toward_a_siblings_name_takes_a_tail_beside_it() {
+        // A lookup is matched against both namespaces by every driver, so a name shortened
+        // into the field a sibling is named would answer to the sibling's name. Each pair
+        // here is one a tree commonly holds: the name that loses something on the way to a
+        // short name takes a numeric tail, the sibling keeps its own name, and the pinned
+        // `mcopy` names both the same way (observed).
+        for (long, short_of_long, literal, short_of_literal) in [
+            (
+                "A Long File Name.txt",
+                *b"ALONGF~1TXT",
+                "ALONGFIL.TXT",
+                *b"ALONGFILTXT",
             ),
-            "a name reachable two ways is refused"
-        );
-
-        // And a long name whose shortening is nobody else's name is placed as it always was:
-        // the check refuses an ambiguity, not a tail.
+            (
+                "document (1).pdf",
+                *b"DOCUME~1PDF",
+                "document.pdf",
+                *b"DOCUMENTPDF",
+            ),
+            ("a b.txt", *b"AB~1    TXT", "ab.txt", *b"AB      TXT"),
+            (".config", *b"CONFIG~1   ", "config", *b"CONFIG     "),
+            // A sibling named as a tail would be: held for it, whichever sorts first.
+            (
+                "document (1).pdf",
+                *b"DOCUME~2PDF",
+                "docume~1.pdf",
+                *b"DOCUME~1PDF",
+            ),
+            (
+                "Document (1).pdf",
+                *b"DOCUME~2PDF",
+                "DOCUME~1.PDF",
+                *b"DOCUME~1PDF",
+            ),
+        ] {
+            let source = TreeBuilder::new()
+                .file(format!("/{long}").into_bytes(), b"a", meta(0o644))
+                .file(format!("/{literal}").into_bytes(), b"b", meta(0o644));
+            let model = model_of(source, AcceptedLoss::ALL)
+                .unwrap_or_else(|e| panic!("{long} beside {literal}: {e}"));
+            let shorts: Vec<[u8; SHORT_NAME_LEN]> = model.dirs[0]
+                .entries
+                .iter()
+                .map(|entry| entry.name.short)
+                .collect();
+            assert!(shorts.contains(&short_of_long), "{long}: {shorts:?}");
+            assert!(shorts.contains(&short_of_literal), "{literal}: {shorts:?}");
+        }
+        // Two names that differ in the case of their letters alone are one name, and still
+        // refused.
         let source = TreeBuilder::new()
-            .file(b"/A Long File Name.txt".to_vec(), b"a", meta(0o644))
-            .file(b"/Another Long Name.txt".to_vec(), b"b", meta(0o644));
-        assert!(model_of(source, AcceptedLoss::ALL).is_ok());
+            .file(b"/Readme.txt".to_vec(), b"a", meta(0o644))
+            .file(b"/README.TXT".to_vec(), b"b", meta(0o644));
+        assert!(matches!(
+            model_of(source, AcceptedLoss::ALL),
+            Err(ModelError::Indistinguishable { .. })
+        ));
     }
 
     #[test]

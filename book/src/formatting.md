@@ -788,6 +788,12 @@ Names are what a file is found by, so an unrepresentable one is refused rather t
 substituted. Every name is stored as a long name unless it is already exactly its own 8.3
 short name. What a driver shows is therefore what was asked for.
 
+The short name beside a long one is the name itself where only the case of its letters was
+lost reaching it. A name that loses anything else takes a numeric tail, as `mcopy` gives it:
+`document (1).pdf` is `DOCUME~1.PDF`. The tail is the first one no entry of the directory is
+named, so `document.pdf` beside it keeps `DOCUMENT.PDF`, and each of the two answers to its
+own name alone.
+
 The two case bits Windows NT put in byte 12 of a directory entry are left zero. The
 format's own specification says that byte is reserved and must never be read. A name
 carried only there reads back upper-cased on a driver that takes it at its word.
