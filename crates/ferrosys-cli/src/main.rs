@@ -1260,10 +1260,12 @@ options:
   --skip-privileged    with --to-dir, write what this process may rather than failing on
                        what it may not: a device node it cannot create is left out, the
                        tree is owned by this process, and a security or trusted extended
-                       attribute it may not set is not set. A file whose recorded owner
-                       is not set loses its set-user-ID and set-group-ID bits, which
-                       would make it run as this process. What was left out is named on
-                       the standard error, so an incomplete tree says so
+                       attribute it may not set is not set. A file's set-user-ID and
+                       set-group-ID bits are written by the superuser where its recorded
+                       owner is set, and by no other extraction, with or without this
+                       option: they would make it run as the process that extracted it.
+                       What was left out is named on the standard error, so an
+                       incomplete tree says so
   --skip-unsupported   with --to-dir, write what DIR will hold rather than failing on what
                        it will not: an entry whose name is longer than DIR takes is left
                        out, a directory with everything under it, and an extended

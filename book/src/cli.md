@@ -1292,9 +1292,10 @@ Skipped:                /dev/null
 ```
 
 A tree written without its owners is owned by the process that wrote it. A set-user-ID or
-set-group-ID bit there would make a program run as that process. So a file whose recorded
-owner was not set is written without those two bits. A directory keeps its set-group-ID,
-which runs nothing.
+set-group-ID bit there would make a program run as that process. An image may also record
+the extracting user as an owner, which any process may set, and the bits there do the same.
+So a file is written with those two bits by the superuser alone, and only where its recorded
+owner was set. A directory keeps its set-group-ID, which runs nothing.
 
 The reserved attributes are what an unprivileged extraction of a real root filesystem meets
 first. A Debian tree carries `security.capability` on the binaries that hold one, and a tree

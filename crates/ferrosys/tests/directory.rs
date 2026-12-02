@@ -1415,6 +1415,52 @@ fn set_id_bits_go_with_an_owner_that_was_not_applied() {
 }
 
 #[test]
+fn set_id_bits_are_written_by_the_superuser_alone() {
+    // An image may record the extracting user as an owner, and any process may set that one.
+    // With the bits kept, a program from a crafted image would run as whoever extracted it,
+    // for anyone who can reach the tree. So an ordinary user's extraction writes neither bit,
+    // owner applied or not, as GNU tar's writes neither; the superuser's writes both.
+    use ferrosys::ext::{Metadata, TreeBuilder};
+    use ferrosys::{Direction, Property};
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let (uid, gid) = own_ids();
+    let time = Timestamp::from_secs(FAKE);
+    let mine = |mode| Metadata::new(mode, time).owned_by(uid, gid);
+    let source = TreeBuilder::new()
+        .root(mine(0o755))
+        .directory(b"/bin".to_vec(), mine(0o2755))
+        .file(b"/bin/both".to_vec(), b"elf".to_vec(), mine(0o6755))
+        .file(b"/bin/plain".to_vec(), b"elf".to_vec(), mine(0o755));
+    let image = format(source, 16 * MIB, opts()).expect("format the image");
+    let host = tempfile::tempdir().expect("temp dir");
+    let out = destination(&host, "unpacked");
+    let mut reader = Reader::open(io::Cursor::new(image.as_bytes())).expect("open");
+    let report = DirectorySink::new(&out)
+        .expect("open the destination")
+        .write_tree(&mut reader)
+        .expect("every owner is this process's, which it may set");
+    assert!(!report.ownership_dropped, "the owners were applied");
+    let mode = |p: &str| {
+        std::fs::symlink_metadata(out.join(p))
+            .expect("the entry")
+            .permissions()
+            .mode()
+            & 0o7777
+    };
+    assert_eq!(mode("bin"), 0o2755, "a directory keeps its set-group-ID");
+    assert_eq!(mode("bin/plain"), 0o755);
+    let dropped = report
+        .fidelity
+        .count(Direction::Dropped, Property::SpecialBits);
+    if uid == 0 {
+        assert_eq!((mode("bin/both"), dropped), (0o6755, 0));
+    } else {
+        assert_eq!((mode("bin/both"), dropped), (0o755, 1));
+    }
+}
+
+#[test]
 fn attributes_reach_a_node_whose_mode_denies_its_owner_write() {
     // The kernel requires write permission on a node to set a `user.*` attribute, which a
     // recorded mode of 0444 or 0555 takes away. So the attributes are set before the mode,

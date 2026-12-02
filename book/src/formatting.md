@@ -1036,8 +1036,11 @@ Four parts of a tree take privileges:
 By default a host that refuses any of them is `HostError::Unprivileged`, naming the entry.
 `skip_privileged` is the opt-in for an unprivileged extraction. What it left out comes back
 in the `ExtractReport` rather than in silence, as `skipped`, `ownership_dropped`, and
-`dropped_xattrs`. A file whose recorded owner was not set loses its set-user-ID and
-set-group-ID bits. The report's `fidelity` records that drop as `Property::SpecialBits`.
+`dropped_xattrs`.
+
+A file's set-user-ID and set-group-ID bits are written by the superuser where its recorded
+owner was set, and by no other extraction, with `skip_privileged` or without it. The report's
+`fidelity` records each drop as `Property::SpecialBits`.
 
 Some parts of a tree have no place on the destination whatever privilege the process has:
 

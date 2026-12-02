@@ -207,8 +207,8 @@ pub struct ExtractReport {
     /// host declined to write. Two properties are recorded here as dropped. One is an entry's
     /// BSD flags, which a Darwin filesystem records and no destination holds, under
     /// [`skip_unsupported`](DirectorySink::skip_unsupported). The other is the set-user-ID and
-    /// set-group-ID bits of a file whose recorded owner was not set, as
-    /// [`Property::SpecialBits`].
+    /// set-group-ID bits of a file, which are written by the superuser where the recorded
+    /// owner was set and by no other process, as [`Property::SpecialBits`].
     pub fidelity: FidelityReport,
 }
 
@@ -374,6 +374,7 @@ impl DirectorySink {
     pub fn write_tree<T: FsTree>(self, tree: &mut T) -> Result<ExtractReport, HostError> {
         let mut state = Extraction {
             sink: &self,
+            superuser: rustix::process::geteuid().is_root(),
             report: ExtractReport::default(),
             named: HashMap::new(),
             open: Vec::new(),
@@ -470,6 +471,9 @@ impl ExtractReport {
 /// written to.
 struct Extraction<'a> {
     sink: &'a DirectorySink,
+    /// Whether this process runs as the superuser, which decides whether a file keeps its
+    /// set-user-ID and set-group-ID bits.
+    superuser: bool,
     report: ExtractReport,
     /// The first name to reach each node the walk says has more than one. A later name for
     /// one is a hard link to it.
@@ -1176,18 +1180,20 @@ impl Extraction<'_> {
     }
 
     /// The mode a node takes: the recorded one, less the set-user-ID and set-group-ID bits
-    /// where the recorded owner was not applied.
+    /// unless this process is the superuser and applied the recorded owner.
     ///
     /// Those bits make a program run as its owner and its group. A node whose recorded owner
     /// was not set is owned by this process instead, so with them kept, a set-user-ID-root
-    /// program would run as whoever extracted it — and from a crafted image, as the victim of
-    /// whoever can reach the tree. So they are cleared, on anything but a directory, where
-    /// set-group-ID says new entries take its group and runs nothing, and the drop is
-    /// recorded as [`Property::SpecialBits`] in the report's fidelity.
+    /// program would run as whoever extracted it. And an image may record this process's own
+    /// user as an owner, which any process may set: kept there, the bits make a program from a
+    /// crafted image run as whoever extracted it, for whoever can reach the tree. So an
+    /// ordinary user's extraction writes neither bit, as GNU tar's does (observed, 1.35), on
+    /// anything but a directory, where set-group-ID says new entries take its group and runs
+    /// nothing. The drop is recorded as [`Property::SpecialBits`] in the report's fidelity.
     fn applied_mode(&mut self, meta: &Metadata, owned: bool, directory: bool, path: &[u8]) -> Mode {
         let mode = mode_of(meta);
         let set_id = Mode::SUID | Mode::SGID;
-        if owned || directory || !mode.intersects(set_id) {
+        if (owned && self.superuser) || directory || !mode.intersects(set_id) {
             return mode;
         }
         self.report
@@ -1616,12 +1622,50 @@ mod tests {
     fn extraction(sink: &DirectorySink) -> Extraction<'_> {
         Extraction {
             sink,
+            superuser: false,
             report: ExtractReport::default(),
             named: HashMap::new(),
             open: Vec::new(),
             held: Vec::new(),
             left_out: None,
             window: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_file_keeps_its_set_id_bits_where_the_superuser_applied_its_owner_and_nowhere_else() {
+        use crate::Timestamp;
+        let host = tempfile::tempdir().expect("temp dir");
+        let sink = DirectorySink::new(host.path()).expect("an empty destination");
+        let meta = Metadata::new(0o6755, Timestamp::from_secs(0));
+        for superuser in [false, true] {
+            for owned in [false, true] {
+                let mut run = extraction(&sink);
+                run.superuser = superuser;
+                let file = run.applied_mode(&meta, owned, false, b"/f");
+                let dropped = run
+                    .report
+                    .fidelity
+                    .count(Direction::Dropped, Property::SpecialBits);
+                let kept = superuser && owned;
+                assert_eq!(
+                    (file.bits() & 0o7777, dropped),
+                    if kept { (0o6755, 0) } else { (0o755, 1) },
+                    "superuser {superuser}, owner applied {owned}"
+                );
+                // A directory's set-group-ID runs nothing, and stays.
+                let dir = run.applied_mode(&meta, owned, true, b"/d");
+                assert_eq!(dir.bits() & 0o7777, 0o6755);
+                // And a mode with neither bit is the recorded one.
+                let plain = Metadata::new(0o1755, Timestamp::from_secs(0));
+                let mode = run.applied_mode(&plain, owned, false, b"/p");
+                assert_eq!(mode.bits() & 0o7777, 0o1755);
+                let after = run
+                    .report
+                    .fidelity
+                    .count(Direction::Dropped, Property::SpecialBits);
+                assert_eq!(after, dropped);
+            }
         }
     }
 
@@ -1680,6 +1724,8 @@ mod tests {
         std::fs::create_dir(&out).expect("the destination");
         let sink = DirectorySink::new(&out).expect("an empty destination");
         let mut run = extraction(&sink);
+        // The run the scenario is about is the superuser's, which writes every recorded bit.
+        run.superuser = true;
         open_root(&mut run);
 
         let victim = host.path().join("victim");
