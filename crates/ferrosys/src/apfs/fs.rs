@@ -5944,6 +5944,82 @@ mod tests {
         assert_eq!(opened(&|_| {}), None);
     }
 
+    /// A strict read of every name of `image`, each with its attributes and its content or
+    /// target, under caps that keep a claimed size from being allocated.
+    fn read_strictly(image: &[u8]) -> Result<(), ReadError> {
+        let limits = Limits::new()
+            .max_file_bytes(1 << 24)
+            .max_walk_entries(10_000);
+        let options = OpenOptions::new().common(crate::OpenOptions::new().limits(limits));
+        let mut reader = Reader::open_with(Cursor::new(image.to_vec()), &options)?;
+        for entry in reader.walk()? {
+            reader.xattrs(&entry.node)?;
+            if entry.node.is_symlink() {
+                reader.link_target(&entry.node)?;
+            } else if entry.node.is_file() {
+                reader.read_data(&entry.node)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_strict_read_that_refuses_an_image_is_a_scan_that_names_something() {
+        // Every object of two forged containers, one byte of it changed and its checksum made
+        // good again, 3,000 times each: where a strict read of the whole volume refuses the
+        // result, a scan of it reports a finding. A cap the read was held to is no refusal of
+        // the image, and an image no lenient read opens has no scan.
+        let mut queued = Forge::populated();
+        queued.main_queue = vec![(XID - 1, 200, 3), (XID, 210, 1)];
+        let mut refused = 0;
+        for base in [Forge::populated().image(), queued.image()] {
+            let objects: Vec<usize> = (0..base.len() / BLOCK)
+                .filter(|block| {
+                    let object = &base[block * BLOCK..][..BLOCK];
+                    object.iter().any(|b| *b != 0) && crate::apfs::ondisk::verify(object)
+                })
+                .collect();
+            assert!(objects.len() > 12, "{} objects to change", objects.len());
+            let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+            let mut next = || {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed
+            };
+            for _ in 0..3000 {
+                let block = objects[(next() % objects.len() as u64) as usize];
+                let offset = 8 + (next() % (BLOCK as u64 - 8)) as usize;
+                let bits = 1u8 << (next() % 8);
+                let mut image = base.clone();
+                image[block * BLOCK + offset] ^= bits;
+                reseal(&mut image, block as u64);
+                let strict = match read_strictly(&image) {
+                    Ok(())
+                    | Err(
+                        ReadError::FileTooLarge { .. }
+                        | ReadError::AttributeTooLarge { .. }
+                        | ReadError::TooManyEntries { .. }
+                        | ReadError::WalkTooLarge { .. },
+                    ) => continue,
+                    Err(strict) => strict,
+                };
+                refused += 1;
+                let common = crate::OpenOptions::new().policy(ReadPolicy::Lenient);
+                let options = OpenOptions::new().common(common);
+                let Ok(mut reader) = Reader::open_with(Cursor::new(image), &options) else {
+                    continue;
+                };
+                assert!(
+                    !reader.scan().anomalies().is_empty(),
+                    "block {block}, byte {offset}, bit {bits:#x}: a strict read refuses the \
+                     image ({strict}) and a scan reports nothing"
+                );
+            }
+        }
+        assert!(refused > 500, "{refused} changes a strict read refused");
+    }
+
     #[test]
     fn an_entry_filed_under_another_hash_is_found_by_the_read_that_lists_it() {
         // `/astray`, filed under the hash of another name.
