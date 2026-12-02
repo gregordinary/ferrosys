@@ -272,12 +272,14 @@ impl FileExtentItem {
 
     /// Whether this record covers a run of the file that was never written.
     ///
-    /// A hole is an addressed record whose extent address is zero, which is how a file with
-    /// `no-holes` cleared spells a gap. With `no-holes` set the gap has no record at all, and
-    /// a reader has to notice the *absence* — so both forms exist and a reader handles both.
+    /// A hole is a record of the regular shape whose extent address is zero, which is how a
+    /// file with `no-holes` cleared spells a gap. With `no-holes` set the gap has no record at
+    /// all, and a reader has to notice the *absence* — so both forms exist and a reader
+    /// handles both. A record of a shape the format has not defined is no hole whatever
+    /// address it carries: what it stands for is not known, so it is not known to be zeros.
     #[must_use]
     pub const fn is_hole(&self) -> bool {
-        !self.kind.is_inline() && self.disk_bytenr == 0
+        matches!(self.kind, ExtentKind::Regular) && self.disk_bytenr == 0
     }
 }
 
@@ -420,5 +422,20 @@ mod tests {
         assert_eq!(ExtentKind::from_u8(7), ExtentKind::Unknown(7));
         assert_eq!(ExtentKind::from_u8(7).to_u8(), 7);
         assert!(!ExtentKind::from_u8(7).is_inline());
+    }
+
+    #[test]
+    fn only_a_regular_record_at_address_zero_is_a_hole() {
+        let at_zero = |kind| FileExtentItem {
+            kind,
+            disk_bytenr: 0,
+            disk_num_bytes: 0,
+            ..a_regular_extent()
+        };
+        assert!(at_zero(ExtentKind::Regular).is_hole());
+        // A shape nothing defines is not known to stand for zeros.
+        assert!(!at_zero(ExtentKind::Unknown(9)).is_hole());
+        assert!(!at_zero(ExtentKind::Inline).is_hole());
+        assert!(!a_regular_extent().is_hole());
     }
 }
