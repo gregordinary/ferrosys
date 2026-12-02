@@ -434,8 +434,12 @@ pub fn e2fsck_clean(path: &Path) -> Result<(), String> {
 }
 
 /// Run `fsck.fat -n`: the FAT family's counterpart to [`e2fsck_clean`], and the same
-/// contract. `-n` answers no to every repair, so the image is never modified and the
-/// exit status is a verdict rather than a report of what was fixed.
+/// contract. `-n` answers no to every repair, so the image is never modified.
+///
+/// **The exit status is not the whole verdict.** The pinned `fsck.fat` reports a backup
+/// boot sector that differs from the primary, declines to fix it, and exits zero
+/// (observed). So a clean check here is a zero exit *and* output made of nothing but the
+/// lines [`is_clean_fsck_fat_line`] admits.
 ///
 /// The `Ok` case carries what the checker said. A FAT checker's summary line is a
 /// count of files and used clusters, which is a second opinion on what an image
@@ -447,21 +451,63 @@ pub fn fsck_fat_clean(path: &Path) -> Result<String, String> {
         .arg(path)
         .output()
         .map_err(|e| format!("spawn fsck.fat: {e}"))?;
-    let said = format!(
-        "stdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    if out.status.success() {
+    verdict("fsck.fat", &out, is_clean_fsck_fat_line)
+}
+
+/// A checker's verdict from how it exited and from every line it printed: clean where the
+/// exit is zero and `clean_line` admits each line of both streams.
+fn verdict(
+    name: &str,
+    out: &std::process::Output,
+    clean_line: fn(&str) -> bool,
+) -> Result<String, String> {
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let said = format!("stdout:\n{stdout}\nstderr:\n{stderr}");
+    if !out.status.success() {
+        return Err(format!("{name} exited {:?}\n{said}", out.status.code()));
+    }
+    let unexpected: Vec<&str> = stdout
+        .lines()
+        .chain(stderr.lines())
+        .filter(|line| !clean_line(line))
+        .collect();
+    if unexpected.is_empty() {
         Ok(said)
     } else {
-        Err(format!("fsck.fat exited {:?}\n{said}", out.status.code()))
+        Err(format!(
+            "{name} exited 0 and reported {unexpected:?}\n{said}"
+        ))
     }
 }
 
+/// Whether `line` is one `fsck.fat -n` prints for a volume it found nothing to report
+/// about: its banner, or the summary that counts the files and clusters it walked, as
+/// `<image>: 3 files, 12/4087 clusters`. The pinned release's clean output is those two
+/// lines and nothing else (observed).
+pub fn is_clean_fsck_fat_line(line: &str) -> bool {
+    let summary = line
+        .rsplit_once(": ")
+        .and_then(|(_, counts)| counts.strip_suffix(" clusters"))
+        .and_then(|counts| counts.split_once(" files, "))
+        .is_some_and(|(files, clusters)| {
+            let whole =
+                |digits: &str| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
+            whole(files)
+                && clusters
+                    .split_once('/')
+                    .is_some_and(|(used, total)| whole(used) && whole(total))
+        });
+    line.is_empty() || line.starts_with("fsck.fat ") || summary
+}
+
 /// Run `fsck.exfat -n`: the exFAT family's counterpart to [`e2fsck_clean`], and the
-/// same contract. `-n` answers no to every repair, so the image is never modified and
-/// the exit status is a verdict rather than a report of what was fixed.
+/// same contract. `-n` answers no to every repair, so the image is never modified.
+///
+/// **The exit status is not the whole verdict.** The pinned `fsck.exfat` reports a
+/// directory entry of a type it does not know, is answered no, and then calls the volume
+/// clean and exits zero (observed). So a clean check here is a zero exit *and* output made
+/// of nothing but the lines [`is_clean_fsck_exfat_line`] admits.
 ///
 /// The `Ok` case carries what the checker said, for the reason [`fsck_fat_clean`]'s
 /// does: the summary line counts the directories and files it found, which is a second
@@ -478,16 +524,23 @@ pub fn fsck_exfat_clean(path: &Path) -> Result<String, String> {
         .arg(path)
         .output()
         .map_err(|e| format!("spawn fsck.exfat: {e}"))?;
-    let said = format!(
-        "stdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    if out.status.success() {
-        Ok(said)
-    } else {
-        Err(format!("fsck.exfat exited {:?}\n{said}", out.status.code()))
-    }
+    verdict("fsck.exfat", &out, is_clean_fsck_exfat_line)
+}
+
+/// Whether `line` is one `fsck.exfat -n` prints for a volume it found nothing to report
+/// about: the suite's banner, or the summary that calls the volume clean and counts what it
+/// walked, as `<image>: clean. directories 1, files 0`. The pinned release's clean output
+/// is those two lines and nothing else (observed).
+pub fn is_clean_fsck_exfat_line(line: &str) -> bool {
+    let summary = line
+        .rsplit_once(": clean. directories ")
+        .and_then(|(_, counts)| counts.split_once(", files "))
+        .is_some_and(|(directories, files)| {
+            let whole =
+                |digits: &str| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
+            whole(directories) && whole(files)
+        });
+    line.is_empty() || line.starts_with("exfatprogs version : ") || summary
 }
 
 /// Run `btrfs check`: the btrfs family's counterpart to [`e2fsck_clean`], and the same

@@ -1210,6 +1210,49 @@ fn the_checker_accepts_the_baseline_across_the_matrix() {
 }
 
 #[test]
+fn the_checker_reports_an_entry_type_it_does_not_know_and_exits_zero() {
+    if !available("mkfs.exfat") || !available("fsck.exfat") {
+        return;
+    }
+    let volume = &VOLUMES[0];
+    let (image, boot) = formatted(volume);
+    fsck_exfat_clean(image.path()).expect("the volume is clean before the damage");
+
+    // A stream extension where a primary entry belongs: the type byte of the first slot
+    // the root directory leaves free.
+    let root = Root::read(image.path(), &boot);
+    write_at(image.path(), root.free_slot, &[0xC0]);
+
+    // The fixture is the checker's own behaviour, so it is asserted before the helper is:
+    // the complaint is printed, the volume is called clean, and the exit is zero.
+    let out = tool("fsck.exfat")
+        .arg("-n")
+        .arg(image.path())
+        .output()
+        .expect("spawn fsck.exfat");
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.status.success(),
+        "the pinned checker exits non-zero over an unknown entry type: {said}"
+    );
+    assert!(
+        said.contains("unknown entry type 0xc0"),
+        "the pinned checker says nothing of an unknown entry type: {said}"
+    );
+
+    let verdict = fsck_exfat_clean(image.path());
+    assert!(
+        verdict.is_err(),
+        "a report naming a fault passed as clean because the checker exited zero. It \
+         said: {verdict:?}"
+    );
+}
+
+#[test]
 fn the_checker_accepts_a_hand_built_directory_entry_set() {
     if !available("mkfs.exfat") || !available("fsck.exfat") {
         return;

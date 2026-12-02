@@ -3378,12 +3378,23 @@ fn fsck_fat_available() -> bool {
     available("fsck.fat")
 }
 
-/// Check a FAT image with `fsck.fat -n`, which answers no to every repair — so the image is
-/// never modified and the exit status is a verdict rather than a report of what was fixed.
+/// Check a FAT image with `fsck.fat -n`, which answers no to every repair, so the image is
+/// never modified.
+///
+/// The verdict is what the checker said as well as how it exited: the pinned `fsck.fat`
+/// reports a backup boot sector that differs from the primary and exits zero (observed). A
+/// clean volume's report is the banner and the line that counts its files and clusters.
 fn fsck_fat_clean(image: &Path) {
-    if let Err(report) = checked(tool("fsck.fat").arg("-n").arg(image), "fsck.fat") {
-        panic!("fsck.fat faulted the image\n{report}");
-    }
+    let report = match checked(tool("fsck.fat").arg("-n").arg(image), "fsck.fat") {
+        Ok(report) => report,
+        Err(report) => panic!("fsck.fat faulted the image\n{report}"),
+    };
+    let fault = report.lines().find(|line| {
+        !line.is_empty()
+            && !line.starts_with("fsck.fat ")
+            && !(line.contains(" files, ") && line.ends_with(" clusters"))
+    });
+    assert!(fault.is_none(), "fsck.fat passed over a fault\n{report}");
 }
 
 /// A serial number in the form the tool prints and reads.
@@ -3782,13 +3793,24 @@ fn a_fat_build_refuses_what_it_would_lose_until_it_is_told_it_may() {
 /// The volume serial the exFAT gates write, in the form the tool prints and reads.
 const EXFAT_SERIAL: &str = "5E71-A10C";
 
-/// Check an exFAT volume with `fsck.exfat -n`, which answers no to every repair — so the
-/// image is never modified and the exit status is a verdict rather than a report of what was
-/// fixed.
+/// Check an exFAT volume with `fsck.exfat -n`, which answers no to every repair, so the
+/// image is never modified.
+///
+/// The verdict is what the checker said as well as how it exited: the pinned `fsck.exfat`
+/// reports a directory entry of a type it does not know, then calls the volume clean and
+/// exits zero (observed). A clean volume's report is the banner and the line that calls it
+/// clean and counts its directories and files.
 fn fsck_exfat_clean(image: &Path) {
-    if let Err(report) = checked(tool("fsck.exfat").arg("-n").arg(image), "fsck.exfat") {
-        panic!("fsck.exfat faulted the image\n{report}");
-    }
+    let report = match checked(tool("fsck.exfat").arg("-n").arg(image), "fsck.exfat") {
+        Ok(report) => report,
+        Err(report) => panic!("fsck.exfat faulted the image\n{report}"),
+    };
+    let fault = report.lines().find(|line| {
+        !line.is_empty()
+            && !line.starts_with("exfatprogs version : ")
+            && !line.contains(": clean. directories ")
+    });
+    assert!(fault.is_none(), "fsck.exfat passed over a fault\n{report}");
 }
 
 /// Format the ESP tree as an exFAT volume, accepting the two losses a host tree always takes.

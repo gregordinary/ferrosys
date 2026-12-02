@@ -510,6 +510,56 @@ fn the_checker_rejects_a_fat_copy_that_diverges_from_its_mirror() {
 }
 
 #[test]
+fn the_checker_reports_a_differing_backup_boot_sector_and_exits_zero() {
+    if !available("mkfs.fat") || !available("fsck.fat") {
+        return;
+    }
+    let edge = EDGES
+        .iter()
+        .find(|edge| edge.kind == FatKind::Fat32)
+        .expect("a FAT32 row, the one type that carries a backup boot sector");
+    let (image, _) = formatted(edge);
+    fsck_fat_clean(image.path()).expect("the image is healthy before the damage");
+
+    // One byte of the OEM name in the backup, found through `BPB_BkBootSec` at offset 50.
+    let boot = read_at(image.path(), 0, 512);
+    let backup = u64::from(u16::from_le_bytes([boot[50], boot[51]]));
+    assert_ne!(
+        backup, 0,
+        "the baseline wrote a FAT32 without a backup boot sector"
+    );
+    let offset = backup * SECTOR + 3;
+    let mut byte = read_at(image.path(), offset, 1);
+    byte[0] ^= 0x01;
+    write_at(image.path(), offset, &byte);
+
+    // The fixture is the checker's own behaviour, so it is asserted before the helper is:
+    // the complaint is printed and the exit is zero. A release that exits non-zero here
+    // makes this gate a test of nothing, and it says so.
+    let out = tool("fsck.fat")
+        .arg("-n")
+        .arg(image.path())
+        .output()
+        .expect("spawn fsck.fat");
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "the pinned checker exits non-zero over a differing backup: {said}"
+    );
+    assert!(
+        said.contains("differences between boot sector and its backup"),
+        "the pinned checker says nothing of a differing backup: {said}"
+    );
+
+    let verdict = fsck_fat_clean(image.path());
+    assert!(
+        verdict.is_err(),
+        "a report naming a fault passed as clean because the checker exited zero. It \
+         said: {verdict:?}"
+    );
+}
+
+#[test]
 fn the_checker_rejects_a_cluster_chain_that_loops() {
     if !available("mkfs.fat") || !available("fsck.fat") || !available("mcopy") {
         return;
