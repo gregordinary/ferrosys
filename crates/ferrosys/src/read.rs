@@ -1167,6 +1167,17 @@ pub enum ReadError {
         /// The directory inode named twice.
         inode: u32,
     },
+    /// A block of an inode's mapping — an extent tree node, or an indirect block of a block
+    /// map — is one another mapping already names, or one this map names twice. A mapping
+    /// block belongs to one place in one inode's map, so the two disagree about what the
+    /// block holds. A scan follows the block from the first place that names it and reports
+    /// each later one.
+    #[error("block {block} is named as a mapping block by more than one place in the inode maps")]
+    #[non_exhaustive]
+    MappingBlockShared {
+        /// The block named again.
+        block: u64,
+    },
     /// The directories claim more blocks between them than the filesystem holds, so a block
     /// belongs to more than one directory, or a directory names blocks it does not have.
     /// Directory inode `inode` is where the sum passes the filesystem's blocks. A directory
@@ -1695,6 +1706,16 @@ impl ReadError {
                 Category::Directory,
                 Location {
                     inode: Some(*inode),
+                    ..Location::default()
+                },
+            ),
+            // Two claims on one mapping block: each parses, and they disagree about whose
+            // it is.
+            ReadError::MappingBlockShared { block } => (
+                Severity::Integrity,
+                Category::Inode,
+                Location {
+                    block: Some(*block),
                     ..Location::default()
                 },
             ),
@@ -4541,8 +4562,13 @@ impl<R: Read + Seek> Reader<R> {
                     }
                     // Read each external node once across the scan: a node another tree
                     // reached first is not read again, so crafted trees sharing their nodes
-                    // cannot fan the walk out unbounded.
+                    // cannot fan the walk out unbounded. It is named, since what that other
+                    // tree's walk found in it says nothing of this one.
                     if !visited.insert(idx.leaf) {
+                        out.push(anomaly_at_inode(
+                            &ReadError::MappingBlockShared { block: idx.leaf },
+                            ctx.ino,
+                        ));
                         continue;
                     }
                     let lo = u64::from(idx.block);
@@ -5112,7 +5138,7 @@ impl<R: Read + Seek> Reader<R> {
     /// structure a read would follow but allocates nothing per logical block, so a
     /// hostile `i_size` cannot turn a scan into the runaway allocation materializing
     /// the full hole-padded map would be. The walk reads each indirect block once — a
-    /// block reached twice is a cyclic or fan-out map and is not followed again — and
+    /// block reached twice is a cyclic or fan-out map, reported and not followed again — and
     /// is [`INDIRECT_LEVELS`] deep by construction, so it is bounded by the blocks the
     /// filesystem actually holds.
     fn scan_block_map(
@@ -5146,9 +5172,10 @@ impl<R: Read + Seek> Reader<R> {
             return Ok(());
         }
         // A repeated indirect block is a cycle or fan-out, not a map: validated once, it
-        // is not walked again, so a crafted map cannot fan the walk out without bound.
+        // is not walked again, so a crafted map cannot fan the walk out without bound. It
+        // is this map's fault where it is met again, in this inode or after another.
         if !visited.insert(block) {
-            return Ok(());
+            return Err(ReadError::MappingBlockShared { block });
         }
         // The pointer at this block is bounded by the read of it; the ones it holds are
         // bounded below, where they are validated without being read.
@@ -10396,6 +10423,105 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert!(!report.is_truncated(), "this image is fully scanned");
+    }
+
+    #[test]
+    fn a_mapping_block_two_inodes_name_is_reported_for_the_second() {
+        // One extent node, and two files whose roots are each an index entry naming it. A
+        // scan follows the node from the first file and reads it once, and says of the
+        // second that its map names a block another map holds. Without that, whatever the
+        // second file's tree did with the node went unexamined and unreported.
+        let time = Timestamp::from_secs(1_700_000_000);
+        let src = TreeBuilder::new()
+            .file(b"/f".to_vec(), b"x".to_vec(), Metadata::new(0o644, time))
+            .file(b"/g".to_vec(), b"y".to_vec(), Metadata::new(0o644, time));
+        let pristine = format(src, 64 * MIB, opts_no_csum()).unwrap().into_bytes();
+        let (f, g, data, blocks_count) = {
+            let mut r = Reader::open(std::io::Cursor::new(&pristine)).unwrap();
+            let (f, inode) = r.lookup(b"/f").unwrap();
+            let g = r.lookup(b"/g").unwrap().0;
+            (f, g, r.data_blocks(&inode).unwrap()[0], r.superblock().blocks_count)
+        };
+        assert!(f < g);
+        // The node: a leaf mapping one block, written to a block near the end of the
+        // filesystem that nothing else names.
+        let node_block = blocks_count - 2;
+        let mut node = vec![0u8; 4096];
+        crate::extent::write_node(
+            &ExtentNode::Leaves(vec![crate::ondisk::ExtentLeaf {
+                block: 0,
+                len: 1,
+                start: data,
+                initialized: true,
+            }]),
+            crate::extent::node_capacity(4096),
+            &mut node,
+        )
+        .expect("a well-formed node");
+        let point_at_node = |bytes: &mut Vec<u8>, ino: u32| {
+            // `i_block` is 0x28 into the inode, `eh_depth` six bytes into that, and the
+            // first entry after the header becomes the index entry.
+            let off = inode_offset(bytes, ino) + 0x28;
+            put_u16(&mut bytes[off..], 6, 1);
+            let entry = crate::ondisk::ExtentIdx {
+                block: 0,
+                leaf: node_block,
+            }
+            .to_bytes();
+            bytes[off + EXTENT_ENTRY_SIZE..off + 2 * EXTENT_ENTRY_SIZE].copy_from_slice(&entry);
+        };
+        let at = usize::try_from(node_block).unwrap() * 4096;
+
+        // One file through the node is a tree like any other.
+        let mut one = pristine.clone();
+        one[at..at + 4096].copy_from_slice(&node);
+        point_at_node(&mut one, f);
+        let mut r = Reader::open(std::io::Cursor::new(&one)).unwrap();
+        assert!(r.scan().is_clean(), "{:?}", r.scan().anomalies());
+
+        // Two is one finding, against the second.
+        let mut two = one.clone();
+        point_at_node(&mut two, g);
+        let mut r = Reader::open(std::io::Cursor::new(&two)).unwrap();
+        let report = r.scan();
+        assert_eq!(report.anomalies().len(), 1, "{:?}", report.anomalies());
+        let named = &report.anomalies()[0];
+        assert_eq!(named.severity, Severity::Integrity);
+        assert_eq!(named.location.inode, Some(g));
+        assert_eq!(named.location.block, Some(node_block));
+    }
+
+    #[test]
+    fn an_indirect_block_two_block_maps_name_is_reported_for_the_second() {
+        // The same in the block-mapped family: two files whose single-indirect pointer, the
+        // thirteenth word of `i_block`, names one block. The block is all zeros, a map of
+        // holes, so nothing but its being shared is there to report.
+        let time = Timestamp::from_secs(1_700_000_000);
+        let src = TreeBuilder::new()
+            .file(b"/f".to_vec(), b"x".to_vec(), Metadata::new(0o644, time))
+            .file(b"/g".to_vec(), b"y".to_vec(), Metadata::new(0o644, time));
+        let mut options = opts();
+        options.feature = FeatureSet::EXT2;
+        let mut bytes = format(src, 16 * MIB, options).unwrap().into_bytes();
+        let (f, g, blocks_count) = {
+            let mut r = Reader::open(std::io::Cursor::new(&bytes)).unwrap();
+            assert!(r.scan().is_clean(), "{:?}", r.scan().anomalies());
+            (
+                r.lookup(b"/f").unwrap().0,
+                r.lookup(b"/g").unwrap().0,
+                r.superblock().blocks_count,
+            )
+        };
+        let shared = u32::try_from(blocks_count - 2).unwrap();
+        for ino in [f, g] {
+            let at = inode_offset(&bytes, ino) + 0x28 + 12 * 4;
+            bytes[at..at + 4].copy_from_slice(&shared.to_le_bytes());
+        }
+        let mut r = Reader::open(std::io::Cursor::new(&bytes)).unwrap();
+        let report = r.scan();
+        assert_eq!(report.anomalies().len(), 1, "{:?}", report.anomalies());
+        assert_eq!(report.anomalies()[0].location.inode, Some(f.max(g)));
+        assert_eq!(report.anomalies()[0].location.block, Some(u64::from(shared)));
     }
 
     #[test]
