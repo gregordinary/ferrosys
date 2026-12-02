@@ -19,6 +19,11 @@ grep can tell a test module from the code beside it.
 
 So each rule declares its scope, and this strips `mod tests` bodies for the rules that ask
 it to.
+
+What it reads is every crate's `src`. Each rule's home is an item inside a crate, which an
+integration test, a fuzz target and another crate's tests cannot call, so a hit there
+would name a function its reader has no way to reach. A body copied between those files
+is ci/duplicate-bodies.py's to find, and it reads them.
 """
 
 import re

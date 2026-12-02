@@ -14,9 +14,9 @@ so nobody has written a rule for it. The two together are the census and the swe
 
 Similarity, not equality. Code transcribed from one module to another is edited as it
 lands — a different type, a different field, a different error — so the pair this is
-looking for is rarely identical and an exact comparison finds almost none of them. Two
-functions this crate had transcribed between its readers measured 89% and 37% alike; the
-89% one is the copy, and the 37% one is two algorithms that resemble each other.
+looking for is rarely identical and an exact comparison finds almost none of them. A
+function transcribed between two readers and edited to fit measures 89% alike, and two
+algorithms that resemble each other measure 37%.
 
 So bodies are compared as sets of overlapping token runs, and a pair over THRESHOLD is
 reported. That number is a judgement: high enough that resembling each other is not
@@ -25,6 +25,13 @@ enough, low enough that renaming a few things while copying does not hide it.
 A pair under MIN_STATEMENTS is not reported at all. Short bodies coincide for reasons that
 are not copying, and a gate that cries about every two-line accessor is a gate somebody
 turns off.
+
+Where it looks: every crate's sources, its integration tests, and the fuzz targets. A helper
+copied from one crate's tests into another's drifts as a copied function does, and the
+copy that stops being updated is the one a gate was resting on. Inside one test file, two
+tests set up one fixture and assert different things about it, which is what a test file
+is for, so a pair within a single file outside `src` is not a finding. A pair across files
+is.
 
 An accepted pair is one someone has looked at and written a reason for, in
 ci/duplicate-bodies.txt. Same discipline as the allowlist next door: a pair with no reason
@@ -46,9 +53,9 @@ MIN_STATEMENTS = 6
 
 # How alike two bodies must be to be reported, as a Jaccard ratio over their token runs.
 #
-# Calibrated against a pair this crate is known to have carried — `walk_children`,
-# transcribed between the two readers and edited as it landed — which measures 0.66. Two
-# algorithms that merely rhyme (`walk_with`, same pair of files) measure 0.41.
+# Calibrated on a transcription: a walk over a directory's children copied from one reader
+# into another and edited to fit measures 0.66. Two algorithms that merely rhyme, the two
+# readers' whole-tree walks, measure 0.41.
 #
 # There is no number that separates the two cleanly. The transcription at 0.66 sits *below*
 # benign test pairs at 0.70 to 0.79, because two tests that set up the same fixture and
@@ -151,8 +158,14 @@ def main():
     sources = sorted(ROOT.glob("crates/*/src/**/*.rs"))
     if not sources:
         sys.exit("no sources found: the gate would pass by looking at nothing")
+    beside = sorted(
+        set(ROOT.glob("crates/*/tests/**/*.rs")) | set(ROOT.glob("crates/*/fuzz/fuzz_targets/*.rs"))
+    )
+    if not beside:
+        sys.exit("no tests or fuzz targets found: the gate would pass by looking at less")
+    outside_src = {str(path.relative_to(ROOT)) for path in beside}
     bodies = []
-    for path in sources:
+    for path in sources + beside:
         rel = path.relative_to(ROOT)
         for name, line, end, sh in functions(path):
             if sh:
@@ -176,6 +189,18 @@ def main():
             for j in range(i + 1, len(sites)):
                 candidates.add((sites[i], sites[j]))
 
+    # A body written out many times over shares every one of its runs with all its copies,
+    # so the cut above drops all of them and the most-copied body in the tree is the one
+    # body never compared. Bodies that are run for run the same are paired here whatever
+    # their number.
+    same = defaultdict(list)
+    for i, entry in enumerate(bodies):
+        same[entry[3]].append(i)
+    for sites in same.values():
+        for i in range(len(sites)):
+            for j in range(i + 1, len(sites)):
+                candidates.add((sites[i], sites[j]))
+
     found = []
     for i, j in candidates:
         name_a, line_a, end_a, sh_a, file_a = bodies[i]
@@ -183,6 +208,9 @@ def main():
         # A function declared inside another is not a copy of it: the outer body contains
         # the inner one, so the two are alike by construction.
         if file_a == file_b and (line_a <= line_b <= end_a or line_b <= line_a <= end_b):
+            continue
+        # Two tests in one test file, over one fixture.
+        if file_a == file_b and file_a in outside_src:
             continue
         ratio = similarity(sh_a, sh_b)
         if ratio >= THRESHOLD:
@@ -232,7 +260,7 @@ def main():
         return 1
 
     print(
-        f"duplicate bodies: {len(bodies)} bodies over {len(sources)} files, "
+        f"duplicate bodies: {len(bodies)} bodies over {len(sources) + len(beside)} files, "
         f"{len(accepted)} accepted pairs, nothing written twice"
     )
     return 0
