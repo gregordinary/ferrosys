@@ -187,9 +187,17 @@ The guide and the API reference go to GitHub Pages together:
   built with [mdbook](https://rust-lang.github.io/mdBook/) from [`book/`](book). Build it
   locally with `mdbook serve book` or `mdbook build book`.
 - **[The API reference](https://gregordinary.github.io/ferrosys/api/)** is rustdoc for
-  the crate, every feature included. `cargo doc --no-deps --all-features` generates it. The
-  command `mdbook test book -L target/debug/deps` compiles the guide's code examples against
-  the crate, so the examples and the API agree.
+  the crate, every feature included. `cargo doc --no-deps --all-features` generates it.
+
+The guide's code examples compile against the crate, so the examples and the API agree.
+Build the crate into a directory of its own, then test the guide with the toolchain that
+built it:
+
+```sh
+cargo build --features fat,exfat,btrfs,apfs --target-dir target/book
+RUSTUP_TOOLCHAIN="$(rustup show active-toolchain | cut -d' ' -f1)" \
+    mdbook test book -L target/book/debug/deps
+```
 
 ## License
 

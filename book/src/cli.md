@@ -317,9 +317,9 @@ ones past it. A tree that needs that record is refused under a list that clears 
 #### `--grow`
 
 `--grow` sizes the reserved descriptor blocks that let the filesystem grow online without
-relocating its descriptor table. It defaults to `max`, which reserves the most the format
-allows. `--grow 4G` reserves exactly enough to reach a known target, and `--grow none`
-reserves nothing.
+relocating its descriptor table. It defaults to `max`, which reserves as much as the format
+allows within 1/64 of the filesystem. `--grow 4G` reserves exactly enough to reach a known
+target, and `--grow none` reserves nothing.
 
 #### `--block-size` and `--inode-size`
 

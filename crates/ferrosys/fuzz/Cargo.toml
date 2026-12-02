@@ -13,13 +13,13 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4.13"
 # `tar` for the archive target: the parser reads untrusted input, so it is fuzzed
-# alongside the readers rather than left to the crate's own tests. `fat`, `exfat`, `btrfs` and
-# `apfs` for those families' reader targets, and the compression features so the btrfs and
-# APFS targets can reach the decoders from a seed holding compressed files — without them
-# `read_data` answers `UnsupportedCompression` before a decoder runs, and the fuzzer exercises
-# the refusal instead of the code the contract is about. Each is named here rather than taken from the
-# default feature set, so what the targets reach does not move with it.
-ferrosys = { path = "..", features = ["tar", "fat", "exfat", "btrfs", "apfs", "lzo", "zlib", "zstd", "lzvn", "lzfse", "lzbitmap"] }
+# alongside the readers as well as by the crate's own tests. `ext`, `fat`, `exfat`, `btrfs`
+# and `apfs` for those families' reader targets, and the compression features so the btrfs
+# and APFS targets can reach the decoders from a seed holding compressed files: a build
+# without them answers `UnsupportedCompression` from `read_data` before a decoder runs, and
+# the fuzzer exercises the refusal instead of the code the contract is about. The default
+# set is off and each feature is named, so what the targets reach is what this line says.
+ferrosys = { path = "..", default-features = false, features = ["ext", "tar", "fat", "exfat", "btrfs", "apfs", "lzo", "zlib", "zstd", "lzvn", "lzfse", "lzbitmap"] }
 
 [[bin]]
 name = "reader_scan"

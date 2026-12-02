@@ -1087,7 +1087,7 @@ geometry (ext):
                          max    (default) as much as the format allows without spending
                                 more than 1/64 of the filesystem on it: the full ~8 TiB
                                 reach from 256M up, and a proportional share below that,
-                                so a 16M image reserves 64 blocks and still grows to 512G
+                                so a 16M image reserves 64 blocks and still grows to 520G
                        The format summary reports what was reserved and what is left free
   --journal auto|N     the journal's size in filesystem blocks (default: sized from the
                        filesystem). The journal is a real file and costs its size in free
