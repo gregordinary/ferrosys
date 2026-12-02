@@ -154,6 +154,13 @@ pub enum Mirror {
     /// copy's. A filesystem written over the start of a device that held another leaves that
     /// one's copies wherever the new one wrote none of its own, at a generation of its own.
     Foreign,
+    /// A superblock newer than the one the filesystem is read through, whose chunk tree or
+    /// root tree could not be read. A lenient read passes over such a copy for the next
+    /// newest, whose trees it can reach, and records the copy as this.
+    Unreadable {
+        /// The transaction the copy records.
+        generation: u64,
+    },
 }
 
 impl Mirror {
@@ -264,7 +271,9 @@ impl<R: Read + Seek> Volume<R> {
     /// that is missing, damaged, misplaced, behind the chosen one, of another filesystem, or at
     /// its generation without being a copy of it is also a refusal.
     /// Under [`ReadPolicy::Lenient`] every one of those is recorded in
-    /// [`mirrors`](Self::mirrors) and the filesystem opens.
+    /// [`mirrors`](Self::mirrors) and the filesystem opens. A lenient open also reads through
+    /// the next newest copy where the newest names a chunk tree or a root tree that cannot be
+    /// read, and records the newer one as [`Mirror::Unreadable`].
     pub fn open_with(src: R, options: OpenOptions) -> Result<Self, ReadError> {
         let base = options.base;
         let mut src = Bounded::new(src, base, options.len);
@@ -345,13 +354,18 @@ impl<R: Read + Seek> Volume<R> {
 
         // The filesystem's own rule for which copy is live: the newest. Ties go to the
         // earliest location, which is the one every tool reads first.
-        let chosen = candidates
+        let mut order: Vec<usize> = candidates
             .iter()
             .enumerate()
-            .filter_map(|(index, copy)| copy.as_ref().map(|(sb, _)| (index, sb)))
-            .max_by_key(|(index, sb)| (sb.generation, std::cmp::Reverse(*index)))
-            .map(|(index, _)| index);
-        let Some(chosen) = chosen else {
+            .filter_map(|(index, copy)| copy.as_ref().map(|_| index))
+            .collect();
+        order.sort_by_key(|&index| {
+            let generation = candidates[index]
+                .as_ref()
+                .map_or(0, |(sb, _)| sb.generation);
+            (std::cmp::Reverse(generation), index)
+        });
+        if order.is_empty() {
             // Nothing usable. Which of these went wrong is worth telling apart: a source with
             // no btrfs in it is a different answer from a btrfs whose superblock has been
             // damaged, or from one checksummed in a way nothing here computes, and a caller
@@ -375,78 +389,139 @@ impl<R: Read + Seek> Volume<R> {
                     _ => None,
                 })
                 .unwrap_or(ReadError::NotBtrfs));
-        };
+        }
+
+        // The newest copy is the filesystem wherever its trees read. Where they do not, a
+        // lenient read takes the next newest: a copy that names a chunk tree or a root tree
+        // that cannot be read describes no filesystem a read can reach, and an older copy
+        // whose trees are all there describes one. The first refusal is the answer where no
+        // copy opens, and a strict read asks the newest alone.
+        let mut passed_over: Vec<(usize, u64)> = Vec::new();
+        let mut first_refusal: Option<ReadError> = None;
+        let last = order.len() - 1;
+        for (nth, &chosen) in order.iter().enumerate() {
+            let generation = candidates[chosen]
+                .as_ref()
+                .map_or(0, |(sb, _)| sb.generation);
+            match Self::through(src, &options, chosen, found, &candidates, &records) {
+                Ok(mut volume) => {
+                    for &(index, generation) in &passed_over {
+                        volume.mirrors[index] = Mirror::Unreadable { generation };
+                    }
+                    return Ok(volume);
+                }
+                Err((refusal, returned)) => {
+                    src = returned;
+                    let retry = options.policy == ReadPolicy::Lenient
+                        && nth < last
+                        && names_unreadable_trees(&refusal);
+                    first_refusal.get_or_insert(refusal);
+                    if !retry {
+                        break;
+                    }
+                    passed_over.push((chosen, generation));
+                }
+            }
+        }
+        Err(first_refusal.expect("at least one copy was tried, and it was refused"))
+    }
+
+    /// Open the filesystem through the superblock copy at `chosen`, handing the source back
+    /// with the refusal where that copy does not open.
+    ///
+    /// Everything that depends on which copy is the live one is decided here: what each other
+    /// copy is relative to it, what a strict read refuses of them, and whether the chunk tree
+    /// and the top of the root tree it names can be read.
+    fn through(
+        mut src: Bounded<R>,
+        options: &OpenOptions,
+        chosen: usize,
+        mut found: [Mirror; MIRRORS.len()],
+        candidates: &[Option<(SuperBlock, ChecksumType)>; MIRRORS.len()],
+        records: &[Option<Vec<u8>>; MIRRORS.len()],
+    ) -> Result<Self, (ReadError, Bounded<R>)> {
+        let base = options.base;
         let (superblock, checksum) = candidates[chosen]
-            .take()
+            .clone()
             .expect("the chosen copy was parsed");
+        let prepared = (|| {
+            check_readable(&superblock)?;
 
-        check_readable(&superblock)?;
-
-        // A copy at the live generation is the live record but for its checksum and its own
-        // location, which is how every transaction writes them. One that differs anywhere
-        // else is not a copy of this filesystem's live state, however well its checksum
-        // covers it.
-        let live = records[chosen].take().expect("the chosen copy was read");
-        for (index, record) in records.iter().enumerate() {
-            if let (Some(record), Mirror::Present { generation }) = (record, found[index])
-                && generation == superblock.generation
-                && !same_record(record, &live)
-            {
-                found[index] = Mirror::Diverged { generation };
+            // A copy at the live generation is the live record but for its checksum and its
+            // own location, which is how every transaction writes them. One that differs
+            // anywhere else is not a copy of this filesystem's live state, however well its
+            // checksum covers it.
+            let live = records[chosen].as_ref().expect("the chosen copy was read");
+            for (index, record) in records.iter().enumerate() {
+                if let (Some(record), Mirror::Present { generation }) = (record, found[index])
+                    && generation == superblock.generation
+                    && !same_record(record, live)
+                {
+                    found[index] = Mirror::Diverged { generation };
+                }
             }
-        }
 
-        // Now that the device's length is known, each location that is not a superblock can be
-        // told apart: one the device has no room for was never written, and one it has room
-        // for is missing.
-        let device_bytes = superblock.dev_item.total_bytes;
-        for (index, &at) in MIRRORS.iter().enumerate() {
-            if !holds_mirror(device_bytes, at) {
-                found[index] = Mirror::OutsideDevice;
+            // Now that the device's length is known, each location that is not a superblock
+            // can be told apart: one the device has no room for was never written, and one it
+            // has room for is missing.
+            let device_bytes = superblock.dev_item.total_bytes;
+            for (index, &at) in MIRRORS.iter().enumerate() {
+                if !holds_mirror(device_bytes, at) {
+                    found[index] = Mirror::OutsideDevice;
+                }
             }
-        }
-        if options.policy == ReadPolicy::Strict {
-            for (index, &state) in found.iter().enumerate() {
-                let fault = match state {
-                    Mirror::OutsideDevice => continue,
-                    Mirror::Present { generation } if generation == superblock.generation => {
-                        continue;
-                    }
-                    Mirror::Present { .. } => "a copy of the superblock is behind the live one",
-                    Mirror::Truncated => "the source is shorter than the device it describes",
-                    Mirror::Absent => "a copy of the superblock is missing",
-                    Mirror::Damaged => "a copy of the superblock fails its checksum",
-                    Mirror::Unverifiable { .. } => {
-                        "a copy of the superblock names a checksum algorithm the format does not \
-                         define"
-                    }
-                    Mirror::Misplaced { .. } => {
-                        "a copy of the superblock records another place as its own"
-                    }
-                    Mirror::Diverged { .. } => {
-                        "a copy of the superblock at the live generation is not a copy of the \
-                         live one"
-                    }
-                    Mirror::Foreign => "a copy of the superblock belongs to another filesystem",
-                };
-                return Err(ReadError::MirrorDisagreement {
-                    mirror: index,
-                    at: MIRRORS[index],
-                    fault,
-                });
+            if options.policy == ReadPolicy::Strict {
+                for (index, &state) in found.iter().enumerate() {
+                    let fault = match state {
+                        Mirror::OutsideDevice => continue,
+                        Mirror::Present { generation } if generation == superblock.generation => {
+                            continue;
+                        }
+                        Mirror::Present { .. } => "a copy of the superblock is behind the live one",
+                        Mirror::Truncated => "the source is shorter than the device it describes",
+                        Mirror::Absent => "a copy of the superblock is missing",
+                        Mirror::Damaged => "a copy of the superblock fails its checksum",
+                        Mirror::Unverifiable { .. } => {
+                            "a copy of the superblock names a checksum algorithm the format \
+                             does not define"
+                        }
+                        Mirror::Misplaced { .. } => {
+                            "a copy of the superblock records another place as its own"
+                        }
+                        Mirror::Diverged { .. } => {
+                            "a copy of the superblock at the live generation is not a copy of \
+                             the live one"
+                        }
+                        Mirror::Foreign => "a copy of the superblock belongs to another filesystem",
+                        Mirror::Unreadable { .. } => {
+                            "a copy of the superblock names trees that cannot be read"
+                        }
+                    };
+                    return Err(ReadError::MirrorDisagreement {
+                        mirror: index,
+                        at: MIRRORS[index],
+                        fault,
+                    });
+                }
             }
-        }
 
-        let bootstrap = superblock
-            .sys_chunk_bytes()
-            .ok_or(ReadError::BadBootstrap {
-                at: 0,
-                fault: "the recorded length of the bootstrap array is longer than the array",
-            })?;
-        let chunks = ChunkMap::from_bootstrap(bootstrap, superblock.dev_item.devid, device_bytes)?;
+            let bootstrap = superblock
+                .sys_chunk_bytes()
+                .ok_or(ReadError::BadBootstrap {
+                    at: 0,
+                    fault: "the recorded length of the bootstrap array is longer than the array",
+                })?;
+            let chunks =
+                ChunkMap::from_bootstrap(bootstrap, superblock.dev_item.devid, device_bytes)?;
+            let source_bytes = src.seek(SeekFrom::End(0))?.saturating_sub(base);
+            Ok((chunks, source_bytes))
+        })();
+        let (chunks, source_bytes) = match prepared {
+            Ok(prepared) => prepared,
+            Err(refusal) => return Err((refusal, src)),
+        };
 
         let cache = tree_cache(superblock.nodesize);
-        let source_bytes = src.seek(SeekFrom::End(0))?.saturating_sub(base);
         let mut volume = Self {
             src,
             base,
@@ -462,8 +537,18 @@ impl<R: Read + Seek> Volume<R> {
             bootstrap_conflicts: Vec::new(),
             source_bytes,
         };
-        volume.load_chunk_tree()?;
-        Ok(volume)
+        // The chunk tree whole, since nothing else can be found without it, and the top of
+        // the root tree, which names every other: a copy that leads to neither leads nowhere.
+        let root_tree = volume.root_tree();
+        let reached = volume.load_chunk_tree().and_then(|()| {
+            volume
+                .read_tree_block(root_tree.bytenr, root_tree.generation)
+                .map(|_| ())
+        });
+        match reached {
+            Ok(()) => Ok(volume),
+            Err(refusal) => Err((refusal, volume.src)),
+        }
     }
 
     /// The superblock the filesystem was opened through: the newest copy of it that verified.
@@ -1124,6 +1209,23 @@ impl TreeBlock {
         }
         // Both casts are inside the block's own length, which the check above established.
         Ok(&self.bytes[start as usize..end as usize])
+    }
+}
+
+/// Whether a refusal met opening through one superblock copy says the trees that copy names
+/// cannot be read, so that another copy may still name ones that can.
+///
+/// A filesystem beyond this reader is beyond it through every copy, and a source that fails
+/// fails for them all; neither is an answer another copy changes.
+fn names_unreadable_trees(refusal: &ReadError) -> bool {
+    match refusal {
+        ReadError::UnsupportedFeatures { .. }
+        | ReadError::UnsupportedChecksum { .. }
+        | ReadError::UnsupportedProfile { .. }
+        | ReadError::MultiDevice { .. }
+        | ReadError::MirrorDisagreement { .. } => false,
+        ReadError::Io { kind, .. } => *kind == std::io::ErrorKind::UnexpectedEof,
+        _ => true,
     }
 }
 
@@ -1982,9 +2084,13 @@ mod tests {
         // The filesystem's own rule. A copy left behind by a torn write must not be the one a
         // reader believes, whichever location it sits at.
         let mut forge = Forge::of_size(TWO_MIRRORS);
-        forge.amend_superblock(1, |sb| {
-            sb.generation = 99;
-            sb.root = CHUNK_LOGICAL;
+        forge.amend_superblock(1, |sb| sb.generation = 99);
+        // The root tree as that transaction wrote it, which is what makes the newer copy one
+        // whose trees read and the older one a copy left behind.
+        forge.amend(super::super::forge::ROOT_TREE_AT, |block| {
+            let mut header = Header::read_from(block).expect("a header");
+            header.generation = 99;
+            header.write_to(block);
         });
         let volume = Volume::open_with(
             forge.source(),
@@ -1992,12 +2098,54 @@ mod tests {
         )
         .expect("a filesystem whose copies disagree still opens leniently");
         assert_eq!(volume.superblock().generation, 99);
-        assert_eq!(volume.superblock().root, CHUNK_LOGICAL);
         assert_eq!(
             volume.mirrors()[0].generation(),
             Some(super::super::forge::GENERATION)
         );
         assert_eq!(volume.mirrors()[1].generation(), Some(99));
+    }
+
+    #[test]
+    fn a_newer_copy_naming_trees_that_do_not_read_is_passed_over_for_the_next_newest() {
+        // The newest copy is the filesystem where its trees read. Here it records a later
+        // transaction and a root no block of that transaction is at, while the first copy
+        // names trees that are all there: a reader that held to the newest alone would call
+        // the filesystem unreadable over a copy that leads nowhere. Observed: the pinned
+        // checker reads such a filesystem through its first copy and reports nothing.
+        let mut forge = Forge::of_size(TWO_MIRRORS);
+        forge.amend_superblock(1, |sb| {
+            sb.generation = 99;
+            sb.root = CHUNK_LOGICAL;
+        });
+        // A strict read refuses the disagreement, as it does any between the copies.
+        assert!(matches!(
+            Volume::open(forge.source()),
+            Err(ReadError::MirrorDisagreement { .. })
+        ));
+        let volume = Volume::open_with(
+            forge.source(),
+            OpenOptions::new().policy(ReadPolicy::Lenient),
+        )
+        .expect("the first copy names a filesystem that reads");
+        assert_eq!(
+            volume.superblock().generation,
+            super::super::forge::GENERATION
+        );
+        assert_eq!(volume.mirrors()[1], Mirror::Unreadable { generation: 99 });
+        assert!(matches!(volume.mirrors()[0], Mirror::Present { .. }));
+
+        // Where no copy names trees that read, the answer is the newest one's refusal.
+        forge.amend_superblock(0, |sb| sb.root = CHUNK_LOGICAL + (60 << 12));
+        let refused = Volume::open_with(
+            forge.source(),
+            OpenOptions::new().policy(ReadPolicy::Lenient),
+        )
+        .map(|_| ())
+        .expect_err("neither copy leads to a root tree");
+        assert!(
+            matches!(refused, ReadError::WrongGeneration { .. }),
+            "{refused:?}"
+        );
     }
 
     #[test]

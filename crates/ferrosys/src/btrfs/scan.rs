@@ -228,6 +228,11 @@ pub(super) fn mirror_anomaly(state: Mirror, live: u64) -> Option<(Severity, &'st
             Severity::Integrity,
             "a copy of the superblock the device has room for belongs to another filesystem",
         )),
+        Mirror::Unreadable { .. } => Some((
+            Severity::Integrity,
+            "a copy of the superblock is newer than the one the filesystem was read through, \
+             and the trees it names cannot be read",
+        )),
     }
 }
 
@@ -358,6 +363,7 @@ mod tests {
             Mirror::Unverifiable { csum_type: 9 },
             Mirror::Misplaced { bytenr: 0 },
             Mirror::Diverged { generation: 8 },
+            Mirror::Unreadable { generation: 9 },
         ] {
             assert!(mirror_anomaly(state, 8).is_some(), "{state:?}");
         }

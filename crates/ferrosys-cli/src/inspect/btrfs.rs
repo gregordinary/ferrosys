@@ -147,6 +147,8 @@ impl Described {
                 Mirror::Unverifiable { .. } => "unverifiable",
                 Mirror::Misplaced { .. } => "misplaced",
                 Mirror::Diverged { .. } => "diverged",
+                Mirror::Foreign => "of another filesystem",
+                Mirror::Unreadable { .. } => "newer, naming trees that cannot be read",
                 // A state a newer library reports and this tool has no word for. Saying so is
                 // honest; picking the nearest word would not be.
                 _ => "unrecognized",
