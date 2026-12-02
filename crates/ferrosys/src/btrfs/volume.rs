@@ -1631,6 +1631,21 @@ pub enum ReadError {
         /// The logical address of the sector that failed.
         logical: u64,
     },
+    /// The filesystem holds a log tree, and the read is a strict one.
+    ///
+    /// A log tree holds writes that were made durable ahead of the transaction that would
+    /// have committed them. This reader reads the committed trees and does not replay a log,
+    /// so what it hands back is the last committed transaction, short of those writes. A
+    /// strict read refuses that; a lenient one reads it, and a scan reports it.
+    #[error(
+        "the filesystem holds a log tree at {log_root}: its last writes are in the log, and \
+         what is read here is the transaction committed before them"
+    )]
+    #[non_exhaustive]
+    LiveLogTree {
+        /// The logical address the superblock records for the log tree's root.
+        log_root: u64,
+    },
     /// A file whose inode says its data is checksummed has a run with no checksum recorded.
     #[error("no checksum is recorded for the data at {logical}")]
     #[non_exhaustive]

@@ -763,8 +763,11 @@ impl<A: Deviation> ScanReport<A> {
 /// state or its journal's recovery flag, a btrfs superblock's log tree, and an APFS checkpoint
 /// a write began and did not finish. It says what the
 /// record means rather than which field held it, so a caller reads the same line whichever
-/// family answered. The record is the format working rather than failing, so every family
-/// reports it at [`Severity::Cosmetic`], and a strict read is unaffected by it.
+/// family answered. The record is the format working rather than failing, so a family whose
+/// reader hands back everything the filesystem holds reports it at [`Severity::Cosmetic`],
+/// and a strict read is unaffected by it. btrfs is the one family whose record names writes
+/// its reader leaves unread, the ones in a log tree, so it reports the same sentence at
+/// [`Severity::Conformance`] and a strict read of it is refused.
 #[cfg(any(
     feature = "ext",
     feature = "fat",

@@ -122,6 +122,16 @@ impl Node {
     }
 }
 
+/// How a live log tree is graded: the one grade a strict read refuses at and a lenient read
+/// reports at.
+///
+/// Above cosmetic, which is where every other family here puts the record of an unclean
+/// unmount, and for the one reason that sets this family apart: the log tree holds writes,
+/// and this reader hands back the filesystem without them. The trees it reads are sound and
+/// a driver produced the state, so it is a deviation from what a read can answer for and no
+/// damage.
+const LIVE_LOG_SEVERITY: Severity = Severity::Conformance;
+
 /// The `S_IFMT` value of a directory.
 const MODE_DIR: u32 = 0o040_000;
 /// The `S_IFMT` value of a regular file.
@@ -241,12 +251,23 @@ impl<R: Read + Seek> Reader<R> {
     /// one's tree begins. The filesystem tree of the top-level subvolume is the view a path is
     /// resolved in.
     ///
+    /// A filesystem holding a log tree is opened by a lenient read and refused by a strict one:
+    /// the log holds the filesystem's last writes, this reader reads the trees committed
+    /// before them, and a strict read answers only for a filesystem it read whole.
+    ///
     /// # Errors
     ///
-    /// Whatever [`Volume::open_with`] refuses, and [`ReadError::MissingTree`] where the root
-    /// tree holds no record of the top-level filesystem tree.
+    /// Whatever [`Volume::open_with`] refuses, [`ReadError::LiveLogTree`] under
+    /// [`ReadPolicy::Strict`] where the superblock names a log tree, and
+    /// [`ReadError::MissingTree`] where the root tree holds no record of the top-level
+    /// filesystem tree.
     pub fn open_with(src: R, options: &OpenOptions) -> Result<Self, ReadError> {
         let mut volume = Volume::open_with(src, *options)?;
+        if has_live_log(&volume) && options.policy.is_fatal(LIVE_LOG_SEVERITY) {
+            return Err(ReadError::LiveLogTree {
+                log_root: volume.superblock().log_root,
+            });
+        }
         let subvolumes = read_subvolumes(&mut volume)?;
         let top = subvolumes
             .iter()
@@ -761,7 +782,8 @@ impl<R: Read + Seek> Reader<R> {
     ///
     /// Three of what it reports are this family's own: **a live log tree**, which means the
     /// committed trees are stale with respect to writes this reader does not replay, reported
-    /// in the sentence every family uses for a filesystem left mounted; **a tree block read
+    /// in the sentence every family uses for a filesystem left mounted and at the grade a
+    /// strict read refuses it at; **a tree block read
     /// through a later copy** because its first failed its checks; and **item types this
     /// reader has no opinion about**, which are skipped, counted, and named.
     ///
@@ -804,14 +826,13 @@ impl<R: Read + Seek> Reader<R> {
         }
 
         if has_live_log(&self.volume) {
-            // The one instance of this rule across the families where "cosmetic" is
-            // arguable. The message
-            // says what is missing rather than which field held an unexpected value: the
-            // filesystem genuinely holds writes the committed trees do not, and every byte
-            // this reader hands back is nonetheless the last committed transaction's.
+            // The message says what is missing rather than which field held an unexpected
+            // value: the filesystem genuinely holds writes the committed trees do not, and
+            // every byte this reader hands back is nonetheless the last committed
+            // transaction's.
             scan.at(
                 Category::Superblock,
-                Severity::Cosmetic,
+                LIVE_LOG_SEVERITY,
                 None,
                 Some(self.volume.superblock().log_root),
                 format!(
@@ -3330,13 +3351,22 @@ mod tests {
 
     #[test]
     fn a_filesystem_that_was_not_cleanly_unmounted_says_what_is_missing() {
-        // The instance where "cosmetic" is arguable: the image is
-        // conformant and every byte read is trustworthy, and the filesystem genuinely holds
-        // writes the committed trees do not. So the message says what is missing rather than
-        // which field held an unexpected value.
+        // Every byte read is trustworthy and a driver leaves this state, and the filesystem
+        // genuinely holds writes the committed trees do not. So a strict read, which answers
+        // only for a filesystem it read whole, refuses it by name; a lenient one reads the
+        // last committed transaction; and the scan says what is missing rather than which
+        // field held an unexpected value.
         let mut forge = Forge::populated();
         forge.amend_superblock(0, |sb| sb.log_root = FS_TREE_AT);
-        let mut reader = open(&forge);
+        assert!(matches!(
+            Reader::open(forge.source()),
+            Err(ReadError::LiveLogTree { log_root }) if log_root == FS_TREE_AT
+        ));
+        let mut reader = Reader::open_with(
+            forge.source(),
+            &OpenOptions::new().policy(ReadPolicy::Lenient),
+        )
+        .expect("a lenient read opens it");
         let report = reader.scan();
         let logged: Vec<&Anomaly> = report
             .anomalies()
@@ -3344,7 +3374,10 @@ mod tests {
             .filter(|a| a.category == Category::Superblock)
             .collect();
         assert_eq!(logged.len(), 1);
-        assert_eq!(logged[0].severity, Severity::Cosmetic);
+        // The grade a strict read refuses at, which is what holds the scan and the read to
+        // each other: what one refuses, the other names.
+        assert_eq!(logged[0].severity, Severity::Conformance);
+        assert!(ReadPolicy::Strict.is_fatal(logged[0].severity));
         // The sentence every family says of a filesystem left mounted, and then what this
         // family's record adds to it.
         assert!(

@@ -9,10 +9,10 @@
 //! **A live log tree.** A filesystem that was not cleanly unmounted has a nonzero `log_root`,
 //! and the committed trees are stale with respect to it. This reader never replays a log tree,
 //! so what it reads is the last committed transaction — and it says so, after the sentence
-//! every family uses for a filesystem left mounted. The finding is cosmetic
-//! because every byte read is trustworthy and the image is conformant, but the message says
-//! what is *missing* rather than only that something is: the filesystem genuinely holds writes
-//! the committed trees do not.
+//! every family uses for a filesystem left mounted. Every byte read is trustworthy and the
+//! state is one a driver leaves, so the finding is no damage; it is a conformance one, the
+//! grade a strict read refuses at, because the filesystem genuinely holds writes the committed
+//! trees do not, and the message says what is *missing* rather than only that something is.
 //!
 //! **An item type this reader has no opinion about.** That is not a fault and not a refusal.
 //! A feature flag is the format telling a reader in advance that it will not understand what
