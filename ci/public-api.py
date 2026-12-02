@@ -12,15 +12,22 @@ Input is rustdoc's JSON output, which is nightly-only and versioned: the script
 asserts the format version it was written against rather than guessing at a
 changed schema. Regenerate with `ci/public-api.sh --bless`.
 
-Two details the snapshot carries deliberately, because both are contracts this
-crate makes and neither is visible in a signature:
+Three details the snapshot carries deliberately, because each is a contract this
+crate makes and none is visible in one item's signature:
 
 - `#[non_exhaustive]`, on items and on individual enum variants. Whether a type
   can grow a field is the property that decides if a future change is a patch or
   a major bump, so it belongs in the pin.
 - Every public path an item is reachable by. A type re-exported under two paths
-  gets two lines, so a facade that widens the surface shows up as added lines
-  rather than as nothing at all.
+  gets two lines, so a facade that widens the surface shows up as added lines.
+- What an `impl` block asks and what it defines. A method's own signature names a
+  type parameter and leaves its bounds to the block around it, so each item of a
+  block with parameters or a `where` clause ends with that block's header, and a
+  trait implementation is rendered with its parameters, its `where` clause, and
+  the associated types and constants it sets.
+
+An item of a kind this renderer has no line for stops the run. A surface with a
+kind left out is a snapshot that reads as complete and is narrower than the crate.
 """
 
 from __future__ import annotations
@@ -97,33 +104,7 @@ class Renderer:
         if kind == "use":
             self.walk_use(inner, parent_path)
             return
-
-        name = item["name"]
-        if name is None:
-            return
-        path = f"{parent_path}::{name}"
-        if (item_id, path) in self.seen:
-            return
-        self.seen.add((item_id, path))
-
-        if kind == "module":
-            self.walk_module(item_id, path)
-        elif kind == "struct":
-            self.render_struct(item, inner, path)
-        elif kind == "enum":
-            self.render_enum(item, inner, path)
-        elif kind == "trait":
-            self.render_trait(item, inner, path)
-        elif kind == "function":
-            self.emit(f"pub {self.fn_signature(item, inner, path)}")
-        elif kind == "constant":
-            self.emit(f"pub const {path}: {self.ty(inner['type'])}")
-        elif kind == "type_alias":
-            self.emit(f"pub type {path} = {self.ty(inner['type'])}")
-        elif kind == "macro":
-            self.emit(f"pub macro {path}!")
-        elif kind == "trait_alias":
-            self.emit(f"pub trait alias {path}")
+        self.walk_item_as(item, item_id, parent_path)
 
     def walk_use(self, use: dict, parent_path: str) -> None:
         target = use["id"]
@@ -169,6 +150,8 @@ class Renderer:
                 self.walk_item(child_id, path)
         elif kind == "struct":
             self.render_struct(item, inner, path)
+        elif kind == "union":
+            self.render_union(item, inner, path)
         elif kind == "enum":
             self.render_enum(item, inner, path)
         elif kind == "trait":
@@ -177,10 +160,35 @@ class Renderer:
             self.emit(f"pub {self.fn_signature(item, inner, path)}")
         elif kind == "constant":
             self.emit(f"pub const {path}: {self.ty(inner['type'])}")
+        elif kind == "static":
+            unsafe = "unsafe " if inner.get("is_unsafe") else ""
+            mutable = "mut " if inner["is_mutable"] else ""
+            self.emit(f"pub {unsafe}static {mutable}{path}: {self.ty(inner['type'])}")
         elif kind == "type_alias":
-            self.emit(f"pub type {path} = {self.ty(inner['type'])}")
+            self.emit(
+                f"pub type {path}{self.generics(inner['generics'])} = {self.ty(inner['type'])}"
+            )
         elif kind == "variant":
             self.render_variant(item, inner, path)
+        elif kind == "macro":
+            self.emit(f"pub macro {path}!")
+        elif kind == "proc_macro":
+            self.emit(f"pub {inner['kind']} macro {path}")
+        elif kind == "trait_alias":
+            self.emit(f"pub trait alias {path}")
+        elif kind == "extern_crate":
+            self.emit(f"pub extern crate {path}")
+        elif kind == "extern_type":
+            self.emit(f"pub extern type {path}")
+        elif kind == "primitive":
+            # The documentation page of a language primitive, which only the standard
+            # library defines. It names no item a consumer can reach.
+            pass
+        else:
+            raise SystemExit(
+                f"public-api.py: no line for an item of kind {kind!r} at {path}. "
+                "Give the kind a line, or the snapshot is narrower than the surface."
+            )
 
     # ── type items ──
 
@@ -209,6 +217,18 @@ class Renderer:
                     continue
                 ty = self.ty(field["inner"]["struct_field"])
                 self.emit(f"pub {path}::{field['name']}: {ty}")
+        self.render_impls(inner.get("impls", []), path)
+
+    def render_union(self, item: dict, inner: dict, path: str) -> None:
+        private = " { /* private fields */ }" if inner["has_stripped_fields"] else ""
+        self.emit(
+            f"{self.attr_prefix(item)}pub union {path}{self.generics(inner['generics'])}{private}"
+        )
+        for field_id in inner["fields"]:
+            field = self.index.get(field_id)
+            if field is None or field["visibility"] != "public":
+                continue
+            self.emit(f"pub {path}::{field['name']}: {self.ty(field['inner']['struct_field'])}")
         self.render_impls(inner.get("impls", []), path)
 
     def render_enum(self, item: dict, inner: dict, path: str) -> None:
@@ -264,35 +284,75 @@ class Renderer:
             impl = impl_item["inner"]["impl"]
             if impl["is_synthetic"] or impl.get("blanket_impl") is not None:
                 continue
+            # What the block asks of its parameters, and the type it is written for with
+            # the arguments it gives it: `impl<R: Read> Reader<R>` and `impl Reader<File>`
+            # are different promises about the same methods.
+            generics = self.generics(impl["generics"])
+            where = self.where_clause(impl["generics"])
+            target = self.impl_target(impl["for"], path)
             trait = impl.get("trait")
             if trait is None:
+                # A block that asks nothing adds nothing to its items' lines.
+                block = f" in impl{generics} {target}{where}" if generics or where else ""
                 for member_id in impl["items"]:
                     member = self.index.get(member_id)
                     if member is None or member["visibility"] != "public":
                         continue
-                    self.render_assoc(member, f"{path}::{member['name']}", in_trait=False)
+                    self.render_assoc(
+                        member, f"{path}::{member['name']}", in_trait=False, block=block
+                    )
                 continue
             trait_name = trait["path"]
             if trait_name in AUTO_TRAITS:
                 continue
             negative = "!" if impl["is_negative"] else ""
+            unsafe = "unsafe " if impl.get("is_unsafe") else ""
             args = self.generic_args(trait.get("args"))
-            self.emit(f"impl {negative}{trait_name}{args} for {path}")
+            self.emit(f"{unsafe}impl{generics} {negative}{trait_name}{args} for {target}{where}")
+            # The associated types and constants the implementation sets. A method's
+            # signature is the trait's, and these are the part of an implementation a
+            # consumer names: `<Reader as FsTree>::Node`.
+            for member_id in impl["items"]:
+                member = self.index.get(member_id)
+                if member is None:
+                    continue
+                kind, inner = next(iter(member["inner"].items()))
+                name = f"<{path} as {trait_name}{args}>::{member['name']}"
+                if kind == "assoc_type" and inner.get("type") is not None:
+                    self.emit(
+                        f"pub type {name}{self.generics(inner.get('generics'))}"
+                        f" = {self.ty(inner['type'])}"
+                    )
+                elif kind == "assoc_const":
+                    self.emit(f"pub const {name}: {self.ty(inner['type'])}")
 
-    def render_assoc(self, member: dict, path: str, *, in_trait: bool = False) -> None:
+    def impl_target(self, target: dict, path: str) -> str:
+        """The type an `impl` block is written for, under the public path it is rendered
+        at, with the arguments the block gives it."""
+        kind, inner = next(iter(target.items()))
+        if kind == "resolved_path":
+            return f"{path}{self.generic_args(inner.get('args'))}"
+        # A block written for a reference to the type, or for another shape holding it.
+        return f"{self.ty(target)} /* {path} */"
+
+    def render_assoc(
+        self, member: dict, path: str, *, in_trait: bool = False, block: str = ""
+    ) -> None:
         """Render one associated item. Trait members are public by definition, so both
         an inherent method and a trait method read as `pub`; `/* required */` is what
-        separates a method an implementor must write from one with a default body."""
+        separates a method an implementor must write from one with a default body.
+        `block` is the header of the `impl` block an inherent item sits in, where that
+        block has parameters or a `where` clause."""
         kind, inner = next(iter(member["inner"].items()))
         if kind == "function":
             required = "" if inner.get("has_body", True) else " /* required */"
-            self.emit(f"pub {self.fn_signature(member, inner, path)}{required}")
+            self.emit(f"pub {self.fn_signature(member, inner, path)}{required}{block}")
         elif kind == "assoc_const":
-            self.emit(f"pub const {path}: {self.ty(inner['type'])}")
+            self.emit(f"pub const {path}: {self.ty(inner['type'])}{block}")
         elif kind == "assoc_type":
             bounds = self.bounds(inner.get("bounds", []))
             suffix = f": {bounds}" if bounds else ""
-            self.emit(f"pub type {path}{suffix}")
+            self.emit(f"pub type {path}{self.generics(inner.get('generics'))}{suffix}{block}")
 
     # ── signatures ──
 
@@ -375,12 +435,22 @@ class Renderer:
                 modifier = inner.get("modifier", "none")
                 prefix = "?" if modifier == "maybe" else ""
                 path = inner["trait"]
-                rendered.append(f"{prefix}{path['path']}{self.generic_args(path.get('args'))}")
+                rendered.append(
+                    f"{prefix}{self.trait_name(path)}{self.generic_args(path.get('args'))}"
+                )
             elif kind == "outlives":
                 rendered.append(inner)
             elif kind == "use":
                 rendered.append("use<..>")
         return " + ".join(rendered)
+
+    @staticmethod
+    def trait_name(path: dict) -> str:
+        """A trait as a bound names it. A derive writes its bound through the macro's own
+        crate, which rustdoc records as `$crate::clone::Clone`. The trait is the last
+        segment, which is how a bound written by hand names it."""
+        name = path["path"]
+        return name.rsplit("::", 1)[-1] if name.startswith("$crate::") else name
 
     def term(self, term: dict) -> str:
         kind, inner = next(iter(term.items()))
@@ -459,7 +529,9 @@ class Renderer:
         if kind == "qualified_path":
             self_ty = self.ty(inner["self_type"])
             trait = inner.get("trait")
-            if trait is None:
+            # `Self::Node` inside the trait that declares `Node` names no trait, and
+            # rustdoc records the absent one as an empty path.
+            if trait is None or not trait["path"]:
                 return f"{self_ty}::{inner['name']}"
             return f"<{self_ty} as {trait['path']}>::{inner['name']}"
         if kind == "function_pointer":

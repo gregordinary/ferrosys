@@ -191,7 +191,6 @@ impl Clone for ferrosys::AclError
 impl Clone for ferrosys::AclQualifier
 impl Clone for ferrosys::Attributes
 impl Clone for ferrosys::Bound
-impl Clone for ferrosys::Child
 impl Clone for ferrosys::Civil
 impl Clone for ferrosys::CompressedFile
 impl Clone for ferrosys::CompressedForm
@@ -218,14 +217,12 @@ impl Clone for ferrosys::OpenOptions
 impl Clone for ferrosys::Property
 impl Clone for ferrosys::ReadPolicy
 impl Clone for ferrosys::RemovalError
-impl Clone for ferrosys::ScanReport
 impl Clone for ferrosys::Severity
 impl Clone for ferrosys::Slack
 impl Clone for ferrosys::SourceEntry
 impl Clone for ferrosys::Synthesis
 impl Clone for ferrosys::Timestamp
 impl Clone for ferrosys::TreeBuilder
-impl Clone for ferrosys::TreeEntry
 impl Clone for ferrosys::TreeError
 impl Clone for ferrosys::Usage
 impl Clone for ferrosys::Xattr
@@ -280,10 +277,8 @@ impl Clone for ferrosys::apfs::ondisk::ChunkInfo
 impl Clone for ferrosys::apfs::ondisk::ChunkList
 impl Clone for ferrosys::apfs::ondisk::ContainerSuperblock
 impl Clone for ferrosys::apfs::ondisk::DataStream
-impl Clone for ferrosys::apfs::ondisk::EntryKey
 impl Clone for ferrosys::apfs::ondisk::EntrySizes
 impl Clone for ferrosys::apfs::ondisk::EntryValue
-impl Clone for ferrosys::apfs::ondisk::ExtendedField
 impl Clone for ferrosys::apfs::ondisk::FileExtent
 impl Clone for ferrosys::apfs::ondisk::FreeQueue
 impl Clone for ferrosys::apfs::ondisk::FreeQueueKey
@@ -292,7 +287,6 @@ impl Clone for ferrosys::apfs::ondisk::KeyHeader
 impl Clone for ferrosys::apfs::ondisk::MapKey
 impl Clone for ferrosys::apfs::ondisk::MapValue
 impl Clone for ferrosys::apfs::ondisk::ModifiedBy
-impl Clone for ferrosys::apfs::ondisk::Node
 impl Clone for ferrosys::apfs::ondisk::NodeFault
 impl Clone for ferrosys::apfs::ondisk::NodeHeader
 impl Clone for ferrosys::apfs::ondisk::ObjectHeader
@@ -301,7 +295,6 @@ impl Clone for ferrosys::apfs::ondisk::ParseError
 impl Clone for ferrosys::apfs::ondisk::PhysicalExtent
 impl Clone for ferrosys::apfs::ondisk::ReapList
 impl Clone for ferrosys::apfs::ondisk::Reaper
-impl Clone for ferrosys::apfs::ondisk::SiblingLink
 impl Clone for ferrosys::apfs::ondisk::SnapshotExtension
 impl Clone for ferrosys::apfs::ondisk::SnapshotMeta
 impl Clone for ferrosys::apfs::ondisk::SpaceDevice
@@ -310,7 +303,6 @@ impl Clone for ferrosys::apfs::ondisk::Storage
 impl Clone for ferrosys::apfs::ondisk::TreeInfo
 impl Clone for ferrosys::apfs::ondisk::Unused
 impl Clone for ferrosys::apfs::ondisk::VolumeSuperblock
-impl Clone for ferrosys::apfs::ondisk::XattrValue
 impl Copy for ferrosys::AcceptedLoss
 impl Copy for ferrosys::AclEntry
 impl Copy for ferrosys::AclQualifier
@@ -362,9 +354,7 @@ impl Copy for ferrosys::apfs::ondisk::CheckpointMapping
 impl Copy for ferrosys::apfs::ondisk::ChunkInfo
 impl Copy for ferrosys::apfs::ondisk::ChunkList
 impl Copy for ferrosys::apfs::ondisk::DataStream
-impl Copy for ferrosys::apfs::ondisk::EntryKey
 impl Copy for ferrosys::apfs::ondisk::EntrySizes
-impl Copy for ferrosys::apfs::ondisk::ExtendedField
 impl Copy for ferrosys::apfs::ondisk::FileExtent
 impl Copy for ferrosys::apfs::ondisk::FreeQueue
 impl Copy for ferrosys::apfs::ondisk::FreeQueueKey
@@ -372,7 +362,6 @@ impl Copy for ferrosys::apfs::ondisk::KeyHeader
 impl Copy for ferrosys::apfs::ondisk::MapKey
 impl Copy for ferrosys::apfs::ondisk::MapValue
 impl Copy for ferrosys::apfs::ondisk::ModifiedBy
-impl Copy for ferrosys::apfs::ondisk::Node
 impl Copy for ferrosys::apfs::ondisk::NodeFault
 impl Copy for ferrosys::apfs::ondisk::NodeHeader
 impl Copy for ferrosys::apfs::ondisk::ObjectHeader
@@ -381,13 +370,11 @@ impl Copy for ferrosys::apfs::ondisk::ParseError
 impl Copy for ferrosys::apfs::ondisk::PhysicalExtent
 impl Copy for ferrosys::apfs::ondisk::ReapList
 impl Copy for ferrosys::apfs::ondisk::Reaper
-impl Copy for ferrosys::apfs::ondisk::SiblingLink
 impl Copy for ferrosys::apfs::ondisk::SnapshotExtension
 impl Copy for ferrosys::apfs::ondisk::SpaceDevice
 impl Copy for ferrosys::apfs::ondisk::Storage
 impl Copy for ferrosys::apfs::ondisk::TreeInfo
 impl Copy for ferrosys::apfs::ondisk::Unused
-impl Copy for ferrosys::apfs::ondisk::XattrValue
 impl Debug for ferrosys::AcceptedLoss
 impl Debug for ferrosys::Acl
 impl Debug for ferrosys::AclEntry
@@ -395,7 +382,6 @@ impl Debug for ferrosys::AclError
 impl Debug for ferrosys::AclQualifier
 impl Debug for ferrosys::Attributes
 impl Debug for ferrosys::Bound
-impl Debug for ferrosys::Child
 impl Debug for ferrosys::Civil
 impl Debug for ferrosys::CompressedFile
 impl Debug for ferrosys::CompressedForm
@@ -422,14 +408,12 @@ impl Debug for ferrosys::OpenOptions
 impl Debug for ferrosys::Property
 impl Debug for ferrosys::ReadPolicy
 impl Debug for ferrosys::RemovalError
-impl Debug for ferrosys::ScanReport
 impl Debug for ferrosys::Severity
 impl Debug for ferrosys::Slack
 impl Debug for ferrosys::SourceEntry
 impl Debug for ferrosys::Synthesis
 impl Debug for ferrosys::Timestamp
 impl Debug for ferrosys::TreeBuilder
-impl Debug for ferrosys::TreeEntry
 impl Debug for ferrosys::TreeError
 impl Debug for ferrosys::Usage
 impl Debug for ferrosys::Xattr
@@ -485,10 +469,8 @@ impl Debug for ferrosys::apfs::ondisk::ChunkInfo
 impl Debug for ferrosys::apfs::ondisk::ChunkList
 impl Debug for ferrosys::apfs::ondisk::ContainerSuperblock
 impl Debug for ferrosys::apfs::ondisk::DataStream
-impl Debug for ferrosys::apfs::ondisk::EntryKey
 impl Debug for ferrosys::apfs::ondisk::EntrySizes
 impl Debug for ferrosys::apfs::ondisk::EntryValue
-impl Debug for ferrosys::apfs::ondisk::ExtendedField
 impl Debug for ferrosys::apfs::ondisk::FileExtent
 impl Debug for ferrosys::apfs::ondisk::FreeQueue
 impl Debug for ferrosys::apfs::ondisk::FreeQueueKey
@@ -497,7 +479,6 @@ impl Debug for ferrosys::apfs::ondisk::KeyHeader
 impl Debug for ferrosys::apfs::ondisk::MapKey
 impl Debug for ferrosys::apfs::ondisk::MapValue
 impl Debug for ferrosys::apfs::ondisk::ModifiedBy
-impl Debug for ferrosys::apfs::ondisk::Node
 impl Debug for ferrosys::apfs::ondisk::NodeFault
 impl Debug for ferrosys::apfs::ondisk::NodeHeader
 impl Debug for ferrosys::apfs::ondisk::ObjectHeader
@@ -506,7 +487,6 @@ impl Debug for ferrosys::apfs::ondisk::ParseError
 impl Debug for ferrosys::apfs::ondisk::PhysicalExtent
 impl Debug for ferrosys::apfs::ondisk::ReapList
 impl Debug for ferrosys::apfs::ondisk::Reaper
-impl Debug for ferrosys::apfs::ondisk::SiblingLink
 impl Debug for ferrosys::apfs::ondisk::SnapshotExtension
 impl Debug for ferrosys::apfs::ondisk::SnapshotMeta
 impl Debug for ferrosys::apfs::ondisk::SpaceDevice
@@ -515,7 +495,6 @@ impl Debug for ferrosys::apfs::ondisk::Storage
 impl Debug for ferrosys::apfs::ondisk::TreeInfo
 impl Debug for ferrosys::apfs::ondisk::Unused
 impl Debug for ferrosys::apfs::ondisk::VolumeSuperblock
-impl Debug for ferrosys::apfs::ondisk::XattrValue
 impl Default for ferrosys::AcceptedLoss
 impl Default for ferrosys::Darwin
 impl Default for ferrosys::DetectOptions
@@ -525,7 +504,6 @@ impl Default for ferrosys::LayeredSource
 impl Default for ferrosys::Limits
 impl Default for ferrosys::OpenOptions
 impl Default for ferrosys::ReadPolicy
-impl Default for ferrosys::ScanReport
 impl Default for ferrosys::Slack
 impl Default for ferrosys::Synthesis
 impl Default for ferrosys::Timestamp
@@ -574,7 +552,6 @@ impl Eq for ferrosys::AclError
 impl Eq for ferrosys::AclQualifier
 impl Eq for ferrosys::Attributes
 impl Eq for ferrosys::Bound
-impl Eq for ferrosys::Child
 impl Eq for ferrosys::Civil
 impl Eq for ferrosys::CompressedFile
 impl Eq for ferrosys::CompressedForm
@@ -600,13 +577,11 @@ impl Eq for ferrosys::OpenOptions
 impl Eq for ferrosys::Property
 impl Eq for ferrosys::ReadPolicy
 impl Eq for ferrosys::RemovalError
-impl Eq for ferrosys::ScanReport
 impl Eq for ferrosys::Severity
 impl Eq for ferrosys::Slack
 impl Eq for ferrosys::SourceEntry
 impl Eq for ferrosys::Synthesis
 impl Eq for ferrosys::Timestamp
-impl Eq for ferrosys::TreeEntry
 impl Eq for ferrosys::TreeError
 impl Eq for ferrosys::Usage
 impl Eq for ferrosys::Xattr
@@ -661,10 +636,8 @@ impl Eq for ferrosys::apfs::ondisk::ChunkInfo
 impl Eq for ferrosys::apfs::ondisk::ChunkList
 impl Eq for ferrosys::apfs::ondisk::ContainerSuperblock
 impl Eq for ferrosys::apfs::ondisk::DataStream
-impl Eq for ferrosys::apfs::ondisk::EntryKey
 impl Eq for ferrosys::apfs::ondisk::EntrySizes
 impl Eq for ferrosys::apfs::ondisk::EntryValue
-impl Eq for ferrosys::apfs::ondisk::ExtendedField
 impl Eq for ferrosys::apfs::ondisk::FileExtent
 impl Eq for ferrosys::apfs::ondisk::FreeQueue
 impl Eq for ferrosys::apfs::ondisk::FreeQueueKey
@@ -681,7 +654,6 @@ impl Eq for ferrosys::apfs::ondisk::ParseError
 impl Eq for ferrosys::apfs::ondisk::PhysicalExtent
 impl Eq for ferrosys::apfs::ondisk::ReapList
 impl Eq for ferrosys::apfs::ondisk::Reaper
-impl Eq for ferrosys::apfs::ondisk::SiblingLink
 impl Eq for ferrosys::apfs::ondisk::SnapshotExtension
 impl Eq for ferrosys::apfs::ondisk::SnapshotMeta
 impl Eq for ferrosys::apfs::ondisk::SpaceDevice
@@ -690,7 +662,6 @@ impl Eq for ferrosys::apfs::ondisk::Storage
 impl Eq for ferrosys::apfs::ondisk::TreeInfo
 impl Eq for ferrosys::apfs::ondisk::Unused
 impl Eq for ferrosys::apfs::ondisk::VolumeSuperblock
-impl Eq for ferrosys::apfs::ondisk::XattrValue
 impl Error for ferrosys::AclError
 impl Error for ferrosys::DetectError
 impl Error for ferrosys::OpenError
@@ -705,7 +676,6 @@ impl Error for ferrosys::apfs::NameError
 impl Error for ferrosys::apfs::ReadError
 impl Error for ferrosys::apfs::ondisk::NodeFault
 impl Error for ferrosys::apfs::ondisk::ParseError
-impl From<&[u8; N]> for ferrosys::FileContent
 impl From<&[u8]> for ferrosys::FileContent
 impl From<&str> for ferrosys::FileContent
 impl From<DetectError> for ferrosys::DetectError
@@ -727,7 +697,6 @@ impl From<ReadError> for ferrosys::TreeError
 impl From<ReadError> for ferrosys::apfs::ReadError
 impl From<String> for ferrosys::FileContent
 impl From<Vec<u8>> for ferrosys::FileContent
-impl FsTree for ferrosys::apfs::Reader
 impl Hash for ferrosys::AcceptedLoss
 impl Hash for ferrosys::Direction
 impl Hash for ferrosys::Family
@@ -747,7 +716,6 @@ impl PartialEq for ferrosys::AclError
 impl PartialEq for ferrosys::AclQualifier
 impl PartialEq for ferrosys::Attributes
 impl PartialEq for ferrosys::Bound
-impl PartialEq for ferrosys::Child
 impl PartialEq for ferrosys::Civil
 impl PartialEq for ferrosys::CompressedFile
 impl PartialEq for ferrosys::CompressedForm
@@ -773,13 +741,11 @@ impl PartialEq for ferrosys::OpenOptions
 impl PartialEq for ferrosys::Property
 impl PartialEq for ferrosys::ReadPolicy
 impl PartialEq for ferrosys::RemovalError
-impl PartialEq for ferrosys::ScanReport
 impl PartialEq for ferrosys::Severity
 impl PartialEq for ferrosys::Slack
 impl PartialEq for ferrosys::SourceEntry
 impl PartialEq for ferrosys::Synthesis
 impl PartialEq for ferrosys::Timestamp
-impl PartialEq for ferrosys::TreeEntry
 impl PartialEq for ferrosys::TreeError
 impl PartialEq for ferrosys::Usage
 impl PartialEq for ferrosys::Xattr
@@ -834,10 +800,8 @@ impl PartialEq for ferrosys::apfs::ondisk::ChunkInfo
 impl PartialEq for ferrosys::apfs::ondisk::ChunkList
 impl PartialEq for ferrosys::apfs::ondisk::ContainerSuperblock
 impl PartialEq for ferrosys::apfs::ondisk::DataStream
-impl PartialEq for ferrosys::apfs::ondisk::EntryKey
 impl PartialEq for ferrosys::apfs::ondisk::EntrySizes
 impl PartialEq for ferrosys::apfs::ondisk::EntryValue
-impl PartialEq for ferrosys::apfs::ondisk::ExtendedField
 impl PartialEq for ferrosys::apfs::ondisk::FileExtent
 impl PartialEq for ferrosys::apfs::ondisk::FreeQueue
 impl PartialEq for ferrosys::apfs::ondisk::FreeQueueKey
@@ -854,7 +818,6 @@ impl PartialEq for ferrosys::apfs::ondisk::ParseError
 impl PartialEq for ferrosys::apfs::ondisk::PhysicalExtent
 impl PartialEq for ferrosys::apfs::ondisk::ReapList
 impl PartialEq for ferrosys::apfs::ondisk::Reaper
-impl PartialEq for ferrosys::apfs::ondisk::SiblingLink
 impl PartialEq for ferrosys::apfs::ondisk::SnapshotExtension
 impl PartialEq for ferrosys::apfs::ondisk::SnapshotMeta
 impl PartialEq for ferrosys::apfs::ondisk::SpaceDevice
@@ -863,7 +826,6 @@ impl PartialEq for ferrosys::apfs::ondisk::Storage
 impl PartialEq for ferrosys::apfs::ondisk::TreeInfo
 impl PartialEq for ferrosys::apfs::ondisk::Unused
 impl PartialEq for ferrosys::apfs::ondisk::VolumeSuperblock
-impl PartialEq for ferrosys::apfs::ondisk::XattrValue
 impl PartialOrd for ferrosys::Severity
 impl PartialOrd for ferrosys::apfs::ondisk::FreeQueueKey
 impl PartialOrd for ferrosys::apfs::ondisk::KeyHeader
@@ -871,6 +833,47 @@ impl PartialOrd for ferrosys::apfs::ondisk::MapKey
 impl Source for ferrosys::ImageSource
 impl Source for ferrosys::LayeredSource
 impl Source for ferrosys::TreeBuilder
+impl<'a> Clone for ferrosys::apfs::ondisk::EntryKey<'a>
+impl<'a> Clone for ferrosys::apfs::ondisk::ExtendedField<'a>
+impl<'a> Clone for ferrosys::apfs::ondisk::Node<'a>
+impl<'a> Clone for ferrosys::apfs::ondisk::SiblingLink<'a>
+impl<'a> Clone for ferrosys::apfs::ondisk::XattrValue<'a>
+impl<'a> Copy for ferrosys::apfs::ondisk::EntryKey<'a>
+impl<'a> Copy for ferrosys::apfs::ondisk::ExtendedField<'a>
+impl<'a> Copy for ferrosys::apfs::ondisk::Node<'a>
+impl<'a> Copy for ferrosys::apfs::ondisk::SiblingLink<'a>
+impl<'a> Copy for ferrosys::apfs::ondisk::XattrValue<'a>
+impl<'a> Debug for ferrosys::apfs::ondisk::EntryKey<'a>
+impl<'a> Debug for ferrosys::apfs::ondisk::ExtendedField<'a>
+impl<'a> Debug for ferrosys::apfs::ondisk::Node<'a>
+impl<'a> Debug for ferrosys::apfs::ondisk::SiblingLink<'a>
+impl<'a> Debug for ferrosys::apfs::ondisk::XattrValue<'a>
+impl<'a> Eq for ferrosys::apfs::ondisk::EntryKey<'a>
+impl<'a> Eq for ferrosys::apfs::ondisk::ExtendedField<'a>
+impl<'a> Eq for ferrosys::apfs::ondisk::SiblingLink<'a>
+impl<'a> Eq for ferrosys::apfs::ondisk::XattrValue<'a>
+impl<'a> PartialEq for ferrosys::apfs::ondisk::EntryKey<'a>
+impl<'a> PartialEq for ferrosys::apfs::ondisk::ExtendedField<'a>
+impl<'a> PartialEq for ferrosys::apfs::ondisk::SiblingLink<'a>
+impl<'a> PartialEq for ferrosys::apfs::ondisk::XattrValue<'a>
+impl<A: Clone> Clone for ferrosys::ScanReport<A>
+impl<A: Debug> Debug for ferrosys::ScanReport<A>
+impl<A: Eq> Eq for ferrosys::ScanReport<A>
+impl<A: PartialEq> PartialEq for ferrosys::ScanReport<A>
+impl<A> Default for ferrosys::ScanReport<A>
+impl<N: Clone> Clone for ferrosys::Child<N>
+impl<N: Clone> Clone for ferrosys::TreeEntry<N>
+impl<N: Debug> Debug for ferrosys::Child<N>
+impl<N: Debug> Debug for ferrosys::TreeEntry<N>
+impl<N: Eq> Eq for ferrosys::Child<N>
+impl<N: Eq> Eq for ferrosys::TreeEntry<N>
+impl<N: PartialEq> PartialEq for ferrosys::Child<N>
+impl<N: PartialEq> PartialEq for ferrosys::TreeEntry<N>
+impl<R: Read + Seek> FsTree for ferrosys::apfs::Reader<R>
+impl<const N: usize> From<&[u8; N]> for ferrosys::FileContent
+pub const <ferrosys::Severity as NamedChoice>::NAMES: &'static [Self]
+pub const <ferrosys::apfs::NameKind as NamedChoice>::NAMES: &'static [Self]
+pub const <ferrosys::apfs::ReleaseProfile as NamedChoice>::NAMES: &'static [Self]
 pub const ferrosys::AcceptedLoss::ALL: Self
 pub const ferrosys::AcceptedLoss::NONE: Self
 pub const ferrosys::Acl::ACCESS_NAME: &'static [u8]
@@ -982,8 +985,8 @@ pub const ferrosys::apfs::ondisk::TreeInfo::SIZE: usize
 pub const ferrosys::apfs::ondisk::VOLUME_MAGIC: [u8; 4]
 pub const ferrosys::apfs::ondisk::VOLUME_NAME_LEN: usize
 pub const ferrosys::apfs::ondisk::VolumeSuperblock::SIZE: usize
-pub const ferrosys::apfs::ondisk::XattrValue::HEADER_SIZE: usize
-pub const ferrosys::apfs::ondisk::XattrValue::STREAM_SIZE: usize
+pub const ferrosys::apfs::ondisk::XattrValue::HEADER_SIZE: usize in impl<'a> ferrosys::apfs::ondisk::XattrValue<'a>
+pub const ferrosys::apfs::ondisk::XattrValue::STREAM_SIZE: usize in impl<'a> ferrosys::apfs::ondisk::XattrValue<'a>
 pub const ferrosys::apfs::ondisk::container_incompat::FUSION: u64
 pub const ferrosys::apfs::ondisk::container_incompat::VERSION1: u64
 pub const ferrosys::apfs::ondisk::container_incompat::VERSION2: u64
@@ -1128,10 +1131,10 @@ pub const fn ferrosys::apfs::ondisk::CheckpointMapping::kind(&self) -> u16
 pub const fn ferrosys::apfs::ondisk::ContainerSuperblock::desc_area_blocks(&self) -> u32
 pub const fn ferrosys::apfs::ondisk::EntryValue::entry_type(&self) -> u8
 pub const fn ferrosys::apfs::ondisk::KeyHeader::word(&self) -> u64
-pub const fn ferrosys::apfs::ondisk::Node::bytes(&self) -> &'a [u8]
-pub const fn ferrosys::apfs::ondisk::Node::header(&self) -> &NodeHeader
-pub const fn ferrosys::apfs::ondisk::Node::is_empty(&self) -> bool
-pub const fn ferrosys::apfs::ondisk::Node::len(&self) -> u32
+pub const fn ferrosys::apfs::ondisk::Node::bytes(&self) -> &'a [u8] in impl<'a> ferrosys::apfs::ondisk::Node<'a>
+pub const fn ferrosys::apfs::ondisk::Node::header(&self) -> &NodeHeader in impl<'a> ferrosys::apfs::ondisk::Node<'a>
+pub const fn ferrosys::apfs::ondisk::Node::is_empty(&self) -> bool in impl<'a> ferrosys::apfs::ondisk::Node<'a>
+pub const fn ferrosys::apfs::ondisk::Node::len(&self) -> u32 in impl<'a> ferrosys::apfs::ondisk::Node<'a>
 pub const fn ferrosys::apfs::ondisk::NodeHeader::is_fixed_size(&self) -> bool
 pub const fn ferrosys::apfs::ondisk::NodeHeader::is_leaf(&self) -> bool
 pub const fn ferrosys::apfs::ondisk::NodeHeader::is_root(&self) -> bool
@@ -1929,7 +1932,7 @@ pub fn ferrosys::Acl::encode(&self) -> Vec<u8>
 pub fn ferrosys::Acl::entries(&self) -> &[AclEntry]
 pub fn ferrosys::Acl::new(entries: Vec<AclEntry>) -> Result<Self, AclError>
 pub fn ferrosys::Attributes::read(meta: Metadata, xattrs: Vec<Xattr>) -> Self
-pub fn ferrosys::Child::new(name: Vec<u8>, kind: NodeKind, node: N) -> Self
+pub fn ferrosys::Child::new(name: Vec<u8>, kind: NodeKind, node: N) -> Self in impl<N> ferrosys::Child<N>
 pub fn ferrosys::Darwin::compressed(self, form: CompressedFile) -> Self
 pub fn ferrosys::Deviation::is_source_failure(&self) -> bool /* required */
 pub fn ferrosys::Deviation::severity(&self) -> Severity /* required */
@@ -1962,23 +1965,23 @@ pub fn ferrosys::FindingReport::to_sarif(&self, artifact_uri: Option<&str>) -> S
 pub fn ferrosys::FindingReport::to_table(&self) -> String
 pub fn ferrosys::FindingReport::with_source_failures(self, failures: Vec<Finding>) -> Self
 pub fn ferrosys::FindingReport::worst_severity(&self) -> Option<Severity>
-pub fn ferrosys::FsReader::family(&self) -> crate::finding::Family
-pub fn ferrosys::FsTree::bsd_flags(&mut self, node: &<Self as >::Node) -> Result<u32, TreeError>
+pub fn ferrosys::FsReader::family(&self) -> crate::finding::Family in impl<R> ferrosys::FsReader<R>
+pub fn ferrosys::FsTree::bsd_flags(&mut self, node: &Self::Node) -> Result<u32, TreeError>
 pub fn ferrosys::FsTree::check_file_size(&self, path: &[u8], size: u64) -> Result<(), TreeError>
-pub fn ferrosys::FsTree::compressed_form(&mut self, node: &<Self as >::Node) -> Result<Option<CompressedForm>, TreeError>
+pub fn ferrosys::FsTree::compressed_form(&mut self, node: &Self::Node) -> Result<Option<CompressedForm>, TreeError>
 pub fn ferrosys::FsTree::family(&self) -> Family /* required */
-pub fn ferrosys::FsTree::find(&mut self, path: &[u8]) -> Result<Child<<Self as >::Node>, TreeError> /* required */
-pub fn ferrosys::FsTree::link_target(&mut self, node: &<Self as >::Node) -> Result<Vec<u8>, TreeError> /* required */
-pub fn ferrosys::FsTree::list(&mut self, dir: &<Self as >::Node) -> Result<Vec<Child<<Self as >::Node>>, TreeError> /* required */
+pub fn ferrosys::FsTree::find(&mut self, path: &[u8]) -> Result<Child<Self::Node>, TreeError> /* required */
+pub fn ferrosys::FsTree::link_target(&mut self, node: &Self::Node) -> Result<Vec<u8>, TreeError> /* required */
+pub fn ferrosys::FsTree::list(&mut self, dir: &Self::Node) -> Result<Vec<Child<Self::Node>>, TreeError> /* required */
 pub fn ferrosys::FsTree::max_file_bytes(&self) -> u64 /* required */
-pub fn ferrosys::FsTree::read_bytes(&mut self, node: &<Self as >::Node, offset: u64, buf: &mut [u8]) -> Result<usize, TreeError> /* required */
-pub fn ferrosys::FsTree::read_fork(&mut self, node: &<Self as >::Node, offset: u64, buf: &mut [u8]) -> Result<usize, TreeError>
-pub fn ferrosys::FsTree::stat(&mut self, node: &<Self as >::Node, synthesis: &Synthesis) -> Result<Attributes, TreeError> /* required */
+pub fn ferrosys::FsTree::read_bytes(&mut self, node: &Self::Node, offset: u64, buf: &mut [u8]) -> Result<usize, TreeError> /* required */
+pub fn ferrosys::FsTree::read_fork(&mut self, node: &Self::Node, offset: u64, buf: &mut [u8]) -> Result<usize, TreeError>
+pub fn ferrosys::FsTree::stat(&mut self, node: &Self::Node, synthesis: &Synthesis) -> Result<Attributes, TreeError> /* required */
 pub fn ferrosys::FsTree::usage(&mut self) -> Result<Usage, TreeError> /* required */
-pub fn ferrosys::FsTree::walk_tree<E, F>(&mut self, visit: F) -> Result<(), E> where E: From<TreeError>, F: FnMut(&mut Self, TreeEntry<<Self as >::Node>) -> Result<(), E> /* required */
+pub fn ferrosys::FsTree::walk_tree<E, F>(&mut self, visit: F) -> Result<(), E> where E: From<TreeError>, F: FnMut(&mut Self, TreeEntry<Self::Node>) -> Result<(), E> /* required */
 pub fn ferrosys::ImageFile::read_at(&self, at: u64, buf: &mut [u8]) -> std::io::Result<()>
 pub fn ferrosys::ImageSource::entries(&self) -> &[SourceEntry]
-pub fn ferrosys::ImageSource::read<T>(tree: T, synthesis: &Synthesis) -> Result<Self, TreeError> where T: FsTree + Send + 'static, <T as >::Node: Send + 'static
+pub fn ferrosys::ImageSource::read<T>(tree: T, synthesis: &Synthesis) -> Result<Self, TreeError> where T: FsTree + Send + 'static, T::Node: Send + 'static
 pub fn ferrosys::LayeredSource::is_empty(&self) -> bool
 pub fn ferrosys::LayeredSource::layer(self, source: impl Source) -> Self
 pub fn ferrosys::LayeredSource::len(&self) -> usize
@@ -1991,13 +1994,13 @@ pub fn ferrosys::Metadata::with_times(self, atime: Timestamp, ctime: Timestamp, 
 pub fn ferrosys::NamedChoice::as_str(self) -> &'static str /* required */
 pub fn ferrosys::NamedChoice::from_name(name: &str) -> Option<Self> /* required */
 pub fn ferrosys::ReadPolicy::is_fatal(self, severity: Severity) -> bool
-pub fn ferrosys::ScanReport::anomalies(&self) -> &[A]
-pub fn ferrosys::ScanReport::has_fatal(&self, policy: crate::ReadPolicy) -> bool
-pub fn ferrosys::ScanReport::is_clean(&self) -> bool
-pub fn ferrosys::ScanReport::is_truncated(&self) -> bool
-pub fn ferrosys::ScanReport::source_failures(&self) -> &[A]
-pub fn ferrosys::ScanReport::to_report(&self) -> FindingReport
-pub fn ferrosys::ScanReport::worst_severity(&self) -> Option<Severity>
+pub fn ferrosys::ScanReport::anomalies(&self) -> &[A] in impl<A> ferrosys::ScanReport<A>
+pub fn ferrosys::ScanReport::has_fatal(&self, policy: crate::ReadPolicy) -> bool in impl<A: Deviation> ferrosys::ScanReport<A>
+pub fn ferrosys::ScanReport::is_clean(&self) -> bool in impl<A> ferrosys::ScanReport<A>
+pub fn ferrosys::ScanReport::is_truncated(&self) -> bool in impl<A> ferrosys::ScanReport<A>
+pub fn ferrosys::ScanReport::source_failures(&self) -> &[A] in impl<A> ferrosys::ScanReport<A>
+pub fn ferrosys::ScanReport::to_report(&self) -> FindingReport in impl<A: Deviation> ferrosys::ScanReport<A>
+pub fn ferrosys::ScanReport::worst_severity(&self) -> Option<Severity> in impl<A: Deviation> ferrosys::ScanReport<A>
 pub fn ferrosys::Severity::from_name(name: &str) -> Option<Self>
 pub fn ferrosys::Source::into_entries(self) -> Vec<SourceEntry> /* required */
 pub fn ferrosys::SourceEntry::new(path: impl Into<Vec<u8>>, kind: EntryKind, meta: Metadata) -> Self
@@ -2014,25 +2017,25 @@ pub fn ferrosys::TreeBuilder::root(self, meta: Metadata) -> Self
 pub fn ferrosys::TreeBuilder::socket(self, path: impl Into<Vec<u8>>, meta: Metadata) -> Self
 pub fn ferrosys::TreeBuilder::symlink(self, path: impl Into<Vec<u8>>, target: impl Into<Vec<u8>>, meta: Metadata) -> Self
 pub fn ferrosys::TreeBuilder::xattr(self, name: impl Into<Vec<u8>>, value: impl Into<Vec<u8>>) -> Self
-pub fn ferrosys::TreeEntry::new(path: Vec<u8>, kind: NodeKind, node: N) -> Self
-pub fn ferrosys::TreeEntry::shared(self, id: u64) -> Self
+pub fn ferrosys::TreeEntry::new(path: Vec<u8>, kind: NodeKind, node: N) -> Self in impl<N> ferrosys::TreeEntry<N>
+pub fn ferrosys::TreeEntry::shared(self, id: u64) -> Self in impl<N> ferrosys::TreeEntry<N>
 pub fn ferrosys::Usage::new(unit: u64, total: u64, free: u64) -> Self
 pub fn ferrosys::apfs::ApfsLayout::free_blocks(&self) -> u64
 pub fn ferrosys::apfs::ApfsLayout::writable_blocks(&self) -> u64
 pub fn ferrosys::apfs::ChunkGeometry::of(block_count: u64, block_size: u32) -> Self
-pub fn ferrosys::apfs::Container::block_size(&self) -> u32
-pub fn ferrosys::apfs::Container::block_zero(&self) -> BlockZero
-pub fn ferrosys::apfs::Container::checkpoint_address(&self) -> u64
-pub fn ferrosys::apfs::Container::limits(&self) -> Limits
-pub fn ferrosys::apfs::Container::open(src: R) -> Result<Self, ReadError>
-pub fn ferrosys::apfs::Container::open_with(src: R, options: &OpenOptions) -> Result<Self, ReadError>
-pub fn ferrosys::apfs::Container::passed_over(&self) -> &[PassedOver]
-pub fn ferrosys::apfs::Container::policy(&self) -> ReadPolicy
-pub fn ferrosys::apfs::Container::read_blocks(&mut self, block: u64, buf: &mut [u8]) -> Result<(), ReadError>
-pub fn ferrosys::apfs::Container::superblock(&self) -> &ContainerSuperblock
-pub fn ferrosys::apfs::Container::unreadable_volumes(&self) -> &[UnreadableVolume]
-pub fn ferrosys::apfs::Container::volumes(&self) -> &[VolumeEntry]
-pub fn ferrosys::apfs::Container::xid(&self) -> u64
+pub fn ferrosys::apfs::Container::block_size(&self) -> u32 in impl<R: Read + Seek> ferrosys::apfs::Container<R>
+pub fn ferrosys::apfs::Container::block_zero(&self) -> BlockZero in impl<R: Read + Seek> ferrosys::apfs::Container<R>
+pub fn ferrosys::apfs::Container::checkpoint_address(&self) -> u64 in impl<R: Read + Seek> ferrosys::apfs::Container<R>
+pub fn ferrosys::apfs::Container::limits(&self) -> Limits in impl<R: Read + Seek> ferrosys::apfs::Container<R>
+pub fn ferrosys::apfs::Container::open(src: R) -> Result<Self, ReadError> in impl<R: Read + Seek> ferrosys::apfs::Container<R>
+pub fn ferrosys::apfs::Container::open_with(src: R, options: &OpenOptions) -> Result<Self, ReadError> in impl<R: Read + Seek> ferrosys::apfs::Container<R>
+pub fn ferrosys::apfs::Container::passed_over(&self) -> &[PassedOver] in impl<R: Read + Seek> ferrosys::apfs::Container<R>
+pub fn ferrosys::apfs::Container::policy(&self) -> ReadPolicy in impl<R: Read + Seek> ferrosys::apfs::Container<R>
+pub fn ferrosys::apfs::Container::read_blocks(&mut self, block: u64, buf: &mut [u8]) -> Result<(), ReadError> in impl<R: Read + Seek> ferrosys::apfs::Container<R>
+pub fn ferrosys::apfs::Container::superblock(&self) -> &ContainerSuperblock in impl<R: Read + Seek> ferrosys::apfs::Container<R>
+pub fn ferrosys::apfs::Container::unreadable_volumes(&self) -> &[UnreadableVolume] in impl<R: Read + Seek> ferrosys::apfs::Container<R>
+pub fn ferrosys::apfs::Container::volumes(&self) -> &[VolumeEntry] in impl<R: Read + Seek> ferrosys::apfs::Container<R>
+pub fn ferrosys::apfs::Container::xid(&self) -> u64 in impl<R: Read + Seek> ferrosys::apfs::Container<R>
 pub fn ferrosys::apfs::Firmlinks::is_empty(&self) -> bool
 pub fn ferrosys::apfs::Firmlinks::iter(&self) -> impl Iterator<Item = (&[u8], &[u8])>
 pub fn ferrosys::apfs::Firmlinks::len(&self) -> usize
@@ -2058,35 +2061,35 @@ pub fn ferrosys::apfs::OpenOptions::volume(self, selector: VolumeSelector) -> Se
 pub fn ferrosys::apfs::ProgramName::as_bytes(&self) -> &[u8]
 pub fn ferrosys::apfs::ProgramName::new(name: &[u8]) -> Result<Self, NameError>
 pub fn ferrosys::apfs::ReadPolicy::is_fatal(self, severity: Severity) -> bool
-pub fn ferrosys::apfs::Reader::at_snapshot(self, name: &[u8]) -> Result<Self, ReadError>
-pub fn ferrosys::apfs::Reader::compressed_form(&mut self, node: &Node) -> Result<Option<CompressedForm>, ReadError>
-pub fn ferrosys::apfs::Reader::container(&self) -> &Container<R>
-pub fn ferrosys::apfs::Reader::darwin(&mut self, node: &Node) -> Result<Option<Darwin>, ReadError>
-pub fn ferrosys::apfs::Reader::find_entry(&mut self, dir: &Node, name: &[u8]) -> Result<Option<Entry>, ReadError>
-pub fn ferrosys::apfs::Reader::inode(&mut self, inode: u64) -> Result<Node, ReadError>
-pub fn ferrosys::apfs::Reader::into_container(self) -> Container<R>
-pub fn ferrosys::apfs::Reader::limits(&self) -> Limits
-pub fn ferrosys::apfs::Reader::link_target(&mut self, node: &Node) -> Result<Vec<u8>, ReadError>
-pub fn ferrosys::apfs::Reader::lookup(&mut self, path: &[u8]) -> Result<Node, ReadError>
-pub fn ferrosys::apfs::Reader::lookup_no_follow(&mut self, path: &[u8]) -> Result<Node, ReadError>
-pub fn ferrosys::apfs::Reader::open(src: R) -> Result<Self, ReadError>
-pub fn ferrosys::apfs::Reader::open_with(src: R, options: &OpenOptions) -> Result<Self, ReadError>
-pub fn ferrosys::apfs::Reader::over(container: Container<R>, volume: VolumeEntry) -> Result<Self, ReadError>
-pub fn ferrosys::apfs::Reader::policy(&self) -> ReadPolicy
-pub fn ferrosys::apfs::Reader::read_data(&mut self, node: &Node) -> Result<Vec<u8>, ReadError>
-pub fn ferrosys::apfs::Reader::read_data_to(&mut self, node: &Node, out: impl Write) -> Result<u64, ReadError>
-pub fn ferrosys::apfs::Reader::read_dir(&mut self, dir: &Node) -> Result<Vec<Entry>, ReadError>
-pub fn ferrosys::apfs::Reader::read_fork(&mut self, node: &Node, offset: u64, buf: &mut [u8]) -> Result<usize, ReadError>
-pub fn ferrosys::apfs::Reader::read_into(&mut self, node: &Node, offset: u64, buf: &mut [u8]) -> Result<usize, ReadError>
-pub fn ferrosys::apfs::Reader::root(&mut self) -> Result<Node, ReadError>
-pub fn ferrosys::apfs::Reader::scan(&mut self) -> ScanReport
-pub fn ferrosys::apfs::Reader::snapshot(&self) -> Option<&Snapshot>
-pub fn ferrosys::apfs::Reader::snapshots(&mut self) -> Result<Vec<Snapshot>, ReadError>
-pub fn ferrosys::apfs::Reader::superblock(&self) -> &VolumeSuperblock
-pub fn ferrosys::apfs::Reader::volume(&self) -> &VolumeEntry
-pub fn ferrosys::apfs::Reader::walk(&mut self) -> Result<Vec<WalkEntry>, ReadError>
-pub fn ferrosys::apfs::Reader::walk_with<E, F>(&mut self, visit: F) -> Result<(), E> where E: From<ReadError>, F: FnMut(&mut Self, WalkEntry) -> Result<(), E>
-pub fn ferrosys::apfs::Reader::xattrs(&mut self, node: &Node) -> Result<Vec<Xattr>, ReadError>
+pub fn ferrosys::apfs::Reader::at_snapshot(self, name: &[u8]) -> Result<Self, ReadError> in impl<R: Read + Seek> ferrosys::apfs::Reader<R>
+pub fn ferrosys::apfs::Reader::compressed_form(&mut self, node: &Node) -> Result<Option<CompressedForm>, ReadError> in impl<R: Read + Seek> ferrosys::apfs::Reader<R>
+pub fn ferrosys::apfs::Reader::container(&self) -> &Container<R> in impl<R: Read + Seek> ferrosys::apfs::Reader<R>
+pub fn ferrosys::apfs::Reader::darwin(&mut self, node: &Node) -> Result<Option<Darwin>, ReadError> in impl<R: Read + Seek> ferrosys::apfs::Reader<R>
+pub fn ferrosys::apfs::Reader::find_entry(&mut self, dir: &Node, name: &[u8]) -> Result<Option<Entry>, ReadError> in impl<R: Read + Seek> ferrosys::apfs::Reader<R>
+pub fn ferrosys::apfs::Reader::inode(&mut self, inode: u64) -> Result<Node, ReadError> in impl<R: Read + Seek> ferrosys::apfs::Reader<R>
+pub fn ferrosys::apfs::Reader::into_container(self) -> Container<R> in impl<R: Read + Seek> ferrosys::apfs::Reader<R>
+pub fn ferrosys::apfs::Reader::limits(&self) -> Limits in impl<R: Read + Seek> ferrosys::apfs::Reader<R>
+pub fn ferrosys::apfs::Reader::link_target(&mut self, node: &Node) -> Result<Vec<u8>, ReadError> in impl<R: Read + Seek> ferrosys::apfs::Reader<R>
+pub fn ferrosys::apfs::Reader::lookup(&mut self, path: &[u8]) -> Result<Node, ReadError> in impl<R: Read + Seek> ferrosys::apfs::Reader<R>
+pub fn ferrosys::apfs::Reader::lookup_no_follow(&mut self, path: &[u8]) -> Result<Node, ReadError> in impl<R: Read + Seek> ferrosys::apfs::Reader<R>
+pub fn ferrosys::apfs::Reader::open(src: R) -> Result<Self, ReadError> in impl<R: Read + Seek> ferrosys::apfs::Reader<R>
+pub fn ferrosys::apfs::Reader::open_with(src: R, options: &OpenOptions) -> Result<Self, ReadError> in impl<R: Read + Seek> ferrosys::apfs::Reader<R>
+pub fn ferrosys::apfs::Reader::over(container: Container<R>, volume: VolumeEntry) -> Result<Self, ReadError> in impl<R: Read + Seek> ferrosys::apfs::Reader<R>
+pub fn ferrosys::apfs::Reader::policy(&self) -> ReadPolicy in impl<R: Read + Seek> ferrosys::apfs::Reader<R>
+pub fn ferrosys::apfs::Reader::read_data(&mut self, node: &Node) -> Result<Vec<u8>, ReadError> in impl<R: Read + Seek> ferrosys::apfs::Reader<R>
+pub fn ferrosys::apfs::Reader::read_data_to(&mut self, node: &Node, out: impl Write) -> Result<u64, ReadError> in impl<R: Read + Seek> ferrosys::apfs::Reader<R>
+pub fn ferrosys::apfs::Reader::read_dir(&mut self, dir: &Node) -> Result<Vec<Entry>, ReadError> in impl<R: Read + Seek> ferrosys::apfs::Reader<R>
+pub fn ferrosys::apfs::Reader::read_fork(&mut self, node: &Node, offset: u64, buf: &mut [u8]) -> Result<usize, ReadError> in impl<R: Read + Seek> ferrosys::apfs::Reader<R>
+pub fn ferrosys::apfs::Reader::read_into(&mut self, node: &Node, offset: u64, buf: &mut [u8]) -> Result<usize, ReadError> in impl<R: Read + Seek> ferrosys::apfs::Reader<R>
+pub fn ferrosys::apfs::Reader::root(&mut self) -> Result<Node, ReadError> in impl<R: Read + Seek> ferrosys::apfs::Reader<R>
+pub fn ferrosys::apfs::Reader::scan(&mut self) -> ScanReport in impl<R: Read + Seek> ferrosys::apfs::Reader<R>
+pub fn ferrosys::apfs::Reader::snapshot(&self) -> Option<&Snapshot> in impl<R: Read + Seek> ferrosys::apfs::Reader<R>
+pub fn ferrosys::apfs::Reader::snapshots(&mut self) -> Result<Vec<Snapshot>, ReadError> in impl<R: Read + Seek> ferrosys::apfs::Reader<R>
+pub fn ferrosys::apfs::Reader::superblock(&self) -> &VolumeSuperblock in impl<R: Read + Seek> ferrosys::apfs::Reader<R>
+pub fn ferrosys::apfs::Reader::volume(&self) -> &VolumeEntry in impl<R: Read + Seek> ferrosys::apfs::Reader<R>
+pub fn ferrosys::apfs::Reader::walk(&mut self) -> Result<Vec<WalkEntry>, ReadError> in impl<R: Read + Seek> ferrosys::apfs::Reader<R>
+pub fn ferrosys::apfs::Reader::walk_with<E, F>(&mut self, visit: F) -> Result<(), E> where E: From<ReadError>, F: FnMut(&mut Self, WalkEntry) -> Result<(), E> in impl<R: Read + Seek> ferrosys::apfs::Reader<R>
+pub fn ferrosys::apfs::Reader::xattrs(&mut self, node: &Node) -> Result<Vec<Xattr>, ReadError> in impl<R: Read + Seek> ferrosys::apfs::Reader<R>
 pub fn ferrosys::apfs::ReleaseProfile::from_name(name: &str) -> Option<Self>
 pub fn ferrosys::apfs::RootSnapshot::name(&self) -> &str
 pub fn ferrosys::apfs::RootSnapshot::new(name: &str, uuid: [u8; 16]) -> Result<Self, NameError>
@@ -2114,7 +2117,7 @@ pub fn ferrosys::apfs::ondisk::ContainerSuperblock::volumes(&self) -> impl Itera
 pub fn ferrosys::apfs::ondisk::ContainerSuperblock::write_to(&self, buf: &mut [u8])
 pub fn ferrosys::apfs::ondisk::DataStream::read_from(buf: &[u8]) -> Result<Self, ParseError>
 pub fn ferrosys::apfs::ondisk::DataStream::write_to(&self, buf: &mut [u8])
-pub fn ferrosys::apfs::ondisk::EntryKey::read_from(key: &'a [u8]) -> Result<Self, ParseError>
+pub fn ferrosys::apfs::ondisk::EntryKey::read_from(key: &'a [u8]) -> Result<Self, ParseError> in impl<'a> ferrosys::apfs::ondisk::EntryKey<'a>
 pub fn ferrosys::apfs::ondisk::EntryKey::to_key(&self, parent: u64) -> Vec<u8>
 pub fn ferrosys::apfs::ondisk::EntryValue::read_from(value: &[u8]) -> Result<Self, ParseError>
 pub fn ferrosys::apfs::ondisk::EntryValue::write_to(&self, buf: &mut [u8])
@@ -2132,10 +2135,10 @@ pub fn ferrosys::apfs::ondisk::MapKey::write_to(&self, buf: &mut [u8])
 pub fn ferrosys::apfs::ondisk::MapValue::read_from(buf: &[u8]) -> Result<Self, ParseError>
 pub fn ferrosys::apfs::ondisk::MapValue::write_to(&self, buf: &mut [u8])
 pub fn ferrosys::apfs::ondisk::ModifiedBy::name(&self) -> &[u8]
-pub fn ferrosys::apfs::ondisk::Node::check_layout(&self) -> Result<Unused, NodeFault>
-pub fn ferrosys::apfs::ondisk::Node::entry(&self, index: u32) -> Result<(&'a [u8], Option<&'a [u8]>), NodeFault>
-pub fn ferrosys::apfs::ondisk::Node::frame(bytes: &'a [u8], sizes: EntrySizes) -> Result<Self, NodeFault>
-pub fn ferrosys::apfs::ondisk::Node::tree_info(&self) -> Option<TreeInfo>
+pub fn ferrosys::apfs::ondisk::Node::check_layout(&self) -> Result<Unused, NodeFault> in impl<'a> ferrosys::apfs::ondisk::Node<'a>
+pub fn ferrosys::apfs::ondisk::Node::entry(&self, index: u32) -> Result<(&'a [u8], Option<&'a [u8]>), NodeFault> in impl<'a> ferrosys::apfs::ondisk::Node<'a>
+pub fn ferrosys::apfs::ondisk::Node::frame(bytes: &'a [u8], sizes: EntrySizes) -> Result<Self, NodeFault> in impl<'a> ferrosys::apfs::ondisk::Node<'a>
+pub fn ferrosys::apfs::ondisk::Node::tree_info(&self) -> Option<TreeInfo> in impl<'a> ferrosys::apfs::ondisk::Node<'a>
 pub fn ferrosys::apfs::ondisk::NodeHeader::read_from(buf: &[u8]) -> Result<Self, ParseError>
 pub fn ferrosys::apfs::ondisk::NodeHeader::write_to(&self, buf: &mut [u8])
 pub fn ferrosys::apfs::ondisk::ObjectHeader::read_from(buf: &[u8]) -> Result<Self, ParseError>
@@ -2148,7 +2151,7 @@ pub fn ferrosys::apfs::ondisk::ReapList::read_from(buf: &[u8]) -> Result<Self, P
 pub fn ferrosys::apfs::ondisk::ReapList::write_to(&self, buf: &mut [u8])
 pub fn ferrosys::apfs::ondisk::Reaper::read_from(buf: &[u8]) -> Result<Self, ParseError>
 pub fn ferrosys::apfs::ondisk::Reaper::write_to(&self, buf: &mut [u8])
-pub fn ferrosys::apfs::ondisk::SiblingLink::read_from(key: &[u8], value: &'a [u8]) -> Result<Self, ParseError>
+pub fn ferrosys::apfs::ondisk::SiblingLink::read_from(key: &[u8], value: &'a [u8]) -> Result<Self, ParseError> in impl<'a> ferrosys::apfs::ondisk::SiblingLink<'a>
 pub fn ferrosys::apfs::ondisk::SiblingLink::to_record(&self, inode: u64) -> (Vec<u8>, Vec<u8>)
 pub fn ferrosys::apfs::ondisk::SnapshotExtension::read_from(buf: &[u8]) -> Result<Self, ParseError>
 pub fn ferrosys::apfs::ondisk::SnapshotExtension::write_to(&self, buf: &mut [u8])
@@ -2165,9 +2168,9 @@ pub fn ferrosys::apfs::ondisk::TreeInfo::write_to(&self, buf: &mut [u8])
 pub fn ferrosys::apfs::ondisk::VolumeSuperblock::name_bytes(&self) -> &[u8]
 pub fn ferrosys::apfs::ondisk::VolumeSuperblock::read_from(buf: &[u8]) -> Result<Self, ParseError>
 pub fn ferrosys::apfs::ondisk::VolumeSuperblock::write_to(&self, buf: &mut [u8])
-pub fn ferrosys::apfs::ondisk::XattrValue::read_from(value: &'a [u8]) -> Result<Self, ParseError>
-pub fn ferrosys::apfs::ondisk::XattrValue::stream(&self) -> Result<(u64, DataStream), ParseError>
-pub fn ferrosys::apfs::ondisk::XattrValue::to_value(&self) -> Vec<u8>
+pub fn ferrosys::apfs::ondisk::XattrValue::read_from(value: &'a [u8]) -> Result<Self, ParseError> in impl<'a> ferrosys::apfs::ondisk::XattrValue<'a>
+pub fn ferrosys::apfs::ondisk::XattrValue::stream(&self) -> Result<(u64, DataStream), ParseError> in impl<'a> ferrosys::apfs::ondisk::XattrValue<'a>
+pub fn ferrosys::apfs::ondisk::XattrValue::to_value(&self) -> Vec<u8> in impl<'a> ferrosys::apfs::ondisk::XattrValue<'a>
 pub fn ferrosys::apfs::ondisk::checksum(object: &[u8]) -> u64
 pub fn ferrosys::apfs::ondisk::child_oid(value: &[u8]) -> Result<u64, super::ParseError>
 pub fn ferrosys::apfs::ondisk::extended_field_blob(fields: &[ExtendedField<'_>]) -> Vec<u8>
@@ -2185,21 +2188,21 @@ pub fn ferrosys::crc32c(seed: u32, data: &[u8]) -> u32
 pub fn ferrosys::detect<R: Read + Seek>(src: R) -> Result<Filesystem, DetectError>
 pub fn ferrosys::detect_with<R: Read + Seek>(src: R, options: &DetectOptions) -> Result<Filesystem, DetectError>
 pub fn ferrosys::hex(bytes: &[u8]) -> String
-pub fn ferrosys::json::Array::end(self)
-pub fn ferrosys::json::Array::new(out: &'a mut String) -> Self
-pub fn ferrosys::json::Array::obj(&mut self) -> Object<'_>
-pub fn ferrosys::json::Object::arr(&mut self, key: &str) -> Array<'_>
-pub fn ferrosys::json::Object::bool(&mut self, key: &str, value: bool)
-pub fn ferrosys::json::Object::bytes(&mut self, key: &str, value: &[u8])
-pub fn ferrosys::json::Object::end(self)
-pub fn ferrosys::json::Object::i64(&mut self, key: &str, value: i64)
-pub fn ferrosys::json::Object::new(out: &'a mut String) -> Self
-pub fn ferrosys::json::Object::obj(&mut self, key: &str) -> Object<'_>
-pub fn ferrosys::json::Object::raw(&mut self, key: &str, value: &str)
-pub fn ferrosys::json::Object::str(&mut self, key: &str, value: &str)
-pub fn ferrosys::json::Object::strings(&mut self, key: &str, values: &[&str])
-pub fn ferrosys::json::Object::u64(&mut self, key: &str, value: u64)
-pub fn ferrosys::json::Object::u64s(&mut self, key: &str, values: &[u64])
+pub fn ferrosys::json::Array::end(self) in impl<'a> ferrosys::json::Array<'a>
+pub fn ferrosys::json::Array::new(out: &'a mut String) -> Self in impl<'a> ferrosys::json::Array<'a>
+pub fn ferrosys::json::Array::obj(&mut self) -> Object<'_> in impl<'a> ferrosys::json::Array<'a>
+pub fn ferrosys::json::Object::arr(&mut self, key: &str) -> Array<'_> in impl<'a> ferrosys::json::Object<'a>
+pub fn ferrosys::json::Object::bool(&mut self, key: &str, value: bool) in impl<'a> ferrosys::json::Object<'a>
+pub fn ferrosys::json::Object::bytes(&mut self, key: &str, value: &[u8]) in impl<'a> ferrosys::json::Object<'a>
+pub fn ferrosys::json::Object::end(self) in impl<'a> ferrosys::json::Object<'a>
+pub fn ferrosys::json::Object::i64(&mut self, key: &str, value: i64) in impl<'a> ferrosys::json::Object<'a>
+pub fn ferrosys::json::Object::new(out: &'a mut String) -> Self in impl<'a> ferrosys::json::Object<'a>
+pub fn ferrosys::json::Object::obj(&mut self, key: &str) -> Object<'_> in impl<'a> ferrosys::json::Object<'a>
+pub fn ferrosys::json::Object::raw(&mut self, key: &str, value: &str) in impl<'a> ferrosys::json::Object<'a>
+pub fn ferrosys::json::Object::str(&mut self, key: &str, value: &str) in impl<'a> ferrosys::json::Object<'a>
+pub fn ferrosys::json::Object::strings(&mut self, key: &str, values: &[&str]) in impl<'a> ferrosys::json::Object<'a>
+pub fn ferrosys::json::Object::u64(&mut self, key: &str, value: u64) in impl<'a> ferrosys::json::Object<'a>
+pub fn ferrosys::json::Object::u64s(&mut self, key: &str, values: &[u64]) in impl<'a> ferrosys::json::Object<'a>
 pub fn ferrosys::open<R: Read + Seek>(src: R) -> Result<FsReader<R>, OpenError>
 pub fn ferrosys::open_with<R: Read + Seek>(src: R, options: &crate::policy::OpenOptions) -> Result<FsReader<R>, OpenError>
 pub fn ferrosys::printable(bytes: &[u8]) -> String
@@ -2281,6 +2284,7 @@ pub trait ferrosys::Deviation
 pub trait ferrosys::FsTree
 pub trait ferrosys::NamedChoice: Copy + Sized + 'static
 pub trait ferrosys::Source
+pub type <ferrosys::apfs::Reader as FsTree>::Node = Node
 pub type ferrosys::Coordinate = (std::borrow::Cow<'static, str>, u64)
 pub type ferrosys::FsTree::Node
 pub type ferrosys::apfs::ScanReport = crate::ScanReport<Anomaly>

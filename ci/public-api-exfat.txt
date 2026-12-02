@@ -183,7 +183,6 @@ impl Clone for ferrosys::AclError
 impl Clone for ferrosys::AclQualifier
 impl Clone for ferrosys::Attributes
 impl Clone for ferrosys::Bound
-impl Clone for ferrosys::Child
 impl Clone for ferrosys::Civil
 impl Clone for ferrosys::CompressedFile
 impl Clone for ferrosys::CompressedForm
@@ -211,14 +210,12 @@ impl Clone for ferrosys::OpenOptions
 impl Clone for ferrosys::Property
 impl Clone for ferrosys::ReadPolicy
 impl Clone for ferrosys::RemovalError
-impl Clone for ferrosys::ScanReport
 impl Clone for ferrosys::Severity
 impl Clone for ferrosys::Slack
 impl Clone for ferrosys::SourceEntry
 impl Clone for ferrosys::Synthesis
 impl Clone for ferrosys::Timestamp
 impl Clone for ferrosys::TreeBuilder
-impl Clone for ferrosys::TreeEntry
 impl Clone for ferrosys::TreeError
 impl Clone for ferrosys::Usage
 impl Clone for ferrosys::Xattr
@@ -236,10 +233,8 @@ impl Clone for ferrosys::exfat::Location
 impl Clone for ferrosys::exfat::ModelError
 impl Clone for ferrosys::exfat::NameError
 impl Clone for ferrosys::exfat::Node
-impl Clone for ferrosys::exfat::Piece
 impl Clone for ferrosys::exfat::PlanRequest
 impl Clone for ferrosys::exfat::ReadError
-impl Clone for ferrosys::exfat::Stage
 impl Clone for ferrosys::exfat::StageKind
 impl Clone for ferrosys::exfat::Storage
 impl Clone for ferrosys::exfat::TimeField
@@ -291,7 +286,6 @@ impl Copy for ferrosys::exfat::LabelError
 impl Copy for ferrosys::exfat::Location
 impl Copy for ferrosys::exfat::Node
 impl Copy for ferrosys::exfat::PlanRequest
-impl Copy for ferrosys::exfat::Stage
 impl Copy for ferrosys::exfat::StageKind
 impl Copy for ferrosys::exfat::Storage
 impl Copy for ferrosys::exfat::TimeField
@@ -316,7 +310,6 @@ impl Debug for ferrosys::AclError
 impl Debug for ferrosys::AclQualifier
 impl Debug for ferrosys::Attributes
 impl Debug for ferrosys::Bound
-impl Debug for ferrosys::Child
 impl Debug for ferrosys::Civil
 impl Debug for ferrosys::CompressedFile
 impl Debug for ferrosys::CompressedForm
@@ -344,14 +337,12 @@ impl Debug for ferrosys::OpenOptions
 impl Debug for ferrosys::Property
 impl Debug for ferrosys::ReadPolicy
 impl Debug for ferrosys::RemovalError
-impl Debug for ferrosys::ScanReport
 impl Debug for ferrosys::Severity
 impl Debug for ferrosys::Slack
 impl Debug for ferrosys::SourceEntry
 impl Debug for ferrosys::Synthesis
 impl Debug for ferrosys::Timestamp
 impl Debug for ferrosys::TreeBuilder
-impl Debug for ferrosys::TreeEntry
 impl Debug for ferrosys::TreeError
 impl Debug for ferrosys::Usage
 impl Debug for ferrosys::Xattr
@@ -370,11 +361,10 @@ impl Debug for ferrosys::exfat::Location
 impl Debug for ferrosys::exfat::ModelError
 impl Debug for ferrosys::exfat::NameError
 impl Debug for ferrosys::exfat::Node
-impl Debug for ferrosys::exfat::Piece
-impl Debug for ferrosys::exfat::Pieces
+impl Debug for ferrosys::exfat::Pieces<'_>
 impl Debug for ferrosys::exfat::PlanRequest
 impl Debug for ferrosys::exfat::ReadError
-impl Debug for ferrosys::exfat::Stage
+impl Debug for ferrosys::exfat::Stage<'_>
 impl Debug for ferrosys::exfat::StageKind
 impl Debug for ferrosys::exfat::Storage
 impl Debug for ferrosys::exfat::TimeField
@@ -404,7 +394,6 @@ impl Default for ferrosys::LayeredSource
 impl Default for ferrosys::Limits
 impl Default for ferrosys::OpenOptions
 impl Default for ferrosys::ReadPolicy
-impl Default for ferrosys::ScanReport
 impl Default for ferrosys::Slack
 impl Default for ferrosys::Synthesis
 impl Default for ferrosys::Timestamp
@@ -438,7 +427,6 @@ impl Eq for ferrosys::AclError
 impl Eq for ferrosys::AclQualifier
 impl Eq for ferrosys::Attributes
 impl Eq for ferrosys::Bound
-impl Eq for ferrosys::Child
 impl Eq for ferrosys::Civil
 impl Eq for ferrosys::CompressedFile
 impl Eq for ferrosys::CompressedForm
@@ -465,13 +453,11 @@ impl Eq for ferrosys::OpenOptions
 impl Eq for ferrosys::Property
 impl Eq for ferrosys::ReadPolicy
 impl Eq for ferrosys::RemovalError
-impl Eq for ferrosys::ScanReport
 impl Eq for ferrosys::Severity
 impl Eq for ferrosys::Slack
 impl Eq for ferrosys::SourceEntry
 impl Eq for ferrosys::Synthesis
 impl Eq for ferrosys::Timestamp
-impl Eq for ferrosys::TreeEntry
 impl Eq for ferrosys::TreeError
 impl Eq for ferrosys::Usage
 impl Eq for ferrosys::Xattr
@@ -488,7 +474,6 @@ impl Eq for ferrosys::exfat::Location
 impl Eq for ferrosys::exfat::ModelError
 impl Eq for ferrosys::exfat::NameError
 impl Eq for ferrosys::exfat::Node
-impl Eq for ferrosys::exfat::Piece
 impl Eq for ferrosys::exfat::PlanRequest
 impl Eq for ferrosys::exfat::ReadError
 impl Eq for ferrosys::exfat::StageKind
@@ -523,7 +508,6 @@ impl Error for ferrosys::exfat::ModelError
 impl Error for ferrosys::exfat::NameError
 impl Error for ferrosys::exfat::ReadError
 impl Error for ferrosys::exfat::ondisk::ParseError
-impl From<&[u8; N]> for ferrosys::FileContent
 impl From<&[u8]> for ferrosys::FileContent
 impl From<&str> for ferrosys::FileContent
 impl From<DetectError> for ferrosys::DetectError
@@ -546,14 +530,12 @@ impl From<ReadError> for ferrosys::TreeError
 impl From<ReadError> for ferrosys::exfat::ReadError
 impl From<String> for ferrosys::FileContent
 impl From<Vec<u8>> for ferrosys::FileContent
-impl FsTree for ferrosys::exfat::Reader
 impl Hash for ferrosys::AcceptedLoss
 impl Hash for ferrosys::Direction
 impl Hash for ferrosys::Family
 impl Hash for ferrosys::Filesystem
 impl Hash for ferrosys::Property
 impl Hash for ferrosys::exfat::ondisk::EntryType
-impl Iterator for ferrosys::exfat::Pieces
 impl NamedChoice for ferrosys::Severity
 impl Ord for ferrosys::Severity
 impl Ord for ferrosys::exfat::ondisk::EntryType
@@ -564,7 +546,6 @@ impl PartialEq for ferrosys::AclError
 impl PartialEq for ferrosys::AclQualifier
 impl PartialEq for ferrosys::Attributes
 impl PartialEq for ferrosys::Bound
-impl PartialEq for ferrosys::Child
 impl PartialEq for ferrosys::Civil
 impl PartialEq for ferrosys::CompressedFile
 impl PartialEq for ferrosys::CompressedForm
@@ -591,13 +572,11 @@ impl PartialEq for ferrosys::OpenOptions
 impl PartialEq for ferrosys::Property
 impl PartialEq for ferrosys::ReadPolicy
 impl PartialEq for ferrosys::RemovalError
-impl PartialEq for ferrosys::ScanReport
 impl PartialEq for ferrosys::Severity
 impl PartialEq for ferrosys::Slack
 impl PartialEq for ferrosys::SourceEntry
 impl PartialEq for ferrosys::Synthesis
 impl PartialEq for ferrosys::Timestamp
-impl PartialEq for ferrosys::TreeEntry
 impl PartialEq for ferrosys::TreeError
 impl PartialEq for ferrosys::Usage
 impl PartialEq for ferrosys::Xattr
@@ -614,7 +593,6 @@ impl PartialEq for ferrosys::exfat::Location
 impl PartialEq for ferrosys::exfat::ModelError
 impl PartialEq for ferrosys::exfat::NameError
 impl PartialEq for ferrosys::exfat::Node
-impl PartialEq for ferrosys::exfat::Piece
 impl PartialEq for ferrosys::exfat::PlanRequest
 impl PartialEq for ferrosys::exfat::ReadError
 impl PartialEq for ferrosys::exfat::StageKind
@@ -641,6 +619,29 @@ impl PartialOrd for ferrosys::exfat::ondisk::EntryType
 impl Source for ferrosys::ImageSource
 impl Source for ferrosys::LayeredSource
 impl Source for ferrosys::TreeBuilder
+impl<'p> Clone for ferrosys::exfat::Piece<'p>
+impl<'p> Clone for ferrosys::exfat::Stage<'p>
+impl<'p> Copy for ferrosys::exfat::Stage<'p>
+impl<'p> Debug for ferrosys::exfat::Piece<'p>
+impl<'p> Eq for ferrosys::exfat::Piece<'p>
+impl<'p> Iterator for ferrosys::exfat::Pieces<'p>
+impl<'p> PartialEq for ferrosys::exfat::Piece<'p>
+impl<A: Clone> Clone for ferrosys::ScanReport<A>
+impl<A: Debug> Debug for ferrosys::ScanReport<A>
+impl<A: Eq> Eq for ferrosys::ScanReport<A>
+impl<A: PartialEq> PartialEq for ferrosys::ScanReport<A>
+impl<A> Default for ferrosys::ScanReport<A>
+impl<N: Clone> Clone for ferrosys::Child<N>
+impl<N: Clone> Clone for ferrosys::TreeEntry<N>
+impl<N: Debug> Debug for ferrosys::Child<N>
+impl<N: Debug> Debug for ferrosys::TreeEntry<N>
+impl<N: Eq> Eq for ferrosys::Child<N>
+impl<N: Eq> Eq for ferrosys::TreeEntry<N>
+impl<N: PartialEq> PartialEq for ferrosys::Child<N>
+impl<N: PartialEq> PartialEq for ferrosys::TreeEntry<N>
+impl<R: Read + Seek> FsTree for ferrosys::exfat::Reader<R>
+impl<const N: usize> From<&[u8; N]> for ferrosys::FileContent
+pub const <ferrosys::Severity as NamedChoice>::NAMES: &'static [Self]
 pub const ferrosys::AcceptedLoss::ALL: Self
 pub const ferrosys::AcceptedLoss::NONE: Self
 pub const ferrosys::Acl::ACCESS_NAME: &'static [u8]
@@ -802,13 +803,13 @@ pub const fn ferrosys::exfat::PlanRequest::boundary_align(self, align: BoundaryA
 pub const fn ferrosys::exfat::PlanRequest::bytes_per_sector(self, bytes: u32) -> Self
 pub const fn ferrosys::exfat::PlanRequest::cluster_size(self, size: ClusterSize) -> Self
 pub const fn ferrosys::exfat::PlanRequest::new(volume_bytes: u64) -> Self
-pub const fn ferrosys::exfat::Reader::layout(&self) -> &ExfatLayout
-pub const fn ferrosys::exfat::Reader::media_failure(&self) -> bool
-pub const fn ferrosys::exfat::Reader::policy(&self) -> ReadPolicy
-pub const fn ferrosys::exfat::Reader::root(&self) -> Node
-pub const fn ferrosys::exfat::Reader::upcase(&self) -> &UpcaseTable
-pub const fn ferrosys::exfat::Reader::volume_dirty(&self) -> bool
-pub const fn ferrosys::exfat::Stage::kind(&self) -> StageKind
+pub const fn ferrosys::exfat::Reader::layout(&self) -> &ExfatLayout in impl<R: Read + Seek> ferrosys::exfat::Reader<R>
+pub const fn ferrosys::exfat::Reader::media_failure(&self) -> bool in impl<R: Read + Seek> ferrosys::exfat::Reader<R>
+pub const fn ferrosys::exfat::Reader::policy(&self) -> ReadPolicy in impl<R: Read + Seek> ferrosys::exfat::Reader<R>
+pub const fn ferrosys::exfat::Reader::root(&self) -> Node in impl<R: Read + Seek> ferrosys::exfat::Reader<R>
+pub const fn ferrosys::exfat::Reader::upcase(&self) -> &UpcaseTable in impl<R: Read + Seek> ferrosys::exfat::Reader<R>
+pub const fn ferrosys::exfat::Reader::volume_dirty(&self) -> bool in impl<R: Read + Seek> ferrosys::exfat::Reader<R>
+pub const fn ferrosys::exfat::Stage::kind(&self) -> StageKind in impl<'p> ferrosys::exfat::Stage<'p>
 pub const fn ferrosys::exfat::Storage::first_cluster(self) -> Option<u32>
 pub const fn ferrosys::exfat::TimeField::as_str(self) -> &'static str
 pub const fn ferrosys::exfat::Timestamp::civil(self) -> Civil
@@ -1328,7 +1329,7 @@ pub fn ferrosys::Acl::encode(&self) -> Vec<u8>
 pub fn ferrosys::Acl::entries(&self) -> &[AclEntry]
 pub fn ferrosys::Acl::new(entries: Vec<AclEntry>) -> Result<Self, AclError>
 pub fn ferrosys::Attributes::read(meta: Metadata, xattrs: Vec<Xattr>) -> Self
-pub fn ferrosys::Child::new(name: Vec<u8>, kind: NodeKind, node: N) -> Self
+pub fn ferrosys::Child::new(name: Vec<u8>, kind: NodeKind, node: N) -> Self in impl<N> ferrosys::Child<N>
 pub fn ferrosys::Darwin::compressed(self, form: CompressedFile) -> Self
 pub fn ferrosys::Deviation::is_source_failure(&self) -> bool /* required */
 pub fn ferrosys::Deviation::severity(&self) -> Severity /* required */
@@ -1362,23 +1363,23 @@ pub fn ferrosys::FindingReport::to_sarif(&self, artifact_uri: Option<&str>) -> S
 pub fn ferrosys::FindingReport::to_table(&self) -> String
 pub fn ferrosys::FindingReport::with_source_failures(self, failures: Vec<Finding>) -> Self
 pub fn ferrosys::FindingReport::worst_severity(&self) -> Option<Severity>
-pub fn ferrosys::FsReader::family(&self) -> crate::finding::Family
-pub fn ferrosys::FsTree::bsd_flags(&mut self, node: &<Self as >::Node) -> Result<u32, TreeError>
+pub fn ferrosys::FsReader::family(&self) -> crate::finding::Family in impl<R> ferrosys::FsReader<R>
+pub fn ferrosys::FsTree::bsd_flags(&mut self, node: &Self::Node) -> Result<u32, TreeError>
 pub fn ferrosys::FsTree::check_file_size(&self, path: &[u8], size: u64) -> Result<(), TreeError>
-pub fn ferrosys::FsTree::compressed_form(&mut self, node: &<Self as >::Node) -> Result<Option<CompressedForm>, TreeError>
+pub fn ferrosys::FsTree::compressed_form(&mut self, node: &Self::Node) -> Result<Option<CompressedForm>, TreeError>
 pub fn ferrosys::FsTree::family(&self) -> Family /* required */
-pub fn ferrosys::FsTree::find(&mut self, path: &[u8]) -> Result<Child<<Self as >::Node>, TreeError> /* required */
-pub fn ferrosys::FsTree::link_target(&mut self, node: &<Self as >::Node) -> Result<Vec<u8>, TreeError> /* required */
-pub fn ferrosys::FsTree::list(&mut self, dir: &<Self as >::Node) -> Result<Vec<Child<<Self as >::Node>>, TreeError> /* required */
+pub fn ferrosys::FsTree::find(&mut self, path: &[u8]) -> Result<Child<Self::Node>, TreeError> /* required */
+pub fn ferrosys::FsTree::link_target(&mut self, node: &Self::Node) -> Result<Vec<u8>, TreeError> /* required */
+pub fn ferrosys::FsTree::list(&mut self, dir: &Self::Node) -> Result<Vec<Child<Self::Node>>, TreeError> /* required */
 pub fn ferrosys::FsTree::max_file_bytes(&self) -> u64 /* required */
-pub fn ferrosys::FsTree::read_bytes(&mut self, node: &<Self as >::Node, offset: u64, buf: &mut [u8]) -> Result<usize, TreeError> /* required */
-pub fn ferrosys::FsTree::read_fork(&mut self, node: &<Self as >::Node, offset: u64, buf: &mut [u8]) -> Result<usize, TreeError>
-pub fn ferrosys::FsTree::stat(&mut self, node: &<Self as >::Node, synthesis: &Synthesis) -> Result<Attributes, TreeError> /* required */
+pub fn ferrosys::FsTree::read_bytes(&mut self, node: &Self::Node, offset: u64, buf: &mut [u8]) -> Result<usize, TreeError> /* required */
+pub fn ferrosys::FsTree::read_fork(&mut self, node: &Self::Node, offset: u64, buf: &mut [u8]) -> Result<usize, TreeError>
+pub fn ferrosys::FsTree::stat(&mut self, node: &Self::Node, synthesis: &Synthesis) -> Result<Attributes, TreeError> /* required */
 pub fn ferrosys::FsTree::usage(&mut self) -> Result<Usage, TreeError> /* required */
-pub fn ferrosys::FsTree::walk_tree<E, F>(&mut self, visit: F) -> Result<(), E> where E: From<TreeError>, F: FnMut(&mut Self, TreeEntry<<Self as >::Node>) -> Result<(), E> /* required */
+pub fn ferrosys::FsTree::walk_tree<E, F>(&mut self, visit: F) -> Result<(), E> where E: From<TreeError>, F: FnMut(&mut Self, TreeEntry<Self::Node>) -> Result<(), E> /* required */
 pub fn ferrosys::ImageFile::read_at(&self, at: u64, buf: &mut [u8]) -> std::io::Result<()>
 pub fn ferrosys::ImageSource::entries(&self) -> &[SourceEntry]
-pub fn ferrosys::ImageSource::read<T>(tree: T, synthesis: &Synthesis) -> Result<Self, TreeError> where T: FsTree + Send + 'static, <T as >::Node: Send + 'static
+pub fn ferrosys::ImageSource::read<T>(tree: T, synthesis: &Synthesis) -> Result<Self, TreeError> where T: FsTree + Send + 'static, T::Node: Send + 'static
 pub fn ferrosys::LayeredSource::is_empty(&self) -> bool
 pub fn ferrosys::LayeredSource::layer(self, source: impl Source) -> Self
 pub fn ferrosys::LayeredSource::len(&self) -> usize
@@ -1391,13 +1392,13 @@ pub fn ferrosys::Metadata::with_times(self, atime: Timestamp, ctime: Timestamp, 
 pub fn ferrosys::NamedChoice::as_str(self) -> &'static str /* required */
 pub fn ferrosys::NamedChoice::from_name(name: &str) -> Option<Self> /* required */
 pub fn ferrosys::ReadPolicy::is_fatal(self, severity: Severity) -> bool
-pub fn ferrosys::ScanReport::anomalies(&self) -> &[A]
-pub fn ferrosys::ScanReport::has_fatal(&self, policy: crate::ReadPolicy) -> bool
-pub fn ferrosys::ScanReport::is_clean(&self) -> bool
-pub fn ferrosys::ScanReport::is_truncated(&self) -> bool
-pub fn ferrosys::ScanReport::source_failures(&self) -> &[A]
-pub fn ferrosys::ScanReport::to_report(&self) -> FindingReport
-pub fn ferrosys::ScanReport::worst_severity(&self) -> Option<Severity>
+pub fn ferrosys::ScanReport::anomalies(&self) -> &[A] in impl<A> ferrosys::ScanReport<A>
+pub fn ferrosys::ScanReport::has_fatal(&self, policy: crate::ReadPolicy) -> bool in impl<A: Deviation> ferrosys::ScanReport<A>
+pub fn ferrosys::ScanReport::is_clean(&self) -> bool in impl<A> ferrosys::ScanReport<A>
+pub fn ferrosys::ScanReport::is_truncated(&self) -> bool in impl<A> ferrosys::ScanReport<A>
+pub fn ferrosys::ScanReport::source_failures(&self) -> &[A] in impl<A> ferrosys::ScanReport<A>
+pub fn ferrosys::ScanReport::to_report(&self) -> FindingReport in impl<A: Deviation> ferrosys::ScanReport<A>
+pub fn ferrosys::ScanReport::worst_severity(&self) -> Option<Severity> in impl<A: Deviation> ferrosys::ScanReport<A>
 pub fn ferrosys::Severity::from_name(name: &str) -> Option<Self>
 pub fn ferrosys::Source::into_entries(self) -> Vec<SourceEntry> /* required */
 pub fn ferrosys::SourceEntry::new(path: impl Into<Vec<u8>>, kind: EntryKind, meta: Metadata) -> Self
@@ -1414,8 +1415,8 @@ pub fn ferrosys::TreeBuilder::root(self, meta: Metadata) -> Self
 pub fn ferrosys::TreeBuilder::socket(self, path: impl Into<Vec<u8>>, meta: Metadata) -> Self
 pub fn ferrosys::TreeBuilder::symlink(self, path: impl Into<Vec<u8>>, target: impl Into<Vec<u8>>, meta: Metadata) -> Self
 pub fn ferrosys::TreeBuilder::xattr(self, name: impl Into<Vec<u8>>, value: impl Into<Vec<u8>>) -> Self
-pub fn ferrosys::TreeEntry::new(path: Vec<u8>, kind: NodeKind, node: N) -> Self
-pub fn ferrosys::TreeEntry::shared(self, id: u64) -> Self
+pub fn ferrosys::TreeEntry::new(path: Vec<u8>, kind: NodeKind, node: N) -> Self in impl<N> ferrosys::TreeEntry<N>
+pub fn ferrosys::TreeEntry::shared(self, id: u64) -> Self in impl<N> ferrosys::TreeEntry<N>
 pub fn ferrosys::Usage::new(unit: u64, total: u64, free: u64) -> Self
 pub fn ferrosys::crc32c(seed: u32, data: &[u8]) -> u32
 pub fn ferrosys::detect<R: Read + Seek>(src: R) -> Result<Filesystem, DetectError>
@@ -1434,19 +1435,19 @@ pub fn ferrosys::exfat::Image::write_to(&self, w: impl Write) -> std::io::Result
 pub fn ferrosys::exfat::Piece::is_empty(&self) -> bool
 pub fn ferrosys::exfat::Piece::len(&self) -> u64
 pub fn ferrosys::exfat::ReadError::anomaly(&self) -> Anomaly
-pub fn ferrosys::exfat::Reader::boot_sector(&self) -> &MainBootSector
-pub fn ferrosys::exfat::Reader::lookup(&mut self, path: &[u8]) -> Result<Node, ReadError>
-pub fn ferrosys::exfat::Reader::open(src: R) -> Result<Self, ReadError>
-pub fn ferrosys::exfat::Reader::open_with(src: R, options: &OpenOptions) -> Result<Self, ReadError>
-pub fn ferrosys::exfat::Reader::read_data(&mut self, node: &Node) -> Result<Vec<u8>, ReadError>
-pub fn ferrosys::exfat::Reader::read_data_to(&mut self, node: &Node, out: impl Write) -> Result<u64, ReadError>
-pub fn ferrosys::exfat::Reader::read_dir(&mut self, node: &Node) -> Result<Vec<Entry>, ReadError>
-pub fn ferrosys::exfat::Reader::read_into(&mut self, node: &Node, offset: u64, buf: &mut [u8]) -> Result<usize, ReadError>
-pub fn ferrosys::exfat::Reader::scan(&mut self) -> ScanReport
-pub fn ferrosys::exfat::Reader::volume_label(&self) -> Option<&[u8]>
-pub fn ferrosys::exfat::Reader::walk(&mut self) -> Result<Vec<WalkEntry>, ReadError>
-pub fn ferrosys::exfat::Reader::walk_with<E: From<ReadError>>(&mut self, visit: impl FnMut(&mut Self, WalkEntry) -> Result<(), E>) -> Result<(), E>
-pub fn ferrosys::exfat::Stage::pieces(&self) -> Pieces<'p>
+pub fn ferrosys::exfat::Reader::boot_sector(&self) -> &MainBootSector in impl<R: Read + Seek> ferrosys::exfat::Reader<R>
+pub fn ferrosys::exfat::Reader::lookup(&mut self, path: &[u8]) -> Result<Node, ReadError> in impl<R: Read + Seek> ferrosys::exfat::Reader<R>
+pub fn ferrosys::exfat::Reader::open(src: R) -> Result<Self, ReadError> in impl<R: Read + Seek> ferrosys::exfat::Reader<R>
+pub fn ferrosys::exfat::Reader::open_with(src: R, options: &OpenOptions) -> Result<Self, ReadError> in impl<R: Read + Seek> ferrosys::exfat::Reader<R>
+pub fn ferrosys::exfat::Reader::read_data(&mut self, node: &Node) -> Result<Vec<u8>, ReadError> in impl<R: Read + Seek> ferrosys::exfat::Reader<R>
+pub fn ferrosys::exfat::Reader::read_data_to(&mut self, node: &Node, out: impl Write) -> Result<u64, ReadError> in impl<R: Read + Seek> ferrosys::exfat::Reader<R>
+pub fn ferrosys::exfat::Reader::read_dir(&mut self, node: &Node) -> Result<Vec<Entry>, ReadError> in impl<R: Read + Seek> ferrosys::exfat::Reader<R>
+pub fn ferrosys::exfat::Reader::read_into(&mut self, node: &Node, offset: u64, buf: &mut [u8]) -> Result<usize, ReadError> in impl<R: Read + Seek> ferrosys::exfat::Reader<R>
+pub fn ferrosys::exfat::Reader::scan(&mut self) -> ScanReport in impl<R: Read + Seek> ferrosys::exfat::Reader<R>
+pub fn ferrosys::exfat::Reader::volume_label(&self) -> Option<&[u8]> in impl<R: Read + Seek> ferrosys::exfat::Reader<R>
+pub fn ferrosys::exfat::Reader::walk(&mut self) -> Result<Vec<WalkEntry>, ReadError> in impl<R: Read + Seek> ferrosys::exfat::Reader<R>
+pub fn ferrosys::exfat::Reader::walk_with<E: From<ReadError>>(&mut self, visit: impl FnMut(&mut Self, WalkEntry) -> Result<(), E>) -> Result<(), E> in impl<R: Read + Seek> ferrosys::exfat::Reader<R>
+pub fn ferrosys::exfat::Stage::pieces(&self) -> Pieces<'p> in impl<'p> ferrosys::exfat::Stage<'p>
 pub fn ferrosys::exfat::VolumeLabel::new(name: &str) -> Result<Self, LabelError>
 pub fn ferrosys::exfat::VolumeLabel::units(&self) -> &[u16]
 pub fn ferrosys::exfat::format(source: impl Source, volume_bytes: u64, options: FormatOptions) -> Result<Image, FormatError>
@@ -1485,21 +1486,21 @@ pub fn ferrosys::exfat::ondisk::write_extended_boot_sector(sector: &mut [u8])
 pub fn ferrosys::exfat::ondisk::write_upcase_table(table: &[u16], buf: &mut [u8]) -> Result<(), super::ParseError>
 pub fn ferrosys::exfat::plan_layout(request: &PlanRequest) -> Result<ExfatLayout, GeometryError>
 pub fn ferrosys::hex(bytes: &[u8]) -> String
-pub fn ferrosys::json::Array::end(self)
-pub fn ferrosys::json::Array::new(out: &'a mut String) -> Self
-pub fn ferrosys::json::Array::obj(&mut self) -> Object<'_>
-pub fn ferrosys::json::Object::arr(&mut self, key: &str) -> Array<'_>
-pub fn ferrosys::json::Object::bool(&mut self, key: &str, value: bool)
-pub fn ferrosys::json::Object::bytes(&mut self, key: &str, value: &[u8])
-pub fn ferrosys::json::Object::end(self)
-pub fn ferrosys::json::Object::i64(&mut self, key: &str, value: i64)
-pub fn ferrosys::json::Object::new(out: &'a mut String) -> Self
-pub fn ferrosys::json::Object::obj(&mut self, key: &str) -> Object<'_>
-pub fn ferrosys::json::Object::raw(&mut self, key: &str, value: &str)
-pub fn ferrosys::json::Object::str(&mut self, key: &str, value: &str)
-pub fn ferrosys::json::Object::strings(&mut self, key: &str, values: &[&str])
-pub fn ferrosys::json::Object::u64(&mut self, key: &str, value: u64)
-pub fn ferrosys::json::Object::u64s(&mut self, key: &str, values: &[u64])
+pub fn ferrosys::json::Array::end(self) in impl<'a> ferrosys::json::Array<'a>
+pub fn ferrosys::json::Array::new(out: &'a mut String) -> Self in impl<'a> ferrosys::json::Array<'a>
+pub fn ferrosys::json::Array::obj(&mut self) -> Object<'_> in impl<'a> ferrosys::json::Array<'a>
+pub fn ferrosys::json::Object::arr(&mut self, key: &str) -> Array<'_> in impl<'a> ferrosys::json::Object<'a>
+pub fn ferrosys::json::Object::bool(&mut self, key: &str, value: bool) in impl<'a> ferrosys::json::Object<'a>
+pub fn ferrosys::json::Object::bytes(&mut self, key: &str, value: &[u8]) in impl<'a> ferrosys::json::Object<'a>
+pub fn ferrosys::json::Object::end(self) in impl<'a> ferrosys::json::Object<'a>
+pub fn ferrosys::json::Object::i64(&mut self, key: &str, value: i64) in impl<'a> ferrosys::json::Object<'a>
+pub fn ferrosys::json::Object::new(out: &'a mut String) -> Self in impl<'a> ferrosys::json::Object<'a>
+pub fn ferrosys::json::Object::obj(&mut self, key: &str) -> Object<'_> in impl<'a> ferrosys::json::Object<'a>
+pub fn ferrosys::json::Object::raw(&mut self, key: &str, value: &str) in impl<'a> ferrosys::json::Object<'a>
+pub fn ferrosys::json::Object::str(&mut self, key: &str, value: &str) in impl<'a> ferrosys::json::Object<'a>
+pub fn ferrosys::json::Object::strings(&mut self, key: &str, values: &[&str]) in impl<'a> ferrosys::json::Object<'a>
+pub fn ferrosys::json::Object::u64(&mut self, key: &str, value: u64) in impl<'a> ferrosys::json::Object<'a>
+pub fn ferrosys::json::Object::u64s(&mut self, key: &str, values: &[u64]) in impl<'a> ferrosys::json::Object<'a>
 pub fn ferrosys::open<R: Read + Seek>(src: R) -> Result<FsReader<R>, OpenError>
 pub fn ferrosys::open_with<R: Read + Seek>(src: R, options: &crate::policy::OpenOptions) -> Result<FsReader<R>, OpenError>
 pub fn ferrosys::printable(bytes: &[u8]) -> String
@@ -1546,6 +1547,9 @@ pub trait ferrosys::Deviation
 pub trait ferrosys::FsTree
 pub trait ferrosys::NamedChoice: Copy + Sized + 'static
 pub trait ferrosys::Source
+pub type <ferrosys::exfat::Pieces as Iterator>::Item = Result<Piece<'p>, FormatError>
+pub type <ferrosys::exfat::Reader as FsTree>::Node = Node
+pub type <ferrosys::exfat::ondisk::FileAttributes as BitOr>::Output = FileAttributes
 pub type ferrosys::Coordinate = (std::borrow::Cow<'static, str>, u64)
 pub type ferrosys::FsTree::Node
 pub type ferrosys::exfat::ScanReport = crate::ScanReport<Anomaly>
