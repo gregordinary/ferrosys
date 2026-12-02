@@ -39,12 +39,49 @@ const BLOCK: usize = 512;
 /// spaces when the checksum is computed.
 const CKSUM_FIELD: std::ops::Range<usize> = 148..156;
 
-/// One PAX extended-header record.
-pub(super) struct PaxRecord {
+/// One PAX extended-header record, as two runs of its header's bytes.
+pub(super) struct PaxRecord<'a> {
     /// The record key, e.g. `mtime` or `SCHILY.xattr.user.comment`.
-    pub key: Vec<u8>,
+    pub key: &'a [u8],
     /// The record value, verbatim. Any byte may appear here, including a newline.
-    pub value: Vec<u8>,
+    pub value: &'a [u8],
+}
+
+/// The records of one PAX extended header, held as the header's own body.
+///
+/// A record may be five bytes, so a header holds as many records as a fifth of its length,
+/// and a list of them held one by one costs many times the bytes the archive spent. Held as
+/// the body and framed again when read, a member's records cost what its header did.
+#[derive(Default)]
+pub(super) struct PaxRecords {
+    /// The body, every record of which was framed when it was taken.
+    body: Vec<u8>,
+}
+
+impl PaxRecords {
+    /// Hold `body` as records, each one framed as the format frames a record.
+    ///
+    /// # Errors
+    ///
+    /// [`ArchiveError::Malformed`] for a record that is not `LEN KEY=VALUE\n`.
+    fn parse(body: Vec<u8>) -> Result<Self, ArchiveError> {
+        let mut rest = &body[..];
+        while let Some((_, after)) = next_record(rest)? {
+            rest = after;
+        }
+        Ok(Self { body })
+    }
+
+    /// Each record, in archive order.
+    pub fn iter(&self) -> impl Iterator<Item = PaxRecord<'_>> {
+        let mut rest = &self.body[..];
+        std::iter::from_fn(move || {
+            // Every record was framed when the body was taken, so none fails to frame here.
+            let (record, after) = next_record(rest).ok()??;
+            rest = after;
+            Some(record)
+        })
+    }
 }
 
 /// One archive member that describes a file, with everything that decorates it
@@ -61,7 +98,7 @@ pub(super) struct Member {
     /// else a PAX `linkpath` record, else the header's link name.
     pub link: Option<Vec<u8>>,
     /// The PAX records that apply to this member, in archive order.
-    pub records: Vec<PaxRecord>,
+    pub records: PaxRecords,
     /// The member's body: its bytes, or where to find them in a seekable archive.
     pub body: MemberBody,
 }
@@ -90,9 +127,9 @@ impl Member {
     fn record(&self, key: &[u8]) -> Option<&[u8]> {
         self.records
             .iter()
-            .rev()
-            .find(|r| r.key == key)
-            .map(|r| r.value.as_slice())
+            .filter(|r| r.key == key)
+            .last()
+            .map(|r| r.value)
     }
 }
 
@@ -144,7 +181,7 @@ fn read_members_with<R: Read>(
     // The decoration accumulated for the member that comes next. A `g` header does
     // not consume it: PAX assigns an `x` header to the next member that carries a
     // file, and the extension headers between are transparent.
-    let mut records: Vec<PaxRecord> = Vec::new();
+    let mut records = PaxRecords::default();
     let mut long_path: Option<Vec<u8>> = None;
     let mut long_link: Option<Vec<u8>> = None;
     let mut first_block = true;
@@ -172,7 +209,7 @@ fn read_members_with<R: Read>(
         })?;
         match header.entry_type() {
             EntryType::XHeader => {
-                records = parse_records(&read_body(&mut reader, stored)?)?;
+                records = PaxRecords::parse(read_body(&mut reader, stored)?)?;
             }
             EntryType::GNULongName => {
                 long_path = Some(trim_nul(read_body(&mut reader, stored)?));
@@ -192,8 +229,8 @@ fn read_members_with<R: Read>(
             // header holding only `comment`, and refusing those would refuse most archives
             // in the world over a record that means nothing to anybody.
             EntryType::XGlobalHeader => {
-                for record in parse_records(&read_body(&mut reader, stored)?)? {
-                    if applies_per_member(&record.key) {
+                for record in PaxRecords::parse(read_body(&mut reader, stored)?)?.iter() {
+                    if applies_per_member(record.key) {
                         return Err(ArchiveError::Malformed {
                             reason: "a PAX global header sets a default this parser would \
                                      otherwise read per member, and archive-wide defaults \
@@ -418,49 +455,45 @@ fn applies_per_member(key: &[u8]) -> bool {
         || key.starts_with(b"GNU.sparse.")
 }
 
-/// Parse an `x` or `g` header body into its records.
+/// The record an `x` or `g` header body opens with at `rest`, and the bytes after it, or
+/// `None` where no record is left.
 ///
 /// Each record is `LEN KEY=VALUE\n`, where `LEN` counts the whole record. The
 /// length is what ends a record, so a value carrying a newline — or any other byte
 /// — is read intact. Trailing NUL padding some producers append is accepted.
-fn parse_records(body: &[u8]) -> Result<Vec<PaxRecord>, ArchiveError> {
+fn next_record(rest: &[u8]) -> Result<Option<(PaxRecord<'_>, &[u8])>, ArchiveError> {
     let malformed = || ArchiveError::Malformed {
         reason: "malformed PAX extended header",
     };
-    let mut records = Vec::new();
-    let mut rest = body;
-    while !rest.is_empty() {
-        if rest.iter().all(|&b| b == 0) {
-            break;
-        }
-        let space = rest.iter().position(|&b| b == b' ').ok_or_else(malformed)?;
-        let len = parse_decimal(&rest[..space]).ok_or_else(malformed)?;
-        let len = usize::try_from(len)
-            .ok()
-            .filter(|&l| l <= rest.len())
-            .ok_or_else(malformed)?;
-        // The record must hold its own length prefix, the space, a `KEY=VALUE` of at
-        // least two bytes, since a value may be empty, and the newline. The lower bound
-        // also guarantees the walk advances.
-        if len < space + 4 {
-            return Err(malformed());
-        }
-        let record = &rest[..len];
-        if record[len - 1] != b'\n' {
-            return Err(malformed());
-        }
-        let pair = &record[space + 1..len - 1];
-        let equals = pair.iter().position(|&b| b == b'=').ok_or_else(malformed)?;
-        if equals == 0 {
-            return Err(malformed());
-        }
-        records.push(PaxRecord {
-            key: pair[..equals].to_vec(),
-            value: pair[equals + 1..].to_vec(),
-        });
-        rest = &rest[len..];
+    if rest.iter().all(|&b| b == 0) {
+        return Ok(None);
     }
-    Ok(records)
+    let space = rest.iter().position(|&b| b == b' ').ok_or_else(malformed)?;
+    let len = parse_decimal(&rest[..space]).ok_or_else(malformed)?;
+    let len = usize::try_from(len)
+        .ok()
+        .filter(|&l| l <= rest.len())
+        .ok_or_else(malformed)?;
+    // The record must hold its own length prefix, the space, a `KEY=VALUE` of at
+    // least two bytes, since a value may be empty, and the newline. The lower bound
+    // also guarantees the walk advances.
+    if len < space + 4 {
+        return Err(malformed());
+    }
+    let record = &rest[..len];
+    if record[len - 1] != b'\n' {
+        return Err(malformed());
+    }
+    let pair = &record[space + 1..len - 1];
+    let equals = pair.iter().position(|&b| b == b'=').ok_or_else(malformed)?;
+    if equals == 0 {
+        return Err(malformed());
+    }
+    let record = PaxRecord {
+        key: &pair[..equals],
+        value: &pair[equals + 1..],
+    };
+    Ok(Some((record, &rest[len..])))
 }
 
 /// Parse an unsigned decimal ASCII number, rejecting an empty or non-digit token.
@@ -499,7 +532,8 @@ mod tests {
         body.extend_from_slice(value);
         body.push(b'\n');
 
-        let records = parse_records(&body).unwrap();
+        let records = PaxRecords::parse(body).unwrap();
+        let records: Vec<_> = records.iter().collect();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].key, key);
         assert_eq!(records[0].value, value);
@@ -509,8 +543,8 @@ mod tests {
     fn a_record_may_hold_a_key_of_one_byte_and_no_value() {
         // The shortest record there is. The format gives an empty value a meaning of its own,
         // that the field it names is deleted, so a producer may write one under any key.
-        let records = parse_records(b"5 a=\n6 b=x\n5 c=\n").unwrap();
-        let pairs: Vec<_> = records.iter().map(|r| (&r.key[..], &r.value[..])).collect();
+        let records = PaxRecords::parse(b"5 a=\n6 b=x\n5 c=\n".to_vec()).unwrap();
+        let pairs: Vec<_> = records.iter().map(|r| (r.key, r.value)).collect();
         assert_eq!(
             pairs,
             [
@@ -520,8 +554,34 @@ mod tests {
             ]
         );
         for short in [&b"4 =\n"[..], b"4 a\n", b"3 =\n", b"2 \n", b"1 ", b"0 a=\n"] {
-            assert!(parse_records(short).is_err(), "{short:?}");
+            assert!(PaxRecords::parse(short.to_vec()).is_err(), "{short:?}");
         }
+    }
+
+    #[test]
+    fn a_headers_records_are_held_as_the_bytes_the_header_spent_on_them() {
+        // A header of the shortest records there are, 200,000 of them under one key and one
+        // under another: what is held is the body, and each is read out of it in order, the
+        // last value of a repeated key the one a member takes.
+        let mut body = b"5 z=\n".to_vec();
+        for i in 0..200_000u32 {
+            body.extend_from_slice(format!("6 a={}\n", i % 10).as_bytes());
+        }
+        // Padding some producers append after the last record.
+        body.extend_from_slice(&[0; 7]);
+        let records = PaxRecords::parse(body.clone()).unwrap();
+        assert_eq!(records.body, body);
+        assert_eq!(records.iter().count(), 200_001);
+        let member = Member {
+            header: Header::new_ustar(),
+            path: Vec::new(),
+            link: None,
+            records,
+            body: MemberBody::Bytes(Vec::new()),
+        };
+        assert_eq!(member.record(b"a"), Some(&b"9"[..]));
+        assert_eq!(member.record(b"z"), Some(&b""[..]));
+        assert_eq!(member.record(b"b"), None);
     }
 
     #[test]
@@ -564,12 +624,13 @@ mod tests {
     fn records_reject_a_length_that_does_not_delimit() {
         // A length running past the body, a length too short to hold a pair, a
         // record not ending in a newline, and a pair with no key are all malformed.
-        assert!(parse_records(b"99 mtime=1\n").is_err());
-        assert!(parse_records(b"3 a\n").is_err());
-        assert!(parse_records(b"11 mtime=1 ").is_err());
-        assert!(parse_records(b"9 =value\n").is_err());
+        assert!(PaxRecords::parse(b"99 mtime=1\n".to_vec()).is_err());
+        assert!(PaxRecords::parse(b"3 a\n".to_vec()).is_err());
+        assert!(PaxRecords::parse(b"11 mtime=1 ".to_vec()).is_err());
+        assert!(PaxRecords::parse(b"9 =value\n".to_vec()).is_err());
         // Trailing NUL padding is not a record.
-        assert!(parse_records(b"11 mtime=1\n\0\0\0").unwrap().len() == 1);
+        let padded = PaxRecords::parse(b"11 mtime=1\n\0\0\0".to_vec()).unwrap();
+        assert_eq!(padded.iter().count(), 1);
     }
 
     #[test]

@@ -59,7 +59,7 @@ mod names;
 mod sink;
 
 use acl_text::TextError;
-use blocks::{Member, MemberBody, PaxRecord};
+use blocks::{Member, MemberBody, PaxRecords};
 pub use names::AccountNames;
 pub use sink::ArchiveSink;
 
@@ -671,7 +671,7 @@ impl AclRecords<'_> {
 
 /// Interpret a member's PAX records into the typed values the model consumes.
 fn collect_pax(
-    records: &[PaxRecord],
+    records: &PaxRecords,
     path: &[u8],
     resolve: &mut dyn FnMut(acl_text::Account, &str) -> Option<u32>,
 ) -> Result<Pax, ArchiveError> {
@@ -690,9 +690,8 @@ fn collect_pax(
     // input, and a member may carry any number of records — a scan of the gathered list
     // per record would hand it a quadratic cost for linear bytes.
     let mut placed: HashMap<Vec<u8>, usize> = HashMap::new();
-    for record in records {
-        let key = record.key.as_slice();
-        let value = record.value.as_slice();
+    for record in records.iter() {
+        let (key, value) = (record.key, record.value);
         if key.starts_with(b"GNU.sparse.") {
             // A GNU-1.0 PAX sparse member stores a hole map in these records and a
             // mangled path; reading its body as-is would store the map, not the file.
