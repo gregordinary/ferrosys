@@ -112,10 +112,10 @@ jobs:
           echo "MKE2FS_CONFIG=$PWD/ci/mke2fs.conf" >> "$GITHUB_ENV"
           # Assert every tool a gate uses reports the pinned version, not mke2fs alone.
           #
-          # Captured rather than piped into `grep`. Every `run:` step here is a bash with
-          # `-o pipefail`, and `resize2fs -V` prints its version and then exits 1 for want
-          # of a device to resize. Piped, the pipeline's status would be the tool's rather
-          # than the match's, and that one tool would read as a mismatch however exactly
+          # Captured, and then matched. `resize2fs -V` prints its version and then exits 1
+          # for want of a device to resize, and a runner may start a step's shell with
+          # `-o pipefail`. Piped into `grep` under it, the pipeline's status is the tool's
+          # and not the match's, and that one tool reads as a mismatch however exactly
           # right its banner is. `ci/preflight.sh` probes the same tools the same way.
           for t in mke2fs e2fsck dumpe2fs resize2fs debugfs; do
             banner="$("$prefix/sbin/$t" -V 2>&1 || true)"
@@ -327,8 +327,13 @@ jobs:
       # `--no-fail-fast` so a red run reports every target rather than stopping at the
       # first: the targets are a dozen, they are independent, and a run that names one
       # failure when there are three costs two more round trips to find out.
+      #
+      # `ci/test-floor.sh` runs the command and holds the count of tests it ran to the
+      # floor recorded for its key in `ci/test-floors.txt`. A tier that starts, selects
+      # nothing, and exits zero reads as a pass by its status alone, and every test step
+      # here runs through it for that reason.
       - name: Test
-        run: cargo test --workspace --all-features --profile ci --no-fail-fast
+        run: ci/test-floor.sh workspace cargo test --workspace --all-features --profile ci --no-fail-fast
         env:
           FERROSYS_REQUIRE_HOST_TOOLS: "1"
           # The APFS corpus read back and written again, record for record: minutes in a
@@ -348,28 +353,28 @@ jobs:
       # negative answers `detect` gives with no family compiled in. Every other gate here
       # needs the formatter to build a fixture, so this is the only run those cases get.
       - name: Base library builds and passes its tests without the archive source
-        run: cargo test -p ferrosys --no-default-features --lib
+        run: ci/test-floor.sh base-lib cargo test -p ferrosys --no-default-features --lib
 
-      # The default build: five families and six decoders, and none of the two ends of a
+      # The default build: four families and three decoders, and none of the two ends of a
       # tree or the derives. It is what `cargo add` gives, so it is the configuration most
       # consumers compile, and every other run here either names its features or has the
       # CLI's on. A test that needs `tar` and is not gated on it fails here first.
       - name: Library builds and passes its tests under the default features
-        run: cargo test -p ferrosys --lib
+        run: ci/test-floor.sh default-lib cargo test -p ferrosys --lib
 
       # ext alone, the configuration a consumer selects to write and read ext images and
       # compile nothing else. The CLI and the default build both carry every family, so a
       # `#[cfg]` written as "ext" where it meant "any family", or an ext item that reaches for
       # another family's, builds in both of them and fails only here.
       - name: Library builds and passes its tests with ext as the only family
-        run: cargo test -p ferrosys --no-default-features --features ext --lib
+        run: ci/test-floor.sh ext-only cargo test -p ferrosys --no-default-features --features ext --lib
 
       # FAT alone. The CLI names every family, so every other build here has `ext` on, and
       # an item gated on `ext` where it meant "any family" is invisible in all of them — it
       # compiles, and it simply is not there in the one configuration a FAT-only consumer
       # selects. This is that configuration.
       - name: Library builds and passes its tests with FAT as the only family
-        run: cargo test -p ferrosys --no-default-features --features fat --lib
+        run: ci/test-floor.sh fat-only cargo test -p ferrosys --no-default-features --features fat --lib
 
       # The same family with a source and a sink over it, and still no ext. A tree goes into
       # a FAT volume and comes back out, through types that belong to no family — so an
@@ -377,7 +382,7 @@ jobs:
       # consumer cannot name. The configuration exists at all only because none of `tar`,
       # `dir`, and `serde` enables a family.
       - name: Library builds and passes its tests with a family and no ext
-        run: cargo test -p ferrosys --no-default-features --features fat,dir --lib
+        run: ci/test-floor.sh fat-dir cargo test -p ferrosys --no-default-features --features fat,dir --lib
 
       # One family, alone, and it is the family whose ext-shaped assumptions are least
       # like ext's: no allocation table shared with a directory, no cluster chain, a
@@ -385,33 +390,33 @@ jobs:
       # "any family shaped like the first one" builds an item nothing can reach here, and
       # this is the configuration that fails on it rather than leaving it unreached.
       - name: Library builds and passes its tests with exFAT as the only family
-        run: cargo test -p ferrosys --no-default-features --features exfat --lib
+        run: ci/test-floor.sh exfat-only cargo test -p ferrosys --no-default-features --features exfat --lib
 
       # btrfs alone. Its reader descends a tree of its own before it reaches a file, so a
       # `#[cfg]` written as "any family" and meaning "any family that addresses blocks
       # directly" builds an item nothing can reach -- and this is the configuration that
       # fails on it.
       - name: Library builds and passes its tests with btrfs as the only family
-        run: cargo test -p ferrosys --no-default-features --features btrfs --lib
+        run: ci/test-floor.sh btrfs-only cargo test -p ferrosys --no-default-features --features btrfs --lib
 
       # The same family with the three decoders, which is the only configuration where a
       # compressed extent is undone rather than declined by name. Both rows run: the one
       # above is what a build without them refuses, and this is what a build with them
       # reads, and a change that broke either would leave the other passing.
       - name: Library builds and passes its tests with btrfs and every decoder
-        run: cargo test -p ferrosys --no-default-features --features btrfs,zlib,lzo,zstd --lib
+        run: ci/test-floor.sh btrfs-decoders cargo test -p ferrosys --no-default-features --features btrfs,zlib,lzo,zstd --lib
 
       # The newest family, alone. A `#[cfg]` written as "any family" and meaning one of the
       # four before it builds an item nothing behind this one fills, and this is the
       # configuration that fails on it.
       - name: Library builds and passes its tests with APFS as the only family
-        run: cargo test -p ferrosys --no-default-features --features apfs --lib
+        run: ci/test-floor.sh apfs-only cargo test -p ferrosys --no-default-features --features apfs --lib
 
       # The same family with the decoders its compressed files are stored with. Both rows
       # run: the one above is what a build without them refuses, and this is what a build
       # with them reads.
       - name: Library builds and passes its tests with APFS and its decoders
-        run: cargo test -p ferrosys --no-default-features --features apfs,zlib,lzvn,lzfse,lzbitmap --lib
+        run: ci/test-floor.sh apfs-decoders cargo test -p ferrosys --no-default-features --features apfs,zlib,lzvn,lzfse,lzbitmap --lib
 
       # The fuzz package sets its own `[workspace]`, so `cargo test --workspace` never
       # compiles it: a target that stopped matching the reader's API would rot silently
@@ -422,28 +427,13 @@ jobs:
         run: cargo check --manifest-path crates/ferrosys/fuzz/Cargo.toml --all-targets
 
       # A seed that no longer opens is a seed that fuzzes nothing, and the corpus is the
-      # one part of the fuzzing setup with no compiler to catch its drift. `inspect`
-      # exits 0 or 4 (a bad image is still a described image); anything else — an
-      # operational failure, a usage error, a panic — means the seed is unreadable.
-      #
-      # `inspect` renders ext images, so the `reader_*` directories go through it. Every
-      # seed of every family, these included, is also opened and walked in process by
-      # `tests/seam.rs`, which needs no command and knows no family.
+      # one part of the fuzzing setup with no compiler to catch its drift. The script
+      # builds the tool and reads every image seed with `inspect`, which reads every
+      # family: a seed that reads, sound or unsound, is a described image, and one that
+      # fails any other way is unreadable. Every seed is also opened and walked in process
+      # by `tests/seam.rs`, which needs no command and knows no family.
       - name: Fuzz seeds are still readable images
-        run: |
-          cargo build -p ferrosys-cli
-          for seed in crates/ferrosys/fuzz/seeds/reader_*/*.img; do
-            # `inspect` exits 4 on a readable-but-unsound image, which this gate
-            # accepts. The step runs under `set -e`, so capture the status through
-            # `|| status=$?` -- a bare call that returned 4 would abort the step
-            # before the `case` could accept it.
-            status=0
-            ./target/debug/ferrosys inspect "$seed" > /dev/null 2>&1 || status=$?
-            case $status in
-              0|4) ;;
-              *) echo "::error::seed $seed is not a readable image (exit $status)"; exit 1 ;;
-            esac
-          done
+        run: ci/fuzz-seeds.sh
 
       # The archive seed has the same problem and needs the other half of the pipeline to
       # check it: an archive the parser refuses seeds a fuzzer that never frames a member,
@@ -451,16 +441,7 @@ jobs:
       # recovers one. Formatting from it exercises the parse and the entry conversion both,
       # and its generator is asserted to still reproduce it byte for byte.
       - name: Fuzz archive seed still parses, and reproduces from its generator
-        run: |
-          for seed in crates/ferrosys/fuzz/seeds/archive_parse/*.tar; do
-            ./target/debug/ferrosys format --size 32M --from-tar "$seed" \
-              --uuid f0e17055-0000-4000-8000-000000000000 --time 1700000000 \
-              /tmp/archive-seed.img > /dev/null \
-              || { echo "::error::seed $seed no longer parses"; exit 1; }
-          done
-          python3 crates/ferrosys/fuzz/make-archive-seed.py /tmp/regenerated.tar > /dev/null
-          cmp /tmp/regenerated.tar crates/ferrosys/fuzz/seeds/archive_parse/rootfs-pax.tar \
-            || { echo "::error::make-archive-seed.py no longer reproduces the seed"; exit 1; }
+        run: ci/fuzz-archive-seed.sh
 
       # `--document-private-items` is what makes this gate cover the whole tree. A doc
       # comment on a private item is not rendered into the published reference, so a
@@ -515,23 +496,15 @@ jobs:
             --wildcards '*/cargo-deny'
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-      # The advisory database is fetched at check time rather than cached: a cached copy
+      # The advisory database is fetched at check time and never cached: a cached copy
       # makes this gate pass for the wrong reason, and the whole value of it is that it
       # knows something today that it did not know at the last push.
       #
-      # Two invocations, because the fuzz package declares its own `[workspace]` and a
-      # check rooted here never reaches its graph — the same reason the fuzz targets get
-      # a type-check step of their own above. Both read the one `deny.toml`.
-      #
-      # `--allow license-exception-not-encountered`: that one config serves two graphs
-      # that do not carry the same crates, so the fuzz package's license exception is
-      # unmatched here and this workspace's allowances are unmatched there. An entry that
-      # the other graph needs is not a stale entry.
+      # The script makes two invocations over the one `deny.toml`, because the fuzz
+      # package declares its own `[workspace]` and a check rooted here never reaches its
+      # graph, the same reason the fuzz targets get a type-check step of their own above.
       - name: Dependencies carry no known advisory, and no license this crate cannot grant
-        run: |
-          cargo deny check --allow license-exception-not-encountered
-          cargo deny --manifest-path crates/ferrosys/fuzz/Cargo.toml --config deny.toml \
-            check --allow license-exception-not-encountered
+        run: ci/deny.sh
 
   cross:
     name: cross-target check

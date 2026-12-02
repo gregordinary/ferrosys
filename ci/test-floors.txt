@@ -1,15 +1,18 @@
-# The tests each tier must actually have run, checked by ci/preflight.sh.
+# The tests each tier must actually have run, held by ci/test-floor.sh.
 #
-# A tier that starts, selects nothing, and exits zero prints as a pass. That is not a
-# hypothetical: a PATH missing the one directory dosfstools installs into made the workspace
-# tier and the relatime tier select no tests at all, and preflight reported twenty of twenty
-# passed while nothing had been tested. An exit status says the tests that ran were fine. A
-# floor says tests ran.
+# A tier that starts, selects nothing, and exits zero prints as a pass. A PATH missing the
+# one directory dosfstools installs into makes the workspace tier and the relatime tier
+# select no tests at all, and every gate reports a pass while nothing is tested. An exit
+# status says the tests that ran were fine. A floor says tests ran.
 #
-# These are floors, not pins. They sit just under what the tree runs today, so adding tests
-# never fails a gate and losing a tier's worth of them always does. Raise one deliberately
-# when it stops being a floor — a number that moves in a diff is read beside the change that
-# moved it, and a number that has to fall is the finding.
+# Every test step in the workflow and every test gate in ci/preflight.sh runs its command
+# through ci/test-floor.sh under one of the keys below, so the floor holds on both.
+#
+# A floor is held from both sides. A tier that runs fewer tests than its floor fails. A
+# floor more than a twentieth under what its tier runs fails too, and names the least value
+# that passes: a number far below the count passes a run that lost a whole target's tests.
+# So a change that adds many tests raises the floor in the same diff, where the number is
+# read beside the change that moved it, and a number that has to fall is the finding.
 #
 # Counted as `passed + failed` across every `test result:` line the tier printed, which
 # includes doctests and excludes what a filter left out.
