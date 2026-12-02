@@ -29,6 +29,11 @@
 //! walk recorded. What reaches the image is what the walk found inside the tree, or an
 //! error.
 //!
+//! The walk holds one handle open for each directory on the path it is at, so a tree's depth
+//! is held to the files this process may have open at once, its `RLIMIT_NOFILE`: a tree
+//! nested deeper than that limit allows is the host's `EMFILE`, an I/O error naming the
+//! directory it was met at.
+//!
 //! Extended attributes are read through a handle wherever one can be held: a directory's
 //! through the handle it is listed by, a regular file's through a handle to the file. A
 //! symbolic link, a device node, a FIFO, a socket, and a file this process may not open for

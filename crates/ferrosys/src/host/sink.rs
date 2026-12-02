@@ -97,7 +97,10 @@
 //! accumulates over the walk is one open handle per directory on the current path — depth,
 //! not size — one path per inode that has more than one name, and one held handle for each
 //! directory the image records without owner-search permission, whose own metadata is applied
-//! after the walk rather than as the walk leaves it.
+//! after the walk rather than as the walk leaves it. Those handles are files this process
+//! has open, so a tree's depth is held to how many it may have open at once, its
+//! `RLIMIT_NOFILE`: one nested deeper than that limit allows is the host's `EMFILE`, an I/O
+//! error naming the directory it was met at.
 
 use std::collections::HashMap;
 use std::io::Write;
