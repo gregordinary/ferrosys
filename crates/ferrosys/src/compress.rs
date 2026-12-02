@@ -158,10 +158,12 @@ pub(crate) enum Error {
         /// What was wrong with it.
         fault: &'static str,
     },
-    /// The stream expands past the buffer it was given, so the record's declared length is
-    /// not the length of what it holds.
+    /// The stream fills the buffer it was given and has not ended, so the record's declared
+    /// length is not the length of what it holds: it expands past that length, or it is cut
+    /// short at the point where that length is reached. A decoder that stops when its output
+    /// is full has the same answer for both.
     #[error(
-        "the {} stream expands past the {expected} bytes the record declares",
+        "the {} stream has not ended within the {expected} bytes the record declares",
         .algorithm.name()
     )]
     #[non_exhaustive]
@@ -244,9 +246,9 @@ mod zlib {
             false,
         )
         .map_err(|status| match status {
-            // The decoder stops with this exactly where the output buffer filled, which for
-            // this caller means the record's declared length is short of what the stream
-            // expands to.
+            // The decoder stops with this exactly where the output buffer filled with the
+            // stream not yet at its end, which for this caller means the record's declared
+            // length is not the stream's: there is more of it, or it was cut short there.
             TINFLStatus::HasMoreOutput => Error::Overrun {
                 algorithm: Algorithm::Zlib,
                 expected: out.len(),
