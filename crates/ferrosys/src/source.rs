@@ -274,7 +274,8 @@ impl From<String> for FileContent {
 /// readable and the format unaffected, and only an **in-place** modification or a
 /// truncation of that inode is seen. A path is resolved afresh at each read, so whatever
 /// the name resolves to then is what reaches the image. A walked file is the inode the walk
-/// recorded or an error: an in-place modification is seen, and a replacement is refused.
+/// recorded, by its device and number, or an error: an in-place modification is seen, and a
+/// replacement by another inode is refused.
 #[derive(Clone)]
 pub struct FileRange {
     /// Where the bytes are fetched from.

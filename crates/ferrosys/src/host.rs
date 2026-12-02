@@ -70,8 +70,10 @@
 //! Metadata is read during the walk and a regular file's bytes when that file is placed, so
 //! an edit in between reaches the image — as wrong bytes rather than as an error, unless
 //! the file shrank enough for the read to run short. A file replaced under its name in
-//! between is an error rather than either file's bytes, and so is a directory replaced
-//! while the walk is listing it: [`HostError::Replaced`].
+//! between by another inode is an error rather than either file's bytes, and so is a
+//! directory replaced while the walk is listing it: [`HostError::Replaced`]. The walk
+//! records a file as its device and inode number, so a file removed and its number given
+//! to a new one is, to a later read, the file the walk recorded.
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
@@ -818,7 +820,9 @@ impl Walked {
         Ok(file)
     }
 
-    /// Whether `file` is the regular file the walk recorded.
+    /// Whether `file` is the regular file the walk recorded, by its device and inode number:
+    /// the identity a host gives a file, which a file made after that one was removed may be
+    /// given again.
     fn check(&self, file: &File) -> std::io::Result<()> {
         let meta = file.metadata()?;
         if meta.file_type().is_file() && (meta.dev(), meta.ino()) == self.identity {
