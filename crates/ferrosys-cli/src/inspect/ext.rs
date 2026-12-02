@@ -203,13 +203,14 @@ fn hash_name(sb: &SuperBlock) -> String {
     }
 }
 
-/// Whether a name's bytes are hashed as signed or unsigned, as `s_flags` records it.
+/// Whether a name's bytes are hashed as signed or unsigned, as `s_flags` records it, or
+/// `unrecorded` where it records neither.
 ///
 /// The library reads the flag and names the answer, as it does for the sibling hash version
 /// above: what this report says an image does is then what a read of that image does, and
 /// the word it prints is the word `--hash-signedness` accepts.
 fn hash_signedness(sb: &SuperBlock) -> &'static str {
-    HashSignedness::from_flags(sb.flags).as_str()
+    HashSignedness::from_flags(sb.flags).map_or("unrecorded", |signedness| signedness.as_str())
 }
 
 /// The descriptor flags one group carries, by name.

@@ -350,6 +350,10 @@ unsigned by default. That is what makes the hash independent of the host. A `cha
 signed on one architecture and unsigned on another. A directory hashed one way is not
 readable by a kernel hashing the other.
 
+An image records which it is, and `inspect` prints it. An image recording neither is shown
+as `unrecorded`. Its names were hashed the way the machine that wrote them read a byte, so
+every read here takes such a directory entry by entry and finds each name it holds.
+
 #### `--label`
 
 `--label` names the filesystem, up to sixteen bytes. A longer label is refused rather than

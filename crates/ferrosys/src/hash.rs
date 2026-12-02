@@ -111,18 +111,24 @@ impl HashSignedness {
         }
     }
 
-    /// Read the choice out of `s_flags`. A superblock that records neither bit
-    /// leaves the interpretation to the reader, which takes it as unsigned.
+    /// Read the choice out of `s_flags`, or `None` where the superblock records neither bit.
+    ///
+    /// A filesystem recording neither hashed its names as the machine that wrote them read a
+    /// byte, which the image does not say: the pinned `e2fsck` on x86-64 reads such a
+    /// filesystem's names as signed (observed). A reader given `None` has no hash to compute
+    /// for a name holding a byte of 0x80 or above, and reads such a directory entry by entry.
     ///
     /// This is the one place the bit becomes the choice. A caller describing a superblock
     /// asks here rather than testing [`SIGNED_FLAG`](Self::SIGNED_FLAG) itself, so that
     /// what a report says an image does is what a read of that image does.
     #[must_use]
-    pub const fn from_flags(flags: u32) -> Self {
+    pub const fn from_flags(flags: u32) -> Option<Self> {
         if flags & Self::SIGNED_FLAG != 0 {
-            Self::Signed
+            Some(Self::Signed)
+        } else if flags & Self::UNSIGNED_FLAG != 0 {
+            Some(Self::Unsigned)
         } else {
-            Self::Unsigned
+            None
         }
     }
 }
@@ -649,10 +655,14 @@ mod tests {
     fn the_flag_bits_round_trip() {
         assert_eq!(HashSignedness::Signed.to_flag(), 1);
         assert_eq!(HashSignedness::Unsigned.to_flag(), 2);
-        assert_eq!(HashSignedness::from_flags(1), HashSignedness::Signed);
-        assert_eq!(HashSignedness::from_flags(2), HashSignedness::Unsigned);
-        // A superblock recording neither bit reads as unsigned.
-        assert_eq!(HashSignedness::from_flags(0), HashSignedness::Unsigned);
+        assert_eq!(HashSignedness::from_flags(1), Some(HashSignedness::Signed));
+        assert_eq!(
+            HashSignedness::from_flags(2),
+            Some(HashSignedness::Unsigned)
+        );
+        // A superblock recording neither bit does not say, and no answer is made up for it.
+        assert_eq!(HashSignedness::from_flags(0), None);
+        assert_eq!(HashSignedness::from_flags(0x4), None);
     }
 
     #[test]

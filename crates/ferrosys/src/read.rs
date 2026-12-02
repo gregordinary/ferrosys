@@ -1128,6 +1128,18 @@ pub enum ReadError {
         /// The inode number the offending entry names.
         inode: u32,
     },
+    /// A hash-indexed directory holds an entry in a block its index does not lead to at all,
+    /// so a lookup through the index does not find it, where a listing does. It carries the
+    /// inode the entry names, as [`IndexMisplacesName`](Self::IndexMisplacesName) does.
+    #[error(
+        "a directory entry naming inode {inode} sits in a block the index does not lead to, \
+         so a lookup through the index misses it"
+    )]
+    #[non_exhaustive]
+    IndexOmitsBlock {
+        /// The inode number an entry of the block names.
+        inode: u32,
+    },
     /// A hash-indexed directory holds an entry in a leaf its name's hash does not lead to, so
     /// a lookup through the index does not find it. Like
     /// [`HostileName`](Self::HostileName), it carries the inode the entry names rather than
@@ -1640,6 +1652,7 @@ impl ReadError {
             | ReadError::DirEntryUnusedInode { .. }
             | ReadError::InodeInUninitGroup { .. }
             | ReadError::HostileName { .. }
+            | ReadError::IndexOmitsBlock { .. }
             | ReadError::IndexMisplacesName { .. } => (
                 Severity::Structural,
                 Category::Directory,
@@ -5829,7 +5842,8 @@ impl<R: Read + Seek> Reader<R> {
 
     /// The hash index of `dir`, or `None` where it has none this reader can follow: no index
     /// flag, a filesystem without `dir_index`, a root that does not parse, an algorithm this
-    /// crate does not compute, or a depth past what the format allows without `largedir`.
+    /// crate does not compute, a superblock recording neither way a name's bytes hash, or a
+    /// depth past what the format allows without `largedir`.
     fn dir_index(&mut self, dir: &Inode) -> Result<Option<DirIndex>, ReadError> {
         use crate::hash::{HashSignedness, HashVersion};
 
@@ -5845,8 +5859,14 @@ impl<R: Read + Seek> Reader<R> {
         };
         // The root records the algorithm, and the codes past the three algorithms are the same
         // three read as unsigned; for the three themselves, the superblock says how bytes read.
+        // Where it records neither way, which hash a name with a high byte has is unknown, so
+        // the index is one this reader does not follow and the directory is read entry by
+        // entry.
         let (version, signedness) = match code {
-            0..=2 => (code, HashSignedness::from_flags(self.sb.flags)),
+            0..=2 => match HashSignedness::from_flags(self.sb.flags) {
+                Some(signedness) => (code, signedness),
+                None => return Ok(None),
+            },
             3..=5 => (code - 3, HashSignedness::Unsigned),
             _ => return Ok(None),
         };
@@ -5979,7 +5999,8 @@ impl<R: Read + Seek> Reader<R> {
     }
 
     /// Hold every name in an indexed directory to the leaf its index leads it to, and report
-    /// the first that sits elsewhere: a lookup through the index would not find it.
+    /// the first that sits elsewhere: a lookup through the index would not find it. A block
+    /// holding names that the index leads to none of is reported the same way.
     ///
     /// A leaf holds the hashes from the one its entry records up to the next leaf's, and also
     /// that next hash where the next leaf's entry marks it continued. A name this crate moves
@@ -6023,13 +6044,41 @@ impl<R: Read + Seek> Reader<R> {
                 Ok(Step::Unusable) | Err(_) => return,
             }
         }
+        let names = Names::of(dir);
+        // A block the index leads to none of holds no name a lookup finds. The index's own
+        // nodes are such blocks and hold no entry: the root's two are the directory's own,
+        // and an interior node is one record naming no inode. Any other holding an entry is
+        // named, once for the directory.
+        let reached: HashSet<u32> = leaves.iter().map(|&(leaf, _)| leaf).collect();
+        for logical in 1..index.blocks.len() as u32 {
+            if reached.contains(&logical) {
+                continue;
+            }
+            let Ok(Some(block)) = self.dir_block_at(&index.blocks, logical) else {
+                continue;
+            };
+            let mut held = None;
+            let _ = self.for_each_entry_in_block(
+                &block,
+                names,
+                None,
+                &mut |_, _| Ok(()),
+                &mut |entry: Entry| {
+                    held = Some(entry.inode);
+                    Ok(std::ops::ControlFlow::Break(()))
+                },
+            );
+            if let Some(inode) = held {
+                out.push(anomaly_at_inode(&ReadError::IndexOmitsBlock { inode }, ino));
+                break;
+            }
+        }
         let fits = |major: u32, low: u32, high: Option<u32>| {
             low & !DX_HASH_CONTINUED <= major
                 && high.is_none_or(|high| {
                     major < high & !DX_HASH_CONTINUED || major | DX_HASH_CONTINUED == high
                 })
         };
-        let names = Names::of(dir);
         for (k, &(leaf, low)) in leaves.iter().enumerate() {
             let high = leaves.get(k + 1).map(|&(_, next)| next);
             let Some(&phys) = index.blocks.get(leaf as usize) else {
@@ -9313,6 +9362,106 @@ mod tests {
                 .any(|e| e.name == entry.name)
         );
         assert_eq!(r.find_indexed(&dir, &entry.name).unwrap(), Indexed::Absent);
+    }
+
+    #[test]
+    fn a_block_its_index_does_not_lead_to_is_reported_and_missed_through_the_index() {
+        // Drop the last entry of the root's one interior node by lowering its count, so the
+        // leaf that entry led to is in the directory's blocks and in no range of the index.
+        let mut bytes = two_level_directory();
+        let (node_at, count, leaf) = {
+            let mut r = Reader::open(std::io::Cursor::new(&bytes)).unwrap();
+            let (_, dir) = r.lookup(b"/bigdir").unwrap();
+            let index = r
+                .dir_index(&dir)
+                .unwrap()
+                .expect("an index this reader follows");
+            let root = read_dx_entries(&index.root, DX_ROOT_COUNT_OFFSET).unwrap();
+            let node_phys = index.blocks[root[0].block as usize];
+            let node = r.block(node_phys).unwrap();
+            let entries = read_dx_entries(&node, DX_NODE_COUNT_OFFSET).unwrap();
+            let last = entries.last().unwrap();
+            let leaf = r.block(index.blocks[last.block as usize]).unwrap();
+            (node_phys as usize * 1024, entries.len() as u16, leaf)
+        };
+        // The count is the second 16-bit word of the node's count-and-limit pair.
+        let at = node_at + DX_NODE_COUNT_OFFSET + 2;
+        assert_eq!(u16::from_le_bytes([bytes[at], bytes[at + 1]]), count);
+        bytes[at..at + 2].copy_from_slice(&(count - 1).to_le_bytes());
+
+        let mut r = Reader::open_with(
+            std::io::Cursor::new(&bytes),
+            &OpenOptions::new().policy(ReadPolicy::Lenient),
+        )
+        .unwrap();
+        let (dir_ino, dir) = r.lookup(b"/bigdir").unwrap();
+        let report = r.scan();
+        let omitted: Vec<_> = report
+            .anomalies()
+            .iter()
+            .filter(|a| a.detail.contains("a block the index does not lead to"))
+            .collect();
+        assert_eq!(omitted.len(), 1, "{:?}", report.anomalies());
+        assert_eq!(omitted[0].category, Category::Directory);
+        assert_eq!(omitted[0].location.inode, Some(dir_ino));
+
+        // A name in that leaf is missed through the index, where the listing has it.
+        let (entry, _) = DirEntry::read_from(&leaf, 1024).unwrap();
+        assert!(
+            r.read_dir(&dir)
+                .unwrap()
+                .iter()
+                .any(|e| e.name == entry.name)
+        );
+        assert_eq!(r.find_indexed(&dir, &entry.name).unwrap(), Indexed::Absent);
+    }
+
+    #[test]
+    fn an_index_whose_signedness_the_superblock_does_not_record_is_read_entry_by_entry() {
+        // `s_flags` is the 32-bit word at offset 0x160 of the superblock, which begins 1024
+        // bytes in. With neither hash bit set the image does not say how a name's bytes
+        // hash, so no name is looked up through the index and none is judged by the scan:
+        // every name the listing shows is found, whatever bytes it holds.
+        let time = Timestamp::from_secs(1_700_000_000);
+        let mut src = TreeBuilder::new().directory(b"/d".to_vec(), Metadata::new(0o755, time));
+        let mut names = Vec::new();
+        for i in 0..400u32 {
+            // Bytes at and above 0x80, which a signed and an unsigned hash read differently.
+            let mut name = vec![0xc3, 0xa9, 0xff, 0x80];
+            name.extend_from_slice(format!("-{i:04}-").as_bytes());
+            name.extend_from_slice(&[0xe2, 0x82, 0xac]);
+            let mut path = b"/d/".to_vec();
+            path.extend_from_slice(&name);
+            src = src.file(path, Vec::new(), Metadata::new(0o644, time));
+            names.push(name);
+        }
+        let mut o = opts_no_csum();
+        o.feature.block_size = 1024;
+        let mut bytes = format(src, 16 * MIB, o).unwrap().into_bytes();
+        {
+            let mut r = Reader::open(std::io::Cursor::new(&bytes)).unwrap();
+            let (_, dir) = r.lookup(b"/d").unwrap();
+            assert!(
+                r.dir_index(&dir).unwrap().is_some(),
+                "the fixture is indexed"
+            );
+        }
+        let flags = 1024 + 0x160;
+        assert_eq!(
+            u32::from_le_bytes(bytes[flags..flags + 4].try_into().unwrap()) & 3,
+            crate::hash::HashSignedness::Unsigned.to_flag()
+        );
+        bytes[flags] &= !3;
+
+        let mut r = Reader::open(std::io::Cursor::new(&bytes)).unwrap();
+        let (_, dir) = r.lookup(b"/d").unwrap();
+        assert!(r.dir_index(&dir).unwrap().is_none());
+        for name in &names {
+            let mut path = b"/d/".to_vec();
+            path.extend_from_slice(name);
+            assert!(r.lookup(&path).is_ok(), "{name:?}");
+        }
+        assert!(r.scan().is_clean(), "{:?}", r.scan().anomalies());
     }
 
     #[test]
