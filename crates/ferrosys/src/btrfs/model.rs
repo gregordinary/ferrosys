@@ -189,8 +189,8 @@ pub enum ModelError {
     /// pinned `btrfs check` refuses an empty target as a bad file extent and one of a sector or
     /// more as an inline extent too large, and a link's readers take its target as a C string.
     #[error(
-        "{}: a link target of {bytes} bytes, empty, or holding a NUL; this format holds targets \
-         of 1 to {limit} bytes",
+        "{}: a link target of {bytes} bytes, empty, or holding a NUL; a target here is 1 to \
+         {limit} bytes",
         crate::escape::printable(.path)
     )]
     #[non_exhaustive]
@@ -199,7 +199,8 @@ pub enum ModelError {
         path: Vec<u8>,
         /// How long the target is, in bytes.
         bytes: usize,
-        /// The longest target this filesystem holds: one byte short of a sector.
+        /// The longest target this filesystem takes: one byte short of a sector, and no
+        /// longer than a path less its terminator.
         limit: usize,
     },
     /// A device node's major or minor number is wider than the twelve and twenty bits an
@@ -1261,7 +1262,10 @@ impl Builder {
                 }
             }
             EntryKind::Symlink(target) => {
-                let limit = self.sector_size as usize - 1;
+                // One byte short of a sector, which is what the record that holds a target
+                // has room for, and no longer than a path: a target past that is one this
+                // crate's own reader, and every `readlink`, declines.
+                let limit = (self.sector_size as usize - 1).min(crate::policy::MAX_PATH - 1);
                 if target.is_empty() || target.len() > limit || target.contains(&0) {
                     return Err(ModelError::SymlinkTarget {
                         path: path.to_vec(),

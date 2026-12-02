@@ -5010,6 +5010,50 @@ mod tests {
     }
 
     #[test]
+    fn the_longest_link_target_written_is_one_this_crates_reader_hands_back() {
+        // A sector of 64 kibibytes has room for a target far longer than a path, and a reader
+        // declines a target longer than one. So the writer's limit is the shorter of the two,
+        // and the longest target it takes reads back whole.
+        let link = Metadata::new(0o777, TIME);
+        let wide = || {
+            options().plan(
+                PlanRequest::new(0)
+                    .sector_size(crate::btrfs::SectorSize::Bytes(65536))
+                    .node_size(NodeSize::Bytes(65536)),
+            )
+        };
+        let longest = vec![b't'; crate::policy::MAX_PATH - 1];
+        let image = format(
+            TreeBuilder::new().symlink(b"/link".to_vec(), longest.clone(), link),
+            GIB,
+            wide(),
+        )
+        .expect("the longest target a path can be");
+        let mut reader = read(&image);
+        let node = reader.lookup_no_follow(b"/link").expect("the link");
+        assert_eq!(reader.link_target(&node).expect("its target"), longest);
+
+        let refused = FormatPlan::new(
+            TreeBuilder::new().symlink(
+                b"/link".to_vec(),
+                vec![b't'; crate::policy::MAX_PATH],
+                link,
+            ),
+            GIB,
+            wide(),
+        )
+        .map(|_| ())
+        .expect_err("a target a byte longer than that");
+        assert!(
+            matches!(
+                refused,
+                FormatError::Model(ModelError::SymlinkTarget { limit: 4095, .. })
+            ),
+            "{refused:?}"
+        );
+    }
+
+    #[test]
     fn a_fitted_size_holds_the_trees_of_every_generated_source() {
         // The sweep above chooses its shapes; this one does not. A generator draws the number
         // of subvolumes, how many entries each holds, how long each name is, and what each
