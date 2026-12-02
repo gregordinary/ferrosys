@@ -60,7 +60,7 @@ pub enum AclError {
     #[error("ACL is missing its required {tag} entry")]
     #[non_exhaustive]
     MissingRequired {
-        /// The entry tag that is absent: `owner`, `owning group`, or `other`.
+        /// The entry tag that is absent: `owner`, `owning-group`, or `other`.
         tag: &'static str,
     },
     /// A required entry appears more than once, or a named user/group id repeats.

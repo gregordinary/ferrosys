@@ -805,6 +805,12 @@ fn parse_pax_device(value: &[u8], path: &[u8]) -> Result<u32, ArchiveError> {
 }
 
 /// Parse a PAX time record: decimal seconds with an optional fractional part.
+///
+/// The value is read as the decimal number it is, so `-5.25` is five and a quarter seconds
+/// before the epoch, which is the form GNU tar writes for that instant (observed, 1.35).
+/// bsdtar writes it `-6.75` (observed, 3.8.9), which read here is a second and a half
+/// earlier than bsdtar means: the two writers give one record two meanings for a time before
+/// 1970 with a fraction, and no other.
 fn parse_pax_time(value: &[u8], path: &[u8]) -> Result<Option<Timestamp>, ArchiveError> {
     let text = std::str::from_utf8(value).map_err(|_| ArchiveError::Bad {
         path: path.to_vec(),

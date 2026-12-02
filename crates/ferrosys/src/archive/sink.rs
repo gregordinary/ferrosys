@@ -190,9 +190,10 @@ impl<W: Write> ArchiveSink<W> {
         let meta = &m.attrs.meta;
 
         // Every field the header cannot hold exactly goes into a PAX record, and the ones it
-        // can go into both: the record is authoritative, and every reader that honours it —
-        // GNU tar, bsdtar, and this crate's own archive source among them — reads the exact
-        // value whatever the header says.
+        // can go into both: the record is authoritative, and a reader that honours it — GNU
+        // tar, bsdtar, and this crate's own archive source among them — takes the record's
+        // value whatever the header says. One value has two readings: a time before 1970
+        // with a fraction, which `pax_time` documents.
         let mut records: Vec<(String, Vec<u8>)> = Vec::new();
         // First, since it says how the values after it are read.
         if [Some(&name), target]
@@ -559,6 +560,13 @@ fn member_name(path: &[u8], directory: bool) -> Vec<u8> {
 /// second — the same convention the archive source reads back — so
 /// `Timestamp { secs: -6, nanos: 750_000_000 }` is written `-5.250000000`, which is the
 /// instant it names.
+///
+/// That is the decimal number the instant is, and the form GNU tar writes and reads for it
+/// (observed, 1.35: `-5.25`). bsdtar writes the same instant `-6.75`, the whole second below
+/// it and the fraction above that, and reads `-5.25` as a quarter second past five seconds
+/// before the epoch (observed, 3.8.9). So a time before 1970 with a fraction is read from
+/// this record as written by GNU tar and by this crate, and up to a second later by bsdtar;
+/// a time with no fraction, and every time from 1970 on, has one reading.
 ///
 /// A filesystem's stored fraction need not divide a second — ext4's is a thirty-bit field —
 /// so an image this crate did not write can name more nanoseconds than there are in one.
