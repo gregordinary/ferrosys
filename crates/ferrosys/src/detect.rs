@@ -5,27 +5,31 @@
 //! family-agnostic entry point, above whichever family answers it. To read an image's
 //! contents, open the matching family's reader directly.
 //!
+//! Every compiled-in family is asked, and [`detect_all`] answers with each one that claims
+//! the image. A filesystem formatted over another can leave the first one's structures where
+//! the second writes nothing, so two claims are a source that does not say on its own which
+//! filesystem it holds: [`detect`] refuses it as [`DetectError::Ambiguous`], naming both, and
+//! the caller names the family to read.
+//!
 //! Detection is deliberately more forgiving than reading. A classifier answers "what is
 //! this", and an image that is recognizably ext but not conformant is still ext — so a
 //! quirk that a strict read refuses is not allowed to turn into "unrecognized", which
 //! would be the one answer that is certainly wrong.
 //!
-//! # The order families are tried in
+//! # The order families are listed in
 //!
 //! The list is hardcoded and short, but the *rule* that orders it is written down so a
 //! family inserts itself mechanically rather than by argument:
 //!
 //! - **Tier 1** is a family whose images carry a distinctive multi-byte magic at a fixed
-//!   offset. Two such magics do not collide, so at most one tier-1 family claims any image
-//!   and order within the tier does not matter.
+//!   offset.
 //! - **Tier 2** is a family whose magic is weak enough to collide with something else, or
 //!   that has none at all. Such a family is classified only by checking a whole header for
-//!   internal consistency, and it runs after every tier-1 family — because a false positive
-//!   there is the one detection failure that silently misidentifies a healthy filesystem.
+//!   internal consistency, and it is listed after every tier-1 family.
 //!
-//! Within tier 2, order must not be relied on either: if that tier ever holds more than one
-//! family, an ordered list is the wrong structure and each family should declare a probe of
-//! its own.
+//! The order is the order claims are listed in and nothing more: every family is asked, so
+//! no claim stands in for another, and a false positive in either tier is a second claim
+//! that refuses the image rather than one that silently names it.
 
 use std::io::{Read, Seek};
 
@@ -68,6 +72,45 @@ pub enum Filesystem {
     /// the container rather than a label detection could compute from its first block.
     #[cfg(feature = "apfs")]
     Apfs,
+}
+
+#[cfg(any(
+    feature = "ext",
+    feature = "fat",
+    feature = "exfat",
+    feature = "btrfs",
+    feature = "apfs"
+))]
+impl Filesystem {
+    /// The family this classification is of.
+    #[must_use]
+    pub const fn family(self) -> crate::finding::Family {
+        match self {
+            #[cfg(feature = "ext")]
+            Filesystem::Ext(_) => crate::finding::Family::Ext,
+            #[cfg(feature = "fat")]
+            Filesystem::Fat(_) => crate::finding::Family::Fat,
+            #[cfg(feature = "exfat")]
+            Filesystem::ExFat => crate::finding::Family::ExFat,
+            #[cfg(feature = "btrfs")]
+            Filesystem::Btrfs => crate::finding::Family::Btrfs,
+            #[cfg(feature = "apfs")]
+            Filesystem::Apfs => crate::finding::Family::Apfs,
+        }
+    }
+
+    /// The word this classification is named by: the finer one where the family has one —
+    /// `ext4`, `fat32` — and the family's own otherwise.
+    fn word(self) -> &'static str {
+        match self {
+            #[cfg(feature = "ext")]
+            Filesystem::Ext(profile) => profile.as_str(),
+            #[cfg(feature = "fat")]
+            Filesystem::Fat(fat_type) => fat_type.as_str(),
+            #[cfg(any(feature = "exfat", feature = "btrfs", feature = "apfs"))]
+            other => other.family().as_str(),
+        }
+    }
 }
 
 /// Where to look for a filesystem, and anything else detection needs to be told.
@@ -154,6 +197,52 @@ pub enum DetectError {
         FamiliesLeftOut
     )]
     Unrecognized,
+    /// More than one compiled-in family claims the image, each finding its own structures
+    /// where it looks for them, so the source alone does not say which filesystem it holds.
+    /// [`detect_all`] lists the claims; a caller that knows which filesystem the image holds
+    /// opens that family's reader.
+    #[error("{} each claim this image", Claims(.families))]
+    #[non_exhaustive]
+    Ambiguous {
+        /// Every family that claims the image, in the order [`detect_all`] lists them.
+        families: Vec<Filesystem>,
+    },
+}
+
+/// The families of an ambiguous claim, as a sentence lists them: `ext4 and btrfs`.
+struct Claims<'a>(&'a [Filesystem]);
+
+impl std::fmt::Display for Claims<'_> {
+    #[cfg_attr(
+        not(any(
+            feature = "ext",
+            feature = "fat",
+            feature = "exfat",
+            feature = "btrfs",
+            feature = "apfs"
+        )),
+        allow(unused_variables, unreachable_code)
+    )]
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (at, claim) in self.0.iter().enumerate() {
+            if at > 0 {
+                f.write_str(if at + 1 == self.0.len() {
+                    " and "
+                } else {
+                    ", "
+                })?;
+            }
+            #[cfg(any(
+                feature = "ext",
+                feature = "fat",
+                feature = "exfat",
+                feature = "btrfs",
+                feature = "apfs"
+            ))]
+            f.write_str(claim.word())?;
+        }
+        Ok(())
+    }
 }
 
 /// Every family's Cargo feature, the name a person knows the family by, and whether this build
@@ -209,12 +298,39 @@ pub fn detect<R: Read + Seek>(src: R) -> Result<Filesystem, DetectError> {
 ///
 /// # Errors
 ///
-/// Returns [`DetectError::Io`] when the source cannot be read, or
-/// [`DetectError::Unrecognized`] when no compiled-in family recognizes the image.
+/// Returns [`DetectError::Io`] when the source cannot be read,
+/// [`DetectError::Unrecognized`] when no compiled-in family recognizes the image, and
+/// [`DetectError::Ambiguous`] when more than one does.
 pub fn detect_with<R: Read + Seek>(
-    #[allow(unused_mut)] mut src: R,
+    src: R,
     options: &DetectOptions,
 ) -> Result<Filesystem, DetectError> {
+    let mut claims = detect_all(src, options)?;
+    match claims.len() {
+        1 => Ok(claims.remove(0)),
+        _ => Err(DetectError::Ambiguous { families: claims }),
+    }
+}
+
+/// Every filesystem family that claims the image under `options`, in the order the module
+/// documentation sets out.
+///
+/// Each family is asked as [`detect_with`] asks it, and each that claims the image is
+/// listed. Where none claims it by its own first structures, a btrfs is asked for by a
+/// later copy of its superblock, which outlives the filesystem it was written for and so is
+/// evidence of what the image holds only where nothing else is.
+///
+/// # Errors
+///
+/// Returns [`DetectError::Io`] when the source cannot be read, or
+/// [`DetectError::Unrecognized`] when no compiled-in family recognizes the image: the list
+/// handed back holds at least one family.
+pub fn detect_all<R: Read + Seek>(
+    #[allow(unused_mut)] mut src: R,
+    options: &DetectOptions,
+) -> Result<Vec<Filesystem>, DetectError> {
+    #[allow(unused_mut)]
+    let mut claims = Vec::new();
     // Every probe reads through the region, so a family measuring its source measures the
     // region and none reads past it. Compiled where a family is: with none, nothing reads.
     #[cfg(any(
@@ -227,37 +343,24 @@ pub fn detect_with<R: Read + Seek>(
     let mut src = crate::io::Bounded::new(src, options.base, options.len);
 
     // Tier 1: every family whose images carry a distinctive multi-byte magic at a fixed
-    // offset. Order within the tier does not matter and must not be relied on — two such
-    // magics do not collide, so at most one claims any image.
+    // offset.
     #[cfg(feature = "ext")]
-    match ext_claim(&mut src, options) {
-        Ok(Some(fs)) => return Ok(fs),
-        Ok(None) => {}
-        Err(e) => return Err(e),
-    }
+    claims.extend(ext_claim(&mut src, options)?);
 
     // exFAT is in this tier on a magic that is not exclusively its own, which is the
     // exception the tier's rule has to name: `"EXFAT   "` sits at the offset a FAT boot
     // sector keeps eight bytes of arbitrary OEM text at, so the claim is the magic *and* the
     // 53 bytes the format requires to be zero — bytes a FAT parameter block uses and cannot
-    // leave empty. Both, or the claim is not made and FAT gets its turn below.
+    // leave empty.
     #[cfg(feature = "exfat")]
-    match crate::exfat::claim(&mut src, options) {
-        Ok(Some(fs)) => return Ok(fs),
-        Ok(None) => {}
-        Err(e) => return Err(e),
-    }
+    claims.extend(crate::exfat::claim(&mut src, options)?);
 
     // btrfs is in this tier unambiguously: `_BHRfS_M` is eight bytes 64 kibibytes into the
     // filesystem, at an offset no other format here puts anything at, and the superblock
     // carrying it also carries a checksum over itself — so the claim is the format's own
     // answer rather than a signature that might be a coincidence.
     #[cfg(feature = "btrfs")]
-    match crate::btrfs::claim(&mut src, options) {
-        Ok(Some(fs)) => return Ok(fs),
-        Ok(None) => {}
-        Err(e) => return Err(e),
-    }
+    claims.extend(crate::btrfs::claim(&mut src, options)?);
 
     // APFS is in this tier on a four-byte magic at offset 32 of the first block, an offset a
     // FAT boot sector keeps its 32-bit sector count at, so one FAT volume size spells it. The
@@ -266,44 +369,29 @@ pub fn detect_with<R: Read + Seek>(
     // names, which is what a lenient open reads through. A sector count that happens to spell
     // the magic makes neither hold.
     #[cfg(feature = "apfs")]
-    match crate::apfs::claim(&mut src, options) {
-        Ok(Some(fs)) => return Ok(fs),
-        Ok(None) => {}
-        Err(e) => return Err(e),
-    }
+    claims.extend(crate::apfs::claim(&mut src, options)?);
 
     // Tier 2: every family whose magic is weak enough to collide, or that has none at all,
     // and which is therefore classified only by checking a whole header for internal
-    // consistency. A family in this tier runs after every tier-1 family precisely because it
-    // can claim an image that is really something else, and if this tier ever holds more
-    // than one family the list is the wrong structure — each family should declare a probe
-    // instead.
+    // consistency.
     //
     // FAT is here because its only fixed marker is the boot signature, which every bootable
     // sector ever written carries.
     #[cfg(feature = "fat")]
-    match crate::fat::claim(&mut src, options) {
-        Ok(Some(fs)) => return Ok(fs),
-        Ok(None) => {}
-        Err(e) => return Err(e),
-    }
+    claims.extend(crate::fat::claim(&mut src, options)?);
 
     // Asked last and only here, where no family has claimed the image by its own first
-    // structures: a later copy of a btrfs superblock, which outlives the filesystem it was
-    // written for and so is evidence of what the image holds only where nothing else is.
+    // structures.
     #[cfg(feature = "btrfs")]
-    match crate::btrfs::claim_through_copies(&mut src, options) {
-        Ok(Some(fs)) => return Ok(fs),
-        Ok(None) => {}
-        Err(e) => return Err(e),
+    if claims.is_empty() {
+        claims.extend(crate::btrfs::claim_through_copies(&mut src, options)?);
     }
 
-    // Detection answers with one family rather than every family that might match. An image
-    // that plausibly classifies two ways is a real forensic situation, and the answer is
-    // that the caller re-runs detection against the families it wants to distinguish, not
-    // that every caller pays for a list of maybes.
     let _ = (&mut src, options);
-    Err(DetectError::Unrecognized)
+    if claims.is_empty() {
+        return Err(DetectError::Unrecognized);
+    }
+    Ok(claims)
 }
 
 /// Whether the ext family claims the image, and as what.

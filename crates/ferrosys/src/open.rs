@@ -90,17 +90,31 @@ pub enum OpenError {
     /// [`ReadPolicy::Strict`](crate::ReadPolicy::Strict), anything the family's writer would not
     /// have emitted.
     ///
-    /// The `family` is what claimed the image, and `message` is that family's own reader
-    /// rendered as text. The typed error is the family reader's to return, and a caller
+    /// The `family` is what claimed the image, and `reason` is that family's own reader's
+    /// error as the shared surface classifies a read's failure: the source failing, a feature
+    /// or a layout this build does not follow, a bound, or the image's own bytes, each with
+    /// the reader's words. The typed error is the family reader's to return, and a caller
     /// that needs it opens that reader directly.
-    #[error("{family} image refused: {message}", family = .family.as_str())]
+    #[error("{family} image refused: {}", refusal(.reason), family = .family.as_str())]
     #[non_exhaustive]
     Refused {
         /// The family that claimed the image.
         family: crate::finding::Family,
-        /// The family reader's own error, rendered as text.
-        message: String,
+        /// What the family's reader refused the image for.
+        reason: crate::tree::TreeError,
     },
+}
+
+/// The family reader's own words for a refusal, without the classification's.
+fn refusal(reason: &crate::tree::TreeError) -> String {
+    use crate::tree::TreeError;
+    match reason {
+        TreeError::Io { message, .. } => message.clone(),
+        TreeError::Malformed { detail, .. }
+        | TreeError::Unsupported { detail, .. }
+        | TreeError::LimitExceeded { detail, .. } => detail.clone(),
+        other => other.to_string(),
+    }
 }
 
 /// Open the filesystem at the start of an image, whatever family it is.
@@ -146,51 +160,65 @@ pub fn open_with<R: Read + Seek>(
     detect.len = options.len;
     // Classified through the same handle the reader will use, so the answer and the read
     // are about one source rather than two that might differ.
-    match crate::detect_with(&mut src, &detect)? {
+    let found = crate::detect_with(&mut src, &detect)?;
+    open_as(found.family(), src, options)
+}
+
+/// Open the filesystem an image holds under `options` as `family`, without asking which
+/// family claims it.
+///
+/// What a caller does who knows what the image holds: an image two families claim, which
+/// [`open_with`] refuses as [`DetectError::Ambiguous`](crate::DetectError::Ambiguous), is
+/// read as the one named. The family's reader is opened as [`open_with`] opens it, and
+/// refuses an image that is not that family's as it refuses one that is damaged.
+///
+/// # Errors
+///
+/// [`OpenError::Refused`] when the family's reader refuses the image.
+pub fn open_as<R: Read + Seek>(
+    family: crate::finding::Family,
+    src: R,
+    options: &OpenOptions,
+) -> Result<FsReader<R>, OpenError> {
+    use crate::finding::Family;
+    match family {
         #[cfg(feature = "ext")]
-        crate::Filesystem::Ext(_) => {
+        Family::Ext => {
             let ext = crate::read::OpenOptions::new().common(*options);
             crate::read::Reader::open_with(src, &ext)
                 .map(FsReader::Ext)
-                .map_err(|e| OpenError::Refused {
-                    family: crate::finding::Family::Ext,
-                    message: e.to_string(),
-                })
+                .map_err(|e| refused(family, e))
         }
         #[cfg(feature = "fat")]
-        crate::Filesystem::Fat(_) => {
+        Family::Fat => {
             let fat = crate::fat::OpenOptions::new().common(*options);
             crate::fat::Reader::open_with(src, &fat)
                 .map(FsReader::Fat)
-                .map_err(|e| OpenError::Refused {
-                    family: crate::finding::Family::Fat,
-                    message: e.to_string(),
-                })
+                .map_err(|e| refused(family, e))
         }
         #[cfg(feature = "exfat")]
-        crate::Filesystem::ExFat => crate::exfat::Reader::open_with(src, options)
+        Family::ExFat => crate::exfat::Reader::open_with(src, options)
             .map(FsReader::ExFat)
-            .map_err(|e| OpenError::Refused {
-                family: crate::finding::Family::ExFat,
-                message: e.to_string(),
-            }),
+            .map_err(|e| refused(family, e)),
         #[cfg(feature = "btrfs")]
-        crate::Filesystem::Btrfs => crate::btrfs::Reader::open_with(src, options)
+        Family::Btrfs => crate::btrfs::Reader::open_with(src, options)
             .map(FsReader::Btrfs)
-            .map_err(|e| OpenError::Refused {
-                family: crate::finding::Family::Btrfs,
-                message: e.to_string(),
-            }),
+            .map_err(|e| refused(family, e)),
         #[cfg(feature = "apfs")]
-        crate::Filesystem::Apfs => {
+        Family::Apfs => {
             let apfs = crate::apfs::OpenOptions::new().common(*options);
             crate::apfs::Reader::open_with(src, &apfs)
                 .map(FsReader::Apfs)
-                .map_err(|e| OpenError::Refused {
-                    family: crate::finding::Family::Apfs,
-                    message: e.to_string(),
-                })
+                .map_err(|e| refused(family, e))
         }
+    }
+}
+
+/// `family`'s reader refusing an image for `error`.
+fn refused(family: crate::finding::Family, error: impl Into<crate::tree::TreeError>) -> OpenError {
+    OpenError::Refused {
+        family,
+        reason: error.into(),
     }
 }
 

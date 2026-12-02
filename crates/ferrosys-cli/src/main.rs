@@ -142,7 +142,16 @@ pub enum Error {
          has read it"
     )]
     DestinationIsSource(String),
-    /// No compiled-in family recognized the image, so there is nothing to classify it as.
+    /// The family `-t` named does not claim the image.
+    #[error("{path}: no {family} filesystem claims this image")]
+    NotClaimed {
+        /// The file that was opened.
+        path: String,
+        /// The family `-t` named.
+        family: &'static str,
+    },
+    /// No compiled-in family recognized the image, or more than one did, so there is no one
+    /// filesystem to classify it as.
     #[error("{path}: {source}")]
     NotDetected {
         /// The file that was opened.
@@ -402,6 +411,19 @@ impl Error {
     /// thing at fault. Every other failure names its own cause and gets none.
     fn hint(&self) -> Option<String> {
         match self {
+            // More than one family claims the image, and the reader is the caller's to name.
+            Error::NotDetected {
+                source: DetectError::Ambiguous { .. },
+                ..
+            }
+            | Error::NotAFilesystem {
+                source: OpenError::Detect(DetectError::Ambiguous { .. }),
+                ..
+            } => Some(
+                "-t FAMILY reads the image as the family named, one of ext, fat, exfat, btrfs \
+                 and apfs"
+                    .to_string(),
+            ),
             // The growth reservation is part of group 0's overhead, and on a small
             // filesystem it can be most of it. `--grow` is what decides it.
             Error::ExtFormat(FormatError::Geometry(GeometryError::TooSmall {
@@ -453,8 +475,15 @@ impl Error {
             Error::Image(_) | Error::Verdict { .. } => exit::IMAGE_BAD,
             // The same line one level up: what the extraction surface says about the bytes
             // is a verdict about the filesystem, and what it says about reading them is not.
-            Error::Tree(TreeError::Io { .. }) => exit::OPERATIONAL,
-            Error::Tree(_) => exit::IMAGE_BAD,
+            Error::Tree(e) => read_verdict(e),
+            // A family that claimed the image and refused it read it, and its reason is
+            // classed as a refusal after the open is: a filesystem whose bytes are wrong is
+            // bad, and one this build does not follow is a command it cannot carry out.
+            Error::NotAFilesystem {
+                source: OpenError::Refused { reason, .. },
+                ..
+            } => read_verdict(reason),
+            Error::Apfs { source, .. } => read_verdict(&TreeError::from(source.clone())),
             // What this build cannot read is a command it cannot carry out, as `e2fsck`
             // reports a filesystem whose features it does not support. So is a read a cap
             // stopped: the cap is the caller's, and a file may be that large and sound.
@@ -465,12 +494,7 @@ impl Error {
             // A socket, an unwritable attribute name, and a destination that cannot be
             // written are not — the filesystem is sound and the request cannot be carried
             // out.
-            Error::Archive(ArchiveError::Read(e)) => match e {
-                TreeError::Io { .. }
-                | TreeError::Unsupported { .. }
-                | TreeError::LimitExceeded { .. } => exit::OPERATIONAL,
-                _ => exit::IMAGE_BAD,
-            },
+            Error::Archive(ArchiveError::Read(e)) => read_verdict(e),
             // A file whose storage yields less than its length is the image's fault, under
             // either sink.
             Error::Archive(ArchiveError::Acl { .. } | ArchiveError::ShortRead { .. }) => {
@@ -489,12 +513,7 @@ impl Error {
                 // classes it: a feature or a layout this build does not follow is a command
                 // it cannot carry out, and a structure that does not read is the image's
                 // fault.
-                IdentityError::Read(read) => match TreeError::from(read.clone()) {
-                    TreeError::Io { .. }
-                    | TreeError::Unsupported { .. }
-                    | TreeError::LimitExceeded { .. } => exit::OPERATIONAL,
-                    _ => exit::IMAGE_BAD,
-                },
+                IdentityError::Read(read) => read_verdict(&TreeError::from(read.clone())),
                 IdentityError::BackupNotASuperblock { .. }
                 | IdentityError::FilesystemPastEnd { .. }
                 | IdentityError::SuperblockChecksumMismatch { .. }
@@ -509,12 +528,7 @@ impl Error {
             // raises it. Everything else is the host refusing: no privilege, no room, a
             // destination that is not empty, an owner this platform cannot name.
             #[cfg(any(target_os = "linux", target_os = "android"))]
-            Error::Host(HostError::Read { source, .. }) => match source {
-                TreeError::Io { .. }
-                | TreeError::Unsupported { .. }
-                | TreeError::LimitExceeded { .. } => exit::OPERATIONAL,
-                _ => exit::IMAGE_BAD,
-            },
+            Error::Host(HostError::Read { source, .. }) => read_verdict(source),
             #[cfg(any(target_os = "linux", target_os = "android"))]
             Error::Host(HostError::HostileName { .. } | HostError::ShortRead { .. }) => {
                 exit::IMAGE_BAD
@@ -530,11 +544,11 @@ impl Error {
             | Error::NotARegularFile(_)
             | Error::DestinationIsSource(_)
             | Error::NotDetected { .. }
+            | Error::NotClaimed { .. }
             | Error::NotExt { .. }
             | Error::IdentityNotExt { .. }
             | Error::NotAFilesystem { .. }
             | Error::NotForFamily { .. }
-            | Error::Apfs { .. }
             | Error::NoSuchVolume { .. }
             | Error::NoSuchSnapshot { .. }
             | Error::AmbiguousVolume { .. }
@@ -573,6 +587,22 @@ impl Error {
             what: what.as_ref().display().to_string(),
             source,
         }
+    }
+}
+
+/// The exit code a read's failure reports, by what the shared surface classes it as.
+///
+/// A structure that does not read is the image's fault, and the filesystem is bad. A source
+/// that failed, a feature or a layout this build does not follow, and a bound the caller set
+/// are a command that could not be carried out, and say nothing about whether the filesystem
+/// is sound. Every verb classes a read's failure here, so one image is the same verdict
+/// whichever verb read it.
+fn read_verdict(error: &TreeError) -> u8 {
+    match error {
+        TreeError::Io { .. } | TreeError::Unsupported { .. } | TreeError::LimitExceeded { .. } => {
+            exit::OPERATIONAL
+        }
+        _ => exit::IMAGE_BAD,
     }
 }
 
@@ -1184,6 +1214,10 @@ options:
                        partition's length. Nothing past them is read, so a filesystem
                        longer than its partition is reported as truncated. Without it the
                        filesystem may run to the end of the file
+  -t FAMILY            read the image as FAMILY — ext, fat, exfat, btrfs or apfs —
+                       without asking which family claims it. An image more than one
+                       family claims is refused, naming them, unless this names the one
+                       to read
   --json               report as JSON rather than as text
   --sarif              report the scan's findings as a SARIF 2.1.0 log, for a static-
                        analysis or forensic pipeline; reports findings alone, not the
@@ -1282,6 +1316,10 @@ options:
   --offset N           where the filesystem begins within the file
   --length N           how many bytes from the offset on are the filesystem's; nothing
                        past them is read
+  -t FAMILY            read the image as FAMILY — ext, fat, exfat, btrfs or apfs —
+                       without asking which family claims it. An image more than one
+                       family claims is refused, naming them, unless this names the one
+                       to read
   --max-file-bytes N   refuse to read a file larger than N bytes. A file's size is the
                        image's own claim, and a sparse file legitimately dwarfs the
                        filesystem holding it, so nothing structural bounds it: an inode
@@ -1364,7 +1402,7 @@ const DETECT_HELP: &str = "\
 ferrosys detect — say which filesystem an image holds
 
 usage:
-  ferrosys detect [--offset N [--length N]] [--json] IMAGE
+  ferrosys detect [--offset N [--length N]] [-t FAMILY] [--json] IMAGE
 
 options:
   --offset N           where the filesystem begins within the file, for a partition inside
@@ -1372,12 +1410,18 @@ options:
                        optionally suffixed K, M, G, or T
   --length N           how many bytes from the offset on the region holds; nothing past
                        them is read
-  --json               report as JSON rather than as one word
+  -t FAMILY            answer whether FAMILY — ext, fat, exfat, btrfs or apfs — claims the
+                       image, and as which variant
+  --json               report as JSON rather than as one word, with every family that
+                       claims the image listed under `claims`
 
 The answer is one word on the standard output — ext2, ext3, ext4, fat12, fat16, fat32,
 exfat, btrfs, apfs, or `unrecognized` — so it reads well in a shell test. For every family
 this tool writes, it is the same word `format -t` takes.
-An unrecognized image exits 8, since there is no filesystem to have an opinion about. One
+An unrecognized image exits 8, since there is no filesystem to have an opinion about. So
+does one more than one family claims, which is answered `ambiguous`: a filesystem made over
+another can leave the first one's structures where the second writes nothing, and the image
+alone does not say which it holds. -t names the family to read it as. One
 further word, `unknown`, is the answer when the library classifies a family this build has
 no name for: something recognized the image, so calling it unrecognized would be wrong.
 
@@ -1397,6 +1441,9 @@ options:
   --length N           how many bytes from the offset on are the filesystem's: the
                        partition's length. Nothing past them is read or written, so a
                        filesystem longer than its partition is refused untouched
+  -t ext               rewrite the image as ext without asking which family claims it. An
+                       image another family claims as well is refused untouched unless
+                       this is given
   --uuid HEX           the new filesystem UUID: 32 hex digits, dashed or bare
   --label TEXT         the new volume label, at most 16 bytes
   --set-checksum-seed  record the seed the current UUID implies and set

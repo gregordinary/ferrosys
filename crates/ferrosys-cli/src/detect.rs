@@ -8,7 +8,7 @@
 
 use std::fs::File;
 
-use ferrosys::{DetectOptions, Filesystem};
+use ferrosys::{DetectError, DetectOptions, Filesystem};
 
 use crate::{Error, emit};
 
@@ -38,25 +38,40 @@ pub fn words(found: &Filesystem) -> (&'static str, Option<&'static str>) {
 
 /// Classify the image the arguments name.
 pub fn run(args: crate::args::DetectArgs) -> Result<(), Error> {
+    let path = args.image.display().to_string();
     let file = File::open(&args.image).map_err(|e| Error::io(&args.image, e))?;
     let mut options = DetectOptions::new().base(args.offset);
     options.len = args.length;
     let found = ferrosys::detect_with(file, &options);
-
-    // The classification is the artifact of the run, so it goes to the standard output —
-    // including the negative answer, which is as much an answer as the positive one. An
-    // unrecognized image is not a failure of the command; the exit code says which it was.
-    let (family, variant) = match &found {
-        Ok(filesystem) => words(filesystem),
-        Err(ferrosys::DetectError::Unrecognized) => ("unrecognized", None),
+    let claims = match &found {
+        Ok(one) => vec![*one],
+        Err(DetectError::Unrecognized) => Vec::new(),
+        Err(DetectError::Ambiguous { families, .. }) => families.clone(),
         // The source could not be read, so there is no answer about what it holds: the
         // failure is the whole of what the run says.
         Err(_) => {
-            return found.map(drop).map_err(|source| Error::NotDetected {
-                path: args.image.display().to_string(),
-                source,
-            });
+            return found
+                .map(drop)
+                .map_err(|source| Error::NotDetected { path, source });
         }
+    };
+    // A family named with `-t` asks whether that family claims the image, and as what.
+    let claims: Vec<Filesystem> = match args.family {
+        Some(family) => claims
+            .into_iter()
+            .filter(|c| c.family() == family)
+            .collect(),
+        None => claims,
+    };
+
+    // The classification is the artifact of the run, so it goes to the standard output —
+    // including the negative answer, which is as much an answer as the positive one, and an
+    // image more than one family claims, which is answered as that. Neither is a failure of
+    // the command; the exit code says which it was.
+    let (family, variant) = match claims.as_slice() {
+        [one] => words(one),
+        [] => ("unrecognized", None),
+        _ => ("ambiguous", None),
     };
 
     let text = if args.json {
@@ -67,6 +82,20 @@ pub fn run(args: crate::args::DetectArgs) -> Result<(), Error> {
                 None => o.raw("variant", "null"),
             }
             o.u64("offset", args.offset);
+            // Every family that claims the image, each as the pair above names one, so an
+            // ambiguous answer says what it is between.
+            let mut each = o.arr("claims");
+            for claim in &claims {
+                let (family, variant) = words(claim);
+                let mut c = each.obj();
+                c.str("family", family);
+                match variant {
+                    Some(name) => c.str("variant", name),
+                    None => c.raw("variant", "null"),
+                }
+                c.end();
+            }
+            each.end();
         })
     } else {
         // One word for the answer, so `$(ferrosys detect img)` is usable in a shell test.
@@ -80,13 +109,17 @@ pub fn run(args: crate::args::DetectArgs) -> Result<(), Error> {
     };
     emit(text.as_bytes())?;
 
-    // Nothing was classified: the bytes are not a filesystem this build knows, which is the
-    // same verdict `inspect` reports when it cannot open an image at all.
-    match found {
-        Ok(_) => Ok(()),
-        Err(source) => Err(Error::NotDetected {
-            path: args.image.display().to_string(),
-            source,
+    // Nothing was classified, or more than one family was: the bytes are not one filesystem
+    // this build knows, which is the same verdict `inspect` reports when it cannot open an
+    // image at all.
+    match (claims.len(), args.family) {
+        (1, _) => Ok(()),
+        (0, Some(family)) => Err(Error::NotClaimed {
+            path,
+            family: family.as_str(),
         }),
+        _ => found
+            .map(drop)
+            .map_err(|source| Error::NotDetected { path, source }),
     }
 }

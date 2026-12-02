@@ -19,16 +19,17 @@ use std::fs::File;
 
 use ferrosys::apfs::{Container, ReadError, Reader, UnreadableVolume, VolumeEntry};
 
-use ferrosys::{DetectOptions, Filesystem, FsReader};
+use ferrosys::{DetectOptions, Family, FsReader};
 
 use crate::args::VolumeChoice;
 use crate::{Error, render};
 
-/// Open the image as whichever family holds it, honouring `choice` where it is an APFS
-/// container and refusing it where it is anything else.
+/// Open the image as whichever family holds it, or as `family` where one is named, honouring
+/// `choice` where it is an APFS container and refusing it where it is anything else.
 ///
 /// An image of another family is opened by the root, and refused by an option that does not
-/// apply to it rather than by a failure to open. The volumes passed over on the way to the one
+/// apply to it rather than by a failure to open. An image more than one family claims is
+/// refused, naming them, unless `family` names the one to read. The volumes passed over on the way to the one
 /// read are named on the standard error unless `said` says they were, by an earlier open of the
 /// same image, and `said` then says so.
 pub fn open_choosing(
@@ -37,24 +38,33 @@ pub fn open_choosing(
     options: &ferrosys::OpenOptions,
     choice: &VolumeChoice,
     said: &Cell<bool>,
+    family: Option<Family>,
 ) -> Result<FsReader<File>, Error> {
-    let mut detect = DetectOptions::new().base(options.base);
-    detect.len = options.len;
-    let found =
-        ferrosys::detect_with(&mut file, &detect).map_err(|source| Error::NotAFilesystem {
-            path: path.to_string(),
-            source: source.into(),
-        })?;
-    if found != Filesystem::Apfs {
+    let found = match family {
+        Some(family) => family,
+        None => {
+            let mut detect = DetectOptions::new().base(options.base);
+            detect.len = options.len;
+            ferrosys::detect_with(&mut file, &detect)
+                .map_err(|source| Error::NotAFilesystem {
+                    path: path.to_string(),
+                    source: source.into(),
+                })?
+                .family()
+        }
+    };
+    if found != Family::Apfs {
         let Some(option) = choice.named_option() else {
-            return ferrosys::open_with(file, options).map_err(|source| Error::NotAFilesystem {
-                path: path.to_string(),
-                source,
+            return ferrosys::open_as(found, file, options).map_err(|source| {
+                Error::NotAFilesystem {
+                    path: path.to_string(),
+                    source,
+                }
             });
         };
         // A btrfs keeps snapshots too, as subvolumes a path reaches, so its refusal says so
         // rather than that it has none.
-        let reason = if found == Filesystem::Btrfs && option == "--snapshot" {
+        let reason = if found == Family::Btrfs && option == "--snapshot" {
             "a btrfs snapshot is a subvolume, which a path in the filesystem reaches"
         } else {
             "an image of this family holds one filesystem, where an APFS container holds \
@@ -62,7 +72,7 @@ pub fn open_choosing(
         };
         return Err(Error::NotForFamily {
             option,
-            family: crate::detect::words(&found).0,
+            family: found.as_str(),
             reason,
         });
     }

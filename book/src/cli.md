@@ -1650,14 +1650,29 @@ One further answer, `unknown`, is what a tool prints when the library classifies
 that build has no name for. Something recognized the image, so `unrecognized` would be the
 wrong word for it.
 
-The families are tried in order of how distinctive their magic is. ext, and any family with
-a multi-byte magic at a fixed offset, are classified first. FAT is classified last and never
-by its boot signature. `0xAA55` at the end of sector 0 appears on every bootable sector
-ever written. That includes the master boot record of a disk whose *partition* holds an
-ext4 filesystem.
+Every family is asked, and an image one family claims is that family's. An image two
+families claim is answered `ambiguous`, and exits 8 as an unrecognized one does. A
+filesystem made over another can leave the first one's structures where the second writes
+nothing, an ext superblock in the space a btrfs leaves unused, and the image alone does not
+say which of the two it holds. `--json` lists every claim under `claims`, and `-t FAMILY`
+asks whether one family claims the image, and as which variant:
 
-A FAT volume is claimed only when the whole parameter block is internally consistent. That
-is what keeps a healthy filesystem of another family from being misidentified as this one.
+```console
+$ ferrosys detect reused.img
+ambiguous
+ferrosys: reused.img: ext4 and btrfs each claim this image
+$ ferrosys detect -t btrfs reused.img
+btrfs
+```
+
+`inspect`, `extract` and `identity` refuse such an image the same way, and each takes the
+same `-t` to read it as the family named.
+
+A FAT volume is never claimed by its boot signature. `0xAA55` at the end of sector 0 appears
+on every bootable sector ever written, and that includes the master boot record of a disk
+whose *partition* holds an ext4 filesystem. A FAT volume is claimed only when the whole
+parameter block is internally consistent. That is what keeps a healthy filesystem of
+another family from being claimed as this one as well.
 
 This asks what an image *is*, not whether it is sound. An image with a quirk `inspect`
 would refuse still classifies here. An unrecognized image exits 8, since there is no
@@ -1673,6 +1688,10 @@ $ ferrosys identity --uuid "$(uuidgen)" --label rootfs rootfs.img
 Changes what an existing ext filesystem is known by: its UUID, its volume label, or the seed
 its metadata checksums derive from. It is the one command that writes to an image it did
 not create, and the only one whose destination already holds something worth keeping.
+
+An image another family claims as well is refused before anything is written: its
+structures may be the filesystem the image holds, and a rewrite would write ext's fields
+over them. `-t ext` names ext as the filesystem to rewrite.
 
 Every superblock copy is rewritten, the primary and each group's backup alike. So is the
 journal's own record of the UUID. No copy is left claiming the old identity. Each copy

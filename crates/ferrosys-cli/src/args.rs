@@ -31,7 +31,7 @@ use ferrosys::ext::{
     InodeCount, JournalSize, ReservedRatio, Severity,
 };
 use ferrosys::fat::{FatTypeRequest, VolumeLabel};
-use ferrosys::{AcceptedLoss, Synthesis};
+use ferrosys::{AcceptedLoss, Family, Synthesis};
 
 use crate::parse::{self, BtrfsFeatures, FsType, ValueError};
 
@@ -383,6 +383,9 @@ pub struct InspectArgs {
     /// How many bytes from the offset on are the filesystem's, or `None` for the rest of
     /// the file.
     pub length: Option<u64>,
+    /// The family to read the image as, named with `-t`, or `None` for the one detection
+    /// finds.
+    pub family: Option<Family>,
     /// Report as JSON rather than as text.
     pub json: bool,
     /// Report the scan's findings as a SARIF log, and nothing else.
@@ -438,6 +441,9 @@ pub struct DetectArgs {
     /// How many bytes from the offset on are the filesystem's, or `None` for the rest of
     /// the file.
     pub length: Option<u64>,
+    /// The family to read the image as, named with `-t`, or `None` for the one detection
+    /// finds.
+    pub family: Option<Family>,
     /// Report as JSON rather than as one line of text.
     pub json: bool,
 }
@@ -453,6 +459,9 @@ pub struct IdentityArgs {
     /// How many bytes from the offset on are the filesystem's, or `None` for the rest of
     /// the file. Nothing past them is read or written.
     pub length: Option<u64>,
+    /// The family to read the image as, named with `-t`, or `None` for the one detection
+    /// finds.
+    pub family: Option<Family>,
     /// The new filesystem UUID, or `None` to leave it.
     pub uuid: Option<[u8; 16]>,
     /// The new volume label, NUL-padded, or `None` to leave it.
@@ -474,6 +483,9 @@ pub struct ExtractArgs {
     /// How many bytes from the offset on are the filesystem's, or `None` for the rest of
     /// the file.
     pub length: Option<u64>,
+    /// The family to read the image as, named with `-t`, or `None` for the one detection
+    /// finds.
+    pub family: Option<Family>,
     /// What to produce.
     pub mode: ExtractMode,
     /// The largest file a read will return, or `None` to derive it from the image's own
@@ -1816,6 +1828,7 @@ fn inspect(args: &mut Args) -> Result<Command, UsageError> {
     let mut image: Option<PathBuf> = None;
     let mut offset = 0u64;
     let mut length: Option<u64> = None;
+    let mut family: Option<Family> = None;
     let mut json = false;
     let mut sarif = false;
     let mut groups = false;
@@ -1892,6 +1905,10 @@ fn inspect(args: &mut Args) -> Result<Command, UsageError> {
                     }
                 }
             }
+            Arg::Short('t', attached) => {
+                family =
+                    Some(parse::family(&args.value("-t", attached)?).map_err(value_err("-t"))?);
+            }
             Arg::Short('h', attached) => {
                 Args::no_value("-h", attached)?;
                 return Ok(Command::Help(Topic::Inspect));
@@ -1950,6 +1967,7 @@ fn inspect(args: &mut Args) -> Result<Command, UsageError> {
         image,
         offset,
         length,
+        family,
         json,
         sarif,
         groups,
@@ -1966,6 +1984,7 @@ fn detect(args: &mut Args) -> Result<Command, UsageError> {
     let mut image: Option<PathBuf> = None;
     let mut offset = 0u64;
     let mut length: Option<u64> = None;
+    let mut family: Option<Family> = None;
     let mut json = false;
 
     while let Some(arg) = args.next()? {
@@ -1994,6 +2013,10 @@ fn detect(args: &mut Args) -> Result<Command, UsageError> {
                         return Err(UsageError::UnknownFlag { command: CMD, flag });
                     }
                 }
+            }
+            Arg::Short('t', attached) => {
+                family =
+                    Some(parse::family(&args.value("-t", attached)?).map_err(value_err("-t"))?);
             }
             Arg::Short('h', attached) => {
                 Args::no_value("-h", attached)?;
@@ -2025,6 +2048,7 @@ fn detect(args: &mut Args) -> Result<Command, UsageError> {
         image,
         offset,
         length,
+        family,
         json,
     }))
 }
@@ -2035,6 +2059,7 @@ fn identity(args: &mut Args) -> Result<Command, UsageError> {
     let mut image: Option<PathBuf> = None;
     let mut offset = 0u64;
     let mut length: Option<u64> = None;
+    let mut family: Option<Family> = None;
     let mut uuid: Option<[u8; 16]> = None;
     let mut volume_name: Option<[u8; 16]> = None;
     let mut set_checksum_seed = false;
@@ -2084,6 +2109,10 @@ fn identity(args: &mut Args) -> Result<Command, UsageError> {
                     }
                 }
             }
+            Arg::Short('t', attached) => {
+                family =
+                    Some(parse::family(&args.value("-t", attached)?).map_err(value_err("-t"))?);
+            }
             Arg::Short('h', attached) => {
                 Args::no_value("-h", attached)?;
                 return Ok(Command::Help(Topic::Identity));
@@ -2122,6 +2151,7 @@ fn identity(args: &mut Args) -> Result<Command, UsageError> {
         image,
         offset,
         length,
+        family,
         uuid,
         volume_name,
         set_checksum_seed,
@@ -2135,6 +2165,7 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
     let mut image: Option<PathBuf> = None;
     let mut offset = 0u64;
     let mut length: Option<u64> = None;
+    let mut family: Option<Family> = None;
     let mut to_tar: Option<Stream> = None;
     let mut to_dir: Option<PathBuf> = None;
     let mut skip_privileged = false;
@@ -2235,6 +2266,10 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
                     }
                 }
             }
+            Arg::Short('t', attached) => {
+                family =
+                    Some(parse::family(&args.value("-t", attached)?).map_err(value_err("-t"))?);
+            }
             Arg::Short('h', attached) => {
                 Args::no_value("-h", attached)?;
                 return Ok(Command::Help(Topic::Extract));
@@ -2304,6 +2339,7 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
         strict,
         offset,
         length,
+        family,
         mode,
         max_file_bytes,
         atomic,

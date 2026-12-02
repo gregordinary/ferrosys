@@ -7366,3 +7366,157 @@ fn a_symbolic_link_loop_is_no_such_path_on_every_family() {
     assert!(stderr.contains("no such path"), "{stderr}");
     assert!(!stderr.contains("malformed"), "{stderr}");
 }
+
+#[test]
+fn an_image_two_families_claim_is_refused_by_every_read_verb_until_t_names_one() {
+    // A btrfs leaves its first 64 KiB unwritten, and an ext superblock sits in them, so an
+    // ext image's first 64 KiB laid over a btrfs leave both filesystems' structures where
+    // their readers look. Detection finds both, and no verb picks one on its own: `identity`
+    // writing ext's fields would write them over the btrfs's.
+    let dir = scratch();
+    let btrfs = at(&dir, "btrfs.img");
+    let ext = at(&dir, "ext.img");
+    ok(&[
+        "format",
+        "--size",
+        "128M",
+        "-t",
+        "btrfs",
+        "--fsid",
+        FSID,
+        "--time",
+        TIME,
+        btrfs.to_str().expect("a text path"),
+    ]);
+    assert_eq!(code(&format(&ext, "16M", None)), OK);
+    let mut bytes = std::fs::read(&btrfs).expect("the btrfs");
+    bytes[..64 << 10].copy_from_slice(&std::fs::read(&ext).expect("the ext")[..64 << 10]);
+    let both = at(&dir, "both.img");
+    std::fs::write(&both, &bytes).expect("write");
+    let path = both.to_str().expect("a text path");
+
+    let out = run(&["detect", path]);
+    assert_eq!(code(&out), OPERATIONAL);
+    assert_eq!(out.stdout, b"ambiguous\n");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        said.contains("ext4 and btrfs each claim this image"),
+        "{said}"
+    );
+    assert!(said.contains("-t FAMILY"), "{said}");
+    let json = String::from_utf8(run(&["detect", "--json", path]).stdout).expect("text");
+    assert!(
+        json.contains(
+            "\"family\":\"ambiguous\",\"variant\":null,\"offset\":0,\"claims\":[\
+             {\"family\":\"ext\",\"variant\":\"ext4\"},{\"family\":\"btrfs\",\"variant\":null}]"
+        ),
+        "{json}"
+    );
+    assert_eq!(ok(&["detect", "-t", "btrfs", path]), b"btrfs\n");
+    assert_eq!(ok(&["detect", "-t", "ext", path]), b"ext4\n");
+    let out = run(&["detect", "-t", "fat", path]);
+    assert_eq!(code(&out), OPERATIONAL);
+    assert_eq!(out.stdout, b"unrecognized\n");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("no fat filesystem claims this image"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    for verb in [&["inspect", path][..], &["extract", path, "--list"]] {
+        let out = run(verb);
+        assert_eq!(code(&out), OPERATIONAL, "{verb:?}");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(said.contains("each claim this image"), "{verb:?}: {said}");
+    }
+    let report =
+        String::from_utf8_lossy(&run(&["inspect", "-t", "btrfs", path]).stdout).into_owned();
+    assert!(
+        report.contains("Filesystem family:          btrfs"),
+        "{report}"
+    );
+    ok(&["extract", "-t", "btrfs", path, "--list"]);
+
+    // `identity` refuses before it writes a byte, and names ext only where `-t` does.
+    for argv in [
+        &["identity", "--label", "renamed", path][..],
+        &["identity", "-t", "btrfs", "--label", "renamed", path],
+    ] {
+        let out = run(argv);
+        assert_eq!(code(&out), OPERATIONAL, "{argv:?}");
+        assert!(
+            std::fs::read(&both).expect("read") == bytes,
+            "{argv:?} wrote to the image"
+        );
+    }
+    assert_eq!(
+        code(&run(&["identity", "-t", "fat32", "--label", "x", path])),
+        USAGE
+    );
+}
+
+#[test]
+fn a_filesystem_its_family_refuses_is_bad_and_one_this_build_does_not_follow_is_no_verdict() {
+    // Two ext images every open refuses, each still recognized by its superblock's header.
+    // One inode more than its groups hold is a filesystem whose bytes are wrong: every verb
+    // that reads it says the filesystem is bad, as `identity` does. An incompatible feature
+    // bit no reader here follows is a filesystem this build cannot read, which is no verdict
+    // on it.
+    let dir = scratch();
+    let image = at(&dir, "ext.img");
+    let path = image.to_str().expect("a text path");
+    // Without metadata checksums, so each change below is the one thing wrong with it.
+    ok(&[
+        "format",
+        "--size",
+        "16M",
+        "--uuid",
+        UUID,
+        "--time",
+        TIME,
+        "-O",
+        "^metadata_csum,^metadata_csum_seed",
+        path,
+    ]);
+    let pristine = std::fs::read(&image).expect("read");
+    let field = |bytes: &mut Vec<u8>, at: usize, change: &dyn Fn(u32) -> u32| {
+        let word = u32::from_le_bytes(bytes[at..at + 4].try_into().expect("four bytes"));
+        bytes[at..at + 4].copy_from_slice(&change(word).to_le_bytes());
+    };
+    // `s_inodes_count`, then `s_feature_incompat` with a bit no revision defines. A lenient
+    // read reads past the second — a scan names the bit among its findings, and an
+    // extraction falls back to interpreting it — so the verbs held to it are the strict ones.
+    let strict: [&[&str]; 2] = [
+        &["extract", "--strict", path, "--list"],
+        &["identity", "--label", "x", path],
+    ];
+    let lenient: [&[&str]; 2] = [&["inspect", path], &["extract", path, "--list"]];
+    for (offset, change, verdict, verbs) in [
+        (
+            1024usize,
+            (&|n: u32| n + 1) as &dyn Fn(u32) -> u32,
+            IMAGE_BAD,
+            [&lenient[..], &strict].concat(),
+        ),
+        (
+            1024 + 0x60,
+            &|n: u32| n | 0x8000_0000,
+            OPERATIONAL,
+            strict.to_vec(),
+        ),
+    ] {
+        let mut bytes = pristine.clone();
+        field(&mut bytes, offset, change);
+        std::fs::write(&image, &bytes).expect("write");
+        assert_eq!(ok(&["detect", path]), b"ext4\n", "{offset:#x}");
+        for verb in verbs {
+            let out = run(verb);
+            assert_eq!(
+                code(&out),
+                verdict,
+                "{offset:#x} {verb:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+}

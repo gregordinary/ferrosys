@@ -732,6 +732,30 @@ pub fn fs_type(v: &OsStr) -> Result<FsType, ValueError> {
     })
 }
 
+/// Which family a read verb's `-t` names: the word `detect --json` gives as the family.
+///
+/// # Errors
+///
+/// [`ValueError::NotOneOf`] if the text names no family this tool reads.
+pub fn family(v: &OsStr) -> Result<ferrosys::Family, ValueError> {
+    use ferrosys::Family;
+    const FAMILIES: [Family; 5] = [
+        Family::Ext,
+        Family::Fat,
+        Family::ExFat,
+        Family::Btrfs,
+        Family::Apfs,
+    ];
+    let name = text(v);
+    FAMILIES
+        .into_iter()
+        .find(|family| name == Some(family.as_str()))
+        .ok_or_else(|| ValueError::NotOneOf {
+            value: shown(v),
+            expected: FAMILIES.map(Family::as_str).join(", "),
+        })
+}
+
 /// A 32-bit identifier written as hexadecimal: a FAT volume's serial number.
 ///
 /// The dashed form every tool shows a serial in — `1A2B-3C4D` — is accepted alongside the

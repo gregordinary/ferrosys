@@ -324,7 +324,7 @@ pub use naming::NamedChoice;
 // Image detection and the family selector it returns. `Filesystem` and `DetectError` are
 // always present; `detect` dispatches across whichever families are compiled in.
 mod detect;
-pub use detect::{DetectError, DetectOptions, Filesystem, detect, detect_with};
+pub use detect::{DetectError, DetectOptions, Filesystem, detect, detect_all, detect_with};
 
 // What a path is made of, and which of its components a directory can hold. Both questions
 // are asked by every family and on both sides of each of them — a source keying entries, a
@@ -399,7 +399,7 @@ mod open;
     feature = "btrfs",
     feature = "apfs"
 ))]
-pub use open::{FsReader, OpenError, open, open_with};
+pub use open::{FsReader, OpenError, open, open_as, open_with};
 
 // What a format could not hold and what a read had to invent, both directions in one
 // report, plus the values a read fills a missing field from.

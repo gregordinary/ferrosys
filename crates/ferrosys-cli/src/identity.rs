@@ -14,7 +14,7 @@
 //! success is reported only once the writes are on the disk.
 
 use ferrosys::ext::{IdentityChange, rewrite_identity_at};
-use ferrosys::{DetectOptions, Filesystem};
+use ferrosys::{DetectOptions, Family, Filesystem};
 
 use crate::args::IdentityArgs;
 use crate::{Error, emit};
@@ -33,23 +33,37 @@ pub fn run(args: IdentityArgs) -> Result<(), Error> {
     // not "a filesystem was read and it is bad", which is what classifying the ext
     // reader's refusal of foreign bytes would say. An image nothing recognizes gets the
     // verdict `detect` gives it; one that detects as ext and then does not read is a
-    // damaged ext filesystem, and the rewrite's own errors say so precisely.
-    let mut detect = DetectOptions::new().base(args.offset);
-    detect.len = args.length;
-    match ferrosys::detect_with(&mut file, &detect) {
-        Ok(Filesystem::Ext(_)) => {}
-        Ok(other) => {
-            let (family, variant) = crate::detect::words(&other);
+    // damaged ext filesystem, and the rewrite's own errors say so precisely. An image
+    // another family claims as well is refused before a byte of it is written, unless `-t`
+    // names ext: the other family's structures may be the filesystem the image holds, and
+    // a rewrite would write ext's fields over them.
+    match args.family {
+        Some(Family::Ext) => {}
+        Some(other) => {
             return Err(Error::IdentityNotExt {
                 path: args.image.display().to_string(),
-                holds: variant.unwrap_or(family),
+                holds: other.as_str(),
             });
         }
-        Err(source) => {
-            return Err(Error::NotDetected {
-                path: args.image.display().to_string(),
-                source,
-            });
+        None => {
+            let mut detect = DetectOptions::new().base(args.offset);
+            detect.len = args.length;
+            match ferrosys::detect_with(&mut file, &detect) {
+                Ok(Filesystem::Ext(_)) => {}
+                Ok(other) => {
+                    let (family, variant) = crate::detect::words(&other);
+                    return Err(Error::IdentityNotExt {
+                        path: args.image.display().to_string(),
+                        holds: variant.unwrap_or(family),
+                    });
+                }
+                Err(source) => {
+                    return Err(Error::NotDetected {
+                        path: args.image.display().to_string(),
+                        source,
+                    });
+                }
+            }
         }
     }
 

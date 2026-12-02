@@ -112,7 +112,8 @@ pub fn run(args: InspectArgs) -> Result<(), Error> {
         .policy(ReadPolicy::Lenient);
     options.len = args.length;
     let said = std::cell::Cell::new(false);
-    let reader = crate::apfs::open_choosing(file, &path, &options, &args.choice, &said)?;
+    let reader =
+        crate::apfs::open_choosing(file, &path, &options, &args.choice, &said, args.family)?;
 
     // SARIF is a findings dialect: it projects the scan alone, not the description the table
     // and JSON reports lead with, so no family is asked to render a body for it.

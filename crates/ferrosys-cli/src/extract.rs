@@ -165,7 +165,7 @@ pub fn run(args: ExtractArgs) -> Result<(), Error> {
             .policy(policy)
             .limits(limits);
         options.len = args.length;
-        crate::apfs::open_choosing(file, &image, &options, &args.choice, &said)
+        crate::apfs::open_choosing(file, &image, &options, &args.choice, &said, args.family)
     };
     let reader = match open(file, ReadPolicy::Strict) {
         Ok(reader) => reader,
