@@ -45,6 +45,12 @@
 //! is always a stream, as every one macOS wrote is. A symbolic link's target is an attribute the
 //! format owns, held in its record.
 //!
+//! A compressed file is one whose entry states its stored form, and the form is where its
+//! compression header and resource fork come from. On an entry stating none, the names
+//! `com.apple.decmpfs` and `com.apple.ResourceFork` are attributes like any other, which is how
+//! an archive carries them: the file is written as its content with the compressed flag clear,
+//! and reads back with both attributes listed.
+//!
 //! An attribute's name is at most [`MAX_XATTR_NAME`] bytes, the longest `setxattr` sets. At that
 //! length a record holding a value of [`MAX_EMBEDDED_XATTR`] bytes fits a node of the file-system
 //! tree at every block size, and macOS holds such a value in its record under names of 1, 10 and

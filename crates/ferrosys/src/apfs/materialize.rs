@@ -6328,6 +6328,50 @@ mod populated {
     }
 
     #[test]
+    fn the_compression_attributes_names_on_a_file_of_no_stored_form_are_attributes_of_it() {
+        // What an archive carries for a file macOS compressed: its content, and the two
+        // attributes by name. The source states no stored form, so the file is written as its
+        // content with the flag clear, and the two are attributes it lists.
+        let at = Timestamp::from_secs(1_600_000_000);
+        let mut header = b"fpmc".to_vec();
+        header.extend_from_slice(&4u32.to_le_bytes());
+        header.extend_from_slice(&5u64.to_le_bytes());
+        let xattrs = vec![
+            Xattr {
+                name: b"com.apple.decmpfs".to_vec(),
+                value: header,
+            },
+            Xattr {
+                name: b"com.apple.ResourceFork".to_vec(),
+                value: vec![7; 5000],
+            },
+        ];
+        let entries = vec![
+            SourceEntry::new("/", EntryKind::Directory, Metadata::new(0o755, at)),
+            SourceEntry::new(
+                "/f",
+                EntryKind::File(b"hello".to_vec().into()),
+                Metadata::new(0o644, at),
+            )
+            .with_xattrs(xattrs.clone()),
+        ];
+        let image = format(
+            entries,
+            4 << 20,
+            options(BlockSize::K4, NameKind::CaseFolding),
+        )
+        .expect("formats");
+        let mut reader = Reader::open(Cursor::new(image.as_bytes())).expect("opens");
+        assert_eq!(reader.scan().anomalies(), [], "the volume scans clean");
+        let node = reader.lookup(b"/f").expect("the file");
+        assert_eq!(node.value.bsd_flags & 0x20, 0, "the flag is clear");
+        assert_eq!(reader.read_data(&node).expect("reads"), b"hello");
+        let mut listed = reader.xattrs(&node).expect("lists");
+        listed.sort_by(|a, b| b.name.cmp(&a.name));
+        assert_eq!(listed, xattrs);
+    }
+
+    #[test]
     fn a_compressed_file_is_read_by_its_own_attribute_whatever_the_others_number() {
         use crate::source::{CompressedFile, Darwin};
         // A form of type 9, which keeps `hello` after its header behind one byte, on a file of
