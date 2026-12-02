@@ -288,6 +288,16 @@ pub fn detect_with<R: Read + Seek>(
         Err(e) => return Err(e),
     }
 
+    // Asked last and only here, where no family has claimed the image by its own first
+    // structures: a later copy of a btrfs superblock, which outlives the filesystem it was
+    // written for and so is evidence of what the image holds only where nothing else is.
+    #[cfg(feature = "btrfs")]
+    match crate::btrfs::claim_through_copies(&mut src, options) {
+        Ok(Some(fs)) => return Ok(fs),
+        Ok(None) => {}
+        Err(e) => return Err(e),
+    }
+
     // Detection answers with one family rather than every family that might match. An image
     // that plausibly classifies two ways is a real forensic situation, and the answer is
     // that the caller re-runs detection against the families it wants to distinguish, not

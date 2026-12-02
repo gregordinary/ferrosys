@@ -129,7 +129,7 @@ pub(crate) mod forge;
 
 pub mod ondisk;
 
-pub(crate) use detect::claim;
+pub(crate) use detect::{claim, claim_through_copies};
 
 pub use btree::{Located, Tree};
 pub use chunk::{ChunkMap, MappedChunk};

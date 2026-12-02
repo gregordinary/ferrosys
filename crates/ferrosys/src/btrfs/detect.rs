@@ -21,9 +21,12 @@
 //! one of those is still classified as btrfs, because it is, and the reader is what says it
 //! cannot be read.
 //!
-//! The claim rests on the first location alone. A copy further into a device outlives a
+//! [`claim`] rests on the first location alone. A copy further into a device outlives a
 //! filesystem that has since been replaced by another format's, so a copy with nothing at the
-//! first location is no evidence of what the device holds now.
+//! first location is no evidence of what the device holds now. [`claim_through_copies`] is
+//! the separate, weaker question, asked last: where no family claims the image at all, a copy
+//! that verifies and records its own place says the image is a btrfs whose first superblock
+//! is gone.
 //!
 //! This module is pure apart from reading the one superblock it classifies.
 
@@ -32,7 +35,9 @@ use std::io::{ErrorKind, Read, Seek};
 use crate::detect::{DetectError, DetectOptions, Filesystem};
 use crate::io::{offset_of, read_exact_at};
 
-use super::ondisk::{MAX_BLOCK_SIZE, MIN_BLOCK_SIZE, MIRRORS, SUPER_INFO_SIZE, SuperBlock};
+use super::ondisk::{
+    MAX_BLOCK_SIZE, MIN_BLOCK_SIZE, MIRRORS, SUPER_INFO_SIZE, SuperBlock, holds_mirror,
+};
 
 /// Whether the btrfs family claims the image.
 ///
@@ -54,6 +59,48 @@ pub(crate) fn claim<R: Read + Seek>(
         Err(e) => return Err(e.into()),
     };
     Ok(classify(&bytes).then_some(Filesystem::Btrfs))
+}
+
+/// Whether a later copy of a btrfs superblock claims the image, the first location having
+/// claimed nothing.
+///
+/// **A weaker claim than [`claim`], and one to ask only where no family has claimed the
+/// image.** The copies sit 64 mebibytes and 256 gibibytes into a device, where another
+/// format's own structures do not reach, so a copy outlives its filesystem: a device
+/// formatted afresh as something else still carries one in what is now free space. Where
+/// another family claims the image by its own first structures, that claim is what the device
+/// holds, and this one is what it used to hold.
+///
+/// So the copy is held to more than the first location is. Its checksum covers it, it records
+/// the location it was read from as its own, and the device it describes is long enough to
+/// reach it. A copy that passes is a btrfs whose first superblock is gone, which the family's
+/// reader opens through the copies under a lenient read.
+pub(crate) fn claim_through_copies<R: Read + Seek>(
+    mut src: R,
+    options: &DetectOptions,
+) -> Result<Option<Filesystem>, DetectError> {
+    for &location in &MIRRORS[1..] {
+        let Some(at) = offset_of(options.base, location, 1) else {
+            continue;
+        };
+        let bytes = match read_exact_at(&mut src, at, SUPER_INFO_SIZE) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == ErrorKind::UnexpectedEof => continue,
+            Err(e) => return Err(e.into()),
+        };
+        let Ok(superblock) = SuperBlock::read_from(&bytes) else {
+            continue;
+        };
+        if superblock
+            .checksum_type()
+            .is_some_and(|checksum| checksum.holds(&bytes))
+            && superblock.bytenr == location
+            && holds_mirror(superblock.dev_item.total_bytes, location)
+        {
+            return Ok(Some(Filesystem::Btrfs));
+        }
+    }
+    Ok(None)
 }
 
 /// Whether these bytes, read from the first superblock location, are a btrfs superblock.
@@ -235,6 +282,56 @@ mod tests {
                 "{checksum:?}, a byte past the field changed"
             );
         }
+    }
+
+    #[test]
+    fn a_copy_claims_the_image_only_where_the_first_location_claims_nothing() {
+        // The first superblock wiped and the second intact: the first location claims
+        // nothing, and the copy, asked on its own, says what the image is.
+        const TWO_COPIES: u64 = (64 << 20) + (2 << 20);
+        let options = DetectOptions::new();
+        let mut forge = Forge::of_size(TWO_COPIES);
+        assert_eq!(
+            claim_through_copies(forge.source(), &options).expect("not a failure"),
+            Some(Filesystem::Btrfs),
+            "the fixture carries a second copy"
+        );
+        forge.erase_superblock(0);
+        assert_eq!(
+            claim(forge.source(), &options).expect("not a failure"),
+            None
+        );
+        assert_eq!(
+            claim_through_copies(forge.source(), &options).expect("not a failure"),
+            Some(Filesystem::Btrfs)
+        );
+        // Through the crate's own detection, which asks it once no family has claimed.
+        assert_eq!(
+            crate::detect::detect(forge.source()).expect("recognized"),
+            Filesystem::Btrfs
+        );
+
+        // A copy that does not verify, or that records another place as its own, claims
+        // nothing: it is held to more than the first location is.
+        let mut damaged = Forge::of_size(TWO_COPIES);
+        damaged.erase_superblock(0).break_superblock(1);
+        assert_eq!(
+            claim_through_copies(damaged.source(), &options).expect("not a failure"),
+            None
+        );
+        let mut carved = Forge::of_size(TWO_COPIES);
+        carved.copy_superblock(0, 1).erase_superblock(0);
+        assert_eq!(
+            claim_through_copies(carved.source(), &options).expect("not a failure"),
+            None
+        );
+        // And a device with no second copy has none to ask.
+        let mut small = Forge::new();
+        small.erase_superblock(0);
+        assert_eq!(
+            claim_through_copies(small.source(), &options).expect("not a failure"),
+            None
+        );
     }
 
     #[test]
