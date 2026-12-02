@@ -115,8 +115,13 @@ impl ChecksumType {
         field
     }
 
-    /// Whether `object`'s own checksum field is the one this algorithm writes for everything
-    /// past it: the digest, and the zeros behind it.
+    /// Whether `object`'s own checksum field begins with the digest this algorithm computes
+    /// over everything past it.
+    ///
+    /// The digest is what is held. The bytes of the field behind a digest shorter than it
+    /// are outside the question: [`seal`](Self::seal) writes zeros there, and the pinned
+    /// checker accepts a superblock and a tree block that carry something else there
+    /// (observed). [`padding_is_clear`] asks about them on their own.
     ///
     /// `object` is the bytes as they came off the device. A structure read and written back
     /// through a type that models part of it is not the bytes another tool checksummed.
@@ -131,7 +136,8 @@ impl ChecksumType {
             "a checksummed object is longer than the field holding its checksum: got {} bytes",
             object.len()
         );
-        object[..CSUM_FIELD_LEN] == self.field(&object[CHECKSUM_COVERED_FROM..])
+        let digest = self.digest_len();
+        object[..digest] == self.field(&object[CHECKSUM_COVERED_FROM..])[..digest]
     }
 
     /// Write `object`'s own checksum into the field it begins with, as [`field`](Self::field)
@@ -309,7 +315,7 @@ mod tests {
     }
 
     #[test]
-    fn something_in_the_padding_behind_a_digest_is_not_a_checksum_that_holds() {
+    fn a_checksum_holds_on_its_digest_whatever_is_behind_it_in_the_field() {
         // The field built from the recipe rather than by a seal, so the two are held to each
         // other as well.
         let mut object = [0u8; 4096];
@@ -324,9 +330,13 @@ mod tests {
         object[100] ^= 0xff;
         assert!(ChecksumType::Crc32c.holds(&object));
 
-        // Something in the padding behind a four-byte digest is a field written by a tool
-        // that did not agree about the algorithm.
+        // What sits in the field behind a four-byte digest is no part of the checksum: the
+        // digest still covers the object, which is all the pinned checker holds one to.
         object[7] = 1;
+        assert!(ChecksumType::Crc32c.holds(&object));
+        assert!(!padding_is_clear(&object, 4));
+        // The digest itself is still held, byte for byte.
+        object[3] ^= 1;
         assert!(!ChecksumType::Crc32c.holds(&object));
     }
 
