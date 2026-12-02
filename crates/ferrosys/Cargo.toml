@@ -94,9 +94,9 @@ zlib = ["dep:miniz_oxide"]
 # small, well-specified, and written here in safe Rust, which is what this crate does with
 # `crc32c` and the directory hashes for the same reasons.
 lzo = []
-# Zstandard. The dependency decodes only, and carries `unsafe` in a ring buffer of its own —
-# the one place the default build's dependency graph departs from this crate's own bar,
-# taken because the alternative for this format is a C library.
+# Zstandard. The dependency decodes only and is Rust throughout. It carries `unsafe` in a
+# ring buffer of its own, which is the one place the default build's dependency graph
+# departs from this crate's own bar.
 zstd = ["dep:ruzstd"]
 # LZVN, an encoding an APFS compressed file keeps its content in. The decoder is
 # `ferrosys-lzfse`'s, in safe Rust, derived from the one in Apple's lzfse project and under
@@ -145,8 +145,7 @@ ferrosys-lzfse = { workspace = true, optional = true }
 # The `*at` directory calls, `mknodat`, the ownership and mode calls, the timestamp
 # calls and the extended-attribute calls, behind the `dir` feature. Default features off
 # with only `std` and `fs` on, which on Linux is the direct-syscall backend: the tree it
-# brings is `bitflags` and `linux-raw-sys` type definitions, with no C library and no
-# build script probing one.
+# brings is `bitflags` and `linux-raw-sys` type definitions, and that is the whole of it.
 rustix = { workspace = true, optional = true }
 
 [dev-dependencies]

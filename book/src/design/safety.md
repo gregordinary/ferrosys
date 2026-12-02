@@ -6,8 +6,7 @@
 #![forbid(unsafe_code)]
 ```
 
-`forbid` — not `deny` — means the prohibition cannot be locally overridden.
-There is no `unsafe` block anywhere in the crate.
+`forbid` is the level no item can override, so every line of the crate is safe Rust.
 
 ## On-disk types serialize through explicit byte accessors
 

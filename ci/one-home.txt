@@ -121,7 +121,7 @@ rule|crates/ferrosys/src/time.rs|code|time::DosTimestamp::encode / ::decode|(yea
 
 # The one permission bit a DOS-derived format carries, which is a mode's write bits cleared.
 # Both families lose it on the way in and invent the rest back on the way out, and the two
-# directions now share a constant; a fourth spelling of the octal is a fourth thing to keep
+# directions share a constant; a fourth spelling of the octal is a fourth thing to keep
 # in step. Scope `code`, because a test asserting an extracted mode names the bits it expects
 # and reading them back through the constant the extraction used would be tautological.
 rule|crates/ferrosys/src/fidelity.rs|code|fidelity::WRITE_BITS|0o222

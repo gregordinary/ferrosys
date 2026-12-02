@@ -1576,7 +1576,7 @@ mod tests {
     fn the_canonical_key_is_the_key_the_model_itself_uses() {
         // `canonical_key` exists so a caller keying entries by path outside the model —
         // `LayeredSource` — decides "same path" the way the model does. They normalize
-        // through one function now, so what is left to disagree is the *join*, and this is
+        // through one function, so what is left to disagree is the *join*, and this is
         // what pins it: for every path the model accepts, the shared key is the one the
         // model derives for itself. The samples still range over each way a path can be
         // written, because a joining rule that dropped or doubled a separator would only

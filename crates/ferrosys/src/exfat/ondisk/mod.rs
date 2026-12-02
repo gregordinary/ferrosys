@@ -5,9 +5,8 @@
 //! 32-byte directory entry — is defined here as a Rust value with symmetric serialization: a
 //! `write_to` that produces its little-endian on-disk form and a `read_from` that recovers
 //! it. exFAT is little-endian on disk regardless of host byte order, so every field is read
-//! and written through an accessor naming its offset, its width, and its byte order rather
-//! than through any reinterpret-cast; there is no `unsafe`, no `transmute`, and no
-//! `#[repr(C)]` reliance.
+//! and written through an accessor naming its offset, its width, and its byte order. The
+//! layer is safe Rust, and a value's layout in memory is the compiler's to choose.
 //!
 //! The four checksums are here too, because each is a field of one of these structures
 //! computed over the bytes of another: the boot region's over its own first eleven sectors,

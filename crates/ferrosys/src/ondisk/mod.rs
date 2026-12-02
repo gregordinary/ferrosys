@@ -6,8 +6,8 @@
 //! serialization: a `to_bytes`/`write_to` that produces its little-endian on-disk
 //! form and a `read_from` that recovers it. ext4 is little-endian on disk
 //! regardless of host byte order, so serialization goes through the explicit
-//! accessors in this module rather than any reinterpret-cast; there is no
-//! `unsafe`, no `transmute`, and no `#[repr(C)]` reliance.
+//! accessors in this module. The layer is safe Rust, and a value's layout in
+//! memory is the compiler's to choose.
 //!
 //! This module is pure: it moves bytes to and from values and validates what it
 //! parses. It allocates no blocks and performs no I/O. Split 32/64-bit fields

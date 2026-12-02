@@ -136,9 +136,9 @@ named_flags! {
         FREE_SPACE_TREE_VALID("free-space-tree-valid") = 1 << 1,
         /// Files carry fs-verity Merkle trees.
         VERITY("verity") = 1 << 2,
-        /// Block groups live in a tree of their own rather than in the extent tree — a default
-        /// since the release before the one this crate is written against, so it is set on
-        /// essentially every filesystem a reader will now be pointed at.
+        /// Block groups live in a tree of their own, apart from the extent tree. The pinned
+        /// formatter sets it by default, so it is set on most filesystems a reader is
+        /// pointed at.
         BLOCK_GROUP_TREE("block-group-tree") = 1 << 3,
     }
 }

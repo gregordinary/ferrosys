@@ -371,7 +371,9 @@ def main(argv):
             continue
         label = MIRRORED[name]
         if not any(l.startswith(label) for l in labels):
-            problems.append(f"UNMIRRORED: {name!r} is claimed by a gate {label!r} this run never registered")
+            problems.append(
+                f"UNMIRRORED: {name!r} is claimed by a gate {label!r} this run never registered"
+            )
             continue
         lines = commands(step["run"])
         if len(lines) != 1:

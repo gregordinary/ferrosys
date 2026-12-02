@@ -213,8 +213,8 @@ jobs:
       # no files, and this family has no mtools -- so the second complete implementation
       # of the format, relan/exfat's libexfat, is what fills one. `ci/exfat-populate.c` is
       # the command line that library does not ship. It needs a C compiler and nothing
-      # else: no libfuse to build, and at run time no /dev/fuse, no fusermount, no loop
-      # device, no kernel, and no root.
+      # else, and what it builds works on the image file directly, as an ordinary
+      # unprivileged process.
       - name: Cache the pinned exFAT populator
         uses: actions/cache@v5
         with:

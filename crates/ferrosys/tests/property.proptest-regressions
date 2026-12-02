@@ -4,9 +4,8 @@
 #
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
-# The two seeds below are kept as extra starting points, not as reproductions:
-# a seed replays through the *current* strategy, and the `Spec` these shrank to
-# has since gained fields, so what they generate now is no longer the case they
-# were saved for. Both failures are closed; nothing here is load-bearing.
-cc fdcb1e5e752ac9efdeb2cbe65c47d1bd56ef9360587578bab9549a62f477bf00 # a historical failure; the Spec it shrank to no longer exists
-cc 202cae9080a4dc857c14a9f65e69b21972837e5476868c4e1fcb1c4b922e53a4 # a historical failure; the Spec it shrank to no longer exists
+# The two seeds below are extra starting points. A seed replays through the
+# strategy as it stands, so the case each one generates is whatever that
+# strategy draws from it, and no property depends on which case that is.
+cc fdcb1e5e752ac9efdeb2cbe65c47d1bd56ef9360587578bab9549a62f477bf00 # an extra starting point
+cc 202cae9080a4dc857c14a9f65e69b21972837e5476868c4e1fcb1c4b922e53a4 # an extra starting point

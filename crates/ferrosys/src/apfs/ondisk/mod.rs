@@ -3,13 +3,13 @@
 //!
 //! Every APFS structure this crate reads is defined here as a Rust value recovered through
 //! accessors naming each field's offset, width and byte order. APFS is little-endian on disk
-//! regardless of host byte order; there is no `unsafe`, no `transmute`, and no `#[repr(C)]`
-//! reliance. Offsets and meanings are those of Apple's *Apple File System Reference*
-//! (2020-06-22), cited by page, except where an image macOS wrote shows the reference to be
-//! wrong, which each such place says. The same layer serializes what the writer emits, and each
-//! layout and constant the writer emits is documented and observed: every field it fills is
-//! found at that offset, holding what the writer puts there, on the containers macOS writes,
-//! and the writer's own constants say what each was observed as.
+//! regardless of host byte order. The layer is safe Rust, and a value's layout in memory is
+//! the compiler's to choose. Offsets and meanings are those of Apple's *Apple File System
+//! Reference* (2020-06-22), cited by page, except where an image macOS wrote shows the
+//! reference to be wrong, which each such place says. The same layer serializes what the
+//! writer emits, and each layout and constant the writer emits is documented and observed:
+//! every field it fills is found at that offset, holding what the writer puts there, on the
+//! containers macOS writes, and the writer's own constants say what each was observed as.
 //!
 //! The layer has seven parts, and they stack:
 //!

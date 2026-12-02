@@ -13,10 +13,10 @@
 # `exfatprogs` already fills for these gates, and a second tool in a role is a second
 # opinion nothing reads. What this pin is for is the role nothing else fills.
 #
-# The build needs a C compiler and nothing else: no libfuse, and at run time no
-# `/dev/fuse`, no `fusermount3`, no loop device, no kernel, and no root. That is why the
-# library rather than the FUSE binary is what is pinned here — the mount adapter in the
-# same project would put a device and a setuid helper between a gate and a runner.
+# The build needs a C compiler and nothing else, and what it builds works on the image
+# file directly, as an ordinary unprivileged process. That is why the library is what is
+# pinned here: the mount adapter in the same project works through a device and a setuid
+# helper, which a gate on a runner has no use for.
 #
 # The build is idempotent, so CI caches the prefix and rebuilds only when the pin changes.
 #

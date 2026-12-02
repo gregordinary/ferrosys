@@ -5,8 +5,8 @@
 //! serialization: a `write_to` that produces its little-endian on-disk form and a `read_from`
 //! that recovers it. btrfs is little-endian on disk regardless of host byte order, so every
 //! field is read and written through an accessor naming its offset, its width, and its byte
-//! order rather than through any reinterpret-cast; there is no `unsafe`, no `transmute`, and
-//! no `#[repr(C)]` reliance.
+//! order. The layer is safe Rust, and a value's layout in memory is the compiler's to
+//! choose.
 //!
 //! The layer has six parts, and they stack:
 //!

@@ -5903,8 +5903,8 @@ impl<R: Read + Seek> Reader<R> {
     /// A block the mapping names more than once is read once. Nothing in the format stops a
     /// mapping pointing every one of its slots at a single block, and a directory of eight
     /// gibibytes' apparent length can do it from ten kilobytes of real content — so without
-    /// this the entries of one block are yielded a million times over. The scan path already
-    /// judged such a mapping once per block; the read path now reads it once per block.
+    /// this the entries of one block are yielded a million times over. A scan judges such a
+    /// mapping once per block, and a read reads it once per block.
     ///
     /// # Errors
     ///
@@ -7435,8 +7435,8 @@ mod tests {
         // which every tar reader takes for a directory and merges with the real entry of
         // that name.
         //
-        // An empty name is not a name. The sink one module away already said so; the reader
-        // now agrees, in both families.
+        // An empty name is not a name. The sink one module away says so, and the reader says
+        // so in both families.
         let time = Timestamp::from_secs(1_700_000_000);
         let src = TreeBuilder::new()
             .file(b"/f".to_vec(), b"x".to_vec(), Metadata::new(0o644, time))
@@ -9167,7 +9167,7 @@ mod tests {
         // The clamp forces every inode's four times, including the reserved structural
         // inodes the materializer builds rather than the model — resize (7), journal
         // (8), and orphan (12). Unset, those inodes take the format time; set, they take
-        // the clamp. (Teeth: before the fix they took the format time even when clamped.)
+        // the clamp. (Teeth: an inode the clamp does not reach takes the format time.)
         let format_time = Timestamp::from_secs(1_700_000_000);
         let clamp = Timestamp::from_secs(42);
         assert_ne!(
@@ -11055,13 +11055,11 @@ mod tests {
 
     #[test]
     fn a_window_takes_only_the_extent_leaves_it_falls_in() {
-        // `map_window` says only the mapping structures the window touches are read, and the
-        // extent side read the entire tree for every window: a fresh walk, a fresh `Vec`, and
-        // a fresh `HashSet` per call, with no `first`/`len` passed to the descent at all.
-        // The tar path streams through an 8 KiB window, so that was a whole tree walk per two
-        // blocks.
+        // `map_window` says only the mapping structures the window touches are read. The tar
+        // path streams through an 8 KiB window, so a descent that read the whole extent tree
+        // for each window would walk it once per two blocks.
         //
-        // The descent is now bounded by the window at both ends: an index entry whose
+        // The descent is bounded by the window at both ends: an index entry whose
         // subtree lies outside it is skipped without its child block being read, and a leaf
         // outside it is not collected. Only the second is observable on a tree small enough
         // for this harness to build — a multi-level tree needs a file the allocator will not

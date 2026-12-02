@@ -13,9 +13,9 @@
  * set is laid out, what its checksums and name hashes are, whether a stream declares
  * `NoFatChain` — belongs to libexfat, exactly as mtools makes them for a FAT image.
  *
- * What that buys over mounting the volume: no `/dev/fuse`, no `fusermount3`, no loop
- * device, no kernel, and no root. The program runs wherever a C compiler does, which is
- * every runner this project has, and needs nothing added to a container.
+ * The program works on the image file directly, as an ordinary unprivileged process. It
+ * runs wherever a C compiler does, which is every runner this project has, with what a
+ * container already holds.
  *
  * Licensing: the binary this builds links `libexfat`, which is GPL-2.0-or-later, so the
  * binary is under those terms. It is built locally by `ci/build-exfat-populate.sh`, used

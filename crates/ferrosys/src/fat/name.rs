@@ -940,10 +940,12 @@ mod tests {
     fn a_character_outside_the_basic_plane_survives_as_its_surrogate_pair() {
         // Two code units for one character, which is what the entries store — so a name is
         // capped in units rather than in characters.
-        let placed = DirNames::new().place("🦀.rs".as_bytes()).expect("place");
+        let placed = DirNames::new()
+            .place("\u{1F980}.rs".as_bytes())
+            .expect("place");
         let units = placed.long.expect("a long name");
         assert_eq!(units.len(), 5, "one surrogate pair, a dot, and two letters");
-        assert_eq!(String::from_utf16(&units).expect("utf16"), "🦀.rs");
+        assert_eq!(String::from_utf16(&units).expect("utf16"), "\u{1F980}.rs");
         assert_eq!(&placed.short, b"_~1     RS ");
     }
 
