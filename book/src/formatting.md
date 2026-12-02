@@ -797,7 +797,7 @@ short name. What a driver shows is therefore what was asked for.
 The short name beside a long one is the name itself where only the case of its letters was
 lost reaching it. A name that loses anything else takes a numeric tail, as `mcopy` gives it:
 `document (1).pdf` is `DOCUME~1.PDF`. The tail is the first one no entry of the directory is
-named, so `document.pdf` beside it keeps `DOCUMENT.PDF`, and each of the two answers to its
+named. So `document.pdf` beside it keeps `DOCUMENT.PDF`, and each of the two answers to its
 own name alone.
 
 The two case bits Windows NT put in byte 12 of a directory entry are left zero. The
@@ -1046,7 +1046,7 @@ in the `ExtractReport` rather than in silence, as `skipped`, `ownership_dropped`
 `dropped_xattrs`.
 
 A file's set-user-ID and set-group-ID bits are written by the superuser where its recorded
-owner was set, and by no other extraction, with `skip_privileged` or without it. The report's
+owner was set. No other extraction writes them, with `skip_privileged` or without it. The report's
 `fidelity` records each drop as `Property::SpecialBits`.
 
 Some parts of a tree have no place on the destination whatever privilege the process has:

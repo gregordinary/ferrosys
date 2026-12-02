@@ -176,12 +176,12 @@ the tool refuses.
 ### A failing run leaves the destination alone
 
 The source is parsed, the geometry planned, and the inode model built and checked *before*
-the destination is opened, and every source file the run will read is opened once. Whatever
-those steps refuse is refused with the image already at that path untouched. A failure met
-later, while the image is being written, leaves a partial image at the path: a source file
-that changes under the run, or a destination that fills. `--atomic` writes beside the
-destination and renames over it at the end, so the image already there stays whole through
-that as well.
+the destination is opened. Every source file the run will read is opened once by then as
+well. Whatever those steps refuse is refused with the image already at that path untouched.
+A failure met later, while the image is being written, leaves a partial image at the path.
+A source file that changes under the run is one such failure, and a destination that fills
+is another. `--atomic` writes beside the destination and renames over it at the end, so the
+image already there stays whole through that as well.
 
 `--dry-run` goes one step further. It reports the geometry the command would realize,
 without opening the destination at all.
@@ -361,8 +361,8 @@ signed on one architecture and unsigned on another. A directory hashed one way i
 readable by a kernel hashing the other.
 
 An image records which it is, and `inspect` prints it. An image recording neither is shown
-as `unrecorded`. Its names were hashed the way the machine that wrote them read a byte, so
-every read here takes such a directory entry by entry and finds each name it holds.
+as `unrecorded`. Its names were hashed the way the machine that wrote them read a byte. So
+every read here takes such a directory entry by entry, and finds each name it holds.
 
 #### `--label`
 
@@ -403,21 +403,19 @@ reservation is reproducible to the block.
 #### An extended attribute outside ext's namespaces
 
 An ext filesystem holds every property a source states, with one exception. It stores an
-extended attribute's namespace as an index and the rest of the name as text, and the
-namespaces with an index are `user.`, `trusted.`, `security.` and `system.`. A tree walked
-off a Linux host carries only those. A tar archive made on another system can carry others,
-and a build holding one stops and names the entry and the attribute:
+extended attribute's namespace as an index and the rest of the name as text. The namespaces
+with an index are `user.`, `trusted.`, `security.` and `system.`. A tree walked off a Linux
+host carries only those. A tar archive made on another system can carry others. A build
+from `from-a-mac.tar` holding one stops, and names the entry and the attribute:
 
-```console
-$ ferrosys format --size 64M --uuid "$(uuidgen)" --time 1700000000 \
-      --from-tar from-a-mac.tar fs.img
+```text
 ferrosys: entry /notes.txt carries the extended attribute com.apple.quarantine, which is
 outside the namespaces ext stores (user., trusted., security., system.)
 ```
 
 Use `--accept-loss extended-attributes` to build anyway. The build then drops each such
-attribute, keeps every other attribute of the entry, and counts the entries that lost one in
-the summary, in the same table a FAT build prints:
+attribute and keeps every other attribute of the entry. It counts the entries that lost one
+in the summary, in the same table a FAT build prints:
 
 ```console
 DIRECTION  PROPERTY             ENTRIES
@@ -471,12 +469,14 @@ sets for one. That is a shape every mainstream driver reads and no specification
 Asking for it is therefore explicit, and the command line does not ask.
 
 `--label` goes through this family's own rules: eleven ASCII characters, upper-cased. The
-field holds bytes of an OEM code page the volume does not record, so a label is held to the
+field holds bytes of an OEM code page the volume does not record. So a label is held to the
 characters every code page spells alike. A label the field cannot hold is refused rather than
-truncated, as on the ext side. So is `--time`. A FAT directory entry represents 1980-01-01 through 2107-12-31 at a
-two-second granularity. An instant outside that is refused rather than written as a
-plausible-looking one inside it. `--label ""` writes a volume with no label, and a label
+truncated, as on the ext side. `--label ""` writes a volume with no label, and a label
 beginning with a space is refused, as `mkfs.fat` refuses one.
+
+So is a `--time` the format cannot hold. A FAT directory entry represents 1980-01-01 through
+2107-12-31 at a two-second granularity. An instant outside that is refused rather than
+written as a plausible-looking one inside it.
 
 #### What a FAT volume cannot carry, and why the build stops
 
@@ -1350,8 +1350,8 @@ Skipped:                /dev/null
 ```
 
 A tree written without its owners is owned by the process that wrote it. A set-user-ID or
-set-group-ID bit there would make a program run as that process. An image may also record
-the extracting user as an owner, which any process may set, and the bits there do the same.
+set-group-ID bit there would make a program run as that process. An image can also record
+the extracting user as an owner, which any process can set, and the bits there do the same.
 So a file is written with those two bits by the superuser alone, and only where its recorded
 owner was set. A directory keeps its set-group-ID, which runs nothing.
 
@@ -1437,19 +1437,22 @@ ferrosys: reading odd.img leniently: ext image refused: unsupported incompatible
 ferrosys: what it holds is interpreted best-effort; --strict refuses instead
 ```
 
-A filesystem meets most of what it holds as it is walked rather than where it is opened: a
-FAT or exFAT volume's names and times, a btrfs's trees past its superblocks. So the strict
-read is held to everything the mode will read but a file's content before anything is
-written: every entry's metadata, a link's target and a file's length for a tree, the path
-for one file. A deviation met there takes the fallback while nothing has been written, and
-the mode is carried out leniently from the start, so an archive on the standard output
-holds one reading of the image. A deviation inside a file's content is met where the
-content is read, and stops the run.
+Most of what a filesystem holds is met as it is walked rather than where it is opened. That
+is a FAT or exFAT volume's names and times, and a btrfs's trees past its superblocks. So
+the strict read is first held to what the mode will read, but for a file's content, and
+nothing is written meanwhile. For a tree that is every entry's metadata, a link's target and
+a file's length. For one file it is the path.
 
-A FAT volume records no code page, so a short name with a byte above ASCII is one a strict
-read refuses and a lenient one reads as the bytes it is. `--charset PAGE` names the page the
-volume was written in, `cp437`, `cp850`, `cp852`, `cp865` or `cp866`, and a strict read reads
-the name in it.
+A deviation met there takes the fallback before anything is written. The mode is then
+carried out leniently from the start, so an archive on the standard output holds one
+reading of the image.
+
+A deviation inside a file's content is met where the content is read, and stops the run.
+
+A FAT volume records no code page. A short name with a byte above ASCII is therefore refused by
+a strict read. A lenient one reads it as the bytes it is. `--charset PAGE` names the page
+the volume was written in: `cp437`, `cp850`, `cp852`, `cp865` or `cp866`. A strict read then
+reads the name in that page.
 
 A run that says nothing read an image it could hold to its format entirely.
 
@@ -1514,8 +1517,8 @@ lrwxrwxrwx   1      0      0         17 2023-11-14T22:13:20Z /etc/mtab -> /proc/
 number, its extended attributes, and any POSIX ACL decoded into readable entries. The inode
 number is what tells one file with two names from two files with the same contents.
 
-The listing is written as the walk reaches each name, in text and in JSON alike, so listing
-a tree costs its walk rather than the listing's own length.
+The listing is written as the walk reaches each name, in text and in JSON alike. So listing
+a tree costs its walk, and not the length of the listing.
 
 A field the family has no notion of is **absent** rather than null or zero. A FAT entry
 carries no `inode` and no `links`, because the format has neither inode numbers nor a
@@ -1632,14 +1635,16 @@ would be the worse outcome, because a pipeline would carry it forward and never 
 the cap that stopped a read was the default rather than one you named, the command says so
 on the standard error. It also says what raises it.
 
-Many files can each declare a length within that cap and store none of it, so an extraction
-is held to a second bound: what its files declare between them, a file with more than one
-name counted once. The default is the same sixteen times the filesystem's length, and
-`--max-total-bytes N` names another. The lengths are summed before anything is written, so
-an extraction past the bound writes nothing, and the message names the bound and the flag:
+Many files can each declare a length within that cap and store none of it. So an
+extraction is held to a second bound, on what its files declare between them. A file with
+more than one name is counted once. The default is the same sixteen times the filesystem's
+length, and `--max-total-bytes N` names another.
 
-```console
-$ ferrosys extract bomb.img --to-tar - > out.tar
+The lengths are summed before anything is written, so an extraction past the bound writes
+nothing. The message names the bound and the flag. Here is `extract bomb.img --to-tar -` on
+a 4 MiB image of a thousand such files:
+
+```text
 ferrosys: the files of this tree declare 2098176000 bytes between them, past the 67108864 bytes an extraction writes
 hint: no --max-total-bytes was given, so the budget is sixteen times the length of the filesystem being read; a tree whose files are sparse or compressed may declare more, and naming a larger --max-total-bytes extracts it
 ```
@@ -1685,25 +1690,24 @@ wrong word for it.
 Every family is asked, and an image one family claims is that family's. An image two
 families claim is answered `ambiguous`, and exits 8 as an unrecognized one does. A
 filesystem made over another can leave the first one's structures where the second writes
-nothing, an ext superblock in the space a btrfs leaves unused, and the image alone does not
-say which of the two it holds. `--json` lists every claim under `claims`, and `-t FAMILY`
-asks whether one family claims the image, and as which variant:
+nothing. An ext superblock in the space a btrfs leaves unused is one. The image alone does not say
+which of the two it holds. Here is `detect reused.img` on one:
 
-```console
-$ ferrosys detect reused.img
+```text
 ambiguous
 ferrosys: reused.img: ext4 and btrfs each claim this image
 hint: -t FAMILY reads the image as the family named, one of ext, fat, exfat, btrfs and apfs
-$ ferrosys detect -t btrfs reused.img
-btrfs
 ```
+
+`--json` lists every claim under `claims`. `-t FAMILY` asks whether one family claims the
+image, and as which variant: `detect -t btrfs reused.img` answers `btrfs`.
 
 `inspect`, `extract` and `identity` refuse such an image the same way, and each takes the
 same `-t` to read it as the family named.
 
 A FAT volume is never claimed by its boot signature. `0xAA55` at the end of sector 0 appears
-on every bootable sector ever written, and that includes the master boot record of a disk
-whose *partition* holds an ext4 filesystem. A FAT volume is claimed only when the whole
+on every bootable sector ever written. That includes the master boot record of a disk whose
+*partition* holds an ext4 filesystem. A FAT volume is claimed only when the whole
 parameter block is internally consistent. That is what keeps a healthy filesystem of
 another family from being claimed as this one as well.
 
@@ -1722,8 +1726,8 @@ Changes what an existing ext filesystem is known by: its UUID, its volume label,
 its metadata checksums derive from. It is the one command that writes to an image it did
 not create, and the only one whose destination already holds something worth keeping.
 
-An image another family claims as well is refused before anything is written: its
-structures may be the filesystem the image holds, and a rewrite would write ext's fields
+An image another family claims as well is refused before anything is written. Its
+structures could be the filesystem the image holds, and a rewrite would write ext's fields
 over them. `-t ext` names ext as the filesystem to rewrite.
 
 Every superblock copy is rewritten, the primary and each group's backup alike. So is the
