@@ -734,6 +734,57 @@ where
     })
 }
 
+/// What [`survey`] found a tree to hold.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[non_exhaustive]
+pub struct Survey {
+    /// The names in the tree, its root among them.
+    pub entries: u64,
+    /// The bytes its regular files declare between them, a file with more than one name
+    /// counted once: what an extraction of the tree writes as file content.
+    pub file_bytes: u64,
+}
+
+/// Ask of every entry in `tree` what an extraction asks of it before reading a file's bytes,
+/// and write nothing.
+///
+/// Each entry's attributes are read, a link's target, a node's flags, and a regular file's
+/// length is held to the reader's cap. A read that refuses the tree for a deviation in what
+/// it walks or in an entry's metadata therefore refuses here, before an extraction has
+/// written a byte it cannot take back: a caller who would rather read such a tree leniently
+/// learns so while that is still a choice. What only a file's content holds is met when the
+/// content is read.
+///
+/// # Errors
+///
+/// A [`TreeError`], as the walk and each question return it.
+pub fn survey<T: FsTree>(tree: &mut T, synthesis: &Synthesis) -> Result<Survey, TreeError> {
+    let mut seen = std::collections::HashSet::new();
+    let mut found = Survey::default();
+    walk_contents(tree, |tree, entry| -> Result<(), TreeError> {
+        found.entries += 1;
+        tree.stat(&entry.node, synthesis)?;
+        // A second name for a node is written as a link to the first, which states the node
+        // once.
+        if entry.shared.is_some_and(|id| !seen.insert(id)) {
+            return Ok(());
+        }
+        tree.bsd_flags(&entry.node)?;
+        match entry.kind {
+            NodeKind::Symlink => {
+                tree.link_target(&entry.node)?;
+            }
+            NodeKind::File { size } => {
+                tree.check_file_size(&entry.path, size)?;
+                found.file_bytes = found.file_bytes.saturating_add(size);
+            }
+            _ => {}
+        }
+        Ok(())
+    })?;
+    Ok(found)
+}
+
 /// A compressed file's content as a Darwin filesystem stores it, but for the bytes of its
 /// resource fork: what [`FsTree::compressed_form`] answers.
 #[derive(Clone, PartialEq, Eq, Debug)]

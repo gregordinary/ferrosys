@@ -396,7 +396,8 @@ pub use fidelity::{AcceptedLoss, Direction, FidelityRecord, FidelityReport, Prop
 // one behavioural trait the families share.
 mod tree;
 pub use tree::{
-    Attributes, Bound, Child, CompressedForm, FsTree, NodeKind, TreeEntry, TreeError, Usage,
+    Attributes, Bound, Child, CompressedForm, FsTree, NodeKind, Survey, TreeEntry, TreeError,
+    Usage, survey,
 };
 
 // A tree this crate reads, handed back to the write side as a source.
