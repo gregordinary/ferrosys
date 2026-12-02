@@ -369,8 +369,8 @@ impl DirectorySink {
     /// [`HostError::NameTooLong`], [`HostError::UnsupportedAttribute`] and
     /// [`HostError::FlagsNotHeld`] if the tree holds a name, an attribute or BSD flags the
     /// destination will not hold and [`skip_unsupported`](Self::skip_unsupported) was not set;
-    /// and [`HostError::Acl`] if a
-    /// stored POSIX ACL does not decode.
+    /// and [`HostError::Acl`] if the destination refuses a stored POSIX ACL that does not
+    /// decode.
     pub fn write_tree<T: FsTree>(self, tree: &mut T) -> Result<ExtractReport, HostError> {
         let mut state = Extraction {
             sink: &self,
@@ -1252,7 +1252,7 @@ impl Extraction<'_> {
                 &xattr.value,
                 rustix::fs::XattrFlags::empty(),
             );
-            self.took_xattr(result, path, &xattr.name, Holder::Other)?;
+            self.took_xattr(result, path, xattr, Holder::Other)?;
         }
         Ok(())
     }
@@ -1272,7 +1272,7 @@ impl Extraction<'_> {
                 &xattr.value,
                 rustix::fs::XattrFlags::empty(),
             );
-            self.took_xattr(result, path, &xattr.name, holder)?;
+            self.took_xattr(result, path, xattr, holder)?;
         }
         Ok(())
     }
@@ -1300,13 +1300,28 @@ impl Extraction<'_> {
     /// `ERANGE`, the answers to a value larger than the kernel takes for one attribute, than
     /// the room the destination keeps for a node's attributes, or than a limit of its own:
     /// no privilege changes any of them.
+    ///
+    /// A POSIX ACL the host refuses is first asked whether it is one. A value that does not
+    /// decode is the image's, whatever errno the host answered it with (`EINVAL` for a list
+    /// that breaks a rule, `EOPNOTSUPP` for a version it does not know; observed, Linux 7.2
+    /// on ext4), and is [`HostError::Acl`].
     fn took_xattr(
         &mut self,
         result: rustix::io::Result<()>,
         path: &[u8],
-        name: &[u8],
+        xattr: &Xattr,
         holder: Holder,
     ) -> Result<(), HostError> {
+        let name = &xattr.name[..];
+        if result.is_err()
+            && is_acl(name)
+            && let Err(source) = crate::acl::Acl::decode(&xattr.value)
+        {
+            return Err(HostError::Acl {
+                path: under_root(&self.sink.root_path, path),
+                source,
+            });
+        }
         let why = match result {
             Ok(()) => return Ok(()),
             Err(e) if forbidden(e) => {
@@ -1632,6 +1647,65 @@ mod tests {
         }
     }
 
+    /// An attribute of `name` holding nothing.
+    fn named(name: &[u8]) -> Xattr {
+        Xattr {
+            name: name.to_vec(),
+            value: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn an_acl_the_host_refuses_that_is_no_acl_is_the_images_fault_by_name() {
+        use crate::acl::{Acl, AclError};
+        use rustix::io::Errno;
+        let host = tempfile::tempdir().expect("temp dir");
+        let sink = DirectorySink::new(host.path()).expect("an empty destination");
+        // A list of an owner and nothing else, and one of a version no host knows: what the
+        // kernel answers `EINVAL` and `EOPNOTSUPP` to.
+        let lone_owner = [&[2u8, 0, 0, 0][..], &[1, 0, 7, 0, 0xFF, 0xFF, 0xFF, 0xFF]].concat();
+        let unknown_version = vec![3u8, 0, 0, 0];
+        for (value, errno) in [
+            (lone_owner, Errno::INVAL),
+            (unknown_version, Errno::OPNOTSUPP),
+        ] {
+            assert!(Acl::decode(&value).is_err(), "the fixture is no list");
+            for name in [Acl::ACCESS_NAME, Acl::DEFAULT_NAME] {
+                let xattr = Xattr {
+                    name: name.to_vec(),
+                    value: value.clone(),
+                };
+                let mut run = extraction(&sink);
+                let refused = run.took_xattr(Err(errno), b"/f", &xattr, Holder::Directory);
+                assert!(
+                    matches!(
+                        &refused,
+                        Err(HostError::Acl { path, source })
+                            if *path == host.path().join("f")
+                                && !matches!(source, AclError::UndefinedId { .. })
+                    ),
+                    "{refused:?}"
+                );
+                // The same bytes under another name are an attribute like any other.
+                let other = Xattr {
+                    name: b"user.acl".to_vec(),
+                    value: value.clone(),
+                };
+                let refused = run.took_xattr(Err(Errno::INVAL), b"/f", &other, Holder::Directory);
+                assert!(matches!(refused, Err(HostError::Io { .. })), "{refused:?}");
+            }
+        }
+        // A list that decodes and the host still refuses is the host's answer.
+        let mut run = extraction(&sink);
+        let refused = run.took_xattr(
+            Err(Errno::INVAL),
+            b"/f",
+            &named(Acl::ACCESS_NAME),
+            Holder::File,
+        );
+        assert!(matches!(refused, Err(HostError::Io { .. })), "{refused:?}");
+    }
+
     #[test]
     fn a_file_keeps_its_set_id_bits_where_the_superuser_applied_its_owner_and_nowhere_else() {
         use crate::Timestamp;
@@ -1916,7 +1990,7 @@ mod tests {
             let mut run = extraction(&sink);
             assert!(
                 matches!(
-                    run.took_xattr(Err(errno), b"/f", b"user.big", Holder::File),
+                    run.took_xattr(Err(errno), b"/f", &named(b"user.big"), Holder::File),
                     Err(HostError::UnsupportedAttribute { .. })
                 ),
                 "{errno:?} is refused by name"
@@ -1925,7 +1999,7 @@ mod tests {
                 .expect("an empty destination")
                 .skip_unsupported();
             let mut run = extraction(&sink);
-            run.took_xattr(Err(errno), b"/f", b"user.big", Holder::File)
+            run.took_xattr(Err(errno), b"/f", &named(b"user.big"), Holder::File)
                 .expect("left out on request");
             assert_eq!(run.report.dropped_xattrs, vec![b"user.big".to_vec()]);
         }
@@ -1935,7 +2009,7 @@ mod tests {
             .skip_unsupported();
         let mut run = extraction(&sink);
         assert!(matches!(
-            run.took_xattr(Err(Errno::IO), b"/f", b"user.big", Holder::File),
+            run.took_xattr(Err(Errno::IO), b"/f", &named(b"user.big"), Holder::File),
             Err(HostError::Io { .. })
         ));
     }
@@ -2015,7 +2089,7 @@ mod tests {
         ] {
             for errno in [Errno::PERM, Errno::ACCESS] {
                 let mut run = extraction(&sink);
-                let refused = run.took_xattr(Err(errno), b"/f", name, holder);
+                let refused = run.took_xattr(Err(errno), b"/f", &named(name), holder);
                 let what = String::from_utf8_lossy(name);
                 if by_kind {
                     assert!(

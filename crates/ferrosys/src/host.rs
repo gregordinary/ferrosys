@@ -129,7 +129,8 @@ pub enum HostError {
         /// The offending path on the host.
         path: PathBuf,
     },
-    /// A `system.posix_acl_*` attribute on the host holds bytes that are not a POSIX ACL.
+    /// A `system.posix_acl_*` attribute on the host holds bytes that are not a POSIX ACL, or
+    /// an extraction's destination refused one an image holds that is not.
     ///
     /// Read inside a user namespace, a list naming a user or group the namespace does not
     /// map arrives carrying the reserved undefined id, and is this error with
