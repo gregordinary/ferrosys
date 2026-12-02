@@ -1388,6 +1388,9 @@ fn offline_resize_matrix() {
     // the full grow target, re-checking after each.
     let start = format(populated(), 64 * MIB, options()).expect("format");
     let start_file = write_image(&start);
+    let block_size = header_field(start_file.path(), "Block size");
+    let before = header_field(start_file.path(), "Block count");
+    let per_group = header_field(start_file.path(), "Blocks per group");
 
     // MiB targets hitting: within/across a group boundary, a partial final group,
     // sparse_super backup groups, the flex_bg boundary, and the full 32 GiB target.
@@ -1405,6 +1408,18 @@ fn offline_resize_matrix() {
             out.status.success(),
             "resize2fs to {target_mib} MiB failed:\n{}",
             String::from_utf8_lossy(&out.stderr)
+        );
+        // The growth itself, read from the grown image. Everything below is asserted of a
+        // filesystem that grew, and a resize that left it at its size would pass all of it.
+        // The pinned `resize2fs` leaves off a final group too short to hold its own
+        // structures (observed at 129 MiB, which ends one mebibyte into a group), so the
+        // grown count is the target or the last whole group under it.
+        let grown = header_field(work.path(), "Block count");
+        let target = size / block_size;
+        assert!(
+            grown > before && grown <= target && target - grown < per_group,
+            "resize2fs left {grown} blocks where it was given {target_mib} MiB, {target} \
+             blocks, to grow a filesystem of {before} into"
         );
         // The reserved GDT must absorb the growth; a meta_bg conversion is the
         // corruption path this project prevents. Read the grown image's feature set
@@ -3135,6 +3150,13 @@ fn every_block_size_survives_an_offline_grow() {
                 out.status.success(),
                 "resize2fs to {target_mib} MiB at {bs}-byte blocks failed:\n{}",
                 String::from_utf8_lossy(&out.stderr)
+            );
+            // The growth itself, for the reason the matrix above reads it.
+            assert_eq!(
+                header_field(work.path(), "Block count"),
+                target_mib * MIB / u64::from(bs),
+                "resize2fs did not grow the filesystem to the {target_mib} MiB it was given \
+                 at {bs}-byte blocks"
             );
             assert!(
                 !image_has_meta_bg(work.path()),

@@ -18,8 +18,15 @@ fuzz_target!(|data: &[u8]| {
         let _ = reader.info_sector();
         let _ = reader.volume_label();
         if let Ok(entries) = reader.walk() {
+            let mut window = [0u8; 512];
             for e in &entries {
                 let _ = reader.read_data(&e.node);
+                // A window at an offset, which is how a sink streams a file: the read that
+                // skips to the cluster holding the offset and resumes where the last one
+                // stopped.
+                for at in [0u64, 1, 511, 4096, 1 << 20, u64::MAX - 1] {
+                    let _ = reader.read_into(&e.node, at, &mut window);
+                }
                 // The chain walker directly, so a crafted table is followed by the code that
                 // bounds it rather than only by the code that reads through it.
                 if let Storage::Chain(start) = e.node.storage {

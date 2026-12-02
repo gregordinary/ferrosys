@@ -19,8 +19,14 @@ fuzz_target!(|data: &[u8]| {
     if let Ok(mut reader) = Reader::open(Cursor::new(data)) {
         let _ = reader.volume_label();
         if let Ok(entries) = reader.walk() {
+            let mut window = [0u8; 512];
             for e in &entries {
                 let _ = reader.read_data(&e.node);
+                // A window at an offset, which is how a sink streams a file: past the
+                // length a stream calls valid, and past the length it declares.
+                for at in [0u64, 1, 511, 4096, 1 << 20, u64::MAX - 1] {
+                    let _ = reader.read_into(&e.node, at, &mut window);
+                }
             }
             // Resolution goes through the volume's own case folding, which is a table an
             // image supplied — so a lookup drives the decoder as well as the walk.

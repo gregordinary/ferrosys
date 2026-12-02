@@ -608,6 +608,89 @@ fn an_image_built_from_an_archive_checks_clean() {
     e2fsck_clean(&image);
 }
 
+// The three options that decide how a hash-indexed directory orders its names. Each is a
+// word in the superblock that the writer builds an index under and every reader then
+// descends by, so each is followed from the command line to the superblock, through this
+// tool's own lookup, and to the foreign checker, which recomputes every hash in the index.
+#[test]
+fn every_directory_hash_option_reaches_the_superblock_and_the_index_built_under_it() {
+    const SEED: &str = "000102030405060708090a0b0c0d0e0f";
+    let dir = scratch();
+    let archive = write_archive(&dir);
+    let archive = archive.to_str().expect("a text path");
+    for (hash, signedness) in [
+        ("half_md4", "unsigned"),
+        ("half_md4", "signed"),
+        ("tea", "unsigned"),
+        ("tea", "signed"),
+        ("legacy", "unsigned"),
+        ("legacy", "signed"),
+    ] {
+        let image = at(&dir, &format!("{hash}-{signedness}.img"));
+        let path = image.to_str().expect("a text path");
+        ok(&[
+            "format",
+            "--from-tar",
+            archive,
+            "--size",
+            "128M",
+            "--uuid",
+            UUID,
+            "--time",
+            TIME,
+            "--hash",
+            hash,
+            "--hash-signedness",
+            signedness,
+            "--hash-seed",
+            SEED,
+            path,
+        ]);
+
+        let report = String::from_utf8(ok(&["inspect", path])).expect("text");
+        let field = |name: &str| {
+            report
+                .lines()
+                .find_map(|line| line.strip_prefix(name))
+                .unwrap_or_else(|| panic!("no `{name}` line in:\n{report}"))
+                .trim()
+                .to_string()
+        };
+        assert_eq!(field("Default directory hash:"), hash);
+        assert_eq!(field("Directory hash signedness:"), signedness);
+        assert_eq!(
+            field("Directory Hash Seed:"),
+            "00010203-0405-0607-0809-0a0b0c0d0e0f"
+        );
+
+        // A name in the indexed directory, found through the index this option built.
+        for name in ["/many/file-00000", "/many/file-00617", "/many/file-01199"] {
+            ok(&["extract", path, "--stat", name]);
+        }
+
+        if available("e2fsck") {
+            e2fsck_clean(&image);
+        }
+    }
+
+    // And with none of the three named: the default algorithm, and the UUID as the seed.
+    let image = at(&dir, "default.img");
+    let out = format(&image, "128M", Some(Path::new(archive)));
+    assert_eq!(code(&out), OK, "{}", String::from_utf8_lossy(&out.stderr));
+    let report =
+        String::from_utf8(ok(&["inspect", image.to_str().expect("a text path")])).expect("text");
+    assert!(
+        report.contains("Default directory hash:") && report.contains("half_md4"),
+        "{report}"
+    );
+    assert!(
+        report
+            .lines()
+            .any(|line| line.starts_with("Directory Hash Seed:") && line.trim().ends_with(UUID)),
+        "the seed defaults to the UUID's bytes:\n{report}"
+    );
+}
+
 /// Assert `e2fsck -fn` finds nothing to fault, reporting both streams labeled.
 ///
 /// The verdict is what the checker said as well as how it exited: under `-n` it passes over
