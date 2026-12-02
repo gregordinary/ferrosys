@@ -318,13 +318,13 @@ impl ChunkGeometry {
     ///
     /// # Panics
     ///
-    /// Where `block_size` is too small to hold a chunk-info block's header, which no block size
-    /// the format defines is.
+    /// Where `block_size` is too small to hold a chunk-info block of one entry, its header and
+    /// the entry: fewer than 72 bytes, which no block size the format defines is.
     #[must_use]
     pub fn of(block_count: u64, block_size: u32) -> Self {
         let bs = u64::from(block_size);
         assert!(
-            bs > ChunkList::ENTRIES_AT as u64,
+            bs >= (ChunkList::ENTRIES_AT + ChunkInfo::SIZE) as u64,
             "a {bs}-byte block holds no chunk-info block"
         );
         let blocks_per_chunk = bs * 8;
@@ -1597,6 +1597,21 @@ mod tests {
             assert_eq!(p, m, "{label}: line {i} differs");
         }
         assert_eq!(planned.len(), measured.len(), "{label}: listing length");
+    }
+
+    #[test]
+    fn the_smallest_block_a_chunk_geometry_takes_holds_one_chunk_info_entry() {
+        let smallest = (ChunkList::ENTRIES_AT + ChunkInfo::SIZE) as u32;
+        let geometry = ChunkGeometry::of(1 << 20, smallest);
+        assert_eq!(geometry.chunks_per_cib, 1);
+        // Every size below it is refused by name, the sizes holding a header and no entry among
+        // them.
+        for block_size in [1, ChunkList::ENTRIES_AT as u32 + 1, smallest - 1] {
+            let refused = std::panic::catch_unwind(|| ChunkGeometry::of(1 << 20, block_size));
+            let message = refused.expect_err("refused");
+            let message = message.downcast_ref::<String>().expect("a message");
+            assert!(message.ends_with("holds no chunk-info block"), "{message}");
+        }
     }
 
     #[test]
