@@ -215,6 +215,19 @@ pub enum GeometryError {
         /// The most an extent's physical block number addresses.
         limit: u64,
     },
+    /// A [`GrowReservation::UpTo`] target is more blocks than a filesystem without `64bit`
+    /// numbers, so no growth of this filesystem reaches it.
+    #[error(
+        "grow target of {target} blocks is past the {limit} a filesystem without the 64bit \
+         feature holds"
+    )]
+    #[non_exhaustive]
+    GrowTargetNeeds64Bit {
+        /// The target, in blocks.
+        target: u64,
+        /// The most blocks a filesystem without `64bit` holds.
+        limit: u64,
+    },
     /// The final group is too small to hold the metadata its position requires (a
     /// backup copy, or the flex block group's packed tables).
     #[error("final group of {blocks} blocks cannot hold its {overhead} metadata blocks")]
@@ -802,6 +815,8 @@ impl PlanRequest {
 ///   run no longer fits a block group.
 /// - [`GeometryError::InodesTooDense`] if an [`InodeCount`] override needs more inodes in
 ///   a group than its one-block bitmap indexes.
+/// - [`GeometryError::GrowTargetNeeds64Bit`] if a [`GrowReservation::UpTo`] target is past
+///   the blocks a filesystem without `64bit` numbers.
 /// - [`GeometryError::GroupTooSmall`] if a group of the block-mapped family cannot hold
 ///   its own bitmaps and inode table.
 /// - [`GeometryError::FinalGroupTooSmall`] if the last group cannot hold its
@@ -837,6 +852,16 @@ pub fn plan_layout(request: &PlanRequest) -> Result<Layout, GeometryError> {
             blocks: total_blocks,
             limit: MAX_32BIT_BLOCKS,
         });
+    }
+    // The same bound on where it may grow to, asked once the size itself is within it.
+    if let GrowReservation::UpTo(bytes) = reservation {
+        let target = bytes / u64::from(block_size);
+        if !feature.is_64bit() && target > MAX_32BIT_BLOCKS {
+            return Err(GeometryError::GrowTargetNeeds64Bit {
+                target,
+                limit: MAX_32BIT_BLOCKS,
+            });
+        }
     }
     if total_blocks > MAX_EXTENT_BLOCKS {
         return Err(GeometryError::BlockCountTooLarge {
@@ -2300,6 +2325,27 @@ mod tests {
     #[test]
     fn the_default_reservation_is_max() {
         assert_eq!(GrowReservation::default(), GrowReservation::Max);
+    }
+
+    #[test]
+    fn a_grow_target_past_thirty_two_bit_block_numbers_needs_the_64bit_feature() {
+        // 2^32 blocks is one more than a 32-bit block count holds, so a filesystem without
+        // `64bit` grows to one block short of it and no further.
+        let narrow = FeatureSet {
+            incompat: FeatureSet::DEFAULT
+                .incompat
+                .without(crate::feature::Incompat::SIXTY_FOUR_BIT),
+            ..FeatureSet::DEFAULT
+        };
+        let at = |blocks: u64| plan_geo(64 * MIB, GrowReservation::UpTo(blocks * 4096), narrow);
+        assert!(matches!(
+            at(1 << 32),
+            Err(GeometryError::GrowTargetNeeds64Bit { target, .. }) if target == 1 << 32
+        ));
+        assert!(!matches!(
+            at((1 << 32) - 1),
+            Err(GeometryError::GrowTargetNeeds64Bit { .. })
+        ));
     }
 
     #[test]

@@ -292,6 +292,22 @@ pub enum FeatureError {
          the resize inode's reserved blocks are kept in the sparse backup groups"
     )]
     ResizeInodeRequiresSparseSuper,
+    /// A feature word carries a bit this crate writes no filesystem for. The words are
+    /// written to the superblock as given, so a bit set here would advertise a structure
+    /// the image does not hold.
+    #[error(
+        "the feature words carry bits no format here writes: compat {compat:#x}, incompat \
+         {incompat:#x}, ro_compat {ro_compat:#x}"
+    )]
+    #[non_exhaustive]
+    BitsNotWritten {
+        /// The bits of the compatible word.
+        compat: u32,
+        /// The bits of the incompatible word.
+        incompat: u32,
+        /// The bits of the read-only compatible word.
+        ro_compat: u32,
+    },
     /// The block size is not a supported power-of-two byte count.
     #[error("unsupported block size {block_size}: expected 1024, 2048, or 4096")]
     #[non_exhaustive]
@@ -745,6 +761,20 @@ impl FeatureSet {
         // Universal, layout-independent rules the whole family obeys.
         if self.incompat.contains(Incompat::META_BG) {
             return Err(FeatureError::MetaBg);
+        }
+        // Every bit is one this crate has a name for, which is every bit it writes a
+        // structure for.
+        let (compat, incompat, ro_compat) = (
+            self.compat.unknown_bits(),
+            self.incompat.unknown_bits(),
+            self.ro_compat.unknown_bits(),
+        );
+        if compat != 0 || incompat != 0 || ro_compat != 0 {
+            return Err(FeatureError::BitsNotWritten {
+                compat,
+                incompat,
+                ro_compat,
+            });
         }
         // The formatter records a file type in every directory entry, whichever family it
         // writes, so `filetype` is required across ext2, ext3, and ext4 alike.
@@ -1459,6 +1489,28 @@ mod tests {
         assert!(!f.contains(Incompat::FLEX_BG));
         assert!(!f.is_empty());
         assert!(Incompat::NONE.is_empty());
+    }
+
+    #[test]
+    fn a_bit_no_format_here_writes_is_refused() {
+        // Multiple-mount protection and inline data in the incompatible word, and bigalloc
+        // in the read-only compatible one: each names a structure this crate writes none
+        // of, and the pinned e2fsck refuses an image advertising one without it.
+        for (incompat, ro_compat) in [(0x100u32, 0u32), (0x8000, 0), (0, 0x200)] {
+            let set = FeatureSet {
+                incompat: Incompat::from_bits(FeatureSet::DEFAULT.incompat.bits() | incompat),
+                ro_compat: RoCompat::from_bits(FeatureSet::DEFAULT.ro_compat.bits() | ro_compat),
+                ..FeatureSet::DEFAULT
+            };
+            assert!(
+                matches!(set.validate(), Err(FeatureError::BitsNotWritten { .. })),
+                "{incompat:#x} {ro_compat:#x}: {:?}",
+                set.validate()
+            );
+        }
+        for set in [FeatureSet::DEFAULT, FeatureSet::EXT2, FeatureSet::EXT3] {
+            assert_eq!(set.validate(), Ok(()));
+        }
     }
 
     #[test]

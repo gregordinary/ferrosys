@@ -1384,7 +1384,8 @@ pub fn build_model(source: impl Source, config: ModelConfig) -> Result<FsModel, 
                 return Err(ModelError::DirectoryLinkCountOverflow {
                     path: build.path.clone(),
                     subdirs: subdirs as u64,
-                    limit: MAX_LINKS,
+                    // Two of a directory's links are its own: `.` and its name.
+                    limit: MAX_LINKS - 2,
                 });
             }
             1
@@ -1948,7 +1949,7 @@ mod tests {
             matches!(
                 err,
                 ModelError::DirectoryLinkCountOverflow { subdirs, limit, .. }
-                    if subdirs == 64_999 && limit == 65_000
+                    if subdirs == 64_999 && limit == 64_998
             ),
             "without dir_nlink the overflow must be a typed error, got {err:?}"
         );

@@ -138,6 +138,9 @@ fn probe(
         {
             return Probe::Impossible(e);
         }
+        // A journal size the caller fixed below the least a journal may be is the same
+        // refusal at every size.
+        Err(e @ FormatError::JournalTooSmall { .. }) => return Probe::Impossible(e),
         Err(e) => return Probe::TooSmall(e),
     };
     // Placing refuses for want of room — the allocator running dry, or a journal with
@@ -347,6 +350,21 @@ mod tests {
 
     fn opts() -> FormatOptions {
         FormatOptions::new([0x11; 16], time(), [0u8; 16])
+    }
+
+    #[test]
+    fn a_refusal_no_size_changes_is_reported_as_itself() {
+        // A journal of ten blocks is below the least a journal may be at any size, so the
+        // search answers with that and not with the ceiling it would climb to.
+        let mut options = opts();
+        options.journal = crate::journal::JournalSize::Blocks(10);
+        let err = FormatPlan::fit(TreeBuilder::new(), options, Slack::None)
+            .err()
+            .expect("refused");
+        assert!(
+            matches!(err, FormatError::JournalTooSmall { requested: 10, .. }),
+            "{err}"
+        );
     }
 
     /// The block size a filesystem records, from the log its superblock carries.

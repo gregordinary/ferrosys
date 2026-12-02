@@ -426,6 +426,15 @@ impl Error {
                  `--fixed-time SECS` writes every time as whole seconds"
                     .to_string(),
             ),
+            // An index of two levels addresses a bounded number of entry blocks, and a
+            // directory written without one has no such bound.
+            Error::ExtFormat(FormatError::Dir(ferrosys::ext::DirError::IndexTooLarge {
+                ..
+            })) => Some(
+                "`-O ^dir_index` writes each directory as a list, which holds any number \
+                 of entries, and a larger --block-size raises what an index addresses"
+                    .to_string(),
+            ),
             Error::ExtFormat(FormatError::JournalDoesNotFit { .. }) => Some(
                 "`--journal N` sets the log's size in filesystem blocks, and `-t ext2` \
                  builds without one"
