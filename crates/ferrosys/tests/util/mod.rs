@@ -331,6 +331,25 @@ pub fn available(name: &str) -> bool {
     true
 }
 
+/// Record that the test on this thread is returning without having asserted, and why.
+///
+/// A test that returns is counted as a test that passed. The runner that holds a tier to a
+/// floor names a file in `FERROSYS_NOT_RUN_LOG`, each such return adds a line to it, the
+/// test's name and the reason, and the floor is held against the tests that ran. Where no
+/// runner asked, nothing is written.
+pub fn not_run(why: &str) {
+    use std::io::Write as _;
+    if let Some(log) = std::env::var_os("FERROSYS_NOT_RUN_LOG")
+        && let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log)
+    {
+        let test = std::thread::current().name().unwrap_or("?").to_owned();
+        let _ = writeln!(file, "{test}\t{why}");
+    }
+}
+
 /// Report a tool that is not there, and decide whether that ends the run.
 fn missing(name: &str) -> bool {
     assert!(
@@ -341,6 +360,7 @@ fn missing(name: &str) -> bool {
         "\n!!! SKIPPING host-tool gate: `{name}` not found on PATH — \
          correctness was NOT verified against the foreign implementation !!!\n"
     );
+    not_run(&format!("`{name}` is not on PATH"));
     false
 }
 
@@ -400,6 +420,7 @@ pub fn apfs_corpus() -> Option<PathBuf> {
          ci/fetch-apfs-corpus.sh — correctness was NOT verified against macOS !!!\n",
         dir.display()
     );
+    not_run("the APFS corpus is not in the cache");
     None
 }
 

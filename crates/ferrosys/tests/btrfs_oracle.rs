@@ -1037,6 +1037,7 @@ fn the_format_defines_three_superblock_locations_and_no_fourth() {
              petabyte-long sparse file ({e}) — a filesystem whose maximum file size \
              reaches it, such as tmpfs or btrfs itself, is what runs this gate !!!\n"
         );
+        util::not_run("this host will not create a petabyte-long sparse file");
         return;
     }
     mkfs(&path, &["-s", "4096"]);

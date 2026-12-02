@@ -5,6 +5,11 @@
 # the tests that ran were fine. A floor says tests ran. `ci/test-floors.txt` records one for
 # each tier, by key, and says how the numbers are kept.
 #
+# The count is of tests that ran. A gate that runs only when asked returns at its first line
+# everywhere else, and a test that returns is reported as one that passed, so each such
+# return adds a line to the file this names in `FERROSYS_NOT_RUN_LOG`, the test's name and
+# the reason, and those tests are taken off the count and listed.
+#
 # The floor is held from both sides. A tier that runs fewer tests than its floor fails, which
 # is the tier that lost its tests. A floor more than a twentieth under what its tier runs
 # fails too, which is the floor that stopped being one: a number that far below the count
@@ -46,15 +51,23 @@ case $? in
 esac
 
 log="$(mktemp)"
-trap 'rm -f "$log"' EXIT
+not_run="$(mktemp)"
+trap 'rm -f "$log" "$not_run"' EXIT
 
-"$@" 2>&1 | tee "$log"
+FERROSYS_NOT_RUN_LOG="$not_run" "$@" 2>&1 | tee "$log"
 status="${PIPESTATUS[0]}"
 if [ "$status" != 0 ]; then
     exit "$status"
 fi
 
-ran="$(count < "$log")"
+# One test, one line off the count, however many reasons it gave: a test probing for three
+# tools that are all absent says so three times.
+returned="$(cut -f1 "$not_run" | sort -u | wc -l)"
+if [ "$returned" != 0 ]; then
+    echo "test floor: $returned tests returned without asserting, and are not counted:"
+    sort -u "$not_run" | sed 's/^/    /'
+fi
+ran="$(( $(count < "$log") - returned ))"
 if [ "$ran" -lt "$floor" ]; then
     echo "test floor: \"$key\" ran $ran tests, and its floor is $floor" >&2
     exit 1

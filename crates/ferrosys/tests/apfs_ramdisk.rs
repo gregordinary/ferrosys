@@ -45,7 +45,11 @@ const FILES: usize = 1351;
 
 /// The container and the listing, where the gate is asked for: `None` where it is not.
 fn inputs() -> Option<(PathBuf, PathBuf)> {
-    let listing = PathBuf::from(std::env::var_os("FERROSYS_APFS_RAMDISK_LISTING")?);
+    let Some(listing) = std::env::var_os("FERROSYS_APFS_RAMDISK_LISTING") else {
+        util::not_run("FERROSYS_APFS_RAMDISK_LISTING names no listing");
+        return None;
+    };
+    let listing = PathBuf::from(listing);
     let ask = |flag: &str| {
         let out = Command::new("bash")
             .arg(util::ci_dir().join("fetch-apple-ramdisk.sh"))

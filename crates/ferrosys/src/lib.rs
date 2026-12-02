@@ -281,6 +281,20 @@ pub mod json;
 ))]
 mod walk;
 
+// The record a test leaves when it returns without asserting, which a runner holding a tier
+// to a floor reads. Compiled for the tests of the two modules whose gates run when asked.
+#[cfg(all(
+    test,
+    any(
+        feature = "apfs",
+        feature = "lzvn",
+        feature = "lzfse",
+        feature = "lzbitmap"
+    )
+))]
+#[allow(dead_code)]
+mod not_run;
+
 // The path resolution every family's reader answers a lookup with: one component loop, one
 // ascent on `..`, one hop budget for symbolic links, with each family supplying only how a
 // name is found in a directory. Compiled where a family is, for the same reason the walk is.
