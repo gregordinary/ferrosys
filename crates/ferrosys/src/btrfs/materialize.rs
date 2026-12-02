@@ -2139,6 +2139,62 @@ fn relocation_tree_records(options: &FormatOptions, node_size: u32) -> Vec<Recor
     ])
 }
 
+/// The inode a root item embeds ahead of its own fields, for the tree `id`.
+///
+/// Every value here is observed: it is what the pinned `mkfs.btrfs` writes in the first 160
+/// bytes of each root item, read from the raw leaf, at node sizes of 4, 16 and 64 kibibytes.
+/// Three shapes cover every tree it writes:
+///
+/// - **The extent, device, checksum, free-space and block-group trees, and the top-level
+///   filesystem tree**: a directory of mode 0755 with one link, a size of 3, the node size as
+///   its bytes, and the generation the filesystem is committed at.
+/// - **The top-level filesystem tree, every subvolume, and the data relocation tree**:
+///   [`InodeFlags::ROOT_ITEM`], which the top-level tree carries beside the fields above and
+///   the other two carry alone.
+/// - **The UUID tree**: all zeros.
+///
+/// Every time is zero in all three.
+fn embedded_inode(id: u64, is_subvolume: bool, node_size: u32) -> InodeItem {
+    let zero = Timestamp::from_secs(0);
+    let mut inode = InodeItem {
+        generation: 0,
+        transid: 0,
+        size: 0,
+        nbytes: 0,
+        block_group: 0,
+        nlink: 0,
+        uid: 0,
+        gid: 0,
+        mode: 0,
+        rdev: 0,
+        flags: InodeFlags::NONE,
+        sequence: 0,
+        atime: zero,
+        ctime: zero,
+        mtime: zero,
+        otime: zero,
+    };
+    if matches!(
+        id,
+        objectid::EXTENT_TREE
+            | objectid::DEV_TREE
+            | objectid::FS_TREE
+            | objectid::CSUM_TREE
+            | objectid::FREE_SPACE_TREE
+            | objectid::BLOCK_GROUP_TREE
+    ) {
+        inode.generation = GENERATION;
+        inode.size = 3;
+        inode.nbytes = u64::from(node_size);
+        inode.nlink = 1;
+        inode.mode = DIRECTORY_MODE;
+    }
+    if is_subvolume || id == objectid::DATA_RELOC_TREE {
+        inode.flags = InodeFlags::ROOT_ITEM;
+    }
+    inode
+}
+
 /// The name a subvolume's root directory has for its parent, which is itself.
 fn parent_name_record(root: u64) -> Record {
     named_record(
@@ -2723,6 +2779,8 @@ fn root_tree_records(
             Record {
                 key: DiskKey::new(id, ItemType::ROOT_ITEM, 0),
                 data: encode(RootItem::SIZE, |buf| {
+                    embedded_inode(id, subvolume.is_some(), layout.node_size)
+                        .write_to(&mut buf[..RootItem::INODE_LEN]);
                     RootItem {
                         generation: GENERATION,
                         root_dirid: if has_directory {

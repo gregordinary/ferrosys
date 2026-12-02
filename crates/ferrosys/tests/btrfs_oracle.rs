@@ -5227,6 +5227,142 @@ fn every_record_this_crate_writes_is_the_record_the_baseline_writes() {
     }
 }
 
+/// The raw bytes of every root item, keyed by the tree it names, read from the root tree's
+/// leaves.
+#[cfg(feature = "btrfs")]
+fn root_items(image: &Path) -> std::collections::BTreeMap<u64, Vec<u8>> {
+    use ferrosys::btrfs::Volume;
+    use ferrosys::btrfs::ondisk::ItemType;
+
+    let mut volume = Volume::open(File::open(image).expect("open the image"))
+        .unwrap_or_else(|e| panic!("open {image:?}: {e}"));
+    let root_tree = volume.root_tree();
+    let mut items = std::collections::BTreeMap::new();
+    volume
+        .tree(root_tree)
+        .for_each_item(|key, data| {
+            if key.kind == ItemType::ROOT_ITEM {
+                items.insert(key.objectid, data.to_vec());
+            }
+            true
+        })
+        .unwrap_or_else(|e| panic!("walk the root tree of {image:?}: {e}"));
+    items
+}
+
+/// The half of every root item the record dump does not print is the half the baseline
+/// writes.
+///
+/// A root item opens with a whole embedded inode and closes with reserved words, and the
+/// baseline's own dump prints neither, so the record-by-record comparison above cannot see
+/// them. They are compared here as bytes: the first 160 of each item and everything from
+/// offset 375 on, for every tree both filesystems hold, at every row of the planner's matrix
+/// and for a tree with a writable and a read-only subvolume.
+///
+/// The fixture is asserted before it is compared: the baseline's embedded inodes are of three
+/// distinct shapes, so a comparison of two all-zero halves cannot pass for one of these.
+#[test]
+#[cfg(feature = "btrfs")]
+fn the_embedded_inode_of_every_root_item_is_the_one_the_baseline_writes() {
+    use ferrosys::btrfs::{SubvolumeRequest, format_to};
+
+    if !suite_ready() {
+        return;
+    }
+    let lab = Lab::new();
+    let compare = |what: &str, mine: &Path, theirs: &Path, subvolumes: usize| {
+        let mine = root_items(mine);
+        let theirs = root_items(theirs);
+        assert_eq!(
+            mine.keys().collect::<Vec<_>>(),
+            theirs.keys().collect::<Vec<_>>(),
+            "{what}: the two root trees name different trees"
+        );
+        let shapes: std::collections::BTreeSet<&[u8]> =
+            theirs.values().map(|item| &item[..160]).collect();
+        // A tree the filesystem keeps of its own, the top-level tree, the UUID tree, and a
+        // subvolume or the data relocation tree.
+        assert_eq!(
+            shapes.len(),
+            4,
+            "{what}: the baseline's embedded inodes are of the shapes this gate was written \
+             against"
+        );
+        assert_eq!(
+            theirs
+                .keys()
+                .filter(|&&id| (256..1 << 63).contains(&id))
+                .count(),
+            subvolumes,
+            "{what}: the baseline made the subvolumes it was asked for"
+        );
+        for (id, item) in &mine {
+            let baseline = &theirs[id];
+            assert_eq!(item.len(), baseline.len(), "{what}: root item {id}");
+            assert_eq!(
+                item[..160],
+                baseline[..160],
+                "{what}: the inode root item {id} embeds"
+            );
+            assert_eq!(
+                item[375..],
+                baseline[375..],
+                "{what}: the reserved words of root item {id}"
+            );
+        }
+    };
+
+    for (what, bytes, args) in PLANNER_MATRIX {
+        let name = what.replace(' ', "-");
+        let mine = written(&lab, &format!("ri-{name}.img"), *bytes, args);
+        let theirs = lab.formatted(&format!("rb-{name}.img"), *bytes, args);
+        compare(what, &mine, &theirs, 0);
+    }
+
+    // A tree with two subvolumes, one of them read-only, populated by each producer with the
+    // same names.
+    let source = lab.path().join("with-subvolumes");
+    fs::create_dir_all(source.join("sv")).expect("the writable subvolume's directory");
+    fs::create_dir_all(source.join("ro")).expect("the read-only subvolume's directory");
+    fs::write(source.join("sv/file"), b"inside a subvolume\n").expect("a file inside one");
+    fs::write(source.join("top"), b"at the top level\n").expect("a file at the top level");
+    let theirs = lab.sparse("rb-subvolumes.img", ORDINARY);
+    mkfs(
+        &theirs,
+        &[
+            "--rootdir",
+            source.to_str().expect("a text path"),
+            "--subvol",
+            "rw:sv",
+            "--subvol",
+            "ro:ro",
+        ],
+    );
+    let mine = lab.sparse("ri-subvolumes.img", ORDINARY);
+    let file = File::options()
+        .write(true)
+        .open(&mine)
+        .expect("open the destination this gate just created");
+    let time = ferrosys::Timestamp::from_secs(1_786_472_859);
+    let dir = ferrosys::Metadata::new(0o755, time);
+    let reg = ferrosys::Metadata::new(0o644, time);
+    format_to(
+        file,
+        ferrosys::TreeBuilder::new()
+            .directory(b"/sv".to_vec(), dir)
+            .directory(b"/ro".to_vec(), dir)
+            .file(b"/sv/file".to_vec(), b"inside a subvolume\n", reg)
+            .file(b"/top".to_vec(), b"at the top level\n", reg),
+        ORDINARY,
+        writer_options()
+            .subvolume(SubvolumeRequest::new(b"/sv".to_vec(), [0x51; 16]))
+            .subvolume(SubvolumeRequest::new(b"/ro".to_vec(), [0x52; 16]).read_only(true)),
+    )
+    .expect("this crate writes the tree the baseline took");
+    btrfs_check_clean(&mine, &[]).expect("the checker accepts the image");
+    compare("two subvolumes", &mine, &theirs, 2);
+}
+
 /// The extent tree records one extent per tree block, and the same ones the baseline records.
 ///
 /// A set rather than a sequence, because the records are keyed by block address and the two

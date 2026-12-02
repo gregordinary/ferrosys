@@ -58,6 +58,11 @@ impl InodeFlags {
     pub const DIRSYNC: Self = Self(1 << 10);
     /// The file is compressed whether or not the mount asked for compression.
     pub const COMPRESS: Self = Self(1 << 11);
+    /// Bit 31, carried by the inode a root item embeds and by no inode of a filesystem tree.
+    ///
+    /// Observed: the pinned `mkfs.btrfs` sets it in the embedded inode of the top-level
+    /// tree's root item, of every subvolume's, and of the data relocation tree's.
+    pub const ROOT_ITEM: Self = Self(1 << 31);
 }
 
 /// What a `stat` of one file, directory, or device node reports, as the filesystem tree
