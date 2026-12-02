@@ -307,16 +307,27 @@ pub fn detect_with<R: Read + Seek>(
 /// holds, and a carved FAT fragment of one sector is exactly that shape, so an end of file
 /// here is "not ours" rather than an answer for every family.
 ///
-/// A lenient open is what asks the question: an image whose superblock reads is ext,
-/// whatever a strict read would go on to refuse about it.
+/// A lenient open is what asks the question first: an image whose superblock reads is ext,
+/// whatever a strict read would go on to refuse about it. Where even that open refuses the
+/// image, the superblock's own header answers ([`ext_signature`]): a superblock carrying the
+/// magic and a consistent header is an ext filesystem with a fault in it, and saying so is
+/// what lets the open or a scan name the fault.
 #[cfg(feature = "ext")]
 fn ext_claim<R: Read + Seek>(
-    src: R,
+    mut src: R,
     options: &DetectOptions,
 ) -> Result<Option<Filesystem>, DetectError> {
     use crate::policy::ReadPolicy;
     use crate::read::{OpenOptions, ReadError, Reader};
 
+    // The superblock's own bytes, read before the open takes the source, for the case where
+    // the open refuses them.
+    let signature = match crate::io::offset_of(options.base, 1, 1024) {
+        Some(at) => crate::io::read_exact_at(&mut src, at, crate::ondisk::SuperBlock::SIZE)
+            .ok()
+            .and_then(|bytes| ext_signature(&bytes)),
+        None => None,
+    };
     let mut open = OpenOptions::new()
         .base(options.base)
         .policy(ReadPolicy::Lenient);
@@ -331,10 +342,48 @@ fn ext_claim<R: Read + Seek>(
         Err(ReadError::Io {
             kind: std::io::ErrorKind::UnexpectedEof,
             ..
-        }) => Ok(None),
+        }) => Ok(signature.map(Filesystem::Ext)),
         Err(ReadError::Io { kind, message }) => Err(DetectError::Io { kind, message }),
-        Err(_) => Ok(None),
+        Err(_) => Ok(signature.map(Filesystem::Ext)),
     }
+}
+
+/// The profile of the ext superblock in `bytes`, where they carry one's signature: the
+/// magic, and the header fields a superblock of any revision holds to one value or a small
+/// set of them.
+///
+/// The magic alone is two bytes, which other data spells by chance. So the claim also holds
+/// the block-size shift to the seven sizes the format has, the first data block to the
+/// values a block size gives it, and each per-group count to being present (documented, the
+/// ext4 Super Block page). A superblock passing all
+/// of that and failing a later check — an inode total that disagrees with its groups, a
+/// descriptor size no table uses — is an ext filesystem that is damaged, and is classified
+/// by the feature words it carries.
+#[cfg(feature = "ext")]
+fn ext_signature(bytes: &[u8]) -> Option<crate::feature::Profile> {
+    use crate::feature::{Compat, FeatureSet, Incompat, Profile, RoCompat};
+
+    let sb = crate::ondisk::SuperBlock::read_from(bytes).ok()?;
+    if sb.log_block_size > 6 {
+        return None;
+    }
+    if sb.blocks_per_group == 0 || sb.inodes_per_group == 0 {
+        return None;
+    }
+    let block_size = 1024u32 << sb.log_block_size;
+    // Block 0 holds the superblock at every block size but the smallest, where block 1
+    // does; a `bigalloc` filesystem counts from its first cluster, which is block 0.
+    let first = u32::from(block_size == 1024);
+    if sb.first_data_block != first && sb.first_data_block != 0 {
+        return None;
+    }
+    Some(Profile::of(FeatureSet {
+        compat: Compat::from_bits(sb.feature_compat),
+        incompat: Incompat::from_bits(sb.feature_incompat),
+        ro_compat: RoCompat::from_bits(sb.feature_ro_compat),
+        block_size,
+        inode_size: sb.inode_size,
+    }))
 }
 
 /// What the family-agnostic root answers on its own.
@@ -735,6 +784,39 @@ mod tests {
             detect(Cursor::new(&bytes)).expect("detection is not strictness"),
             Filesystem::Ext(Profile::Ext4)
         );
+    }
+
+    #[test]
+    fn a_superblock_the_open_refuses_is_still_recognized_by_its_header() {
+        // One inode more than the groups hold is a total every open refuses, lenient
+        // included. The superblock still carries the magic and a header no other format
+        // spells, so the image is classified as what it is and the refusal that follows is
+        // the open's to make, naming the field.
+        let mut bytes = image();
+        let off = 1024;
+        let inodes = crate::bytes::get_u32(&bytes, off) + 1;
+        crate::bytes::put_u32(&mut bytes, off, inodes);
+        let lenient = crate::read::OpenOptions::new().policy(crate::policy::ReadPolicy::Lenient);
+        let refused = crate::read::Reader::open_with(Cursor::new(&bytes), &lenient)
+            .err()
+            .expect("the fixture is one the open refuses");
+        assert!(refused.to_string().contains("s_inodes_count"), "{refused}");
+        assert_eq!(
+            detect(Cursor::new(&bytes)).expect("recognized"),
+            Filesystem::Ext(Profile::Ext4)
+        );
+
+        // The magic over a header that is not a superblock's claims nothing: a block-size
+        // shift past the seven sizes, a first data block that is neither value the format
+        // gives one, and a group of no blocks.
+        for (field, value) in [(0x18usize, 7u32), (0x14, 5), (0x20, 0)] {
+            let mut other = image();
+            crate::bytes::put_u32(&mut other, 1024 + field, value);
+            assert!(
+                matches!(detect(Cursor::new(&other)), Err(DetectError::Unrecognized)),
+                "field {field:#x} = {value}"
+            );
+        }
     }
 
     #[test]
