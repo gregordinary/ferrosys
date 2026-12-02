@@ -755,9 +755,11 @@ pub(crate) fn nanos_of(time: Timestamp) -> Option<i64> {
     if !time.has_proper_fraction() {
         return None;
     }
-    time.secs
-        .checked_mul(i64::from(Timestamp::NANOS_PER_SEC))?
-        .checked_add(i64::from(time.nanos))
+    // Summed wider than the answer: the earliest instant an inode records is a whole number of
+    // seconds its 64 bits do not hold, plus a fraction that brings it back inside them.
+    let nanos =
+        i128::from(time.secs) * i128::from(Timestamp::NANOS_PER_SEC) + i128::from(time.nanos);
+    i64::try_from(nanos).ok()
 }
 
 /// What a path holds, decided before anything is numbered.
@@ -1499,6 +1501,17 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn every_instant_an_inode_holds_is_taken_and_the_one_either_side_refused() {
+        let at = |secs, nanos| nanos_of(Timestamp { secs, nanos });
+        // The earliest is a fraction past a second that 64 bits of nanoseconds do not hold.
+        assert_eq!(at(-9_223_372_037, 145_224_192), Some(i64::MIN));
+        assert_eq!(at(-9_223_372_037, 145_224_191), None);
+        assert_eq!(at(9_223_372_036, 854_775_807), Some(i64::MAX));
+        assert_eq!(at(9_223_372_036, 854_775_808), None);
+        assert_eq!(at(0, Timestamp::NANOS_PER_SEC), None);
     }
 
     #[test]
