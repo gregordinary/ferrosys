@@ -224,6 +224,44 @@ pub struct Reader<R> {
     subvolumes: Vec<Subvolume>,
     top: Subvolume,
     default_subvolume: u64,
+    /// The sectors a lenient read handed out unvouched for, by logical address.
+    unverified: BTreeMap<u64, UnverifiedData>,
+}
+
+/// One sector of a file's bytes that a lenient read handed out although the checksum tree
+/// does not vouch for it.
+///
+/// A strict read stops at such a sector. A lenient one hands the bytes out as they are on the
+/// volume, which may be all that is left of the file, and keeps this record of each so a caller
+/// can say which bytes it has no assurance of: [`Reader::unverified_data`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[non_exhaustive]
+pub struct UnverifiedData {
+    /// The subvolume holding the file whose read reached the sector.
+    pub tree: u64,
+    /// That file's inode number.
+    pub inode: u64,
+    /// The logical address the sector begins at.
+    pub logical: u64,
+    /// Whether a checksum is recorded for the sector and its bytes do not match it. Where
+    /// this is `false`, the file is one whose data is checksummed and none is recorded for
+    /// the sector.
+    pub mismatch: bool,
+}
+
+impl UnverifiedData {
+    /// The error a strict read stops with at this sector.
+    const fn refusal(&self) -> ReadError {
+        if self.mismatch {
+            ReadError::DataChecksum {
+                logical: self.logical,
+            }
+        } else {
+            ReadError::MissingDataChecksum {
+                logical: self.logical,
+            }
+        }
+    }
 }
 
 impl<R: Read + Seek> Reader<R> {
@@ -282,7 +320,17 @@ impl<R: Read + Seek> Reader<R> {
             subvolumes,
             top,
             default_subvolume,
+            unverified: BTreeMap::new(),
         })
+    }
+
+    /// Every sector of file data this reader has handed out, under
+    /// [`ReadPolicy::Lenient`], that the checksum tree does not vouch for, in address order.
+    ///
+    /// Empty under a strict read, which stops at the first such sector. At most
+    /// [`Limits::max_findings`](crate::Limits::max_findings) are kept.
+    pub fn unverified_data(&self) -> impl Iterator<Item = &UnverifiedData> {
+        self.unverified.values()
     }
 
     /// The address space and the trees underneath, for the questions this layer does not ask.
@@ -576,11 +624,22 @@ impl<R: Read + Seek> Reader<R> {
     /// is its entries and a device node's is a pair of numbers, and handing either back as
     /// contents would be a record read as data.
     ///
+    /// **Every sector read from a data extent is held to the checksum the filesystem recorded
+    /// for it**, in the algorithm the superblock names, before a byte of it is handed out.
+    /// The checksums cover the bytes on the volume, so a compressed extent is held to them
+    /// before it is expanded. A file whose inode carries
+    /// [`NODATASUM`](super::ondisk::InodeFlags::NODATASUM) has none recorded and is read as it
+    /// is. Under [`ReadPolicy::Strict`] a sector that does not match, or that has no checksum
+    /// where its file is checksummed, stops the read. Under [`ReadPolicy::Lenient`] the bytes
+    /// are handed out as the volume holds them and the sector is kept in
+    /// [`unverified_data`](Self::unverified_data).
+    ///
     /// # Errors
     ///
     /// [`ReadError::BadExtent`] where an extent record does not describe a run of the file,
     /// [`ReadError::UnsupportedCompression`] where its bytes are stored in a form this build
-    /// does not decode, and whatever reading the tree or the data refuses.
+    /// does not decode, [`ReadError::DataChecksum`] and [`ReadError::MissingDataChecksum`]
+    /// under a strict read, and whatever reading the tree or the data refuses.
     pub fn read_into(
         &mut self,
         node: &Node,
@@ -1058,11 +1117,18 @@ impl<R: Read + Seek> Reader<R> {
             return Ok(());
         }
         let sector = u64::from(self.volume.superblock().sectorsize);
-        let checksum = self.volume.checksum_type();
         let records = self.extent_records(node, 0, u64::MAX)?;
         for (at, item, _) in records {
             if item.kind.is_inline() || item.is_hole() || item.kind == ExtentKind::Prealloc {
                 continue;
+            }
+            if item.kind != ExtentKind::Regular {
+                return Err(ReadError::BadExtent {
+                    tree: node.tree,
+                    inode: node.inode,
+                    at,
+                    fault: "the record is of a shape this reader does not define",
+                });
             }
             // The sectors this record's bytes are read from. A compressed extent is one stream,
             // so every byte a record reads depends on the whole of it, and the whole extent is
@@ -1090,15 +1156,13 @@ impl<R: Read + Seek> Reader<R> {
             };
             let mut logical = item.disk_bytenr.checked_add(from).ok_or_else(bad)?;
             let end = logical.checked_add(len).ok_or_else(bad)?;
-            let mut buf = vec![0u8; sector as usize];
+            // A window at a time, so an extent of any length is held in a buffer of one size.
+            let mut buf = vec![0u8; VERIFY_WINDOW.next_multiple_of(sector as usize)];
             while logical < end {
-                let take = (end - logical).min(sector) as usize;
+                let take = (end - logical).min(buf.len() as u64) as usize;
                 self.volume.read_at(logical, &mut buf[..take])?;
-                let recorded = self
-                    .data_checksum(logical)?
-                    .ok_or(ReadError::MissingDataChecksum { logical })?;
-                if checksum.field(&buf[..take]) != recorded {
-                    return Err(ReadError::DataChecksum { logical });
+                if let Some(first) = self.unvouched(node, logical, &buf[..take], 1)?.first() {
+                    return Err(first.refusal());
                 }
                 logical += take as u64;
             }
@@ -1106,24 +1170,112 @@ impl<R: Read + Seek> Reader<R> {
         Ok(())
     }
 
-    /// The checksum the checksum tree records for the sector at `logical`, or [`None`] where it
-    /// records none.
+    /// The sectors of `bytes`, read from `logical`, that the checksum tree does not vouch for:
+    /// at most `most` of them, in address order.
+    ///
+    /// `bytes` begins on a sector boundary. One descent of the checksum tree serves every
+    /// sector the record it finds covers, so a run of data costs a descent per checksum record
+    /// and a digest per sector.
+    fn unvouched(
+        &mut self,
+        node: &Node,
+        logical: u64,
+        bytes: &[u8],
+        most: usize,
+    ) -> Result<Vec<UnverifiedData>, ReadError> {
+        let sector = self.volume.superblock().sectorsize as usize;
+        let checksum = self.volume.checksum_type();
+        let digest = checksum.digest_len();
+        let mut found = Vec::new();
+        // The record in hand: the address it covers from, the address it covers to, and its
+        // digests.
+        let mut run: Option<(u64, u64, Vec<u8>)> = None;
+        let mut at = 0usize;
+        while at < bytes.len() && found.len() < most {
+            let address = logical + at as u64;
+            let take = sector.min(bytes.len() - at);
+            if run
+                .as_ref()
+                .is_none_or(|(from, to, _)| address < *from || address >= *to)
+            {
+                run = self.checksum_run(address)?;
+            }
+            let recorded = run.as_ref().and_then(|(from, _, digests)| {
+                let index = ((address - from) / sector as u64) as usize * digest;
+                digests.get(index..index + digest)
+            });
+            let fault = match recorded {
+                Some(recorded) if checksum.field(&bytes[at..at + take])[..digest] == *recorded => {
+                    None
+                }
+                Some(_) => Some(true),
+                None => Some(false),
+            };
+            if let Some(mismatch) = fault {
+                found.push(UnverifiedData {
+                    tree: node.tree,
+                    inode: node.inode,
+                    logical: address,
+                    mismatch,
+                });
+            }
+            at += take;
+        }
+        Ok(found)
+    }
+
+    /// Hold `bytes`, read from `logical` for a read of `node`, to the checksum tree, as the
+    /// policy in force disposes: a strict read stops at the first sector not vouched for, and
+    /// a lenient one keeps each and goes on.
+    fn hold_to_checksums(
+        &mut self,
+        node: &Node,
+        logical: u64,
+        bytes: &[u8],
+    ) -> Result<(), ReadError> {
+        if node
+            .item
+            .flags
+            .contains(super::ondisk::InodeFlags::NODATASUM)
+        {
+            return Ok(());
+        }
+        let strict = self.policy().is_fatal(Severity::Integrity);
+        let room = self
+            .limits()
+            .max_findings
+            .saturating_sub(self.unverified.len());
+        let most = if strict { 1 } else { room };
+        if most == 0 {
+            return Ok(());
+        }
+        let faults = self.unvouched(node, logical, bytes, most)?;
+        if strict {
+            return faults.first().map_or(Ok(()), |fault| Err(fault.refusal()));
+        }
+        for fault in faults {
+            self.unverified.insert(fault.logical, fault);
+        }
+        Ok(())
+    }
+
+    /// The checksum record covering `logical`: the address it covers from, the address it
+    /// covers to, and its digests, one per sector and packed at the algorithm's own length.
+    /// [`None`] where the checksum tree has no record covering the address, or the filesystem
+    /// has no checksum tree.
     ///
     /// An `EXTENT_CSUM` item is keyed by the logical address its first checksum covers and
-    /// holds one digest per sector from there, so finding the one covering an address is the
-    /// last item keyed at or before it — and whether it reaches that far is arithmetic on its
-    /// own length.
-    ///
-    /// The digest comes back in the checksum field's form — its bytes at the front and zeros
-    /// behind — which is the form [`ChecksumType::field`](super::ondisk::ChecksumType::field)
-    /// computes one in.
-    fn data_checksum(
-        &mut self,
-        logical: u64,
-    ) -> Result<Option<[u8; super::ondisk::CSUM_FIELD_LEN]>, ReadError> {
+    /// holds one digest per sector from there, so the record covering an address is the last
+    /// item keyed at or before it — and whether it reaches that far is arithmetic on its own
+    /// length.
+    fn checksum_run(&mut self, logical: u64) -> Result<Option<(u64, u64, Vec<u8>)>, ReadError> {
         let sector = u64::from(self.volume.superblock().sectorsize);
         let digest = self.volume.checksum_type().digest_len();
-        let root = self.tree_root_of(objectid::CSUM_TREE)?;
+        let root = match self.tree_root_of(objectid::CSUM_TREE) {
+            Ok(root) => root,
+            Err(ReadError::MissingTree { .. }) => return Ok(None),
+            Err(e) => return Err(e),
+        };
         let wanted = DiskKey::new(objectid::EXTENT_CSUM, ItemType::EXTENT_CSUM, logical);
         let Some(found) = self.volume.tree(root).find_at_or_before(wanted)? else {
             return Ok(None);
@@ -1135,17 +1287,13 @@ impl<R: Read + Seek> Reader<R> {
         // Checked, because the offset is a key the image supplies: an item keyed near the
         // top of the address space would wrap the sum, and a wrapped bound answers "covered"
         // for addresses the record never reached.
-        let end = found.key.offset.checked_add(covered);
-        if end.is_none_or(|end| logical >= end) {
+        let Some(end) = found.key.offset.checked_add(covered) else {
+            return Ok(None);
+        };
+        if logical >= end {
             return Ok(None);
         }
-        let index = ((logical - found.key.offset) / sector) as usize * digest;
-        // An item holds the digests packed at the algorithm's own length, one per sector.
-        Ok(found.data.get(index..index + digest).map(|stored| {
-            let mut field = [0u8; super::ondisk::CSUM_FIELD_LEN];
-            field[..digest].copy_from_slice(stored);
-            field
-        }))
+        Ok(Some((found.key.offset, end, found.data)))
     }
 
     /// Where one of the filesystem's own trees begins, found through the root tree.
@@ -1418,6 +1566,9 @@ impl<R: Read + Seek> Reader<R> {
             }
             let mut stored = vec![0u8; item.disk_num_bytes as usize];
             self.volume.read_at(item.disk_bytenr, &mut stored)?;
+            // The checksums cover the stream as the volume holds it, so it is held to them
+            // before anything is made of it.
+            self.hold_to_checksums(node, item.disk_bytenr, &stored)?;
             let whole = self.expand(node, at, item, algorithm, &stored)?;
             let skip = item
                 .offset
@@ -1452,7 +1603,24 @@ impl<R: Read + Seek> Reader<R> {
             .disk_bytenr
             .checked_add(skip)
             .ok_or_else(|| bad("the record's address runs past the end of the address space"))?;
-        self.volume.read_at(logical, &mut out[into..into + len])
+        // A checksum covers a whole sector, so the sectors the wanted run touches are read
+        // whole — never past the extent — and the run is taken from them once they are held
+        // to their checksums. A run that is whole sectors already is read where it is going.
+        let sector = u64::from(self.volume.superblock().sectorsize);
+        let lead = skip % sector;
+        let covered = (lead + len as u64)
+            .checked_next_multiple_of(sector)
+            .ok_or_else(|| bad("the record's run leaves the extent it names"))?
+            .min(item.disk_num_bytes - (skip - lead));
+        if lead == 0 && covered == len as u64 {
+            self.volume.read_at(logical, &mut out[into..into + len])?;
+            return self.hold_to_checksums(node, logical, &out[into..into + len]);
+        }
+        let mut sectors = crate::io::file_buffer(covered)?;
+        self.volume.read_at(logical - lead, &mut sectors)?;
+        self.hold_to_checksums(node, logical - lead, &sectors)?;
+        out[into..into + len].copy_from_slice(&sectors[lead as usize..lead as usize + len]);
+        Ok(())
     }
 
     /// The bytes one compressed extent expands to, whole.
@@ -1534,6 +1702,9 @@ impl<R: Read + Seek> Reader<R> {
         Ok(whole)
     }
 }
+
+/// How much of an extent [`Reader::verify_data`] reads and holds to its checksums at once.
+const VERIFY_WINDOW: usize = 1 << 20;
 
 /// How much of a file is held in memory at once while it is streamed. A megabyte, which is
 /// large enough that the per-call descent is amortized and small enough to be nothing.
@@ -2010,8 +2181,9 @@ const fn is_subvolume_id(objectid: u64) -> bool {
 mod tests {
     use super::*;
     use crate::btrfs::forge::{
-        DATA_AT, DATA_BYTE, FS_TREE_AT, Forge, NODE_SIZE, ROOT_DIR, TIME, addressed_extent,
-        compressed_extent, csum_item, entry, fs_tree, inline_extent, inode_item, leaf, root_item,
+        CSUM_TREE_AT, DATA_AT, DATA_BYTE, FS_TREE_AT, Forge, NODE_SIZE, ROOT_DIR, TIME,
+        addressed_extent, compressed_extent, csum_root, csum_tree, entry, fs_tree, inline_extent,
+        inode_item, leaf, root_item,
     };
     use crate::btrfs::ondisk::{Compression, InodeFlags};
     use crate::btrfs::scan::Anomaly;
@@ -2026,20 +2198,11 @@ mod tests {
     ///
     /// What each gate below builds for itself: the filesystem that is wrong in the way that
     /// gate is about. The one that is right is `Forge::populated`.
+    ///
+    /// One sector of [`DATA_BYTE`] sits at the data address, and the checksum tree vouches for
+    /// it, so a gate whose file names that sector reads it as a filesystem's own would be read.
     fn a_filesystem_holding(items: Vec<(DiskKey, Vec<u8>)>) -> Forge {
-        let mut all = vec![(
-            DiskKey::new(ROOT_DIR, ItemType::INODE_ITEM, 0),
-            inode_item(MODE_DIR | 0o755, 0, 1),
-        )];
-        all.extend(items);
-        let mut forge = Forge::new();
-        forge.block(FS_TREE_AT, &fs_tree(FS_TREE_AT, objectid::FS_TREE, all));
-        forge.data(DATA_AT, &[DATA_BYTE; 4096]);
-        forge.root_leaf(&[(
-            DiskKey::new(objectid::FS_TREE, ItemType::ROOT_ITEM, 0),
-            root_item(FS_TREE_AT, 0, ROOT_DIR),
-        )]);
-        forge
+        a_checksummed_filesystem_holding(items, &[DATA_BYTE; 4096], &[DATA_BYTE; 4096])
     }
 
     /// One file at `/name`, of `mode`, `size` bytes long, whose bytes `record` describes.
@@ -2964,13 +3127,13 @@ mod tests {
         // `ram_bytes` is what the *extent* expands to, which for a record covering all of it
         // is also what the record covers.
         record[8..16].copy_from_slice(&(want.len() as u64).to_le_bytes());
-        let mut forge = a_filesystem_holding(a_file(
-            b"addressed",
-            MODE_REG | 0o644,
-            want.len() as u64,
-            record,
-        ));
-        forge.data(DATA_AT, ZLIB_STREAM);
+        // The checksum tree vouches for the stream as the volume holds it, which is what a
+        // read holds a compressed extent to before expanding it.
+        let forge = a_checksummed_filesystem_holding(
+            a_file(b"addressed", MODE_REG | 0o644, want.len() as u64, record),
+            ZLIB_STREAM,
+            ZLIB_STREAM,
+        );
         let mut reader = open(&forge);
         let node = reader.lookup(b"/addressed").expect("the file");
         assert_eq!(reader.read_data(&node).expect("it decodes"), want);
@@ -3123,17 +3286,7 @@ mod tests {
         all.extend(items);
         forge.block(FS_TREE_AT, &fs_tree(FS_TREE_AT, objectid::FS_TREE, all));
         forge.data(DATA_AT, on_the_volume);
-        forge.block(
-            SUB_TREE_AT,
-            &fs_tree(
-                SUB_TREE_AT,
-                objectid::CSUM_TREE,
-                vec![(
-                    DiskKey::new(objectid::EXTENT_CSUM, ItemType::EXTENT_CSUM, DATA_AT),
-                    csum_item(covering, NODE_SIZE),
-                )],
-            ),
-        );
+        forge.block(CSUM_TREE_AT, &csum_tree(DATA_AT, covering));
         // In key order, which the format requires of every tree and a walk checks: the
         // filesystem tree is 5 and the checksum tree is 7.
         forge.root_leaf(&[
@@ -3141,10 +3294,7 @@ mod tests {
                 DiskKey::new(objectid::FS_TREE, ItemType::ROOT_ITEM, 0),
                 root_item(FS_TREE_AT, 0, ROOT_DIR),
             ),
-            (
-                DiskKey::new(objectid::CSUM_TREE, ItemType::ROOT_ITEM, 0),
-                root_item(SUB_TREE_AT, 0, 0),
-            ),
+            csum_root(),
         ]);
         forge
     }
@@ -3166,13 +3316,87 @@ mod tests {
         let forge = a_filesystem_with_checksums(&decayed, &bytes);
         let mut reader = open(&forge);
         let node = reader.lookup(b"/data").expect("the file");
-        assert_eq!(
-            reader.read_data(&node).expect("a read still succeeds")[100],
-            DATA_BYTE ^ 0xff,
-            "an ordinary read hands back what is there"
-        );
         assert!(matches!(
             reader.verify_data(&node),
+            Err(ReadError::DataChecksum { logical }) if logical == DATA_AT
+        ));
+        // A strict read holds every sector it hands out to the same checksums, whichever way
+        // the bytes are asked for, and stops at the one that does not match.
+        assert!(matches!(
+            reader.read_data(&node),
+            Err(ReadError::DataChecksum { logical }) if logical == DATA_AT
+        ));
+        let mut part = [0u8; 16];
+        assert!(matches!(
+            reader.read_into(&node, 2000, &mut part),
+            Err(ReadError::DataChecksum { logical }) if logical == DATA_AT
+        ));
+        assert!(matches!(
+            reader.read_data_to(&node, std::io::sink()),
+            Err(ReadError::DataChecksum { .. })
+        ));
+        assert_eq!(
+            reader.unverified_data().count(),
+            0,
+            "a strict read keeps none"
+        );
+
+        // A lenient read hands the bytes out as the volume holds them, which may be all that
+        // is left of the file, and keeps the sector it has no assurance of.
+        let mut reader = Reader::open_with(
+            forge.source(),
+            &OpenOptions::new().policy(ReadPolicy::Lenient),
+        )
+        .expect("it opens");
+        let node = reader.lookup(b"/data").expect("the file");
+        assert_eq!(
+            reader
+                .read_data(&node)
+                .expect("a lenient read hands it out")[100],
+            DATA_BYTE ^ 0xff
+        );
+        // Read again, a window at a time: the sector is one sector however often it is met.
+        reader
+            .read_into(&node, 2000, &mut part)
+            .expect("a lenient read");
+        assert_eq!(
+            reader.unverified_data().copied().collect::<Vec<_>>(),
+            vec![UnverifiedData {
+                tree: objectid::FS_TREE,
+                inode: 257,
+                logical: DATA_AT,
+                mismatch: true,
+            }]
+        );
+    }
+
+    #[test]
+    fn a_read_from_the_middle_of_a_sector_is_held_to_the_whole_sectors_checksum() {
+        // A checksum covers a sector, and a read may ask for sixteen bytes of one. The sector
+        // is read whole and held to its checksum, and the sixteen bytes are taken from it: a
+        // read that checked only what it was asked for would have nothing to check them
+        // against.
+        let mut bytes = [DATA_BYTE; 4096];
+        for (at, byte) in bytes.iter_mut().enumerate() {
+            *byte = (at % 251) as u8;
+        }
+        let forge = a_filesystem_with_checksums(&bytes, &bytes);
+        let mut reader = open(&forge);
+        let node = reader.lookup(b"/data").expect("the file");
+        let mut part = [0u8; 16];
+        assert_eq!(
+            reader.read_into(&node, 2000, &mut part).expect("it reads"),
+            16
+        );
+        assert_eq!(part, bytes[2000..2016]);
+        // The damage is outside the bytes asked for and inside the sector they are in.
+        let mut decayed = bytes;
+        decayed[5] ^= 1;
+        let forge = a_filesystem_with_checksums(&decayed, &bytes);
+        let mut reader = open(&forge);
+        let node = reader.lookup(b"/data").expect("the file");
+        assert!(matches!(
+            reader.read_into(&node, 2000, &mut part),
             Err(ReadError::DataChecksum { logical }) if logical == DATA_AT
         ));
     }

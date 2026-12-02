@@ -643,12 +643,46 @@ impl Forge {
         let mut forge = Self::new();
         forge.block(FS_TREE_AT, &fs_tree(FS_TREE_AT, objectid::FS_TREE, items));
         forge.data(DATA_AT, &[DATA_BYTE; 4096]);
-        forge.root_leaf(&[(
-            DiskKey::new(objectid::FS_TREE, ItemType::ROOT_ITEM, 0),
-            root_item(FS_TREE_AT, 0, ROOT_DIR),
-        )]);
+        forge.block(CSUM_TREE_AT, &csum_tree(DATA_AT, &[DATA_BYTE; 4096]));
+        // In key order, which the format requires of every tree and a walk checks: the
+        // filesystem tree is 5 and the checksum tree is 7.
+        forge.root_leaf(&[
+            (
+                DiskKey::new(objectid::FS_TREE, ItemType::ROOT_ITEM, 0),
+                root_item(FS_TREE_AT, 0, ROOT_DIR),
+            ),
+            csum_root(),
+        ]);
         forge
     }
+}
+
+/// Where a forged filesystem's checksum tree sits, clear of the blocks a gate places from
+/// [`FIRST_FREE_AT`] up.
+pub const CSUM_TREE_AT: u64 = FIRST_FREE_AT + 48 * NODE_SIZE as u64;
+
+/// The one leaf of a checksum tree recording a checksum for each sector of `covering`, as the
+/// data held from the logical address `at`.
+///
+/// What the tree vouches for is `covering`, which need not be the bytes a gate then puts at
+/// that address: the difference between the two is what a data checksum exists to catch.
+pub fn csum_tree(at: u64, covering: &[u8]) -> Vec<u8> {
+    leaf(
+        CSUM_TREE_AT,
+        objectid::CSUM_TREE,
+        &[(
+            DiskKey::new(objectid::EXTENT_CSUM, ItemType::EXTENT_CSUM, at),
+            csum_item(covering, NODE_SIZE),
+        )],
+    )
+}
+
+/// The root tree's record of the checksum tree [`csum_tree`] builds.
+pub fn csum_root() -> (DiskKey, Vec<u8>) {
+    (
+        DiskKey::new(objectid::CSUM_TREE, ItemType::ROOT_ITEM, 0),
+        root_item(CSUM_TREE_AT, 0, 0),
+    )
 }
 
 /// A root item naming the tree at `bytenr`, whose root directory is `root_dirid`.
