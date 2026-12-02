@@ -397,9 +397,9 @@ fn classify(err: &ReadError) -> (Category, Severity, Option<u64>) {
             (Category::Checkpoint, Severity::Integrity, Some(0))
         }
         ReadError::BadExtent { block, .. } => (Category::Record, Severity::Structural, *block),
-        ReadError::RepeatedDirectory { .. } | ReadError::MisplacedDirectory { .. } => {
-            (Category::Record, Severity::Integrity, None)
-        }
+        ReadError::RepeatedDirectory { .. }
+        | ReadError::RepeatedName { .. }
+        | ReadError::MisplacedDirectory { .. } => (Category::Record, Severity::Integrity, None),
         _ => (Category::Record, Severity::Structural, None),
     }
 }

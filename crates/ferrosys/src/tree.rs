@@ -318,7 +318,9 @@ impl Usage {
 ///
 /// The one place a listing's names are decided, for every family: what a walk would refuse to
 /// make a path of is refused here too, so a caller resolving a name it was listed reaches what
-/// a walk reaches.
+/// a walk reaches. A name the directory lists twice is held as a walk holds it: `policy`
+/// refuses the directory for it where it refuses integrity damage, and otherwise the listing
+/// keeps the entry listed first, as a walk yields it.
 #[cfg(any(
     feature = "ext",
     feature = "fat",
@@ -328,6 +330,7 @@ impl Usage {
 ))]
 pub(crate) fn listed<T>(
     family: Family,
+    policy: crate::policy::ReadPolicy,
     entries: impl IntoIterator<Item = (Vec<u8>, T)>,
 ) -> Result<Vec<(Vec<u8>, T)>, TreeError> {
     let mut out = Vec::new();
@@ -346,7 +349,20 @@ pub(crate) fn listed<T>(
         }
         out.push((name, keep));
     }
+    // A stable sort, so of two entries under one name the one listed first comes first.
     out.sort_by(|a, b| a.0.cmp(&b.0));
+    if let Some(pair) = out.windows(2).find(|pair| pair[0].0 == pair[1].0) {
+        if policy.is_fatal(crate::finding::Severity::Integrity) {
+            return Err(TreeError::Malformed {
+                family,
+                detail: format!(
+                    "a directory lists the name {} twice",
+                    crate::escape::printable(&pair[0].0)
+                ),
+            });
+        }
+        out.dedup_by(|later, earlier| later.0 == earlier.0);
+    }
     Ok(out)
 }
 
@@ -916,6 +932,31 @@ pub(crate) enum WalkFail<R, E> {
 #[cfg(test)]
 mod tests {
     use super::{NodeKind, TreeEntry};
+
+    #[cfg(feature = "ext")]
+    #[test]
+    fn a_listing_holds_a_name_listed_twice_as_a_walk_holds_it() {
+        use super::{TreeError, listed};
+        use crate::finding::Family;
+        use crate::policy::ReadPolicy;
+
+        let entries = || {
+            vec![
+                (b"b".to_vec(), 1),
+                (b"a".to_vec(), 2),
+                (b".".to_vec(), 3),
+                (b"b".to_vec(), 4),
+            ]
+        };
+        // The entry listed first, as a lenient walk yields it.
+        let lenient = listed(Family::Ext, ReadPolicy::Lenient, entries()).expect("lenient");
+        assert_eq!(lenient, vec![(b"a".to_vec(), 2), (b"b".to_vec(), 1)]);
+        let strict = listed(Family::Ext, ReadPolicy::Strict, entries());
+        assert!(
+            matches!(&strict, Err(TreeError::Malformed { detail, .. }) if detail == "a directory lists the name b twice"),
+            "{strict:?}"
+        );
+    }
 
     #[test]
     fn an_entry_has_no_second_name_until_one_is_declared() {

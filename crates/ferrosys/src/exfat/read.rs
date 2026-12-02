@@ -61,6 +61,7 @@
 
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::ops::ControlFlow;
+use std::rc::Rc;
 
 use crate::bytes::{get_u16, get_u32, get_u64};
 use crate::cluster_set::{ChainCursor, ClusterSet, Sought};
@@ -3791,14 +3792,18 @@ impl<R: Read + Seek> Reader<R> {
     }
 
     /// The child entries of `node` in reverse name order, so a stack pops them in order.
-    fn walk_children(&mut self, node: &Node, prefix: &[u8]) -> Result<Vec<WalkEntry>, ReadError> {
+    fn walk_children(
+        &mut self,
+        node: &Node,
+        prefix: &Rc<[u8]>,
+    ) -> Result<Vec<crate::walk::Unjoined<Node>>, ReadError> {
         let mut entries = self.walk_dir(node)?;
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         let mut children = Vec::new();
-        for e in entries.iter().rev() {
-            let path = crate::walk::child_path(prefix, &e.name)
-                .ok_or(ReadError::PathTooLong { limit: MAX_PATH })?;
-            children.push(WalkEntry { path, node: e.node });
+        for e in entries.into_iter().rev() {
+            let child = crate::walk::Unjoined::below(prefix, e.name, e.node)
+                .map_err(|_| ReadError::PathTooLong { limit: MAX_PATH })?;
+            children.push(child);
         }
         Ok(children)
     }
@@ -3896,13 +3901,14 @@ impl<R: Read + Seek> Reader<R> {
         // The clusters read as directory storage, each read once however many directories
         // reach it.
         let mut read = ClusterSet::new(self.layout.cluster_count);
-        let mut queue = vec![(Vec::new(), self.root())];
+        let mut queue = vec![crate::walk::Unjoined::root(self.root())];
         let mut names = 0usize;
         // The clusters the lengths of the streams reached so far come to.
         let mut recorded = 0u64;
         let cap = self.limits.max_walk_entries.min(self.max_names());
 
-        while let Some((label, node)) = queue.pop() {
+        while let Some(pending) = queue.pop() {
+            let (label, node) = pending.into_joined();
             if findings.is_full() {
                 return None;
             }
@@ -3956,13 +3962,13 @@ impl<R: Read + Seek> Reader<R> {
                 if let Some(past) = past {
                     findings.push(past.anomaly());
                 }
+                let prefix: Rc<[u8]> = Rc::from(label.as_slice());
                 for entry in entries {
                     names += 1;
                     if names > cap {
                         findings.push(ReadError::WalkTooLarge { limit: cap }.anomaly());
                         return None;
                     }
-                    let child = crate::walk::label(&label, &entry.name);
                     let descend = match entry.node.storage {
                         Storage::None => false,
                         Storage::Contiguous(first) | Storage::Chain(first) => {
@@ -3978,7 +3984,9 @@ impl<R: Read + Seek> Reader<R> {
                         }
                     };
                     if descend {
-                        queue.push((child, entry.node));
+                        queue.push(crate::walk::Unjoined::labelled(
+                            &prefix, entry.name, entry.node,
+                        ));
                     }
                 }
             } else {
@@ -4272,9 +4280,9 @@ impl<R: Read + Seek> crate::resolve::Resolve for Reader<R> {
 /// The exFAT family's half of the shared walk: a resolved entry on the frontier, a first
 /// cluster as the cycle key, and a directory listing as the children.
 impl<R: Read + Seek> crate::walk::Walk for Reader<R> {
-    /// A whole entry. Like FAT and unlike ext, there is nothing to re-read at the pop: an
+    /// A whole node. Like FAT and unlike ext, there is nothing to re-read at the pop: an
     /// exFAT [`Node`] is five fixed-size fields, so a locator would cost as much as the node.
-    type Pending = WalkEntry;
+    type Keep = Node;
     type Entry = WalkEntry;
     /// The directory's first cluster.
     type Key = u32;
@@ -4287,11 +4295,12 @@ impl<R: Read + Seek> crate::walk::Walk for Reader<R> {
     fn seed(&mut self) -> Result<crate::walk::Seed<Self>, ReadError> {
         let root = self.root();
         let occupied = root.storage.first_cluster().into_iter().collect();
-        Ok((self.walk_children(&root, &[])?, occupied))
+        Ok((self.walk_children(&root, &Rc::from(&[][..]))?, occupied))
     }
 
-    fn resolve(&mut self, pending: WalkEntry) -> Result<WalkEntry, ReadError> {
-        Ok(pending)
+    fn resolve(&mut self, pending: crate::walk::Unjoined<Node>) -> Result<WalkEntry, ReadError> {
+        let (path, node) = pending.into_joined();
+        Ok(WalkEntry { path, node })
     }
 
     fn descend_key(&self, entry: &WalkEntry) -> Option<u32> {
@@ -4301,8 +4310,11 @@ impl<R: Read + Seek> crate::walk::Walk for Reader<R> {
             .then(|| entry.node.storage.first_cluster())?
     }
 
-    fn children(&mut self, entry: &WalkEntry) -> Result<Vec<WalkEntry>, ReadError> {
-        self.walk_children(&entry.node, &entry.path)
+    fn children(
+        &mut self,
+        entry: &WalkEntry,
+    ) -> Result<Vec<crate::walk::Unjoined<Node>>, ReadError> {
+        self.walk_children(&entry.node, &Rc::from(entry.path.as_slice()))
     }
 
     fn repeated(&mut self, entry: &WalkEntry) -> Result<(), ReadError> {
@@ -4313,6 +4325,13 @@ impl<R: Read + Seek> crate::walk::Walk for Reader<R> {
         if self.policy.is_fatal(err.anomaly().severity) {
             return Err(err);
         }
+        Ok(())
+    }
+
+    /// The listing has judged it already: a name listed twice is two names equal once their
+    /// case is folded, which [`parse_dir`](Reader::parse_dir) holds every pair of a directory
+    /// to under the reader's policy, so one reaching the walk is one a lenient read passed.
+    fn repeated_name(&mut self, _: &crate::walk::Unjoined<Node>) -> Result<(), ReadError> {
         Ok(())
     }
 
@@ -4407,7 +4426,7 @@ impl<R: Read + Seek> FsTree for Reader<R> {
             return Err(crate::tree::not_a_directory(Family::ExFat));
         }
         let entries = self.read_dir(dir)?.into_iter().map(|e| (e.name, e.node));
-        Ok(crate::tree::listed(Family::ExFat, entries)?
+        Ok(crate::tree::listed(Family::ExFat, self.policy, entries)?
             .into_iter()
             .map(|(name, node)| Child::new(name, node_kind(&node), node))
             .collect())

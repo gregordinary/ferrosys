@@ -1720,6 +1720,21 @@ pub enum ReadError {
         /// The directory inode named twice.
         inode: u64,
     },
+    /// A directory lists one name twice. A lookup reaches one of the two entries and a listing
+    /// shows both, so the directory disagrees with itself about what the name is. A walk
+    /// yields the entry listed first; a strict read refuses the volume for the second, and a
+    /// lenient one passes it over.
+    #[error(
+        "directory inode {directory} lists the name {} twice",
+        crate::escape::printable(.name)
+    )]
+    #[non_exhaustive]
+    RepeatedName {
+        /// The directory listing the name.
+        directory: u64,
+        /// The name listed twice.
+        name: Vec<u8>,
+    },
     /// A directory entry names a directory from a directory other than the one it records as
     /// its parent. An APFS directory has one name, in its parent, so the volume contradicts
     /// itself, and the directory's subtree would be read where it does not belong. A strict

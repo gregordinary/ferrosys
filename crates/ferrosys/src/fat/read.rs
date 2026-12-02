@@ -62,6 +62,7 @@
 
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::ops::ControlFlow;
+use std::rc::Rc;
 
 use crate::bytes::get_u16;
 use crate::cluster_set::{ChainCursor, ClusterSet, Sought};
@@ -1263,10 +1264,10 @@ pub(crate) struct Placed {
 /// The FAT family's half of the shared walk: a resolved entry on the frontier, a first
 /// cluster as the cycle key, and a directory listing as the children.
 impl<R: Read + Seek> crate::walk::Walk for Reader<R> {
-    /// A whole entry and its parent. Unlike the ext family, there is nothing to re-read at
-    /// the pop: a FAT [`Node`] is four fixed-size fields, so a locator would cost as much as
-    /// the node.
-    type Pending = Placed;
+    /// A whole node, and the cluster its `..` must name. Unlike the ext family, there is
+    /// nothing to re-read at the pop: a FAT [`Node`] is four fixed-size fields, so a locator
+    /// would cost as much as the node.
+    type Keep = (Node, u32);
     type Entry = Placed;
     /// The directory's first cluster. The root region has none and is entered once by
     /// construction, so it needs no key.
@@ -1283,11 +1284,21 @@ impl<R: Read + Seek> crate::walk::Walk for Reader<R> {
             Storage::Chain(start) => vec![start],
             Storage::None | Storage::RootRegion => Vec::new(),
         };
-        Ok((self.walk_children(&root, &[], None)?, occupied))
+        Ok((
+            self.walk_children(&root, &Rc::from(&[][..]), None)?,
+            occupied,
+        ))
     }
 
-    fn resolve(&mut self, pending: Placed) -> Result<Placed, ReadError> {
-        Ok(pending)
+    fn resolve(
+        &mut self,
+        pending: crate::walk::Unjoined<(Node, u32)>,
+    ) -> Result<Placed, ReadError> {
+        let (path, (node, parent)) = pending.into_joined();
+        Ok(Placed {
+            entry: WalkEntry { path, node },
+            parent,
+        })
     }
 
     fn descend_key(&self, placed: &Placed) -> Option<u32> {
@@ -1302,8 +1313,12 @@ impl<R: Read + Seek> crate::walk::Walk for Reader<R> {
         }
     }
 
-    fn children(&mut self, placed: &Placed) -> Result<Vec<Placed>, ReadError> {
-        self.walk_children(&placed.entry.node, &placed.entry.path, Some(placed.parent))
+    fn children(
+        &mut self,
+        placed: &Placed,
+    ) -> Result<Vec<crate::walk::Unjoined<(Node, u32)>>, ReadError> {
+        let prefix = Rc::from(placed.entry.path.as_slice());
+        self.walk_children(&placed.entry.node, &prefix, Some(placed.parent))
     }
 
     fn repeated(&mut self, placed: &Placed) -> Result<(), ReadError> {
@@ -1314,6 +1329,13 @@ impl<R: Read + Seek> crate::walk::Walk for Reader<R> {
         if self.policy.is_fatal(err.anomaly().severity) {
             return Err(err);
         }
+        Ok(())
+    }
+
+    /// The listing has judged it already: a name listed twice is two names equal once their
+    /// case is folded, which [`parse_dir`](Reader::parse_dir) holds every pair of a directory
+    /// to under the reader's policy, so one reaching the walk is one a lenient read passed.
+    fn repeated_name(&mut self, _: &crate::walk::Unjoined<(Node, u32)>) -> Result<(), ReadError> {
         Ok(())
     }
 
@@ -3042,9 +3064,9 @@ impl<R: Read + Seek> Reader<R> {
     fn walk_children(
         &mut self,
         node: &Node,
-        prefix: &[u8],
+        prefix: &Rc<[u8]>,
         parent: Option<u32>,
-    ) -> Result<Vec<Placed>, ReadError> {
+    ) -> Result<Vec<crate::walk::Unjoined<(Node, u32)>>, ReadError> {
         let placement = match parent {
             Some(parent) => Placement::at(prefix, parent),
             None => Placement {
@@ -3056,13 +3078,10 @@ impl<R: Read + Seek> Reader<R> {
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         let here = self.parent_mark(node);
         let mut children = Vec::new();
-        for e in entries.iter().rev() {
-            let path = crate::walk::child_path(prefix, &e.name)
-                .ok_or(ReadError::PathTooLong { limit: MAX_PATH })?;
-            children.push(Placed {
-                entry: WalkEntry { path, node: e.node },
-                parent: here,
-            });
+        for e in entries.into_iter().rev() {
+            let child = crate::walk::Unjoined::below(prefix, e.name, (e.node, here))
+                .map_err(|_| ReadError::PathTooLong { limit: MAX_PATH })?;
+            children.push(child);
         }
         Ok(children)
     }
@@ -3549,7 +3568,7 @@ impl<R: Read + Seek> Reader<R> {
         // chains reach it.
         let mut read = ClusterSet::new(self.layout.clusters);
         // Each directory beside what its `..` must name; the root has none to name.
-        let mut queue = vec![(Vec::new(), self.root(), None)];
+        let mut queue = vec![crate::walk::Unjoined::root((self.root(), None))];
         if let Storage::Chain(start) = self.root().storage {
             visited.insert(start);
         }
@@ -3558,7 +3577,8 @@ impl<R: Read + Seek> Reader<R> {
         let mut recorded = 0u64;
         let cap = self.limits.max_walk_entries.min(self.max_names());
 
-        while let Some((label, node, parent)) = queue.pop() {
+        while let Some(pending) = queue.pop() {
+            let (label, (node, parent)) = pending.into_joined();
             if findings.is_full() {
                 // The tree is not fully walked, so the clusters it did not reach are not
                 // evidence of anything. Saying so is the only honest answer: the
@@ -3598,6 +3618,7 @@ impl<R: Read + Seek> Reader<R> {
                     findings.push(past.anomaly());
                 }
                 let here = self.parent_mark(&node);
+                let prefix: Rc<[u8]> = Rc::from(label.as_slice());
                 for entry in entries {
                     names += 1;
                     if names > cap {
@@ -3607,7 +3628,6 @@ impl<R: Read + Seek> Reader<R> {
                         // as allocated and unreferenced.
                         return None;
                     }
-                    let child = crate::walk::label(&label, &entry.name);
                     let descend = match entry.node.storage {
                         Storage::Chain(start) if entry.node.is_dir() => {
                             let first = visited.insert(start);
@@ -3623,7 +3643,11 @@ impl<R: Read + Seek> Reader<R> {
                         _ => false,
                     };
                     if descend || !entry.node.is_dir() {
-                        queue.push((child, entry.node, Some(here)));
+                        queue.push(crate::walk::Unjoined::labelled(
+                            &prefix,
+                            entry.name,
+                            (entry.node, Some(here)),
+                        ));
                     }
                 }
             } else if let Some(chain_bytes) = claimed {
@@ -4272,7 +4296,7 @@ impl<R: Read + Seek> FsTree for Reader<R> {
             return Err(crate::tree::not_a_directory(Family::Fat));
         }
         let entries = self.read_dir(dir)?.into_iter().map(|e| (e.name, e.node));
-        Ok(crate::tree::listed(Family::Fat, entries)?
+        Ok(crate::tree::listed(Family::Fat, self.policy, entries)?
             .into_iter()
             .map(|(name, node)| Child::new(name, node_kind(&node), node))
             .collect())
@@ -5949,12 +5973,14 @@ mod tests {
         cased[to + 13] = checksum;
         cased[to + 1] = b'R';
 
+        // A lenient walk keeps both entries of a pair that differ in case, since their paths
+        // differ, and one of a pair that is one path twice.
         for (what, bytes, path, entries) in [
             (
                 "one short name twice",
                 twice,
                 &b"/EFI/BOOT/BOOTX64.EFI"[..],
-                2,
+                1,
             ),
             ("a long name and a short one", alias, b"/readme.txt", 2),
             ("two long names", cased, b"/readme.txt", 2),
@@ -5972,7 +5998,7 @@ mod tests {
                     })
                     .count(),
                 entries,
-                "{what}: a lenient walk lists both: {paths:?}"
+                "{what}: a lenient walk lists each path once: {paths:?}"
             );
             let found: Vec<&Anomaly> = report
                 .anomalies()

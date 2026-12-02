@@ -41,6 +41,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::rc::Rc;
 
 use crate::acl::Acl;
 use crate::csum::{Checksummer, Crc32c};
@@ -6662,12 +6663,11 @@ impl<R: Read + Seek> crate::resolve::Resolve for Reader<R> {
 /// The ext family's half of the shared walk: an inode number on the frontier, an inode
 /// number as the cycle key, and a directory listing as the children.
 impl<R: Read + Seek> crate::walk::Walk for Reader<R> {
-    /// A path and an inode number, not an inode: an [`Inode`] carries its inline attribute
-    /// region, which is the inode size less 128 bytes, and holding one per pending name
-    /// would make the frontier cost what the whole tree does. The inode is read at the pop
-    /// instead, which is the same one read per name the listing would have done — moved,
-    /// not added.
-    type Pending = (Vec<u8>, u32);
+    /// An inode number, not an inode: an [`Inode`] carries its inline attribute region,
+    /// which is the inode size less 128 bytes, and holding one per pending name would make
+    /// the frontier cost what the whole tree does. The inode is read at the pop instead,
+    /// which is the same one read per name the listing would have done — moved, not added.
+    type Keep = u32;
     type Entry = WalkEntry;
     type Key = u32;
     type Error = ReadError;
@@ -6694,11 +6694,12 @@ impl<R: Read + Seek> crate::walk::Walk for Reader<R> {
             });
         }
         self.walk_dir_blocks = 0;
-        let children = self.walk_directory(ROOT_INO, &root, &[])?;
+        let children = self.walk_directory(ROOT_INO, &root, &Rc::from(&[][..]))?;
         Ok((children, vec![ROOT_INO]))
     }
 
-    fn resolve(&mut self, (path, number): Self::Pending) -> Result<WalkEntry, ReadError> {
+    fn resolve(&mut self, pending: crate::walk::Unjoined<u32>) -> Result<WalkEntry, ReadError> {
+        let (path, number) = pending.into_joined();
         let inode = self.inode(number)?;
         // A name leading to an inode that is no kind of file is a tree with a hole where
         // the name is. A strict walk refuses it, and a lenient one hands the inode out as
@@ -6723,13 +6724,26 @@ impl<R: Read + Seek> crate::walk::Walk for Reader<R> {
         is_dir(&entry.inode).then_some(entry.number)
     }
 
-    fn children(&mut self, entry: &WalkEntry) -> Result<Vec<Self::Pending>, ReadError> {
-        self.walk_directory(entry.number, &entry.inode, &entry.path)
+    fn children(
+        &mut self,
+        entry: &WalkEntry,
+    ) -> Result<Vec<crate::walk::Unjoined<u32>>, ReadError> {
+        self.walk_directory(entry.number, &entry.inode, &Rc::from(entry.path.as_slice()))
     }
 
     fn repeated(&mut self, entry: &WalkEntry) -> Result<(), ReadError> {
         let err = ReadError::RepeatedDirectory {
             inode: entry.number,
+        };
+        if self.policy.is_fatal(err.anomaly().severity) {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn repeated_name(&mut self, pending: &crate::walk::Unjoined<u32>) -> Result<(), ReadError> {
+        let err = ReadError::RepeatedName {
+            inode: *pending.keep(),
         };
         if self.policy.is_fatal(err.anomaly().severity) {
             return Err(err);
@@ -6754,8 +6768,8 @@ impl<R: Read + Seek> Reader<R> {
         &mut self,
         number: u32,
         inode: &Inode,
-        prefix: &[u8],
-    ) -> Result<Vec<(Vec<u8>, u32)>, ReadError> {
+        prefix: &Rc<[u8]>,
+    ) -> Result<Vec<crate::walk::Unjoined<u32>>, ReadError> {
         let mut spent = self.walk_dir_blocks;
         let within = self.spend_directory_blocks(&mut spent, inode);
         self.walk_dir_blocks = spent;
@@ -6765,21 +6779,22 @@ impl<R: Read + Seek> Reader<R> {
         self.walk_children(inode, prefix)
     }
 
-    /// The names below directory `inode`, each as a path and an inode number, in reverse
-    /// name order so a stack pops them in name order. `.` and `..` are skipped.
+    /// The names below directory `inode`, each beside the directory's path with its inode
+    /// number, in reverse name order so a stack pops them in name order. `.` and `..` are
+    /// skipped.
     ///
     /// The inode itself is deliberately not read here: the walk reads it when the name comes
-    /// off the stack, so a pending name costs its path and four bytes rather than a whole
+    /// off the stack, so a pending name costs its name and four bytes rather than a whole
     /// [`Inode`].
     fn walk_children(
         &mut self,
         inode: &Inode,
-        prefix: &[u8],
-    ) -> Result<Vec<(Vec<u8>, u32)>, ReadError> {
+        prefix: &Rc<[u8]>,
+    ) -> Result<Vec<crate::walk::Unjoined<u32>>, ReadError> {
         let mut entries = self.read_dir(inode)?;
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         let mut children = Vec::new();
-        for e in entries.iter().rev() {
+        for e in entries.into_iter().rev() {
             // The two entries a directory holds for itself and its parent are not names
             // below it, so no path is built from either. A name no directory could hold
             // needs no test here: `read_dir` above either refused it or left it out, so
@@ -6787,9 +6802,9 @@ impl<R: Read + Seek> Reader<R> {
             if crate::path::is_dot_entry(&e.name) {
                 continue;
             }
-            let path = crate::walk::child_path(prefix, &e.name)
-                .ok_or(ReadError::PathTooLong { limit: MAX_PATH })?;
-            children.push((path, e.inode));
+            let child = crate::walk::Unjoined::below(prefix, e.name, e.inode)
+                .map_err(|_| ReadError::PathTooLong { limit: MAX_PATH })?;
+            children.push(child);
         }
         Ok(children)
     }
@@ -6961,7 +6976,7 @@ impl<R: Read + Seek> FsTree for Reader<R> {
         }
         let entries = self.read_dir(dir)?.into_iter().map(|e| (e.name, e.inode));
         let mut out = Vec::new();
-        for (name, number) in crate::tree::listed(Family::Ext, entries)? {
+        for (name, number) in crate::tree::listed(Family::Ext, self.policy, entries)? {
             let inode = self.inode(number)?;
             let kind = node_kind(self, number, &inode)?;
             out.push(Child::new(name, kind, inode));
@@ -10537,6 +10552,30 @@ mod tests {
             (Severity::Integrity, Category::Directory, Some(ROOT_INO))
         );
         assert!(named.detail.contains("repeats a name"), "{}", named.detail);
+        // A strict walk refuses the tree for the second entry, and a lenient one yields `/a`
+        // once: the file the directory lists first.
+        assert!(matches!(
+            r.walk(),
+            Err(ReadError::RepeatedName { inode }) if inode == b
+        ));
+        let a = Reader::open(std::io::Cursor::new(&pristine))
+            .unwrap()
+            .lookup(b"/a")
+            .unwrap()
+            .0;
+        let walked = Reader::open_with(
+            std::io::Cursor::new(&twice),
+            &OpenOptions::new().policy(ReadPolicy::Lenient),
+        )
+        .unwrap()
+        .walk()
+        .expect("a lenient walk passes the repeat over");
+        let named_a: Vec<u32> = walked
+            .iter()
+            .filter(|e| e.path == b"/a")
+            .map(|e| e.number)
+            .collect();
+        assert_eq!(named_a, [a]);
 
         let mut two_names = pristine.clone();
         two_names[at..at + 4].copy_from_slice(&d.to_le_bytes());

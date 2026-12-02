@@ -1598,6 +1598,23 @@ pub enum ReadError {
         /// The directory's inode.
         inode: u64,
     },
+    /// A directory lists one name twice. A lookup reaches one of the two entries and a listing
+    /// shows both, so the directory disagrees with itself about what the name is. A walk
+    /// yields the entry listed first; a strict read refuses the filesystem for the second, and
+    /// a lenient one passes it over.
+    #[error(
+        "directory inode {directory} of subvolume {tree} lists the name {} twice",
+        crate::escape::printable(.name)
+    )]
+    #[non_exhaustive]
+    RepeatedName {
+        /// The subvolume the directory is in.
+        tree: u64,
+        /// The directory's inode.
+        directory: u64,
+        /// The name listed twice.
+        name: Vec<u8>,
+    },
     /// A directory entry names something that is neither an inode nor a subvolume.
     #[error("an entry of inode {inode} in subvolume {tree}: {fault} (item type {kind})")]
     #[non_exhaustive]

@@ -3,9 +3,9 @@
 //! Walking a filesystem tree is the same algorithm whatever the format: seed a frontier from
 //! the root's children, pop a name, descend into it the first time its directory is reached,
 //! push its children in reverse order so they pop in order, and yield each name once. What
-//! differs between the families is three things and no more — what sits on the frontier, what
-//! identifies a directory for the cycle check, and how a name's children are read — and
-//! [`Walk`] is exactly those three.
+//! differs between the families is three things and no more — what a family keeps of a name
+//! on the frontier, what identifies a directory for the cycle check, and how a name's children
+//! are read — and [`Walk`] is exactly those three.
 //!
 //! # The bounds are the reason this is one function
 //!
@@ -21,7 +21,10 @@
 //!   distinct directories may map the same storage — so bounding only the names *popped*
 //!   would leave the stack bounded by the cap times a directory's fan-out rather than by the
 //!   cap. Every name pushed is a name this walk must yield, so a frontier already past what
-//!   is left of the cap is a walk past it, reported before the memory is spent.
+//!   is left of the cap is a walk past it, reported before the memory is spent. And what each
+//!   name pushed costs is its own bytes: the path of the directory that lists it is held
+//!   once, shared by every name the directory lists, and joined to the name when it comes
+//!   off the frontier — see [`Unjoined`].
 //! - **Depth.** An explicit stack rather than recursion, so a tree nested arbitrarily deep is
 //!   walked without a call-stack bound.
 //!
@@ -29,19 +32,30 @@
 //! what a walk *returns* — a walk missing one is a walk that works on every sound filesystem
 //! and runs without end on a crafted one. So they are stated here, once, and a family
 //! supplies only what it genuinely decides.
+//!
+//! # One path, one name
+//!
+//! A walk yields each path once. A directory that lists one name twice is a tree in which a
+//! lookup reaches one entry and a listing shows two, and a consumer writing both writes the
+//! second through the first: a symbolic link, then a directory of that name, then a file
+//! below it, is a file written wherever the link points. So the walk yields the entry the
+//! directory lists first and passes over the rest, and the family judges each repeat under
+//! its read policy, as it judges a directory reached twice.
 
 use std::collections::HashSet;
 use std::hash::Hash;
+use std::rc::Rc;
 
 use crate::policy::MAX_PATH;
 
 /// What a depth-first walk needs of a filesystem's reader.
 pub(crate) trait Walk {
-    /// What sits on the frontier: the least a family needs to visit a name later.
+    /// What a family keeps beside a name on the frontier: the least it needs to visit the
+    /// name later.
     ///
     /// A family that can re-read a node cheaply keeps a locator here rather than the node
     /// itself, since the frontier holds every name reached and not yet visited.
-    type Pending;
+    type Keep;
 
     /// What a visitor is handed: the resolved name.
     type Entry;
@@ -62,27 +76,122 @@ pub(crate) trait Walk {
     /// The root has no name, so a walk seeds from its children rather than from it.
     fn seed(&mut self) -> Result<Seed<Self>, Self::Error>;
 
-    /// Resolve a frontier element into the entry a visitor receives.
-    fn resolve(&mut self, pending: Self::Pending) -> Result<Self::Entry, Self::Error>;
+    /// Resolve a name off the frontier into the entry a visitor receives.
+    fn resolve(&mut self, pending: Unjoined<Self::Keep>) -> Result<Self::Entry, Self::Error>;
 
     /// The key to descend under, or `None` for an entry that is not a directory with
     /// storage to descend into.
     fn descend_key(&self, entry: &Self::Entry) -> Option<Self::Key>;
 
     /// The names below `entry`, in reverse name order so a stack pops them in order.
-    fn children(&mut self, entry: &Self::Entry) -> Result<Vec<Self::Pending>, Self::Error>;
+    fn children(&mut self, entry: &Self::Entry) -> Result<Vec<Unjoined<Self::Keep>>, Self::Error>;
 
     /// Judge `entry`, a directory whose identity the walk has already reached: a cycle, or a
     /// second name for one directory. The walk does not descend into it again whatever this
     /// answers; the answer is whether the reader's policy refuses the tree for it.
     fn repeated(&mut self, entry: &Self::Entry) -> Result<(), Self::Error>;
 
+    /// Judge `pending`, a name its directory lists after an entry of the same name. The walk
+    /// yields the first entry and passes this one over whatever this answers; the answer is
+    /// whether the reader's policy refuses the tree for it.
+    fn repeated_name(&mut self, pending: &Unjoined<Self::Keep>) -> Result<(), Self::Error>;
+
     /// The failure this family reports for a walk past `limit` names.
     fn too_large(limit: usize) -> Self::Error;
 }
 
 /// What a walk starts from: the root's children, and the keys already occupied.
-pub(crate) type Seed<W> = (Vec<<W as Walk>::Pending>, Vec<<W as Walk>::Key>);
+pub(crate) type Seed<W> = (Vec<Unjoined<<W as Walk>::Keep>>, Vec<<W as Walk>::Key>);
+
+/// A name on a walk's frontier, beside the path of the directory that lists it.
+///
+/// A directory's path is held once, shared by every name the directory lists, and a name is
+/// joined to it when it comes off the frontier. So a pending name costs its own bytes and what
+/// its family keeps, however deep its directory is: a frontier holding each name's whole path
+/// costs the names a directory lists times the directory's path, which a deep directory of
+/// many names makes many times the image that describes it.
+pub(crate) struct Unjoined<T> {
+    parent: Rc<[u8]>,
+    name: Vec<u8>,
+    keep: T,
+}
+
+impl<T> Unjoined<T> {
+    /// `name` below the directory at `parent`, or, where the path the two make is longer than
+    /// [`MAX_PATH`], that path.
+    ///
+    /// The path is measured where the name is listed and built where it is visited, so a walk
+    /// refuses a path past the bound at the directory listing it.
+    pub(crate) fn below(parent: &Rc<[u8]>, name: Vec<u8>, keep: T) -> Result<Self, Vec<u8>> {
+        if parent.len() + 1 + name.len() > MAX_PATH {
+            return Err(join(parent, &name));
+        }
+        Ok(Self {
+            parent: Rc::clone(parent),
+            name,
+            keep,
+        })
+    }
+
+    /// `name` below the directory a scan calls `parent`, named by a [`label`], which no depth
+    /// stops.
+    #[cfg(any(feature = "fat", feature = "exfat", feature = "apfs"))]
+    pub(crate) fn labelled(parent: &Rc<[u8]>, name: Vec<u8>, keep: T) -> Self {
+        Self {
+            parent: Rc::clone(parent),
+            name,
+            keep,
+        }
+    }
+
+    /// The root of a scan, which no directory lists: its label is empty, and the names below
+    /// it are labelled from there.
+    #[cfg(any(feature = "fat", feature = "exfat"))]
+    pub(crate) fn root(keep: T) -> Self {
+        Self {
+            parent: Rc::from(&[][..]),
+            name: Vec::new(),
+            keep,
+        }
+    }
+
+    /// The name, as its directory lists it.
+    pub(crate) fn name(&self) -> &[u8] {
+        &self.name
+    }
+
+    /// What the family kept to visit the name.
+    #[cfg(any(test, feature = "ext", feature = "btrfs", feature = "apfs"))]
+    pub(crate) fn keep(&self) -> &T {
+        &self.keep
+    }
+
+    /// The name's path, or a scan's label for it.
+    ///
+    /// One join serves both: a label is the path itself wherever the path is within
+    /// [`MAX_PATH`], and [`below`](Self::below) holds every walk's path within it.
+    pub(crate) fn joined(&self) -> Vec<u8> {
+        if self.name.is_empty() {
+            self.parent.to_vec()
+        } else {
+            label(&self.parent, &self.name)
+        }
+    }
+
+    /// The name's [joined](Self::joined) path or label, and what the family kept.
+    pub(crate) fn into_joined(self) -> (Vec<u8>, T) {
+        (self.joined(), self.keep)
+    }
+}
+
+/// `prefix`, a separator, and `name`.
+fn join(prefix: &[u8], name: &[u8]) -> Vec<u8> {
+    let mut path = Vec::with_capacity(prefix.len() + 1 + name.len());
+    path.extend_from_slice(prefix);
+    path.push(b'/');
+    path.extend_from_slice(name);
+    path
+}
 
 /// Walk every name below the root, calling `visit` for each in depth-first order with a
 /// parent before its children and siblings in name order.
@@ -112,6 +221,7 @@ where
     let mut visited: HashSet<W::Key> = HashSet::new();
     let (mut stack, seeded) = walk.seed().map_err(E::from)?;
     visited.extend(seeded);
+    distinct(walk, &mut stack).map_err(E::from)?;
 
     // The root's own children are the first frontier, and answer to the bound below like
     // every later one.
@@ -130,7 +240,8 @@ where
         // terminate, and the family judges it rather than this passing it over unasked.
         if let Some(key) = walk.descend_key(&entry) {
             if visited.insert(key) {
-                let children = walk.children(&entry).map_err(E::from)?;
+                let mut children = walk.children(&entry).map_err(E::from)?;
+                distinct(walk, &mut children).map_err(E::from)?;
                 // The cap bounds the names *pushed*, not only the names popped — see the
                 // module documentation for why the difference matters.
                 if seen
@@ -150,22 +261,41 @@ where
     Ok(())
 }
 
-/// The absolute path `name` has below `prefix`, or `None` where it would exceed
-/// [`MAX_PATH`].
+/// Pass over each name of `batch`, one directory's listing, that an entry earlier in the
+/// listing already holds, once the family has judged it.
 ///
-/// Every path a walk builds goes through here, so the bound holds for every family and the
-/// separator is placed one way. The refusal is `None` rather than an error because the error
-/// is the family's; each maps it to its own.
-pub(crate) fn child_path(prefix: &[u8], name: &[u8]) -> Option<Vec<u8>> {
-    let mut path = Vec::with_capacity(prefix.len() + 1 + name.len());
-    path.extend_from_slice(prefix);
-    path.push(b'/');
-    path.extend_from_slice(name);
-    (path.len() <= MAX_PATH).then_some(path)
+/// `batch` is in reverse listing order, as a stack takes it, so the entry kept of each name is
+/// the one the directory lists first.
+fn distinct<W: Walk>(walk: &mut W, batch: &mut Vec<Unjoined<W::Keep>>) -> Result<(), W::Error> {
+    let mut repeats = Vec::new();
+    {
+        let mut held = HashSet::with_capacity(batch.len());
+        for (at, pending) in batch.iter().enumerate().rev() {
+            if !held.insert(pending.name()) {
+                repeats.push(at);
+            }
+        }
+    }
+    if repeats.is_empty() {
+        return Ok(());
+    }
+    for &at in &repeats {
+        walk.repeated_name(&batch[at])?;
+    }
+    // `repeats` descends, so it is taken from its end to meet the indices in order.
+    let mut index = 0;
+    batch.retain(|_| {
+        let repeat = repeats.last() == Some(&index);
+        if repeat {
+            repeats.pop();
+        }
+        index += 1;
+        !repeat
+    });
+    Ok(())
 }
 
 /// What marks a scan's label as the end of a path rather than the whole of one.
-#[cfg(any(feature = "fat", feature = "exfat", feature = "apfs"))]
 const ELIDED: &[u8] = "\u{2026}".as_bytes();
 
 /// What a scan calls `name` below `prefix`, which is the scan's own name for the directory
@@ -178,12 +308,8 @@ const ELIDED: &[u8] = "\u{2026}".as_bytes();
 /// label is at most [`MAX_PATH`] bytes, so what one costs stays the same however deep the
 /// tree goes, where a path's cost grows with its depth and a deep tree's paths cost the scan
 /// their sum.
-#[cfg(any(feature = "fat", feature = "exfat", feature = "apfs"))]
 pub(crate) fn label(prefix: &[u8], name: &[u8]) -> Vec<u8> {
-    let mut label = Vec::with_capacity(prefix.len() + 1 + name.len());
-    label.extend_from_slice(prefix);
-    label.push(b'/');
-    label.extend_from_slice(name);
+    let label = join(prefix, name);
     if label.len() <= MAX_PATH {
         return label;
     }
@@ -197,9 +323,9 @@ pub(crate) fn label(prefix: &[u8], name: &[u8]) -> Vec<u8> {
     elided
 }
 
-/// The frontier the names `entries` make below `path`: each joined to it, with what the
-/// family keeps to visit it later, in reverse order so a stack pops them in the order the
-/// directory stores them.
+/// The frontier the names `entries` make below `path`: each beside it, with what the family
+/// keeps to visit it later, in reverse order so a stack pops them in the order the directory
+/// stores them.
 ///
 /// A name no directory can hold stops the walk here rather than becoming a path, as `hostile`
 /// says: a name carrying a separator would traverse out of its own directory in every path
@@ -207,49 +333,44 @@ pub(crate) fn label(prefix: &[u8], name: &[u8]) -> Vec<u8> {
 /// this crate builds is `too_long`, given the path as far as it went.
 #[cfg(any(feature = "btrfs", feature = "apfs"))]
 pub(crate) fn frontier<T, E>(
-    path: &[u8],
+    path: &Rc<[u8]>,
     entries: impl IntoIterator<Item = (Vec<u8>, T)>,
     hostile: impl Fn(Vec<u8>) -> E,
     too_long: impl Fn(Vec<u8>) -> E,
-) -> Result<Vec<(Vec<u8>, T)>, E> {
-    frontier_by(path, entries, hostile, |path, name| {
-        child_path(path, name).ok_or_else(|| {
-            let mut long = path.to_vec();
-            long.push(b'/');
-            long.extend_from_slice(name);
-            too_long(long)
-        })
+) -> Result<Vec<Unjoined<T>>, E> {
+    frontier_by(entries, hostile, |name, keep| {
+        Unjoined::below(path, name, keep).map_err(&too_long)
     })
 }
 
 /// The frontier a scan makes of the names `entries` below the directory it calls `prefix`:
-/// [`frontier`]'s, with each name a [`label`] rather than a path, so no depth stops it.
+/// [`frontier`]'s, with each name to be [labelled](label) rather than given a path, so no
+/// depth stops it.
 #[cfg(feature = "apfs")]
 pub(crate) fn labelled_frontier<T, E>(
-    prefix: &[u8],
+    prefix: &Rc<[u8]>,
     entries: impl IntoIterator<Item = (Vec<u8>, T)>,
     hostile: impl Fn(Vec<u8>) -> E,
-) -> Result<Vec<(Vec<u8>, T)>, E> {
-    frontier_by(prefix, entries, hostile, |prefix, name| {
-        Ok(label(prefix, name))
+) -> Result<Vec<Unjoined<T>>, E> {
+    frontier_by(entries, hostile, |name, keep| {
+        Ok(Unjoined::labelled(prefix, name, keep))
     })
 }
 
-/// The frontier `entries` make below `prefix`, each name joined to it by `join`, refusing a
-/// name no directory can hold.
+/// The frontier `entries` make, each name placed by `place`, refusing a name no directory can
+/// hold.
 #[cfg(any(feature = "btrfs", feature = "apfs"))]
 fn frontier_by<T, E>(
-    prefix: &[u8],
     entries: impl IntoIterator<Item = (Vec<u8>, T)>,
     hostile: impl Fn(Vec<u8>) -> E,
-    join: impl Fn(&[u8], &[u8]) -> Result<Vec<u8>, E>,
-) -> Result<Vec<(Vec<u8>, T)>, E> {
+    place: impl Fn(Vec<u8>, T) -> Result<Unjoined<T>, E>,
+) -> Result<Vec<Unjoined<T>>, E> {
     let mut out = Vec::new();
     for (name, keep) in entries {
         if crate::path::is_hostile_component(&name) {
             return Err(hostile(name));
         }
-        out.push((join(prefix, &name)?, keep));
+        out.push(place(name, keep)?);
     }
     out.reverse();
     Ok(out)
@@ -257,7 +378,9 @@ fn frontier_by<T, E>(
 
 #[cfg(test)]
 mod tests {
-    use super::{Seed, Walk, child_path, drive};
+    use std::rc::Rc;
+
+    use super::{Seed, Unjoined, Walk, drive};
     use crate::policy::MAX_PATH;
 
     /// A tree of named directories by number, with the root as 0, and a refusal to give for
@@ -269,7 +392,7 @@ mod tests {
     }
 
     impl Walk for Graph {
-        type Pending = (Vec<u8>, u32);
+        type Keep = u32;
         type Entry = (Vec<u8>, u32);
         type Key = u32;
         type Error = Vec<u8>;
@@ -283,19 +406,22 @@ mod tests {
             Ok((self.children(&root)?, vec![0]))
         }
 
-        fn resolve(&mut self, pending: (Vec<u8>, u32)) -> Result<(Vec<u8>, u32), Vec<u8>> {
-            Ok(pending)
+        fn resolve(&mut self, pending: Unjoined<u32>) -> Result<(Vec<u8>, u32), Vec<u8>> {
+            Ok(pending.into_joined())
         }
 
         fn descend_key(&self, entry: &(Vec<u8>, u32)) -> Option<u32> {
             Some(entry.1)
         }
 
-        fn children(&mut self, entry: &(Vec<u8>, u32)) -> Result<Vec<(Vec<u8>, u32)>, Vec<u8>> {
+        fn children(&mut self, entry: &(Vec<u8>, u32)) -> Result<Vec<Unjoined<u32>>, Vec<u8>> {
+            let parent: Rc<[u8]> = Rc::from(entry.0.as_slice());
             Ok(self.children[entry.1 as usize]
                 .iter()
                 .rev()
-                .map(|(name, number)| (child_path(&entry.0, name.as_bytes()).unwrap(), *number))
+                .map(|(name, number)| {
+                    Unjoined::below(&parent, name.as_bytes().to_vec(), *number).expect("short")
+                })
                 .collect())
         }
 
@@ -307,9 +433,29 @@ mod tests {
             Ok(())
         }
 
+        fn repeated_name(&mut self, pending: &Unjoined<u32>) -> Result<(), Vec<u8>> {
+            let mut named = pending.name().to_vec();
+            named.extend_from_slice(format!(" {}", pending.keep()).as_bytes());
+            if self.refuse {
+                return Err(named);
+            }
+            self.repeats.push(named);
+            Ok(())
+        }
+
         fn too_large(_: usize) -> Vec<u8> {
             b"too large".to_vec()
         }
+    }
+
+    /// Every entry a walk of `graph` yields, in order.
+    fn walked(graph: &mut Graph) -> Result<Vec<(Vec<u8>, u32)>, Vec<u8>> {
+        let mut seen = Vec::new();
+        drive(graph, |_, entry: (Vec<u8>, u32)| -> Result<(), Vec<u8>> {
+            seen.push(entry);
+            Ok(())
+        })?;
+        Ok(seen)
     }
 
     #[test]
@@ -322,23 +468,60 @@ mod tests {
             repeats: Vec::new(),
         };
         let mut lenient = graph(false);
-        let mut seen = Vec::new();
-        drive(
-            &mut lenient,
-            |_, entry: (Vec<u8>, u32)| -> Result<(), Vec<u8>> {
-                seen.push(entry.0);
-                Ok(())
-            },
-        )
-        .expect("a lenient walk passes the repeat over");
-        assert_eq!(seen, vec![b"/a".to_vec(), b"/a/b".to_vec()]);
+        let seen = walked(&mut lenient).expect("a lenient walk passes the repeat over");
+        let paths: Vec<_> = seen.into_iter().map(|(path, _)| path).collect();
+        assert_eq!(paths, vec![b"/a".to_vec(), b"/a/b".to_vec()]);
         assert_eq!(lenient.repeats, vec![b"/a/b".to_vec()]);
 
         let mut strict = graph(true);
-        let refused = drive(&mut strict, |_, _: (Vec<u8>, u32)| -> Result<(), Vec<u8>> {
-            Ok(())
-        });
-        assert_eq!(refused, Err(b"/a/b".to_vec()));
+        assert_eq!(walked(&mut strict), Err(b"/a/b".to_vec()));
+    }
+
+    #[test]
+    fn a_name_listed_twice_is_yielded_once_as_the_first_entry_and_judged_by_the_family() {
+        // The root lists `link` as directory 1 and then as directory 2, and directory 1 lists
+        // `x` twice. A walk yields each path once, the entry listed first, and descends only
+        // into what that entry names; the family is asked about each repeat, in the root and
+        // below it.
+        let graph = |refuse| Graph {
+            children: vec![
+                vec![("link", 1), ("link", 2), ("other", 3)],
+                vec![("x", 4), ("x", 5)],
+                vec![("below", 6)],
+                vec![],
+                vec![],
+                vec![],
+                vec![],
+            ],
+            refuse,
+            repeats: Vec::new(),
+        };
+        let mut lenient = graph(false);
+        let seen = walked(&mut lenient).expect("a lenient walk passes the repeats over");
+        assert_eq!(
+            seen,
+            vec![
+                (b"/link".to_vec(), 1),
+                (b"/link/x".to_vec(), 4),
+                (b"/other".to_vec(), 3),
+            ]
+        );
+        assert_eq!(lenient.repeats, vec![b"link 2".to_vec(), b"x 5".to_vec()]);
+
+        let mut strict = graph(true);
+        assert_eq!(walked(&mut strict), Err(b"link 2".to_vec()));
+    }
+
+    #[test]
+    fn the_names_one_directory_lists_share_its_path_and_are_joined_when_visited() {
+        let parent: Rc<[u8]> = Rc::from(&b"/etc"[..]);
+        let names = ["hostname", "hosts", "passwd"]
+            .map(|name| Unjoined::below(&parent, name.as_bytes().to_vec(), ()).expect("short"));
+        // One copy of the directory's path, however many names it lists.
+        assert_eq!(Rc::strong_count(&parent), 1 + names.len());
+        assert!(names.iter().all(|n| Rc::ptr_eq(&n.parent, &parent)));
+        let [first, ..] = names;
+        assert_eq!(first.into_joined().0, b"/etc/hostname");
     }
 
     #[cfg(any(feature = "fat", feature = "exfat", feature = "apfs"))]
@@ -381,16 +564,24 @@ mod tests {
     }
 
     #[test]
-    fn a_child_path_joins_with_one_separator_and_stops_at_the_bound() {
-        assert_eq!(child_path(b"", b"etc").as_deref(), Some(&b"/etc"[..]));
+    fn a_path_is_joined_with_one_separator_and_refused_past_the_bound_where_it_is_listed() {
+        let root: Rc<[u8]> = Rc::from(&b""[..]);
+        let etc: Rc<[u8]> = Rc::from(&b"/etc"[..]);
+        let joined = |parent: &Rc<[u8]>, name: &[u8]| {
+            Unjoined::below(parent, name.to_vec(), ()).map(|n| n.into_joined().0)
+        };
+        assert_eq!(joined(&root, b"etc").as_deref(), Ok(&b"/etc"[..]));
         assert_eq!(
-            child_path(b"/etc", b"hostname").as_deref(),
-            Some(&b"/etc/hostname"[..])
+            joined(&etc, b"hostname").as_deref(),
+            Ok(&b"/etc/hostname"[..])
         );
         // The bound is on the whole path, and it is inclusive: a path exactly at the limit is
-        // one a walk yields.
+        // one a walk yields, and one byte past it is refused with the path it would make.
         let deep = vec![b'a'; MAX_PATH - 1];
-        assert_eq!(child_path(b"", &deep).map(|p| p.len()), Some(MAX_PATH));
-        assert_eq!(child_path(b"", &vec![b'a'; MAX_PATH]), None);
+        assert_eq!(joined(&root, &deep).map(|p| p.len()), Ok(MAX_PATH));
+        assert_eq!(
+            joined(&root, &vec![b'a'; MAX_PATH]).map_err(|p| p.len()),
+            Err(MAX_PATH + 1)
+        );
     }
 }

@@ -34,6 +34,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, Write};
+use std::rc::Rc;
 
 use crate::compress::Algorithm;
 use crate::fidelity::Synthesis;
@@ -1872,22 +1873,18 @@ impl<R: Read + Seek> Reader<R> {
     fn pending_children(
         &mut self,
         dir: &Node,
-        path: &[u8],
-    ) -> Result<Vec<(Vec<u8>, Node, DiskKey)>, ReadError> {
+        path: &Rc<[u8]>,
+    ) -> Result<Vec<crate::walk::Unjoined<(Node, DiskKey)>>, ReadError> {
         let entries = self
             .read_dir(dir)?
             .into_iter()
-            .map(|e| (e.name, e.location));
-        let pending = crate::walk::frontier(
+            .map(|e| (e.name, (*dir, e.location)));
+        crate::walk::frontier(
             path,
             entries,
             |name| ReadError::HostileName { name },
             |path| ReadError::PathTooLong { path },
-        )?;
-        Ok(pending
-            .into_iter()
-            .map(|(child, location)| (child, *dir, location))
-            .collect())
+        )
     }
 
     /// The node the entry `name` of directory `dir` names by `location`.
@@ -2602,14 +2599,14 @@ impl<R: Read + Seek> crate::resolve::Resolve for Reader<R> {
 /// element carries **the subvolume its parent was in**: a location naming an inode is an inode
 /// of that same tree, and one naming a root is where another tree begins.
 impl<R: Read + Seek> crate::walk::Walk for Reader<R> {
-    /// A name reached and not yet visited: its path, the directory holding it, and the key of
+    /// What a name reached and not yet visited keeps: the directory holding it, and the key of
     /// what it names.
     ///
     /// The node itself is not kept. The frontier holds every name reached and not yet visited,
     /// and re-reading an inode is one descent — so what rides here is the least that can find
     /// it again: the holding directory's node is a copy of a few words, and it is what says
     /// whether an entry naming a subvolume is the one the subvolume is linked by.
-    type Pending = (Vec<u8>, Node, DiskKey);
+    type Keep = (Node, DiskKey);
     type Entry = WalkEntry;
     type Key = (u64, u64);
     type Error = ReadError;
@@ -2620,17 +2617,17 @@ impl<R: Read + Seek> crate::walk::Walk for Reader<R> {
 
     fn seed(&mut self) -> Result<crate::walk::Seed<Self>, ReadError> {
         let root = self.root()?;
-        let children = self.pending_children(&root, b"")?;
+        let children = self.pending_children(&root, &Rc::from(&[][..]))?;
         Ok((children, vec![(root.tree, root.inode)]))
     }
 
-    fn resolve(&mut self, pending: Self::Pending) -> Result<WalkEntry, ReadError> {
-        let (path, dir, location) = pending;
-        let name = crate::path::canonical_parts(&path)
-            .last()
-            .copied()
-            .unwrap_or_default();
-        let node = self.at_location(&dir, name, location)?;
+    fn resolve(
+        &mut self,
+        pending: crate::walk::Unjoined<(Node, DiskKey)>,
+    ) -> Result<WalkEntry, ReadError> {
+        let (dir, location) = *pending.keep();
+        let node = self.at_location(&dir, pending.name(), location)?;
+        let (path, _) = pending.into_joined();
         Ok(WalkEntry { path, node })
     }
 
@@ -2652,8 +2649,27 @@ impl<R: Read + Seek> crate::walk::Walk for Reader<R> {
         (entry.node.is_dir() && !entry.node.stub).then_some((entry.node.tree, entry.node.inode))
     }
 
-    fn children(&mut self, entry: &WalkEntry) -> Result<Vec<Self::Pending>, ReadError> {
-        self.pending_children(&entry.node, &entry.path)
+    fn children(
+        &mut self,
+        entry: &WalkEntry,
+    ) -> Result<Vec<crate::walk::Unjoined<(Node, DiskKey)>>, ReadError> {
+        self.pending_children(&entry.node, &Rc::from(entry.path.as_slice()))
+    }
+
+    fn repeated_name(
+        &mut self,
+        pending: &crate::walk::Unjoined<(Node, DiskKey)>,
+    ) -> Result<(), ReadError> {
+        // As a directory named twice: every record parses, and they disagree about the tree.
+        if self.policy().is_fatal(Severity::Integrity) {
+            let (dir, _) = pending.keep();
+            return Err(ReadError::RepeatedName {
+                tree: dir.tree,
+                directory: dir.inode,
+                name: pending.name().to_vec(),
+            });
+        }
+        Ok(())
     }
 
     fn too_large(limit: usize) -> ReadError {
@@ -2784,7 +2800,7 @@ impl<R: Read + Seek> FsTree for Reader<R> {
         }
         let entries = self.read_dir(dir)?.into_iter().map(|e| (e.name.clone(), e));
         let mut out = Vec::new();
-        for (name, entry) in crate::tree::listed(Family::Btrfs, entries)? {
+        for (name, entry) in crate::tree::listed(Family::Btrfs, self.policy(), entries)? {
             // Through the entry's own key, which is a subvolume's root where the entry names
             // one: a listing crosses into a subvolume as a walk does.
             let node = self.step(dir, &entry)?;
@@ -4628,6 +4644,44 @@ mod tests {
             let with_data = reader.scan_with_data();
             assert!(with_data.is_clean(), "{:?}", with_data.anomalies());
         }
+    }
+
+    #[test]
+    fn a_name_listed_twice_is_refused_strictly_and_walked_once_leniently() {
+        // The root lists `twice` at index 2 and again at index 3. A strict walk refuses the
+        // second; a lenient one yields the path once, so no consumer is handed one path for
+        // two entries.
+        let (_, forge, _) = hostile_filesystems()
+            .into_iter()
+            .find(|(what, ..)| *what == "a name listed twice")
+            .expect("the forge");
+        assert_eq!(
+            open(&forge)
+                .read_dir(&open(&forge).root().unwrap())
+                .unwrap()
+                .iter()
+                .filter(|e| e.name == b"twice")
+                .count(),
+            2,
+            "the fixture lists the name twice"
+        );
+        assert!(matches!(
+            open(&forge).walk(),
+            Err(ReadError::RepeatedName { tree: objectid::FS_TREE, directory: ROOT_DIR, ref name })
+                if name == b"twice"
+        ));
+        let mut lenient = Reader::open_with(
+            forge.source(),
+            &OpenOptions::new().policy(ReadPolicy::Lenient),
+        )
+        .unwrap();
+        let paths: Vec<Vec<u8>> = lenient
+            .walk()
+            .expect("a lenient walk passes the repeat over")
+            .into_iter()
+            .map(|e| e.path)
+            .collect();
+        assert_eq!(paths, [b"".to_vec(), b"/twice".to_vec()]);
     }
 
     #[test]
