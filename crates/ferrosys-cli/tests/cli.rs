@@ -39,12 +39,10 @@ const EXFATPROGS_VERSION: &str = "1.4.2";
 /// implementation of exFAT, and what puts a tree into a volume this tool had no hand in.
 const RELAN_EXFAT_VERSION: &str = "1.4.0";
 
-/// The `btrfs-progs` release the btrfs gate is written against, supplying `mkfs.btrfs` —
-/// which both lays out the filesystem and fills it from a directory, so this family's foreign
-/// fixture needs one tool where exFAT's needs two.
-///
-/// This family's binary is read-only, so there is no volume here it wrote and nothing for a
-/// checker to accept: every btrfs the tool is pointed at is one it had no hand in.
+/// The `btrfs-progs` release the btrfs gates are written against. It supplies `mkfs.btrfs`,
+/// which both lays out a filesystem and fills it from a directory, so this family's foreign
+/// fixture needs one tool where exFAT's needs two. It also supplies `btrfs`, whose `check` is
+/// the foreign judge of every btrfs this tool writes.
 const BTRFS_PROGS_VERSION: &str = "7.1";
 
 /// A suite whose tools are held to an exact version, and how each of them says so.
@@ -86,6 +84,8 @@ impl Suite {
             // what decides how a volume comes out. Its own source is in this tree.
             Suite::RelanExfat => format!("{name} (relan/exfat) {version}"),
             // `btrfs-progs` names the tool ahead of the suite, so the banner carries both.
+            // The multiplexer is the suite, and its banner opens on the suite's name.
+            Suite::BtrfsProgs if name == "btrfs" => format!("btrfs-progs v{version}\n"),
             Suite::BtrfsProgs => format!("{name}, part of btrfs-progs v{version}\n"),
         }
     }
@@ -109,6 +109,7 @@ const PINNED: &[(&str, Suite, &[&str])] = &[
     ("fsck.exfat", Suite::Exfatprogs, &["-V"]),
     ("exfat-populate", Suite::RelanExfat, &["--version"]),
     ("mkfs.btrfs", Suite::BtrfsProgs, &["--version"]),
+    ("btrfs", Suite::BtrfsProgs, &["--version"]),
 ];
 
 fn pinned(name: &str) -> Option<(Suite, &'static [&'static str])> {
@@ -5113,6 +5114,11 @@ const FSID: &str = "5f2ac1de-0000-4000-8000-000000000001";
 /// checksum, the checker says so, reads the other copy, and exits zero. So every line it
 /// prints must be one [`is_clean_check_line`] admits.
 fn btrfs_check_clean(image: &Path) {
+    // The checker is held to the pin as the formatter is: a release beside the pinned one
+    // on PATH is another judge under this one's name.
+    if !available("btrfs") {
+        return;
+    }
     for extra in [&[][..], &["--check-data-csum"][..]] {
         let out = tool("btrfs")
             .args(["check", "--readonly"])
