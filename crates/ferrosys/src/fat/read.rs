@@ -64,7 +64,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::ops::ControlFlow;
 
 use crate::bytes::get_u16;
-use crate::cluster_set::ClusterSet;
+use crate::cluster_set::{ChainCursor, ClusterSet, Sought};
 use crate::fidelity::Synthesis;
 use crate::finding::{Family, Finding, Findings, Severity};
 use crate::io::{Bounded, offset_of, read_exact_at};
@@ -691,6 +691,18 @@ pub enum ReadError {
         /// The first cluster both names lead to.
         cluster: u32,
     },
+    /// A directory's chain reaches a cluster another directory's chain holds.
+    ///
+    /// A cluster is one chain's, so two directories reaching one disagree about whose entries
+    /// it holds. A walk reads a directory cluster once: the directory reaching it second ends
+    /// at the last cluster it holds alone, which a strict read refuses the volume for and a
+    /// lenient one passes over.
+    #[error("a directory's chain reaches cluster {cluster}, which another directory's chain holds")]
+    #[non_exhaustive]
+    CrossLinkedDirectory {
+        /// The cluster both chains reach.
+        cluster: u32,
+    },
     /// An entry records a length and no first cluster.
     ///
     /// FAT has no holes — a file's bytes are its chain — so a length is a claim about clusters
@@ -704,6 +716,18 @@ pub enum ReadError {
         index: u32,
         /// The length the directory entry records.
         size: u32,
+    },
+    /// An entry carries the directory attribute and no first cluster.
+    ///
+    /// A subdirectory's storage begins with its `.` and `..` entries, so one that exists
+    /// holds a cluster (documented), and only a `..` entry naming the root records zero. An
+    /// entry making both claims names a directory that is not there: `fsck.fat` removes it
+    /// (observed), and a lenient read lists it as holding nothing.
+    #[error("the entry at {index} is a directory and records no first cluster")]
+    #[non_exhaustive]
+    DirectoryWithoutAllocation {
+        /// The entry's index within its directory.
+        index: u32,
     },
     /// A subdirectory's `.` or `..` entry is missing or is not the entry the format puts
     /// there, or a dot entry sits where the format puts none.
@@ -917,7 +941,8 @@ impl ReadError {
                 Category::BootSector,
                 at(Some(*sector), None, None),
             ),
-            ReadError::BadChainEntry { cluster, .. } => (
+            ReadError::BadChainEntry { cluster, .. }
+            | ReadError::CrossLinkedDirectory { cluster } => (
                 Severity::Structural,
                 Category::AllocationTable,
                 at(None, Some(*cluster), None),
@@ -986,7 +1011,12 @@ impl ReadError {
             //
             // A length with no clusters behind it is the same kind of fault one field along:
             // an entry describing bytes that are not there.
-            ReadError::HostileName { index } | ReadError::SizeWithoutAllocation { index, .. } => (
+            //
+            // A directory with no cluster is the same again: an entry describing a directory
+            // whose storage is not there.
+            ReadError::HostileName { index }
+            | ReadError::SizeWithoutAllocation { index, .. }
+            | ReadError::DirectoryWithoutAllocation { index } => (
                 Severity::Structural,
                 Category::Directory,
                 at(None, None, Some(*index)),
@@ -1122,6 +1152,7 @@ impl<R: Read + Seek> crate::resolve::Resolve for Reader<R> {
             dir,
             Placement::UNKNOWN,
             &mut OnDeviation::Policy(policy),
+            None,
             |_, e, _| {
                 if e.name == name {
                     exact = Some(e.node);
@@ -1503,7 +1534,16 @@ pub struct Reader<R> {
     /// start every time makes a sequential read of one file quadratic in its length. Kept
     /// here so a read that continues where the last one stopped resumes rather than
     /// restarts.
-    chain_cursor: Option<(u32, u64, u32)>,
+    chain_cursor: Option<ChainCursor>,
+    /// The clusters the walk in progress has read as directory storage, or `None` between
+    /// walks.
+    ///
+    /// A walk descends into a directory once by its first cluster, and nothing in a table
+    /// stops two directories' chains from meeting further along. Reading each directory
+    /// cluster once is what holds a walk's reads to the clusters the volume has, where
+    /// reading each directory's chain whole would cost the directories times the clusters
+    /// they share.
+    walk_dirs: Option<ClusterSet>,
 }
 
 /// What a directory parse does with a deviation it meets.
@@ -1571,6 +1611,18 @@ impl OnDeviation<'_> {
                 findings.push(anomaly);
                 Ok(())
             }
+        }
+    }
+
+    /// Answer for `fault`, which ended a directory's chain after the clusters already read.
+    ///
+    /// A read holds it to the policy as it holds any deviation. A scan claims every chain
+    /// link by link before it reads a directory and names what ends one there, so the same
+    /// fault met again by the read of the directory is not a second finding.
+    fn chain_fault(&mut self, fault: ReadError) -> Result<(), ReadError> {
+        match self {
+            OnDeviation::Policy(_) => self.record(Location::default(), fault),
+            OnDeviation::Collect(_) => Ok(()),
         }
     }
 }
@@ -1646,6 +1698,7 @@ impl<R: Read + Seek> Reader<R> {
             volume_dirty: false,
             media_failure: false,
             chain_cursor: None,
+            walk_dirs: None,
         };
         reader.read_volume_state();
         Ok(reader)
@@ -1789,7 +1842,7 @@ impl<R: Read + Seek> Reader<R> {
         // and the end of the directory are applied here — `fatlabel` and every driver read
         // the live label, and a deleted slot or one past the end holds a name the volume no
         // longer answers to.
-        self.for_each_slot::<ReadError>(&root, |_, slot| {
+        let fault = self.for_each_slot::<ReadError>(&root, None, |_, slot| {
             let first = slot.entry.name[0];
             if first == NAME_END {
                 return Ok(ControlFlow::Break(()));
@@ -1803,6 +1856,14 @@ impl<R: Read + Seek> Reader<R> {
             }
             Ok(ControlFlow::Continue(()))
         })?;
+        // The root's chain ending at a fault before a label was met leaves the question
+        // open, which a strict read says and a lenient one answers from what was read.
+        if let Some(fault) = fault
+            && found.is_none()
+            && self.policy.is_fatal(fault.anomaly().severity)
+        {
+            return Err(fault);
+        }
         if let Some(name) = found {
             // A field of nothing but padding names nothing.
             let label = volume_label(&name);
@@ -1966,43 +2027,29 @@ impl<R: Read + Seek> Reader<R> {
     /// Resumes from [`chain_cursor`](Self::chain_cursor) where it can, so reading one file
     /// in order costs one pass over its chain rather than one per call.
     fn cluster_at(&mut self, start: u32, index: u64) -> Result<Option<u32>, ReadError> {
-        let (mut at, mut current) = match self.chain_cursor {
-            Some((cursor_start, cursor_index, cursor_cluster))
-                if cursor_start == start && cursor_index <= index =>
-            {
-                (cursor_index, cursor_cluster)
-            }
-            _ => (0, start),
-        };
-        if start < 2 || start - 2 >= self.layout.clusters {
+        let clusters = self.layout.clusters;
+        if start < 2 || start - 2 >= clusters {
             return Err(ReadError::ClusterOutOfRange { cluster: start });
         }
-        while at < index {
-            match self.next_cluster(current)? {
-                Some(next) => {
-                    current = next;
-                    at += 1;
-                }
-                None => return Ok(None),
-            }
-            // A chain longer than the volume has clusters must repeat one, so the bound is
-            // the geometry's rather than a limit a caller sets.
-            if at > u64::from(self.layout.clusters) {
-                return Err(ReadError::ChainTooLong {
-                    start,
-                    clusters: self.layout.clusters,
-                });
-            }
+        let mut place = self.chain_cursor.take();
+        let sought = ChainCursor::seek(&mut place, start, index, clusters, |cluster| {
+            self.next_cluster(cluster)
+        });
+        self.chain_cursor = place;
+        match sought? {
+            Sought::At(cluster) => Ok(Some(cluster)),
+            Sought::Ended => Ok(None),
+            // A length long enough would follow such a chain round, so the repeat is where
+            // the read stops.
+            Sought::Repeats => Err(ReadError::ChainTooLong { start, clusters }),
         }
-        self.chain_cursor = Some((start, at, current));
-        Ok(Some(current))
     }
 
     /// The whole chain beginning at `start`, in order.
     ///
     /// Two bounds apply, and the tighter one wins. The structural bound is the volume's
-    /// cluster count, which is what a chain cannot exceed without repeating a cluster; the
-    /// caller's is [`Limits::max_walk_entries`], since a chain is collected whole for the
+    /// cluster count: a chain returning to a cluster it holds is refused at that cluster, so
+    /// a list holds each cluster once. The caller's is [`Limits::max_walk_entries`], since a chain is collected whole for the
     /// same reason a walk is and a maximal FAT32 chain is four bytes times a quarter of a
     /// billion clusters. Reaching either is an error rather than a shortened list: a caller
     /// handed part of a chain would follow it somewhere the file does not go.
@@ -2018,9 +2065,13 @@ impl<R: Read + Seek> Reader<R> {
         }
         let cap = self.limits.max_walk_entries;
         let mut out = vec![start];
+        let mut held = ClusterSet::new(self.layout.clusters);
+        held.insert(start);
         let mut current = start;
         while let Some(next) = self.next_cluster(current)? {
-            if out.len() as u64 > u64::from(self.layout.clusters) {
+            // The first cluster met twice, which is where a chain that does not end is known
+            // not to: the list is refused there, and holds each cluster once until then.
+            if !held.insert(next) {
                 return Err(ReadError::ChainTooLong {
                     start,
                     clusters: self.layout.clusters,
@@ -2057,11 +2108,25 @@ impl<R: Read + Seek> Reader<R> {
     ///
     /// `visit` says whether to keep going, so a caller that has found what it came for stops
     /// rather than reading the rest of the chain.
+    ///
+    /// `read` is the clusters a traversal has read as directory storage, where the read is
+    /// one of a traversal's: each cluster this reads joins it, and the chain ends at the
+    /// first one already there.
+    ///
+    /// A chain that cannot be followed further ends the directory after the clusters before
+    /// the fault, every slot of which was handed to `visit`: the fault is the `Some` this
+    /// returns, for the caller to hold to its policy. `None` is a directory read to its end
+    /// or to where `visit` stopped it.
+    ///
+    /// # Errors
+    ///
+    /// Whatever `visit` returns, and a [`ReadError`] where the source cannot be read.
     fn for_each_slot<E: From<ReadError>>(
         &mut self,
         node: &Node,
+        mut read: Option<&mut ClusterSet>,
         mut visit: impl FnMut(&mut Self, Slot) -> Result<ControlFlow<()>, E>,
-    ) -> Result<(), E> {
+    ) -> Result<Option<ReadError>, E> {
         let entries_per_sector = (self.layout.bytes_per_sector as usize / DIR_ENTRY_SIZE).max(1);
         // Where the next slot sits, carried across regions: the index counts the whole
         // directory, and the sector is recomputed within each region from the index.
@@ -2077,27 +2142,28 @@ impl<R: Read + Seek> Reader<R> {
                 .map(|first| (first, self.layout.root_dir_sectors, None)),
             Storage::Chain(start) => Some((0, 0, Some(start))),
         };
-        // Clusters this walk has already read. `steps` alone bounds the walk at the
-        // volume's cluster count, which for a cycling chain means re-reading the same
-        // cluster that many times before the refusal — and a scan absorbs that error and
-        // moves on, so the cost is paid afresh for every directory. A 32 MiB volume can
-        // spend gigabytes that way. A repeat is a cycle whatever it costs, so it ends the
-        // chain the moment it is seen.
+        // Clusters this read has been to. A chain returning to one never ends, and following
+        // it to the volume's cluster count would read the same clusters that many times
+        // before the refusal, so a repeat ends the chain the moment it is seen.
         //
         // The set is the answer this file gives that question everywhere it is asked, and
         // costs what the chain holds rather than what the volume does.
-        let mut visited = ClusterSet::new(self.layout.clusters);
+        let mut own = ClusterSet::new(self.layout.clusters);
         if let Storage::Chain(start) = node.storage {
-            visited.insert(start);
+            own.insert(start);
+            if let Some(read) = read.as_deref_mut()
+                && !read.insert(start)
+            {
+                return Ok(Some(ReadError::CrossLinkedDirectory { cluster: start }));
+            }
         }
-        let mut steps = 0u64;
 
         while let Some((mut first, mut count, cluster)) = next {
             if let Some(current) = cluster {
-                first = self
-                    .layout
-                    .cluster_start_sector(current)
-                    .ok_or(ReadError::ClusterOutOfRange { cluster: current })?;
+                first = match self.layout.cluster_start_sector(current) {
+                    Some(first) => first,
+                    None => return Ok(Some(ReadError::ClusterOutOfRange { cluster: current })),
+                };
                 count = self.layout.sectors_per_cluster;
             }
             let bytes = self.read_sectors(first, count).map_err(E::from)?;
@@ -2114,32 +2180,45 @@ impl<R: Read + Seek> Reader<R> {
                 };
                 index = index.saturating_add(1);
                 if visit(self, slot)?.is_break() {
-                    return Ok(());
+                    return Ok(None);
                 }
             }
 
             next = match cluster {
                 None => None,
-                Some(current) => match self.next_cluster(current).map_err(E::from)? {
-                    None => None,
-                    Some(following) => {
-                        steps += 1;
-                        let repeat = !visited.insert(following);
-                        if repeat || steps > u64::from(self.layout.clusters) {
+                Some(current) => match self.next_cluster(current) {
+                    Ok(None) => None,
+                    Ok(Some(following)) => {
+                        if !own.insert(following) {
                             let Storage::Chain(start) = node.storage else {
                                 unreachable!("only a chain steps between clusters")
                             };
-                            return Err(E::from(ReadError::ChainTooLong {
+                            return Ok(Some(ReadError::ChainTooLong {
                                 start,
                                 clusters: self.layout.clusters,
                             }));
                         }
+                        if let Some(read) = read.as_deref_mut()
+                            && !read.insert(following)
+                        {
+                            return Ok(Some(ReadError::CrossLinkedDirectory {
+                                cluster: following,
+                            }));
+                        }
                         Some((0, 0, Some(following)))
                     }
+                    // What the table holds where the chain's next link would be: the chain's
+                    // own fault, and the end of what the directory holds.
+                    Err(
+                        fault @ (ReadError::BadChainEntry { .. }
+                        | ReadError::ClusterOutOfRange { .. }),
+                    ) => return Ok(Some(fault)),
+                    // The table could not be read, which is the source's failure.
+                    Err(e) => return Err(E::from(e)),
                 },
             };
         }
-        Ok(())
+        Ok(None)
     }
 
     /// The entries of a directory, with long names reassembled.
@@ -2169,7 +2248,12 @@ impl<R: Read + Seek> Reader<R> {
     /// [`ReadError::HostileName`].
     pub fn read_dir(&mut self, node: &Node) -> Result<Vec<Entry>, ReadError> {
         let policy = self.policy;
-        self.parse_dir(node, Placement::UNKNOWN, &mut OnDeviation::Policy(policy))
+        self.parse_dir(
+            node,
+            Placement::UNKNOWN,
+            &mut OnDeviation::Policy(policy),
+            None,
+        )
     }
 
     /// A directory's entries gathered into a list, held to [`Limits::max_walk_entries`] and
@@ -2179,6 +2263,7 @@ impl<R: Read + Seek> Reader<R> {
         node: &Node,
         placement: Placement<'_>,
         deviations: &mut OnDeviation<'_>,
+        read: Option<&mut ClusterSet>,
     ) -> Result<Vec<Entry>, ReadError> {
         // The directory's own entries are held, and its storage is not: a crafted directory
         // is bounded by what a caller allowed rather than by how many clusters it chained
@@ -2192,7 +2277,7 @@ impl<R: Read + Seek> Reader<R> {
         let mut names: std::collections::HashMap<Vec<u8>, u32> = std::collections::HashMap::new();
         let mut repeats = Vec::new();
         let decoded = self.charset.interprets();
-        self.parse_entries(node, placement, deviations, |_, entry, at| {
+        self.parse_entries(node, placement, deviations, read, |_, entry, at| {
             if out.len() >= cap {
                 return Err(ReadError::WalkTooLarge { limit: cap });
             }
@@ -2228,6 +2313,7 @@ impl<R: Read + Seek> Reader<R> {
         node: &Node,
         placement: Placement<'_>,
         deviations: &mut OnDeviation<'_>,
+        read: Option<&mut ClusterSet>,
         mut each: impl FnMut(&mut Self, Entry, Location) -> Result<ControlFlow<()>, ReadError>,
     ) -> Result<(), ReadError> {
         if !node.is_dir() {
@@ -2261,7 +2347,7 @@ impl<R: Read + Seek> Reader<R> {
             })
         };
 
-        self.for_each_slot::<ReadError>(node, |reader, slot| {
+        let fault = self.for_each_slot::<ReadError>(node, read, |reader, slot| {
             let index = slot.index;
             let at = Location {
                 sector: Some(slot.sector),
@@ -2586,6 +2672,9 @@ impl<R: Read + Seek> Reader<R> {
                     },
                 )?;
             }
+            if node.is_dir() && matches!(node.storage, Storage::None) {
+                deviations.record(at, ReadError::DirectoryWithoutAllocation { index })?;
+            }
 
             let flow = each(
                 reader,
@@ -2600,6 +2689,12 @@ impl<R: Read + Seek> Reader<R> {
             stopped = flow.is_break();
             Ok(flow)
         })?;
+        // The chain ended at a fault, after every cluster before it was read. The directory
+        // holds what those clusters hold, and the fault answers to the policy as any
+        // deviation does: a strict read stops at it, and a lenient one keeps the entries.
+        if let Some(fault) = fault {
+            deviations.chain_fault(fault)?;
+        }
         // A subdirectory whose storage ended before its second slot, read to its end. The
         // slots it has were held to the format above.
         if !is_root && !stopped {
@@ -2824,7 +2919,10 @@ impl<R: Read + Seek> Reader<R> {
         &mut self,
         mut visit: impl FnMut(&mut Self, WalkEntry) -> Result<(), E>,
     ) -> Result<(), E> {
-        crate::walk::drive(self, |reader, placed: Placed| visit(reader, placed.entry))
+        self.walk_dirs = Some(ClusterSet::new(self.layout.clusters));
+        let walked = crate::walk::drive(self, |reader, placed: Placed| visit(reader, placed.entry));
+        self.walk_dirs = None;
+        walked
     }
 
     /// The child entries of `node` in reverse name order, so a stack pops them in order, each
@@ -2840,7 +2938,6 @@ impl<R: Read + Seek> Reader<R> {
         prefix: &[u8],
         parent: Option<u32>,
     ) -> Result<Vec<Placed>, ReadError> {
-        let policy = self.policy;
         let placement = match parent {
             Some(parent) => Placement::at(prefix, parent),
             None => Placement {
@@ -2848,7 +2945,7 @@ impl<R: Read + Seek> Reader<R> {
                 path: Some(prefix),
             },
         };
-        let mut entries = self.parse_dir(node, placement, &mut OnDeviation::Policy(policy))?;
+        let mut entries = self.walk_dir(node, placement)?;
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         let here = self.parent_mark(node);
         let mut children = Vec::new();
@@ -2861,6 +2958,16 @@ impl<R: Read + Seek> Reader<R> {
             });
         }
         Ok(children)
+    }
+
+    /// The entries of `node`, read as one of the walk's directories: each cluster it reads
+    /// joins the walk's own, which is the reader's between reads and lent for this one.
+    fn walk_dir(&mut self, node: &Node, placement: Placement<'_>) -> Result<Vec<Entry>, ReadError> {
+        let mut deviations = OnDeviation::Policy(self.policy);
+        let mut read = self.walk_dirs.take();
+        let entries = self.parse_dir(node, placement, &mut deviations, read.as_mut());
+        self.walk_dirs = read;
+        entries
     }
 
     /// What the `..` of a directory listed in `node` must name: `node`'s first cluster, or
@@ -3305,6 +3412,9 @@ impl<R: Read + Seek> Reader<R> {
         // volume's own cluster numbers, and a second structure over them would be a second
         // answer to keep in step.
         let mut visited = ClusterSet::new(self.layout.clusters);
+        // The clusters read as directory storage, each read once however many directories'
+        // chains reach it.
+        let mut read = ClusterSet::new(self.layout.clusters);
         // Each directory beside what its `..` must name; the root has none to name.
         let mut queue = vec![(Vec::new(), self.root(), None)];
         if let Storage::Chain(start) = self.root().storage {
@@ -3330,21 +3440,22 @@ impl<R: Read + Seek> Reader<R> {
                     parent,
                     path: Some(&label),
                 };
-                let entries = match self.parse_dir(&node, placement, &mut deviations) {
-                    Ok(entries) => entries,
-                    // A directory that alone holds more names than the bound allows stops
-                    // the traversal for the same reason the running count below does: what
-                    // was not reached is not evidence, and a lost-cluster count taken from a
-                    // partial walk reads as a fact and is not one.
-                    Err(e @ ReadError::WalkTooLarge { .. }) => {
-                        findings.push(e.anomaly());
-                        return None;
-                    }
-                    Err(e) => {
-                        findings.push(e.anomaly());
-                        continue;
-                    }
-                };
+                let entries =
+                    match self.parse_dir(&node, placement, &mut deviations, Some(&mut read)) {
+                        Ok(entries) => entries,
+                        // A directory that alone holds more names than the bound allows stops
+                        // the traversal for the same reason the running count below does: what
+                        // was not reached is not evidence, and a lost-cluster count taken from a
+                        // partial walk reads as a fact and is not one.
+                        Err(e @ ReadError::WalkTooLarge { .. }) => {
+                            findings.push(e.anomaly());
+                            return None;
+                        }
+                        Err(e) => {
+                            findings.push(e.anomaly());
+                            continue;
+                        }
+                    };
                 let here = self.parent_mark(&node);
                 for entry in entries {
                     names += 1;
@@ -3357,7 +3468,17 @@ impl<R: Read + Seek> Reader<R> {
                     }
                     let child = crate::walk::label(&label, &entry.name);
                     let descend = match entry.node.storage {
-                        Storage::Chain(start) if entry.node.is_dir() => visited.insert(start),
+                        Storage::Chain(start) if entry.node.is_dir() => {
+                            let first = visited.insert(start);
+                            if !first {
+                                // What a strict walk refuses the volume for, named here as
+                                // that walk names it.
+                                findings.push(
+                                    ReadError::RepeatedDirectory { cluster: start }.anomaly(),
+                                );
+                            }
+                            first
+                        }
                         _ => false,
                     };
                     if descend || !entry.node.is_dir() {
@@ -3403,7 +3524,7 @@ impl<R: Read + Seek> Reader<R> {
         };
         let mut current = start;
         let mut count = 0u64;
-        let mut own = std::collections::HashSet::new();
+        let mut own = ClusterSet::new(self.layout.clusters);
         loop {
             if !reached.insert(current) {
                 // Whose claim is repeated decides what the finding says: a cluster this
@@ -3411,7 +3532,7 @@ impl<R: Read + Seek> Reader<R> {
                 // another walk claimed is two chains sharing storage. Blaming "another
                 // chain" for a loop would send a reader hunting for a second file that
                 // does not exist.
-                let detail = if own.contains(&current) {
+                let detail = if own.contains(current) {
                     format!(
                         "{}: the chain from cluster {start} returns to cluster {current}, \
                          and a chain that loops never ends",
@@ -4472,7 +4593,7 @@ mod tests {
         for (what, image) in each_type() {
             let mut r = reader(&image);
             let root = r.root();
-            r.for_each_slot::<ReadError>(&root, |_, slot| {
+            r.for_each_slot::<ReadError>(&root, None, |_, slot| {
                 assert_eq!(
                     slot.entry.case_flags, 0,
                     "{what}: the writer set a reserved case flag"
@@ -5108,6 +5229,75 @@ mod tests {
             !paths.iter().any(|p| p.starts_with(b"/EFI/BOOT/")),
             "the repeat is not descended into: {paths:?}"
         );
+    }
+
+    #[test]
+    fn a_scan_names_the_directory_a_strict_walk_refuses_for_its_second_name() {
+        // `/EFI/BOOT` pointed at `/EFI`'s own first cluster on every type, and at the root's
+        // on the type whose root has one: a directory that is its own descendant. The scan
+        // says what the walk stops at, in the walk's words.
+        for (fat_type, image) in each_type() {
+            let mut targets = vec![cluster_of(&image, b"/EFI")];
+            if let Storage::Chain(root) = reader(&image).root().storage {
+                targets.push(root);
+            }
+            let entry = entry_of(&image, b"BOOT       ");
+            for cluster in targets {
+                let mut bytes = image.as_bytes().to_vec();
+                point_at(&mut bytes, entry, cluster);
+                let (strict, report) = walked_and_scanned(&bytes);
+                let repeat = ReadError::RepeatedDirectory { cluster };
+                assert_eq!(strict.expect_err("a strict walk refuses it"), repeat);
+                assert!(
+                    report.anomalies().iter().any(
+                        |a| a.detail == repeat.to_string() && a.severity == Severity::Integrity
+                    ),
+                    "{fat_type:?} cluster {cluster}: {:?}",
+                    report.anomalies()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_directory_entry_with_no_first_cluster_is_found_and_refused_strictly() {
+        // `/EFI/BOOT` with its first cluster zeroed: a directory entry whose storage is not
+        // there. The pinned `fsck.fat` removes such an entry (observed).
+        for (fat_type, image) in each_type() {
+            let entry = entry_of(&image, b"BOOT       ");
+            let mut bytes = image.as_bytes().to_vec();
+            point_at(&mut bytes, entry, 0);
+            let (strict, report) = walked_and_scanned(&bytes);
+            let err = strict.expect_err("a strict walk refuses it");
+            assert!(
+                matches!(err, ReadError::DirectoryWithoutAllocation { .. }),
+                "{fat_type:?}: {err:?}"
+            );
+            assert!(
+                report
+                    .anomalies()
+                    .iter()
+                    .any(|a| a.detail == err.to_string() && a.severity == Severity::Structural),
+                "{fat_type:?}: {:?}",
+                report.anomalies()
+            );
+            // A lenient read lists the name and finds nothing below it.
+            let paths: Vec<Vec<u8>> = Reader::open_with(
+                Cursor::new(bytes.as_slice()),
+                &OpenOptions::new().policy(ReadPolicy::Lenient),
+            )
+            .expect("open")
+            .walk()
+            .expect("a lenient walk")
+            .into_iter()
+            .map(|e| e.path)
+            .collect();
+            assert!(paths.contains(&b"/EFI/BOOT".to_vec()), "{fat_type:?}");
+            assert!(
+                !paths.iter().any(|p| p.starts_with(b"/EFI/BOOT/")),
+                "{fat_type:?}: {paths:?}"
+            );
+        }
     }
 
     /// The first cluster `path` names on `image`.
@@ -5800,7 +5990,9 @@ mod tests {
             },
             ReadError::IndistinguishableNames { index: 3, first: 2 },
             ReadError::RepeatedDirectory { cluster: 3 },
+            ReadError::CrossLinkedDirectory { cluster: 3 },
             ReadError::SizeWithoutAllocation { index: 0, size: 1 },
+            ReadError::DirectoryWithoutAllocation { index: 0 },
             ReadError::DirectoryWithSize { index: 0, size: 1 },
             ReadError::BadDotEntry {
                 detail: "x".to_string(),
@@ -5899,6 +6091,146 @@ mod tests {
             options().plan(PlanRequest::new(0).fat_type(FatTypeRequest::Exactly(FatType::Fat16))),
         )
         .expect("format")
+    }
+
+    /// Point FAT16 cluster `cluster`'s entry at `value`, in every copy of the table.
+    fn link16(bytes: &mut [u8], layout: &FatLayout, cluster: u32, value: u16) {
+        for copy in 0..layout.fats {
+            let off = at(layout, layout.fat_start_sector(copy).expect("a table"))
+                + table::entry_offset(FatType::Fat16, cluster) as usize;
+            bytes[off..off + 2].copy_from_slice(&value.to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn a_directory_whose_chain_breaks_keeps_the_entries_before_the_break() {
+        // `/D` holds enough names to span clusters, and the table entry of its first cluster
+        // is made a value no chain holds. The directory is what its first cluster holds: a
+        // strict read names the entry, a lenient one keeps every name read before it, and a
+        // scan names the entry once and goes on into the directory. The pinned `fsck.fat`
+        // keeps the tree as well (observed).
+        let m = |mode| Metadata::new(mode, TIME);
+        let mut tree = TreeBuilder::new().directory(b"/D".to_vec(), m(0o755));
+        for i in 0..200 {
+            tree = tree.file(
+                format!("/D/N{i:03}.TXT").into_bytes(),
+                b"x".to_vec(),
+                m(0o644),
+            );
+        }
+        let image = format(
+            tree,
+            64 << 20,
+            options().plan(PlanRequest::new(0).fat_type(FatTypeRequest::Exactly(FatType::Fat16))),
+        )
+        .expect("format");
+        let layout = *image.layout();
+        let start = cluster_of(&image, b"/D");
+        let whole = reader(&image).chain(start).expect("the chain");
+        assert!(whole.len() >= 2, "the fixture's directory spans clusters");
+        let in_first = layout.bytes_per_cluster() as usize / DIR_ENTRY_SIZE - 2;
+        let mut bytes = image.into_bytes();
+        link16(&mut bytes, &layout, start, 1);
+        let broken = ReadError::BadChainEntry {
+            cluster: start,
+            entry: 1,
+        };
+
+        let (strict, report) = walked_and_scanned(&bytes);
+        assert_eq!(strict.expect_err("a strict walk refuses it"), broken);
+
+        let mut lenient = Reader::open_with(
+            Cursor::new(bytes.as_slice()),
+            &OpenOptions::new().policy(ReadPolicy::Lenient),
+        )
+        .expect("open");
+        let kept = lenient.walk().expect("a lenient walk keeps the tree");
+        let below = kept.iter().filter(|e| e.path.starts_with(b"/D/")).count();
+        assert_eq!(
+            below, in_first,
+            "every name in the cluster before the break"
+        );
+        let dir = lenient.lookup(b"/D").expect("lookup");
+        assert_eq!(lenient.read_dir(&dir).expect("read").len(), in_first);
+
+        // Named once, where the claim of the chain meets it.
+        let named = report
+            .anomalies()
+            .iter()
+            .filter(|a| a.detail == broken.to_string())
+            .count();
+        assert_eq!(named, 1, "{}", report.to_report().to_table());
+        // What nothing reaches is the clusters past the break and the files only those
+        // named: a file the first cluster names is reached.
+        let lost: u32 = report
+            .anomalies()
+            .iter()
+            .find_map(|a| {
+                let (count, rest) = a.detail.split_once(' ')?;
+                rest.starts_with("clusters are allocated and reached by no chain")
+                    .then(|| count.parse().ok())?
+            })
+            .unwrap_or_else(|| panic!("no lost clusters: {}", report.to_report().to_table()));
+        let past_the_break = (whole.len() - 1) + (200 - in_first);
+        assert_eq!(lost as usize, past_the_break);
+    }
+
+    #[test]
+    fn a_walk_reads_a_cluster_two_directories_chain_into_once() {
+        // Eight directories, each chained into one run of zeroed clusters that a file holds.
+        // Every directory then spans the whole run and holds no name in it, so nothing counts
+        // against the walk's bound on names: what bounds the reads is that a cluster is read
+        // as directory storage once. A strict read refuses the volume at the second
+        // directory to reach the run.
+        const DIRECTORIES: usize = 8;
+        let m = |mode| Metadata::new(mode, TIME);
+        let mut tree = TreeBuilder::new();
+        for i in 0..DIRECTORIES {
+            tree = tree.directory(format!("/D{i}").into_bytes(), m(0o755));
+        }
+        let image = format(
+            tree.file(b"/RUN.BIN".to_vec(), vec![0; 200_000], m(0o644)),
+            64 << 20,
+            options().plan(PlanRequest::new(0).fat_type(FatTypeRequest::Exactly(FatType::Fat16))),
+        )
+        .expect("format");
+        let layout = *image.layout();
+        let run = reader(&image)
+            .chain(cluster_of(&image, b"/RUN.BIN"))
+            .expect("the run");
+        assert!(run.len() >= 48, "the fixture's run is long: {}", run.len());
+        let directories: Vec<u32> = (0..DIRECTORIES)
+            .map(|i| cluster_of(&image, format!("/D{i}").as_bytes()))
+            .collect();
+        let mut bytes = image.into_bytes();
+        for &directory in &directories {
+            link16(&mut bytes, &layout, directory, run[0] as u16);
+        }
+
+        let err = Reader::open(Cursor::new(bytes.as_slice()))
+            .expect("open")
+            .walk()
+            .expect_err("a strict walk refuses it");
+        assert_eq!(err, ReadError::CrossLinkedDirectory { cluster: run[0] });
+
+        let (source, reads) = crate::io::Counting::new(bytes);
+        let mut lenient =
+            Reader::open_with(source, &OpenOptions::new().policy(ReadPolicy::Lenient))
+                .expect("open");
+        let names = lenient.walk().expect("a lenient walk").len();
+        assert_eq!(names, DIRECTORIES + 1);
+        // Reads beginning inside the run, which is every read of one of its clusters.
+        let first = at(
+            &layout,
+            layout.cluster_start_sector(run[0]).expect("a cluster"),
+        ) as u64;
+        let end = first + run.len() as u64 * u64::from(layout.bytes_per_cluster());
+        let of_the_run = reads
+            .borrow()
+            .iter()
+            .filter(|(offset, _)| (first..end).contains(offset))
+            .count();
+        assert_eq!(of_the_run, run.len(), "each cluster of the run, once");
     }
 
     #[test]
@@ -7418,6 +7750,21 @@ mod tests {
             r.chain(start),
             Err(ReadError::ChainTooLong { .. })
         ));
+        // A read of the file stops where its chain returns, under either policy: its length
+        // is more than the two clusters the loop holds, so a read that followed the chain to
+        // the length would hand the first cluster out a second time as the file's third.
+        assert!(5000 > 2 * u64::from(layout.bytes_per_cluster()));
+        let file = r.lookup(b"/a-long-file-name.text").expect("lookup");
+        assert!(
+            matches!(r.read_data(&file), Err(ReadError::ChainTooLong { start: from, .. }) if from == start),
+            "a read round the loop"
+        );
+        let mut window = [0u8; 16];
+        let past_the_loop = 2 * u64::from(layout.bytes_per_cluster());
+        assert!(matches!(
+            r.read_into(&file, past_the_loop, &mut window),
+            Err(ReadError::ChainTooLong { .. })
+        ));
         // A *directory* whose chain cycles is the other half, and the expensive one. The
         // chain walks above stop at a repeat in two steps; the slot walk a directory read
         // goes through had no such check and re-read the cycling cluster once per cluster
@@ -7441,10 +7788,8 @@ mod tests {
             cycled[off..off + 2].copy_from_slice(&(dir_start as u16).to_le_bytes());
         }
 
-        let (source, reads) = crate::io::Counting::new(cycled);
-        let mut counted =
-            Reader::open_with(source, &OpenOptions::new().policy(ReadPolicy::Lenient))
-                .expect("open");
+        let (source, reads) = crate::io::Counting::new(cycled.clone());
+        let mut counted = Reader::open(source).expect("open");
         let dir = counted.lookup(b"/EFI").expect("lookup");
         let before = reads.borrow().len();
         assert!(
@@ -7456,6 +7801,21 @@ mod tests {
             cost < 64,
             "a directory cycling on one cluster cost {cost} reads"
         );
+        // A lenient read ends the directory where its chain returns and keeps what the
+        // clusters before that hold, each read once.
+        let mut passed_over = Reader::open_with(
+            Cursor::new(cycled.as_slice()),
+            &OpenOptions::new().policy(ReadPolicy::Lenient),
+        )
+        .expect("open");
+        let dir = passed_over.lookup(b"/EFI").expect("lookup");
+        let names: Vec<Vec<u8>> = passed_over
+            .read_dir(&dir)
+            .expect("a lenient read keeps the entries")
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert_eq!(names, vec![b"BOOT".to_vec()]);
 
         // And the scan says what it is rather than running forever.
         assert!(!r.scan().is_clean());
