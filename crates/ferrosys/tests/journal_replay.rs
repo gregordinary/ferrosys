@@ -659,3 +659,189 @@ fn a_log_under_the_version_1_commit_checksum_is_refused_by_name() {
         findings.anomalies()
     );
 }
+
+/// What `e2fsck -fn` says of `bytes`, both streams together.
+fn e2fsck_says(ws: &Workspace, bytes: &[u8]) -> String {
+    let path = ws.path("checked.img");
+    std::fs::write(&path, bytes).expect("write");
+    let out = tool("e2fsck")
+        .args(["-f", "-n"])
+        .arg(&path)
+        .output()
+        .expect("e2fsck");
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+#[test]
+fn a_log_holding_transactions_without_the_recovery_flag_is_named_and_refused_strictly() {
+    // A filesystem whose journal holds a committed transaction and whose primary superblock
+    // does not ask for recovery, which is what a superblock restored from a backup taken
+    // while the filesystem was clean leaves. `e2fsck` reports it and offers to run the
+    // journal. The home blocks are what a read returns, so a strict open refuses the
+    // filesystem and a scan names the state.
+    if !available("debugfs") || !available("mke2fs") || !available("e2fsck") {
+        return;
+    }
+    let ws = Workspace::new();
+    let base = mke2fs_base(&ws, true);
+    let dirty = ws.path("dirty.img");
+    std::fs::write(&dirty, &base).expect("write the base");
+    debugfs(
+        &ws,
+        &dirty,
+        &[
+            Checksums::V3.open().to_string(),
+            "jw -b 2000 t1.bin".to_string(),
+            "jc".to_string(),
+        ],
+    );
+    let mut bytes = std::fs::read(&dirty).expect("read");
+    // `s_feature_incompat` is the little-endian word 0x60 into the superblock, and
+    // `needs_recovery` is its bit 0x4. The superblock's checksum covers it.
+    let sb = BLOCK;
+    assert_ne!(bytes[sb + 0x60] & 0x4, 0, "debugfs left the flag set");
+    bytes[sb + 0x60] &= !0x4;
+    let c = ferrosys::crc32c(!0, &bytes[sb..sb + 0x3fc]);
+    bytes[sb + 0x3fc..sb + 0x400].copy_from_slice(&c.to_le_bytes());
+    let said = e2fsck_says(&ws, &bytes);
+    assert!(
+        said.contains("needs_recovery flag is clear, but journal has data"),
+        "the fixture is the state e2fsck names:\n{said}"
+    );
+
+    let strict = Reader::open(Cursor::new(bytes.as_slice()));
+    assert!(
+        matches!(
+            strict,
+            Err(ReadError::JournalHoldsTransactions { start: 1, .. })
+        ),
+        "{:?}",
+        strict.err()
+    );
+    let mut r = Reader::open_with(
+        Cursor::new(bytes.as_slice()),
+        &OpenOptions::new().policy(ReadPolicy::Lenient),
+    )
+    .expect("a lenient open");
+    assert!(r.journal_replay().is_none(), "nothing was replayed");
+    assert_eq!(
+        r.read_block(2000).expect("read"),
+        bytes[2000 * BLOCK..2001 * BLOCK],
+        "the block reads as its home holds it"
+    );
+    let findings = r.scan();
+    let named: Vec<_> = findings
+        .anomalies()
+        .iter()
+        .filter(|a| a.category == ferrosys::ext::Category::Journal)
+        .collect();
+    assert_eq!(named.len(), 1, "{:?}", findings.anomalies());
+    assert_eq!(named[0].severity, ferrosys::ext::Severity::Integrity);
+
+    // A new identity is refused untouched, a label's as a UUID's: running the journal
+    // afterwards writes its copies home, and a new UUID would leave the log's checksums
+    // seeded from the old one, which is what makes its transactions unrecoverable.
+    let mut uuid = ferrosys::ext::IdentityChange::new();
+    uuid.uuid = Some([0x5a; 16]);
+    uuid.set_checksum_seed = true;
+    let mut label = ferrosys::ext::IdentityChange::new();
+    label.volume_name = Some(*b"renamed\0\0\0\0\0\0\0\0\0");
+    for change in [uuid, label] {
+        let mut image = bytes.clone();
+        let refused = ferrosys::ext::rewrite_identity(&mut Cursor::new(&mut image), &change);
+        assert!(
+            matches!(
+                refused,
+                Err(ferrosys::ext::IdentityError::JournalHoldsTransactions)
+            ),
+            "{:?}",
+            refused.err()
+        );
+        assert_eq!(image, bytes, "a refused rewrite writes nothing");
+    }
+}
+
+#[test]
+fn a_damaged_journal_superblock_on_a_clean_filesystem_is_reported() {
+    // A filesystem that asks for no recovery still has a journal superblock, and a scan
+    // holds it to its own checksum and to the journal file it describes. The base is a
+    // filesystem the oracle recovered, so its journal is empty and, having been opened
+    // with checksums, carries one over its superblock.
+    if !available("debugfs") || !available("mke2fs") || !available("e2fsck") {
+        return;
+    }
+    let ws = Workspace::new();
+    let base = mke2fs_base(&ws, true);
+    let dirty = ws.path("dirty.img");
+    std::fs::write(&dirty, &base).expect("write the base");
+    debugfs(
+        &ws,
+        &dirty,
+        &[
+            Checksums::V3.open().to_string(),
+            "jw -b 2000 t1.bin".to_string(),
+            "jc".to_string(),
+        ],
+    );
+    let clean = recovered(&ws, &dirty);
+    let journal = log_home(&ws, &dirty, 0) as usize * BLOCK;
+    let word = |bytes: &[u8], at: usize| {
+        u32::from_be_bytes(bytes[journal + at..journal + at + 4].try_into().unwrap())
+    };
+    assert_eq!(word(&clean, 0x1c), 0, "the recovered log is empty");
+    assert_ne!(
+        word(&clean, 0x28) & 0x10,
+        0,
+        "and its superblock is checksummed"
+    );
+    {
+        let mut r = Reader::open(Cursor::new(clean.as_slice())).expect("open");
+        assert!(r.scan().is_clean(), "{:?}", r.scan().anomalies());
+    }
+
+    // One byte of the record, under its checksum.
+    let mut flipped = clean.clone();
+    flipped[journal + 0x60] ^= 0xff;
+    // And a length far past the journal file, under a checksum that holds: crc32c over the
+    // record with its checksum word, the big-endian one at 0xfc, read as zero.
+    let mut long = clean.clone();
+    long[journal + 0x10..journal + 0x14].copy_from_slice(&0x7fff_ffffu32.to_be_bytes());
+    long[journal + 0xfc..journal + 0x100].fill(0);
+    let c = ferrosys::crc32c(!0, &long[journal..journal + BLOCK]);
+    long[journal + 0xfc..journal + 0x100].copy_from_slice(&c.to_be_bytes());
+
+    for (what, bytes, severity) in [
+        (
+            "a flipped byte",
+            &flipped,
+            ferrosys::ext::Severity::Integrity,
+        ),
+        (
+            "a length past the file",
+            &long,
+            ferrosys::ext::Severity::Structural,
+        ),
+    ] {
+        let said = e2fsck_says(&ws, bytes);
+        assert!(
+            said.to_lowercase()
+                .contains("journal superblock is corrupt"),
+            "{what}: the fixture is one e2fsck faults:\n{said}"
+        );
+        // The filesystem's own blocks are sound, so it opens under either policy, and the
+        // scan is what says the journal is not.
+        let mut r = Reader::open(Cursor::new(bytes.as_slice())).expect("open");
+        let findings = r.scan();
+        let named: Vec<_> = findings
+            .anomalies()
+            .iter()
+            .filter(|a| a.category == ferrosys::ext::Category::Journal)
+            .collect();
+        assert_eq!(named.len(), 1, "{what}: {:?}", findings.anomalies());
+        assert_eq!(named[0].severity, severity, "{what}");
+    }
+}

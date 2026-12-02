@@ -147,24 +147,23 @@ pub enum IdentityError {
          none: nothing in it is seeded from the UUID"
     )]
     ChecksumSeedPointless,
-    /// The image ends before a group the superblock's geometry claims exists, so a backup
-    /// this rewrite must patch is not in the image at all.
+    /// The superblock describes a filesystem longer than the image holding it.
     ///
     /// The image ends at the end of the region the rewrite was given, where it was given one,
-    /// and at the end of the file otherwise. The group count follows from `s_blocks_count`
-    /// and `s_blocks_per_group`, neither of which opening the filesystem validates against
-    /// the image it came from. A superblock claiming more groups than the image holds — from
-    /// a bit-flip, from a filesystem longer than its partition, or written that way on
-    /// purpose — is refused here rather than driving the rewrite through offsets that are
-    /// not the filesystem's.
+    /// and at the end of the file otherwise. Opening a filesystem does not hold
+    /// `s_blocks_count` to the image it came from, so a superblock claiming more blocks than
+    /// the image has — from a bit-flip, from a filesystem longer than its partition, or
+    /// written that way on purpose — is refused here: the blocks past the image's end are
+    /// another partition's or nothing's, and a rewrite changes no filesystem it cannot reach
+    /// the whole of.
     #[error(
-        "group {group}'s backup superblock lies past the end of a {blocks}-block image: \
-         the superblock describes a larger filesystem than the image holds"
+        "the superblock describes a filesystem of {filesystem} blocks, and the image holds \
+         {blocks}: the filesystem is longer than the image"
     )]
     #[non_exhaustive]
-    BackupPastEnd {
-        /// The group whose backup is out of reach.
-        group: u32,
+    FilesystemPastEnd {
+        /// Blocks the superblock says the filesystem has.
+        filesystem: u64,
         /// Blocks the image itself holds.
         blocks: u64,
     },
@@ -226,6 +225,16 @@ pub enum IdentityError {
          superblock back over a new identity: recover it first, by mounting it or with e2fsck"
     )]
     NeedsRecovery,
+    /// The journal holds transactions, and the superblock does not ask for recovery. A
+    /// checker that runs the journal writes its copies to their homes all the same, a
+    /// superblock's among them, and a new UUID would leave the log's own checksums seeded
+    /// from the old one. So the log is to be run or emptied before the identity changes.
+    #[error(
+        "the journal holds transactions the superblock does not ask to have recovered, and \
+         running them writes any journaled copy of the superblock back over a new identity: \
+         run the journal first, with e2fsck"
+    )]
+    JournalHoldsTransactions,
     /// The journal declares a checksummed log whose checksum is not the crc32c jbd2
     /// defines, so the word covering its UUID cannot be recomputed.
     #[error(
@@ -289,7 +298,9 @@ pub enum IdentityError {
 /// [`IdentityError::JournalChecksumMismatch`] if the journal superblock is damaged, and
 /// [`IdentityError::Read`] if the journal's first block is not a journal superblock;
 /// [`IdentityError::JournalChecksumUnsupported`] if the log declares a checksum that is not
-/// crc32c; [`IdentityError::NeedsRecovery`] if the filesystem's journal needs recovery; and
+/// crc32c; [`IdentityError::NeedsRecovery`] if the filesystem's journal needs recovery, and
+/// [`IdentityError::JournalHoldsTransactions`] if it holds transactions without asking for
+/// one; [`IdentityError::FilesystemPastEnd`] if the filesystem is longer than the image; and
 /// [`IdentityError::Io`] if the image cannot be read or written.
 ///
 /// # Example
@@ -318,9 +329,9 @@ pub fn rewrite_identity<F: Read + Write + Seek>(
 /// through [`OpenOptions::base`](crate::OpenOptions::base) and
 /// [`OpenOptions::len`](crate::OpenOptions::len), reaching the one verb that writes.
 ///
-/// A group that begins past the region's end is [`IdentityError::BackupPastEnd`], as one
-/// past the end of `image` is, and no byte is written. A filesystem is never patched in
-/// the partition after its own.
+/// A filesystem longer than the region is [`IdentityError::FilesystemPastEnd`], as one
+/// longer than `image` is, and no byte is written. A filesystem is never patched in the
+/// partition after its own.
 ///
 /// # Errors
 ///
@@ -372,7 +383,15 @@ fn plan_rewrite<F: Read + Write + Seek>(
     }
     // The reader borrows the handle rather than taking it, so the same descriptor writes
     // the copies afterwards.
-    let mut reader = Reader::open_with(&mut *image, &OpenOptions::new().base(base))?;
+    let mut reader = match Reader::open_with(&mut *image, &OpenOptions::new().base(base)) {
+        Ok(reader) => reader,
+        // The same hazard with the flag clear: the log is not empty, whatever the
+        // superblock says of it.
+        Err(ReadError::JournalHoldsTransactions { .. }) => {
+            return Err(IdentityError::JournalHoldsTransactions);
+        }
+        Err(e) => return Err(e.into()),
+    };
     let feature = reader.feature();
     let sb = reader.superblock().clone();
     let group_count = reader.group_count();
@@ -395,6 +414,15 @@ fn plan_rewrite<F: Read + Write + Seek>(
     // without this the loop would build an entry per *claimed* group, and compute every
     // offset, before the first read could refuse one.
     let source_blocks = image.seek(SeekFrom::End(0))?.saturating_sub(base) / block_size;
+    // Asked of the whole filesystem and not of each backup: a filesystem of one group has
+    // no backup past the image's end and is longer than the image all the same.
+    let past_end = IdentityError::FilesystemPastEnd {
+        filesystem: sb.blocks_count,
+        blocks: source_blocks,
+    };
+    if sb.blocks_count > source_blocks {
+        return Err(past_end);
+    }
 
     // The primary is 1024 bytes into the image whatever the block size; a backup begins at
     // its group's first block.
@@ -410,12 +438,7 @@ fn plan_rewrite<F: Read + Write + Seek>(
             u64::from(sb.blocks_per_group),
         ) {
             Some(block) if block < source_blocks => block,
-            _ => {
-                return Err(IdentityError::BackupPastEnd {
-                    group,
-                    blocks: source_blocks,
-                });
-            }
+            _ => return Err(past_end),
         };
         if !carries_superblock(group, &sb) {
             continue;
@@ -424,10 +447,9 @@ fn plan_rewrite<F: Read + Write + Seek>(
         // this same block size, so the byte offset is inside the image and the checked form
         // cannot answer `None` here. It is the checked form all the same: nothing in this
         // function should depend on a bound another line applies.
-        let offset = offset_of(0, block, block_size).ok_or(IdentityError::BackupPastEnd {
-            group,
-            blocks: source_blocks,
-        })?;
+        let Some(offset) = offset_of(0, block, block_size) else {
+            return Err(past_end);
+        };
         copies.push((group, offset));
     }
 
@@ -466,10 +488,9 @@ fn plan_rewrite<F: Read + Write + Seek>(
             // against the filesystem; the checked form states that here rather than
             // trusting it, since a byte offset that wrapped would patch the wrong bytes
             // and write a correct checksum over them.
-            let offset = offset_of(0, block, block_size).ok_or(IdentityError::BackupPastEnd {
-                group: 0,
-                blocks: source_blocks,
-            })?;
+            let Some(offset) = offset_of(0, block, block_size) else {
+                return Err(past_end);
+            };
             let mut bytes = read_exact_at(image, base + offset, journal::SUPERBLOCK_SIZE)?;
             // Where the journal's map leads is not what is there: a damaged map leads to a
             // block of something else, inside the filesystem and as readable as any other.
@@ -713,17 +734,17 @@ mod tests {
         let err = rewrite_identity(&mut Cursor::new(&mut bytes), &change)
             .expect_err("a geometry the file cannot hold is refused");
         assert!(
-            matches!(err, IdentityError::BackupPastEnd { .. }),
-            "expected BackupPastEnd, got {err:?}"
+            matches!(err, IdentityError::FilesystemPastEnd { .. }),
+            "expected FilesystemPastEnd, got {err:?}"
         );
     }
 
     #[test]
-    fn a_group_size_that_puts_the_first_backup_past_the_image_is_refused_at_that_group() {
+    fn a_group_size_that_puts_the_first_backup_past_the_image_is_refused() {
         // The other end of the same field. A group of the largest size the format allows —
         // what a one-block block bitmap indexes — puts the first backup's block far past
-        // anything an 8 MiB image holds, and the loop stops at the first group rather than
-        // computing offsets for the hundred thousand behind it.
+        // anything an 8 MiB image holds, and the rewrite stops before computing an offset
+        // for any of the hundred thousand groups claimed.
         //
         // A group size past *that* is refused when the filesystem is opened, so the offset
         // arithmetic can no longer be driven to overflow at all; the checked multiply
@@ -739,8 +760,8 @@ mod tests {
         let err = rewrite_identity(&mut Cursor::new(&mut bytes), &change)
             .expect_err("an unreachable backup is refused");
         assert!(
-            matches!(err, IdentityError::BackupPastEnd { group: 1, .. }),
-            "expected BackupPastEnd at group 1, got {err:?}"
+            matches!(err, IdentityError::FilesystemPastEnd { .. }),
+            "expected FilesystemPastEnd, got {err:?}"
         );
     }
 
@@ -781,15 +802,36 @@ mod tests {
         assert!(
             matches!(
                 err,
-                IdentityError::BackupPastEnd {
-                    group: 2,
+                IdentityError::FilesystemPastEnd {
+                    filesystem: 32768,
                     blocks: 16384,
                     ..
                 }
             ),
-            "expected BackupPastEnd at group 2 of a 16 MiB region, got {err:?}"
+            "expected a 32768-block filesystem in a 16384-block region, got {err:?}"
         );
         assert_eq!(disk, before, "a refused rewrite writes nothing");
+
+        // A filesystem of one group has no backup anywhere, and is longer than a region
+        // that ends inside it all the same. A change that moves no UUID is refused like any
+        // other, and nothing is written.
+        let mut one = vec![0u8; BASE];
+        one.extend_from_slice(&image(Profile::Ext2));
+        let before = one.clone();
+        let mut label = IdentityChange::new();
+        label.volume_name = Some(*b"short\0\0\0\0\0\0\0\0\0\0\0");
+        let err = rewrite_identity_at(
+            &mut Cursor::new(&mut one),
+            &label,
+            BASE as u64,
+            Some(100_000),
+        )
+        .expect_err("a filesystem running past its region is refused");
+        assert!(
+            matches!(err, IdentityError::FilesystemPastEnd { .. }),
+            "{err:?}"
+        );
+        assert_eq!(one, before, "a refused rewrite writes nothing");
 
         // The control: the same disk with no region ends at the file's end, which holds
         // every group, and every copy is patched.

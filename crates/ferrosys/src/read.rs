@@ -1240,6 +1240,20 @@ pub enum ReadError {
         /// What is wrong there.
         detail: &'static str,
     },
+    /// The journal holds transactions, and the superblock does not ask for recovery: the
+    /// journal superblock's log start is set while `needs_recovery` is clear. The home blocks
+    /// are read as they stand, and the log may hold later copies of them. The pinned `e2fsck`
+    /// reports this state and offers to run the journal (observed); a primary superblock
+    /// restored from a backup taken while the filesystem was clean is one way to it.
+    #[error(
+        "the journal holds transactions from log block {start}, and the superblock does not \
+         ask for recovery, so the blocks they rewrite are read as their homes hold them"
+    )]
+    #[non_exhaustive]
+    JournalHoldsTransactions {
+        /// The log block the journal superblock says the log starts at.
+        start: u32,
+    },
     /// A copy of a block that recovery would apply fails its checksum, so recovery skips it
     /// and the block keeps the copy before it.
     #[error(
@@ -1707,6 +1721,10 @@ impl ReadError {
                     ..Location::default()
                 },
             ),
+            // The flag and the log disagree about whether there is anything to recover.
+            ReadError::JournalHoldsTransactions { .. } => {
+                (Severity::Integrity, Category::Journal, Location::default())
+            }
             ReadError::BadOrphanFile => {
                 (Severity::Structural, Category::Orphan, Location::default())
             }
@@ -2248,8 +2266,58 @@ impl<R: Read + Seek> Reader<R> {
         };
         if needs_recovery {
             reader.recover()?;
+        } else if policy.is_fatal(Severity::Integrity)
+            && let Some(fault @ ReadError::JournalHoldsTransactions { .. }) =
+                reader.journal_at_rest_fault()
+        {
+            // Read strictly, a filesystem whose log holds transactions it does not ask to
+            // have recovered is refused: what its home blocks hold may not be what it holds.
+            // A journal superblock that is damaged some other way is a scan's to report.
+            return Err(fault);
         }
         Ok(reader)
+    }
+
+    /// What is wrong with the journal of a filesystem that does not ask for recovery, where
+    /// something is: a journal superblock that does not read or does not hold together, or a
+    /// log that holds transactions all the same.
+    fn journal_at_rest_fault(&mut self) -> Option<ReadError> {
+        let first = match self.journal_superblock_block() {
+            Ok(Some(first)) => first,
+            Ok(None) => return None,
+            Err(e) => return Some(e),
+        };
+        let record = match self.block(first) {
+            Ok(record) => record,
+            Err(e) => return Some(e),
+        };
+        let superblock = match crate::journal::JournalSuperblock::read_from(&record) {
+            Ok(superblock) => superblock,
+            Err(e) => return Some(e.into()),
+        };
+        let journal_blocks = match self.inode(self.sb.journal_inum) {
+            Ok(inode) => self.journal_block_bound(&inode),
+            Err(e) => return Some(e),
+        };
+        if let Some(fault) =
+            crate::replay::superblock_fault(&record, self.block_size, journal_blocks)
+        {
+            return Some(fault);
+        }
+        (superblock.start != 0).then_some(ReadError::JournalHoldsTransactions {
+            start: superblock.start,
+        })
+    }
+
+    /// The most blocks the journal file `inode` can hold a log in: its length, held to the
+    /// blocks the image holds.
+    ///
+    /// Observed: `mke2fs` allocates every block of a journal, and a log block is one the
+    /// journal maps. A block map can name one physical block from millions of logical slots,
+    /// so a journal of the inode's length could make a walk of the log visit far more blocks
+    /// than the image has, each visit a block read.
+    fn journal_block_bound(&mut self, inode: &Inode) -> u64 {
+        (self.file_len(inode) / self.block_size as u64).min(self.materialized_block_bound())
     }
 
     /// Parse the superblock in `sb_bytes` and hold it to every bound the reader rests on,
@@ -2718,13 +2786,9 @@ impl<R: Read + Seek> Reader<R> {
             });
         }
         let inode = self.inode(self.sb.journal_inum)?;
-        let bs = self.block_size as u64;
         // The journal is held to the blocks the image holds, not only to the length its inode
-        // claims. Observed: `mke2fs` allocates every block of a journal, and a log block is
-        // one the journal maps. A block map can name one physical block from millions of
-        // logical slots, so a journal of the inode's length could make a walk of the log
-        // visit far more blocks than the image has, each visit a block read.
-        let journal_blocks = (self.file_len(&inode) / bs).min(self.materialized_block_bound());
+        // claims.
+        let journal_blocks = self.journal_block_bound(&inode);
         let block_size = self.block_size;
         let fs_blocks = self.sb.blocks_count;
         let mut log = JournalLog {
@@ -4039,9 +4103,20 @@ impl<R: Read + Seek> Reader<R> {
             }
         }
 
-        // The journal superblock is structural: a malformed one is a Journal anomaly.
-        if let Err(e) = self.journal_superblock() {
-            anomalies.push(e.anomaly());
+        // The journal of a filesystem that asks for no recovery: a superblock of its own that
+        // does not read or hold together, and a log holding transactions all the same. One
+        // that asks for recovery had its journal read at open, and what that found is
+        // reported above.
+        if self.needs_recovery {
+            if let Err(e) = self.journal_superblock() {
+                anomalies.push(e.anomaly());
+            }
+        } else if let Some(fault) = self.journal_at_rest_fault() {
+            let mut anomaly = fault.anomaly();
+            // A fault of the journal's own record is the journal's, wherever its checksum or
+            // block reference would otherwise be filed.
+            anomaly.category = Category::Journal;
+            anomalies.push(anomaly);
         }
 
         // The orphan file: its blocks' magic words always, and their checksums when the
@@ -5404,7 +5479,10 @@ impl<R: Read + Seek> Reader<R> {
     /// Parse the jbd2 journal superblock, or `None` when the image carries no journal.
     ///
     /// The journal lives in inode 8 (`s_journal_inum`); its first data block is the
-    /// journal superblock. This confirms the log is a well-formed, empty v2 journal.
+    /// journal superblock. This parses the record's header: its magic, its version, and the
+    /// fields [`JournalSuperblock`](crate::journal::JournalSuperblock) carries, among them
+    /// the log start, which is 0 for an empty log. A [`scan`](Self::scan) holds the record to
+    /// its checksum and its geometry.
     ///
     /// # Errors
     ///

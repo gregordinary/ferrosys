@@ -1675,13 +1675,15 @@ superblock at all.
 
 A filesystem needing journal recovery is refused too. Recovery at its next mount would write
 the journal's copy of the superblock back over the new identity. Mount it, or run `e2fsck`,
-first.
+first. So is one whose journal holds transactions while its superblock asks for no recovery,
+which a superblock restored from a backup can leave. Run `e2fsck` on that one first.
 
 At least one of `--uuid`, `--label`, and `--set-checksum-seed` is required. A run that would
 write nothing is a command line that meant to say something.
 
 `--offset` and `--length` point it at a filesystem inside a whole-disk image, as every
-image-reading verb takes them. Nothing past the length is read or written. This command
+image-reading verb takes them. Nothing past the length is read or written, and a filesystem
+longer than the length is refused untouched. This command
 rewrites ext identity fields. Pointed at a sound volume of another family, it refuses with
 the word `detect` prints for what the image holds. The volume is fine and the request does
 not apply to it. That is a different verdict from a damaged filesystem, and it carries a

@@ -475,12 +475,19 @@ impl Error {
             // verdicts about the *request* — the filesystem is sound and the change cannot be
             // made — so they read as a command that could not be carried out.
             Error::Identity { source, .. } => match source {
-                IdentityError::Read(ReadError::Io { .. }) | IdentityError::Io(_) => {
-                    exit::OPERATIONAL
-                }
-                IdentityError::Read(_)
-                | IdentityError::BackupNotASuperblock { .. }
-                | IdentityError::BackupPastEnd { .. }
+                IdentityError::Io(_) => exit::OPERATIONAL,
+                // What the reader says of the filesystem is classed as every other verb
+                // classes it: a feature or a layout this build does not follow is a command
+                // it cannot carry out, and a structure that does not read is the image's
+                // fault.
+                IdentityError::Read(read) => match TreeError::from(read.clone()) {
+                    TreeError::Io { .. }
+                    | TreeError::Unsupported { .. }
+                    | TreeError::LimitExceeded { .. } => exit::OPERATIONAL,
+                    _ => exit::IMAGE_BAD,
+                },
+                IdentityError::BackupNotASuperblock { .. }
+                | IdentityError::FilesystemPastEnd { .. }
                 | IdentityError::SuperblockChecksumMismatch { .. }
                 | IdentityError::JournalChecksumMismatch { .. } => exit::IMAGE_BAD,
                 _ => exit::OPERATIONAL,

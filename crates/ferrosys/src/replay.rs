@@ -279,17 +279,42 @@ fn layout(superblock: &[u8], block_size: usize, journal_blocks: u64) -> Result<L
         if kind != CRC32C_CHKSUM {
             return Err(unsupported("a journal checksum other than crc32c"));
         }
-        let stored = get_u32_be(superblock, offset::CHECKSUM);
-        let computed = journal::superblock_checksum(superblock);
-        if stored != computed {
-            return Err(ReadError::ChecksumMismatch {
-                object: "journal superblock",
-                index: 0,
-                stored,
-                computed,
-            });
-        }
+        superblock_checksum_holds(superblock)?;
     }
+    let (max_len, first) = span(superblock, block_size, journal_blocks)?;
+    let mut uuid = [0u8; 16];
+    uuid.copy_from_slice(&superblock[offset::UUID..offset::UUID + 16]);
+    Ok(Layout {
+        max_len,
+        first,
+        checksums,
+        wide: incompat & INCOMPAT_64BIT != 0,
+        seed: crc32c(!0, &uuid),
+    })
+}
+
+/// Hold a journal superblock to the checksum it carries over itself.
+fn superblock_checksum_holds(superblock: &[u8]) -> Result<(), ReadError> {
+    let stored = get_u32_be(superblock, offset::CHECKSUM);
+    let computed = journal::superblock_checksum(superblock);
+    if stored != computed {
+        return Err(ReadError::ChecksumMismatch {
+            object: "journal superblock",
+            index: 0,
+            stored,
+            computed,
+        });
+    }
+    Ok(())
+}
+
+/// The journal's length and its first log block, as its superblock records them, held to
+/// the filesystem's block size and to the `journal_blocks` the journal file maps.
+fn span(
+    superblock: &[u8],
+    block_size: usize,
+    journal_blocks: u64,
+) -> Result<(u32, u32), ReadError> {
     if usize::try_from(get_u32_be(superblock, offset::BLOCK_SIZE)).ok() != Some(block_size) {
         return Err(malformed(
             0,
@@ -304,15 +329,36 @@ fn layout(superblock: &[u8], block_size: usize, journal_blocks: u64) -> Result<L
     if first == 0 || first >= max_len {
         return Err(malformed(0, "a first log block outside the journal"));
     }
-    let mut uuid = [0u8; 16];
-    uuid.copy_from_slice(&superblock[offset::UUID..offset::UUID + 16]);
-    Ok(Layout {
-        max_len,
-        first,
-        checksums,
-        wide: incompat & INCOMPAT_64BIT != 0,
-        seed: crc32c(!0, &uuid),
-    })
+    Ok((max_len, first))
+}
+
+/// What is wrong with the superblock of a journal that is not being recovered, where
+/// something is: a checksum over itself that does not hold, a block size other than the
+/// filesystem's, or a length or first block outside the journal file.
+///
+/// These are the faults of the record itself, which a journal has whether or not it holds
+/// anything to recover. What a recovery refuses for a reason of its own, a feature it does
+/// not replay, is no fault of a journal at rest and is not asked here. A record in a form
+/// whose checksum this module does not compute is held to its fields alone.
+pub(crate) fn superblock_fault(
+    superblock: &[u8],
+    block_size: usize,
+    journal_blocks: u64,
+) -> Option<ReadError> {
+    if superblock.len() < journal::SUPERBLOCK_SIZE
+        || get_u32_be(superblock, 0) != JBD2_MAGIC
+        || get_u32_be(superblock, 4) != JBD2_SUPERBLOCK_V2
+    {
+        return None;
+    }
+    let incompat = get_u32_be(superblock, offset::FEATURE_INCOMPAT);
+    let checksummed = (incompat & INCOMPAT_CSUM_V2 != 0) != (incompat & INCOMPAT_CSUM_V3 != 0);
+    if checksummed && superblock[offset::CHECKSUM_TYPE] == CRC32C_CHKSUM {
+        if let Err(fault) = superblock_checksum_holds(superblock) {
+            return Some(fault);
+        }
+    }
+    span(superblock, block_size, journal_blocks).err()
 }
 
 /// Walk the log from `start`, and return the transactions a sound commit record closes, in

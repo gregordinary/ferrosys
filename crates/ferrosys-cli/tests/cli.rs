@@ -2983,7 +2983,7 @@ fn a_filesystem_longer_than_the_length_it_is_given_is_reported_and_left_alone() 
     assert_eq!(code(&out), IMAGE_BAD);
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(
-        said.contains("group 8's backup superblock lies past the end"),
+        said.contains("the filesystem is longer than the image"),
         "{said}"
     );
     assert_eq!(std::fs::read(&disk).expect("read"), bytes);
@@ -3214,6 +3214,61 @@ fn identity_calls_a_sound_foreign_volume_what_it_is_not_a_bad_filesystem() {
     // And the volume is untouched: a refusal writes nothing.
     let word = ok(&["detect", path]);
     assert_eq!(String::from_utf8_lossy(&word), "fat32\n");
+}
+
+#[test]
+fn identity_classes_a_reader_refusal_as_every_other_verb_does() {
+    // A sound filesystem carrying a feature this reader does not follow: an incompatible
+    // feature bit no ext feature defines, set in `s_feature_incompat`, the word 0x60 into
+    // the superblock. A strict extraction calls that a command the tool cannot carry out,
+    // exit 8, and it is the same thing under `identity`. A gate keyed on 4 hears of damage,
+    // and there is none.
+    let dir = scratch();
+    let image = at(&dir, "unknown.img");
+    assert_eq!(code(&format(&image, "64M", None)), OK);
+    let mut bytes = std::fs::read(&image).expect("read");
+    bytes[1024 + 0x63] |= 0x80;
+    std::fs::write(&image, &bytes).expect("write");
+    let path = image.to_str().expect("a text path");
+
+    for line in [
+        &["extract", "--strict", "--list", path][..],
+        &["identity", "--label", "renamed", path],
+    ] {
+        let out = run(line);
+        assert_eq!(code(&out), OPERATIONAL, "{line:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("incompat"),
+            "{line:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    assert_eq!(
+        std::fs::read(&image).expect("read"),
+        bytes,
+        "nothing written"
+    );
+
+    // A filesystem longer than the region it is given is refused untouched, a filesystem
+    // of one group included, which has no backup past the region's end.
+    let small = at(&dir, "one-group.img");
+    assert_eq!(code(&format(&small, "16M", None)), OK);
+    let before = std::fs::read(&small).expect("read");
+    let small_path = small.to_str().expect("a text path");
+    let out = run(&[
+        "identity", "--label", "short", "--length", "100000", small_path,
+    ]);
+    assert_eq!(code(&out), IMAGE_BAD);
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("the filesystem is longer than the image"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        std::fs::read(&small).expect("read"),
+        before,
+        "nothing written"
+    );
 }
 
 #[test]
