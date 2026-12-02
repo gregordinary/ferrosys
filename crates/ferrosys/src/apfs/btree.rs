@@ -844,6 +844,23 @@ pub(crate) fn records_of(id: u64, kind: u8) -> impl Fn(&[u8]) -> Result<Ordering
     }
 }
 
+/// A target that sorts before every entry of directory `id` stored under `hash`, and after
+/// every entry of it under a smaller one: where the entries a name's hash leads to begin. A
+/// directory's entries sort by their hashes and then their names ([`compare_records`]).
+pub(crate) fn entries_at(id: u64, hash: u32) -> impl Fn(&[u8]) -> Result<Ordering, ParseError> {
+    move |key: &[u8]| {
+        let header = KeyHeader::read_from(key)?;
+        let first = (header.id, header.kind).cmp(&(id, record_kind::DIR_ENTRY));
+        if first != Ordering::Equal {
+            return Ok(first);
+        }
+        Ok(match EntryKey::read_from(key)?.hash.cmp(&hash) {
+            Ordering::Equal => Ordering::Greater,
+            other => other,
+        })
+    }
+}
+
 /// A target at attribute `name` of object `id`: a key before it sorts [`Ordering::Less`], and
 /// the attribute of exactly that name [`Ordering::Equal`]. An object's attributes sort by their
 /// names byte by byte ([`compare_records`]).

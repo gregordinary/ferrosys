@@ -777,7 +777,7 @@ impl<R: Read + Seek> Reader<R> {
     pub fn read_dir(&mut self, dir: &Node) -> Result<Vec<Entry>, ReadError> {
         let mut out = Vec::new();
         let limit = self.limits().max_walk_entries;
-        self.for_each_entry(dir, limit, &mut |entry| {
+        self.for_each_entry(dir, None, limit, &mut |entry| {
             out.push(entry);
             true
         })?;
@@ -785,10 +785,12 @@ impl<R: Read + Seek> Reader<R> {
     }
 
     /// Visit the entries of directory `dir` in the order the tree holds them, until `visit`
-    /// answers `false`, reading no more than `limit` records.
+    /// answers `false`, reading no more than `limit` records: every entry, or where `under` is
+    /// a hash the entries stored under it, reached by one descent.
     fn for_each_entry(
         &mut self,
         dir: &Node,
+        under: Option<u32>,
         limit: usize,
         visit: &mut dyn FnMut(Entry) -> bool,
     ) -> Result<(), ReadError> {
@@ -801,14 +803,30 @@ impl<R: Read + Seek> Reader<R> {
         let policy = self.policy();
         let fold = self.superblock().is_case_insensitive();
         let mut fault = None;
+        let (under_hash, every);
+        let target: btree::Target<'_> = match under {
+            Some(hash) => {
+                under_hash = btree::entries_at(id, hash);
+                &under_hash
+            }
+            None => {
+                every = btree::records_of(id, record_kind::DIR_ENTRY);
+                &every
+            }
+        };
         btree::for_each_from(
             &mut self.container,
             &self.fs_tree,
-            &btree::records_of(id, record_kind::DIR_ENTRY),
+            target,
             limit,
             &mut |key, value| {
                 let header = KeyHeader::read_from(key)?;
                 if (header.id, header.kind) != (id, record_kind::DIR_ENTRY) {
+                    return Ok(false);
+                }
+                if let Some(hash) = under
+                    && EntryKey::read_from(key)?.hash != hash
+                {
                     return Ok(false);
                 }
                 match entry(key, value, policy, fold) {
@@ -838,9 +856,17 @@ impl<R: Read + Seek> Reader<R> {
     /// macOS 15, 26 and 27 wrote. So a name typed in another normalization, or on such a volume
     /// in another case, finds the entry macOS would find for it.
     ///
-    /// The directory is read as far as an exact match, and no further; a lookup answers to no
-    /// walk limit. An entry that matches only as the same name is held until the directory
-    /// ends, since a stored name exactly `name` wins over it.
+    /// A directory keys each entry by the hash of the form its name is compared in, so every
+    /// entry the volume takes to be `name` is stored under one hash, and the lookup begins with
+    /// one descent to it: finding a name costs the tree's height and the entries sharing its
+    /// hash. An entry that matches only as the same name is held until those entries end, since
+    /// a stored name exactly `name` wins over it. A lookup answers to no walk limit.
+    ///
+    /// Where no entry under the hash matches, the directory is read whole before the name is
+    /// called absent, as it is for a name that is not UTF-8, which has no hash. That read is
+    /// what holds an entry filed under another hash than its name's to the policy: a strict
+    /// read refuses it where it meets it, and a lenient one finds it by its stored bytes, so a
+    /// name a read lists is a name it finds.
     ///
     /// # Errors
     ///
@@ -851,22 +877,30 @@ impl<R: Read + Seek> Reader<R> {
         let fold = self.superblock().is_case_insensitive();
         let want = names::key(name, fold);
         let want_hash = want.as_deref().map(names::hash);
-        let mut exact = None;
-        let mut same = None;
-        self.for_each_entry(dir, usize::MAX, &mut |entry| {
-            if entry.name == name {
-                exact = Some(entry);
-                return false;
-            }
-            if same.is_none()
-                && want_hash == Some(entry.hash)
-                && names::key(&entry.name, fold) == want
-            {
-                same = Some(entry);
-            }
-            true
-        })?;
-        Ok(exact.or(same))
+        let search = |reader: &mut Self, under: Option<u32>| {
+            let mut exact = None;
+            let mut same = None;
+            reader.for_each_entry(dir, under, usize::MAX, &mut |entry| {
+                if entry.name == name {
+                    exact = Some(entry);
+                    return false;
+                }
+                if same.is_none()
+                    && want_hash == Some(entry.hash)
+                    && names::key(&entry.name, fold) == want
+                {
+                    same = Some(entry);
+                }
+                true
+            })?;
+            Ok::<_, ReadError>(exact.or(same))
+        };
+        if want_hash.is_some()
+            && let Some(found) = search(self, want_hash)?
+        {
+            return Ok(Some(found));
+        }
+        search(self, None)
     }
 
     /// The node at `path`, following a symbolic link anywhere in it, the last component
@@ -5908,6 +5942,94 @@ mod tests {
             Some(ReadError::WrongObject { block, .. }) if block == at
         ));
         assert_eq!(opened(&|_| {}), None);
+    }
+
+    #[test]
+    fn an_entry_filed_under_another_hash_is_found_by_the_read_that_lists_it() {
+        // `/astray`, filed under the hash of another name.
+        let mut forge = Forge::populated();
+        forge.add(forge::inode(60, 2, 0o100_644, 0, None, &[]));
+        let mut record = forge::entry(2, b"astray", 60, forge::DT_REG, None);
+        let other = forge::name_hash(b"elsewhere");
+        assert_ne!(other, forge::name_hash(b"astray"));
+        let len = get_u32(&record.0, 8) & 0x3FF;
+        put_u32(&mut record.0, 8, (other << 10) | len);
+        forge.add(record);
+        forge.settle();
+        // A lenient read lists the entry, and finds it by the name it lists.
+        let mut reader = lenient(forge.image());
+        let root = reader.root().expect("a root");
+        let listed = reader.read_dir(&root).expect("lists");
+        assert!(listed.iter().any(|e| e.name == b"astray"));
+        assert_eq!(reader.lookup(b"/astray").expect("found").inode, 60);
+        // A strict read refuses it where it meets it, listing the directory or looking for a
+        // name its hash does not lead to, and a scan names the entry. A name the descent finds
+        // is found without reading the rest.
+        let mut reader = open(&forge);
+        assert!(matches!(
+            reader.read_dir(&root),
+            Err(ReadError::BadRecord { .. })
+        ));
+        for path in [&b"/astray"[..], b"/absent"] {
+            assert!(matches!(
+                reader.lookup(path),
+                Err(ReadError::BadRecord { .. })
+            ));
+        }
+        assert_eq!(reader.lookup(b"/hello").expect("found").inode, 16);
+        assert!(!reader.scan().anomalies().is_empty());
+    }
+
+    #[test]
+    fn a_name_is_found_by_one_descent_to_its_hash() {
+        // A directory of 4,000 names, which fill scores of the tree's leaves.
+        let at = Timestamp::from_secs(1_600_000_000);
+        let mut tree = crate::TreeBuilder::new();
+        for i in 0..4000 {
+            tree = tree.file(
+                format!("/name-{i:05}"),
+                "x",
+                crate::Metadata::new(0o644, at),
+            );
+        }
+        let options = crate::apfs::FormatOptions::new(
+            [0x11; 16],
+            at,
+            crate::apfs::VolumeRequest::new(
+                crate::apfs::VolumeName::new("Many").expect("a name"),
+                [0x22; 16],
+            ),
+        );
+        let image = crate::apfs::format(tree, 32 << 20, options)
+            .expect("formats")
+            .into_bytes();
+        let distinct = |read: &dyn Fn(&mut Reader<Counted>)| {
+            let (source, reads) = Counted::over(image.clone());
+            let mut reader = Reader::open(source).expect("opens");
+            reader.root().expect("a root");
+            reads.borrow_mut().clear();
+            read(&mut reader);
+            reads.borrow().len()
+        };
+        let listing = distinct(&|reader| {
+            let root = reader.root().expect("a root");
+            assert_eq!(reader.read_dir(&root).expect("lists").len(), 4000);
+        });
+        assert!(listing > 40, "the directory takes {listing} blocks to list");
+        for name in [&b"/name-00000"[..], b"/NAME-02718", b"/name-03999"] {
+            let lookup = distinct(&|reader| {
+                reader.lookup(name).expect("found");
+            });
+            assert!(lookup <= 8, "{lookup} blocks read to find one name");
+        }
+        // A name the directory does not hold is absent once the directory is read whole.
+        let absent = distinct(&|reader| {
+            assert!(matches!(
+                reader.lookup(b"/name-04000"),
+                Err(ReadError::NotFound { .. })
+            ));
+        });
+        assert!(absent >= listing, "{absent} blocks read to find no name");
     }
 
     #[test]
