@@ -4031,8 +4031,9 @@ impl<R: Read + Seek> Reader<R> {
             uninit_groups: &uninit_groups,
             in_use: &inode_use,
         };
-        // The directories an entry has named so far, to find one two entries name.
-        let mut named_dirs = HashSet::new();
+        // The directories an entry has named so far, to find one two entries name. The root
+        // is reached with no entry naming it, so an entry that does is its second name.
+        let mut named_dirs = HashSet::from([ROOT_INO]);
         'inodes: for g in 0..self.group_count().min(group_bound) {
             if examined >= max_inodes {
                 break;
@@ -12736,6 +12737,136 @@ mod tests {
         }
         for n in 0..9 {
             drive(&bytes[..(jsb + n) * bs + 7]);
+        }
+    }
+
+    /// Read everything a strict extraction reads of `bytes`: every name, every node's
+    /// attributes, every file's bytes and every link's target, each name looked up again by
+    /// its path. Answers the first refusal that is a verdict on the image; a cap the test
+    /// set and a feature the reader does not follow are neither.
+    fn strict_refusal(bytes: &[u8]) -> Option<ReadError> {
+        let limits = Limits::new().max_file_bytes(1 << 20);
+        let options = OpenOptions::new().limits(limits);
+        let verdict = |e: ReadError| {
+            (!matches!(
+                TreeError::from(e.clone()),
+                TreeError::LimitExceeded { .. }
+                    | TreeError::Unsupported { .. }
+                    | TreeError::Io { .. }
+            ))
+            .then_some(e)
+        };
+        let mut r = match Reader::open_with(std::io::Cursor::new(bytes), &options) {
+            Ok(r) => r,
+            Err(e) => return verdict(e),
+        };
+        let entries = match r.walk() {
+            Ok(entries) => entries,
+            Err(e) => return verdict(e),
+        };
+        for entry in entries {
+            let mut read = || -> Result<(), ReadError> {
+                r.lookup_no_follow(&entry.path)?;
+                r.xattrs(&entry.inode)?;
+                if is_regular(&entry.inode) {
+                    r.read_data(&entry.inode)?;
+                } else if is_symlink(&entry.inode) {
+                    r.read_symlink(&entry.inode)?;
+                }
+                Ok(())
+            };
+            if let Err(e) = read()
+                && let Some(e) = verdict(e)
+            {
+                return Some(e);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn a_scan_names_what_a_strict_read_refuses() {
+        // The rule a scan exists for: where reading a filesystem strictly refuses it, a
+        // scan of the same bytes has something to say. Held here over one-byte damage to
+        // every structure a small tree is made of — the superblock, the descriptors, the
+        // bitmaps, each inode in use, each directory block, an attribute block — on an image
+        // with metadata checksums and on one without, where nothing but the scan's own walk
+        // of each structure can name the damage.
+        let time = Timestamp::from_secs(1_700_000_000);
+        let m = |mode| Metadata::new(mode, time);
+        let tree = || {
+            TreeBuilder::new()
+                .directory(b"/etc".to_vec(), m(0o755))
+                .file(b"/etc/hostname".to_vec(), b"ferrosys\n".to_vec(), m(0o644))
+                .xattr(b"user.note".to_vec(), vec![b'n'; 300])
+                .symlink(b"/etc/link".to_vec(), vec![b't'; 100], m(0o777))
+                .file(b"/big".to_vec(), vec![0x42; 40_000], m(0o600))
+                .hardlink(b"/big2".to_vec(), b"/big".to_vec(), m(0o600))
+        };
+        for (what, options) in [("checksummed", opts()), ("plain", opts_no_csum())] {
+            let image = format(tree(), 16 * MIB, options).unwrap().into_bytes();
+            assert!(
+                strict_refusal(&image).is_none(),
+                "{what}: the fixture reads"
+            );
+            // The blocks to damage: the first of the image, which holds the superblock and
+            // the descriptors; each group-0 bitmap; the inode table blocks holding the
+            // inodes in use; and every block a directory or an attribute set occupies.
+            let mut blocks: Vec<u64> = vec![0, 1];
+            {
+                let mut r = Reader::open(std::io::Cursor::new(&image)).unwrap();
+                assert!(r.scan().is_clean(), "{what}: {:?}", r.scan().anomalies());
+                let desc = r.group_descriptor(0).unwrap();
+                blocks.extend([desc.block_bitmap, desc.inode_bitmap, desc.inode_table]);
+                let root = r.inode(ROOT_INO).unwrap();
+                blocks.extend(r.data_blocks(&root).unwrap());
+                for entry in r.walk().unwrap() {
+                    if is_dir(&entry.inode) {
+                        blocks.extend(r.data_blocks(&entry.inode).unwrap());
+                    }
+                    if entry.inode.file_acl != 0 {
+                        blocks.push(entry.inode.file_acl);
+                    }
+                }
+            }
+            blocks.sort_unstable();
+            blocks.dedup();
+            let mut damaged = image.clone();
+            let mut refused = 0;
+            let mut unnamed = Vec::new();
+            for &block in &blocks {
+                let base = usize::try_from(block).unwrap() * 4096;
+                // Every byte of the block that holds anything, and the byte after each, so
+                // a field of zeros beside a set one is damaged too.
+                for at in base..base + 4096 {
+                    if image[at] == 0 && (at == base || image[at - 1] == 0) {
+                        continue;
+                    }
+                    damaged[at] ^= 0xff;
+                    if let Some(refusal) = strict_refusal(&damaged) {
+                        refused += 1;
+                        let named = Reader::open_with(
+                            std::io::Cursor::new(&damaged),
+                            &OpenOptions::new().policy(ReadPolicy::Lenient),
+                        )
+                        .map_or(true, |mut r| !r.scan().is_clean());
+                        if !named {
+                            unnamed.push((block, at - base, refusal.to_string()));
+                        }
+                    }
+                    damaged[at] = image[at];
+                }
+            }
+            assert!(
+                refused > 50,
+                "{what}: only {refused} mutations were refused"
+            );
+            assert!(
+                unnamed.is_empty(),
+                "{what}: {} of {refused} strict refusals scan clean, the first: {:?}",
+                unnamed.len(),
+                &unnamed[..unnamed.len().min(40)]
+            );
         }
     }
 
