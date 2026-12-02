@@ -4234,11 +4234,17 @@ impl<R: Read + Seek> Reader<R> {
         // An inline file's content is read as a read of it would be. A directory's content is
         // its entries, which a read takes from the two regions and not by its size, and which
         // [`scan_dirents`](Self::scan_dirents) walks and reports.
-        if is_inline(inode)
-            && !is_dir(inode)
-            && let Err(e) = self.inline_content(inode)
-        {
-            out.push(anomaly_at_inode(&e, ino));
+        // A regular file's size may run past what it stores, the rest reading as zeros; a
+        // symbolic link's target is all stored.
+        if is_inline(inode) && !is_dir(inode) {
+            let read = if is_regular(inode) {
+                self.inline_stored(inode)
+            } else {
+                self.inline_content(inode)
+            };
+            if let Err(e) = read {
+                out.push(anomaly_at_inode(&e, ino));
+            }
         }
         block_unread
     }
@@ -5124,13 +5130,20 @@ impl<R: Read + Seek> Reader<R> {
         refuse_ciphertext(inode)?;
         // The cap a whole-file read applies, applied first whatever holds the content.
         let want = self.whole_file_len(inode)?;
-        if is_inline(inode) {
-            let content = self.inline_content(inode)?;
-            out.write_all(&content)?;
-            return Ok(content.len() as u64);
-        }
         let bs = self.block_size as u64;
         let zeros = vec![0u8; self.block_size];
+        if is_inline(inode) {
+            // The stored bytes, then zeros to the size, a block of them at a time.
+            let content = self.inline_stored(inode)?;
+            out.write_all(&content)?;
+            let mut written = content.len() as u64;
+            while written < want {
+                let take = (want - written).min(bs) as usize;
+                out.write_all(&zeros[..take])?;
+                written += take as u64;
+            }
+            return Ok(written);
+        }
         let mut written = 0u64;
         // One window's map at a time, so the map is a fixed cost however large the file:
         // `MAP_WINDOW_BLOCKS` entries of eight bytes each. The windows are walked in order,
@@ -5200,13 +5213,22 @@ impl<R: Read + Seek> Reader<R> {
     ) -> Result<usize, ReadError> {
         refuse_ciphertext(inode)?;
         if is_inline(inode) {
-            let content = self.inline_content(inode)?;
+            let content = self.inline_stored(inode)?;
+            if offset >= inode.size {
+                return Ok(0);
+            }
+            // The range's share of the stored bytes, and zeros for the rest of it up to the
+            // size.
+            let fill = usize::try_from(inode.size - offset)
+                .unwrap_or(usize::MAX)
+                .min(buf.len());
             let from = usize::try_from(offset)
                 .unwrap_or(usize::MAX)
                 .min(content.len());
-            let take = (content.len() - from).min(buf.len());
-            buf[..take].copy_from_slice(&content[from..from + take]);
-            return Ok(take);
+            let stored = (content.len() - from).min(fill);
+            buf[..stored].copy_from_slice(&content[from..from + stored]);
+            buf[stored..fill].fill(0);
+            return Ok(fill);
         }
         let size = self.file_len(inode);
         if offset >= size || buf.is_empty() {
@@ -5284,12 +5306,22 @@ impl<R: Read + Seek> Reader<R> {
     /// mapped past it. And a directory holds no holes, so it cannot span more blocks than
     /// the image has; both bounds come from [`logical_block_count`](Self::logical_block_count).
     ///
+    /// An inline regular file's length is its size field as it stands: its two regions hold
+    /// the first of it and the rest reads as zeros.
+    ///
     /// This is the length every read of an inode's data yields, so it is also the length
     /// anything declaring that data — a tar member's header — must state, or the
     /// declaration and the bytes disagree.
     pub(crate) fn file_len(&mut self, inode: &Inode) -> u64 {
+        // An inline file's length is its size: what its two regions store, and zeros after
+        // where the size runs past them. A region that does not read is a failure of the
+        // read that asks for the bytes, which is where it is reported.
         if is_inline(inode) {
-            return self.inline_content(inode).map_or(0, |c| c.len() as u64);
+            return if is_regular(inode) {
+                inode.size
+            } else {
+                self.inline_stored(inode).map_or(0, |c| c.len() as u64)
+            };
         }
         if !maps_data(inode) {
             return 0;
@@ -5594,24 +5626,40 @@ impl<R: Read + Seek> Reader<R> {
         }
     }
 
-    /// What an inline inode holds: its 60-byte block area followed by its `system.data`
+    /// The bytes an inline inode stores: its 60-byte block area followed by its `system.data`
     /// attribute's value, which carries what the area has no room for, cut to the inode's
-    /// size.
+    /// size where the size is the shorter.
     ///
     /// Documented: the content begins in the block area and continues in `system.data`, which
     /// every inline inode carries, empty or not. Observed (Linux 7.1, 256-byte inodes): a file
     /// of up to 60 bytes keeps an empty `system.data`, and one of 100 keeps the 40 past the
     /// area.
-    fn inline_content(&self, inode: &Inode) -> Result<Vec<u8>, ReadError> {
+    ///
+    /// A regular file's size may be past what the two hold, and the bytes between read as
+    /// zeros, as a hole does. Observed: the pinned `mke2fs -d` writes a source file that is
+    /// all zeros, of any length tried up to 100 GiB, as an inline inode recording the whole
+    /// length over sixty zero bytes and an empty `system.data`, and the pinned `e2fsck`
+    /// passes it. [`read_into`](Self::read_into) and [`read_data_to`](Self::read_data_to)
+    /// supply those zeros without holding them.
+    fn inline_stored(&self, inode: &Inode) -> Result<Vec<u8>, ReadError> {
         let mut content = inode.block.to_vec();
         content.extend(inline_extension(inode)?);
-        let size = usize::try_from(inode.size).unwrap_or(usize::MAX);
-        if size > content.len() {
+        content.truncate(usize::try_from(inode.size).unwrap_or(usize::MAX));
+        Ok(content)
+    }
+
+    /// The whole of what an inline inode holds, for an inode whose content its two regions
+    /// hold all of: a symbolic link's target.
+    ///
+    /// A size past what the regions hold is refused here, since a target has no hole to
+    /// read as zeros.
+    fn inline_content(&self, inode: &Inode) -> Result<Vec<u8>, ReadError> {
+        let content = self.inline_stored(inode)?;
+        if inode.size > content.len() as u64 {
             return Err(ReadError::BadInlineData {
                 fault: "its size is past what its block area and system.data hold",
             });
         }
-        content.truncate(size);
         Ok(content)
     }
 

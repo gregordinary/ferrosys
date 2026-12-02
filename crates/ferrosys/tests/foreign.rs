@@ -1669,6 +1669,90 @@ fn sparse_files_read_to_their_full_logical_size() {
     }
 }
 
+/// `mke2fs -d` under `inline_data` writes a source file that is all zeros as an inline inode
+/// recording the file's whole length over the sixty zero bytes of its block area, whatever
+/// the length, and `e2fsck` passes it. The bytes past what the inode stores read as zeros,
+/// which is what the source file held.
+#[test]
+fn an_inline_file_longer_than_what_it_stores_reads_zeros_to_its_size() {
+    if !available("mke2fs") || !available("e2fsck") {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("temp dir");
+    let tree = dir.path().join("tree");
+    std::fs::create_dir_all(&tree).expect("mkdir tree");
+    // A hole and written zeros, each past the sixty bytes an inode's block area holds, one
+    // of them past a block as well, and a file whose content is all stored.
+    let lengths: [(&str, u64); 3] = [("hole100", 100), ("zeros100", 100), ("hole5000", 5000)];
+    std::fs::File::create(tree.join("hole100"))
+        .and_then(|f| f.set_len(100))
+        .expect("hole100");
+    std::fs::write(tree.join("zeros100"), [0u8; 100]).expect("zeros100");
+    std::fs::File::create(tree.join("hole5000"))
+        .and_then(|f| f.set_len(5000))
+        .expect("hole5000");
+    std::fs::write(tree.join("real"), b"hello").expect("real");
+    let case = Case {
+        what: "inline_data, with all-zero files written inline at their whole length",
+        fs_type: "ext4",
+        block_size: 1024,
+        inode_size: 256,
+        features: "inline_data",
+    };
+    let image = mke2fs(&case, &tree, dir.path());
+    e2fsck_clean(&image).unwrap_or_else(|e| panic!("e2fsck rejected mke2fs's image: {e}"));
+
+    let mut reader = scan_clean(&image, case.what);
+    assert!(
+        reader.scan().is_clean(),
+        "a filesystem e2fsck passes has nothing to report: {:?}",
+        reader.scan().anomalies()
+    );
+    for (name, length) in lengths {
+        let path = format!("/{name}");
+        let (_, inode) = reader.lookup(path.as_bytes()).expect("lookup");
+        // The fixture is the case: an inline inode whose size is past its block area, with
+        // nothing in `system.data` to carry the rest.
+        assert!(
+            inode
+                .flags
+                .contains(ferrosys::ext::ondisk::InodeFlags::INLINE_DATA),
+            "{name}: mke2fs wrote it inline"
+        );
+        assert_eq!(inode.size, length, "{name}");
+        assert_eq!(inode.blocks, 0, "{name}: it maps no block");
+        let data = reader.read_data(&inode).expect("read");
+        assert_eq!(data, vec![0u8; length as usize], "{name}");
+        let mut streamed = Vec::new();
+        assert_eq!(
+            reader.read_data_to(&inode, &mut streamed).expect("stream"),
+            length
+        );
+        assert_eq!(streamed, data, "{name}");
+        // A range straddling the stored bytes' end, and one wholly past it.
+        let mut buf = [0xffu8; 32];
+        assert_eq!(reader.read_into(&inode, 50, &mut buf).expect("range"), 32);
+        assert_eq!(buf, [0u8; 32], "{name}");
+        let mut buf = [0xffu8; 32];
+        let tail = (length - 90).min(32) as usize;
+        assert_eq!(reader.read_into(&inode, 90, &mut buf).expect("range"), tail);
+        assert_eq!(&buf[..tail], &vec![0u8; tail][..], "{name}");
+        assert_eq!(reader.read_into(&inode, length, &mut buf).expect("end"), 0);
+    }
+    let (_, real) = reader.lookup(b"/real").expect("lookup");
+    assert_eq!(reader.read_data(&real).expect("read"), b"hello");
+
+    // Every walk of the tree yields the file at its whole length, so an archive's header
+    // and the bytes after it agree.
+    let listed: BTreeMap<Vec<u8>, u64> = reader
+        .walk()
+        .expect("walk")
+        .into_iter()
+        .map(|e| (e.path, e.inode.size))
+        .collect();
+    assert_eq!(listed[&b"/hole5000".to_vec()], 5000);
+}
+
 const SPARSE_MARKER: &[u8] = b"FERROSYS-SPARSE-TAIL";
 
 fn sparse_case(fs_type: &str, block_size: u32) {
