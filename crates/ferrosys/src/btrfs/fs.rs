@@ -3903,4 +3903,112 @@ mod tests {
             Err(ReadError::BadChecksum { at, .. }) if at == logical
         ));
     }
+
+    #[test]
+    fn a_tree_block_whose_first_copy_lies_past_the_sources_end_is_read_through_the_second() {
+        use crate::btrfs::Volume;
+        use crate::btrfs::ondisk::{Chunk, Header, Item, Stripe};
+        use crate::{OpenOptions, ReadPolicy};
+
+        // A device cut short loses whatever lay past the cut, and a mirrored block group's two
+        // copies are at two places: where the first lies past the cut and the second before
+        // it, the block is still there to read. The writer puts a chunk's first stripe before
+        // its second, so the fixture names them the other way round in the chunk tree — both
+        // stripes hold the same bytes, so that alone changes nothing a read returns — and then
+        // ends the image where the stripe now named first begins.
+        let healthy = read_cost_image();
+        let expected = Reader::open(std::io::Cursor::new(healthy.clone()))
+            .expect("healthy")
+            .walk()
+            .expect("a walk");
+        let (root, _, node) = mirrored_fs_root(&healthy);
+        let (metadata, chunk_tree, leaf_copies) = {
+            let volume = Volume::open(std::io::Cursor::new(&healthy[..])).expect("healthy");
+            let metadata = volume
+                .chunk_map()
+                .chunk_at(root.bytenr)
+                .expect("mapped")
+                .clone();
+            let chunk_tree = volume.chunk_tree();
+            assert_eq!(chunk_tree.level, 0, "the chunk tree is one leaf");
+            let holder = volume
+                .chunk_map()
+                .chunk_at(chunk_tree.bytenr)
+                .expect("mapped");
+            let copies: Vec<u64> = holder
+                .copies
+                .iter()
+                .map(|&copy| copy + (chunk_tree.bytenr - holder.logical))
+                .collect();
+            (metadata, chunk_tree, copies)
+        };
+        assert!(metadata.copies[0] < metadata.copies[1]);
+
+        let mut swapped = healthy.clone();
+        let mut leaf = swapped[leaf_copies[0] as usize..][..node].to_vec();
+        let items = Header::read_from(&leaf).expect("a header").nritems as usize;
+        let mut rewrote = false;
+        for index in 0..items {
+            let at = Header::SIZE + index * Item::SIZE;
+            let item = Item::read_from(&leaf[at..]).expect("an item");
+            if item.key.kind != ItemType::CHUNK_ITEM || item.key.offset != metadata.logical {
+                continue;
+            }
+            let data = Header::SIZE + item.offset as usize;
+            let (first, second) = (
+                data + Chunk::SIZE + 8,
+                data + Chunk::SIZE + Stripe::SIZE + 8,
+            );
+            let mut held = [0u8; 8];
+            held.copy_from_slice(&leaf[first..first + 8]);
+            leaf.copy_within(second..second + 8, first);
+            leaf[second..second + 8].copy_from_slice(&held);
+            rewrote = true;
+        }
+        assert!(rewrote, "the chunk tree names the metadata chunk");
+        crate::btrfs::ondisk::ChecksumType::Crc32c.seal(&mut leaf);
+        for &copy in &leaf_copies {
+            swapped[copy as usize..][..node].copy_from_slice(&leaf);
+        }
+        let _ = chunk_tree;
+
+        // The fixture is what it claims: the stripes are named the other way round, and the
+        // whole image still reads strictly as the healthy one does.
+        let mut whole = Reader::open(std::io::Cursor::new(swapped.clone())).expect("it opens");
+        let renamed = whole
+            .volume()
+            .chunk_map()
+            .chunk_at(root.bytenr)
+            .expect("mapped")
+            .copies
+            .clone();
+        assert_eq!(renamed, vec![metadata.copies[1], metadata.copies[0]]);
+        assert_eq!(whole.walk().expect("a strict walk"), expected);
+
+        // Cut where the stripe now named first begins: every metadata block's first copy is
+        // past the end of the source, and every second copy is whole.
+        swapped.truncate(metadata.copies[1] as usize);
+        let lenient = OpenOptions::new().policy(ReadPolicy::Lenient);
+        assert!(
+            Reader::open(std::io::Cursor::new(swapped.clone()))
+                .and_then(|mut reader| reader.walk())
+                .is_err(),
+            "a strict read takes the first copy, which is not there"
+        );
+        let mut reader =
+            Reader::open_with(std::io::Cursor::new(swapped), &lenient).expect("it opens");
+        assert_eq!(
+            reader.walk().expect("read through the second copy"),
+            expected
+        );
+        let report = reader.scan();
+        assert!(
+            report.anomalies().iter().any(|anomaly| {
+                anomaly.logical == Some(root.bytenr)
+                    && anomaly.detail.contains("read through copy 1")
+            }),
+            "{:?}",
+            report.anomalies()
+        );
+    }
 }

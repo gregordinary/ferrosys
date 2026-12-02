@@ -612,8 +612,9 @@ impl<R: Read + Seek> Volume<R> {
     ///
     /// A block in a mirrored block group has a copy for each of its stripes. A strict read
     /// takes the first and refuses the block where it fails. A lenient read takes the next copy
-    /// where one fails its checks, fails only where every copy does, and the filesystem's
-    /// [`scan`](super::Reader::scan) names each block it read that way.
+    /// where one fails its checks or lies past the end of the source, fails only where every
+    /// copy does, and the filesystem's [`scan`](super::Reader::scan) names each block it read
+    /// that way.
     pub fn read_block(&mut self, logical: u64) -> Result<TreeBlock, ReadError> {
         self.fetch(logical, None)
     }
@@ -666,12 +667,10 @@ impl<R: Read + Seek> Volume<R> {
                     return Ok(block);
                 }
                 // What a mirrored block group is for. Under a lenient read, a copy that fails
-                // its own checks is read past to the next, and the scan names the block.
-                Err(
-                    fault @ (ReadError::BadChecksum { .. }
-                    | ReadError::BadTreeBlock { .. }
-                    | ReadError::WrongGeneration { .. }),
-                ) if self.policy == ReadPolicy::Lenient => {
+                // its own checks is read past to the next, and the scan names the block. A copy
+                // the source ends before is one of those: the bytes that would have been
+                // checked are not there, and the other copy may be whole.
+                Err(fault) if self.policy == ReadPolicy::Lenient && is_this_copys(&fault) => {
                     first.get_or_insert(fault);
                 }
                 Err(fault) => return Err(first.unwrap_or(fault)),
@@ -1192,6 +1191,21 @@ fn check_readable(sb: &SuperBlock) -> Result<(), ReadError> {
         });
     }
     Ok(())
+}
+
+/// Whether `fault` is a verdict on the one copy of a tree block it was met at, so that another
+/// copy of the same block may still be the block.
+///
+/// The three checks a copy is held to, and the source ending before the copy does. Any other
+/// failure of the source is the source's, and reading a second place on it is no remedy.
+fn is_this_copys(fault: &ReadError) -> bool {
+    match fault {
+        ReadError::BadChecksum { .. }
+        | ReadError::BadTreeBlock { .. }
+        | ReadError::WrongGeneration { .. } => true,
+        ReadError::Io { kind, .. } => *kind == std::io::ErrorKind::UnexpectedEof,
+        _ => false,
+    }
 }
 
 /// What reading a btrfs can fail on.
