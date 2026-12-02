@@ -866,6 +866,47 @@ fn the_block_mapped_family_passes_e2fsck() {
 /// accepts its structure, reads it back byte-for-byte, and scans it clean — so both the
 /// writer's and the reader's level-3 paths run end to end.
 #[test]
+fn an_inode_table_filling_its_group_to_the_last_blocks_passes_e2fsck() {
+    if !available("e2fsck") {
+        return;
+    }
+    // One inode per 1058 bytes at a 1024-byte block and a 1024-byte inode is the densest
+    // request whose table still fits a group carrying a superblock copy, four blocks short
+    // of the group's end. One step denser and the plan is refused. The tables leave room
+    // for little else, so the filesystem is written empty.
+    let mut o = block_mapped_options(Profile::Ext2, 1024);
+    o.feature.inode_size = 1024;
+    o.grow = GrowReservation::Max;
+    o.inodes = InodeCount::BytesPerInode(NonZeroU64::new(1058).unwrap());
+    let plan = FormatPlan::new(TreeBuilder::new(), 64 * MIB, o).expect("plan");
+    let layout = plan.layout().clone();
+    let table = u64::from(layout.inode_table_blocks);
+    let tightest = layout
+        .groups
+        .iter()
+        .map(|g| g.start_block + u64::from(g.block_count) - (g.inode_table + table))
+        .min()
+        .unwrap();
+    assert!(
+        tightest < 8,
+        "the fixture is the tight case: {tightest} blocks spare"
+    );
+    let file = tempfile::NamedTempFile::new().expect("temp file");
+    plan.write_to(file.as_file()).expect("write");
+    e2fsck_clean(file.path()).expect("e2fsck accepts the tight table");
+
+    o.inodes = InodeCount::BytesPerInode(NonZeroU64::new(1057).unwrap());
+    let refused = FormatPlan::new(TreeBuilder::new(), 64 * MIB, o).err();
+    assert!(
+        refused
+            .as_ref()
+            .is_some_and(|e| e.to_string().contains("cannot hold its")),
+        "{:?}",
+        refused.map(|e| e.to_string())
+    );
+}
+
+#[test]
 fn a_triple_indirect_file_round_trips_and_passes_e2fsck() {
     if !available("e2fsck") {
         return;

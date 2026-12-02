@@ -225,6 +225,37 @@ pub enum GeometryError {
         /// Metadata blocks the final group must hold.
         overhead: u64,
     },
+    /// A block group of the block-mapped family is too small for the metadata it holds: its
+    /// superblock and descriptor copy where it carries one, its two bitmaps, and its inode
+    /// table. Each group of that family keeps its own, so an inode count that makes the
+    /// table nearly a group long leaves the groups carrying a copy short of room. Fewer
+    /// inodes, or a smaller inode, shortens the table.
+    #[error(
+        "group {group} of {blocks} blocks cannot hold its {overhead} metadata blocks: the \
+         inode table is too long for the group"
+    )]
+    #[non_exhaustive]
+    GroupTooSmall {
+        /// The group.
+        group: u32,
+        /// Blocks in the group.
+        blocks: u64,
+        /// Metadata blocks the group must hold.
+        overhead: u64,
+    },
+    /// The bitmaps and inode tables a flex block group packs together end past the last
+    /// block of the filesystem.
+    #[error(
+        "the packed bitmaps and inode tables end at block {end}, past the {blocks} blocks of \
+         the filesystem"
+    )]
+    #[non_exhaustive]
+    TablesPastEnd {
+        /// The block after the last one the tables take.
+        end: u64,
+        /// Blocks in the filesystem.
+        blocks: u64,
+    },
     /// A feature combination or size that must never reach disk.
     #[error(transparent)]
     Feature(#[from] crate::feature::FeatureError),
@@ -771,8 +802,11 @@ impl PlanRequest {
 ///   run no longer fits a block group.
 /// - [`GeometryError::InodesTooDense`] if an [`InodeCount`] override needs more inodes in
 ///   a group than its one-block bitmap indexes.
+/// - [`GeometryError::GroupTooSmall`] if a group of the block-mapped family cannot hold
+///   its own bitmaps and inode table.
 /// - [`GeometryError::FinalGroupTooSmall`] if the last group cannot hold its
-///   metadata.
+///   metadata, or [`GeometryError::TablesPastEnd`] if a flex block group's packed tables
+///   run past the filesystem's last block.
 pub fn plan_layout(request: &PlanRequest) -> Result<Layout, GeometryError> {
     let &PlanRequest {
         size_bytes,
@@ -1188,10 +1222,20 @@ pub fn plan_layout(request: &PlanRequest) -> Result<Layout, GeometryError> {
         // inode bitmap, and inode table, in that fixed order, immediately after its
         // superblock-and-descriptor overhead. Nothing is packed or displaced — a group's
         // metadata never leaves the group — so there is no stepping around backups.
+        //
+        // So every group has to have room for its own, and a group carrying a superblock
+        // copy needs more of it than one without. The final group is held to more below.
         for index in 0..group_count {
             let overhead = layout.super_overhead_region(index).map_or(0, |r| r.len);
-            let base = layout.groups[index as usize].start_block + overhead;
             let g = &mut layout.groups[index as usize];
+            let base = g.start_block + overhead;
+            if base + 2 + itb > g.start_block + u64::from(g.block_count) {
+                return Err(GeometryError::GroupTooSmall {
+                    group: index,
+                    blocks: u64::from(g.block_count),
+                    overhead: overhead + 2 + itb,
+                });
+            }
             g.block_bitmap = base;
             g.inode_bitmap = base + 1;
             g.inode_table = base + 2;
@@ -1218,10 +1262,16 @@ pub fn plan_layout(request: &PlanRequest) -> Result<Layout, GeometryError> {
         // The block-mapped family: the final group holds its own bitmaps and table.
         last_overhead += 2 + u64::from(inode_table_blocks);
     }
-    if u64::from(last_group.block_count) < last_overhead + 1 || placed_end > layout.total_blocks {
+    if u64::from(last_group.block_count) < last_overhead + 1 {
         return Err(GeometryError::FinalGroupTooSmall {
             blocks: u64::from(last_group.block_count),
             overhead: last_overhead,
+        });
+    }
+    if placed_end > layout.total_blocks {
+        return Err(GeometryError::TablesPastEnd {
+            end: placed_end,
+            blocks: layout.total_blocks,
         });
     }
 
@@ -2250,6 +2300,79 @@ mod tests {
     #[test]
     fn the_default_reservation_is_max() {
         assert_eq!(GrowReservation::default(), GrowReservation::Max);
+    }
+
+    #[test]
+    fn a_block_mapped_group_holds_its_own_inode_table_or_the_plan_is_refused() {
+        // With an inode as long as a block, one inode per block makes a group's table
+        // nearly a group long. A group carrying a superblock copy has the copy, the
+        // descriptors and the reserved descriptor blocks ahead of its table, so it runs
+        // out of room before a group without one does.
+        let ext2 = FeatureSet {
+            block_size: 1024,
+            inode_size: 1024,
+            ..FeatureSet::EXT2
+        };
+        let request = |density: u64| {
+            PlanRequest::new(64 * MIB, ext2)
+                .inodes(InodeCount::BytesPerInode(NonZeroU64::new(density).unwrap()))
+        };
+        let err = plan_layout(&request(1030)).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                GeometryError::GroupTooSmall {
+                    group: 0,
+                    blocks: 8192,
+                    overhead
+                } if overhead > 8192
+            ),
+            "got {err:?}"
+        );
+
+        // Across the densities on both sides of the line, and both profiles of the
+        // family, a plan is either refused or keeps every group's metadata inside the
+        // group and apart from every other run.
+        let mut planned = 0;
+        let mut refused = 0;
+        for feature in [FeatureSet::EXT2, FeatureSet::EXT3] {
+            for block_size in [1024u32, 2048, 4096] {
+                let fs = FeatureSet {
+                    block_size,
+                    inode_size: block_size as u16,
+                    ..feature
+                };
+                for extra in (0..200).step_by(7) {
+                    for grow in [GrowReservation::None, GrowReservation::Max] {
+                        let density = NonZeroU64::new(u64::from(block_size + extra)).unwrap();
+                        let request = PlanRequest::new(96 * MIB, fs)
+                            .grow(grow)
+                            .inodes(InodeCount::BytesPerInode(density));
+                        let Ok(l) = plan_layout(&request) else {
+                            refused += 1;
+                            continue;
+                        };
+                        planned += 1;
+                        let itb = u64::from(l.inode_table_blocks);
+                        for g in &l.groups {
+                            let end = g.start_block + u64::from(g.block_count);
+                            assert!(
+                                g.block_bitmap >= g.start_block && g.inode_table + itb <= end,
+                                "group {} of {request:?} leaves its group",
+                                g.index
+                            );
+                        }
+                        for w in l.metadata_regions().windows(2) {
+                            assert!(w[0].end() <= w[1].start, "{request:?} overlaps: {w:?}");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            planned > 0 && refused > 0,
+            "{planned} planned, {refused} refused"
+        );
     }
 
     #[test]
