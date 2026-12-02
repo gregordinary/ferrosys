@@ -596,7 +596,7 @@ pub fn format(
     // The whole image is one buffer, so its size must be one this platform can address:
     // a 32-bit target holds no 4 GiB image, and a cast would silently size the buffer to
     // the low bits of the count and write a filesystem into the wrong number of bytes.
-    let image_bytes = plan.layout.total_blocks * u64::from(plan.layout.block_size);
+    let image_bytes = plan.image_bytes;
     let buffer = crate::io::zeroed_buffer(image_bytes)
         .ok_or(FormatError::ImageTooLargeInMemory { bytes: image_bytes })?;
     let mut sink = std::io::Cursor::new(buffer);
@@ -694,6 +694,9 @@ pub struct FormatPlan {
     options: FormatOptions,
     /// The journal's size in blocks, or `None` under a feature set without one.
     journal_blocks: Option<u32>,
+    /// How long the image is: the size asked for, which the filesystem's whole blocks fit
+    /// within, or the filesystem's own size where the plan chose it.
+    image_bytes: u64,
 }
 
 impl FormatPlan {
@@ -720,11 +723,13 @@ impl FormatPlan {
         let model = model_of(source, &options)?;
         let (layout, journal_blocks) = plan_geometry(&model, &options, size_bytes)?;
         free_after_placing(&layout, &options, journal_blocks, &model)?;
+        let image_bytes = size_bytes.max(layout.total_blocks * u64::from(layout.block_size));
         Ok(Self {
             layout,
             model,
             options,
             journal_blocks,
+            image_bytes,
         })
     }
 
@@ -795,11 +800,13 @@ impl FormatPlan {
         options.feature.validate().map_err(GeometryError::from)?;
         let model = model_of(source, &options)?;
         let fitted = crate::fit::search(&model, &options, slack)?;
+        let image_bytes = fitted.layout.total_blocks * u64::from(fitted.layout.block_size);
         Ok(Self {
             layout: fitted.layout,
             model,
             options,
             journal_blocks: fitted.journal_blocks,
+            image_bytes,
         })
     }
 
@@ -827,6 +834,17 @@ impl FormatPlan {
     #[must_use]
     pub fn size_bytes(&self) -> u64 {
         self.layout.total_blocks * u64::from(self.layout.block_size)
+    }
+
+    /// How long the image a write makes is, in bytes.
+    ///
+    /// For a plan from [`new`](Self::new) it is the size that was asked for: the filesystem
+    /// takes the whole blocks of it, and what is left past the last of them reads as zeros,
+    /// as it does in an image of every other family here. For a plan from
+    /// [`fit`](Self::fit) it is [`size_bytes`](Self::size_bytes).
+    #[must_use]
+    pub fn image_bytes(&self) -> u64 {
+        self.image_bytes
     }
 
     /// How many inodes the source occupies, of the [`Layout::total_inodes`] the geometry
@@ -893,9 +911,9 @@ impl FormatPlan {
     /// Write the filesystem into `sink`, returning the geometry it realized.
     ///
     /// Only the blocks the filesystem uses are written, and nothing is read back, so a file
-    /// destination stays sparse. The sink is extended to the filesystem's full size, and
-    /// every byte it holds that is not written must read back as zero — a freshly created
-    /// file, or one truncated to zero length, satisfies that.
+    /// destination stays sparse. The sink is extended to [`image_bytes`](Self::image_bytes),
+    /// and every byte it holds that is not written must read back as zero — a freshly
+    /// created file, or one truncated to zero length, satisfies that.
     ///
     /// # Errors
     ///
@@ -907,12 +925,13 @@ impl FormatPlan {
             model,
             options,
             journal_blocks,
+            image_bytes,
         } = self;
         let feature = options.feature;
         let bytes = Bytes(ByteSink::new(&mut sink));
         let mut writer = Writer::new(&layout, &feature, options, journal_blocks, bytes)?;
         writer.materialize(&model)?;
-        writer.extend_to_full_size()?;
+        writer.extend_to(image_bytes)?;
         Ok(layout)
     }
 }
@@ -1497,10 +1516,9 @@ impl<'a, S: Sink> Writer<'a, S> {
         self.sink.write_at(offset, bytes)
     }
 
-    /// Make the destination as long as the filesystem, for the case where its final
-    /// blocks hold nothing and so were never written.
-    fn extend_to_full_size(&mut self) -> Result<(), FormatError> {
-        let size = self.layout.total_blocks * u64::from(self.layout.block_size);
+    /// Make the destination `size` bytes long, for what the filesystem's final blocks and
+    /// the bytes past its last whole block hold: nothing, so none of it was written.
+    fn extend_to(&mut self, size: u64) -> Result<(), FormatError> {
         self.sink.extend_to(size)
     }
 
@@ -2639,6 +2657,35 @@ mod tests {
 
     fn pinned_plan() -> FormatPlan {
         FormatPlan::new(TreeBuilder::new(), 64 * MIB, pinned_options()).expect("plan")
+    }
+
+    #[test]
+    fn an_image_is_as_long_as_the_size_asked_for_and_the_filesystem_takes_its_whole_blocks() {
+        // A size that is not whole blocks. The filesystem is the blocks that fit, the image
+        // is the size that was asked for, and what is past the last block is zeros: the
+        // length every other family's image of an odd size has.
+        let asked = 16 * MIB + 1000;
+        let plan = FormatPlan::new(TreeBuilder::new(), asked, pinned_options()).expect("plan");
+        assert_eq!(plan.size_bytes(), 16 * MIB);
+        assert_eq!(plan.image_bytes(), asked);
+
+        let image = format(TreeBuilder::new(), asked, pinned_options()).expect("format");
+        assert_eq!(image.as_bytes().len() as u64, asked);
+        assert!(
+            image.as_bytes()[16 * MIB as usize..]
+                .iter()
+                .all(|&b| b == 0)
+        );
+        let mut streamed = std::io::Cursor::new(Vec::new());
+        plan.write_to(&mut streamed).expect("write");
+        assert!(streamed.into_inner() == image.as_bytes());
+
+        // A size of whole blocks is its own length, and so is a size the plan chose.
+        let whole = pinned_plan();
+        assert_eq!(whole.image_bytes(), whole.size_bytes());
+        let fitted =
+            FormatPlan::fit(TreeBuilder::new(), pinned_options(), Slack::Bytes(0)).expect("fit");
+        assert_eq!(fitted.image_bytes(), fitted.size_bytes());
     }
 
     #[test]
