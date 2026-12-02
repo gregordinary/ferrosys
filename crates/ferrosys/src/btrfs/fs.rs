@@ -1586,14 +1586,22 @@ fn read_subvolumes<R: Read + Seek>(volume: &mut Volume<R>) -> Result<Vec<Subvolu
                 .map_or((None, 0, Vec::new()), |(parent, dir, name)| {
                     (Some(parent), dir, name)
                 });
+            // The identifiers and the creation time are in the half of the item that may be
+            // from an earlier state, or absent from an item of the format's first form. Where
+            // it does not hold they are the values that record none was set.
+            let (uuid, parent_uuid, otime) = if item.second_half_holds() {
+                (item.uuid, item.parent_uuid, item.otime)
+            } else {
+                ([0; 16], [0; 16], Timestamp::from_secs(0))
+            };
             Subvolume {
                 id,
                 root,
                 root_dir: item.root_dirid,
                 read_only: item.flags.contains(RootFlags::SUBVOL_RDONLY),
-                uuid: item.uuid,
-                parent_uuid: item.parent_uuid,
-                otime: item.otime,
+                uuid,
+                parent_uuid,
+                otime,
                 parent,
                 parent_dir,
                 name,
@@ -2555,6 +2563,66 @@ mod tests {
             let reader = open(&forge);
             assert_eq!(reader.subvolumes().len(), 1, "{what}");
         }
+    }
+
+    #[test]
+    fn a_root_item_of_the_formats_first_form_names_a_tree_that_reads_whole() {
+        // The format grew the root item in place: its first form stops after the level, and a
+        // filesystem made before the longer one still carries items that nothing has since
+        // rewritten. Observed: the pinned checker accepts such a filesystem, for the top-level
+        // tree and for a subvolume. Both are cut to that form here, and everything under each
+        // reads as it does from the full item.
+        let whole = a_filesystem_with_a_subvolume();
+        let expected: Vec<Vec<u8>> = open(&whole)
+            .walk()
+            .expect("the full items")
+            .into_iter()
+            .map(|entry| entry.path)
+            .collect();
+
+        let mut forge = a_filesystem_with_a_subvolume();
+        let mut backref = vec![0u8; 18];
+        RootRef {
+            dirid: ROOT_DIR,
+            sequence: 3,
+            name_len: 6,
+        }
+        .write_to(&mut backref);
+        backref.extend_from_slice(b"nested");
+        let short = |at: u64| {
+            let mut item = root_item(at, 0, ROOT_DIR);
+            item.truncate(RootItem::LEGACY_SIZE);
+            item
+        };
+        forge.root_leaf(&[
+            (
+                DiskKey::new(objectid::FS_TREE, ItemType::ROOT_ITEM, 0),
+                short(FS_TREE_AT),
+            ),
+            (
+                DiskKey::new(SUB_ID, ItemType::ROOT_ITEM, 0),
+                short(SUB_TREE_AT),
+            ),
+            (
+                DiskKey::new(SUB_ID, ItemType::ROOT_BACKREF, objectid::FS_TREE),
+                backref,
+            ),
+        ]);
+        let mut reader = open(&forge);
+        assert_eq!(reader.subvolumes().len(), 2);
+        let nested = &reader.subvolumes()[1];
+        assert_eq!(nested.uuid, [0; 16], "the first form records no identifier");
+        assert_eq!(nested.otime, Timestamp::from_secs(0));
+        let paths: Vec<Vec<u8>> = reader
+            .walk()
+            .expect("a strict walk")
+            .into_iter()
+            .map(|entry| entry.path)
+            .collect();
+        assert_eq!(paths, expected);
+        let inner = reader.lookup(b"/nested/within").expect("the nested file");
+        assert_eq!(reader.read_data(&inner).expect("its bytes"), b"inside");
+        assert!(reader.scan().is_clean(), "{:?}", reader.scan().anomalies());
     }
 
     #[test]

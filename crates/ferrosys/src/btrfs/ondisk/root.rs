@@ -6,13 +6,20 @@
 //! free-space, and block-group trees, the top-level filesystem tree, and one more per
 //! subvolume.
 //!
-//! # The two halves, and why only one is modelled
+//! # The two halves
 //!
-//! A root item opens with a whole embedded inode item — 160 bytes describing the subvolume's
-//! root directory — and continues with the fields below. The embedded half is not modelled
-//! here: reading it is reading an inode, which is the filesystem view's work rather than the
-//! address space's, and the offsets below are stated from the start of the item so that adding
-//! it later moves nothing.
+//! A root item opens with a whole embedded inode item, 160 bytes in the layout of
+//! [`InodeItem`](super::InodeItem), and continues with the fields of [`RootItem`]. The two are
+//! read and written apart: [`RootItem`] holds the second half, at offsets stated from the
+//! start of the item, and a writer fills the first with an [`InodeItem`](super::InodeItem)
+//! over the same buffer.
+//!
+//! # The two lengths
+//!
+//! The format grew the item in place. Its first form ends after the level byte, at
+//! [`RootItem::LEGACY_SIZE`] bytes, and the current form carries a second copy of the
+//! generation and everything after it, to [`RootItem::SIZE`]. An item of the first form is
+//! read as one whose later fields are zero.
 //!
 //! This module is pure: it moves bytes to and from values and does no I/O.
 
@@ -71,10 +78,9 @@ impl RootFlags {
 
 /// Where one tree's top block is, and what the tree is.
 ///
-/// Coverage is partial and the attribute is what makes widening it a patch: the embedded inode
-/// item at the front and the eight reserved words at the back are not modelled, and
-/// [`write_to`](Self::write_to) leaves both exactly as it found them in the buffer it was
-/// handed.
+/// The embedded inode item at the front and the eight reserved words at the back are outside
+/// this type, and [`write_to`](Self::write_to) leaves both exactly as it found them in the
+/// buffer it was handed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[non_exhaustive]
 pub struct RootItem {
@@ -131,29 +137,42 @@ pub struct RootItem {
 }
 
 impl RootItem {
-    /// Bytes on disk, the unmodelled halves included.
+    /// Bytes on disk, the embedded inode and the reserved words included.
     pub const SIZE: usize = 439;
 
-    /// Bytes the embedded inode item occupies at the front, which this type does not model.
+    /// Bytes the item's first form occupies: everything up to and including the level.
+    ///
+    /// Observed: the pinned `btrfs check` accepts a filesystem whose root items are this
+    /// long, for the top-level tree and for a subvolume.
+    pub const LEGACY_SIZE: usize = 239;
+
+    /// Bytes the embedded inode item occupies at the front.
     pub const INODE_LEN: usize = 160;
 
-    /// Recover a root item from the first [`SIZE`](Self::SIZE) bytes of `buf`.
+    /// Recover a root item from `buf`, which holds one of either length the format has given
+    /// the item.
+    ///
+    /// An item of [`LEGACY_SIZE`](Self::LEGACY_SIZE) bytes or more and fewer than
+    /// [`SIZE`](Self::SIZE) is read as its bytes followed by zeros. The fields past the level
+    /// then read as zero: [`generation_v2`](Self::generation_v2) is zero, which no tree's
+    /// generation is, so the second half is the one the format's own rule calls stale, and
+    /// its identifiers and times are the values that record none was set.
     ///
     /// # Errors
     ///
-    /// [`ParseError::TooShort`] where `buf` is shorter than a root item. A root item written
-    /// by a kernel older than the fields after `generation_v2` is genuinely shorter, and is
-    /// refused rather than filled in: this crate reads filesystems the pinned baseline and
-    /// any current kernel produce, and a short item would otherwise be completed with values
-    /// nothing on the disk supports.
+    /// [`ParseError::TooShort`] where `buf` is shorter than the item's first form.
     pub fn read_from(buf: &[u8]) -> Result<Self, ParseError> {
-        if buf.len() < Self::SIZE {
+        if buf.len() < Self::LEGACY_SIZE {
             return Err(ParseError::TooShort {
                 structure: "btrfs_root_item",
-                need: Self::SIZE,
+                need: Self::LEGACY_SIZE,
                 got: buf.len(),
             });
         }
+        let mut whole = [0u8; Self::SIZE];
+        let held = buf.len().min(Self::SIZE);
+        whole[..held].copy_from_slice(&buf[..held]);
+        let buf = &whole[..];
         Ok(Self {
             generation: get_u64(buf, 160),
             root_dirid: get_u64(buf, 168),
@@ -179,6 +198,19 @@ impl RootItem {
             stime: read_timespec(buf, 351),
             rtime: read_timespec(buf, 363),
         })
+    }
+
+    /// Whether the fields from [`generation_v2`](Self::generation_v2) on describe the tree
+    /// as it now stands.
+    ///
+    /// Documented: the second generation is a copy of the first made whenever those fields
+    /// are written, so where the two differ the item was last written by something that knew
+    /// only its first form, and the identifiers, transactions and times after it are from an
+    /// earlier state. An item of the first form reads with a second generation of zero, which
+    /// is this same answer.
+    #[must_use]
+    pub const fn second_half_holds(&self) -> bool {
+        self.generation_v2 == self.generation
     }
 
     /// Write the modelled fields into the first [`SIZE`](Self::SIZE) bytes of `buf`.
@@ -310,12 +342,40 @@ mod tests {
     }
 
     #[test]
-    fn an_item_shorter_than_the_format_writes_is_refused_rather_than_completed() {
+    fn an_item_of_the_first_form_reads_as_its_bytes_and_zeros_after_them() {
+        let item = a_root_item();
+        let mut buf = [0u8; RootItem::SIZE];
+        item.write_to(&mut buf);
+        let short = RootItem::read_from(&buf[..RootItem::LEGACY_SIZE]).expect("the first form");
+        // Everything the first form holds is what the full item holds.
+        assert_eq!(short.generation, item.generation);
+        assert_eq!(short.root_dirid, item.root_dirid);
+        assert_eq!(short.bytenr, item.bytenr);
+        assert_eq!(short.bytes_used, item.bytes_used);
+        assert_eq!(short.flags, item.flags);
+        assert_eq!(short.refs, item.refs);
+        assert_eq!(short.level, item.level);
+        // And everything after it is zero, the second generation first: it differs from the
+        // first, which is how the format says the rest was never written.
+        assert_eq!(short.generation_v2, 0);
+        assert_ne!(short.generation_v2, short.generation);
+        assert_eq!(short.uuid, [0; 16]);
+        assert_eq!(short.otime, Timestamp::from_secs(0));
+
+        // A length between the two is the same rule: the bytes that are there, then zeros.
+        let between = RootItem::read_from(&buf[..300]).expect("a length between the two");
+        assert_eq!(between.generation_v2, item.generation_v2);
+        assert_eq!(between.uuid, item.uuid);
+        assert_eq!(between.otime, Timestamp::from_secs(0));
+    }
+
+    #[test]
+    fn an_item_shorter_than_its_first_form_is_refused() {
         assert!(matches!(
-            RootItem::read_from(&[0u8; RootItem::SIZE - 1]),
+            RootItem::read_from(&[0u8; RootItem::LEGACY_SIZE - 1]),
             Err(ParseError::TooShort {
-                need: 439,
-                got: 438,
+                need: 239,
+                got: 238,
                 ..
             })
         ));
