@@ -7,13 +7,23 @@
 //! superblock is at 1024 — so there is no collision to disambiguate and no second condition to
 //! check.
 //!
-//! What the claim does check beyond the magic is that the superblock **parses and its checksum
-//! covers it**. Detection is otherwise deliberately more forgiving than reading, and it stays
-//! so: a feature bit this crate cannot read, a geometry it refuses, a filesystem spanning
-//! devices — every one of those is still classified as btrfs, because it is, and the reader is
-//! what says it cannot be read. A checksum is different in kind. It is the format's own answer
-//! to "are these eight bytes a superblock or eight bytes that happen to spell one", and this
-//! family is the only one here that carries one.
+//! What the claim checks beyond the magic is that the bytes are a superblock, by either of two
+//! witnesses. **Its checksum covers it**, which is the format's own answer to "are these eight
+//! bytes a superblock or eight bytes that happen to spell one". Or **its fields describe a
+//! filesystem at this place**: the copy records the location it was read from, its two block
+//! sizes are ones the format defines, and it names a device, a root tree and a chunk tree. A
+//! superblock damaged after it was written fails the first and passes the second, and it is
+//! still a btrfs: the family's reader is what reports the damage, through the other copies
+//! where the device holds them. Bytes that merely spell the magic pass neither.
+//!
+//! Detection is otherwise deliberately more forgiving than reading, and it stays so: a feature
+//! bit this crate cannot read, a geometry it refuses, a filesystem spanning devices — every
+//! one of those is still classified as btrfs, because it is, and the reader is what says it
+//! cannot be read.
+//!
+//! The claim rests on the first location alone. A copy further into a device outlives a
+//! filesystem that has since been replaced by another format's, so a copy with nothing at the
+//! first location is no evidence of what the device holds now.
 //!
 //! This module is pure apart from reading the one superblock it classifies.
 
@@ -22,7 +32,7 @@ use std::io::{ErrorKind, Read, Seek};
 use crate::detect::{DetectError, DetectOptions, Filesystem};
 use crate::io::{offset_of, read_exact_at};
 
-use super::ondisk::{MIRRORS, SUPER_INFO_SIZE, SuperBlock};
+use super::ondisk::{MAX_BLOCK_SIZE, MIN_BLOCK_SIZE, MIRRORS, SUPER_INFO_SIZE, SuperBlock};
 
 /// Whether the btrfs family claims the image.
 ///
@@ -33,10 +43,8 @@ pub(crate) fn claim<R: Read + Seek>(
     mut src: R,
     options: &DetectOptions,
 ) -> Result<Option<Filesystem>, DetectError> {
-    // The first location only. The other two exist so a filesystem survives damage to this
-    // one, which is a repair question rather than a classification: an image whose primary
-    // superblock is gone is one a caller opens the family's reader on, and that reader reads
-    // every copy.
+    // The first location only: see the module documentation for why a later copy alone is
+    // not a claim.
     let Some(at) = offset_of(options.base, MIRRORS[0], 1) else {
         return Ok(None);
     };
@@ -48,23 +56,42 @@ pub(crate) fn claim<R: Read + Seek>(
     Ok(classify(&bytes).then_some(Filesystem::Btrfs))
 }
 
-/// Whether these bytes are a btrfs superblock.
+/// Whether these bytes, read from the first superblock location, are a btrfs superblock.
 ///
-/// One function for the classifier, so that what detection claims and what the reader accepts
-/// cannot drift apart in the direction that matters: an image claimed here and refused there is
-/// a caller told "this is btrfs" and then handed nothing, which is worse than either answer
-/// alone.
+/// The magic, and then either witness the module documentation names: the checksum in
+/// whichever algorithm the superblock names, or fields that describe a filesystem at this
+/// place. A checksum algorithm the format does not define has no digest to hold the bytes to,
+/// so such a superblock is judged on its fields.
 fn classify(bytes: &[u8]) -> bool {
     let Ok(superblock) = SuperBlock::read_from(bytes) else {
         return false;
     };
-    // A superblock is held to its own checksum in whichever algorithm it names. A value the
-    // format does not define names none, and a filesystem carrying one is still btrfs and is
-    // still classified: the magic and a parse are what say so, and the reader is where the
-    // value is named as the reason it cannot be read.
     superblock
         .checksum_type()
-        .is_none_or(|checksum| checksum.holds(bytes))
+        .is_some_and(|checksum| checksum.holds(bytes))
+        || describes_a_filesystem_here(&superblock)
+}
+
+/// Whether a superblock's own fields are those of the first copy of a filesystem.
+///
+/// Five independent statements, none of which bytes that happen to spell the magic make by
+/// accident: the copy records the first location as its own, the sector and node sizes are
+/// powers of two the format defines with the node no smaller than the sector, the root tree
+/// and the chunk tree each have an address that is a whole number of sectors, the bootstrap
+/// array's recorded length fits the array, and the device it describes has a length.
+fn describes_a_filesystem_here(superblock: &SuperBlock) -> bool {
+    let block_size =
+        |bytes: u32| bytes.is_power_of_two() && (MIN_BLOCK_SIZE..=MAX_BLOCK_SIZE).contains(&bytes);
+    let sector = u64::from(superblock.sectorsize);
+    let addressed = |logical: u64| logical != 0 && logical.is_multiple_of(sector);
+    superblock.bytenr == MIRRORS[0]
+        && block_size(superblock.sectorsize)
+        && block_size(superblock.nodesize)
+        && superblock.nodesize >= superblock.sectorsize
+        && addressed(superblock.root)
+        && addressed(superblock.chunk_root)
+        && superblock.sys_chunk_bytes().is_some()
+        && superblock.dev_item.total_bytes != 0
 }
 
 #[cfg(test)]
@@ -108,11 +135,53 @@ mod tests {
         let mut bytes = vec![0u8; SUPER_INFO_SIZE];
         bytes[64..72].copy_from_slice(&ondisk::MAGIC);
         assert!(!classify(&bytes));
-        // A real one, with one byte of it changed.
+        // And the same bytes over noise, which a checksum does not cover and whose fields
+        // describe nothing.
+        let mut noise: Vec<u8> = (0..SUPER_INFO_SIZE)
+            .map(|at| (at * 131 + 7) as u8)
+            .collect();
+        noise[64..72].copy_from_slice(&ondisk::MAGIC);
+        assert!(!classify(&noise));
+    }
+
+    #[test]
+    fn a_superblock_damaged_after_it_was_written_is_still_a_btrfs() {
+        // The checksum no longer covers it, and every field that says what it is still does.
+        // Answering "not ours" here would call a filesystem with one flipped byte
+        // unrecognized, where the reader names the damage and reads through the copies.
         let mut real = a_superblock();
         assert!(classify(&real));
         real[200] ^= 0xff;
-        assert!(!classify(&real));
+        let sb = SuperBlock::read_from(&real).expect("the magic is intact");
+        assert!(
+            !sb.checksum_type().expect("crc32c").holds(&real),
+            "the fixture is a superblock its checksum does not cover"
+        );
+        assert!(classify(&real));
+
+        // The whole image, through the entry point: claimed, and then refused by a strict
+        // open for the reason the damage is.
+        let mut forge = Forge::new();
+        forge.break_superblock(0);
+        assert_eq!(
+            claim(forge.source(), &DetectOptions::new()).expect("not a failure"),
+            Some(Filesystem::Btrfs)
+        );
+        assert!(matches!(
+            crate::btrfs::Volume::open(forge.source()),
+            Err(crate::btrfs::ReadError::BadChecksum {
+                object: "superblock",
+                ..
+            })
+        ));
+
+        // A superblock whose fields have stopped describing a filesystem here is not claimed
+        // on them: the copy at this place records another place as its own.
+        let mut moved = a_superblock();
+        let mut sb = SuperBlock::read_from(&moved).expect("a superblock");
+        sb.bytenr = MIRRORS[1];
+        sb.write_to(&mut moved);
+        assert!(!classify(&moved));
     }
 
     #[test]
@@ -143,18 +212,20 @@ mod tests {
         sb.write_to(&mut bytes);
         assert!(
             classify(&bytes),
-            "the checksum no longer covers it, and it is still btrfs"
+            "no digest holds it, and its fields say it is btrfs"
         );
     }
 
     #[test]
     fn a_superblock_is_held_to_whichever_algorithm_it_names() {
-        // Sealed in each algorithm, a superblock classifies; naming another one than it was
-        // sealed in, it does not, as a damaged crc32c one never has.
+        // Sealed in each algorithm, a superblock whose fields describe nothing classifies on
+        // its checksum alone; with a byte past the field changed, nothing vouches for it.
         for &checksum in ondisk::ChecksumType::NAMES {
             let mut bytes = a_superblock();
             let mut sb = SuperBlock::read_from(&bytes).expect("a superblock");
             sb.csum_type = checksum.to_u16();
+            // Taken out of the second witness's reach, so the first is what is judged.
+            sb.bytenr = MIRRORS[1];
             sb.write_to(&mut bytes);
             checksum.seal(&mut bytes);
             assert!(classify(&bytes), "{checksum:?}");
