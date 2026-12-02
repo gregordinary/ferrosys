@@ -452,6 +452,98 @@ fn is_symlink(inode: &Inode) -> bool {
     inode.mode & 0o170000 == 0o120000
 }
 
+/// Whether a mode's type bits name one of the seven file types an inode can be.
+fn names_a_file_type(mode: u16) -> bool {
+    matches!(
+        mode & 0o170000,
+        0o040000 | 0o100000 | 0o120000 | 0o020000 | 0o060000 | 0o010000 | 0o140000
+    )
+}
+
+/// Which inodes the inode bitmaps mark in use, group by group, as a scan read them.
+///
+/// One bit per inode, for each group whose bitmap marks any in use, so what this holds is
+/// at most what the bitmaps themselves occupy on the source.
+struct InodeUse {
+    /// `s_inodes_per_group`.
+    per_group: u32,
+    /// Each group the scan asked about, in order.
+    groups: Vec<GroupUse>,
+}
+
+/// One group's answer.
+enum GroupUse {
+    /// The bitmap did not read, so nothing is known of the group's inodes.
+    Unread,
+    /// No inode of the group is in use.
+    Empty,
+    /// The inodes in use, a bit each, the group's first inode at bit 0.
+    Bits(Box<[u8]>),
+}
+
+impl InodeUse {
+    fn new(per_group: u32) -> Self {
+        Self {
+            per_group: per_group.max(1),
+            groups: Vec::new(),
+        }
+    }
+
+    /// Record the next group's in-use inodes, or that its bitmap did not read.
+    fn push(&mut self, numbers: Option<&[u32]>) {
+        let group = self.groups.len() as u64;
+        self.groups.push(match numbers {
+            None => GroupUse::Unread,
+            Some([]) => GroupUse::Empty,
+            Some(numbers) => {
+                let mut bits = vec![0u8; self.per_group.div_ceil(8) as usize].into_boxed_slice();
+                let first = group * u64::from(self.per_group) + 1;
+                for &n in numbers {
+                    // Every number is one this group's bitmap yielded, so it is within it.
+                    let i = (u64::from(n) - first) as usize;
+                    bits[i / 8] |= 1 << (i % 8);
+                }
+                GroupUse::Bits(bits)
+            }
+        });
+    }
+
+    /// The in-use inodes of `group`, ascending, or nothing where its bitmap did not read.
+    fn numbers(&self, group: u32) -> Vec<u32> {
+        let Some(GroupUse::Bits(bits)) = self.groups.get(group as usize) else {
+            return Vec::new();
+        };
+        let first = u64::from(group) * u64::from(self.per_group) + 1;
+        (0..self.per_group as usize)
+            .filter(|i| bits[i / 8] & (1 << (i % 8)) != 0)
+            .map(|i| (first + i as u64) as u32)
+            .collect()
+    }
+
+    /// Whether a bitmap the scan read marks `inode` free. An inode of a group whose bitmap
+    /// did not read, or of a group the scan did not reach, is not known to be free.
+    fn marks_free(&self, inode: u32) -> bool {
+        if inode == 0 {
+            return false;
+        }
+        let i = (inode - 1) % self.per_group;
+        match self.groups.get(((inode - 1) / self.per_group) as usize) {
+            None | Some(GroupUse::Unread) => false,
+            Some(GroupUse::Empty) => true,
+            Some(GroupUse::Bits(bits)) => bits[(i / 8) as usize] & (1 << (i % 8)) == 0,
+        }
+    }
+}
+
+/// What a scan knows of the inodes a directory entry may name, which a read does not ask.
+#[derive(Clone, Copy)]
+struct ScannedInodes<'a> {
+    /// The groups whose descriptors mark their inodes uninitialized.
+    uninit_groups: &'a HashSet<u32>,
+    /// What the inode bitmaps mark in use.
+    in_use: &'a InodeUse,
+}
+
 /// Whether an inode is a regular file (`S_IFREG`). The `large_file` feature is scoped to
 /// these alone, which is the same scope the kernel and `e2fsck` apply it in.
 fn is_regular(inode: &Inode) -> bool {
@@ -989,6 +1081,36 @@ pub enum ReadError {
         /// The inode number the entry names.
         inode: u32,
     },
+    /// A directory entry names an inode the inode bitmap marks free.
+    ///
+    /// The entry and the bitmap disagree about whether the inode exists, which the pinned
+    /// `e2fsck` reports and repairs (observed). A read follows the entry to whatever the
+    /// inode's slot holds, so a scan is what names the disagreement.
+    #[error("a directory entry names inode {inode}, which the inode bitmap marks free")]
+    #[non_exhaustive]
+    DirEntryUnusedInode {
+        /// The inode number the entry names.
+        inode: u32,
+    },
+    /// An inode in use records a file type that names none: its mode's type bits are not
+    /// those of a regular file, a directory, a symbolic link, a device, a FIFO or a socket.
+    /// An inode-table slot that was overwritten or never written reads this way.
+    #[error("inode {inode} records file type {file_type:#o}, which names no file type")]
+    #[non_exhaustive]
+    BadInodeType {
+        /// The inode.
+        inode: u32,
+        /// The type bits of its mode.
+        file_type: u16,
+    },
+    /// The root inode is not a directory, so the filesystem has no tree to resolve a path
+    /// in.
+    #[error("the root inode records file type {file_type:#o}, which is not a directory")]
+    #[non_exhaustive]
+    RootNotADirectory {
+        /// The type bits of its mode.
+        file_type: u16,
+    },
     /// A directory entry carries a name a real ext4 filesystem could not hold: an empty
     /// one, or one containing a path separator or a NUL. A filename holds neither of the last
     /// two (POSIX.1-2017, XBD 3.170) and the pinned `e2fsck` faults an entry holding either
@@ -1515,12 +1637,30 @@ impl ReadError {
             // A name no directory could hold is a fault in the directory holding it, located
             // the same way and by the same callers as the reference fault above.
             ReadError::DirEntryNoSuchInode { .. }
+            | ReadError::DirEntryUnusedInode { .. }
             | ReadError::InodeInUninitGroup { .. }
             | ReadError::HostileName { .. }
             | ReadError::IndexMisplacesName { .. } => (
                 Severity::Structural,
                 Category::Directory,
                 Location::default(),
+            ),
+            // An inode whose own record says it is nothing a tree can hold.
+            ReadError::BadInodeType { inode, .. } => (
+                Severity::Structural,
+                Category::Inode,
+                Location {
+                    inode: Some(*inode),
+                    ..Location::default()
+                },
+            ),
+            ReadError::RootNotADirectory { .. } => (
+                Severity::Structural,
+                Category::Inode,
+                Location {
+                    inode: Some(ROOT_INO),
+                    ..Location::default()
+                },
             ),
             // Directories sharing blocks: located at the directory where the sum passes.
             ReadError::DirectoryBlocksShared { inode } => (
@@ -3734,24 +3874,41 @@ impl<R: Read + Seek> Reader<R> {
         // count rather than by the bytes that exist. The `examined` cap below cannot
         // stand in for this one: it is only reached once a group yields an inode, and a
         // group whose bitmap does not read yields none.
+        // Every inode bitmap is read before any inode is walked, so a directory entry can
+        // be held to the bitmap of whichever group the inode it names is in. A bitmap that
+        // does not read is reported where the walk reaches its group.
+        let mut inode_use = InodeUse::new(self.sb.inodes_per_group);
+        let mut bitmap_faults = HashMap::new();
+        for g in 0..self.group_count().min(group_bound) {
+            if anomalies.is_full() {
+                break;
+            }
+            match self.group_in_use_inodes(g) {
+                Ok(numbers) => inode_use.push(Some(&numbers)),
+                Err(e) => {
+                    inode_use.push(None);
+                    bitmap_faults.insert(g, e);
+                }
+            }
+        }
+        let scanned = ScannedInodes {
+            uninit_groups: &uninit_groups,
+            in_use: &inode_use,
+        };
         'inodes: for g in 0..self.group_count().min(group_bound) {
             if examined >= max_inodes {
                 break;
             }
             // A report already at its cap collects nothing more, so the walk stops here
-            // rather than reading every remaining group's bitmap for findings it would
-            // discard.
+            // rather than going on for findings it would discard.
             if anomalies.is_full() {
                 break;
             }
-            let in_use = match self.group_in_use_inodes(g) {
-                Ok(v) => v,
-                Err(e) => {
-                    anomalies.push(anomaly_in_bitmap(&e, g, Category::Bitmap));
-                    continue;
-                }
-            };
-            for n in in_use {
+            if let Some(e) = bitmap_faults.remove(&g) {
+                anomalies.push(anomaly_in_bitmap(&e, g, Category::Bitmap));
+                continue;
+            }
+            for n in inode_use.numbers(g) {
                 if examined >= max_inodes {
                     break 'inodes;
                 }
@@ -3794,6 +3951,23 @@ impl<R: Read + Seek> Reader<R> {
                         // it is a disagreement between two fields, not a corruption a
                         // checksum would catch.
                         self.scan_feature_coherence(n, &inode, &mut anomalies);
+                        // An inode in use is one of the seven kinds of file, and the root
+                        // is a directory. The inodes below the first ordinary one are the
+                        // format's own, most of them unused and recording no type.
+                        let file_type = inode.mode & 0o170000;
+                        if (n == ROOT_INO || n >= self.sb.first_ino)
+                            && !names_a_file_type(inode.mode)
+                        {
+                            anomalies.push(
+                                ReadError::BadInodeType {
+                                    inode: n,
+                                    file_type,
+                                }
+                                .anomaly(),
+                            );
+                        } else if n == ROOT_INO && !is_dir(&inode) {
+                            anomalies.push(ReadError::RootNotADirectory { file_type }.anomaly());
+                        }
                         let xattr_block_unread = self.scan_stored_values(n, &inode, &mut anomalies);
                         self.scan_inode_map(
                             n,
@@ -3826,7 +4000,7 @@ impl<R: Read + Seek> Reader<R> {
                         // whether or not the image carries checksums, so both are checked
                         // outside the `has_csum` block below.
                         if walk_content {
-                            self.scan_dirents(n, &inode, has_csum, &uninit_groups, &mut anomalies);
+                            self.scan_dirents(n, &inode, has_csum, scanned, &mut anomalies);
                         }
                         // Whether the index leads to every name the directory holds, which
                         // is what a lookup through it relies on.
@@ -4119,7 +4293,7 @@ impl<R: Read + Seek> Reader<R> {
         ino: u32,
         inode: &Inode,
         has_csum: bool,
-        uninit_groups: &HashSet<u32>,
+        scanned: ScannedInodes<'_>,
         out: &mut Findings<Anomaly>,
     ) {
         if !is_dir(inode) {
@@ -4192,7 +4366,7 @@ impl<R: Read + Seek> Reader<R> {
             let _ = self.for_each_entry_in_block(
                 &block,
                 names,
-                Some(uninit_groups),
+                Some(scanned),
                 &mut on_fault,
                 &mut |_| Ok(std::ops::ControlFlow::Continue(())),
             );
@@ -5546,13 +5720,14 @@ impl<R: Read + Seek> Reader<R> {
     /// differs between them is what a record's fault does, which `on_fault` decides. A read's
     /// refuses where its policy is fatal and skips the record otherwise; a scan's records a
     /// finding and goes on. A record that does not frame ends the block either way, since
-    /// nothing after it is framed. `uninit_groups`, where given, is the groups whose inodes
-    /// are not initialized, and a reference into one is a fault.
+    /// nothing after it is framed. `scanned`, where given, is what a scan knows of the
+    /// inodes: a reference into a group whose inodes are not initialized is a fault, and so
+    /// is one to an inode the bitmaps mark free.
     fn for_each_entry_in_block<F>(
         &self,
         block: &[u8],
         names: Names,
-        uninit_groups: Option<&HashSet<u32>>,
+        scanned: Option<ScannedInodes<'_>>,
         on_fault: &mut dyn FnMut(RecordFault, ReadError) -> Result<(), ReadError>,
         visit: &mut F,
     ) -> Result<std::ops::ControlFlow<()>, ReadError>
@@ -5602,12 +5777,19 @@ impl<R: Read + Seek> Reader<R> {
                     ))
                 } else if let Err(e) = self.check_dir_entry_inode(entry.inode) {
                     Some((RecordFault::Reference, e))
-                } else if uninit_groups.is_some_and(|groups| {
-                    groups.contains(&((entry.inode - 1) / self.sb.inodes_per_group.max(1)))
+                } else if scanned.is_some_and(|scanned| {
+                    scanned
+                        .uninit_groups
+                        .contains(&((entry.inode - 1) / self.sb.inodes_per_group.max(1)))
                 }) {
                     Some((
                         RecordFault::Reference,
                         ReadError::InodeInUninitGroup { inode: entry.inode },
+                    ))
+                } else if scanned.is_some_and(|scanned| scanned.in_use.marks_free(entry.inode)) {
+                    Some((
+                        RecordFault::Reference,
+                        ReadError::DirEntryUnusedInode { inode: entry.inode },
                     ))
                 } else {
                     None
@@ -6016,8 +6198,10 @@ impl<R: Read + Seek> Reader<R> {
     ///
     /// # Errors
     ///
-    /// [`ReadError::NotADirectory`] if the root inode is not a directory, [`ReadError`]
-    /// variants if any directory along the walk cannot be read,
+    /// [`ReadError::RootNotADirectory`] if the root inode is not a directory,
+    /// [`ReadError::BadInodeType`] under [`ReadPolicy::Strict`] if a name leads to an inode
+    /// that is no kind of file, [`ReadError`] variants if any directory along the walk
+    /// cannot be read,
     /// [`ReadError::RepeatedDirectory`] under [`ReadPolicy::Strict`] if an entry names a
     /// directory the tree already reaches, or [`ReadError::WalkTooLarge`] if the tree holds
     /// more names than the bounds allow.
@@ -6064,9 +6248,10 @@ impl<R: Read + Seek> Reader<R> {
     /// # Errors
     ///
     /// Whatever `visit` returns, or the [`walk`](Self::walk) errors converted into it:
-    /// [`ReadError::NotADirectory`] if the root inode is not a directory, [`ReadError`]
-    /// variants if a directory cannot be read, or [`ReadError::WalkTooLarge`] if the tree
-    /// holds more names than the bounds allow.
+    /// [`ReadError::RootNotADirectory`] if the root inode is not a directory,
+    /// [`ReadError::BadInodeType`] under a strict policy if a name leads to an inode that is
+    /// no kind of file, [`ReadError`] variants if a directory cannot be read, or
+    /// [`ReadError::WalkTooLarge`] if the tree holds more names than the bounds allow.
     pub fn walk_with<E: From<ReadError>>(
         &mut self,
         mut visit: impl FnMut(&mut Self, WalkEntry) -> Result<(), E>,
@@ -6090,7 +6275,15 @@ impl<R: Read + Seek> crate::resolve::Resolve for Reader<R> {
     type Error = ReadError;
 
     fn root_node(&mut self) -> Result<Self::Node, ReadError> {
-        Ok((ROOT_INO, self.inode(ROOT_INO)?))
+        let root = self.inode(ROOT_INO)?;
+        // A root that is not a directory is a filesystem with no tree, which is a fault in
+        // it and not a path that names nothing.
+        if !is_dir(&root) {
+            return Err(ReadError::RootNotADirectory {
+                file_type: root.mode & 0o170000,
+            });
+        }
+        Ok((ROOT_INO, root))
     }
 
     fn ancestor_of(&self, node: &Self::Node) -> u32 {
@@ -6194,8 +6387,8 @@ impl<R: Read + Seek> crate::walk::Walk for Reader<R> {
         // single entry exists to read — tens of gigabytes from an image of a few kilobytes,
         // reached by a plain `walk()` with no sink involved.
         if !is_dir(&root) {
-            return Err(ReadError::NotADirectory {
-                path: b"/".to_vec(),
+            return Err(ReadError::RootNotADirectory {
+                file_type: root.mode & 0o170000,
             });
         }
         let children = self.walk_children(&root, &[])?;
@@ -6204,6 +6397,18 @@ impl<R: Read + Seek> crate::walk::Walk for Reader<R> {
 
     fn resolve(&mut self, (path, number): Self::Pending) -> Result<WalkEntry, ReadError> {
         let inode = self.inode(number)?;
+        // A name leading to an inode that is no kind of file is a tree with a hole where
+        // the name is. A strict walk refuses it, and a lenient one hands the inode out as
+        // it is recorded.
+        if !names_a_file_type(inode.mode) {
+            let err = ReadError::BadInodeType {
+                inode: number,
+                file_type: inode.mode & 0o170000,
+            };
+            if self.policy.is_fatal(err.anomaly().severity) {
+                return Err(err);
+            }
+        }
         Ok(WalkEntry {
             path,
             number,
@@ -6995,12 +7200,128 @@ mod tests {
 
         let mut r = Reader::open(std::io::Cursor::new(&bytes)).unwrap();
         assert!(
-            matches!(r.walk(), Err(ReadError::NotADirectory { ref path }) if path == b"/"),
-            "a root that is not a directory is refused by name"
+            matches!(
+                r.walk(),
+                Err(ReadError::RootNotADirectory {
+                    file_type: 0o100_000
+                })
+            ),
+            "a root that is not a directory is refused as that"
         );
         // And through the caller that takes a closure, which is the path every sink uses.
         let walked: Result<(), ReadError> = r.walk_with(|_, _| Ok(()));
-        assert!(matches!(walked, Err(ReadError::NotADirectory { .. })));
+        assert!(matches!(walked, Err(ReadError::RootNotADirectory { .. })));
+        // A path resolved in it is a fault in the filesystem, where a path that names
+        // nothing in a sound one is only absent.
+        assert!(matches!(
+            r.lookup(b"/"),
+            Err(ReadError::RootNotADirectory { .. })
+        ));
+        assert!(matches!(
+            not_found_or(b"/f", r.lookup(b"/f").unwrap_err()),
+            TreeError::Malformed { .. }
+        ));
+        let report = r.scan();
+        assert!(
+            report
+                .anomalies()
+                .iter()
+                .any(|a| a.category == Category::Inode
+                    && a.severity == Severity::Structural
+                    && a.location.inode == Some(ROOT_INO)),
+            "{:?}",
+            report.anomalies()
+        );
+    }
+
+    /// An image without checksums holding `/a`, `/d` and `/d/f`, and the numbers of the
+    /// three inodes.
+    fn plain_tree_fixture() -> (Vec<u8>, u32, u32, u32) {
+        let time = Timestamp::from_secs(1_700_000_000);
+        let src = TreeBuilder::new()
+            .file(b"/a".to_vec(), b"x".to_vec(), Metadata::new(0o644, time))
+            .directory(b"/d".to_vec(), Metadata::new(0o755, time))
+            .file(b"/d/f".to_vec(), b"y".to_vec(), Metadata::new(0o644, time));
+        let bytes = format(src, 16 * MIB, opts_no_csum()).unwrap().into_bytes();
+        let mut r = Reader::open(std::io::Cursor::new(&bytes)).unwrap();
+        assert!(r.scan().is_clean(), "{:?}", r.scan().anomalies());
+        let a = r.lookup(b"/a").unwrap().0;
+        let d = r.lookup(b"/d").unwrap().0;
+        let f = r.lookup(b"/d/f").unwrap().0;
+        (bytes, a, d, f)
+    }
+
+    #[test]
+    fn a_scan_names_an_inode_in_use_that_is_no_kind_of_file() {
+        // An inode-table slot zeroed under a directory: the bitmap still marks it in use
+        // and the root still names it. No checksum covers it on this image, so the inode's
+        // own record is what there is to hold it to.
+        let (mut bytes, _, d, _) = plain_tree_fixture();
+        let at = inode_offset(&bytes, d);
+        let inode_size = usize::from(
+            Reader::open(std::io::Cursor::new(&bytes))
+                .unwrap()
+                .superblock()
+                .inode_size,
+        );
+        bytes[at..at + inode_size].fill(0);
+
+        let mut r = Reader::open(std::io::Cursor::new(&bytes)).unwrap();
+        let report = r.scan();
+        let named: Vec<_> = report
+            .anomalies()
+            .iter()
+            .filter(|a| a.location.inode == Some(d))
+            .collect();
+        assert_eq!(named.len(), 1, "{:?}", report.anomalies());
+        assert_eq!(
+            (named[0].severity, named[0].category),
+            (Severity::Structural, Category::Inode)
+        );
+        // A strict walk refuses the tree at the name, and the scan above is what named it.
+        assert!(matches!(
+            r.walk(),
+            Err(ReadError::BadInodeType { inode, file_type: 0 }) if inode == d
+        ));
+        // A lenient walk hands the inode out as it is recorded, and what was below it is
+        // not reached.
+        let mut lenient = Reader::open_with(
+            std::io::Cursor::new(&bytes),
+            &OpenOptions::new().policy(ReadPolicy::Lenient),
+        )
+        .unwrap();
+        let paths: Vec<_> = lenient
+            .walk()
+            .unwrap()
+            .into_iter()
+            .map(|e| e.path)
+            .collect();
+        assert!(paths.contains(&b"/d".to_vec()) && !paths.contains(&b"/d/f".to_vec()));
+    }
+
+    #[test]
+    fn a_scan_names_a_directory_entry_whose_inode_the_bitmap_marks_free() {
+        // Bit `n - 1` of group 0's inode bitmap is inode `n`. Cleared, the entry in `/d`
+        // names an inode the bitmap says is free, and the inode itself is untouched.
+        let (mut bytes, _, d, f) = plain_tree_fixture();
+        let bitmap = {
+            let mut r = Reader::open(std::io::Cursor::new(&bytes)).unwrap();
+            r.group_descriptor(0).unwrap().inode_bitmap as usize * 4096
+        };
+        let bit = f as usize - 1;
+        assert_ne!(bytes[bitmap + bit / 8] & (1 << (bit % 8)), 0, "in use");
+        bytes[bitmap + bit / 8] &= !(1 << (bit % 8));
+
+        let mut r = Reader::open(std::io::Cursor::new(&bytes)).unwrap();
+        let report = r.scan();
+        let named: Vec<_> = report
+            .anomalies()
+            .iter()
+            .filter(|a| a.category == Category::Directory)
+            .collect();
+        assert_eq!(named.len(), 1, "{:?}", report.anomalies());
+        assert_eq!(named[0].location.inode, Some(d), "located at the directory");
+        assert!(named[0].detail.contains(&format!("inode {f}")));
     }
 
     #[test]
