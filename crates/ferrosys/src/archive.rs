@@ -441,7 +441,13 @@ fn parse_entry(
     // exists: the model applies its metadata to inode 2 rather than creating an inode.
     let path = member_path(&raw_path);
 
-    let mode = (header.mode()? & 0o7777) as u16;
+    // A numeric field that is not the digits its form takes is the member's fault, named
+    // with it, like every other field of the member that does not parse.
+    let field = |reason: &'static str| {
+        let path = path.clone();
+        move |_: std::io::Error| ArchiveError::Bad { path, reason }
+    };
+    let mode = (header.mode().map_err(field("malformed mode"))? & 0o7777) as u16;
     // A PAX `uid`/`gid` record is authoritative over the header field, so ownership is
     // read from the record when the archive carries one and falls back to the header
     // otherwise — the same precedence the mtime path uses, taken from the record directly
@@ -450,7 +456,7 @@ fn parse_entry(
     // which would silently reassign ownership (e.g. 2^32 to root).
     let uid = match pax.uid {
         Some(id) => id,
-        None => header.uid()?,
+        None => header.uid().map_err(field("malformed uid"))?,
     };
     let uid = u32::try_from(uid).map_err(|_| ArchiveError::Bad {
         path: path.clone(),
@@ -458,7 +464,7 @@ fn parse_entry(
     })?;
     let gid = match pax.gid {
         Some(id) => id,
-        None => header.gid()?,
+        None => header.gid().map_err(field("malformed gid"))?,
     };
     let gid = u32::try_from(gid).map_err(|_| ArchiveError::Bad {
         path: path.clone(),
@@ -587,17 +593,29 @@ fn link_target(link: Option<Vec<u8>>, path: &[u8]) -> Result<Vec<u8>, ArchiveErr
 fn device(header: &tar::Header, pax: &Pax, path: &[u8]) -> Result<(u32, u32), ArchiveError> {
     let major = match pax.devmajor {
         Some(major) => major,
-        None => header.device_major()?.ok_or(ArchiveError::Bad {
-            path: path.to_vec(),
-            reason: "device has no major number",
-        })?,
+        None => header
+            .device_major()
+            .map_err(|_| ArchiveError::Bad {
+                path: path.to_vec(),
+                reason: "malformed device major number",
+            })?
+            .ok_or(ArchiveError::Bad {
+                path: path.to_vec(),
+                reason: "device has no major number",
+            })?,
     };
     let minor = match pax.devminor {
         Some(minor) => minor,
-        None => header.device_minor()?.ok_or(ArchiveError::Bad {
-            path: path.to_vec(),
-            reason: "device has no minor number",
-        })?,
+        None => header
+            .device_minor()
+            .map_err(|_| ArchiveError::Bad {
+                path: path.to_vec(),
+                reason: "malformed device minor number",
+            })?
+            .ok_or(ArchiveError::Bad {
+                path: path.to_vec(),
+                reason: "device has no minor number",
+            })?,
     };
     Ok((major, minor))
 }

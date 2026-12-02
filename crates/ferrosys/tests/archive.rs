@@ -1451,6 +1451,38 @@ fn a_regular_member_whose_name_ends_in_a_slash_is_a_directory() {
 }
 
 #[test]
+fn a_numeric_header_field_that_is_not_a_number_is_the_members_fault_by_name() {
+    // The mode, the owner, the group and a device's two numbers, each holding letters where
+    // its digits go, with the header's checksum made good: the member is named, and the
+    // failure is the archive's and not a failure to read it.
+    let fields: [(&str, std::ops::Range<usize>, EntryType); 5] = [
+        ("mode", 100..108, EntryType::Regular),
+        ("uid", 108..116, EntryType::Regular),
+        ("gid", 116..124, EntryType::Regular),
+        ("major", 329..337, EntryType::Char),
+        ("minor", 337..345, EntryType::Char),
+    ];
+    for (what, at, kind) in fields {
+        let mut h = typed_header(kind, "member", 0);
+        h.as_mut_bytes()[at].copy_from_slice(b"zzzzzzz\0");
+        h.set_cksum();
+        let mut b = Builder::new(Vec::new());
+        b.append(&h, io::empty()).unwrap();
+        let tar_bytes = b.into_inner().unwrap();
+        for paths in parsed_paths(&tar_bytes) {
+            assert!(
+                matches!(
+                    &paths,
+                    Err(ArchiveError::Bad { path, reason, .. })
+                        if path == b"/member" && reason.contains(what)
+                ),
+                "{what}: {paths:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_corrupted_header_block_is_refused() {
     // The header checksum is the archive's own integrity check. A block that fails it
     // is not a member whose fields can be trusted, so the archive is refused rather
