@@ -353,10 +353,11 @@ pub(crate) fn superblock_fault(
     }
     let incompat = get_u32_be(superblock, offset::FEATURE_INCOMPAT);
     let checksummed = (incompat & INCOMPAT_CSUM_V2 != 0) != (incompat & INCOMPAT_CSUM_V3 != 0);
-    if checksummed && superblock[offset::CHECKSUM_TYPE] == CRC32C_CHKSUM {
-        if let Err(fault) = superblock_checksum_holds(superblock) {
-            return Some(fault);
-        }
+    if checksummed
+        && superblock[offset::CHECKSUM_TYPE] == CRC32C_CHKSUM
+        && let Err(fault) = superblock_checksum_holds(superblock)
+    {
+        return Some(fault);
     }
     span(superblock, block_size, journal_blocks).err()
 }

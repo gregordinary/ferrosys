@@ -4178,8 +4178,11 @@ impl<R: Read + Seek> Reader<R> {
         } else if let Some(fault) = self.journal_at_rest_fault() {
             let mut anomaly = fault.anomaly();
             // A fault of the journal's own record is the journal's, wherever its checksum or
-            // block reference would otherwise be filed.
-            anomaly.category = Category::Journal;
+            // block reference would otherwise be filed. A source that failed under the read
+            // says nothing of the journal, and stays the source's.
+            if anomaly.category != Category::Source {
+                anomaly.category = Category::Journal;
+            }
             anomalies.push(anomaly);
         }
 
@@ -9587,47 +9590,46 @@ mod tests {
         assert!(r.scan().is_clean(), "{:?}", r.scan().anomalies());
     }
 
-    #[test]
-    fn a_name_its_index_does_not_lead_to_is_reported_and_missed_through_the_index() {
-        // Raise the lower bound of one leaf's range to just below the next leaf's, so the
-        // names that leaf holds sit below the range its entry now claims. Each is still in the
-        // directory's blocks, which a listing reads, and is not where the index leads.
-        let mut bytes = two_level_directory();
-        let (node_at, raised, leaf) = {
-            let mut r = Reader::open(std::io::Cursor::new(&bytes)).unwrap();
-            let (_, dir) = r.lookup(b"/bigdir").unwrap();
-            let index = r
-                .dir_index(&dir)
-                .unwrap()
-                .expect("an index this reader follows");
-            let root = read_dx_entries(&index.root, DX_ROOT_COUNT_OFFSET).unwrap();
-            let node_phys = index.blocks[root[0].block as usize];
-            let node = r.block(node_phys).unwrap();
-            let entries = read_dx_entries(&node, DX_NODE_COUNT_OFFSET).unwrap();
-            let leaf = r.block(index.blocks[entries[2].block as usize]).unwrap();
-            (node_phys as usize * 1024, entries[3].hash - 2, leaf)
-        };
-        let at = node_at + DX_NODE_COUNT_OFFSET + DX_ENTRY_LEN * 2;
-        bytes[at..at + 4].copy_from_slice(&raised.to_le_bytes());
+    /// The one interior node of [`two_level_directory`]'s index: where it begins in the
+    /// image, its entries, and the block each entry's leaf is in.
+    fn interior_node(bytes: &[u8]) -> (usize, Vec<DxEntry>, Vec<Vec<u8>>) {
+        let mut r = Reader::open(std::io::Cursor::new(bytes)).unwrap();
+        let (_, dir) = r.lookup(b"/bigdir").unwrap();
+        let index = r
+            .dir_index(&dir)
+            .unwrap()
+            .expect("an index this reader follows");
+        let root = read_dx_entries(&index.root, DX_ROOT_COUNT_OFFSET).unwrap();
+        let node_phys = index.blocks[root[0].block as usize];
+        let node = r.block(node_phys).unwrap();
+        let entries = read_dx_entries(&node, DX_NODE_COUNT_OFFSET).unwrap();
+        let leaves = entries
+            .iter()
+            .map(|entry| r.block(index.blocks[entry.block as usize]).unwrap())
+            .collect();
+        (node_phys as usize * 1024, entries, leaves)
+    }
 
+    /// Hold that a scan of `bytes` says `needle` of `/bigdir` once, and that the first name
+    /// in `leaf` is one the listing has and a lookup through the index misses.
+    fn assert_named_and_missed_through_the_index(bytes: &[u8], leaf: &[u8], needle: &str) {
         let mut r = Reader::open_with(
-            std::io::Cursor::new(&bytes),
+            std::io::Cursor::new(bytes),
             &OpenOptions::new().policy(ReadPolicy::Lenient),
         )
         .unwrap();
         let (dir_ino, dir) = r.lookup(b"/bigdir").unwrap();
         let report = r.scan();
-        let misplaced: Vec<_> = report
+        let named: Vec<_> = report
             .anomalies()
             .iter()
-            .filter(|a| a.detail.contains("does not lead to"))
+            .filter(|a| a.detail.contains(needle))
             .collect();
-        assert_eq!(misplaced.len(), 1, "{:?}", report.anomalies());
-        assert_eq!(misplaced[0].category, Category::Directory);
-        assert_eq!(misplaced[0].location.inode, Some(dir_ino));
+        assert_eq!(named.len(), 1, "{:?}", report.anomalies());
+        assert_eq!(named[0].category, Category::Directory);
+        assert_eq!(named[0].location.inode, Some(dir_ino));
 
-        // And a name in that leaf is missed through the index, where the listing has it.
-        let (entry, _) = DirEntry::read_from(&leaf, 1024).unwrap();
+        let (entry, _) = DirEntry::read_from(leaf, 1024).unwrap();
         assert!(
             r.read_dir(&dir)
                 .unwrap()
@@ -9638,55 +9640,33 @@ mod tests {
     }
 
     #[test]
-    fn a_block_its_index_does_not_lead_to_is_reported_and_missed_through_the_index() {
-        // Drop the last entry of the root's one interior node by lowering its count, so the
-        // leaf that entry led to is in the directory's blocks and in no range of the index.
+    fn a_name_its_index_does_not_lead_to_is_reported_and_missed_through_the_index() {
+        // Raise the lower bound of one leaf's range to just below the next leaf's, so the
+        // names that leaf holds sit below the range its entry now claims. Each is still in the
+        // directory's blocks, which a listing reads, and is not where the index leads.
         let mut bytes = two_level_directory();
-        let (node_at, count, leaf) = {
-            let mut r = Reader::open(std::io::Cursor::new(&bytes)).unwrap();
-            let (_, dir) = r.lookup(b"/bigdir").unwrap();
-            let index = r
-                .dir_index(&dir)
-                .unwrap()
-                .expect("an index this reader follows");
-            let root = read_dx_entries(&index.root, DX_ROOT_COUNT_OFFSET).unwrap();
-            let node_phys = index.blocks[root[0].block as usize];
-            let node = r.block(node_phys).unwrap();
-            let entries = read_dx_entries(&node, DX_NODE_COUNT_OFFSET).unwrap();
-            let last = entries.last().unwrap();
-            let leaf = r.block(index.blocks[last.block as usize]).unwrap();
-            (node_phys as usize * 1024, entries.len() as u16, leaf)
-        };
-        // The count is the second 16-bit word of the node's count-and-limit pair.
+        let (node_at, entries, leaves) = interior_node(&bytes);
+        let at = node_at + DX_NODE_COUNT_OFFSET + DX_ENTRY_LEN * 2;
+        bytes[at..at + 4].copy_from_slice(&(entries[3].hash - 2).to_le_bytes());
+        assert_named_and_missed_through_the_index(&bytes, &leaves[2], "does not lead to, so");
+    }
+
+    #[test]
+    fn a_block_its_index_does_not_lead_to_is_reported_and_missed_through_the_index() {
+        // Drop the last entry of the root's one interior node by lowering its count, the
+        // second 16-bit word of the node's count-and-limit pair, so the leaf that entry led
+        // to is in the directory's blocks and in no range of the index.
+        let mut bytes = two_level_directory();
+        let (node_at, entries, leaves) = interior_node(&bytes);
+        let count = entries.len() as u16;
         let at = node_at + DX_NODE_COUNT_OFFSET + 2;
         assert_eq!(u16::from_le_bytes([bytes[at], bytes[at + 1]]), count);
         bytes[at..at + 2].copy_from_slice(&(count - 1).to_le_bytes());
-
-        let mut r = Reader::open_with(
-            std::io::Cursor::new(&bytes),
-            &OpenOptions::new().policy(ReadPolicy::Lenient),
-        )
-        .unwrap();
-        let (dir_ino, dir) = r.lookup(b"/bigdir").unwrap();
-        let report = r.scan();
-        let omitted: Vec<_> = report
-            .anomalies()
-            .iter()
-            .filter(|a| a.detail.contains("a block the index does not lead to"))
-            .collect();
-        assert_eq!(omitted.len(), 1, "{:?}", report.anomalies());
-        assert_eq!(omitted[0].category, Category::Directory);
-        assert_eq!(omitted[0].location.inode, Some(dir_ino));
-
-        // A name in that leaf is missed through the index, where the listing has it.
-        let (entry, _) = DirEntry::read_from(&leaf, 1024).unwrap();
-        assert!(
-            r.read_dir(&dir)
-                .unwrap()
-                .iter()
-                .any(|e| e.name == entry.name)
+        assert_named_and_missed_through_the_index(
+            &bytes,
+            leaves.last().unwrap(),
+            "a block the index does not lead to",
         );
-        assert_eq!(r.find_indexed(&dir, &entry.name).unwrap(), Indexed::Absent);
     }
 
     #[test]
@@ -12134,7 +12114,8 @@ mod tests {
         // carrying no checksum, the scan's own walk of the region is what names it.
         let (pristine, ino, at) = spilled_attribute_fixture();
         let inode_off = inode_offset(&pristine, ino);
-        let mutations: [(&str, &dyn Fn(&mut Vec<u8>)); 4] = [
+        type Mutation<'a> = (&'a str, &'a dyn Fn(&mut Vec<u8>));
+        let mutations: [Mutation<'_>; 4] = [
             ("the block's magic", &|b| b[at..at + 4].fill(0)),
             // i_file_acl_lo is at inode offset 0x68.
             ("a block the filesystem lacks", &|b| {

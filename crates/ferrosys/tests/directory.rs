@@ -1208,8 +1208,10 @@ fn an_attribute_in_no_namespace_this_host_knows_is_refused_or_left_out_by_name()
     // Another operating system names its attributes without a Linux namespace —
     // `com.apple.quarantine` is on nearly every file a Mac has downloaded — and a Linux
     // destination answers every such name with `EOPNOTSUPP`, on every kind of node and for
-    // every process. ext stores a name in no namespace it knows whole, so an image carries
-    // one perfectly well; the destination simply has nowhere to put it.
+    // every process. An ext image another driver wrote can hold one, stored whole under the
+    // name index of no namespace, and the destination has nowhere to put it. This crate's
+    // writer refuses such a name, so the fixture is a `user.` attribute whose entry is moved
+    // to that index, which leaves the rest of its name as the whole of it.
     use ferrosys::ext::{Metadata, TreeBuilder};
 
     let time = Timestamp::from_secs(FAKE);
@@ -1221,18 +1223,30 @@ fn an_attribute_in_no_namespace_this_host_knows_is_refused_or_left_out_by_name()
         .root(mine(0o755))
         .file(b"/download".to_vec(), b"payload\n".to_vec(), mine(0o644))
         .xattr(
-            b"com.apple.quarantine".to_vec(),
+            b"user.com.apple.quarantine".to_vec(),
             b"0083;00000000;Safari;".to_vec(),
         )
         .file(b"/plain".to_vec(), b"plain\n".to_vec(), mine(0o644));
-    let image = format(source, 16 * MIB, opts()).expect("format the image");
+    let mut image = format(source, 16 * MIB, opts())
+        .expect("format the image")
+        .into_bytes();
+    // An entry is sixteen bytes of header and then its stored name; the name index is the
+    // header's second byte, and 1 is the `user.` namespace.
+    let name = b"com.apple.quarantine";
+    let at = image
+        .windows(name.len())
+        .position(|w| w == name)
+        .expect("the stored name")
+        - 16;
+    assert_eq!((image[at], image[at + 1]), (name.len() as u8, 1));
+    image[at + 1] = 0;
     let host = tempfile::tempdir().expect("temp dir");
 
     // By default the refusal names the entry and the attribute, and it is the destination's
     // rule, so the privilege opt-in does not reach it either.
     for (dir, privileged) in [("strict", false), ("privileged", true)] {
         let out = destination(&host, dir);
-        let mut reader = Reader::open(io::Cursor::new(image.as_bytes())).expect("open");
+        let mut reader = Reader::open(io::Cursor::new(image.as_slice())).expect("open");
         let mut sink = DirectorySink::new(&out).expect("open the destination");
         if privileged {
             sink = sink.skip_privileged();
@@ -1247,7 +1261,7 @@ fn an_attribute_in_no_namespace_this_host_knows_is_refused_or_left_out_by_name()
     }
 
     let lenient = destination(&host, "lenient");
-    let mut reader = Reader::open(io::Cursor::new(image.as_bytes())).expect("open");
+    let mut reader = Reader::open(io::Cursor::new(image.as_slice())).expect("open");
     let report = DirectorySink::new(&lenient)
         .expect("open the destination")
         .skip_unsupported()
