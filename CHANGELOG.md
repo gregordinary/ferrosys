@@ -7,15 +7,15 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 While the version is below `1.0`, the minor version is the breaking axis: a
 breaking change bumps the minor, and the patch covers backward-compatible fixes.
 
-## [Unreleased]
+## [0.9.0] - 2026-12-03
 
 A host tree is read with its extended attributes whichever release of rustix a build resolves,
 where 0.8.0 built against 1.1.6 read none. POSIX ACLs pass between ferrosys and GNU tar in both
 directions, and an image carries the mode and the lists a Linux kernel would have left. A btrfs
 is written in any of the four checksum algorithms. A crafted size costs a refusal where it cost
 an allocation, and an archive holds a file past 8 GiB in the form every reader frames. An image
-two families claim is named as both, and an extraction reads what it will read before it
-writes and is held to a budget across its files.
+two families claim is named as both. An extraction reads what it will read before it writes,
+and holds its files to a budget between them.
 
 A breaking release, and these are the changes a caller can see:
 
@@ -61,7 +61,7 @@ A breaking release, and these are the changes a caller can see:
 - A FAT or exFAT volume longer than its source opens under either policy, and a scan says
   how far short the source is, as `ReadError::SourceTooShort`.
 - A FAT short name that loses more than the case of its letters takes a numeric tail, as
-  `mcopy` gives one, so a FAT image can differ from the one 0.8.0 wrote from the same tree.
+  `mcopy` gives one. A FAT image can differ from the one 0.8.0 wrote from the same tree.
 - An ext image is as long as the size asked for, its last partial block zeros.
 - An ext format refuses an extended attribute named outside `user.`, `trusted.`, `security.`
   and `system.`, as `ModelError::XattrNamespaceNotHeld`. `FormatOptions::accepted_loss`
@@ -124,10 +124,10 @@ for a filesystem recording neither flag, and `IdentityError::BackupPastEnd` is m
   the format does not define.
 - **`detect_all` and `open_as`.** Detection asks every family and lists each one that claims
   the image, and a reader opens as the family a caller names. The read verbs take
-  `-t FAMILY`, `detect` answers `ambiguous` and lists every claim in its JSON, and `identity`
+  `-t FAMILY`, and `detect` answers `ambiguous` and lists every claim in its JSON. `identity`
   writes nothing to an image another family claims unless `-t ext` names it.
-- **`survey`**, which asks of every entry of a tree what an extraction asks of it before
-  reading a file's bytes, writes nothing, and returns the bytes the tree's files declare.
+- **`survey`** asks of every entry of a tree what an extraction asks of it before reading a
+  file's bytes. It writes nothing, and returns the bytes the tree's files declare.
 - **`ArchiveSink::budget` and `DirectorySink::budget`**, the most file content one
   extraction writes, summed over its files, as `Bound::TotalBytes`. `extract` holds both to
   `--max-total-bytes`, sixteen times the filesystem's length by default, and sums the
@@ -139,10 +139,10 @@ for a filesystem recording neither flag, and `IdentityError::BackupPastEnd` is m
 - **`--accept-loss extended-attributes`** on an ext format drops each attribute named
   outside ext's namespaces, and the summary counts the entries that lost one. An ext format's
   summary and receipt report fidelity as every other family's do.
-- **btrfs reads a root item of the format's first, 239-byte form**, an entry naming a
-  subvolume since deleted as an empty directory, a tree block whose first copy lies past the
-  image's end, leniently through the next, and a filesystem whose newest superblock copy names
-  trees that do not read, leniently through the next newest.
+- **btrfs reads a root item of the format's first, 239-byte form**, and an entry naming a
+  subvolume since deleted as an empty directory. A lenient read takes a tree block whose first
+  copy lies past the image's end through the next copy. It opens a filesystem whose newest
+  superblock copy names trees that do not read through the next newest copy.
 - **A deterministic sweep of damaged btrfs and APFS images** in the suite, as the other
   families have.
 
@@ -169,11 +169,11 @@ for a filesystem recording neither flag, and `IdentityError::BackupPastEnd` is m
   and one allocation unit less does not.
 - **`extract` reads what the mode will read before it writes.** A strict read is first held
   to every entry's metadata, or to the one path asked for. A deviation met there reopens the
-  image leniently and names the deviation before anything is written, so an archive on the
-  standard output holds one reading of the image.
+  image leniently and is named before anything is written. An archive on the standard output
+  then holds one reading of the image.
 - **A listing is written as the walk reaches each name**, in text and in JSON alike.
 - **A walk's pending names share their directory's path**, joined where each is visited. A
-  deep directory of many names cost the names times the path: an 8 MiB FAT16 that `fsck.fat`
+  deep directory of many names cost the names times the path. An 8 MiB FAT16 that `fsck.fat`
   calls clean took 1.56 GB to list, and takes 103 MB.
 - **A FAT or exFAT volume is claimed by its header agreeing with itself**, and a damaged ext
   superblock by its own header, so a filesystem cut short or damaged is detected as what it
@@ -287,8 +287,7 @@ for a filesystem recording neither flag, and `IdentityError::BackupPastEnd` is m
 - **`extract` reads a volume its own checker accepts.** A FAT, exFAT or btrfs deviation met
   past the open exited 4 with no way to ask for a lenient read.
 - **A name a directory lists twice is one path.** A strict extraction of a btrfs listing a
-  link and then a directory under one name wrote the link, the directory and a file below it
-  into the archive.
+  link and a directory under one name archived both, and a file below the directory.
 - **`inspect` reports a broken FAT or exFAT directory graph**: a loop, a directory named
   twice, and a directory with no cluster. A file whose chain loops is refused rather than
   read round the loop, and a scan costs a bit per cluster rather than fifteen bytes.
@@ -297,16 +296,16 @@ for a filesystem recording neither flag, and `IdentityError::BackupPastEnd` is m
 - **A FAT name beside one differing only in what a short name loses is written**, where
   `document (1).pdf` beside `document.pdf` was refused as differing only in case. A label is
   ASCII, which `fsck.fat` holds it to.
-- **An ext format refuses what no write can honour**: an attribute name outside the four
-  namespaces, which was stored under index 0, and an ext2 or ext3 geometry whose inode tables
-  ran past their groups.
+- **An ext format refuses what no write can honor.** An attribute name outside the four
+  namespaces was stored under index 0. An ext2 or ext3 geometry's inode tables ran past their
+  groups.
 - **`inspect` names what an ext strict read refuses** on an image without metadata
-  checksums: a zeroed inode table block, an entry naming a free inode, an attribute block
-  without its magic, a directory block its index omits, a name held twice, a mapping block
-  two inodes name.
-- **An ext journal whose last, uncommitted transaction is damaged is recovered** up to it,
-  and a journal holding transactions on a filesystem not asking for recovery is reported and
-  refused by a strict read and by `identity`.
+  checksums. It names a zeroed inode table block, an entry naming a free inode and an
+  attribute block without its magic. It names a directory block its index omits, a name held
+  twice and a mapping block two inodes name.
+- **An ext journal whose last, uncommitted transaction is damaged is recovered** up to it.
+  A journal holding transactions on a filesystem not asking for recovery is reported, and a
+  strict read and `identity` refuse it.
 - **An ext inline file longer than its stored bytes reads at its full length**, and an
   indexed directory on a filesystem recording no hash signedness is read entry by entry.
 - **`identity --length` refuses a filesystem longer than the region**, and exits 8 for a
@@ -3431,6 +3430,7 @@ Initial release of the `ferrosys` library and the `ferrosys` command line.
   back out as a tar archive, one file's bytes, or a listing. Exit codes mirror
   `e2fsck`'s.
 
+[0.9.0]: https://github.com/gregordinary/ferrosys/releases/tag/v0.9.0
 [0.8.0]: https://github.com/gregordinary/ferrosys/releases/tag/v0.8.0
 [0.7.0]: https://github.com/gregordinary/ferrosys/releases/tag/v0.7.0
 [0.6.0]: https://github.com/gregordinary/ferrosys/releases/tag/v0.6.0
