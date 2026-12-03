@@ -655,6 +655,7 @@ fn to_dir<R: FsTree>(
     _skip_privileged: bool,
     _skip_unsupported: bool,
     _synthesis: Synthesis,
+    _budget: u64,
 ) -> Result<(), Error> {
     Err(Error::NoDirectorySink)
 }

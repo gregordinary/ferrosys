@@ -251,7 +251,7 @@ impl<W: Write> ArchiveSink<W> {
         // the member is written and against the same declared length a whole-file read would
         // have refused.
         tree.check_file_size(&m.path, size)?;
-        self.budget.declare(tree.family(), &m.path, size)?;
+        self.budget.declare(|| tree.family(), &m.path, size)?;
         records.extend(size_record(size));
         for xattr in &m.attrs.xattrs {
             records.push((pax_xattr_key(&m.path, &xattr.name)?, xattr.value.clone()));

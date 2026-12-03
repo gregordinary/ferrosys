@@ -1238,10 +1238,7 @@ impl<R: Read + Seek> Container<R> {
     fn check_live(&self) -> Result<(), ReadError> {
         let sb = &self.superblock;
         if self.policy == ReadPolicy::Strict
-            && sb
-                .block_count
-                .checked_mul(u64::from(sb.block_size))
-                .is_none()
+            && offset_of(0, sb.block_count, u64::from(sb.block_size)).is_none()
         {
             return Err(ReadError::BadGeometry {
                 field: "block count",

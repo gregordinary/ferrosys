@@ -195,20 +195,35 @@ impl Budget {
 
     /// Count the `size` bytes the file at `path` declares, before any of them is written.
     ///
+    /// `family` names the family the error reports, and is called only when the count passes
+    /// the budget.
+    ///
     /// # Errors
     ///
     /// [`TreeError::LimitExceeded`] naming [`Bound::TotalBytes`], the path whose length
     /// passed the budget, and the budget.
+    // With no family compiled in, `family()` cannot return, for the reason
+    // [`FsTree::check_file_size`] gives, and that build has no tree to call this for.
+    #[cfg_attr(
+        not(any(
+            feature = "ext",
+            feature = "fat",
+            feature = "exfat",
+            feature = "btrfs",
+            feature = "apfs"
+        )),
+        allow(unreachable_code, unused_variables)
+    )]
     pub(crate) fn declare(
         &mut self,
-        family: Family,
+        family: impl FnOnce() -> Family,
         path: &[u8],
         size: u64,
     ) -> Result<(), TreeError> {
         self.declared = self.declared.saturating_add(size);
         if self.declared > self.cap {
             return Err(TreeError::limit(
-                family,
+                family(),
                 Bound::TotalBytes,
                 &format_args!(
                     "{}: the files reached so far declare {} bytes between them, more than \

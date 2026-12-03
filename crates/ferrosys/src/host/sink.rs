@@ -831,7 +831,7 @@ impl Extraction<'_> {
         // The cap a caller set on what a read will return governs that too, checked before
         // the name is created so a refused file leaves nothing behind.
         tree.check_file_size(&entry.path, size)?;
-        self.budget.declare(tree.family(), &entry.path, size)?;
+        self.budget.declare(|| tree.family(), &entry.path, size)?;
         // `EXCL` is what makes this a file this run created: nothing already at the name is
         // opened, written through, or followed.
         let fd = match rustix::fs::openat(

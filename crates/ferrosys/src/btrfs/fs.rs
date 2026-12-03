@@ -1495,7 +1495,7 @@ impl<R: Read + Seek> Reader<R> {
             {
                 Ok(()) => {}
                 Err(
-                    e @ (ReadError::DataChecksum { logical }
+                    ref e @ (ReadError::DataChecksum { logical }
                     | ReadError::MissingDataChecksum { logical }),
                 ) => scan.at(
                     Category::Data,
