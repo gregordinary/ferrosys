@@ -13,7 +13,9 @@ A host tree is read with its extended attributes whichever release of rustix a b
 where 0.8.0 built against 1.1.6 read none. POSIX ACLs pass between ferrosys and GNU tar in both
 directions, and an image carries the mode and the lists a Linux kernel would have left. A btrfs
 is written in any of the four checksum algorithms. A crafted size costs a refusal where it cost
-an allocation, and an archive holds a file past 8 GiB in the form every reader frames.
+an allocation, and an archive holds a file past 8 GiB in the form every reader frames. An image
+two families claim is named as both, and an extraction reads what it will read before it
+writes and is held to a budget across its files.
 
 A breaking release, and these are the changes a caller can see:
 
@@ -46,6 +48,31 @@ A breaking release, and these are the changes a caller can see:
   `SuperBlock::csum_type` is the value on disk, and `SuperBlock::checksum_type` is the
   algorithm it names, where it names one.
 - `btrfs::ondisk::seal` is `ChecksumType::seal`, which names the algorithm.
+- `detect` and `detect_with` refuse an image more than one family claims, as
+  `DetectError::Ambiguous` naming them. `detect_all` lists every claim, and `open_as` opens
+  the family a caller names.
+- `OpenError::Refused` carries the family reader's refusal as a `TreeError` in `reason`,
+  where it carried the text in `message`.
+- A walk yields the entry a directory lists first under a name it lists twice. A strict ext,
+  btrfs or APFS read refuses the second, as `ReadError::RepeatedName`.
+- A read of a btrfs file holds every sector to the checksum recorded for it. A strict read
+  stops at one that does not match, and a lenient one lists it in `Reader::unverified_data`.
+  A strict read of a btrfs holding a log tree is refused as `ReadError::LiveLogTree`.
+- A FAT or exFAT volume longer than its source opens under either policy, and a scan says
+  how far short the source is, as `ReadError::SourceTooShort`.
+- A FAT short name that loses more than the case of its letters takes a numeric tail, as
+  `mcopy` gives one, so a FAT image can differ from the one 0.8.0 wrote from the same tree.
+- An ext image is as long as the size asked for, its last partial block zeros.
+- An ext format refuses an extended attribute named outside `user.`, `trusted.`, `security.`
+  and `system.`, as `ModelError::XattrNamespaceNotHeld`. `FormatOptions::accepted_loss`
+  drops it instead.
+- A btrfs format refuses a feature list its records would not match, as
+  `GeometryError::FeatureRequired` and `FormatError::LinksNeedExtref`.
+- `ext::HashSignedness::from_flags` returns an `Option`, `None` where neither flag is set.
+- `ext::IdentityError::BackupPastEnd` is `FilesystemPastEnd`, refused for any filesystem
+  longer than the region it is rewritten in.
+- A read verb exits 4 for an image whose family refuses it as damaged, and 8 for one this
+  build does not follow.
 
 To migrate: a caller of `Acl::decode` handles `Ok(None)` as an entry with no list. A
 `CompressedFile` is given its fork as a `FileContent`, which a `Vec<u8>` converts into. A caller
@@ -58,6 +85,12 @@ A caller of `ChecksumType` writes `CRC32C`, `XXHASH64`, `SHA256` and `BLAKE2B` a
 the word. `from_value` is `from_u16`, which returns `None` for a value the format does not
 define. `digest_len` and `field` return what they returned inside an `Option`. The algorithm
 an open filesystem is checksummed in is `Volume::checksum_type`.
+
+A caller of `detect` handles `DetectError::Ambiguous`, whose `families` lists every claim, and
+opens the one it means with `open_as`. A caller that read `OpenError::Refused`'s `message`
+takes the error's display, or matches on `reason`. `HashSignedness::from_flags` returns `None`
+for a filesystem recording neither flag, and `IdentityError::BackupPastEnd` is matched as
+`FilesystemPastEnd`.
 
 ### Added
 
@@ -89,6 +122,29 @@ an open filesystem is checksummed in is `Volume::checksum_type`.
   already carries.
 - **`btrfs::Mirror::Unverifiable`**: a copy of the superblock that names a checksum algorithm
   the format does not define.
+- **`detect_all` and `open_as`.** Detection asks every family and lists each one that claims
+  the image, and a reader opens as the family a caller names. The read verbs take
+  `-t FAMILY`, `detect` answers `ambiguous` and lists every claim in its JSON, and `identity`
+  writes nothing to an image another family claims unless `-t ext` names it.
+- **`survey`**, which asks of every entry of a tree what an extraction asks of it before
+  reading a file's bytes, writes nothing, and returns the bytes the tree's files declare.
+- **`ArchiveSink::budget` and `DirectorySink::budget`**, the most file content one
+  extraction writes, summed over its files, as `Bound::TotalBytes`. `extract` holds both to
+  `--max-total-bytes`, sixteen times the filesystem's length by default, and sums the
+  declared lengths before anything is written.
+- **`extract --charset PAGE`** and `inspect --charset PAGE` read a FAT volume's short names
+  in the code page named.
+- **`inspect --data`** reads every file of a btrfs and holds its bytes to their checksums,
+  and `btrfs::Reader::scan_with_data` is its library form.
+- **`--accept-loss extended-attributes`** on an ext format drops each attribute named
+  outside ext's namespaces, and the summary counts the entries that lost one. An ext format's
+  summary and receipt report fidelity as every other family's do.
+- **btrfs reads a root item of the format's first, 239-byte form**, an entry naming a
+  subvolume since deleted as an empty directory, a tree block whose first copy lies past the
+  image's end, leniently through the next, and a filesystem whose newest superblock copy names
+  trees that do not read, leniently through the next newest.
+- **A deterministic sweep of damaged btrfs and APFS images** in the suite, as the other
+  families have.
 
 ### Changed
 
@@ -111,6 +167,30 @@ an open filesystem is checksummed in is `Volume::checksum_type`.
   `hdrcharset=BINARY`.** A reader that converts names from UTF-8 refused such a member.
 - **`FormatPlan::fit` documents one guarantee in every family**: the size it returns formats,
   and one allocation unit less does not.
+- **`extract` reads what the mode will read before it writes.** A strict read is first held
+  to every entry's metadata, or to the one path asked for. A deviation met there reopens the
+  image leniently and names the deviation before anything is written, so an archive on the
+  standard output holds one reading of the image.
+- **A listing is written as the walk reaches each name**, in text and in JSON alike.
+- **A walk's pending names share their directory's path**, joined where each is visited. A
+  deep directory of many names cost the names times the path: an 8 MiB FAT16 that `fsck.fat`
+  calls clean took 1.56 GB to list, and takes 103 MB.
+- **A FAT or exFAT volume is claimed by its header agreeing with itself**, and a damaged ext
+  superblock by its own header, so a filesystem cut short or damaged is detected as what it
+  is. A btrfs whose first superblock is gone is detected by a later copy where nothing else
+  claims the image.
+- **An all-zero FAT or exFAT time field is remarked on as never set**, and stops no strict
+  read: both checkers accept it.
+- **A btrfs root item's embedded inode is written as `mkfs.btrfs` writes it.**
+- **A btrfs format's trees are assembled when it is planned**, so a plan that exists writes
+  and a dry run answers as a write does. The reservation sums each kind of record at its own
+  size and allows each subvolume its own tree.
+- **An extraction to a directory writes a run of zeros as a hole.**
+- **A tar member of a directory, link, device or FIFO type is a header alone**, whatever its
+  size field says, as GNU tar and bsdtar read one, and a regular member whose name ends in
+  `/` is a directory.
+- **Set-user-ID and set-group-ID bits are written by the superuser alone** where the
+  recorded owner was set, and recorded as dropped otherwise.
 
 ### Fixed
 
@@ -201,6 +281,50 @@ an open filesystem is checksummed in is `Volume::checksum_type`.
   after its sign.
 - **The command line prints every path in a failure escaped**: one the filesystem does not
   hold, and one that is not a regular file, were printed as their bytes.
+- **An extraction's files are held to a budget between them.** Each file was held to the
+  per-file cap alone, so a 4 MiB exFAT of a thousand files each claiming the heap extracted
+  2.1 GB under `--strict`.
+- **`extract` reads a volume its own checker accepts.** A FAT, exFAT or btrfs deviation met
+  past the open exited 4 with no way to ask for a lenient read.
+- **A name a directory lists twice is one path.** A strict extraction of a btrfs listing a
+  link and then a directory under one name wrote the link, the directory and a file below it
+  into the archive.
+- **`inspect` reports a broken FAT or exFAT directory graph**: a loop, a directory named
+  twice, and a directory with no cluster. A file whose chain loops is refused rather than
+  read round the loop, and a scan costs a bit per cluster rather than fifteen bytes.
+- **A lenient FAT or exFAT read keeps the entries of a directory whose chain breaks**, and a
+  walk reads each directory cluster once, where cross-linked directories made it quadratic.
+- **A FAT name beside one differing only in what a short name loses is written**, where
+  `document (1).pdf` beside `document.pdf` was refused as differing only in case. A label is
+  ASCII, which `fsck.fat` holds it to.
+- **An ext format refuses what no write can honour**: an attribute name outside the four
+  namespaces, which was stored under index 0, and an ext2 or ext3 geometry whose inode tables
+  ran past their groups.
+- **`inspect` names what an ext strict read refuses** on an image without metadata
+  checksums: a zeroed inode table block, an entry naming a free inode, an attribute block
+  without its magic, a directory block its index omits, a name held twice, a mapping block
+  two inodes name.
+- **An ext journal whose last, uncommitted transaction is damaged is recovered** up to it,
+  and a journal holding transactions on a filesystem not asking for recovery is reported and
+  refused by a strict read and by `identity`.
+- **An ext inline file longer than its stored bytes reads at its full length**, and an
+  indexed directory on a filesystem recording no hash signedness is read entry by entry.
+- **`identity --length` refuses a filesystem longer than the region**, and exits 8 for a
+  filesystem whose feature this build does not follow.
+- **A btrfs `-O ^skinny-metadata` format is refused**, where it wrote an image
+  `btrfs check` rejects.
+- **A btrfs format's reservation holds at write time** what `--dry-run` said it would, and an
+  inline-sized value charges its own record rather than every record.
+- **A btrfs scan holds files and directories to each other**, and names a live log tree as
+  a conformance finding.
+- **A btrfs checksum field is held to its digest**, and an extent record of an undefined
+  kind at address zero is not a hole.
+- **An APFS scan is bounded by the blocks the source holds**, where a 4 MiB crafted image
+  made it allocate without bound, and a hard link's attributes are read once.
+- **A tar archive's later members are read** after a member whose type carries no body but
+  whose size field says otherwise.
+- **`extract` names the file a write or a read failed at**, takes a tar archive from a pipe,
+  and leaves a destination it writes in place flushed.
 
 ## [0.8.0] - 2026-11-10
 
