@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Check the workspace against the oldest release each direct dependency admits.
 #
-# A requirement's floor is a promise to every consumer: `serde = "1.0.229"` says any serde
-# from 1.0.229 up builds this crate, and a consumer whose own lockfile already holds the
+# A requirement's floor is a promise to every consumer: `serde = "1.0.230"` says any serde
+# from 1.0.230 up builds this crate, and a consumer whose own lockfile already holds the
 # floor is given exactly that release. Every other gate reads the lockfile, which moves
 # forward with each `cargo update` while the floors stay where they were written — so code
 # can come to use an item a floor's release does not have, and the whole suite stays green

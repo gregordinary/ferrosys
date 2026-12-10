@@ -9,6 +9,11 @@ breaking change bumps the minor, and the patch covers backward-compatible fixes.
 
 ## [Unreleased]
 
+### Changed
+
+- **The `serde` feature's floor is serde 1.0.230.** The release below it, 1.0.229, is
+  yanked from crates.io.
+
 ### Gates
 
 - **A breaking API change comes with a breaking version.** `ci/semver.sh` compares each

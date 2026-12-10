@@ -60,7 +60,7 @@ tar = { version = "0.4.46", default-features = false }
 rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "process"] }
 # default-features off, `std` + `derive` on: the `Serialize` implementations the `serde`
 # feature adds, and only those.
-serde = { version = "1.0.229", default-features = false, features = ["std", "derive"] }
+serde = { version = "1.0.230", default-features = false, features = ["std", "derive"] }
 # DEFLATE, behind the `zlib` feature. `#![forbid(unsafe_code)]` throughout, which is this
 # crate's own bar, and no features at all: the decoder writes into a caller's buffer, which
 # is the one entry point that needs no allocator, so the encoder and the `Vec`-returning
@@ -82,7 +82,7 @@ miniz_oxide = { version = "0.9.1", default-features = false }
 ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 # The `serde` feature's gate reads what the derives emit, so the shape a consumer sees is
 # asserted rather than assumed. A development dependency only; never shipped.
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 tempfile = "3.27.0"
 proptest = "1.12.0"
 # A second, independent LZO1X implementation, used only to *produce* streams the decoder in
