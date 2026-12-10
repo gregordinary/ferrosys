@@ -104,7 +104,7 @@ pub const MTOOLS_VERSION: &str = "4.0.49";
 /// what pins a volume serial so two formats compare byte for byte, and `dump.exfat`
 /// and `exfatlabel` as second readings of what a format wrote.
 /// `ci/build-exfatprogs.sh` builds exactly this version.
-pub const EXFATPROGS_VERSION: &str = "1.4.2";
+pub const EXFATPROGS_VERSION: &str = "1.4.3";
 
 /// The relan/exfat release `exfat-populate` is linked against. That project is the
 /// second complete implementation of the format, and its `libexfat` is what puts a tree
@@ -159,7 +159,7 @@ impl Suite {
     /// first two is what keeps `4.2` from also matching a hypothetical `4.2.1`.
     ///
     /// `exfatprogs` is the one that does not name the tool at all: every binary in it
-    /// prints `exfatprogs version : 1.4.2 (2026-06-15)`, so `name` has nothing to
+    /// prints `exfatprogs version : 1.4.3 (2026-08-14)`, so `name` has nothing to
     /// contribute and a banner cannot say which tool produced it. What establishes that
     /// a tool is present is that running it worked; the banner establishes only which
     /// release it came from.

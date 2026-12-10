@@ -15,8 +15,8 @@
 # On success the tools are in $PREFIX/sbin; prepend that to PATH before the tests.
 set -euo pipefail
 
-VERSION="1.4.2"
-TARBALL_SHA256="a8cbb4a5f002d49bc60c093030b26f5f36d9716e133118bdb0c311d6a3909fdc"
+VERSION="1.4.3"
+TARBALL_SHA256="4b5052cba6ff9f6dcb1c63eeeac328620472c5b0b3caf3d38e4ada50e75469d3"
 URL="https://github.com/exfatprogs/exfatprogs/releases/download/${VERSION}/exfatprogs-${VERSION}.tar.gz"
 
 # Every tool a gate runs, so a cache is trusted only when all of them are present at

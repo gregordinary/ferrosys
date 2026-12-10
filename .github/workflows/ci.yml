@@ -203,7 +203,7 @@ jobs:
           for t in mkfs.exfat fsck.exfat tune.exfat dump.exfat exfatlabel; do
             banner="$("$prefix/sbin/$t" -V 2>/dev/null || true)"
             case "$banner" in
-              *"exfatprogs version : 1.4.2 ("*) ;;
+              *"exfatprogs version : 1.4.3 ("*) ;;
               *) echo "::error::exfatprogs pin mismatch for $t"; exit 1 ;;
             esac
           done

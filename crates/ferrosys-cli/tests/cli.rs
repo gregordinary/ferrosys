@@ -33,7 +33,7 @@ const DOSFSTOOLS_VERSION: &str = "4.2";
 /// The `exfatprogs` release the exFAT gates are written against, supplying `fsck.exfat` as
 /// the checker for the volumes they write and `mkfs.exfat` as the formatter for the one
 /// volume here that this tool did not write.
-const EXFATPROGS_VERSION: &str = "1.4.2";
+const EXFATPROGS_VERSION: &str = "1.4.3";
 
 /// The relan/exfat release `exfat-populate` is linked against — the second complete
 /// implementation of exFAT, and what puts a tree into a volume this tool had no hand in.
@@ -78,7 +78,7 @@ impl Suite {
             Suite::E2fsprogs => format!("{name} {version} "),
             Suite::Dosfstools => format!("{name} {version} ("),
             // `exfatprogs` names itself and not the binary: every tool in it prints
-            // `exfatprogs version : 1.4.2 (…)`, so there is no tool name to match on.
+            // `exfatprogs version : 1.4.3 (…)`, so there is no tool name to match on.
             Suite::Exfatprogs => format!("exfatprogs version : {version} ("),
             // The populator reports the library release it was linked against, since that is
             // what decides how a volume comes out. Its own source is in this tree.

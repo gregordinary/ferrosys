@@ -17,6 +17,7 @@ breaking change bumps the minor, and the patch covers backward-compatible fixes.
   `cargo-semver-checks` is pinned by release and by its tarball's SHA-256.
 - **The types a caller hands to another thread are `Send` and `Sync`.** A test holds each
   family's reader over a `File`, each format plan, the reports, and every error type to both.
+- **The exFAT gates run against `exfatprogs` 1.4.3.**
 
 ## [0.9.0] - 2026-12-03
 
