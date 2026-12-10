@@ -7,6 +7,17 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 While the version is below `1.0`, the minor version is the breaking axis: a
 breaking change bumps the minor, and the patch covers backward-compatible fixes.
 
+## [Unreleased]
+
+### Gates
+
+- **A breaking API change comes with a breaking version.** `ci/semver.sh` compares each
+  library crate with itself at the newest release tag, in CI and in `ci/preflight.sh`, and
+  fails where the change is a breaking one and the version beside it is a compatible one.
+  `cargo-semver-checks` is pinned by release and by its tarball's SHA-256.
+- **The types a caller hands to another thread are `Send` and `Sync`.** A test holds each
+  family's reader over a `File`, each format plan, the reports, and every error type to both.
+
 ## [0.9.0] - 2026-12-03
 
 A host tree is read with its extended attributes whichever release of rustix a build resolves,

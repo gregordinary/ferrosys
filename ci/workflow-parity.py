@@ -43,6 +43,8 @@ NOT_APPLICABLE = {
     "Install MSRV toolchain": "the MSRV gate installs it",
     "Install mdbook": "the book gate requires the pinned mdbook on PATH",
     "Install cargo-deny": "the dependency gate requires the pinned cargo-deny on PATH",
+    "Install cargo-semver-checks":
+        "the version gate requires the pinned cargo-semver-checks on PATH",
     "Install the distribution packages the gates and the oracle builds need":
         "getfattr is required on PATH, and the oracles are asserted where the workflow "
         "builds them",
@@ -106,6 +108,8 @@ MIRRORED = {
     "Check": "cross: ",
     "Public API matches its snapshot": "public API matches its snapshot",
     "Every dependency floor builds": "every dependency floor builds",
+    "A breaking API change comes with a breaking version":
+        "an API break comes with a breaking version",
     "cargo check on MSRV": "cargo +",
     "Build crate": "book: build the crate it links against",
     "Build book": "book: mdbook build",

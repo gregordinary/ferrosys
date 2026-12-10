@@ -40,8 +40,12 @@ import sys
 # fail loudly instead of emitting a snapshot built from a misread document.
 FORMAT_VERSION = 60
 
-# Traits every type gets from the compiler or a blanket impl. Listing them would
-# bury the deliberate impls in noise that no change of ours can affect.
+# Traits the compiler derives from a type's fields, or a blanket impl gives. Each would
+# add a line to every type and bury the deliberate impls. A change of ours can take one
+# away, since one field decides `Send` or `Sync` for the type that holds it, so they are
+# held where a loss shows as a failure: ci/semver.sh compares every public type's auto
+# traits with the last release, and tests/thread_safety.rs asserts them for the types a
+# caller hands to another thread.
 AUTO_TRAITS = {
     "Send",
     "Sync",

@@ -561,6 +561,12 @@ jobs:
       # bump here that moves the schema fails the job rather than re-rendering the
       # surface through a misread document.
       FERROSYS_API_NIGHTLY: "nightly-2026-07-09"
+      # Pinned as cargo-deny is, and for its reason: this binary's verdict decides whether a
+      # change may ship under the version beside it, so what runs is asserted. One digest
+      # per architecture the gate runs on.
+      CARGO_SEMVER_CHECKS_VERSION: "0.52.0"
+      CARGO_SEMVER_CHECKS_SHA256_X86_64: "4fc67b86b97db25d0bb8b0b0b90210cdf59289c19af5b2ab75e1f6b6c2afc771"
+      CARGO_SEMVER_CHECKS_SHA256_AARCH64: "f340ac692d9f58cfafd4e272546fd08f48b87c2080ec575a695bfc7c494c4471"
     steps:
       - uses: actions/checkout@v5
 
@@ -573,6 +579,35 @@ jobs:
       # breaking changes once the crate is published.
       - name: Public API matches its snapshot
         run: ci/public-api.sh
+
+      - name: Install cargo-semver-checks
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          # An architecture with no pinned digest fails, as it does for cargo-deny.
+          case "$(uname -m)" in
+            x86_64)
+              triple="x86_64-unknown-linux-musl"
+              digest="$CARGO_SEMVER_CHECKS_SHA256_X86_64" ;;
+            aarch64)
+              triple="aarch64-unknown-linux-musl"
+              digest="$CARGO_SEMVER_CHECKS_SHA256_AARCH64" ;;
+            *)
+              echo "::error::no cargo-semver-checks digest pinned for $(uname -m)"; exit 1 ;;
+          esac
+          tarball="cargo-semver-checks-${triple}.tar.gz"
+          curl -fsSL -o "$tarball" \
+            "https://github.com/obi1kenobi/cargo-semver-checks/releases/download/v${CARGO_SEMVER_CHECKS_VERSION}/${tarball}"
+          echo "${digest}  ${tarball}" | sha256sum -c - \
+            || { echo "::error::cargo-semver-checks tarball digest mismatch"; exit 1; }
+          tar -xzf "$tarball" -C "$HOME/.local/bin" cargo-semver-checks
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      # The snapshot above makes a change to the surface deliberate. This says how far the
+      # change goes: each library crate is compared with itself at the newest release tag,
+      # and a breaking change beside a compatible version fails. It reads what a snapshot
+      # line leaves out as well, a public type that stops being `Send` or `Sync`.
+      - name: A breaking API change comes with a breaking version
+        run: ci/semver.sh
 
       # The other half of what a consumer depends on: the dependency floors. Every gate
       # above reads the lockfile, which moves forward with each `cargo update` while a

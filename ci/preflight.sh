@@ -36,6 +36,7 @@ cd "$root" || exit 1
 NIGHTLY="nightly-2026-07-09"
 MSRV="1.88.0"
 CARGO_DENY="0.22.2"
+CARGO_SEMVER_CHECKS="0.52.0"
 MDBOOK="0.5.4"
 E2FSPROGS="$(bash "$root/ci/build-e2fsprogs.sh" --print-version)"
 DOSFSTOOLS="$(bash "$root/ci/build-dosfstools.sh" --print-version)"
@@ -266,6 +267,7 @@ parity() {
     {
         printf 'env\tFERROSYS_API_NIGHTLY\t%s\n' "$NIGHTLY"
         printf 'env\tCARGO_DENY_VERSION\t%s\n' "$CARGO_DENY"
+        printf 'env\tCARGO_SEMVER_CHECKS_VERSION\t%s\n' "$CARGO_SEMVER_CHECKS"
         printf 'env\tMDBOOK_VERSION\t%s\n' "$MDBOOK"
     } >> "$registry"
     needle "Install MSRV toolchain" "rustup toolchain install $MSRV "
@@ -328,7 +330,8 @@ gates preflight runs, mirroring .github/workflows/ci.yml:
   deps        cargo-deny $CARGO_DENY over this workspace and the fuzz package: advisories,
               licenses, and sources, against deny.toml
   cross       $(printf '%s, ' "${CROSS_TARGETS[@]%%|*}" | sed 's/, $//')
-  public-api  ci/public-api.sh, and ci/minimal-versions.sh, under $NIGHTLY
+  public-api  ci/public-api.sh, and ci/minimal-versions.sh, under $NIGHTLY, and
+              cargo-semver-checks $CARGO_SEMVER_CHECKS against the newest release tag
   msrv        cargo +$MSRV check --all-targets --all-features
   book        mdbook $MDBOOK build, and the guide's examples against the crate
 
@@ -455,6 +458,18 @@ else
         ci/public-api.sh
     skip "every dependency floor builds" "$NIGHTLY could not be installed" \
         ci/minimal-versions.sh
+fi
+# The release is asserted as cargo-deny's is: a release of this tool decides which changes
+# it can see, so another one on PATH is another gate under this one's name.
+if ! have cargo-semver-checks; then
+    skip "an API break comes with a breaking version" \
+        "cargo-semver-checks not on PATH" ci/semver.sh
+elif [ "$(cargo semver-checks --version 2>/dev/null)" != "cargo-semver-checks $CARGO_SEMVER_CHECKS" ]; then
+    skip "an API break comes with a breaking version" \
+        "the cargo-semver-checks on PATH is not the $CARGO_SEMVER_CHECKS the workflow pins" \
+        ci/semver.sh
+else
+    gate "an API break comes with a breaking version" ci/semver.sh
 fi
 
 echo
