@@ -102,7 +102,6 @@
 //! `RLIMIT_NOFILE`: one nested deeper than that limit allows is the host's `EMFILE`, an I/O
 //! error naming the directory it was met at.
 
-use std::collections::HashMap;
 use std::io::{Seek, SeekFrom, Write};
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
@@ -115,8 +114,8 @@ use crate::path::{canonical_parts, is_hostile_component};
 use crate::source::Metadata;
 use crate::time::Timestamp;
 use crate::tree::{
-    Attributes, BODY_WINDOW, Budget, FsTree, NodeKind, TreeEntry, TreeError, attribute_bytes,
-    flags_not_carried, walk_contents,
+    Attributes, BODY_WINDOW, Budget, FirstNames, FsTree, NodeKind, TreeEntry, TreeError,
+    attribute_bytes, flags_not_carried, walk_contents,
 };
 use crate::xattr::Xattr;
 
@@ -210,8 +209,9 @@ pub struct ExtractReport {
     /// host declined to write. Two properties are recorded here as dropped. One is an entry's
     /// BSD flags, which a Darwin filesystem records and no destination holds, under
     /// [`skip_unsupported`](DirectorySink::skip_unsupported). The other is the set-user-ID and
-    /// set-group-ID bits of a file, which are written by the superuser where the recorded
-    /// owner was set and by no other process, as [`Property::SpecialBits`].
+    /// set-group-ID bits of a file, which are written by the superuser, root inside a user
+    /// namespace among them, where the recorded owner was set, and by no other process, as
+    /// [`Property::SpecialBits`].
     pub fidelity: FidelityReport,
 }
 
@@ -245,7 +245,7 @@ pub struct DirectorySink {
     skip_privileged: bool,
     skip_unsupported: bool,
     synthesis: Synthesis,
-    /// The most file content one extraction writes, summed over its files.
+    /// The most content and attribute values one extraction writes, summed over its entries.
     budget: u64,
 }
 
@@ -401,7 +401,7 @@ impl DirectorySink {
             sink: &self,
             superuser: rustix::process::geteuid().is_root(),
             report: ExtractReport::default(),
-            named: HashMap::new(),
+            named: FirstNames::new(),
             open: Vec::new(),
             held: Vec::new(),
             left_out: None,
@@ -506,7 +506,7 @@ struct Extraction<'a> {
     report: ExtractReport,
     /// The first name to reach each node the walk says has more than one. A later name for
     /// one is a hard link to it.
-    named: HashMap<u64, Vec<u8>>,
+    named: FirstNames<()>,
     /// The directories on the path currently being written, outermost first. The last is the
     /// one the next entry goes into.
     open: Vec<OpenDir>,
@@ -521,7 +521,7 @@ struct Extraction<'a> {
     /// to the largest any has needed, so an allocation is made for the tree's largest file
     /// rather than for each of its files.
     window: Vec<u8>,
-    /// What the sink's budget leaves of the file content this run may write.
+    /// What the sink's budget leaves of the content and the attributes this run may write.
     budget: Budget,
 }
 
@@ -561,9 +561,8 @@ impl Extraction<'_> {
         // A node the walk says is reachable by more than one name is the file the first time
         // it is seen and a hard link every time after.
         if let Some(id) = entry.shared
-            && let Some(first) = self.named.get(&id)
+            && let Some((first, ())) = self.named.get(id)
         {
-            let first = first.clone();
             if self.link(&first, name, &entry.path)? {
                 self.report.written += 1;
             }
@@ -623,7 +622,7 @@ impl Extraction<'_> {
         // refused was skipped: linking to it would fail for want of a name rather than
         // report the privilege that was actually missing.
         if let Some(id) = entry.shared {
-            self.named.insert(id, entry.path.clone());
+            self.named.insert(id, &entry.path, ());
         }
 
         // A directory's own metadata waits until its children are written; everything else
@@ -1239,6 +1238,12 @@ impl Extraction<'_> {
     /// ordinary user's extraction writes neither bit, as GNU tar's does (observed, 1.35), on
     /// anything but a directory, where set-group-ID says new entries take its group and runs
     /// nothing. The drop is recorded as [`Property::SpecialBits`] in the report's fidelity.
+    ///
+    /// The superuser is what this process's user namespace calls one. Root inside a namespace
+    /// an ordinary user made sets every owner the namespace maps and keeps both bits, as GNU
+    /// tar does there (observed, 1.35), which is what unpacking a root filesystem in one
+    /// needs. Outside it such a program runs as the user the namespace maps its owner to, the
+    /// extracting user among them.
     fn applied_mode(&mut self, meta: &Metadata, owned: bool, directory: bool, path: &[u8]) -> Mode {
         let mode = mode_of(meta);
         let set_id = Mode::SUID | Mode::SGID;
@@ -1688,7 +1693,7 @@ mod tests {
             sink,
             superuser: false,
             report: ExtractReport::default(),
-            named: HashMap::new(),
+            named: FirstNames::new(),
             open: Vec::new(),
             held: Vec::new(),
             left_out: None,

@@ -149,6 +149,18 @@ pub struct Finding {
     pub detail: String,
 }
 
+/// One line of text: the family's word for where the finding is, the severity, the place under
+/// the family's own coordinates where it has one, and the description.
+impl std::fmt::Display for Finding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ({})", self.category, self.severity.as_str())?;
+        if !self.coordinates.is_empty() {
+            write!(f, " at {}", location_compact(self))?;
+        }
+        write!(f, ": {}", self.detail)
+    }
+}
+
 /// The version of the emitted findings schema — the JSON a report renders and the record
 /// each finding renders within it.
 ///
@@ -1156,6 +1168,21 @@ mod tests {
                 .collect(),
             detail: "something is wrong".to_string(),
         }
+    }
+
+    #[cfg(feature = "ext")]
+    #[test]
+    fn a_finding_is_one_line_naming_its_place_where_it_has_one() {
+        let placed = finding(Severity::Integrity, "Inode", &[("inode", 13)]);
+        assert_eq!(
+            placed.to_string(),
+            "Inode (integrity) at inode 13: something is wrong"
+        );
+        let whole = finding(Severity::Conformance, "Journal", &[]);
+        assert_eq!(
+            whole.to_string(),
+            "Journal (conformance): something is wrong"
+        );
     }
 
     #[cfg(feature = "ext")]

@@ -229,30 +229,27 @@ impl ImageSource {
         let mut nodes: Vec<T::Node> = Vec::new();
         // Each entry, and where it is a regular file, where its bytes are.
         let mut found: Vec<(SourceEntry, Option<Found>)> = Vec::new();
-        let mut first_name: HashMap<u64, Vec<u8>> = HashMap::new();
+        // For a node of more than one name, where its first name is in `found`.
+        let mut first_name: HashMap<u64, usize> = HashMap::new();
         walk_contents(&mut tree, |tree, entry| -> Result<(), TreeError> {
             let path = if entry.path.is_empty() {
                 b"/".to_vec()
             } else {
                 entry.path.clone()
             };
-            let second = match entry.shared {
-                Some(id) => match first_name.get(&id) {
-                    Some(first) => Some(first.clone()),
-                    None => {
-                        first_name.insert(id, path.clone());
-                        None
-                    }
-                },
-                None => None,
-            };
-            if let Some(target) = second {
-                // Attributes and metadata belong to the node, which the first name carries.
-                let meta = tree.stat(&entry.node, synthesis)?.meta;
-                found.push((
-                    SourceEntry::new(path, EntryKind::HardLink { target }, meta),
-                    None,
-                ));
+            let first = entry
+                .shared
+                .map(|id| *first_name.entry(id).or_insert(found.len()))
+                .filter(|&first| first != found.len());
+            if let Some(first) = first {
+                // Attributes and metadata belong to the node, which the first name carries, so
+                // the node is read once however many names it has.
+                let (first, _) = &found[first];
+                let link = EntryKind::HardLink {
+                    target: first.path.clone(),
+                };
+                let link = SourceEntry::new(path, link, first.meta);
+                found.push((link, None));
                 return Ok(());
             }
             let attributes = tree.stat(&entry.node, synthesis)?;

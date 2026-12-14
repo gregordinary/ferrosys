@@ -266,6 +266,70 @@ impl Budget {
     }
 }
 
+/// The first name a walk met for each node that has more than one, and what its sink keeps
+/// beside it: what a later name for the node is written as a link to.
+///
+/// Which nodes have more than one name is the image's claim, by the link count each records,
+/// so an image can have every one of its files held here. Each is held as its own name beside
+/// the directory's path, which the names in one directory share as a walk's frontier does, so
+/// what an entry costs is its name however deep the directory lies.
+#[cfg(any(
+    feature = "tar",
+    all(feature = "dir", any(target_os = "linux", target_os = "android"))
+))]
+pub(crate) struct FirstNames<A> {
+    /// The directory of the name held last. A walk is depth-first, so the next is most often
+    /// in it.
+    dir: std::rc::Rc<[u8]>,
+    held: std::collections::HashMap<u64, FirstName<A>>,
+}
+
+/// One node's first name, split where its directory ends.
+#[cfg(any(
+    feature = "tar",
+    all(feature = "dir", any(target_os = "linux", target_os = "android"))
+))]
+struct FirstName<A> {
+    dir: std::rc::Rc<[u8]>,
+    name: Box<[u8]>,
+    beside: A,
+}
+
+#[cfg(any(
+    feature = "tar",
+    all(feature = "dir", any(target_os = "linux", target_os = "android"))
+))]
+impl<A> FirstNames<A> {
+    /// No node met.
+    pub(crate) fn new() -> Self {
+        Self {
+            dir: std::rc::Rc::from(&b""[..]),
+            held: std::collections::HashMap::new(),
+        }
+    }
+
+    /// Hold `path` as the first name of the node `id`, with `beside` for a later name to take.
+    pub(crate) fn insert(&mut self, id: u64, path: &[u8], beside: A) {
+        let at = path.iter().rposition(|&b| b == b'/').map_or(0, |at| at + 1);
+        let (dir, name) = path.split_at(at);
+        if *self.dir != *dir {
+            self.dir = std::rc::Rc::from(dir);
+        }
+        let first = FirstName {
+            dir: std::rc::Rc::clone(&self.dir),
+            name: Box::from(name),
+            beside,
+        };
+        self.held.insert(id, first);
+    }
+
+    /// The first name of the node `id`, and what was kept beside it, where a walk has met one.
+    pub(crate) fn get(&self, id: u64) -> Option<(Vec<u8>, &A)> {
+        let first = self.held.get(&id)?;
+        Some(([&first.dir, &first.name[..]].concat(), &first.beside))
+    }
+}
+
 /// What a node in a filesystem tree is, as an extraction sees it.
 ///
 /// This is the read-side mirror of [`EntryKind`](crate::EntryKind), and it differs in one
@@ -1039,6 +1103,37 @@ mod tests {
         assert_eq!(found.file_bytes, 4);
         assert_eq!(found.attribute_bytes, 30);
         assert_eq!(found.declared_bytes(), 34);
+    }
+
+    #[cfg(any(
+        feature = "tar",
+        all(feature = "dir", any(target_os = "linux", target_os = "android"))
+    ))]
+    #[test]
+    fn a_first_name_comes_back_whole_and_shares_its_directory_with_its_siblings() {
+        let mut names = super::FirstNames::new();
+        for (id, path) in [
+            (1, &b"/a/b/one"[..]),
+            (2, b"/a/b/two"),
+            (3, b"/top"),
+            (4, b""),
+        ] {
+            names.insert(id, path, id * 10);
+        }
+        for (id, path) in [
+            (1, &b"/a/b/one"[..]),
+            (2, b"/a/b/two"),
+            (3, b"/top"),
+            (4, b""),
+        ] {
+            let (held, beside) = names.get(id).expect("held");
+            assert_eq!((held.as_slice(), *beside), (path, id * 10));
+        }
+        assert!(names.get(5).is_none());
+        assert!(std::rc::Rc::ptr_eq(
+            &names.held[&1].dir,
+            &names.held[&2].dir
+        ));
     }
 
     #[cfg(feature = "ext")]

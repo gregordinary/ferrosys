@@ -55,7 +55,6 @@
 //! largest file. The tree is walked entry by entry for the same reason: nothing accumulates
 //! but the hard-link table, which holds one path per node that has more than one name.
 
-use std::collections::HashMap;
 use std::io::{Read, Write};
 
 use tar::{Builder, EntryType, Header};
@@ -66,8 +65,8 @@ use crate::fidelity::{Direction, FidelityReport, Property, Synthesis};
 use crate::source::Metadata;
 use crate::time::Timestamp;
 use crate::tree::{
-    Attributes, BODY_WINDOW, Budget, FsTree, NodeKind, TreeEntry, TreeError, attribute_bytes,
-    flags_not_carried, walk_contents,
+    Attributes, BODY_WINDOW, Budget, FirstNames, FsTree, NodeKind, Survey, TreeEntry, TreeError,
+    attribute_bytes, flags_not_carried, walk_contents,
 };
 
 /// Writes a filesystem's contents out as a tar archive with PAX extensions.
@@ -161,7 +160,7 @@ impl<W: Write> ArchiveSink<W> {
         // The first name to reach a node is the file; every later name for the same node is
         // another name for it — a hard link — and the archive says so rather than storing
         // the bytes a second time.
-        let mut named: HashMap<u64, (Vec<u8>, Attributes)> = HashMap::new();
+        let mut named = FirstNames::new();
         let mut fidelity = FidelityReport::new();
         let synthesis = self.synthesis;
 
@@ -177,6 +176,43 @@ impl<W: Write> ArchiveSink<W> {
 
         self.builder.finish().map_err(ArchiveError::Io)?;
         Ok(fidelity)
+    }
+
+    /// Ask of `tree` what [`write_tree`](Self::write_tree) asks of it before it reads a file's
+    /// bytes, and write nothing.
+    ///
+    /// What [`survey`](crate::survey) asks of a tree for any destination, and of each entry
+    /// whether an archive holds it: a socket, a device node whose numbers a header has no room
+    /// for, an attribute whose name no record carries, and a stored ACL that does not decode
+    /// are each refused here as the write refuses them, while there is nothing to take back.
+    /// What only a file's content holds is met when the content is read.
+    ///
+    /// # Errors
+    ///
+    /// As [`write_tree`](Self::write_tree), but for a failure of the destination and a budget
+    /// passed, which the sums returned are for.
+    pub fn survey<T: FsTree>(&self, tree: &mut T) -> Result<Survey, ArchiveError> {
+        let mut named = FirstNames::new();
+        let mut found = Survey::default();
+        let mut fidelity = FidelityReport::new();
+        walk_contents(tree, |tree, entry| -> Result<(), ArchiveError> {
+            let m = Member::of(tree, entry, &mut named, &self.synthesis, &mut fidelity)?;
+            found.entries += 1;
+            for xattr in &m.attrs.xattrs {
+                attribute_records(&m.path, xattr)?;
+            }
+            found.attribute_bytes = found
+                .attribute_bytes
+                .saturating_add(attribute_bytes(&m.attrs));
+            if let NodeKind::File { size } = m.kind
+                && m.hardlink.is_none()
+            {
+                tree.check_file_size(&m.path, size)?;
+                found.file_bytes = found.file_bytes.saturating_add(size);
+            }
+            Ok(())
+        })?;
+        Ok(found)
     }
 
     /// Append one member: its PAX records, then its header and contents.
@@ -215,7 +251,7 @@ impl<W: Write> ArchiveSink<W> {
         // tar, bsdtar, and this crate's own archive source among them — takes the record's
         // value whatever the header says. One value has two readings: a time before 1970
         // with a fraction, which `pax_time` documents.
-        let mut records: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut records: Vec<Record> = Vec::new();
         // First, since it says how the values after it are read.
         if [Some(&name), target]
             .into_iter()
@@ -260,10 +296,9 @@ impl<W: Write> ArchiveSink<W> {
         )?;
         records.extend(size_record(size));
         for xattr in &m.attrs.xattrs {
-            records.push((pax_xattr_key(&m.path, &xattr.name)?, xattr.value.clone()));
-            if let Some(record) = acl_text_record(&m.path, xattr)? {
-                records.push(record);
-            }
+            let (key, acl) = attribute_records(&m.path, xattr)?;
+            records.push((key, xattr.value.clone()));
+            records.extend(acl);
         }
         let borrowed: Vec<(&str, &[u8])> = records
             .iter()
@@ -437,7 +472,7 @@ impl<N> Member<N> {
     fn of<T: FsTree<Node = N>>(
         tree: &mut T,
         entry: TreeEntry<N>,
-        named: &mut HashMap<u64, (Vec<u8>, Attributes)>,
+        named: &mut FirstNames<Attributes>,
         synthesis: &Synthesis,
         fidelity: &mut FidelityReport,
     ) -> Result<Self, ArchiveError> {
@@ -465,11 +500,11 @@ impl<N> Member<N> {
         // the node, which the name that came first already wrote. Its header repeats that
         // name's ownership, mode and times, which are the node's, so the node is read once
         // however many names it has.
-        let again = shared.and_then(|id| named.get(&id));
+        let again = shared.and_then(|id| named.get(id));
         let (hardlink, attrs) = match again {
             // A hard link's target is a member of this same archive, so it is named the way
             // that member is named.
-            Some((first, attrs)) => (Some(member_name(first, false)), attrs.clone()),
+            Some((first, attrs)) => (Some(member_name(&first, false)), attrs.clone()),
             None => {
                 let attrs = tree.stat(&node, synthesis)?;
                 if let Some(id) = shared {
@@ -478,7 +513,7 @@ impl<N> Member<N> {
                         xattrs: Vec::new(),
                         synthesized: attrs.synthesized.clone(),
                     };
-                    named.insert(id, (path.clone(), kept));
+                    named.insert(id, &path, kept);
                 }
                 (None, attrs)
             }
@@ -537,7 +572,7 @@ const MAX_OCTAL_LONG: u64 = 0o777_7777_7777;
 
 /// The PAX record a body of `size` bytes needs: its length, where the header has no room for
 /// it. The record is what a reader frames the archive by.
-fn size_record(size: u64) -> Option<(String, Vec<u8>)> {
+fn size_record(size: u64) -> Option<Record> {
     (size > MAX_OCTAL_LONG).then(|| ("size".to_string(), size.to_string().into()))
 }
 
@@ -635,7 +670,7 @@ fn pax_time(t: Timestamp) -> String {
 fn acl_text_record(
     path: &[u8],
     xattr: &crate::xattr::Xattr,
-) -> Result<Option<(String, Vec<u8>)>, ArchiveError> {
+) -> Result<Option<Record>, ArchiveError> {
     let key = if xattr.name == Acl::ACCESS_NAME {
         "SCHILY.acl.access"
     } else if xattr.name == Acl::DEFAULT_NAME {
@@ -648,6 +683,21 @@ fn acl_text_record(
         source,
     })?;
     Ok(acl.map(|acl| (key.to_string(), super::acl_text::write(&acl))))
+}
+
+/// A PAX record: its keyword and its value.
+type Record = (String, Vec<u8>);
+
+/// The records one extended attribute of the member at `path` is written as: the keyword its
+/// value goes under, and for a POSIX ACL the text form beside it.
+fn attribute_records(
+    path: &[u8],
+    xattr: &crate::xattr::Xattr,
+) -> Result<(String, Option<Record>), ArchiveError> {
+    Ok((
+        pax_xattr_key(path, &xattr.name)?,
+        acl_text_record(path, xattr)?,
+    ))
 }
 
 /// The PAX keyword for an extended attribute, `SCHILY.xattr.<name>`.
@@ -825,6 +875,63 @@ mod tests {
             vec![b"./".to_vec()],
             "the refused member left no header"
         );
+    }
+
+    #[test]
+    #[cfg(feature = "ext")]
+    fn a_survey_sums_what_a_write_declares_and_asks_about_a_node_once() {
+        // A budget of exactly what the survey counts carries the tree, and one less does not.
+        let mut tree = Linked { names: 5, stats: 0 };
+        let found = ArchiveSink::new(std::io::sink())
+            .survey(&mut tree)
+            .expect("an archive holds the tree");
+        assert_eq!(tree.stats, 2, "the root and the file");
+        assert_eq!(
+            (found.entries, found.file_bytes, found.attribute_bytes),
+            (6, 5, 9)
+        );
+        for (budget, carried) in [
+            (found.declared_bytes(), true),
+            (found.declared_bytes() - 1, false),
+        ] {
+            let wrote = ArchiveSink::new(std::io::sink())
+                .budget(budget)
+                .write_tree(&mut Linked { names: 5, stats: 0 });
+            assert_eq!(wrote.is_ok(), carried, "{budget}");
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "ext")]
+    fn a_survey_refuses_what_an_archive_cannot_hold_as_the_write_does() {
+        use crate::ext::{FormatOptions, Reader, format};
+        use crate::source::TreeBuilder;
+
+        let time = Timestamp::from_secs(1_700_000_000);
+        let meta = Metadata::new(0o644, time);
+        let options = || FormatOptions::new([7; 16], time, [0; 16]);
+        let survey = |source| {
+            let image = format(source, 8 << 20, options()).expect("format");
+            let mut reader = Reader::open(std::io::Cursor::new(image.into_bytes())).expect("open");
+            let met = ArchiveSink::new(std::io::sink()).survey(&mut reader);
+            let wrote = ArchiveSink::new(std::io::sink()).write_tree(&mut reader);
+            // The verdict is one verdict, met before a byte is written.
+            let (met, wrote) = (met.expect_err("refused"), wrote.expect_err("refused"));
+            assert_eq!(met.to_string(), wrote.to_string());
+            met
+        };
+        let socket = TreeBuilder::new().socket(b"/s".to_vec(), meta);
+        assert!(matches!(
+            survey(socket),
+            ArchiveError::Unrepresentable { .. }
+        ));
+        let attribute = TreeBuilder::new()
+            .file(b"/a".to_vec(), b"", meta)
+            .xattr(b"user.k=v".to_vec(), b"x".to_vec());
+        assert!(matches!(
+            survey(attribute),
+            ArchiveError::XattrNameUnrepresentable { .. }
+        ));
     }
 
     #[test]
