@@ -20,8 +20,7 @@
 use std::io::{ErrorKind, Read, Seek};
 
 use crate::detect::{DetectError, DetectOptions, Filesystem};
-use crate::exfat::geometry::{ExfatLayout, layout_from_boot};
-use crate::exfat::ondisk::MainBootSector;
+use crate::exfat::ondisk::{FILE_SYSTEM_MAJOR_REVISION, MainBootSector};
 use crate::io::read_exact_at;
 
 /// Whether the exFAT family claims the image.
@@ -42,20 +41,27 @@ pub(crate) fn claim<R: Read + Seek>(
         Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    Ok(classify(&sector).map(|_| Filesystem::ExFat))
+    Ok(classify(&sector).then_some(Filesystem::ExFat))
 }
 
-/// The layout a boot sector classifies to, or `None` where the sector is not an exFAT volume's.
+/// Whether a boot sector is an exFAT volume's.
 ///
-/// The evidence is [`layout_from_boot`], which is the crate's single definition of "these
-/// bytes are an exFAT volume" and is what the reader opens through as well. Detection needs only that it answered and discards the layout.
+/// The evidence is what says the sector was written as one: the magic, the zero bytes and the
+/// signature [`MainBootSector::read_from`] holds it to, the one major revision there is, and a
+/// sector and a cluster size the format has. Where the volume's regions lie is not asked. A
+/// table whose recorded length is short of its clusters is an exFAT volume with a fault in it,
+/// and the read that opens it names the fault, as one does for a FAT or an ext filesystem whose
+/// header is damaged past its signature.
 ///
 /// The sector is the whole of the evidence. A source ending before the recorded length the
 /// sector gives is an exFAT volume cut short, which is still one: the claim is made, and the read
 /// that opens it says where the source ends.
-fn classify(sector: &[u8]) -> Option<ExfatLayout> {
-    let boot = MainBootSector::read_from(sector).ok()?;
-    layout_from_boot(&boot).ok()
+fn classify(sector: &[u8]) -> bool {
+    MainBootSector::read_from(sector).is_ok_and(|boot| {
+        boot.major_revision() == FILE_SYSTEM_MAJOR_REVISION
+            && boot.bytes_per_sector().is_some()
+            && boot.bytes_per_cluster().is_some()
+    })
 }
 
 #[cfg(test)]
@@ -103,8 +109,39 @@ mod tests {
         ] {
             let (sector, _) = sector_for(&request);
             assert!(
-                classify(&sector).is_some(),
+                classify(&sector),
                 "the classifier refused a volume the planner produced: {request:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_volume_whose_regions_do_not_fit_together_is_claimed_and_the_open_says_why() {
+        // The allocation table's length cut to one sector, which holds no entry for most of the
+        // volume's clusters, and then made to run into the heap. Either is an exFAT volume with
+        // a fault in its geometry, which a read names. A sector of another major revision, or of
+        // a sector size the format does not have, is not this format's.
+        use std::io::Cursor;
+        let (sector, _) = sector_for(&PlanRequest::new(64 << 20));
+        let options = DetectOptions::new();
+        for fat_length in [1u32, u32::MAX] {
+            let mut damaged = sector;
+            damaged[84..88].copy_from_slice(&fat_length.to_le_bytes());
+            assert_eq!(
+                claim(Cursor::new(&damaged[..]), &options).expect("not a failure"),
+                Some(Filesystem::ExFat)
+            );
+            assert!(matches!(
+                crate::exfat::Reader::open(Cursor::new(&damaged[..])),
+                Err(crate::exfat::ReadError::BadBootSector { .. })
+            ));
+        }
+        for (at, value) in [(105, 2u8), (108, 8)] {
+            let mut other = sector;
+            other[at] = value;
+            assert_eq!(
+                claim(Cursor::new(&other[..]), &options).expect("not a failure"),
+                None
             );
         }
     }
@@ -125,18 +162,18 @@ mod tests {
         fat[21] = 0xF8; // BPB_Media
         fat[510..512].copy_from_slice(&0xAA55u16.to_le_bytes());
 
-        assert!(classify(&fat).is_none());
+        assert!(!classify(&fat));
     }
 
     #[test]
     fn a_sector_of_zeroes_and_a_sector_of_noise_are_not_claimed() {
         // The 53-byte run is zero in both, so what refuses them is everything else: no
         // magic, no signature, and no geometry that agrees with itself.
-        assert!(classify(&[0u8; MainBootSector::SIZE]).is_none());
+        assert!(!classify(&[0u8; MainBootSector::SIZE]));
         let noise: Vec<u8> = (0..MainBootSector::SIZE)
             .map(|i| (i as u8).wrapping_mul(31).wrapping_add(7))
             .collect();
-        assert!(classify(&noise).is_none());
+        assert!(!classify(&noise));
     }
 
     #[test]
