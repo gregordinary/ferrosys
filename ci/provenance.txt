@@ -14,7 +14,7 @@
 #   ci/provenance.sh            check
 #   ci/provenance.sh --list     print the rules without running them
 #
-# What it denies, anywhere in a tracked text file:
+# What it denies, anywhere in a tracked file, the text inside an image included:
 #
 #   prefix   a lowercase identifier with one of these prefixes that this tree does not
 #            itself define. `fat_type` is a field here and passes; a routine of another
@@ -31,6 +31,8 @@
 #   interface    a name in a library's interface that this tree calls, as an oracle.
 #   operational  a file that builds or drives an oracle, and so names the oracle's own files.
 #                Exempt from the path rule only.
+#   recorded     a spelling a kernel or a tool wrote into an image held here as a fixture:
+#                what the format records, in the bytes the test is about. Never a text file.
 #   known        one spelling in one file, recorded when the gate began. A `known` line only
 #                ever leaves: a spelling that is gone fails the gate until its line goes too,
 #                and a new spelling is never added here.
@@ -44,6 +46,7 @@
 #          format|<identifier>|<the document that names it>
 #          interface|<identifier>|<the interface, and what calls it>
 #          operational|<file>|<the oracle it builds or drives>
+#          recorded|<file>|<spelling>|<what wrote it, and into which field>
 #          known|<file>|<spelling>|<why it stands>
 
 # --- what is denied -------------------------------------------------------------------
@@ -156,6 +159,10 @@ interface|exfat_unlink|libexfat's interface, called by ci/exfat-populate.c
 interface|exfat_unmount|libexfat's interface, called by ci/exfat-populate.c
 
 operational|ci/build-exfat-populate.sh|builds libexfat from its release tarball, and names the files the build produces
+
+# --- spellings an image records ----------------------------------------------------
+
+recorded|crates/ferrosys/tests/fixtures/ext4-kernel-errors.sparse|ext4_ext_check_inode|a kernel that met a fault, into the superblock's s_first_error_func and s_last_error_func
 
 # --- spellings recorded when the gate began -------------------------------------------
 #

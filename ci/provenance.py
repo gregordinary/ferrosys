@@ -2,8 +2,9 @@
 """Find a tracked file that names another implementation's internals.
 
 Driven by ci/provenance.txt, which holds the rules, the names the formats' own documentation
-uses, and the reasoning. This is the scanner: it reads every tracked text file, finds each
-spelling a rule denies, and reports every one that no entry accounts for.
+uses, and the reasoning. This is the scanner: it reads every tracked file, finds each
+spelling a rule denies, and reports every one that no entry accounts for. A file that is not
+UTF-8 is read a byte to a character, so one stray byte hides nothing beside it.
 
 Why not grep alone: `fat_type` is a field of this crate and `fat_ent_read` would be a routine
 of another implementation, and what tells them apart is whether this tree defines the name,
@@ -67,7 +68,10 @@ def parse(text):
     splitting on it would silently truncate the pattern: a gate that runs and checks less
     than it claims to.
     """
-    kinds = ("prefix", "name", "path", "macro", "format", "interface", "operational", "known")
+    kinds = (
+        "prefix", "name", "path", "macro", "format", "interface", "operational", "recorded",
+        "known",
+    )
     entries = {k: [] for k in kinds}
     for n, line in enumerate(text.splitlines(), 1):
         if not line.strip() or line.startswith("#"):
@@ -78,13 +82,15 @@ def parse(text):
         if kind in ("path", "macro"):
             reason, _, value = rest.partition("|")
             entries[kind].append(Entry(kind, value, reason, n))
-        elif kind == "known":
+        elif kind in ("recorded", "known"):
             parts = rest.split("|", 2)
             if len(parts) != 3:
-                sys.exit(f"ci/provenance.txt:{n}: known needs <file>|<spelling>|<why>")
+                sys.exit(f"ci/provenance.txt:{n}: {kind} needs <file>|<spelling>|<why>")
             file, value, reason = parts
             if not (ROOT / file).is_file():
                 sys.exit(f"ci/provenance.txt:{n}: {file!r} is not a file in this tree")
+            if kind == "recorded" and b"\0" not in (ROOT / file).read_bytes():
+                sys.exit(f"ci/provenance.txt:{n}: {file!r} is text, which nothing recorded")
             entries[kind].append(Entry(kind, value, reason, n, file))
         else:
             value, _, reason = rest.partition("|")
@@ -98,8 +104,12 @@ def parse(text):
     return entries
 
 
+# The text inside an image: a run of printable ASCII long enough to spell a name.
+RUN = re.compile(rb"[ -~]{5,}")
+
+
 def tracked():
-    """Every tracked file that reads as text, as (path, text)."""
+    """Every tracked file, as (path, text)."""
     listing = subprocess.run(
         ["git", "ls-files", "-z"], cwd=ROOT, capture_output=True, check=True
     ).stdout.decode()
@@ -107,21 +117,85 @@ def tracked():
         if not rel or rel in SELF:
             continue
         try:
-            yield rel, (ROOT / rel).read_text(encoding="utf-8")
-        except UnicodeDecodeError:
-            continue  # an image fixture: bytes, not prose
+            data = (ROOT / rel).read_bytes()
         except FileNotFoundError:
             continue  # deleted in the working tree and not yet staged
+        try:
+            yield rel, data.decode("utf-8")
+        except UnicodeDecodeError:
+            # A page with a byte of another encoding in it, whose ASCII reads the same in
+            # Latin-1, or an image, which is read as its runs of printable text: a name in
+            # an image is published as surely as one on a page.
+            if b"\0" in data:
+                yield rel, b"\n".join(RUN.findall(data)).decode("ascii")
+            else:
+                yield rel, data.decode("latin-1")
 
 
-def code_part(line):
-    """`line` up to a `//` comment that does not sit inside a string literal."""
-    at = line.find("//")
-    while at != -1:
-        if line[:at].count('"') % 2 == 0:
-            return line[:at]
-        at = line.find("//", at + 2)
-    return line
+# What opens a stretch of a Rust file that is not code: a comment of either kind, or a
+# string literal, raw or not. A character literal is here so the quote in `'"'` opens
+# nothing; a lifetime has no closing quote and is left alone.
+OPENS = re.compile(
+    r"//[^\n]*|/\*|\b[bc]?r(?P<hashes>#*)\"|\""
+    r"|'(?:\\(?:x[0-9a-fA-F]{2}|u\{[^}]*\}|.)|[^\\'\n])'"
+)
+STRING = re.compile(r'(?:[^"\\]|\\.)*"', re.DOTALL)
+COMMENT_EDGE = re.compile(r"/\*|\*/")
+
+
+def code_of(text):
+    """A Rust file's lines twice: with its comments blanked, and with its string literals
+    blanked too. What a comment or a literal held becomes spaces, and its line breaks stay,
+    so a line of either is the file's own line.
+    """
+    def blank(piece):
+        return "".join("\n" if c == "\n" else " " for c in piece)
+
+    keyed, bare, at = [], [], 0
+    while match := OPENS.search(text, at):
+        keyed.append(text[at:match.start()])
+        bare.append(text[at:match.start()])
+        opener = match.group(0)
+        end = match.end()
+        literal = False
+        if opener.startswith("/*"):
+            # Block comments nest.
+            depth = 1
+            while depth and (edge := COMMENT_EDGE.search(text, end)):
+                depth += 1 if edge.group(0) == "/*" else -1
+                end = edge.end()
+            if depth:
+                end = len(text)
+        elif match.group("hashes") is not None:
+            literal = True
+            close = text.find('"' + match.group("hashes"), end)
+            end = len(text) if close < 0 else close + 1 + len(match.group("hashes"))
+        elif opener.endswith('"'):
+            literal = True
+            close = STRING.match(text, end)
+            end = close.end() if close else len(text)
+        piece = text[match.start():end]
+        keyed.append(piece if literal else blank(piece))
+        bare.append(blank(piece))
+        at = end
+    keyed.append(text[at:])
+    bare.append(text[at:])
+    return "".join(keyed).split("\n"), "".join(bare).split("\n")
+
+
+def defined_in(text):
+    """Every identifier the Rust in `text` defines."""
+    names = set()
+    for keyed, code in zip(*code_of(text)):
+        names.update(KEY.findall(keyed))
+        for match in DEFINITION.finditer(code):
+            names.update(g for g in match.groups() if g)
+        names.update(BINDING.findall(code))
+        for match in PATTERN.finditer(code):
+            for group in match.groups():
+                if group:
+                    names.update(IDENTIFIER.findall(group))
+    return names
 
 
 def own_names(files):
@@ -130,22 +204,37 @@ def own_names(files):
     rust = 0
     for rel, text in files:
         names.add(Path(rel).stem)
-        if not rel.endswith(".rs"):
-            continue
-        rust += 1
-        for line in text.splitlines():
-            code = code_part(line)
-            for match in DEFINITION.finditer(code):
-                names.update(g for g in match.groups() if g)
-            names.update(BINDING.findall(code))
-            names.update(KEY.findall(code))
-            for match in PATTERN.finditer(code):
-                for group in match.groups():
-                    if group:
-                        names.update(IDENTIFIER.findall(group))
+        if rel.endswith(".rs"):
+            rust += 1
+            names |= defined_in(text)
     if rust < MIN_RUST_FILES:
         sys.exit(f"only {rust} Rust files found: the gate would pass by looking at nothing")
     return names
+
+
+# What the scanner takes from Rust text as a name the text defines, and what it must not: a
+# name in a comment, or in a string literal in any of the ways one is written, defines
+# nothing. Each case is the text, the names it defines, and the names it only mentions.
+CASES = [
+    ('fn ours(field: u8) { let bound = 1; }', {"ours", "field", "bound"}, set()),
+    ('o.u64("member", 1);', {"member"}, set()),
+    ('const H: &str = "theirs: see above";', {"H"}, {"theirs"}),
+    ('let h = "one \\\n  theirs: two";', {"h"}, {"theirs"}),
+    ('let h = r#"a "quoted" theirs: two"#; let k = 1;', {"h", "k"}, {"theirs"}),
+    ("let q = '\"'; // theirs: one\nlet k = '\"';", {"q", "k"}, {"theirs"}),
+    ('/* theirs: /* nested */ theirs: */ fn ours<\'a>(x: &\'a str) {}', {"ours", "x"}, {"theirs"}),
+    ('let h = "//"; let k = 1;', {"h", "k"}, set()),
+]
+
+
+def selftest():
+    """Hold the reading of a Rust file to `CASES`."""
+    failures = []
+    for text, defines, mentions in CASES:
+        names = defined_in(text)
+        if not defines <= names or names & mentions:
+            failures.append(f"{text!r} defines {sorted(names)}")
+    return failures
 
 
 def main():
@@ -156,12 +245,18 @@ def main():
         sys.exit("ci/provenance.txt declares no prefixes or no paths: a gate that checks "
                  "nothing passes")
 
+    if failures := selftest():
+        print("The scanner does not read what it is held to read.\n")
+        for failure in failures:
+            print(f"  {failure}")
+        return 1
+
     if "--list" in sys.argv[1:]:
         for kind in ("prefix", "name", "path", "macro"):
             for e in entries[kind]:
                 print(f"  {kind:<6} {e.value}")
                 print(f"         {e.reason}")
-        for kind in ("format", "interface", "operational", "known"):
+        for kind in ("format", "interface", "operational", "recorded", "known"):
             print(f"  {len(entries[kind])} {kind} entries")
         return 0
 
@@ -179,7 +274,7 @@ def main():
     format_names = {e.value: e for e in entries["format"]}
     interface = {e.value: e for e in entries["interface"]}
     operational = {e.value: e for e in entries["operational"]}
-    known = {(e.file, e.value): e for e in entries["known"]}
+    known = {(e.file, e.value): e for e in entries["recorded"] + entries["known"]}
 
     used = set()
     findings = []
@@ -216,7 +311,7 @@ def main():
 
     stale = [
         e
-        for kind in ("format", "interface", "operational", "known")
+        for kind in ("format", "interface", "operational", "recorded", "known")
         for e in entries[kind]
         if id(e) not in used
     ]
