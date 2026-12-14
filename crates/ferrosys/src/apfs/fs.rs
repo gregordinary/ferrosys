@@ -41,7 +41,7 @@ use std::rc::Rc;
 
 use crate::bytes::{get_u32, get_u32_be};
 use crate::fidelity::Synthesis;
-use crate::finding::{Family, Severity};
+use crate::finding::{Family, PassedDeviations, Severity};
 use crate::policy::MAX_PATH;
 use crate::source::{Darwin, Metadata};
 use crate::time::Timestamp;
@@ -53,8 +53,8 @@ use crate::{Limits, ReadPolicy};
 
 use super::btree::{self, Children, Order, TreeRoot};
 use super::container::{
-    BlockZero, Container, Expect, ReadError, UnreadableVolume, VolumeEntry, Xid,
-    map_is_changing_encryption, map_is_reverting,
+    Container, Expect, ReadError, UnreadableVolume, VolumeEntry, Xid, map_is_changing_encryption,
+    map_is_reverting,
 };
 use super::decmpfs::{self, Layout};
 use super::names;
@@ -67,7 +67,7 @@ use super::ondisk::{
     extended_fields, field, inode_field, inode_number, kind, record_kind, split_device,
     volume_flags, xattr_flags, xattr_name,
 };
-use super::scan::{Category, Scan, ScanReport};
+use super::scan::{Category, Scan, ScanReport, classify};
 
 /// Which volume of a container to read.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -681,14 +681,13 @@ impl<R: Read + Seek> Reader<R> {
         let fields = extended_fields(&value[InodeValue::SIZE..]).map_err(bad)?;
         // A read past what the rules refuse takes the first field of each type, and reads a
         // device node without its number as having none.
-        if let Some((severity, fault)) = inode_field_rules(record.mode, &fields)
-            && self.policy().is_fatal(severity)
-        {
-            return Err(ReadError::BadRecord {
+        if let Some((severity, fault)) = inode_field_rules(record.mode, &fields) {
+            let err = ReadError::BadRecord {
                 id: inode,
                 kind: record_kind::INODE,
                 fault,
-            });
+            };
+            self.container.pass(severity, Some(inode), err)?;
         }
         let stream = field(&fields, inode_field::DATA_STREAM)
             .map(DataStream::read_from)
@@ -767,34 +766,64 @@ impl<R: Read + Seek> Reader<R> {
         })
     }
 
-    /// Every entry of directory `dir`, in the order the tree holds them.
+    /// Every entry of directory `dir`, in the order the tree holds them, each name once.
+    ///
+    /// Two entries the volume compares as one name are one name listed twice: spelled alike, or
+    /// apart in case where the volume folds it, or in normalization. A strict read refuses the
+    /// directory for it, and a lenient one hands back the entry
+    /// [`find_entry`](Self::find_entry) finds, so a name read here is a name a lookup answers
+    /// with the same entry.
     ///
     /// # Errors
     ///
     /// [`ReadError::NotADirectory`] where the node is not a directory, [`ReadError::BadRecord`]
     /// where an entry does not parse or, under a strict policy, is stored under another hash than
     /// its name's, has a name that is not UTF-8, or carries extended fields the format does not
-    /// allow, and [`ReadError::TooManyEntries`] past the walk limit.
+    /// allow, under a strict policy [`ReadError::RepeatedName`] where the directory lists a name
+    /// twice, and [`ReadError::TooManyEntries`] past the walk limit.
     pub fn read_dir(&mut self, dir: &Node) -> Result<Vec<Entry>, ReadError> {
+        let (mut entries, misfiled) = self.stored_entries(dir)?;
+        let repeats = repeats(&entries, self.superblock().is_case_insensitive(), misfiled);
+        if repeats.is_empty() {
+            return Ok(entries);
+        }
+        for (&at, &kept) in &repeats {
+            let err = ReadError::RepeatedName {
+                directory: dir.inode,
+                name: entries[at].name.clone(),
+                other: entries[kept].name.clone(),
+            };
+            self.container
+                .pass(Severity::Integrity, Some(dir.inode), err)?;
+        }
+        let mut at = 0..;
+        entries.retain(|_| at.next().is_some_and(|at| !repeats.contains_key(&at)));
+        Ok(entries)
+    }
+
+    /// Every entry of directory `dir` as the tree holds them, a name listed twice included, and
+    /// what [`for_each_entry`](Self::for_each_entry) answers of them.
+    fn stored_entries(&mut self, dir: &Node) -> Result<(Vec<Entry>, bool), ReadError> {
         let mut out = Vec::new();
         let limit = self.limits().max_walk_entries;
-        self.for_each_entry(dir, None, limit, &mut |entry| {
+        let misfiled = self.for_each_entry(dir, None, limit, &mut |entry| {
             out.push(entry);
             true
         })?;
-        Ok(out)
+        Ok((out, misfiled))
     }
 
     /// Visit the entries of directory `dir` in the order the tree holds them, until `visit`
     /// answers `false`, reading no more than `limit` records: every entry, or where `under` is
-    /// a hash the entries stored under it, reached by one descent.
+    /// a hash the entries stored under it, reached by one descent. Answers whether the read went
+    /// past an entry stored under another hash than its name's, or whose name has none.
     fn for_each_entry(
         &mut self,
         dir: &Node,
         under: Option<u32>,
         limit: usize,
         visit: &mut dyn FnMut(Entry) -> bool,
-    ) -> Result<(), ReadError> {
+    ) -> Result<bool, ReadError> {
         if !dir.is_dir() {
             return Err(ReadError::NotADirectory {
                 path: format!("inode {}", dir.inode).into_bytes(),
@@ -802,8 +831,19 @@ impl<R: Read + Seek> Reader<R> {
         }
         let id = dir.inode;
         let policy = self.policy();
-        let fold = self.superblock().is_case_insensitive();
-        let mut fault = None;
+        let judge = self
+            .container
+            .judges()
+            .then(|| self.superblock().is_case_insensitive());
+        let bad = |fault: String| ReadError::BadRecord {
+            id,
+            kind: record_kind::DIR_ENTRY,
+            fault,
+        };
+        let (mut fault, mut misfiled) = (None, false);
+        // What a lenient read goes past, each with the inode its entry names, up to the most an
+        // account of them holds and one more to say so.
+        let mut passed: Vec<(Severity, u64, String)> = Vec::new();
         let (under_hash, every);
         let target: btree::Target<'_> = match under {
             Some(hash) => {
@@ -830,8 +870,20 @@ impl<R: Read + Seek> Reader<R> {
                 {
                     return Ok(false);
                 }
-                match entry(key, value, policy, fold) {
-                    Ok(entry) => Ok(visit(entry)),
+                match entry(key, value, judge) {
+                    Ok((entry, name, fields)) => {
+                        misfiled |= name.is_some();
+                        for (severity, what) in name.into_iter().chain(fields) {
+                            if policy.is_fatal(severity) {
+                                fault = Some(what);
+                                return Ok(false);
+                            }
+                            if passed.len() <= PassedDeviations::MAX {
+                                passed.push((severity, entry.file_id, what));
+                            }
+                        }
+                        Ok(visit(entry))
+                    }
                     Err(e) => {
                         fault = Some(e);
                         Ok(false)
@@ -839,18 +891,14 @@ impl<R: Read + Seek> Reader<R> {
                 }
             },
         )?;
-        match fault {
-            Some(fault) => Err(ReadError::BadRecord {
-                id,
-                kind: record_kind::DIR_ENTRY,
-                fault,
-            }),
-            None => Ok(()),
+        for (severity, inode, what) in passed {
+            self.container.pass(severity, Some(inode), bad(what))?;
         }
+        fault.map_or(Ok(misfiled), |fault| Err(bad(fault)))
     }
 
-    /// The entry of `dir` that `name` names: the one whose stored name is exactly `name` where
-    /// there is one, and otherwise the one the volume takes to be the same name.
+    /// The entry of `dir` that `name` names: the one whose stored name the volume takes to be
+    /// the same name.
     ///
     /// A volume compares names by their canonical decomposition, case-folded and decomposed
     /// again where its names fold case, under Unicode 17.0's tables, which compare every name
@@ -860,56 +908,70 @@ impl<R: Read + Seek> Reader<R> {
     /// A directory keys each entry by the hash of the form its name is compared in, so every
     /// entry the volume takes to be `name` is stored under one hash, and the lookup begins with
     /// one descent to it: finding a name costs the tree's height and the entries sharing its
-    /// hash. An entry that matches only as the same name is held until those entries end, since
-    /// a stored name exactly `name` wins over it. A lookup answers to no walk limit.
+    /// hash. Those entries are read to their end, since a second of them that is `name` too is
+    /// a name the directory lists twice: a strict read refuses it, and a lenient one answers
+    /// with the first, as [`read_dir`](Self::read_dir) does. A lookup answers to no walk limit.
     ///
     /// Where no entry under the hash matches, the directory is read whole before the name is
     /// called absent, as it is for a name that is not UTF-8, which has no hash. That read is
     /// what holds an entry filed under another hash than its name's to the policy: a strict
-    /// read refuses it where it meets it, and a lenient one finds it by its stored bytes, so a
-    /// name a read lists is a name it finds.
+    /// read refuses it where it meets it, and a lenient one finds it, so a name a read lists is
+    /// a name it finds.
     ///
     /// # Errors
     ///
-    /// [`ReadError::NotADirectory`] where the node is not a directory, and
+    /// [`ReadError::NotADirectory`] where the node is not a directory,
     /// [`ReadError::BadRecord`] where an entry the read reaches is one
-    /// [`read_dir`](Self::read_dir) refuses.
+    /// [`read_dir`](Self::read_dir) refuses, and under a strict policy
+    /// [`ReadError::RepeatedName`] where the entries under the name's hash hold it twice.
     pub fn find_entry(&mut self, dir: &Node, name: &[u8]) -> Result<Option<Entry>, ReadError> {
         let fold = self.superblock().is_case_insensitive();
         let want = names::key(name, fold);
-        let want_hash = want.as_deref().map(names::hash);
-        let search = |reader: &mut Self, under: Option<u32>| {
-            let mut exact = None;
-            let mut same = None;
-            reader.for_each_entry(dir, under, usize::MAX, &mut |entry| {
-                if entry.name == name {
-                    exact = Some(entry);
-                    return false;
-                }
-                if same.is_none()
-                    && want_hash == Some(entry.hash)
-                    && names::key(&entry.name, fold) == want
-                {
-                    same = Some(entry);
+        let is_it = |entry: &Entry| {
+            entry.name == name || (want.is_some() && names::key(&entry.name, fold) == want)
+        };
+        if let Some(form) = &want {
+            let mut found: Option<Entry> = None;
+            let mut again: Option<Entry> = None;
+            self.for_each_entry(dir, Some(names::hash(form)), usize::MAX, &mut |entry| {
+                if is_it(&entry) {
+                    let first = if found.is_none() {
+                        &mut found
+                    } else {
+                        &mut again
+                    };
+                    first.get_or_insert(entry);
                 }
                 true
             })?;
-            Ok::<_, ReadError>(exact.or(same))
-        };
-        if want_hash.is_some()
-            && let Some(found) = search(self, want_hash)?
-        {
-            return Ok(Some(found));
+            if let (Some(found), Some(again)) = (&found, again) {
+                let err = ReadError::RepeatedName {
+                    directory: dir.inode,
+                    name: again.name,
+                    other: found.name.clone(),
+                };
+                self.container
+                    .pass(Severity::Integrity, Some(dir.inode), err)?;
+            }
+            if found.is_some() {
+                return Ok(found);
+            }
         }
-        search(self, None)
+        let mut found = None;
+        self.for_each_entry(dir, None, usize::MAX, &mut |entry| {
+            if is_it(&entry) {
+                found = Some(entry);
+            }
+            found.is_none()
+        })?;
+        Ok(found)
     }
 
     /// The node at `path`, following a symbolic link anywhere in it, the last component
     /// included.
     ///
     /// A component finds the entry [`find_entry`](Self::find_entry) finds for it: the one whose
-    /// stored name is exactly the component, or else the one the volume takes to be the same
-    /// name.
+    /// stored name the volume takes to be the same name.
     ///
     /// # Errors
     ///
@@ -1362,13 +1424,15 @@ impl<R: Read + Seek> Reader<R> {
             // The one chunk after the header, holding the content itself at another length than
             // the header states: macOS reads it to the header's size, cut there or followed by
             // zeros (observed), which a lenient read does too. A strict read refuses it.
-            let lenient = !self.policy().is_fatal(Severity::Conformance);
             let kept = (table.layout == Layout::Inline)
                 .then(|| decmpfs::kept_inline(encoding, &stored))
                 .flatten()
-                .filter(|content| lenient && content.len() != expect);
+                .filter(|content| content.len() != expect);
             let produced = match kept {
                 Some(content) => {
+                    let fault = kept_at_another_length(content.len() as u64, size);
+                    self.container
+                        .pass(Severity::Conformance, Some(inode), bad(fault))?;
                     let take = content.len().min(expect);
                     chunk[..take].copy_from_slice(&content[..take]);
                     expect
@@ -1958,8 +2022,9 @@ impl<R: Read + Seek> Reader<R> {
     ///
     /// Whatever reading a node or a directory does, [`ReadError::HostileName`] for a name no
     /// directory can hold, [`ReadError::WalkTooLarge`] past the walk limit, and under a strict
-    /// policy [`ReadError::RepeatedDirectory`] for a directory reached by a second name and
-    /// [`ReadError::MisplacedDirectory`] for one named from outside its parent.
+    /// policy [`ReadError::RepeatedDirectory`] for a directory reached by a second name,
+    /// [`ReadError::MisplacedDirectory`] for one named from outside its parent, and
+    /// [`ReadError::RepeatedName`] for a name a directory lists twice.
     pub fn walk(&mut self) -> Result<Vec<WalkEntry>, ReadError> {
         let mut out = Vec::new();
         self.walk_with::<ReadError, _>(|_, entry| {
@@ -2023,8 +2088,20 @@ impl<R: Read + Seek> Reader<R> {
     /// table, and a link's target. The scan stops looking once
     /// [`Limits::max_findings`](crate::Limits) findings are held, and its report says so.
     pub fn scan(&mut self) -> ScanReport {
+        // What a scan reads past it reports, so it is kept out of what this reader's own reads
+        // went on past.
+        self.container.set_scanning(true);
+        let report = self.scan_whole();
+        self.container.set_scanning(false);
+        report
+    }
+
+    /// The scan itself.
+    fn scan_whole(&mut self) -> ScanReport {
         let mut scan = Scan::new(self.limits().max_findings, self.container.block_size());
-        self.scan_checkpoint(&mut scan);
+        for anomaly in self.container.checkpoint_anomalies() {
+            scan.found.push(anomaly);
+        }
         let largest = self.scan_object_maps(&mut scan);
         self.scan_container(&mut scan, largest);
         super::space::check(&mut self.container, &mut scan);
@@ -2055,85 +2132,6 @@ impl<R: Read + Seek> Reader<R> {
         self.scan_volume(&mut scan, &held);
         self.scan_namespace(&mut scan, &held);
         scan.finish()
-    }
-
-    /// How block zero stands to the live checkpoint, and each checkpoint opening passed over.
-    fn scan_checkpoint(&self, scan: &mut Scan) {
-        let live = self.container.xid();
-        let block_zero = self.container.block_zero();
-        match block_zero {
-            BlockZero::Current => {}
-            BlockZero::Older { .. } => scan.at(
-                Category::Checkpoint,
-                Severity::Cosmetic,
-                Some(0),
-                None,
-                format!(
-                    "{}; {block_zero}, and the container is read at transaction {live}",
-                    crate::finding::NOT_CLEANLY_UNMOUNTED
-                ),
-            ),
-            _ => scan.at(
-                Category::Checkpoint,
-                Severity::Integrity,
-                Some(0),
-                None,
-                format!(
-                    "{block_zero}, and the container is read at the live checkpoint, \
-                     transaction {live}"
-                ),
-            ),
-        }
-        // A checkpoint block zero was written after is one a write finished, so one passed
-        // over at or below block zero's transaction is damage rather than an interrupted write.
-        let written = match block_zero {
-            BlockZero::Newer { xid } | BlockZero::NotLoaded { xid } => xid,
-            _ => live,
-        };
-        for passed in self.container.passed_over() {
-            if passed.reason == super::container::SAME_TRANSACTION {
-                scan.at(
-                    Category::Checkpoint,
-                    Severity::Integrity,
-                    Some(passed.address),
-                    None,
-                    format!(
-                        "two whole checkpoints record transaction {}, so which one the container \
-                         is at is not known; it is read at the one in the lower slot",
-                        passed.xid
-                    ),
-                );
-                continue;
-            }
-            let (severity, what) = if passed.reason == super::container::FOREIGN {
-                // Every checkpoint passed over is newer than the live one, so a read taking the
-                // newest whole checkpoint, as the reference's procedure does, reads the other
-                // container.
-                (
-                    Severity::Integrity,
-                    "a read taking the newest whole checkpoint reads that container",
-                )
-            } else if passed.reason == super::container::QUEUE_LIMITS {
-                // A finished write as much as an interrupted one: it is the space manager it
-                // records, not where it stands to block zero, that macOS refuses.
-                (Severity::Integrity, "macOS passes it over as well")
-            } else if passed.xid <= written {
-                (Severity::Integrity, "block zero records it as written")
-            } else {
-                (Severity::Cosmetic, crate::finding::NOT_CLEANLY_UNMOUNTED)
-            };
-            scan.at(
-                Category::Checkpoint,
-                severity,
-                Some(passed.address),
-                None,
-                format!(
-                    "the checkpoint at transaction {} is not whole ({}) and {what}; the \
-                     container is read at transaction {live}",
-                    passed.xid, passed.reason
-                ),
-            );
-        }
     }
 
     /// Walk the container's object map and the volume's whole, every node of each held to
@@ -2738,11 +2736,7 @@ impl<R: Read + Seek> Reader<R> {
                     Severity::Conformance,
                     None,
                     Some(node.inode),
-                    format!(
-                        "{}: {held} bytes of content are kept after the compression header, which \
-                         states {stated}",
-                        at()
-                    ),
+                    format!("{}: {}", at(), kept_at_another_length(held, stated)),
                 );
             }
             Ok(())
@@ -2772,7 +2766,7 @@ impl<R: Read + Seek> Reader<R> {
                 None,
                 Some(directory),
                 format!(
-                    "{}: directory {directory} lists this name twice, and a walk reads the first",
+                    "{}: directory {directory} lists this name twice, and a read takes one of the two",
                     crate::escape::printable(&label)
                 ),
             );
@@ -2864,43 +2858,44 @@ impl<R: Read + Seek> Reader<R> {
         Ok(None)
     }
 
-    /// Refuse under a strict policy `node`, reached by a name in directory `named_in`, where it
-    /// is a directory recording another parent: an APFS directory has one name, in its parent
-    /// (observed on every directory of every volume macOS 14 to 27 wrote), so its subtree would
-    /// be read where it does not belong. A lenient read reads through it, and a scan reports it.
     /// A directory a walk reaches again, by a second name or round a cycle: every record
     /// parses, and the records disagree about the tree they make, which is integrity damage a
     /// strict read refuses and a lenient one passes over.
-    fn hold_repeat(&self, node: &Node) -> Result<(), ReadError> {
-        if self.policy().is_fatal(Severity::Integrity) {
-            return Err(ReadError::RepeatedDirectory { inode: node.inode });
-        }
-        Ok(())
+    fn hold_repeat(&mut self, node: &Node) -> Result<(), ReadError> {
+        let err = ReadError::RepeatedDirectory { inode: node.inode };
+        self.container
+            .pass(Severity::Integrity, Some(node.inode), err)
     }
 
-    fn hold_repeated_name(&self, pending: &Unvisited) -> Result<(), ReadError> {
-        if self.policy().is_fatal(Severity::Integrity) {
-            let (_, named_in, _) = *pending.keep();
-            return Err(ReadError::RepeatedName {
-                directory: named_in,
-                name: pending.name().to_vec(),
-            });
+    /// Hold `node`, reached by a name in directory `named_in`, to recording that directory as its
+    /// parent where it is one: an APFS directory has one name, in its parent (observed on every
+    /// directory of every volume macOS 14 to 27 wrote), so its subtree would be read where it
+    /// does not belong. A strict read refuses it, a lenient one reads through it, and a scan
+    /// reports it.
+    fn hold_parent(&mut self, node: &Node, named_in: u64) -> Result<(), ReadError> {
+        if !node.is_dir() || node.value.parent_id == named_in {
+            return Ok(());
         }
-        Ok(())
+        let err = ReadError::MisplacedDirectory {
+            inode: node.inode,
+            named_in,
+            parent: node.value.parent_id,
+        };
+        self.container
+            .pass(Severity::Integrity, Some(node.inode), err)
     }
 
-    fn hold_parent(&self, node: &Node, named_in: u64) -> Result<(), ReadError> {
-        if node.is_dir()
-            && node.value.parent_id != named_in
-            && self.policy().is_fatal(Severity::Integrity)
-        {
-            return Err(ReadError::MisplacedDirectory {
-                inode: node.inode,
-                named_in,
-                parent: node.value.parent_id,
-            });
+    /// What the shared frame calls `node`, or [`None`] where it has no word for it and a lenient
+    /// read passes its name over: a mode naming no file type, and a compressed file whose
+    /// compression header, and so its size, could not be read.
+    fn kind_or_pass(&mut self, node: &Node) -> Result<Option<NodeKind>, ReadError> {
+        match node_kind(node) {
+            Ok(kind) => Ok(Some(kind)),
+            Err(err) => self
+                .container
+                .pass(classify(&err).1, Some(node.inode), err)
+                .map(|()| None),
         }
-        Ok(())
     }
 
     /// The names below `dir`, at `path`, as frontier elements in reverse listing order: each
@@ -2910,7 +2905,7 @@ impl<R: Read + Seek> Reader<R> {
         dir: &Node,
         path: &Rc<[u8]>,
     ) -> Result<Vec<Unvisited>, ReadError> {
-        let entries = self.listed(dir)?;
+        let entries = entered(dir, self.read_dir(dir)?);
         crate::walk::frontier(
             path,
             entries,
@@ -2920,26 +2915,69 @@ impl<R: Read + Seek> Reader<R> {
     }
 
     /// [`pending_children`](Self::pending_children) for a scan, which names each by a label
-    /// rather than a path, below the directory it calls `label`.
+    /// rather than a path, below the directory it calls `label`, and reads both entries of a
+    /// name listed twice.
     fn labelled_children(
         &mut self,
         dir: &Node,
         label: &Rc<[u8]>,
     ) -> Result<Vec<Unvisited>, ReadError> {
-        let entries = self.listed(dir)?;
+        let entries = entered(dir, self.stored_entries(dir)?.0);
         crate::walk::labelled_frontier(label, entries, |name| ReadError::HostileName { name })
     }
+}
 
-    /// The names below `dir` in listing order, each with the inode it names, `dir` itself as
-    /// the directory naming it, and the entry's type.
-    fn listed(&mut self, dir: &Node) -> Result<Vec<(Vec<u8>, Entered)>, ReadError> {
-        let named_in = dir.inode;
-        Ok(self
-            .read_dir(dir)?
-            .into_iter()
-            .map(|e| (e.name, (e.file_id, named_in, e.entry_type)))
-            .collect())
+/// The names `entries` of directory `dir` hold, in their order, each with the inode it names,
+/// `dir` itself as the directory naming it, and the entry's type.
+fn entered(dir: &Node, entries: Vec<Entry>) -> Vec<(Vec<u8>, Entered)> {
+    entries
+        .into_iter()
+        .map(|e| (e.name, (e.file_id, dir.inode, e.entry_type)))
+        .collect()
+}
+
+/// The entries of one directory, in the order its tree holds them, whose name is another's as
+/// the volume compares names, `fold` saying whether it folds case: each by its place, with the
+/// place of the entry kept for the name. That is the one a lookup finds: the first under the
+/// name's own hash, or where none is, the first. `misfiled` is whether any entry is stored under
+/// another hash than its name's, or has a name with none.
+fn repeats(entries: &[Entry], fold: bool, misfiled: bool) -> BTreeMap<usize, usize> {
+    // Entries under their names' own hashes that are one name are under one hash, and so side by
+    // side: where every entry is, a form is taken only of one sharing its hash with another,
+    // which names rarely do.
+    let alone = |at: usize| {
+        let shares = |other: Option<&Entry>| other.is_some_and(|e| e.hash == entries[at].hash);
+        !shares(at.checked_sub(1).map(|before| &entries[before])) && !shares(entries.get(at + 1))
+    };
+    let mut kept: HashMap<Result<Vec<u32>, Vec<u8>>, usize> = HashMap::new();
+    let mut out = BTreeMap::new();
+    let mut hold = |at: usize, form| {
+        let first = *kept.entry(form).or_insert(at);
+        if first != at {
+            out.insert(at, first);
+        }
+    };
+    let mut strays = Vec::new();
+    for (at, entry) in entries.iter().enumerate() {
+        if !misfiled && alone(at) {
+            continue;
+        }
+        // A name is compared by its form, and one with no form, not being UTF-8, by its bytes.
+        match names::key(&entry.name, fold) {
+            Some(form) if names::hash(&form) == entry.hash => hold(at, Ok(form)),
+            form => strays.push((at, form.ok_or_else(|| entry.name.clone()))),
+        }
     }
+    for (at, form) in strays {
+        hold(at, form);
+    }
+    out
+}
+
+/// What is wrong with a compressed file keeping `held` bytes of content after a compression
+/// header that states `stated`.
+fn kept_at_another_length(held: u64, stated: u64) -> String {
+    format!("{held} bytes of content are kept after the compression header, which states {stated}")
 }
 
 /// The logical offset of the first of `runs`, by block, whose blocks another of them also
@@ -3207,6 +3245,10 @@ impl Held {
             record_kind::INODE => match inode_stream(value) {
                 Ok((inode, stream, fields)) => {
                     self.counts[count_slot(inode.mode)] += 1;
+                    let file_type = inode.mode & MODE_TYPE;
+                    if !FILE_TYPES.contains(&file_type) {
+                        fault(Severity::Structural, typeless(file_type));
+                    }
                     self.largest_id = self.largest_id.max(inode.private_id);
                     if let Some(stream) = stream {
                         self.streams.push((id, inode.private_id, stream));
@@ -3951,42 +3993,44 @@ fn exact(id: u64, kind: u8) -> impl Fn(&[u8]) -> Result<std::cmp::Ordering, Pars
     }
 }
 
-/// A directory entry recovered from its record, on a volume whose names fold case where `fold`
-/// says, refused as a sentence saying why where it does not parse, or where its name, its hash
-/// or its extended fields break a rule `policy` holds fatal; a read past those takes the first
-/// field of each type, and a sibling identifier from its first eight bytes.
-fn entry(key: &[u8], value: &[u8], policy: ReadPolicy, fold: bool) -> Result<Entry, String> {
+/// A directory entry recovered from its record, refused as a sentence saying why where it does
+/// not parse; and where `judge` is given, what its name or its hash breaks and what its extended
+/// fields do, `judge` saying whether the volume's names fold case. A read past those takes the
+/// first field of each type, and a sibling identifier from its first eight bytes.
+fn entry(key: &[u8], value: &[u8], judge: Option<bool>) -> Result<Judged, String> {
     let parsed = |e: ParseError| e.to_string();
     let entry_key = EntryKey::read_from(key).map_err(parsed)?;
     let entry_value = EntryValue::read_from(value).map_err(parsed)?;
-    // A name's form is a normalization of it, so it is taken only where the policy refuses what
-    // the hash is found to be.
-    if policy.is_fatal(Severity::Conformance)
-        && let Some((severity, problem)) =
-            name_fault(entry_key.hash, names::key(entry_key.name, fold).as_deref())
-        && policy.is_fatal(severity)
-    {
-        let name = crate::escape::printable(entry_key.name);
-        return Err(format!("the entry {name} {problem}"));
-    }
     let fields = extended_fields(&value[EntryValue::SIZE..]).map_err(parsed)?;
-    if let Some((severity, fault)) = field_rules(&fields, &ENTRY_FIELD_SIZES)
-        && policy.is_fatal(severity)
-    {
-        return Err(fault);
-    }
+    let (name_fault, fields_fault) = judge.map_or((None, None), |fold| {
+        let form = names::key(entry_key.name, fold);
+        let name = name_fault(entry_key.hash, form.as_deref()).map(|(severity, problem)| {
+            let name = crate::escape::printable(entry_key.name);
+            (severity, format!("the entry {name} {problem}"))
+        });
+        (name, field_rules(&fields, &ENTRY_FIELD_SIZES))
+    });
     let sibling_id = field(&fields, SIBLING_ID_FIELD)
         .and_then(|data| data.get(..8))
         .map(|data| crate::bytes::get_u64(data, 0));
-    Ok(Entry {
+    let entry = Entry {
         name: entry_key.name.to_vec(),
         file_id: entry_value.file_id,
         entry_type: entry_value.entry_type(),
         date_added: timestamp(entry_value.date_added),
         hash: entry_key.hash,
         sibling_id,
-    })
+    };
+    Ok((entry, name_fault, fields_fault))
 }
+
+/// A directory entry, with what its name or its hash breaks, and what its extended fields do,
+/// each as how serious it is and a sentence.
+type Judged = (
+    Entry,
+    Option<(Severity, String)>,
+    Option<(Severity, String)>,
+);
 
 /// Nanoseconds since 1970 as a [`Timestamp`]; a time before 1970 is negative.
 fn timestamp(nanos: i64) -> Timestamp {
@@ -4040,6 +4084,10 @@ const MODE_BLK: u16 = 0o060_000;
 const MODE_FIFO: u16 = 0o010_000;
 /// The `S_IFMT` value of a Unix-domain socket node.
 const MODE_SOCK: u16 = 0o140_000;
+/// Every file type a mode names.
+const FILE_TYPES: [u16; 7] = [
+    MODE_DIR, MODE_REG, MODE_LNK, MODE_CHR, MODE_BLK, MODE_FIFO, MODE_SOCK,
+];
 
 /// What this family supplies to the crate's shared path resolution: a name found in a
 /// directory, and the inode number to come back to.
@@ -4142,8 +4190,10 @@ impl<R: Read + Seek> crate::walk::Walk for Reader<R> {
         self.hold_repeat(&entry.node)
     }
 
-    fn repeated_name(&mut self, pending: &Unvisited) -> Result<(), ReadError> {
-        self.hold_repeated_name(pending)
+    /// The listing has judged it already: [`read_dir`](Reader::read_dir) hands a walk each name
+    /// once, by the volume's own comparison.
+    fn repeated_name(&mut self, _: &Unvisited) -> Result<(), ReadError> {
+        Ok(())
     }
 
     fn too_large(limit: usize) -> ReadError {
@@ -4203,6 +4253,10 @@ impl<R: Read + Seek> FsTree for Reader<R> {
         self.limits().max_file_bytes
     }
 
+    fn passed_deviations(&self) -> &PassedDeviations {
+        self.container.passed_deviations()
+    }
+
     fn walk_tree<E, F>(&mut self, mut visit: F) -> Result<(), E>
     where
         E: From<TreeError>,
@@ -4212,7 +4266,12 @@ impl<R: Read + Seek> FsTree for Reader<R> {
         let mut shared: BTreeMap<u64, u64> = BTreeMap::new();
         let outcome = self.walk_with::<WalkFail<E>, _>(|reader, entry| {
             let node = entry.node;
-            let kind = node_kind(&node).map_err(WalkFail::Tree)?;
+            let Some(kind) = reader
+                .kind_or_pass(&node)
+                .map_err(|e| WalkFail::Tree(TreeError::from(e)))?
+            else {
+                return Ok(());
+            };
             let inode = node.inode;
             let links = node.links();
             let mut out = TreeEntry::new(entry.path, kind, node);
@@ -4284,8 +4343,9 @@ impl<R: Read + Seek> FsTree for Reader<R> {
             // its parent.
             let node = self.inode(file_id)?;
             self.hold_parent(&node, dir.inode)?;
-            let kind = node_kind(&node)?;
-            out.push(Child::new(name, kind, node));
+            if let Some(kind) = self.kind_or_pass(&node)? {
+                out.push(Child::new(name, kind, node));
+            }
         }
         Ok(out)
     }
@@ -4304,14 +4364,19 @@ impl<R: Read + Seek> FsTree for Reader<R> {
     }
 }
 
+/// What is wrong with an inode whose mode records file type `kind`, which is none.
+fn typeless(kind: u16) -> String {
+    format!("the inode records file type {kind:#o}, which names no file type")
+}
+
 /// What kind of node the shared frame calls `node`.
-fn node_kind(node: &Node) -> Result<NodeKind, TreeError> {
+fn node_kind(node: &Node) -> Result<NodeKind, ReadError> {
     let device = || split_device(node.device.unwrap_or(0));
     Ok(match node.file_type() {
         MODE_DIR => NodeKind::Directory,
         // A compressed file whose header could not be read has no size to give.
         MODE_REG => match &node.compression {
-            Some(Err(e)) => return Err(TreeError::from(e.clone())),
+            Some(Err(e)) => return Err(e.clone()),
             _ => NodeKind::File { size: node.size() },
         },
         MODE_LNK => NodeKind::Symlink,
@@ -4326,12 +4391,10 @@ fn node_kind(node: &Node) -> Result<NodeKind, TreeError> {
         MODE_FIFO => NodeKind::Fifo,
         MODE_SOCK => NodeKind::Socket,
         other => {
-            return Err(TreeError::Malformed {
-                family: Family::Apfs,
-                detail: format!(
-                    "inode {} records file type {other:#o}, which names no file type",
-                    node.inode
-                ),
+            return Err(ReadError::BadRecord {
+                id: node.inode,
+                kind: record_kind::INODE,
+                fault: typeless(other),
             });
         }
     })
@@ -4340,13 +4403,14 @@ fn node_kind(node: &Node) -> Result<NodeKind, TreeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::apfs::BlockZero;
     use crate::apfs::forge::{
         self, BLOCK, DATA_AT, DESC_BASE, FS_ROOT_AT, Forge, Reference, VOLUME_AT, XID, pattern,
         sealed,
     };
     use crate::apfs::ondisk::{
         ContainerSuperblock, NodeFault, ObjectHeader, TREE_EPHEMERAL, TREE_HASHED, TREE_INFO_SIZE,
-        TREE_NO_HEADER, container_incompat, node_flags,
+        TREE_NO_HEADER, container_incompat, node_flags, volume_incompat,
     };
     use crate::bytes::{get_u16, get_u64, put_u16, put_u32, put_u64};
     use std::io::Cursor;
@@ -4812,7 +4876,10 @@ mod tests {
             reader.read_data(&node),
             Err(ReadError::BadCompressed { .. })
         ));
-        assert!(matches!(node_kind(&node), Err(TreeError::Malformed { .. })));
+        assert!(matches!(
+            node_kind(&node),
+            Err(ReadError::BadCompressed { .. })
+        ));
         // The scan reports it at the file, and the link count as well.
         let found = scanned(&forge);
         assert!(
@@ -5438,6 +5505,46 @@ mod tests {
     }
 
     #[test]
+    fn a_source_that_ends_inside_the_container_is_the_images_fault_wherever_it_ends() {
+        // The second volume's blocks are the container's last, so a source ending before them
+        // holds every block of the first. That volume reads, and the other is set aside as one
+        // whose superblock cannot be read, under either policy.
+        let mut forge = Forge::populated();
+        forge.second = Some(forge::second_volume(b"Other", 1));
+        forge.container.max_volumes = 1;
+        let image = forge.image();
+        let cut = forge::SECOND_VOLUME_AT;
+        let ends = ReadError::SourceEnds { block: cut };
+        for policy in [ReadPolicy::Strict, ReadPolicy::Lenient] {
+            let mut reader = capped(&image[..cut as usize * BLOCK], policy).expect("opens");
+            read_whole(&mut reader).expect("the first volume reads");
+            assert_eq!(reader.container().unreadable_volumes()[0].error, ends);
+            assert!(
+                reader
+                    .scan()
+                    .anomalies()
+                    .iter()
+                    .any(|a| a.severity == Severity::Structural && a.block == Some(cut))
+            );
+        }
+        // Ending anywhere before that, what an open or a read needs is missing, and each says
+        // so as the image's fault; a source that fails is the source's.
+        for blocks in 1..cut {
+            let cut = &image[..blocks as usize * BLOCK];
+            for policy in [ReadPolicy::Strict, ReadPolicy::Lenient] {
+                let read = capped(cut, policy).and_then(|mut r| read_whole(&mut r));
+                let Err(err) = read else {
+                    continue;
+                };
+                assert!(
+                    matches!(TreeError::from(err.clone()), TreeError::Malformed { .. }),
+                    "{blocks} blocks, {policy:?}: {err}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_name_two_volumes_carry_selects_neither() {
         // A name compares byte for byte, and one two volumes carry identifies neither: the read
         // is refused and says which slots carry it, and each volume is still reached by its slot
@@ -6019,14 +6126,22 @@ mod tests {
         assert_eq!(opened(&|_| {}), None);
     }
 
-    /// A strict read of every name of `image`, each with its attributes and its content or
-    /// target, under caps that keep a claimed size from being allocated.
-    fn read_strictly(image: &[u8]) -> Result<(), ReadError> {
+    /// A reader of `image` under `policy`, and under caps that keep a claimed size from being
+    /// allocated.
+    fn capped(image: &[u8], policy: ReadPolicy) -> Result<Reader<Cursor<Vec<u8>>>, ReadError> {
         let limits = Limits::new()
             .max_file_bytes(1 << 24)
             .max_walk_entries(10_000);
-        let options = OpenOptions::new().common(crate::OpenOptions::new().limits(limits));
-        let mut reader = Reader::open_with(Cursor::new(image.to_vec()), &options)?;
+        let common = crate::OpenOptions::new().limits(limits).policy(policy);
+        Reader::open_with(
+            Cursor::new(image.to_vec()),
+            &OpenOptions::new().common(common),
+        )
+    }
+
+    /// A read of every name `reader` reaches, each with its attributes and its content or
+    /// target.
+    fn read_whole(reader: &mut Reader<Cursor<Vec<u8>>>) -> Result<(), ReadError> {
         for entry in reader.walk()? {
             reader.xattrs(&entry.node)?;
             if entry.node.is_symlink() {
@@ -6042,11 +6157,12 @@ mod tests {
     fn a_strict_read_that_refuses_an_image_is_a_scan_that_names_something() {
         // Every object of two forged containers, one byte of it changed and its checksum made
         // good again, 3,000 times each: where a strict read of the whole volume refuses the
-        // result, a scan of it reports a finding. A cap the read was held to is no refusal of
-        // the image, and an image no lenient read opens has no scan.
+        // result, a scan of it reports a finding, and a lenient read that gets through it keeps
+        // an account of what it went past. A cap the read was held to is no refusal of the
+        // image, and an image no lenient read opens has no scan.
         let mut queued = Forge::populated();
         queued.main_queue = vec![(XID - 1, 200, 3), (XID, 210, 1)];
-        let mut refused = 0;
+        let (mut refused, mut passed) = (0, 0);
         for base in [Forge::populated().image(), queued.image()] {
             let objects: Vec<usize> = (0..base.len() / BLOCK)
                 .filter(|block| {
@@ -6069,7 +6185,9 @@ mod tests {
                 let mut image = base.clone();
                 image[block * BLOCK + offset] ^= bits;
                 reseal(&mut image, block as u64);
-                let strict = match read_strictly(&image) {
+                let strict =
+                    capped(&image, ReadPolicy::Strict).and_then(|mut r| read_whole(&mut r));
+                let strict = match strict {
                     Ok(())
                     | Err(
                         ReadError::FileTooLarge { .. }
@@ -6080,19 +6198,32 @@ mod tests {
                     Err(strict) => strict,
                 };
                 refused += 1;
-                let common = crate::OpenOptions::new().policy(ReadPolicy::Lenient);
-                let options = OpenOptions::new().common(common);
-                let Ok(mut reader) = Reader::open_with(Cursor::new(image), &options) else {
+                let Ok(mut reader) = capped(&image, ReadPolicy::Lenient) else {
                     continue;
                 };
+                let opened = reader.passed_deviations().clone();
+                let at = format!("block {block}, byte {offset}, bit {bits:#x}");
                 assert!(
                     !reader.scan().anomalies().is_empty(),
-                    "block {block}, byte {offset}, bit {bits:#x}: a strict read refuses the \
-                     image ({strict}) and a scan reports nothing"
+                    "{at}: a strict read refuses the image ({strict}) and a scan reports nothing"
                 );
+                assert_eq!(
+                    *reader.passed_deviations(),
+                    opened,
+                    "{at}: a scan reports what it reads past and keeps none of it"
+                );
+                if read_whole(&mut reader).is_ok() {
+                    passed += 1;
+                    assert!(
+                        !reader.passed_deviations().is_empty(),
+                        "{at}: a strict read refuses the image ({strict}), and a lenient one \
+                         reads it and says nothing"
+                    );
+                }
             }
         }
         assert!(refused > 500, "{refused} changes a strict read refused");
+        assert!(passed > 50, "{passed} of those a lenient read got through");
     }
 
     #[test]
@@ -6800,6 +6931,174 @@ mod tests {
         assert_eq!(
             at_blocks(&mut reader),
             [(Category::Checkpoint, Severity::Integrity, Some(0))]
+        );
+    }
+
+    /// What a lenient read of all of `image` goes past, each as its category, its severity and
+    /// the block and the inode it concerns, with the paths the walk through the shared surface
+    /// hands out. A strict reader of the same image is held to keeping no account.
+    #[allow(clippy::type_complexity)]
+    fn passed_over(
+        image: &[u8],
+    ) -> (
+        Vec<(String, Severity, Option<u64>, Option<u64>)>,
+        Vec<Vec<u8>>,
+    ) {
+        // The whole volume by the family's own reads, and by the walk every sink drives.
+        let strictly = Reader::open(Cursor::new(image.to_vec()))
+            .map_err(TreeError::from)
+            .and_then(|mut strict| {
+                let whole = read_whole(&mut strict)
+                    .map_err(TreeError::from)
+                    .and_then(|()| strict.walk_tree(|_, _| Ok(())));
+                assert!(strict.passed_deviations().is_empty(), "a strict read");
+                whole
+            });
+        let mut reader = lenient(image.to_vec());
+        read_whole(&mut reader).expect("a lenient read gets through");
+        let mut handed = Vec::new();
+        reader
+            .walk_tree::<TreeError, _>(|reader, entry| {
+                reader.stat(&entry.node, &Synthesis::default())?;
+                handed.push(entry.path);
+                Ok(())
+            })
+            .expect("a lenient walk gets through");
+        let root = reader.root().expect("a root");
+        let listed = FsTree::list(&mut reader, &root).expect("lists");
+        for child in listed {
+            let path = [&b"/"[..], &child.name].concat();
+            assert!(handed.contains(&path), "listed and not walked");
+        }
+        let at = |finding: &crate::Finding, what: &str| {
+            let mut named = finding.coordinates.iter();
+            named.find(|(name, _)| name == what).map(|(_, at)| *at)
+        };
+        let passed = reader.passed_deviations();
+        assert!(!passed.has_more());
+        // What is kept is what a strict read refuses, and nothing a strict read gets through.
+        assert_eq!(
+            passed.is_empty(),
+            strictly.is_ok(),
+            "{strictly:?}: {passed:?}"
+        );
+        let passed = passed
+            .findings()
+            .iter()
+            .map(|f| {
+                (
+                    f.category.to_string(),
+                    f.severity,
+                    at(f, "block"),
+                    at(f, "inode"),
+                )
+            })
+            .collect();
+        (passed, handed)
+    }
+
+    #[test]
+    fn a_lenient_read_keeps_what_it_went_past_and_a_strict_one_keeps_nothing() {
+        let root = inode_number::ROOT;
+        let checkpoint = |block| {
+            (
+                "checkpoint".to_string(),
+                Severity::Integrity,
+                Some(block),
+                None,
+            )
+        };
+        let record = |severity, inode| ("record".to_string(), severity, None, Some(inode));
+        let sound = Forge::populated();
+        let (passed, every) = passed_over(&sound.image());
+        assert_eq!(passed, []);
+
+        // Block zero: one whose checksum does not cover it, and one at the live transaction
+        // holding other bytes.
+        let mut unverified = sound.image();
+        unverified[300] ^= 1;
+        assert_eq!(passed_over(&unverified).0, [checkpoint(0)]);
+        let mut differing = sound.image();
+        put_u64(&mut differing, 192, 1100);
+        reseal(&mut differing, 0);
+        assert_eq!(passed_over(&differing).0, [checkpoint(0)]);
+        // One older than the live checkpoint is a container not unmounted, which every read
+        // goes past and none keeps.
+        let mut older = sound.image();
+        put_u64(&mut older, 16, XID - 1);
+        reseal(&mut older, 0);
+        assert_eq!(passed_over(&older).0, []);
+
+        // A finished checkpoint passed over for its space manager, and one a write cut short:
+        // a strict read goes past either, and a scan reports it.
+        let unloaded = after_a_newer_checkpoint(Some(2));
+        assert_eq!(lenient(unloaded.clone()).container().passed_over().len(), 1);
+        assert_eq!(passed_over(&unloaded).0, []);
+        let mut cut_short = after_a_newer_checkpoint(None);
+        cut_short[(DESC_BASE + 2) as usize * BLOCK + 100] ^= 1;
+        assert_eq!(
+            lenient(cut_short.clone()).container().passed_over().len(),
+            1,
+            "the fixture's newer checkpoint is passed over"
+        );
+        assert_eq!(passed_over(&cut_short).0, []);
+
+        // A container recording no format version.
+        let mut versionless = Forge::populated();
+        versionless.container.incompatible_features = 0;
+        assert_eq!(
+            passed_over(&versionless.image()).0,
+            [("checkpoint".to_string(), Severity::Conformance, None, None)]
+        );
+
+        // A directory under two names, and one named from outside its parent.
+        let mut repeated = Forge::populated();
+        repeated.entry(root, b"again", 17, forge::DT_DIR, None);
+        repeated.settle();
+        assert_eq!(
+            passed_over(&repeated.image()).0,
+            [record(Severity::Integrity, 17)]
+        );
+        let mut misplaced = Forge::populated();
+        misplaced.entry(root, b"other", 62, forge::DT_DIR, None);
+        misplaced.add(forge::inode(62, root, 0o040_755, 0, None, &[]));
+        misplaced.entry(62, b"stray", 63, forge::DT_DIR, None);
+        misplaced.add(forge::inode(63, root, 0o040_755, 0, None, &[]));
+        misplaced.settle();
+        assert_eq!(
+            passed_over(&misplaced.image()).0,
+            [record(Severity::Integrity, 63)]
+        );
+
+        // Content kept after its header at another length than the header states.
+        let mut lengthened = Forge::populated();
+        lengthened.inline_compressed_file(b"inline", 24, 9, 990, &forge::stored(&[7; 1000]), None);
+        assert_eq!(
+            passed_over(&lengthened.image()).0,
+            [record(Severity::Conformance, 24)]
+        );
+
+        // An entry under another hash than its name's, which it is found under all the same.
+        let mut misfiled = Forge::populated();
+        entry_record(&mut misfiled, root, b"hello").0[9] ^= 0x04;
+        let (passed, handed) = passed_over(&misfiled.image());
+        assert_eq!(passed, [record(Severity::Integrity, 16)]);
+        assert_eq!(handed.len(), every.len());
+
+        // A node of no file type, which the shared surface has no word for: its name is passed
+        // over, and every other is handed out.
+        let mut typeless = Forge::populated();
+        put_u16(&mut inode_record(&mut typeless, 21).1, 80, 0o644);
+        let (passed, handed) = passed_over(&typeless.image());
+        assert_eq!(passed, [record(Severity::Structural, 21)]);
+        let rest: Vec<_> = every.iter().filter(|p| *p != b"/fifo").cloned().collect();
+        assert_eq!(handed, rest);
+        let refused = open(&typeless).walk_tree::<TreeError, _>(|_, _| Ok(()));
+        assert!(matches!(refused, Err(TreeError::Malformed { .. })));
+        assert!(
+            scanned(&typeless).contains(&(Category::Record, Severity::Structural, Some(21))),
+            "{:?}",
+            scanned(&typeless)
         );
     }
 
@@ -8102,59 +8401,165 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_name_listed_twice_is_refused_strictly_walked_once_leniently_and_scanned() {
-        // The root lists `x` twice, for two files. One name has one hash, and two records
-        // under one key are a tree out of order, so the second entry is stored under a hash
-        // one step past its name's: the keys differ and the names do not. A strict read
-        // refuses that entry for its hash where the directory is listed; a lenient walk yields
-        // `/x` once, as the entry listed first; and the scan names the repeat.
-        let mut forge = Forge::new();
-        let root = inode_number::ROOT;
-        forge.entry(root, b"x", 60, forge::DT_REG, None);
-        forge.add(forge::inode(60, root, 0o100_644, 0, None, &[]));
-        let (mut key, value) = forge::entry(root, b"x", 61, forge::DT_REG, None);
-        let packed = u32::from_le_bytes(key[8..12].try_into().expect("a hash and a length"));
-        key[8..12].copy_from_slice(&packed.wrapping_add(1 << 10).to_le_bytes());
-        forge.add((key, value));
-        forge.add(forge::inode(61, root, 0o100_644, 0, None, &[]));
-        forge.settle();
+    /// What a lenient read of `forge` makes of the one name its root lists twice, spelled
+    /// `spellings`: the inode a walk, a listing through the shared surface, a listing of the
+    /// directory, and a lookup by each spelling all reach, which are held to be one, and the
+    /// account it leaves of the repeat.
+    fn one_entry_of_two(forge: &Forge, spellings: [&[u8]; 2]) -> u64 {
         let mut reader = lenient(forge.image());
-        let root_node = reader.root().unwrap();
-        let listed = reader.read_dir(&root_node).unwrap();
+        let root = reader.root().expect("a root");
+        let among = |entries: Vec<(Vec<u8>, u64)>| {
+            let mut held = entries
+                .into_iter()
+                .filter(|(name, _)| spellings.contains(&name.as_slice()))
+                .map(|(_, inode)| inode);
+            let one = held.next().expect("the name is listed");
+            assert_eq!(held.next(), None, "the name is listed once");
+            one
+        };
+        let walked = reader.walk().expect("walks").into_iter();
+        let walked = among(
+            walked
+                .filter(|e| !e.path.is_empty())
+                .map(|e| (e.path[1..].to_vec(), e.node.inode))
+                .collect(),
+        );
+        let listed = reader.read_dir(&root).expect("lists").into_iter();
         assert_eq!(
-            listed
-                .iter()
-                .map(|e| (e.name.as_slice(), e.file_id))
-                .collect::<Vec<_>>(),
-            [(&b"x"[..], 60), (&b"x"[..], 61)],
-            "the fixture lists the name twice"
+            among(listed.map(|e| (e.name, e.file_id)).collect()),
+            walked,
+            "the directory's listing"
         );
-
-        assert!(matches!(
-            open(&forge).walk(),
-            Err(ReadError::BadRecord { id, .. }) if id == root
-        ));
-        let walked = lenient(forge.image())
-            .walk()
-            .expect("a lenient walk passes the repeat over");
-        let named_x: Vec<u64> = walked
-            .iter()
-            .filter(|e| e.path == b"/x")
-            .map(|e| e.node.inode)
-            .collect();
-        assert_eq!(named_x, [60]);
-        let report = open(&forge).scan();
-        let repeat =
-            format!("/x: directory {root} lists this name twice, and a walk reads the first");
+        let listed = FsTree::list(&mut reader, &root).expect("lists").into_iter();
+        assert_eq!(
+            among(listed.map(|c| (c.name, c.node.inode)).collect()),
+            walked,
+            "the shared listing"
+        );
+        for name in spellings {
+            let path = [&b"/"[..], name].concat();
+            assert_eq!(
+                reader.lookup_no_follow(&path).expect("found").inode,
+                walked,
+                "{}",
+                crate::escape::printable(name)
+            );
+        }
+        let passed = reader.passed_deviations().findings();
         assert!(
-            report
-                .anomalies()
+            passed
                 .iter()
-                .any(|a| a.severity == Severity::Integrity && a.detail == repeat),
-            "{:?}",
-            report.anomalies()
+                .any(|f| f.severity == Severity::Integrity && f.detail.contains("twice")),
+            "{passed:?}"
         );
+        walked
+    }
+
+    #[test]
+    fn a_name_listed_twice_is_one_entry_to_every_lenient_read_and_refused_strictly() {
+        // The root lists `x` twice, for two files. One name has one hash, and two records
+        // under one key are a tree out of order, so one entry is stored under a hash one step
+        // from its name's, on either side of it: the keys differ and the names do not. A strict
+        // read refuses that entry for its hash where the directory is listed. A lenient one
+        // takes the entry under the name's own hash, wherever it is listed, since a lookup
+        // finds that one; and the scan names the repeat.
+        for stray in [1u32 << 10, 0u32.wrapping_sub(1 << 10)] {
+            let mut forge = Forge::new();
+            let root = inode_number::ROOT;
+            forge.entry(root, b"x", 60, forge::DT_REG, None);
+            forge.add(forge::inode(60, root, 0o100_644, 0, None, &[]));
+            let (mut key, value) = forge::entry(root, b"x", 61, forge::DT_REG, None);
+            let packed = get_u32(&key, 8);
+            put_u32(&mut key, 8, packed.wrapping_add(stray));
+            forge.add((key, value));
+            forge.add(forge::inode(61, root, 0o100_644, 0, None, &[]));
+            forge.settle();
+            let mut reader = lenient(forge.image());
+            let root_node = reader.root().unwrap();
+            let (stored, misfiled) = reader.stored_entries(&root_node).unwrap();
+            assert_eq!(
+                stored.iter().filter(|e| e.name == b"x").count(),
+                2,
+                "the fixture lists the name twice"
+            );
+            assert!(misfiled);
+
+            assert!(matches!(
+                open(&forge).walk(),
+                Err(ReadError::BadRecord { id, .. }) if id == root
+            ));
+            assert_eq!(one_entry_of_two(&forge, [b"x", b"x"]), 60);
+            let report = open(&forge).scan();
+            let repeat = format!(
+                "/x: directory {root} lists this name twice, and a read takes one of the two"
+            );
+            assert!(
+                report
+                    .anomalies()
+                    .iter()
+                    .any(|a| a.severity == Severity::Integrity && a.detail == repeat),
+                "{:?}",
+                report.anomalies()
+            );
+        }
+    }
+
+    #[test]
+    fn two_spellings_the_volume_takes_as_one_name_are_one_name_listed_twice() {
+        // A symbolic link leading out of the tree and a directory, under spellings apart in case
+        // on a volume that folds it, and apart in normalization on one that keeps it. Each
+        // entry is under its name's own hash, which is one hash, so every record is in order
+        // and only comparing names as the volume does finds the two. Written to a host that
+        // compares them so, what is below the directory would be written through the link.
+        for (first, second, fold) in [
+            (&b"B"[..], &b"b"[..], true),
+            ("cafe\u{301}".as_bytes(), "caf\u{E9}".as_bytes(), false),
+        ] {
+            let mut forge = Forge::new();
+            if !fold {
+                forge.volume.incompatible_features = volume_incompat::NORMALIZATION_INSENSITIVE;
+            }
+            let root = inode_number::ROOT;
+            forge.entry(root, first, 60, forge::DT_LNK, None);
+            forge.add(forge::inode(60, root, 0o120_755, 0, None, &[]));
+            forge.add(forge::xattr(60, SYMLINK_XATTR, 0x6, b"../escape\0"));
+            forge.entry(root, second, 61, forge::DT_DIR, None);
+            forge.add(forge::inode(61, root, 0o040_755, 0, None, &[]));
+            forge.entry(61, b"f", 62, forge::DT_REG, None);
+            forge.add(forge::inode(62, 61, 0o100_644, 0, None, &[]));
+            forge.rehash();
+            forge.settle();
+
+            let repeated = ReadError::RepeatedName {
+                directory: root,
+                name: second.to_vec(),
+                other: first.to_vec(),
+            };
+            let mut reader = open(&forge);
+            let root_node = reader.root().expect("a root");
+            assert_eq!(reader.walk().err(), Some(repeated.clone()));
+            assert_eq!(reader.read_dir(&root_node).err(), Some(repeated.clone()));
+            assert_eq!(
+                FsTree::list(&mut reader, &root_node).err(),
+                Some(TreeError::from(repeated.clone()))
+            );
+            for name in [first, second] {
+                assert_eq!(
+                    reader.find_entry(&root_node, name).err(),
+                    Some(repeated.clone())
+                );
+            }
+            assert!(reader.passed_deviations().is_empty());
+            assert_eq!(one_entry_of_two(&forge, [first, second]), 60);
+            assert!(
+                open(&forge)
+                    .scan()
+                    .anomalies()
+                    .iter()
+                    .any(|a| a.severity == Severity::Integrity
+                        && a.detail.contains("are one name to the volume"))
+            );
+        }
     }
 
     #[test]
@@ -9394,10 +9799,12 @@ mod tests {
         );
         // An area of the cap's length is read, and here it runs past the image.
         forge.container.checkpoint.desc_blocks = cap;
-        assert!(matches!(
-            Reader::open(forge.cursor()),
-            Err(ReadError::Io { .. })
-        ));
+        assert_eq!(
+            Reader::open(forge.cursor()).err(),
+            Some(ReadError::SourceEnds {
+                block: forge::BLOCKS
+            })
+        );
     }
 
     #[test]

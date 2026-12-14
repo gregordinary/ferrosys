@@ -71,6 +71,7 @@ use std::io::{Read, Seek};
 use std::sync::{Arc, OnceLock};
 
 use crate::cache::BlockCache;
+use crate::finding::{Deviation, PassedDeviations, Severity};
 use crate::io::{Bounded, io_error, offset_of, read_exact_at};
 use crate::{Limits, OpenOptions, ReadPolicy};
 
@@ -82,6 +83,7 @@ use super::ondisk::{
     NodeFault, ObjectHeader, ObjectMap, ParseError, SpaceManager, Storage, VolumeSuperblock,
     container_incompat, kind, verify, volume_incompat,
 };
+use super::scan::{Anomaly, Category, classify};
 
 /// Every container incompatible bit this crate reads a container carrying: the second format
 /// version, the one macOS 10.13 and later implement (Apple File System Reference, p. 38), and
@@ -254,6 +256,12 @@ pub struct Container<R> {
     /// object is a search rather than a pass over them all — a free queue's tree asks once per
     /// node.
     ephemeral_by_oid: Option<Arc<[(u64, u64)]>>,
+    /// The deviations the reads of this container, and of the volume read through it, met and
+    /// went on past.
+    passed: PassedDeviations,
+    /// Whether a scan is reading. A scan reports what it meets, so nothing it reads past is
+    /// kept beside what the caller's own reads did.
+    scanning: bool,
 }
 
 /// A container superblock in the descriptor area newer than the live one, which opening did not
@@ -351,7 +359,7 @@ impl std::fmt::Display for BlockZero {
 }
 
 /// Why opening records a second whole checkpoint of the live one's transaction.
-pub(crate) const SAME_TRANSACTION: &str = "another whole checkpoint records the same transaction";
+const SAME_TRANSACTION: &str = "another whole checkpoint records the same transaction";
 
 /// Why a value that shapes the container is refused, where the format gives it no meaning.
 const UNDEFINED: &str = "which the format does not define";
@@ -436,10 +444,6 @@ pub(crate) fn is_container<R: Read + Seek>(mut src: R, base: u64) -> Result<bool
     let mut container = Container::unread(Bounded::new(src, base, None), base, first, &options);
     match container.find_checkpoint() {
         Ok(_) => Ok(true),
-        Err(ReadError::Io {
-            kind: std::io::ErrorKind::UnexpectedEof,
-            ..
-        }) => Ok(false),
         Err(ReadError::Io { kind, message }) => Err(ReadError::Io { kind, message }),
         Err(_) => Ok(false),
     }
@@ -571,11 +575,14 @@ impl<R: Read + Seek> Container<R> {
                 container.block_zero = BlockZero::NotLoaded { xid };
             }
         }
-        if container.block_zero.disagrees() && options.policy == ReadPolicy::Strict {
-            return Err(ReadError::BlockZeroDisagrees {
+        if container.block_zero.disagrees() {
+            // Where a strict open stops, so what a lenient one keeps. A checkpoint passed over
+            // is what either reads past, and is a scan's to report.
+            let err = ReadError::BlockZeroDisagrees {
                 block_zero: container.block_zero,
                 live: container.xid(),
-            });
+            };
+            container.pass(Severity::Integrity, None, err)?;
         }
         container.read_object_map()?;
         container.read_volumes()?;
@@ -606,6 +613,8 @@ impl<R: Read + Seek> Container<R> {
             cache: BlockCache::within(OBJECT_CACHE_BYTES, block_size, 64),
             ephemeral: None,
             ephemeral_by_oid: None,
+            passed: PassedDeviations::new(),
+            scanning: false,
         }
     }
 
@@ -678,6 +687,137 @@ impl<R: Read + Seek> Container<R> {
         self.policy = policy;
     }
 
+    /// Read from here on as a scan does, which reports what it reads past, or as a caller does,
+    /// whose reads keep it.
+    pub(crate) fn set_scanning(&mut self, scanning: bool) {
+        self.scanning = scanning;
+    }
+
+    /// Whether a read is to judge what it reads past: a strict one refuses it, and a caller's
+    /// lenient one keeps it. A scan reports it from a pass of its own, so its reads need not.
+    pub(crate) fn judges(&self) -> bool {
+        !self.scanning || self.policy.is_fatal(Severity::Conformance)
+    }
+
+    /// The deviations the reads so far met and went on past.
+    pub(crate) fn passed_deviations(&self) -> &PassedDeviations {
+        &self.passed
+    }
+
+    /// A deviation of `severity` the read in progress met, concerning `inode` where it concerns
+    /// one: an error where the policy refuses it, and otherwise one the read goes on past and
+    /// keeps.
+    pub(crate) fn pass(
+        &mut self,
+        severity: Severity,
+        inode: Option<u64>,
+        err: ReadError,
+    ) -> Result<(), ReadError> {
+        if self.policy.is_fatal(severity) {
+            return Err(err);
+        }
+        let (category, _, block) = classify(&err);
+        self.keep(&Anomaly {
+            category,
+            severity,
+            block,
+            inode,
+            detail: err.to_string(),
+        });
+        Ok(())
+    }
+
+    /// Keep `anomaly` as one a caller's read went on past, where it is one a strict policy holds
+    /// fatal. What is below that line is what every read goes past.
+    fn keep(&mut self, anomaly: &Anomaly) {
+        if !self.scanning && ReadPolicy::Strict.is_fatal(anomaly.severity) {
+            self.passed.note(anomaly.to_finding(self.block_size()));
+        }
+    }
+
+    /// How block zero stands to the live checkpoint, and each checkpoint opening passed over,
+    /// each as the deviation it is: what a scan reports of them.
+    pub(crate) fn checkpoint_anomalies(&self) -> Vec<Anomaly> {
+        let live = self.xid();
+        let block_zero = self.block_zero;
+        let mut out = Vec::new();
+        let mut at = |severity: Severity, block: u64, detail: String| {
+            out.push(Anomaly {
+                category: Category::Checkpoint,
+                severity,
+                block: Some(block),
+                inode: None,
+                detail,
+            });
+        };
+        match block_zero {
+            BlockZero::Current => {}
+            BlockZero::Older { .. } => at(
+                Severity::Cosmetic,
+                0,
+                format!(
+                    "{}; {block_zero}, and the container is read at transaction {live}",
+                    crate::finding::NOT_CLEANLY_UNMOUNTED
+                ),
+            ),
+            _ => at(
+                Severity::Integrity,
+                0,
+                format!(
+                    "{block_zero}, and the container is read at the live checkpoint, \
+                     transaction {live}"
+                ),
+            ),
+        }
+        // A checkpoint block zero was written after is one a write finished, so one passed
+        // over at or below block zero's transaction is damage rather than an interrupted write.
+        let written = match block_zero {
+            BlockZero::Newer { xid } | BlockZero::NotLoaded { xid } => xid,
+            _ => live,
+        };
+        for passed in &self.passed_over {
+            if passed.reason == SAME_TRANSACTION {
+                at(
+                    Severity::Integrity,
+                    passed.address,
+                    format!(
+                        "two whole checkpoints record transaction {}, so which one the container \
+                         is at is not known; it is read at the one in the lower slot",
+                        passed.xid
+                    ),
+                );
+                continue;
+            }
+            let (severity, what) = if passed.reason == FOREIGN {
+                // Every checkpoint passed over is newer than the live one, so a read taking the
+                // newest whole checkpoint, as the reference's procedure does, reads the other
+                // container.
+                (
+                    Severity::Integrity,
+                    "a read taking the newest whole checkpoint reads that container",
+                )
+            } else if passed.reason == QUEUE_LIMITS {
+                // A finished write as much as an interrupted one: it is the space manager it
+                // records, not where it stands to block zero, that macOS refuses.
+                (Severity::Integrity, "macOS passes it over as well")
+            } else if passed.xid <= written {
+                (Severity::Integrity, "block zero records it as written")
+            } else {
+                (Severity::Cosmetic, crate::finding::NOT_CLEANLY_UNMOUNTED)
+            };
+            at(
+                severity,
+                passed.address,
+                format!(
+                    "the checkpoint at transaction {} is not whole ({}) and {what}; the \
+                     container is read at transaction {live}",
+                    passed.xid, passed.reason
+                ),
+            );
+        }
+        out
+    }
+
     /// The caps this read is held to.
     #[must_use]
     pub fn limits(&self) -> Limits {
@@ -691,8 +831,8 @@ impl<R: Read + Seek> Container<R> {
     ///
     /// # Errors
     ///
-    /// [`ReadError::OutOfRange`] where the run leaves the container, and [`ReadError::Io`]
-    /// where the source does not reach that far.
+    /// [`ReadError::OutOfRange`] where the run leaves the container, and
+    /// [`ReadError::SourceEnds`] where the source does not reach that far.
     pub fn read_blocks(&mut self, block: u64, buf: &mut [u8]) -> Result<(), ReadError> {
         self.read_within(block, 0, buf)
     }
@@ -716,8 +856,13 @@ impl<R: Read + Seek> Container<R> {
         let offset = offset_of(self.base, block, bs)
             .and_then(|at| at.checked_add(skip))
             .ok_or(ReadError::OutOfRange { block })?;
-        crate::io::read_exact_into(&mut self.src, offset, buf)?;
-        Ok(())
+        crate::io::read_exact_into(&mut self.src, offset, buf).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                ReadError::SourceEnds { block }
+            } else {
+                ReadError::from(e)
+            }
+        })
     }
 
     /// The object at block `address`, verified and held against `expect`.
@@ -1267,18 +1412,21 @@ impl<R: Read + Seek> Container<R> {
     /// A block count whose bytes no 64-bit length counts is one no source holds, and a strict
     /// read refuses it. A lenient read opens the container, and a scan reports it as it reports
     /// any container recording more blocks than its source holds.
-    fn check_live(&self) -> Result<(), ReadError> {
+    fn check_live(&mut self) -> Result<(), ReadError> {
         let sb = &self.superblock;
-        if self.policy == ReadPolicy::Strict
-            && offset_of(0, sb.block_count, u64::from(sb.block_size)).is_none()
-        {
-            return Err(ReadError::BadGeometry {
-                field: "block count",
-                value: sb.block_count,
-                why: "more bytes than any source holds",
-            });
+        let (count, incompatible) = (sb.block_count, sb.incompatible_features);
+        if offset_of(0, count, u64::from(sb.block_size)).is_none() {
+            self.pass(
+                Severity::Structural,
+                None,
+                ReadError::BadGeometry {
+                    field: "block count",
+                    value: count,
+                    why: "more bytes than any source holds",
+                },
+            )?;
         }
-        let unknown = sb.incompatible_features & !SUPPORTED_CONTAINER_INCOMPAT;
+        let unknown = incompatible & !SUPPORTED_CONTAINER_INCOMPAT;
         if unknown != 0 {
             return Err(ReadError::UnsupportedFeatures {
                 scope: "container",
@@ -1286,7 +1434,7 @@ impl<R: Read + Seek> Container<R> {
                 names: container_incompat_names(unknown),
             });
         }
-        if sb.block_count == 0 {
+        if count == 0 {
             return Err(ReadError::BadGeometry {
                 field: "block count",
                 value: 0,
@@ -1296,40 +1444,44 @@ impl<R: Read + Seek> Container<R> {
         // The second format version is the one macOS 10.13 and later implement (reference
         // p. 38), and every container macOS 15, 26 and 27 wrote records it. A container
         // recording none is read as one by a lenient read, which a scan reports.
-        if sb.incompatible_features & container_incompat::VERSION2 == 0
-            && self.policy == ReadPolicy::Strict
-        {
-            return Err(ReadError::BadGeometry {
-                field: "the container's format version",
-                value: 0,
-                why: UNDEFINED,
-            });
+        if incompatible & container_incompat::VERSION2 == 0 {
+            self.pass(
+                Severity::Conformance,
+                None,
+                ReadError::BadGeometry {
+                    field: "the container's format version",
+                    value: 0,
+                    why: UNDEFINED,
+                },
+            )?;
         }
         Ok(())
     }
 
-    /// Step 5's first half: the container's object map, read whole under a strict policy
-    /// before any lookup through it is trusted.
+    /// Step 5's first half: the container's object map, read whole before any lookup through it
+    /// is trusted.
     fn read_object_map(&mut self) -> Result<(), ReadError> {
         let (map, tree) = self.object_map_at(self.superblock.object_map_oid, self.xid())?;
         self.object_map = map;
         self.check_map(&tree)
     }
 
-    /// Read the mapping tree `tree` whole under a strict policy, so that every lookup through
-    /// it answers what the tree holds.
+    /// Read the mapping tree `tree` whole, so that every lookup through it answers what the tree
+    /// holds.
     ///
     /// A lookup checks the nodes it enters and the node after its answer, and steers by keys
     /// it checks no further, and an object map holds older versions of an object beside the
     /// newest: a map whose keys disagree with its nodes can answer with an older version of a
     /// node, verified and real, as the one asked for. A walk of every node holds every key to
-    /// what it leads to. A lenient read reads through the map without it, and a scan walks it
-    /// whatever the policy.
+    /// what it leads to. A strict read refuses a map the walk refuses. A lenient one reads
+    /// through it, as far as each lookup gets, and keeps that it did; a node the source failed
+    /// to give is for the lookup that needs it.
     pub(crate) fn check_map(&mut self, tree: &TreeRoot) -> Result<(), ReadError> {
-        if self.policy == ReadPolicy::Strict {
-            btree::check_whole(self, tree)?;
+        match btree::check_whole(self, tree) {
+            Ok(()) => Ok(()),
+            Err(ReadError::Io { .. }) if self.policy == ReadPolicy::Lenient => Ok(()),
+            Err(fault) => self.pass(classify(&fault).1, None, fault),
         }
-        Ok(())
     }
 
     /// Step 5's second half: each volume's superblock, through the container's object map. One
@@ -1497,7 +1649,7 @@ pub(crate) const fn map_is_reverting(map: &ObjectMap) -> bool {
 #[derive(Clone, PartialEq, Eq, Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ReadError {
-    /// The source could not be read.
+    /// The source could not be read, for a reason other than ending.
     #[error("i/o error ({kind:?}): {message}")]
     #[non_exhaustive]
     Io {
@@ -1505,6 +1657,15 @@ pub enum ReadError {
         kind: std::io::ErrorKind,
         /// What it said.
         message: String,
+    },
+    /// The source ends before the container does: the blocks a read wanted, the first of them
+    /// `block`, are not all in it. The container counts on blocks the source does not hold, so
+    /// the image is short rather than the source failing.
+    #[error("the source ends before the blocks read from block {block} do")]
+    #[non_exhaustive]
+    SourceEnds {
+        /// The first block of the read.
+        block: u64,
     },
     /// Block zero holds no container superblock.
     #[error("no APFS container superblock at block zero")]
@@ -1749,20 +1910,24 @@ pub enum ReadError {
         /// The directory inode named twice.
         inode: u64,
     },
-    /// A directory lists one name twice. A lookup reaches one of the two entries and a listing
-    /// shows both, so the directory disagrees with itself about what the name is. A walk
-    /// yields the entry listed first; a strict read refuses the volume for the second, and a
-    /// lenient one passes it over.
+    /// A directory lists one name twice: two entries whose stored names the volume compares as
+    /// one, spelled alike, or apart in case where the volume folds it, or in normalization. The
+    /// directory disagrees with itself about what the name is. A strict read refuses the volume
+    /// for it. A lenient one takes the entry a lookup by the name finds, which is the first
+    /// under the name's own hash, and passes the other over.
     #[error(
-        "directory inode {directory} lists the name {} twice",
-        crate::escape::printable(.name)
+        "directory inode {directory} lists the name {} twice{}",
+        crate::escape::printable(.name),
+        as_the_other(.name, .other)
     )]
     #[non_exhaustive]
     RepeatedName {
         /// The directory listing the name.
         directory: u64,
-        /// The name listed twice.
+        /// The name as the entry passed over stores it.
         name: Vec<u8>,
+        /// The name as the entry a lookup finds stores it.
+        other: Vec<u8>,
     },
     /// A directory entry names a directory from a directory other than the one it records as
     /// its parent. An APFS directory has one name, in its parent, so the volume contradicts
@@ -1870,6 +2035,15 @@ pub enum ReadError {
         /// The path, as far as it was built.
         path: Vec<u8>,
     },
+}
+
+/// How a name listed twice is spelled the other time, where the spellings differ.
+fn as_the_other(name: &[u8], other: &[u8]) -> String {
+    if name == other {
+        String::new()
+    } else {
+        format!(", the other time as {}", crate::escape::printable(other))
+    }
 }
 
 io_error!(ReadError);

@@ -15,7 +15,9 @@
 //! four times to the nanosecond, device number, symbolic link target, every extended
 //! attribute's name, length and digest, compression type and size, a directory's names, and
 //! the digest of every byte of every file. The paths the walk reaches are the paths macOS
-//! listed. Every inode carries the internal flags the writer gives one of its kind: the flag
+//! listed. Each volume opened leniently reads whole and keeps no account of a deviation read
+//! past, which holds every place a lenient read keeps one to what macOS writes. Every inode
+//! carries the internal flags the writer gives one of its kind: the flag
 //! saying a resource fork is present or the one saying none is, and a compressed file's beside
 //! it. Each volume's snapshots are held to `diskutil apfs listSnapshots`, and each snapshot
 //! view scans clean as the volume does. The listing also records the compression attribute's
@@ -51,10 +53,11 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::Arc;
 
 use apfs_listing::{Faults, Hashing, compare, hex, json, text};
+use ferrosys::FsTree;
 use ferrosys::apfs::ondisk::{
     CHECKPOINT_AREA_IS_TREE, CheckpointMap, SpaceManager, kind as object_kind,
 };
-use ferrosys::apfs::{BlockSize, Container, PlanRequest, Reader, plan_layout};
+use ferrosys::apfs::{BlockSize, Container, PlanRequest, Reader, VolumeSelector, plan_layout};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -151,6 +154,8 @@ fn every_corpus_volume_reads_as_macos_listed_it() {
                 compare_snapshots(&mut reader, &listed, &label, &mut faults);
                 entries += compare(&mut reader, &json(&live), &label, &mut faults);
                 views += 1;
+                let slot = reader.volume().slot;
+                hold_nothing_passed(&dump, slot, &label, &mut faults);
 
                 for snapshot in volume["snapshots"].as_array().expect("a snapshot list") {
                     let at = text(&snapshot["name"]);
@@ -224,6 +229,8 @@ fn every_clone_stage_scans_clean_and_reads_as_macos_read_it() {
             for anomaly in reader.scan().anomalies() {
                 faults.add(&label, b"", "scan", &format!("{anomaly:?}"), &"nothing");
             }
+            let slot = reader.volume().slot;
+            hold_nothing_passed(&dump, slot, &label, &mut faults);
             for (file, want) in record["files"].as_object().expect("the files macOS read") {
                 let path = format!("/{file}");
                 let node = reader.lookup(path.as_bytes()).expect("the file");
@@ -274,6 +281,26 @@ fn every_clone_stage_scans_clean_and_reads_as_macos_read_it() {
     eprintln!("APFS clone stages: {stages} images");
     faults.assert_none();
     assert_eq!(stages, STAGES, "what the gate compared");
+}
+
+/// Read the volume in slot `slot` leniently: every name with its attributes and its target, and
+/// a compressed file's content, whose form a lenient read judges. Nothing macOS wrote is a
+/// deviation a read goes past, so the account the reader keeps is empty.
+fn hold_nothing_passed(dump: &Dump, slot: usize, label: &str, faults: &mut Faults) {
+    let common = ferrosys::OpenOptions::new().policy(ferrosys::ReadPolicy::Lenient);
+    let options = ferrosys::apfs::OpenOptions::new()
+        .common(common)
+        .volume(VolumeSelector::Slot(slot));
+    let mut reader = Reader::open_with(dump.clone(), &options).expect("the volume opens leniently");
+    ferrosys::survey(&mut reader, &ferrosys::Synthesis::default()).expect("the volume reads");
+    for entry in reader.walk().expect("the volume walks") {
+        if entry.node.is_compressed() {
+            reader.read_data(&entry.node).expect("read the file");
+        }
+    }
+    for finding in reader.passed_deviations().findings() {
+        faults.add(label, b"", "passed", &format!("{finding:?}"), &"nothing");
+    }
 }
 
 /// Open the volume a corpus row names, by its slot, and check it is the one named.

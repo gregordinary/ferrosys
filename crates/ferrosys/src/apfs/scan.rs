@@ -57,6 +57,9 @@
 //!   information exact, an extent of a stream that only inodes never cloned use lies in a run
 //!   recorded as written by the stream or by one of those inodes. A run's writer says who wrote
 //!   it and not who uses it, so it is held only there.
+//! - **An attribute's stream** is named by that attribute and by nothing else. A clone's attribute
+//!   has a stream of its own over the blocks its source's has.
+//! - **An inode's mode** names one of the seven file types.
 //!
 //! - **The container's record of the blocks it uses**: every block in use marked in use, every
 //!   block marked in use reached, and every count the space manager, its free queues and each
@@ -69,10 +72,11 @@
 //! disagree, an entry stored under a hash its name does not have, two entries that are one
 //! name, an entry whose type is not its inode's, a directory reached by no name, by two, or
 //! from outside its parent, an extended field met twice, and blocks more streams use than their
-//! count says, a count below zero, or an extent of a file never cloned in a run another record
-//! wrote — each a way for an extent to point at another file's blocks — are
-//! [`Severity::Integrity`] findings. Extents that leave a run of their stream uncovered, and any
-//! record a read of it refuses, are [`Severity::Structural`]. `fsck_apfs` passes a wrong link
+//! count says, a count below zero, an extent of a file never cloned in a run another record
+//! wrote, or an attribute's stream another attribute or a file names — each a way for an extent
+//! to point at another file's blocks — are [`Severity::Integrity`] findings. Extents that leave a
+//! run of their stream uncovered, a mode naming no file type, and any record a read of it
+//! refuses, are [`Severity::Structural`]. `fsck_apfs` passes a wrong link
 //! count, a mistyped entry, a run recorded as written by another record, and a checkpoint
 //! superblock whose volume list differs from block zero's, which is why this checks them.
 //!
@@ -377,22 +381,21 @@ const INTERPRETED: [u8; 7] = [
 ];
 
 /// The category, severity and block a failed read is reported under.
-fn classify(err: &ReadError) -> (Category, Severity, Option<u64>) {
+pub(super) fn classify(err: &ReadError) -> (Category, Severity, Option<u64>) {
     match err {
-        // A read the source failed for a reason other than ending says nothing about the
-        // container. A short read is the image's, and falls to the default below.
-        ReadError::Io { kind, .. } if *kind != std::io::ErrorKind::UnexpectedEof => {
-            (Category::Source, Severity::Structural, None)
-        }
+        // A read the source failed says nothing about the container. One the source ended
+        // under is the image's fault.
+        ReadError::Io { .. } => (Category::Source, Severity::Structural, None),
+        ReadError::SourceEnds { block } => (Category::Record, Severity::Structural, Some(*block)),
         ReadError::BadChecksum { block, .. } => (Category::Tree, Severity::Integrity, Some(*block)),
         ReadError::BadNode { block, .. }
         | ReadError::BadTree { block, .. }
         | ReadError::WrongObject { block, .. } => {
             (Category::Tree, Severity::Structural, Some(*block))
         }
-        ReadError::NoCheckpoint | ReadError::UnsupportedCheckpoint => {
-            (Category::Checkpoint, Severity::Structural, None)
-        }
+        ReadError::NoCheckpoint
+        | ReadError::UnsupportedCheckpoint
+        | ReadError::BadGeometry { .. } => (Category::Checkpoint, Severity::Structural, None),
         ReadError::BlockZeroDisagrees { .. } => {
             (Category::Checkpoint, Severity::Integrity, Some(0))
         }
