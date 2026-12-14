@@ -36,7 +36,7 @@ use crate::extent::{
 use crate::feature::{FeatureSet, LARGE_FILE_MIN_SIZE, Profile, resize_inode_size};
 use crate::geometry::{
     BlockRange, GeometryError, GroupLayout, GrowReservation, InodeCount, Layout, PlanRequest,
-    ReservedRatio, plan_layout,
+    ReservedRatio, plan_layout, plan_reserving,
 };
 use crate::hash::{HashSignedness, HashVersion};
 use crate::io::ByteSink;
@@ -982,6 +982,7 @@ pub(crate) fn plan_geometry(
     size_bytes: u64,
 ) -> Result<(Layout, Option<u32>), FormatError> {
     let layout = plan_layout(&options.plan_request(size_bytes))?;
+    let layout = with_room_for_itself(model, options, size_bytes, layout);
     if model.used_inode_count() > layout.total_inodes {
         return Err(FormatError::TooManyInodes {
             needed: model.used_inode_count(),
@@ -990,6 +991,61 @@ pub(crate) fn plan_geometry(
     }
     let journal_blocks = journal_size(&layout, options)?;
     Ok((layout, journal_blocks))
+}
+
+/// `layout`, with less headroom to grow into where a [`GrowReservation::Max`] took the room of
+/// the structures every filesystem holds once it is planned: its two directories, its journal,
+/// its orphan file, and the resize inode's own map.
+///
+/// The plan of a layout knows the blocks it fixes and not the ones a format allocates, and the
+/// largest reservation is whatever the first leave. So the least filesystem there is, one with
+/// nothing in it, is placed into what is left, and where it does not go the most headroom it
+/// does go beside is found. Where it goes beside none, the layout is as it was and the format
+/// says what it ran out of.
+fn with_room_for_itself(
+    model: &FsModel,
+    options: &FormatOptions,
+    size_bytes: u64,
+    layout: Layout,
+) -> Layout {
+    let reserved = u64::from(layout.reserved_gdt_blocks);
+    let journal = |layout: &Layout| journal_size(layout, options);
+    let room = layout.total_blocks.saturating_sub(layout.overhead_blocks());
+    // Far more than any of them but the journal takes, and the whole of the question for all but
+    // the filesystems whose inode tables are most of them.
+    let ample = journal(&layout).is_ok_and(|log| room > u64::from(log.unwrap_or(0)) + 4096);
+    if options.grow != GrowReservation::Max || reserved == 0 || ample {
+        return layout;
+    }
+    let empty = model.without_entries();
+    let holds = |layout: &Layout| {
+        journal(layout)
+            .and_then(|log| free_after_placing(layout, options, log, &empty))
+            .is_ok()
+    };
+    if holds(&layout) {
+        return layout;
+    }
+    let request = options.plan_request(size_bytes);
+    let (mut held, mut refused) = (None, reserved);
+    let mut least = 0;
+    while least < refused {
+        // None at all first, since it decides whether there is anything to find.
+        let most = if held.is_none() {
+            0
+        } else {
+            least + (refused - least) / 2
+        };
+        match plan_reserving(&request, most) {
+            Ok(planned) if holds(&planned) => {
+                held = Some(planned);
+                least = most + 1;
+            }
+            _ if held.is_none() => return layout,
+            _ => refused = most,
+        }
+    }
+    held.unwrap_or(layout)
 }
 
 /// Place the model into this geometry and report the blocks left free, writing nothing.
@@ -3398,6 +3454,40 @@ journal_blocks 1024
             !matches!(err, FormatError::BlockCountWithoutHugeFile { .. }),
             "the count one below the field's reach is a count it records: {err:?}"
         );
+    }
+
+    #[test]
+    fn the_default_reservation_leaves_an_empty_filesystem_the_room_it_takes() {
+        // Filesystems whose inode tables are nearly all of them, each with a few blocks to
+        // spare: what is left once the tables are placed is the directories' and the journal's
+        // before it is headroom. Each formats as it does with none reserved.
+        let mut squeezed = 0;
+        for (profile, block_size, size, ratio) in [
+            (Profile::Ext2, 4096, 96 * MIB, 4136),
+            (Profile::Ext2, 4096, 96 * MIB, 4140),
+            (Profile::Ext2, 1024, 96 * MIB, 1030),
+            (Profile::Ext3, 4096, 100 * MIB, 4400),
+            (Profile::Ext4, 4096, 96 * MIB, 4400),
+        ] {
+            let mut o = opts().profile(profile);
+            o.feature.block_size = block_size;
+            o.feature.inode_size = block_size as u16;
+            o.inodes = InodeCount::BytesPerInode(ratio.try_into().unwrap());
+            let what = format!("{profile:?}, {block_size}, {ratio}");
+            let built = |grow| {
+                let options = FormatOptions { grow, ..o };
+                format(TreeBuilder::new(), size, options).map(|image| image.layout().clone())
+            };
+            let bare = built(GrowReservation::None);
+            let most = built(GrowReservation::Max);
+            assert_eq!(bare.is_ok(), most.is_ok(), "{what}: {bare:?} {most:?}");
+            if let (Ok(bare), Ok(most)) = (bare, most) {
+                assert_eq!(bare.total_blocks, most.total_blocks, "{what}");
+                let share = most.total_blocks / 64;
+                squeezed += usize::from(u64::from(most.reserved_gdt_blocks) < share);
+            }
+        }
+        assert!(squeezed >= 2, "{squeezed} had less room than the share");
     }
 
     #[test]

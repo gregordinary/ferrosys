@@ -42,9 +42,9 @@ it is the share the image can spare: a 16 MiB image reserves 64 blocks and grows
 520 GiB.
 
 Growth headroom therefore never costs more than 1.6% of a filesystem. It takes only the room
-the filesystem's other structures leave, so a filesystem that formats without any formats
-with what there is. Asking for no target can never turn an image that would format into one
-that does not.
+the filesystem's own structures leave, so asking for no target never refuses a size that
+formats without any. What it does take is room a tree does not have. A tree that fills an
+image to within that share is one to build with `--grow none`.
 
 ## Superblock and descriptor backups
 

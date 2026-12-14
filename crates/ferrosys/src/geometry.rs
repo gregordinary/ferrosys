@@ -613,8 +613,11 @@ pub enum GrowReservation {
     /// an image is flashed to. Growth headroom therefore never costs more than 1.6% of a
     /// filesystem, comfortably under the 5% [`ReservedRatio`] holds back by default.
     ///
-    /// It never fails, and it never turns a filesystem that would format into one that
-    /// does not. On a filesystem already at the ceiling, and on one whose blocks the resize
+    /// It takes only the room the filesystem's own structures leave, so it never fails, and
+    /// never refuses a filesystem that formats with no reservation and nothing in it. What it
+    /// does take is room a tree does not have: one that fills a filesystem to within this
+    /// share of its size is one to ask [`None`](Self::None) for. On a filesystem already at
+    /// the ceiling, and on one whose blocks the resize
     /// inode's 32-bit map cannot address, it reserves nothing; such a filesystem is grown
     /// offline by `resize2fs` instead. The feature set is still written as it was named, so
     /// `resize_inode` stays set over an inode that maps nothing — the state a filesystem is
@@ -853,7 +856,7 @@ pub fn plan_layout(request: &PlanRequest) -> Result<Layout, GeometryError> {
 }
 
 /// [`plan_layout`], with a [`GrowReservation::Max`] held to at most `most` blocks.
-fn plan_reserving(request: &PlanRequest, most: u64) -> Result<Layout, GeometryError> {
+pub(crate) fn plan_reserving(request: &PlanRequest, most: u64) -> Result<Layout, GeometryError> {
     let &PlanRequest {
         size_bytes,
         feature,
