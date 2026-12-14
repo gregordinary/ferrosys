@@ -120,6 +120,24 @@ impl ExtentNode {
         self.len() == 0
     }
 
+    /// Whether the node is at the depth its place gives it: one less than the node above it,
+    /// which `level` is, and no more than [`MAX_EXTENT_DEPTH`] for a root, which has none.
+    ///
+    /// Documented: a node records its distance from the leaves, so a tree's every path is as
+    /// long as its root says. The pinned `e2fsck` refuses a node at any other depth (observed).
+    /// It is what ends a walk as well, since each step down is one nearer to zero.
+    pub(crate) fn is_at(&self, level: Option<u16>) -> bool {
+        match level {
+            Some(level) => self.depth() == level,
+            None => self.depth() <= MAX_EXTENT_DEPTH,
+        }
+    }
+
+    /// The depth a node this one names is at, as [`is_at`](Self::is_at) takes it.
+    pub(crate) fn below(&self) -> Option<u16> {
+        Some(self.depth().saturating_sub(1))
+    }
+
     /// Whether the node's entries lie in ascending order inside `range`, the logical blocks
     /// its parent's index entry gives it: from that entry's first block up to the next
     /// entry's, or to the parent's own end for the last.

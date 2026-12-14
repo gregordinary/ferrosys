@@ -45,7 +45,7 @@ use std::rc::Rc;
 
 use crate::acl::Acl;
 use crate::csum::{Checksummer, Crc32c};
-use crate::extent::{ExtentNode, MAX_EXTENT_DEPTH, node_capacity, parse_node, tail_offset};
+use crate::extent::{ExtentNode, node_capacity, parse_node, tail_offset};
 use crate::feature::{Compat, FeatureSet, Incompat, LARGE_FILE_MIN_SIZE, Profile, RoCompat};
 use crate::fidelity::Synthesis;
 use crate::finding::{Family, Finding, Findings, PassedDeviations, Severity};
@@ -4091,21 +4091,23 @@ impl<R: Read + Seek> Reader<R> {
         // Every node in one inode's tree shares a seed.
         let seed = recipe::inode_seed(csum, ino, inode.generation);
         let mut visited = HashSet::new();
-        self.verify_extent_subtree(&inode.block, 0, seed, csum, &mut visited)
+        self.verify_extent_subtree(&inode.block, None, seed, csum, &mut visited)
     }
 
     fn verify_extent_subtree(
         &mut self,
         node: &[u8],
-        depth: u16,
+        level: Option<u16>,
         seed: u32,
         csum: &Crc32c,
         visited: &mut HashSet<u64>,
     ) -> Result<(), ReadError> {
-        if depth > MAX_EXTENT_DEPTH {
+        let parsed = parse_node(node)?;
+        if !parsed.is_at(level) {
             return Err(ReadError::BadExtentTree);
         }
-        let ExtentNode::Index { entries, .. } = parse_node(node)? else {
+        let below = parsed.below();
+        let ExtentNode::Index { entries, .. } = parsed else {
             return Ok(());
         };
         for idx in entries {
@@ -4122,7 +4124,7 @@ impl<R: Read + Seek> Reader<R> {
             );
             let computed = csum.crc32c(seed, &child[..tail]);
             check_checksum("extent node", idx.leaf, stored, computed)?;
-            self.verify_extent_subtree(&child, depth + 1, seed, csum, visited)?;
+            self.verify_extent_subtree(&child, below, seed, csum, visited)?;
         }
         Ok(())
     }
@@ -5511,7 +5513,7 @@ impl<R: Read + Seek> Reader<R> {
         self.scan_extent_node(
             &ctx,
             &inode.block,
-            0,
+            None,
             &(0..u64::MAX),
             mapped,
             &mut own,
@@ -5918,8 +5920,8 @@ impl<R: Read + Seek> Reader<R> {
         }
     }
 
-    /// Report the faults of the extent node `node` at `depth` of inode `ctx.ino`'s tree, and
-    /// of every node below it.
+    /// Report the faults of the extent node `node` of inode `ctx.ino`'s tree, and of every node
+    /// below it. `level` is the depth the node above puts it at, and [`None`] for the root.
     ///
     /// Each node is held to the logical `range` its parent's entry gives it, as a read holds
     /// it (see [`walk_extent_node`](Self::walk_extent_node)). `own` is the nodes of this
@@ -5931,17 +5933,13 @@ impl<R: Read + Seek> Reader<R> {
         &mut self,
         ctx: &ExtentScanCtx,
         node: &[u8],
-        depth: u16,
+        level: Option<u16>,
         range: &std::ops::Range<u64>,
         mapped: &mut MappedBlocks<'_>,
         own: &mut HashSet<u64>,
         visited: &mut HashSet<u64>,
         out: &mut Findings<Anomaly>,
     ) {
-        if depth > MAX_EXTENT_DEPTH {
-            out.push(anomaly_at_inode(&ReadError::BadExtentTree, ctx.ino));
-            return;
-        }
         let parsed = match parse_node(node) {
             Ok(n) => n,
             Err(e) => {
@@ -5949,7 +5947,7 @@ impl<R: Read + Seek> Reader<R> {
                 return;
             }
         };
-        if !parsed.holds_range(range) {
+        if !parsed.is_at(level) || !parsed.holds_range(range) {
             out.push(anomaly_at_inode(&ReadError::BadExtentTree, ctx.ino));
             return;
         }
@@ -5957,7 +5955,7 @@ impl<R: Read + Seek> Reader<R> {
         // pinned `e2fsck` takes the room the node has and as little as two entries fewer in an
         // inode, or one in a block (observed).
         let room = get_u16(node, 4);
-        let least = node_capacity(node.len()) - if depth == 0 { 2 } else { 1 };
+        let least = node_capacity(node.len()) - if level.is_none() { 2 } else { 1 };
         if usize::from(room) < least {
             let fault = ReadError::Parse(ParseError::InvalidField {
                 structure: "ExtentHeader",
@@ -5966,6 +5964,7 @@ impl<R: Read + Seek> Reader<R> {
             });
             out.push(anomaly_at_inode(&fault, ctx.ino));
         }
+        let below = parsed.below();
         match parsed {
             ExtentNode::Leaves(leaves) => {
                 let first_data_block = u64::from(self.sb.first_data_block);
@@ -6035,16 +6034,7 @@ impl<R: Read + Seek> Reader<R> {
                             ));
                         }
                     }
-                    self.scan_extent_node(
-                        ctx,
-                        &child,
-                        depth + 1,
-                        &(lo..hi),
-                        mapped,
-                        own,
-                        visited,
-                        out,
-                    );
+                    self.scan_extent_node(ctx, &child, below, &(lo..hi), mapped, own, visited, out);
                 }
             }
         }
@@ -6161,7 +6151,7 @@ impl<R: Read + Seek> Reader<R> {
     ///
     /// # Errors
     ///
-    /// [`ReadError::BadExtentTree`] if the tree exceeds [`MAX_EXTENT_DEPTH`];
+    /// [`ReadError::BadExtentTree`] if the tree is deeper than the format has;
     /// [`ReadError`] variants if a node cannot be read.
     #[cfg(test)]
     fn extent_leaves(
@@ -6184,7 +6174,7 @@ impl<R: Read + Seek> Reader<R> {
     ///
     /// # Errors
     ///
-    /// [`ReadError::BadExtentTree`] if the tree exceeds [`MAX_EXTENT_DEPTH`];
+    /// [`ReadError::BadExtentTree`] if the tree is deeper than the format has;
     /// [`ReadError`] variants if a node cannot be read.
     fn extent_leaves_in(
         &mut self,
@@ -6198,7 +6188,7 @@ impl<R: Read + Seek> Reader<R> {
         let mut visited = HashSet::new();
         self.walk_extent_node(
             &inode.block,
-            0,
+            None,
             &(0..u64::MAX),
             &window,
             &mut visited,
@@ -6210,7 +6200,8 @@ impl<R: Read + Seek> Reader<R> {
     }
 
     /// Collect the leaves of the node `node` meeting `window`, the node holding the logical
-    /// blocks `range` its parent's entry gives it.
+    /// blocks `range` its parent's entry gives it, and the depth `level` the node above puts it
+    /// at, which is [`None`] for the root.
     ///
     /// Every node descended into is held to its range by
     /// [`ExtentNode::holds_range`], and a node outside it is [`ReadError::BadExtentTree`].
@@ -6221,19 +6212,17 @@ impl<R: Read + Seek> Reader<R> {
     fn walk_extent_node(
         &mut self,
         node: &[u8],
-        depth: u16,
+        level: Option<u16>,
         range: &std::ops::Range<u64>,
         window: &std::ops::Range<u64>,
         visited: &mut HashSet<u64>,
         out: &mut Vec<crate::ondisk::ExtentLeaf>,
     ) -> Result<(), ReadError> {
-        if depth > MAX_EXTENT_DEPTH {
-            return Err(ReadError::BadExtentTree);
-        }
         let parsed = parse_node(node)?;
-        if !parsed.holds_range(range) {
+        if !parsed.is_at(level) || !parsed.holds_range(range) {
             return Err(ReadError::BadExtentTree);
         }
+        let below = parsed.below();
         match parsed {
             ExtentNode::Leaves(leaves) => {
                 // Validate each leaf against the block count before it reaches a reader
@@ -6281,7 +6270,7 @@ impl<R: Read + Seek> Reader<R> {
                         continue;
                     }
                     let child = self.block(idx.leaf)?;
-                    self.walk_extent_node(&child, depth + 1, &(lo..hi), window, visited, out)?;
+                    self.walk_extent_node(&child, below, &(lo..hi), window, visited, out)?;
                 }
             }
         }
@@ -6561,7 +6550,7 @@ impl<R: Read + Seek> Reader<R> {
             let mut leaves = Vec::new();
             let read = self.walk_extent_node(
                 &inode.block,
-                0,
+                None,
                 &(0..u64::MAX),
                 &(from..u64::MAX),
                 &mut nodes,
@@ -10283,6 +10272,54 @@ mod tests {
         crate::bytes::put_u32(&mut bytes, at + 0x04, size as u32);
         crate::bytes::put_u32(&mut bytes, at + 0x6C, (size >> 32) as u32);
         (bytes, ino)
+    }
+
+    #[test]
+    fn a_node_is_at_the_depth_the_node_above_puts_it_at() {
+        // A root records how far the leaves are below it. One recording more than its tree
+        // has leads to leaves where it says index nodes are: every block is still mapped once,
+        // and the tree is not the one the root describes. The pinned `e2fsck` refuses each.
+        use crate::extent::MAX_EXTENT_DEPTH;
+        use crate::ondisk::{ExtentIdx, ExtentLeaf};
+        let (bytes, ino) = with_extent_tree(
+            |free| {
+                vec![ExtentIdx {
+                    block: 0,
+                    leaf: free,
+                }]
+            },
+            |free, data| {
+                let leaf = ExtentLeaf {
+                    block: 0,
+                    len: 1,
+                    start: data,
+                    initialized: true,
+                };
+                vec![(free, ExtentNode::Leaves(vec![leaf]))]
+            },
+            4096,
+        );
+        let mut r = Reader::open(std::io::Cursor::new(&bytes)).unwrap();
+        let inode = r.inode(ino).unwrap();
+        assert!(r.read_data(&inode).is_ok(), "the root says one, and is one");
+        // The depth is the header's fourth field, six bytes into the inode's own node.
+        let depth = inode_offset(&bytes, ino) + 0x28 + 6;
+        assert_eq!(bytes[depth..depth + 2], [1, 0]);
+        for recorded in [2u16, MAX_EXTENT_DEPTH, MAX_EXTENT_DEPTH + 1, 254, u16::MAX] {
+            let mut bytes = bytes.clone();
+            bytes[depth..depth + 2].copy_from_slice(&recorded.to_le_bytes());
+            let mut r = Reader::open(std::io::Cursor::new(&bytes)).unwrap();
+            let inode = r.inode(ino).unwrap();
+            assert_eq!(
+                r.read_data(&inode),
+                Err(ReadError::BadExtentTree),
+                "{recorded}"
+            );
+            assert!(
+                scan_says(&bytes, &ReadError::BadExtentTree.to_string()),
+                "{recorded}"
+            );
+        }
     }
 
     #[test]
