@@ -1628,8 +1628,8 @@ pub enum ReadError {
     #[error("journal structure is malformed")]
     BadJournal,
     /// The filesystem needs recovery and its journal uses something this reader does not
-    /// replay: an external journal, a commit or checksum scheme no pinned tool writes, or a
-    /// journal feature it does not know.
+    /// replay: an external journal, the first version of the journal superblock or of the commit
+    /// checksum, or a journal feature it does not know.
     #[error("the journal needs recovery and uses {feature}, which this reader does not replay")]
     #[non_exhaustive]
     JournalUnsupported {
@@ -2788,9 +2788,15 @@ impl<R: Read + Seek> Reader<R> {
             Ok(record) => record,
             Err(e) => return Some(e),
         };
-        let superblock = match crate::journal::JournalSuperblock::read_from(&record) {
-            Ok(superblock) => superblock,
-            Err(e) => return Some(e.into()),
+        // A record of the format's first version says where its log starts as one of the second
+        // does, and has nothing else this asks.
+        let start = if crate::journal::is_version_1(&record) {
+            crate::bytes::get_u32_be(&record, crate::journal::offset::START)
+        } else {
+            match crate::journal::JournalSuperblock::read_from(&record) {
+                Ok(superblock) => superblock.start,
+                Err(e) => return Some(e.into()),
+            }
         };
         let journal_blocks = match self.inode(self.sb.journal_inum) {
             Ok(inode) => self.journal_block_bound(&inode),
@@ -2801,9 +2807,7 @@ impl<R: Read + Seek> Reader<R> {
         {
             return Some(fault);
         }
-        (superblock.start != 0).then_some(ReadError::JournalHoldsTransactions {
-            start: superblock.start,
-        })
+        (start != 0).then_some(ReadError::JournalHoldsTransactions { start })
     }
 
     /// The most blocks the journal file `inode` can hold a log in: its length, held to the

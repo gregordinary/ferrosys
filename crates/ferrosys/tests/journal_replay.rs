@@ -846,3 +846,51 @@ fn a_damaged_journal_superblock_on_a_clean_filesystem_is_reported() {
         assert_eq!(named[0].severity, severity, "{what}");
     }
 }
+
+#[test]
+fn a_version_1_journal_superblock_at_rest_is_read_and_left_where_it_is() {
+    // The record an early ext3 wrote: block type 3, and nothing from the feature words on, its
+    // UUID among them. The pinned `e2fsck` takes a clean filesystem holding one, so the scan
+    // does, and a filesystem given a new UUID keeps the record it has.
+    if !available("e2fsck") {
+        return;
+    }
+    let mut options = FormatOptions::new([0x42; 16], Timestamp::from_secs(1_700_000_000), [1; 16]);
+    options.feature = ferrosys::ext::FeatureSet::EXT3;
+    let mut image = format(ferrosys::ext::TreeBuilder::new(), 32 * MIB, options)
+        .expect("format an ext3")
+        .into_bytes();
+    let be = |word: u32| word.to_be_bytes();
+    let record = image
+        .chunks_exact(4 * KIB)
+        .position(|block| block[..8] == [be(MAGIC), be(4)].concat()[..])
+        .expect("the journal's superblock")
+        * 4
+        * KIB;
+    image[record + 4..record + 8].copy_from_slice(&be(3));
+    image[record + 0x24..record + KIB].fill(0);
+
+    let file = tempfile::NamedTempFile::new().expect("temp");
+    std::fs::write(file.path(), &image).expect("write the image");
+    util::e2fsck_clean(file.path()).expect("e2fsck takes the record");
+    let scan = |image: &[u8]| Reader::open(Cursor::new(image)).expect("open").scan();
+    assert!(scan(&image).is_clean(), "{:?}", scan(&image).anomalies());
+
+    let kept = image[record..record + KIB].to_vec();
+    let mut change = ferrosys::ext::IdentityChange::new();
+    change.uuid = Some([0x5a; 16]);
+    let report = ferrosys::ext::rewrite_identity(&mut Cursor::new(&mut image), &change)
+        .expect("a new UUID");
+    assert!(!report.journal_superblock, "the record holds no UUID");
+    assert_eq!(image[record..record + KIB], kept[..]);
+    assert!(scan(&image).is_clean(), "{:?}", scan(&image).anomalies());
+    std::fs::write(file.path(), &image).expect("write the image");
+    util::e2fsck_clean(file.path()).expect("e2fsck takes the rewritten filesystem");
+
+    // A log start in it is a log that holds transactions, as in a record of the second version.
+    image[record + 0x1c..record + 0x20].copy_from_slice(&be(1));
+    assert!(matches!(
+        Reader::open(Cursor::new(&image)).map(drop),
+        Err(ReadError::JournalHoldsTransactions { start: 1, .. })
+    ));
+}

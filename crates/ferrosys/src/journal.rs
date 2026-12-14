@@ -292,6 +292,16 @@ pub struct JournalSuperblock {
     pub uuid: [u8; 16],
 }
 
+/// Whether the journal superblock in `bytes` is the format's first version, which an ext3
+/// filesystem of an early kernel carries. It is the second's without the fields from the
+/// feature words on, the journal's UUID among them, and the pinned `e2fsck` takes a journal at
+/// rest under one (observed).
+pub(crate) fn is_version_1(bytes: &[u8]) -> bool {
+    bytes.len() >= SUPERBLOCK_SIZE
+        && get_u32_be(bytes, 0) == JBD2_MAGIC
+        && get_u32_be(bytes, 4) == JBD2_SUPERBLOCK_V1
+}
+
 impl JournalSuperblock {
     /// Parse a jbd2 journal superblock from the front of `buf`.
     ///

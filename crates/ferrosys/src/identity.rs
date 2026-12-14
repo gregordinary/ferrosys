@@ -492,12 +492,17 @@ fn plan_rewrite<F: Read + Write + Seek>(
                 return Err(past_end);
             };
             let mut bytes = read_exact_at(image, base + offset, journal::SUPERBLOCK_SIZE)?;
-            // Where the journal's map leads is not what is there: a damaged map leads to a
-            // block of something else, inside the filesystem and as readable as any other.
-            journal::JournalSuperblock::read_from(&bytes).map_err(ReadError::from)?;
-            patch_journal(&mut bytes, uuid)?;
-            writes.push((offset, bytes));
-            true
+            // A record of the format's first version holds no UUID to move.
+            if journal::is_version_1(&bytes) {
+                false
+            } else {
+                // Where the journal's map leads is not what is there: a damaged map leads to a
+                // block of something else, inside the filesystem and as readable as any other.
+                journal::JournalSuperblock::read_from(&bytes).map_err(ReadError::from)?;
+                patch_journal(&mut bytes, uuid)?;
+                writes.push((offset, bytes));
+                true
+            }
         }
         _ => false,
     };

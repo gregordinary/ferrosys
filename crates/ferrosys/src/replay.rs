@@ -345,13 +345,16 @@ pub(crate) fn superblock_fault(
     block_size: usize,
     journal_blocks: u64,
 ) -> Option<ReadError> {
-    if superblock.len() < journal::SUPERBLOCK_SIZE
-        || get_u32_be(superblock, 0) != JBD2_MAGIC
-        || get_u32_be(superblock, 4) != JBD2_SUPERBLOCK_V2
-    {
+    if superblock.len() < journal::SUPERBLOCK_SIZE || get_u32_be(superblock, 0) != JBD2_MAGIC {
         return None;
     }
-    let incompat = get_u32_be(superblock, offset::FEATURE_INCOMPAT);
+    // The first version of the record ends before the feature words, and shares every field the
+    // geometry is read from.
+    let incompat = match get_u32_be(superblock, 4) {
+        JBD2_SUPERBLOCK_V2 => get_u32_be(superblock, offset::FEATURE_INCOMPAT),
+        JBD2_SUPERBLOCK_V1 => 0,
+        _ => return None,
+    };
     let checksummed = (incompat & INCOMPAT_CSUM_V2 != 0) != (incompat & INCOMPAT_CSUM_V3 != 0);
     if checksummed
         && superblock[offset::CHECKSUM_TYPE] == CRC32C_CHKSUM
@@ -380,23 +383,20 @@ fn scan(
     log: &mut impl Log,
 ) -> Result<Vec<Transaction>, ReadError> {
     // A sound log is shorter than the journal: it would otherwise have overwritten its own
-    // start. Counting the blocks visited is what ends a walk around a log whose every block
-    // claims the sequence it is expected to.
+    // start. So a walk past that many blocks is in records that never commit, whether a log
+    // whose every block claims the sequence it is expected to or a torn descriptor naming more
+    // copies than were written, and it ends there as it does at a block of another sequence.
     let span = layout.max_len - layout.first;
     let mut visited = 0u32;
-    let mut visit = |at: u32| -> Result<(), ReadError> {
-        visited += 1;
-        if visited > span {
-            return Err(malformed(at, "a log longer than its journal"));
-        }
-        Ok(())
-    };
 
     let mut committed = Vec::new();
     let mut current = Transaction::numbered(sequence);
     let mut at = start;
-    loop {
-        visit(at)?;
+    'log: loop {
+        visited += 1;
+        if visited > span {
+            break;
+        }
         let block = log.read(at)?;
         if block.len() != block_size
             || get_u32_be(&block, 0) != JBD2_MAGIC
@@ -417,7 +417,10 @@ fn scan(
                 }
                 for (home, escaped, stored) in named {
                     at = layout.next(at);
-                    visit(at)?;
+                    visited += 1;
+                    if visited > span {
+                        break 'log;
+                    }
                     current.tags.push(Tag {
                         home,
                         at,
@@ -914,9 +917,10 @@ mod tests {
     }
 
     #[test]
-    fn a_log_that_never_ends_is_refused_rather_than_followed() {
+    fn a_log_that_never_ends_is_followed_for_its_journals_length_and_commits_nothing() {
         // Every block of the log is a revoke block of the expected sequence, so the walk meets
-        // no end of its own, and the journal's span is what stops it.
+        // no end of its own, and the journal's span is what stops it: in a transaction that
+        // never commits, which leaves nothing to replay.
         let mut j = journal(16);
         for at in 1..16 {
             let mut b = vec![0u8; BS];
@@ -924,13 +928,35 @@ mod tests {
             put_u32_be(&mut b, REVOKE_COUNT, REVOKE_RECORDS as u32);
             j.0[at] = b;
         }
-        assert!(matches!(
-            plan_of(&mut j),
-            Err(ReadError::JournalMalformed {
-                detail: "a log longer than its journal",
-                ..
-            })
-        ));
+        let replay = plan_of(&mut j).expect("a log of nothing committed");
+        assert_eq!((replay.transactions, replay.copies.len()), (0, 0));
+    }
+
+    #[test]
+    fn a_torn_descriptor_naming_more_than_the_journal_holds_drops_its_transaction_alone() {
+        // Three committed transactions fill all but six blocks of the journal, and the fourth
+        // was being written when the log was cut: its descriptor has lost the flag that ends
+        // its tags, so it names as many copies as its block has room for, which is more than
+        // the journal has left. The three are recovered, as they are behind a shorter log.
+        let mut j = journal(64);
+        let mut at = 1;
+        for sequence in 7..10 {
+            let homes: Vec<u32> = (0..17).map(|k| 500 + sequence * 20 + k).collect();
+            at = transaction(&mut j, at, sequence, &homes);
+        }
+        let torn = at;
+        transaction(&mut j, torn, 10, &[900]);
+        let word = HEADER + 4;
+        let flags = get_u32_be(&j.0[torn], word);
+        assert_ne!(flags & TAG_LAST, 0, "the fixture's one tag is its last");
+        put_u32_be(&mut j.0[torn], word, (flags & !TAG_LAST) | TAG_SAME_UUID);
+        let described = layout(&j.0[0], BS, 64).expect("the journal's layout");
+        let named = tags(&described, &j.0[torn], 0).0.len();
+        assert!(named > 64 - torn, "{named} tags from block {torn}");
+        j.0[torn + 2].fill(0);
+
+        let replay = plan_of(&mut j).expect("the committed transactions");
+        assert_eq!((replay.transactions, replay.copies.len()), (3, 51));
     }
 
     #[test]
