@@ -32,13 +32,13 @@
 //!
 //! This module does I/O, through the volume it owns.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{Read, Seek, Write};
 use std::rc::Rc;
 
 use crate::compress::Algorithm;
 use crate::fidelity::Synthesis;
-use crate::finding::{Family, Severity};
+use crate::finding::{Family, PassedDeviations, Severity};
 use crate::policy::MAX_PATH;
 use crate::source::Metadata;
 use crate::time::Timestamp;
@@ -52,7 +52,8 @@ use super::ondisk::{
     RootItem, RootRef, for_each_packed, name_hash, objectid,
 };
 use super::scan::{
-    Category, Scan, ScanReport, has_live_log, mirror_anomaly, tree_name, walk_anomaly,
+    Anomaly, Category, Scan, ScanReport, has_live_log, mirror_anomaly, owner_anomaly, tree_name,
+    walk_anomaly,
 };
 use super::volume::{ReadError, TreeRoot, Volume};
 
@@ -123,16 +124,6 @@ impl Node {
     }
 }
 
-/// How a live log tree is graded: the one grade a strict read refuses at and a lenient read
-/// reports at.
-///
-/// Above cosmetic, which is where every other family here puts the record of an unclean
-/// unmount, and for the one reason that sets this family apart: the log tree holds writes,
-/// and this reader hands back the filesystem without them. The trees it reads are sound and
-/// a driver produced the state, so it is a deviation from what a read can answer for and no
-/// damage.
-const LIVE_LOG_SEVERITY: Severity = Severity::Conformance;
-
 /// The `S_IFMT` value of a directory.
 const MODE_DIR: u32 = 0o040_000;
 /// The `S_IFMT` value of a regular file.
@@ -186,11 +177,13 @@ pub struct Subvolume {
     pub parent_uuid: [u8; 16],
     /// When it was created.
     pub otime: Timestamp,
-    /// The subvolume it appears in, or [`None`] for the top-level tree.
+    /// The subvolume it appears in, or [`None`] for the top-level tree, and for a subvolume
+    /// whose own record of where it is linked leads to no entry naming it, which only a lenient
+    /// read hands out.
     pub parent: Option<u64>,
     /// The inode of the directory it appears in, within its parent's tree.
     pub parent_dir: u64,
-    /// The name it appears under there, empty for the top-level tree.
+    /// The name it appears under there, empty where it has no [`parent`](Self::parent).
     pub name: Vec<u8>,
 }
 
@@ -227,12 +220,34 @@ pub struct Reader<R> {
     default_subvolume: u64,
     /// The subvolumes the root tree records as being deleted: no subvolume of the filesystem,
     /// and a tree that may be partly freed.
-    being_deleted: std::collections::BTreeSet<u64>,
+    being_deleted: BTreeSet<u64>,
     /// The subvolumes whose root item records no identifier of their own, being of the
     /// format's first form or last written by something that knew only that form.
-    unidentified: std::collections::BTreeSet<u64>,
+    unidentified: BTreeSet<u64>,
+    /// What is wrong with where each subvolume is linked and with the directory it begins at,
+    /// as a lenient open met it. A strict open refuses the first.
+    subvolume_faults: Vec<Anomaly>,
+    /// The subvolumes no entry is linked to by the records of the link, which a lenient read
+    /// enters at any entry naming one.
+    adrift: BTreeSet<u64>,
+    /// The subvolumes whose tree holds no root directory, which a lenient read reads as empty.
+    rootless: BTreeSet<u64>,
     /// The sectors a lenient read handed out unvouched for, by logical address.
     unverified: BTreeMap<u64, UnverifiedData>,
+    /// The files whose data a lenient read has said something of among the deviations it
+    /// passed, each with what it said, so a file is named once for each thing that is wrong.
+    data_said: BTreeSet<(u64, u64, DataFault)>,
+}
+
+/// What a lenient read goes on past in a file's data, each of which it says once of a file.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum DataFault {
+    /// Bytes that do not match the checksum recorded for them, in every copy of them.
+    Mismatch,
+    /// Bytes no checksum is recorded for.
+    Unrecorded,
+    /// Bytes whose first copy was passed over for a later one.
+    ReadThrough,
 }
 
 /// One sector of a file's bytes that a lenient read handed out although the checksum tree
@@ -240,7 +255,8 @@ pub struct Reader<R> {
 ///
 /// A strict read stops at such a sector. A lenient one hands the bytes out as they are on the
 /// volume, which may be all that is left of the file, and keeps this record of each so a caller
-/// can say which bytes it has no assurance of: [`Reader::unverified_data`].
+/// can say which bytes it has no assurance of: [`Reader::unverified_data`]. The file itself is
+/// among the deviations the reader passed, named once at the first such sector.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[non_exhaustive]
 pub struct UnverifiedData {
@@ -300,21 +316,30 @@ impl<R: Read + Seek> Reader<R> {
     /// the log holds the filesystem's last writes, this reader reads the trees committed
     /// before them, and a strict read answers only for a filesystem it read whole.
     ///
+    /// Each subvolume is held to being where the filesystem says it is. The record it keeps of
+    /// the entry it is linked by leads to an entry naming it, the record its parent keeps says
+    /// the same, and its tree holds the directory a path into it continues at. Where the first
+    /// does not hold, no path reaches what the subvolume holds, so a read that went on would
+    /// hand back the filesystem without it and say nothing: a strict open refuses, and a
+    /// lenient one keeps the fault, enters the subvolume at any entry naming it, and reads one
+    /// with no root directory as empty.
+    ///
     /// # Errors
     ///
-    /// Whatever [`Volume::open_with`] refuses, [`ReadError::LiveLogTree`] under
-    /// [`ReadPolicy::Strict`] where the superblock names a log tree, and
-    /// [`ReadError::MissingTree`] where the root tree holds no record of the top-level
-    /// filesystem tree.
+    /// Whatever [`Volume::open_with`] refuses, and [`ReadError::MissingTree`] where the root
+    /// tree holds no record of the top-level filesystem tree. Under [`ReadPolicy::Strict`],
+    /// [`ReadError::LiveLogTree`] where the superblock names a log tree, and
+    /// [`ReadError::BadSubvolume`] and [`ReadError::SubvolumeLinks`] where a subvolume is
+    /// not where the filesystem says it is.
     pub fn open_with(src: R, options: &OpenOptions) -> Result<Self, ReadError> {
         let mut volume = Volume::open_with(src, *options)?;
-        if has_live_log(&volume) && options.policy.is_fatal(LIVE_LOG_SEVERITY) {
-            return Err(ReadError::LiveLogTree {
-                log_root: volume.superblock().log_root,
-            });
+        if has_live_log(&volume) {
+            let log_root = volume.superblock().log_root;
+            volume.pass(ReadError::LiveLogTree { log_root })?;
         }
         let Gathered {
             subvolumes,
+            links,
             being_deleted,
             unidentified,
         } = read_subvolumes(&mut volume)?;
@@ -326,15 +351,121 @@ impl<R: Read + Seek> Reader<R> {
                 objectid: objectid::FS_TREE,
             })?;
         let default_subvolume = read_default_subvolume(&mut volume)?.unwrap_or(objectid::FS_TREE);
-        Ok(Self {
+        let mut reader = Self {
             volume,
             subvolumes,
             top,
             default_subvolume,
             being_deleted,
             unidentified,
+            subvolume_faults: Vec::new(),
+            adrift: BTreeSet::new(),
+            rootless: BTreeSet::new(),
             unverified: BTreeMap::new(),
-        })
+            data_said: BTreeSet::new(),
+        };
+        reader.settle_subvolumes(&links)?;
+        Ok(reader)
+    }
+
+    /// Hold every subvolume to being where `links` says it is, as
+    /// [`open_with`](Self::open_with) says, and record each as linked by the entry that names
+    /// it.
+    ///
+    /// A subvolume may keep more than one record of the kind, and the pinned checker accepts
+    /// one that leads nowhere beside one that holds (observed), so the record taken is the one
+    /// that leads to an entry naming the subvolume.
+    fn settle_subvolumes(&mut self, links: &BTreeMap<u64, Links>) -> Result<(), ReadError> {
+        for at in 0..self.subvolumes.len() {
+            let (id, root_dir) = (self.subvolumes[at].id, self.subvolumes[at].root_dir);
+            // The root directory first, which every subvolume has and the top-level one is.
+            let fault = match self.inode(id, root_dir) {
+                Ok(node) if node.is_dir() => None,
+                Ok(_) => Some("its tree records its root directory as another kind of file"),
+                Err(ReadError::MissingInode { .. }) => Some("its tree holds no root directory"),
+                // A block that does not read is the fault of the read that reaches it, and a
+                // read of this subvolume reaches this one.
+                Err(_) => None,
+            };
+            if let Some(fault) = fault {
+                self.rootless.insert(id);
+                self.keep_fault(ReadError::BadSubvolume { tree: id, fault })?;
+            }
+            if id == objectid::FS_TREE {
+                continue;
+            }
+            let none = Links::default();
+            let links = links.get(&id).unwrap_or(&none);
+            let mut held = None;
+            let mut unread = false;
+            for link in &links.own {
+                match self.links_to(link, id) {
+                    Ok(true) => {
+                        held = Some(link);
+                        break;
+                    }
+                    Ok(false) => {}
+                    Err(_) => unread = true,
+                }
+            }
+            let Some(link) = held else {
+                if self.policy() == ReadPolicy::Lenient {
+                    self.adrift.insert(id);
+                }
+                // As above: a read of the directory the record names stops where this did.
+                if unread {
+                    continue;
+                }
+                let fault = if links.own.is_empty() {
+                    "it keeps no record of the entry it is linked by"
+                } else {
+                    "the entry its own record says it is linked by does not name it"
+                };
+                self.keep_fault(ReadError::BadSubvolume { tree: id, fault })?;
+                continue;
+            };
+            let sub = &mut self.subvolumes[at];
+            (sub.parent, sub.parent_dir) = (Some(link.parent), link.dir);
+            sub.name.clone_from(&link.name);
+            if links.parents != [link.clone()] || links.count != 1 {
+                self.keep_fault(ReadError::SubvolumeLinks { tree: id })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the entry `link` describes is there and names subvolume `id`.
+    fn links_to(&mut self, link: &Link, id: u64) -> Result<bool, ReadError> {
+        if self.subvolume(link.parent).is_none() {
+            return Ok(false);
+        }
+        let location = |entry: &Entry| entry.is_subvolume() && entry.location.objectid == id;
+        Ok(self
+            .entries_named(link.parent, link.dir, &link.name)?
+            .iter()
+            .any(location))
+    }
+
+    /// Keep `fault`, a subvolume's, where the policy goes on past it.
+    fn keep_fault(&mut self, fault: ReadError) -> Result<(), ReadError> {
+        let kept = Anomaly::of(&fault);
+        self.volume.pass(fault)?;
+        self.subvolume_faults.push(kept);
+        Ok(())
+    }
+
+    /// The subvolume of id `id`, where the filesystem has one.
+    fn subvolume(&self, id: u64) -> Option<&Subvolume> {
+        // The top-level one first and the rest in id order, as they are gathered.
+        let nested = self
+            .subvolumes
+            .partition_point(|s| s.id == objectid::FS_TREE);
+        if id == objectid::FS_TREE {
+            return self.subvolumes[..nested].first();
+        }
+        let rest = &self.subvolumes[nested..];
+        let at = rest.binary_search_by_key(&id, |sub| sub.id).ok()?;
+        rest.get(at)
     }
 
     /// Every sector of file data this reader has handed out, under
@@ -535,24 +666,49 @@ impl<R: Read + Seek> Reader<R> {
 
     /// The entry of `dir` named `name`, or [`None`] where the directory holds no such name.
     ///
+    /// The entry is found by the name's hash, which is one descent. Where two are found by one
+    /// name the directory disagrees with itself about what the name is: a strict read refuses
+    /// it, as a listing and a walk refuse a name listed twice, and a lenient read answers with
+    /// the one the directory lists first, which is the one they keep.
+    ///
     /// # Errors
     ///
-    /// Whatever a descent refuses, and [`ReadError::BadDirEntry`] where an item under the
-    /// name's own hash does not frame as entries.
+    /// Whatever a descent refuses, [`ReadError::RepeatedName`] under a strict read where two
+    /// entries are found by the name, and [`ReadError::Parse`] where an item under the name's
+    /// own hash does not frame as entries.
     pub fn find_entry(&mut self, dir: &Node, name: &[u8]) -> Result<Option<Entry>, ReadError> {
         if dir.stub {
             return Ok(None);
         }
-        let root = self.tree_root(dir.tree)?;
-        let key = DiskKey::new(dir.inode, ItemType::DIR_ITEM, name_hash(name));
+        let mut found = self.entries_named(dir.tree, dir.inode, name)?;
+        if found.len() > 1 {
+            self.volume.pass(ReadError::RepeatedName {
+                tree: dir.tree,
+                directory: dir.inode,
+                name: name.to_vec(),
+            })?;
+            let listed = self.read_dir(dir)?.into_iter().find(|e| e.name == name);
+            if listed.is_some() {
+                return Ok(listed);
+            }
+        }
+        found.truncate(1);
+        Ok(found.pop())
+    }
+
+    /// Every entry found by `name` in directory `dir` of `tree`, through the copies keyed by
+    /// the name's hash.
+    fn entries_named(&mut self, tree: u64, dir: u64, name: &[u8]) -> Result<Vec<Entry>, ReadError> {
+        let root = self.tree_root(tree)?;
+        let key = DiskKey::new(dir, ItemType::DIR_ITEM, name_hash(name));
         let Some(found) = self.volume.tree(root).find_exact(key)? else {
-            return Ok(None);
+            return Ok(Vec::new());
         };
-        let mut entry = None;
+        let mut entries = Vec::new();
         for_each_packed::<DirItem, _>(&found.data, |head, tail| {
             let (stored, _) = head.split(tail);
             if stored == name {
-                entry = Some(Entry {
+                entries.push(Entry {
                     name: stored.to_vec(),
                     kind: head.kind,
                     location: head.location,
@@ -561,11 +717,10 @@ impl<R: Read + Seek> Reader<R> {
                     // `read_dir`, which reads the copy that has it.
                     index: 0,
                 });
-                return false;
             }
             true
         })?;
-        Ok(entry)
+        Ok(entries)
     }
 
     /// The node an entry of `dir` names, crossing into another subvolume where it names one.
@@ -573,9 +728,11 @@ impl<R: Read + Seek> Reader<R> {
     /// # Errors
     ///
     /// [`ReadError::MissingInode`] where it names an inode its tree does not hold, and
-    /// [`ReadError::BadDirEntry`] where it names neither an inode nor a subvolume.
+    /// [`ReadError::BadDirEntry`] where it names neither an inode nor a subvolume. Under a
+    /// strict read, [`ReadError::EntryType`] where the entry records another file type than the
+    /// inode, and [`ReadError::BadInodeType`] where the inode records none.
     pub fn step(&mut self, dir: &Node, entry: &Entry) -> Result<Node, ReadError> {
-        self.at_location(dir, &entry.name, entry.location)
+        self.at_location(dir, &entry.name, entry.kind, entry.location)
     }
 
     /// Every extended attribute of a node, in the order the tree holds them.
@@ -814,6 +971,11 @@ impl<R: Read + Seek> Reader<R> {
     /// The visitor is handed the reader back, so it can stat, read, and resolve while the walk
     /// is in progress and nothing has to be gathered up front.
     ///
+    /// A lenient walk passes over a name that leads to nothing: an inode its tree does not
+    /// hold, or a location that is neither an inode nor a subvolume. Every other name of the
+    /// tree is still there to be read. A tree block that does not read stops the walk under
+    /// either policy, since what it held is not a name but an unknown part of the tree.
+    ///
     /// **Subvolume boundaries are crossed**, so what is walked is the filesystem rather than
     /// one tree. Every bound a walk of an untrusted tree needs — the cycle a crafted image can
     /// describe, the frontier, the depth — is the crate's shared walk rather than this
@@ -842,7 +1004,10 @@ impl<R: Read + Seek> Reader<R> {
                 node: root,
             },
         )?;
-        crate::walk::drive(self, |reader, entry| visit(reader, entry))
+        crate::walk::drive(self, |reader, entry| match entry {
+            Some(entry) => visit(reader, entry),
+            None => Ok(()),
+        })
     }
 
     /// Walk the whole filesystem and report every deviation, rather than stopping at the first.
@@ -902,14 +1067,8 @@ impl<R: Read + Seek> Reader<R> {
         let mut scan = Scan::new(self.limits().max_findings);
         let live = self.volume.superblock().generation;
         for (index, &state) in self.volume.mirrors().iter().enumerate() {
-            if let Some((severity, detail)) = mirror_anomaly(state, live) {
-                scan.at(
-                    Category::Superblock,
-                    severity,
-                    None,
-                    None,
-                    format!("copy {index} of the superblock: {detail}"),
-                );
+            if let Some(anomaly) = mirror_anomaly(index, state, live) {
+                scan.found.push(anomaly);
             }
         }
         // A device longer than its source: the bytes past the source's end are bytes the
@@ -936,17 +1095,15 @@ impl<R: Read + Seek> Reader<R> {
             // value: the filesystem genuinely holds writes the committed trees do not, and
             // every byte this reader hands back is nonetheless the last committed
             // transaction's.
-            scan.at(
-                Category::Superblock,
-                LIVE_LOG_SEVERITY,
-                None,
-                Some(self.volume.superblock().log_root),
-                format!(
+            let log_root = self.volume.superblock().log_root;
+            scan.found.push(Anomaly {
+                detail: format!(
                     "{}; what is read here is the last committed transaction, without the \
                      writes its log tree holds",
                     crate::finding::NOT_CLEANLY_UNMOUNTED
                 ),
-            );
+                ..Anomaly::of(&ReadError::LiveLogTree { log_root })
+            });
         }
 
         let roots = match self.volume.tree_roots() {
@@ -1002,42 +1159,18 @@ impl<R: Read + Seek> Reader<R> {
             }
         }
         self.scan_uuid_mapping(&roots, &mut scan);
+        for fault in &self.subvolume_faults {
+            scan.found.push(fault.clone());
+        }
         for &logical in self.volume.bootstrap_conflicts() {
-            scan.at(
-                Category::ChunkMap,
-                Severity::Integrity,
-                Some(objectid::CHUNK_TREE),
-                Some(logical),
-                "the chunk tree maps this chunk differently from the superblock's bootstrap \
-                 array; the bootstrap's mapping, which read the chunk tree, is the one used"
-                    .to_string(),
-            );
+            scan.found
+                .push(Anomaly::of(&ReadError::BootstrapConflict { logical }));
         }
         for (&logical, &owner) in self.volume.owned_by_another() {
-            scan.at(
-                Category::Tree,
-                Severity::Structural,
-                None,
-                Some(logical),
-                format!(
-                    "the block was reached through a tree that shares no block with another, and \
-                     records another as its owner: {}",
-                    tree_name(owner)
-                ),
-            );
+            scan.found.push(owner_anomaly(logical, owner));
         }
         for (&logical, through) in self.volume.read_through() {
-            scan.at(
-                Category::Tree,
-                Severity::Integrity,
-                None,
-                Some(logical),
-                format!(
-                    "the first copy of this tree block failed its checks ({}), and it was read \
-                     through copy {}",
-                    through.fault, through.copy
-                ),
-            );
+            scan.found.push(through.anomaly(logical));
         }
         self.scan_filesystem_view(&mut scan, data);
         scan.finish()
@@ -1255,7 +1388,10 @@ impl<R: Read + Seek> Reader<R> {
             ItemType::EXTENT_DATA => match FileExtentItem::read_from(data) {
                 Ok(item) => {
                     let at = key.offset;
-                    if let Some(fault) = self.extent_fault(&item, data, at, view.extent_end) {
+                    if let Some(fault) = self
+                        .extent_fault(&item, data, at, view.extent_end)
+                        .or_else(|| self.written_though_unwritten(&item))
+                    {
                         view.refused(
                             scan,
                             &ReadError::BadExtent {
@@ -1294,18 +1430,15 @@ impl<R: Read + Seek> Reader<R> {
         match location.kind {
             ItemType::INODE_ITEM => match self.inode(tree, location.objectid) {
                 Ok(node) => {
-                    // An entry that says nothing of the type is held to nothing.
-                    let recorded = entry_type_of(node.item.mode_type());
-                    if kind != DirEntryType::Unknown && recorded.is_some_and(|is| is != kind) {
-                        view.say(
+                    if !records_type_of(kind, &node) {
+                        view.refused(
                             scan,
-                            Severity::Integrity,
-                            format!(
-                                "the entry {} of directory inode {dir} records one file type \
-                                 and inode {}, which it names, another",
-                                crate::escape::printable(name),
-                                location.objectid
-                            ),
+                            &ReadError::EntryType {
+                                tree,
+                                directory: dir,
+                                name: name.to_vec(),
+                                inode: location.objectid,
+                            },
                         );
                     }
                     if node.is_dir() && !view.named_dirs.insert(location.objectid) {
@@ -1324,21 +1457,20 @@ impl<R: Read + Seek> Reader<R> {
             // anywhere else: both are what the entry is, and neither is a fault. An entry
             // naming a tree that is not a subvolume's is neither.
             ItemType::ROOT_ITEM if is_subvolume_id(location.objectid) => {}
-            ItemType::ROOT_ITEM => view.say(
+            ItemType::ROOT_ITEM => view.refused(
                 scan,
-                Severity::Structural,
-                format!(
-                    "the entry {} of directory inode {dir} names tree {}, which is not a \
-                     subvolume's",
-                    crate::escape::printable(name),
-                    location.objectid
-                ),
+                &ReadError::BadDirEntry {
+                    tree,
+                    inode: dir,
+                    fault: NOT_A_SUBVOLUME,
+                    kind: location.kind.value(),
+                },
             ),
             other => view.refused(
                 scan,
                 &ReadError::BadDirEntry {
                     tree,
-                    inode: location.objectid,
+                    inode: dir,
                     fault: "the entry names neither an inode nor a subvolume",
                     kind: other.value(),
                 },
@@ -1419,6 +1551,48 @@ impl<R: Read + Seek> Reader<R> {
         None
     }
 
+    /// What is wrong with a record of preallocated space whose bytes have checksums recorded,
+    /// or [`None`]: for any other record, and for one whose run has none.
+    ///
+    /// Space allocated ahead of a write reads as zeros until it is written, and a write over it
+    /// leaves a regular record over the sectors written and checksums for them. So a checksum
+    /// under a record that says the run was never written is a run that was, and the zeros a
+    /// read of it returns are not what the file holds. The pinned checker rejects the pair
+    /// (observed).
+    fn written_though_unwritten(&mut self, item: &FileExtentItem) -> Option<&'static str> {
+        if item.kind != ExtentKind::Prealloc || item.is_hole() {
+            return None;
+        }
+        let from = item.disk_bytenr.checked_add(item.offset)?;
+        let to = from.checked_add(item.num_bytes)?;
+        // A checksum tree that does not read is a fault of its own, met by the pass over every
+        // tree and by the first read of data it covers.
+        matches!(self.holds_checksum_within(from, to), Ok(true)).then_some(
+            "the record says its run was never written, and checksums are recorded for bytes of it",
+        )
+    }
+
+    /// Whether the checksum tree records a checksum for any byte of `[from, to)`.
+    fn holds_checksum_within(&mut self, from: u64, to: u64) -> Result<bool, ReadError> {
+        if self.checksum_run(from)?.is_some() {
+            return Ok(true);
+        }
+        let root = match self.tree_root_of(objectid::CSUM_TREE) {
+            Ok(root) => root,
+            Err(ReadError::MissingTree { .. }) => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        let start = DiskKey::new(objectid::EXTENT_CSUM, ItemType::EXTENT_CSUM, from);
+        let mut held = false;
+        self.volume.tree(root).for_each_item_from(start, |key, _| {
+            held = key.objectid == objectid::EXTENT_CSUM
+                && key.kind == ItemType::EXTENT_CSUM
+                && key.offset < to;
+            false
+        })?;
+        Ok(held)
+    }
+
     /// Expand every compressed extent of a regular file, as a read of the file would, and
     /// throw the result away.
     ///
@@ -1495,19 +1669,10 @@ impl<R: Read + Seek> Reader<R> {
             {
                 Ok(()) => {}
                 Err(
-                    ref e @ (ReadError::DataChecksum { logical }
-                    | ReadError::MissingDataChecksum { logical }),
-                ) => scan.at(
-                    Category::Data,
-                    if matches!(e, ReadError::DataChecksum { .. }) {
-                        Severity::Integrity
-                    } else {
-                        Severity::Conformance
-                    },
-                    Some(view.tree),
-                    Some(logical),
-                    format!("{}: inode {}: {e}", tree_name(view.tree), view.inode),
-                ),
+                    e @ (ReadError::DataChecksum { .. } | ReadError::MissingDataChecksum { .. }),
+                ) => {
+                    scan.found.push(data_anomaly(&node, &e));
+                }
                 Err(e) => view.refused(scan, &e),
             }
         }
@@ -1520,10 +1685,18 @@ impl<R: Read + Seek> Reader<R> {
     ///
     /// Each names the other: a subvolume's root item records its identifier, and the UUID tree
     /// maps that identifier back to the subvolume. The pair can disagree while every block and
-    /// every item of both trees verifies — a lookup by identifier then misses, and the format's
-    /// own tooling rewrites the tree on the next writable mount — so the agreement is a check
-    /// of its own rather than a property a walk implies. An all-zero identifier records that
-    /// none was set, and has no entry to be held to.
+    /// every item of both trees verifies, so the agreement is a check of its own rather than a
+    /// property a walk implies. An all-zero identifier records that none was set, and has no
+    /// entry to be held to.
+    ///
+    /// The tree is an index of what the root items say, which the format's own tooling rebuilds
+    /// on the next writable mount, and the pinned checker accepts one with an entry missing
+    /// (observed): a missing entry is a lookup that finds nothing, and an entry that
+    /// contradicts a root item one that finds the wrong thing. The superblock's
+    /// `uuid_tree_generation` is the transaction the tree was last kept current in, and one
+    /// behind the live transaction says the tree is not (documented), so there the mapping is
+    /// held to nothing. Zero records no transaction, which is what `mkfs.btrfs` writes beside a
+    /// tree it filled (observed).
     fn scan_uuid_mapping(&mut self, roots: &[TreeRoot], scan: &mut Scan) {
         let Some(&uuid_root) = roots
             .iter()
@@ -1531,6 +1704,9 @@ impl<R: Read + Seek> Reader<R> {
         else {
             return;
         };
+        let sb = self.volume.superblock();
+        let kept = sb.uuid_tree_generation;
+        let current = kept == 0 || kept == sb.generation;
         // What the root items record, keyed by subvolume id. Gathered when the filesystem was
         // opened, so this reads it rather than walking the root tree again.
         let recorded: std::collections::HashMap<u64, [u8; 16]> = self
@@ -1538,7 +1714,7 @@ impl<R: Read + Seek> Reader<R> {
             .iter()
             .map(|sub| (sub.id, sub.uuid))
             .collect();
-        let mut satisfied: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        let mut satisfied: HashSet<u64> = HashSet::new();
         let (unidentified, being_deleted) = (&self.unidentified, &self.being_deleted);
         let walked = self.volume.tree(uuid_root).for_each_item(|key, data| {
             if key.kind != ItemType::UUID_SUBVOL {
@@ -1564,6 +1740,9 @@ impl<R: Read + Seek> Reader<R> {
                 );
                 return !scan.found.is_full();
             }
+            if !current {
+                return true;
+            }
             for id in data.as_chunks::<8>().0 {
                 let id = u64::from_le_bytes(*id);
                 // A subvolume whose root item records no identifier of its own has none to
@@ -1578,7 +1757,7 @@ impl<R: Read + Seek> Reader<R> {
                     }
                     Some(_) => scan.at(
                         Category::Item,
-                        Severity::Structural,
+                        Severity::Integrity,
                         Some(objectid::UUID_TREE),
                         None,
                         format!(
@@ -1589,7 +1768,7 @@ impl<R: Read + Seek> Reader<R> {
                     ),
                     None => scan.at(
                         Category::Item,
-                        Severity::Structural,
+                        Severity::Integrity,
                         Some(objectid::UUID_TREE),
                         None,
                         format!(
@@ -1602,9 +1781,9 @@ impl<R: Read + Seek> Reader<R> {
             }
             !scan.found.is_full()
         });
-        if walked.is_err() {
-            // The walk of this tree failed in the pass above and was reported there; the
-            // mapping cannot be judged on a tree that does not walk.
+        if walked.is_err() || !current {
+            // The walk of a tree that does not walk was reported by the pass above, and the
+            // mapping cannot be judged on one.
             return;
         }
         for sub in &self.subvolumes {
@@ -1614,7 +1793,7 @@ impl<R: Read + Seek> Reader<R> {
             if sub.uuid != [0; 16] && !satisfied.contains(&sub.id) {
                 scan.at(
                     Category::Item,
-                    Severity::Structural,
+                    Severity::Conformance,
                     Some(objectid::UUID_TREE),
                     None,
                     format!(
@@ -1632,9 +1811,12 @@ impl<R: Read + Seek> Reader<R> {
     ///
     /// **The check no other family in this crate can make.** ext4 checksums its metadata and
     /// not its data; neither FAT nor exFAT checksums anything. btrfs keeps a checksum per
-    /// sector of every data extent in a tree of its own, in the algorithm its superblock names, so an extent that has decayed on the medium,
-    /// or a file whose bytes were replaced under a correct-looking tree, is detectable — and a
+    /// sector of every data extent in a tree of its own, in the algorithm its superblock names,
+    /// so an extent that has decayed on the medium, or a file whose bytes were replaced under a correct-looking tree, is detectable — and a
     /// reader that verified only what it walked through would not detect either.
+    ///
+    /// Where a data chunk is mirrored, the bytes held are the first copy's, which is the copy a
+    /// strict read hands out.
     ///
     /// What is verified is the bytes **on the volume**, which is what the checksums cover. A
     /// compressed extent is therefore verifiable without being decompressed, and this verifies
@@ -1768,39 +1950,139 @@ impl<R: Read + Seek> Reader<R> {
         Ok(found)
     }
 
-    /// Hold `bytes`, read from `logical` for a read of `node`, to the checksum tree, as the
-    /// policy in force disposes: a strict read stops at the first sector not vouched for, and
-    /// a lenient one keeps each and goes on.
-    fn hold_to_checksums(
+    /// Fill `buf` with the bytes at `logical` for a read of `node`, held to the checksum tree as
+    /// the policy in force disposes.
+    ///
+    /// `logical` is where a sector begins. A strict read takes the first copy and stops at the
+    /// first sector of it that is not vouched for. A lenient one goes on: where the chunk is
+    /// mirrored, a sector whose first copy fails its checksum, or that the source ends before,
+    /// is taken from the first later copy that holds, and a sector no copy vouches for is
+    /// handed out as the first has it and kept in [`unverified_data`](Self::unverified_data).
+    fn read_held(&mut self, node: &Node, logical: u64, buf: &mut [u8]) -> Result<(), ReadError> {
+        let checksummed = !node
+            .item
+            .flags
+            .contains(super::ondisk::InodeFlags::NODATASUM);
+        if self.policy() == ReadPolicy::Strict {
+            self.volume.read_at(logical, buf)?;
+            let faults = if checksummed {
+                self.unvouched(node, logical, buf, 1)?
+            } else {
+                Vec::new()
+            };
+            return faults.first().map_or(Ok(()), |fault| Err(fault.refusal()));
+        }
+
+        let copies = self
+            .volume
+            .chunk_map()
+            .copies_of(logical, buf.len() as u64)?
+            .len();
+        let taken = self.read_first_copy_there(node, logical, copies, buf)?;
+        if !checksummed {
+            return Ok(());
+        }
+        let sector = self.volume.superblock().sectorsize as usize;
+        let mut other = Vec::new();
+        for fault in self.unvouched(node, logical, buf, usize::MAX)? {
+            let at = (fault.logical - logical) as usize;
+            let bytes = at..buf.len().min(at + sector);
+            if fault.mismatch && copies > 1 {
+                other.resize(bytes.len(), 0);
+                if let Some(copy) = self.vouched_copy(node, &fault, taken, copies, &mut other)? {
+                    buf[bytes].copy_from_slice(&other);
+                    self.say_read_through(node, fault.logical, copy, &fault.refusal());
+                    continue;
+                }
+            }
+            let (what, err) = if fault.mismatch {
+                (DataFault::Mismatch, fault.refusal())
+            } else {
+                (DataFault::Unrecorded, fault.refusal())
+            };
+            self.say_of_data(node, what, || data_anomaly(node, &err));
+            if self.unverified.len() < self.limits().max_findings {
+                self.unverified.insert(fault.logical, fault);
+            }
+        }
+        Ok(())
+    }
+
+    /// Fill `buf` from the first of the run's `copies` the source reaches the end of, returning
+    /// which that was.
+    fn read_first_copy_there(
         &mut self,
         node: &Node,
         logical: u64,
-        bytes: &[u8],
-    ) -> Result<(), ReadError> {
-        if node
-            .item
-            .flags
-            .contains(super::ondisk::InodeFlags::NODATASUM)
+        copies: usize,
+        buf: &mut [u8],
+    ) -> Result<usize, ReadError> {
+        let mut first = None;
+        for copy in 0..copies {
+            match self.volume.read_copy_at(logical, copy, buf) {
+                Ok(()) => {
+                    if let Some(fault) = first {
+                        self.say_read_through(node, logical, copy, &fault);
+                    }
+                    return Ok(copy);
+                }
+                Err(fault @ ReadError::SourceEnds { .. }) => {
+                    first.get_or_insert(fault);
+                }
+                Err(fault) => return Err(fault),
+            }
+        }
+        Err(first.expect("a chunk has at least one copy, and the source ends before each"))
+    }
+
+    /// The first of the run's `copies` but `taken` whose sector at `fault` the checksum tree
+    /// vouches for, with the sector's bytes in `buf`.
+    fn vouched_copy(
+        &mut self,
+        node: &Node,
+        fault: &UnverifiedData,
+        taken: usize,
+        copies: usize,
+        buf: &mut [u8],
+    ) -> Result<Option<usize>, ReadError> {
+        for copy in (0..copies).filter(|&copy| copy != taken) {
+            match self.volume.read_copy_at(fault.logical, copy, buf) {
+                Ok(()) if self.unvouched(node, fault.logical, buf, 1)?.is_empty() => {
+                    return Ok(Some(copy));
+                }
+                Ok(()) | Err(ReadError::SourceEnds { .. }) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Say that a read of `node` took the data at `logical` from copy `copy`, the first having
+    /// failed as `fault` says.
+    fn say_read_through(&mut self, node: &Node, logical: u64, copy: usize, fault: &ReadError) {
+        self.say_of_data(node, DataFault::ReadThrough, || Anomaly {
+            category: Category::Data,
+            severity: Severity::Integrity,
+            tree: Some(node.tree),
+            logical: Some(logical),
+            detail: format!(
+                "{}: inode {}: {fault}, and it was read through copy {copy}",
+                tree_name(node.tree),
+                node.inode
+            ),
+        });
+    }
+
+    /// Keep what `anomaly` says among the deviations this reader passed, once for each file and
+    /// each `what`: the first sector names the file, and the rest are
+    /// [`unverified_data`](Self::unverified_data)'s to name.
+    fn say_of_data(&mut self, node: &Node, what: DataFault, anomaly: impl FnOnce() -> Anomaly) {
+        // Past the bound the account keeps nothing more, so neither does this.
+        if !self.volume.passed_deviations().has_more()
+            && self.data_said.insert((node.tree, node.inode, what))
         {
-            return Ok(());
+            self.volume.note(&anomaly());
         }
-        let strict = self.policy().is_fatal(Severity::Integrity);
-        let room = self
-            .limits()
-            .max_findings
-            .saturating_sub(self.unverified.len());
-        let most = if strict { 1 } else { room };
-        if most == 0 {
-            return Ok(());
-        }
-        let faults = self.unvouched(node, logical, bytes, most)?;
-        if strict {
-            return faults.first().map_or(Ok(()), |fault| Err(fault.refusal()));
-        }
-        for fault in faults {
-            self.unverified.insert(fault.logical, fault);
-        }
-        Ok(())
     }
 
     /// The checksum record covering `logical`: the address it covers from, the address it
@@ -1874,11 +2156,11 @@ impl<R: Read + Seek> Reader<R> {
         &mut self,
         dir: &Node,
         path: &Rc<[u8]>,
-    ) -> Result<Vec<crate::walk::Unjoined<(Node, DiskKey)>>, ReadError> {
+    ) -> Result<Vec<crate::walk::Unjoined<Pending>>, ReadError> {
         let entries = self
             .read_dir(dir)?
             .into_iter()
-            .map(|e| (e.name, (*dir, e.location)));
+            .map(|e| (e.name, (*dir, e.kind, e.location)));
         crate::walk::frontier(
             path,
             entries,
@@ -1897,26 +2179,55 @@ impl<R: Read + Seek> Reader<R> {
     /// naming a subvolume the filesystem holds no tree for is the same stub, since nothing
     /// links that subvolume here either: it is what the snapshot's entry is once the nested
     /// subvolume has been deleted.
+    ///
+    /// A lenient read departs from that in two places the open has already named: a subvolume
+    /// no entry is linked to by its own record is crossed into from any entry naming it, since
+    /// its files are there and no other path reaches them, and one whose tree holds no root
+    /// directory is the empty directory.
     fn at_location(
         &mut self,
         dir: &Node,
         name: &[u8],
+        kind: DirEntryType,
         location: DiskKey,
     ) -> Result<Node, ReadError> {
         let tree = dir.tree;
         match location.kind {
-            ItemType::INODE_ITEM => self.inode(tree, location.objectid),
+            ItemType::INODE_ITEM => {
+                let node = self.inode(tree, location.objectid)?;
+                let mode = node.item.mode_type();
+                if entry_type_of(mode).is_none() {
+                    self.volume.pass(ReadError::BadInodeType {
+                        tree,
+                        inode: node.inode,
+                        file_type: mode,
+                    })?;
+                } else if !records_type_of(kind, &node) {
+                    self.volume.pass(ReadError::EntryType {
+                        tree,
+                        directory: dir.inode,
+                        name: name.to_vec(),
+                        inode: node.inode,
+                    })?;
+                }
+                Ok(node)
+            }
             ItemType::ROOT_ITEM => {
                 let id = location.objectid;
-                let linked_here = self.subvolumes.iter().find(|sub| {
-                    sub.id == id
-                        && sub.parent == Some(tree)
-                        && sub.parent_dir == dir.inode
-                        && sub.name == name
-                });
-                if let Some(sub) = linked_here {
+                if !is_subvolume_id(id) {
+                    self.volume.pass(ReadError::BadDirEntry {
+                        tree,
+                        inode: dir.inode,
+                        fault: NOT_A_SUBVOLUME,
+                        kind: location.kind.value(),
+                    })?;
+                } else if let Some(sub) = self.subvolume(id) {
+                    let linked_here =
+                        sub.parent == Some(tree) && sub.parent_dir == dir.inode && sub.name == name;
                     let root_dir = sub.root_dir;
-                    return self.inode(id, root_dir);
+                    if (linked_here || self.adrift.contains(&id)) && !self.rootless.contains(&id) {
+                        return self.inode(id, root_dir);
+                    }
                 }
                 let mut item = dir.item;
                 item.mode = MODE_DIR | 0o755;
@@ -1932,18 +2243,42 @@ impl<R: Read + Seek> Reader<R> {
             }
             other => Err(ReadError::BadDirEntry {
                 tree,
-                inode: location.objectid,
+                inode: dir.inode,
                 fault: "the entry names neither an inode nor a subvolume",
                 kind: other.value(),
             }),
         }
     }
 
+    /// Go on past a name that leads nowhere, where the policy does: `err` is what following it
+    /// met. Whatever else a step fails on stops the read it is part of.
+    fn pass_over(&mut self, err: ReadError) -> Result<(), ReadError> {
+        match err {
+            ReadError::MissingInode { .. } | ReadError::BadDirEntry { .. } => self.volume.pass(err),
+            other => Err(other),
+        }
+    }
+
+    /// Hold a directory's listing to naming each thing once, as a walk holds it: the first name
+    /// listed twice is an error under a strict read, and each is kept as a deviation a lenient
+    /// one passed.
+    fn hold_names_distinct(&mut self, dir: &Node, entries: &[Entry]) -> Result<(), ReadError> {
+        let mut held = HashSet::with_capacity(entries.len());
+        for entry in entries {
+            if !held.insert(entry.name.as_slice()) {
+                self.volume.pass(ReadError::RepeatedName {
+                    tree: dir.tree,
+                    directory: dir.inode,
+                    name: entry.name.clone(),
+                })?;
+            }
+        }
+        Ok(())
+    }
+
     /// Where the tree of one subvolume begins.
     fn tree_root(&self, id: u64) -> Result<TreeRoot, ReadError> {
-        self.subvolumes
-            .iter()
-            .find(|sub| sub.id == id)
+        self.subvolume(id)
             .map(|sub| sub.root)
             .ok_or(ReadError::MissingTree { objectid: id })
     }
@@ -2086,8 +2421,14 @@ impl<R: Read + Seek> Reader<R> {
         }
 
         // A hole and a preallocated extent both read back as zeros, which `out` already holds.
-        if item.is_hole() || item.kind == ExtentKind::Prealloc {
+        if item.is_hole() {
             return Ok(());
+        }
+        if item.kind == ExtentKind::Prealloc {
+            return match self.written_though_unwritten(item) {
+                Some(fault) => self.volume.pass(bad(fault)),
+                None => Ok(()),
+            };
         }
         if item.kind != ExtentKind::Regular {
             return Err(bad("the record is of a shape this reader does not define"));
@@ -2105,10 +2446,9 @@ impl<R: Read + Seek> Reader<R> {
                 ));
             }
             let mut stored = vec![0u8; item.disk_num_bytes as usize];
-            self.volume.read_at(item.disk_bytenr, &mut stored)?;
             // The checksums cover the stream as the volume holds it, so it is held to them
             // before anything is made of it.
-            self.hold_to_checksums(node, item.disk_bytenr, &stored)?;
+            self.read_held(node, item.disk_bytenr, &mut stored)?;
             let whole = self.expand(node, at, item, algorithm, &stored)?;
             let skip = item
                 .offset
@@ -2153,12 +2493,10 @@ impl<R: Read + Seek> Reader<R> {
             .ok_or_else(|| bad("the record's run leaves the extent it names"))?
             .min(item.disk_num_bytes - (skip - lead));
         if lead == 0 && covered == len as u64 {
-            self.volume.read_at(logical, &mut out[into..into + len])?;
-            return self.hold_to_checksums(node, logical, &out[into..into + len]);
+            return self.read_held(node, logical, &mut out[into..into + len]);
         }
         let mut sectors = crate::io::file_buffer(covered)?;
-        self.volume.read_at(logical - lead, &mut sectors)?;
-        self.hold_to_checksums(node, logical - lead, &sectors)?;
+        self.read_held(node, logical - lead, &mut sectors)?;
         out[into..into + len].copy_from_slice(&sectors[lead as usize..lead as usize + len]);
         Ok(())
     }
@@ -2243,6 +2581,31 @@ impl<R: Read + Seek> Reader<R> {
     }
 }
 
+/// What is wrong with an entry naming a tree that is one of the filesystem's own.
+const NOT_A_SUBVOLUME: &str = "the entry names a tree that is not a subvolume's";
+
+/// Whether an entry recording `kind` agrees with what `node`, which it names, is. An entry that
+/// records no type says nothing to disagree with, and neither does a mode that names none.
+fn records_type_of(kind: DirEntryType, node: &Node) -> bool {
+    kind == DirEntryType::Unknown
+        || entry_type_of(node.item.mode_type()).is_none_or(|is| is == kind)
+}
+
+/// What `err` says of the data of `node`, as a deviation naming the file.
+fn data_anomaly(node: &Node, err: &ReadError) -> Anomaly {
+    let anomaly = Anomaly::of(err);
+    Anomaly {
+        tree: Some(node.tree),
+        detail: format!(
+            "{}: inode {}: {}",
+            tree_name(node.tree),
+            node.inode,
+            anomaly.detail
+        ),
+        ..anomaly
+    }
+}
+
 /// How many bytes of items one run of a scan's filesystem-view pass holds before judging them.
 const VIEW_BATCH: usize = 1 << 20;
 
@@ -2267,7 +2630,7 @@ struct ViewState {
     extent_end: u64,
     /// Every directory of the tree an entry has named, and the root directory, which the
     /// tree above names.
-    named_dirs: std::collections::HashSet<u64>,
+    named_dirs: HashSet<u64>,
 }
 
 /// One entry of a directory as its lookup copy holds it.
@@ -2287,7 +2650,7 @@ impl ViewState {
             by_name: BTreeMap::new(),
             has_entries: false,
             extent_end: 0,
-            named_dirs: std::collections::HashSet::from([root_dir]),
+            named_dirs: HashSet::from([root_dir]),
         }
     }
 
@@ -2369,13 +2732,16 @@ const STREAM_BUFFER: usize = 1 << 20;
 ///
 /// Three item types in one pass over the root tree, because they are three views of the same
 /// thing: a `ROOT_ITEM` says where a tree is, a `ROOT_BACKREF` says which subvolume it appears
-/// in and under what name, and everything else in the tree is one of the filesystem's own trees
-/// rather than a subvolume.
+/// in and under what name, a `ROOT_REF` says the same from that subvolume's side, and everything
+/// else in the tree is one of the filesystem's own trees rather than a subvolume.
+///
+/// A subvolume comes back unlinked: which of its records of the entry it is linked by holds is
+/// a question about the entry, which [`Reader::settle_subvolumes`] asks.
 fn read_subvolumes<R: Read + Seek>(volume: &mut Volume<R>) -> Result<Gathered, ReadError> {
     let root_tree = volume.root_tree();
     let mut items: BTreeMap<u64, (RootItem, TreeRoot)> = BTreeMap::new();
-    let mut being_deleted = std::collections::BTreeSet::new();
-    let mut links: BTreeMap<u64, (u64, u64, Vec<u8>)> = BTreeMap::new();
+    let mut being_deleted = BTreeSet::new();
+    let mut links: BTreeMap<u64, Links> = BTreeMap::new();
     let mut failure = None;
     volume.tree(root_tree).for_each_item(|key, data| {
         if !is_subvolume_id(key.objectid) {
@@ -2392,6 +2758,7 @@ fn read_subvolumes<R: Read + Seek>(volume: &mut Volume<R>) -> Result<Gathered, R
                     true
                 }
                 Ok(item) => {
+                    links.entry(key.objectid).or_default().count = item.refs;
                     let root = TreeRoot {
                         objectid: key.objectid,
                         bytenr: item.bytenr,
@@ -2410,20 +2777,32 @@ fn read_subvolumes<R: Read + Seek>(volume: &mut Volume<R>) -> Result<Gathered, R
                 }
             },
             // The child's own copy of the link, so the parent is the key's offset and one
-            // pass over the tree finds every subvolume's parent without a second descent.
-            ItemType::ROOT_BACKREF => {
-                let mut link = None;
+            // pass over the tree finds every subvolume's parent without a second descent; and
+            // the parent's copy, keyed by the two the other way round.
+            ItemType::ROOT_BACKREF | ItemType::ROOT_REF => {
+                let own = key.kind == ItemType::ROOT_BACKREF;
+                let (child, parent) = if own {
+                    (key.objectid, key.offset)
+                } else {
+                    (key.offset, key.objectid)
+                };
                 let framed = for_each_packed::<RootRef, _>(data, |head, name| {
-                    link = Some((key.offset, head.dirid, name.to_vec()));
-                    false
+                    let held = links.entry(child).or_default();
+                    let link = Link {
+                        parent,
+                        dir: head.dirid,
+                        sequence: head.sequence,
+                        name: name.to_vec(),
+                    };
+                    if own {
+                        held.own.push(link);
+                    } else {
+                        held.parents.push(link);
+                    }
+                    true
                 });
                 match framed {
-                    Ok(()) => {
-                        if let Some(link) = link {
-                            links.insert(key.objectid, link);
-                        }
-                        true
-                    }
+                    Ok(()) => true,
                     Err(e) => {
                         failure = Some(e.into());
                         false
@@ -2445,11 +2824,6 @@ fn read_subvolumes<R: Read + Seek>(volume: &mut Volume<R>) -> Result<Gathered, R
     let mut out: Vec<Subvolume> = items
         .into_iter()
         .map(|(id, (item, root))| {
-            let (parent, parent_dir, name) = links
-                .remove(&id)
-                .map_or((None, 0, Vec::new()), |(parent, dir, name)| {
-                    (Some(parent), dir, name)
-                });
             // The identifiers and the creation time are in the half of the item that may be
             // from an earlier state, or absent from an item of the format's first form. Where
             // it does not hold they are the values that record none was set.
@@ -2466,15 +2840,16 @@ fn read_subvolumes<R: Read + Seek>(volume: &mut Volume<R>) -> Result<Gathered, R
                 uuid,
                 parent_uuid,
                 otime,
-                parent,
-                parent_dir,
-                name,
+                parent: None,
+                parent_dir: 0,
+                name: Vec::new(),
             }
         })
         .collect();
     out.sort_by_key(|sub| (sub.id != objectid::FS_TREE, sub.id));
     Ok(Gathered {
         subvolumes: out,
+        links,
         being_deleted,
         unidentified,
     })
@@ -2482,14 +2857,40 @@ fn read_subvolumes<R: Read + Seek>(volume: &mut Volume<R>) -> Result<Gathered, R
 
 /// What the root tree says of the filesystem's subvolumes.
 struct Gathered {
-    /// Every subvolume the filesystem has, the top-level tree first.
+    /// Every subvolume the filesystem has, the top-level tree first and the rest in id order.
     subvolumes: Vec<Subvolume>,
+    /// What the root tree says of where each is linked, by the subvolume's id.
+    links: BTreeMap<u64, Links>,
     /// The ids whose root item says the subvolume is being deleted, which are no subvolume of
     /// the filesystem and whose trees are not read.
-    being_deleted: std::collections::BTreeSet<u64>,
+    being_deleted: BTreeSet<u64>,
     /// The ids whose root item is of the form that records no identifier, or records one
     /// from an earlier state.
-    unidentified: std::collections::BTreeSet<u64>,
+    unidentified: BTreeSet<u64>,
+}
+
+/// The directory entry one record says a subvolume is linked by.
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct Link {
+    /// The subvolume the entry is in.
+    parent: u64,
+    /// The directory of it holding the entry.
+    dir: u64,
+    /// The entry's place in the directory's listing.
+    sequence: u64,
+    /// The name the entry is under.
+    name: Vec<u8>,
+}
+
+/// What the root tree says of where one subvolume is linked.
+#[derive(Default)]
+struct Links {
+    /// The subvolume's own records.
+    own: Vec<Link>,
+    /// The records other subvolumes keep of it.
+    parents: Vec<Link>,
+    /// How many of those there are, by the subvolume's root item.
+    count: u32,
 }
 
 /// The subvolume the filesystem asks to be mounted at, or [`None`] where nothing has said.
@@ -2591,6 +2992,10 @@ impl<R: Read + Seek> crate::resolve::Resolve for Reader<R> {
     }
 }
 
+/// What a walk keeps of a name it has reached and not yet visited: the directory holding it, the
+/// file type its entry records, and the key of what it names.
+type Pending = (Node, DirEntryType, DiskKey);
+
 /// What this family supplies to the crate's shared depth-first walk: what sits on the frontier,
 /// what identifies a directory, and how a directory's names are read.
 ///
@@ -2605,9 +3010,11 @@ impl<R: Read + Seek> crate::walk::Walk for Reader<R> {
     /// The node itself is not kept. The frontier holds every name reached and not yet visited,
     /// and re-reading an inode is one descent — so what rides here is the least that can find
     /// it again: the holding directory's node is a copy of a few words, and it is what says
-    /// whether an entry naming a subvolume is the one the subvolume is linked by.
-    type Keep = (Node, DiskKey);
-    type Entry = WalkEntry;
+    /// whether an entry naming a subvolume is the one the subvolume is linked by. The file
+    /// type the entry records rides along, to be held to what the inode records.
+    type Keep = Pending;
+    /// [`None`] for a name a lenient read passed over, which leads to nothing.
+    type Entry = Option<WalkEntry>;
     type Key = (u64, u64);
     type Error = ReadError;
 
@@ -2623,53 +3030,54 @@ impl<R: Read + Seek> crate::walk::Walk for Reader<R> {
 
     fn resolve(
         &mut self,
-        pending: crate::walk::Unjoined<(Node, DiskKey)>,
-    ) -> Result<WalkEntry, ReadError> {
-        let (dir, location) = *pending.keep();
-        let node = self.at_location(&dir, pending.name(), location)?;
+        pending: crate::walk::Unjoined<Pending>,
+    ) -> Result<Option<WalkEntry>, ReadError> {
+        let (dir, kind, location) = *pending.keep();
+        let node = match self.at_location(&dir, pending.name(), kind, location) {
+            Ok(node) => node,
+            Err(e) => {
+                self.pass_over(e)?;
+                return Ok(None);
+            }
+        };
         let (path, _) = pending.into_joined();
-        Ok(WalkEntry { path, node })
+        Ok(Some(WalkEntry { path, node }))
     }
 
-    fn repeated(&mut self, entry: &WalkEntry) -> Result<(), ReadError> {
-        // Every record parses, and the records disagree about the tree they make: integrity
-        // damage, which a strict read refuses and a lenient one passes over.
-        if self.policy().is_fatal(Severity::Integrity) {
-            return Err(ReadError::RepeatedDirectory {
-                tree: entry.node.tree,
-                inode: entry.node.inode,
-            });
-        }
-        Ok(())
+    fn repeated(&mut self, entry: &Option<WalkEntry>) -> Result<(), ReadError> {
+        let Some(entry) = entry else {
+            return Ok(());
+        };
+        self.volume.pass(ReadError::RepeatedDirectory {
+            tree: entry.node.tree,
+            inode: entry.node.inode,
+        })
     }
 
-    fn descend_key(&self, entry: &WalkEntry) -> Option<(u64, u64)> {
+    fn descend_key(&self, entry: &Option<WalkEntry>) -> Option<(u64, u64)> {
         // A stub holds nothing to descend into, and its pair names a subvolume rather than an
         // inode of its tree.
-        (entry.node.is_dir() && !entry.node.stub).then_some((entry.node.tree, entry.node.inode))
+        let node = &entry.as_ref()?.node;
+        (node.is_dir() && !node.stub).then_some((node.tree, node.inode))
     }
 
     fn children(
         &mut self,
-        entry: &WalkEntry,
-    ) -> Result<Vec<crate::walk::Unjoined<(Node, DiskKey)>>, ReadError> {
-        self.pending_children(&entry.node, &Rc::from(entry.path.as_slice()))
+        entry: &Option<WalkEntry>,
+    ) -> Result<Vec<crate::walk::Unjoined<Pending>>, ReadError> {
+        match entry {
+            Some(entry) => self.pending_children(&entry.node, &Rc::from(entry.path.as_slice())),
+            None => Ok(Vec::new()),
+        }
     }
 
-    fn repeated_name(
-        &mut self,
-        pending: &crate::walk::Unjoined<(Node, DiskKey)>,
-    ) -> Result<(), ReadError> {
-        // As a directory named twice: every record parses, and they disagree about the tree.
-        if self.policy().is_fatal(Severity::Integrity) {
-            let (dir, _) = pending.keep();
-            return Err(ReadError::RepeatedName {
-                tree: dir.tree,
-                directory: dir.inode,
-                name: pending.name().to_vec(),
-            });
-        }
-        Ok(())
+    fn repeated_name(&mut self, pending: &crate::walk::Unjoined<Pending>) -> Result<(), ReadError> {
+        let (dir, ..) = pending.keep();
+        self.volume.pass(ReadError::RepeatedName {
+            tree: dir.tree,
+            directory: dir.inode,
+            name: pending.name().to_vec(),
+        })
     }
 
     fn too_large(limit: usize) -> ReadError {
@@ -2730,6 +3138,10 @@ impl<R: Read + Seek> FsTree for Reader<R> {
         self.limits().max_file_bytes
     }
 
+    fn passed_deviations(&self) -> &PassedDeviations {
+        self.volume.passed_deviations()
+    }
+
     fn walk_tree<E, F>(&mut self, mut visit: F) -> Result<(), E>
     where
         E: From<TreeError>,
@@ -2743,7 +3155,15 @@ impl<R: Read + Seek> FsTree for Reader<R> {
         let mut shared: BTreeMap<(u64, u64), u64> = BTreeMap::new();
         let outcome = self.walk_with::<WalkFail<E>, _>(|reader, entry| {
             let node = entry.node;
-            let kind = node_kind(&node).map_err(WalkFail::Tree)?;
+            let kind = match node_kind(&node) {
+                Ok(kind) => kind,
+                // The root is the tree itself, so there is nothing to go on to past it.
+                Err(e) if entry.path.is_empty() => return Err(WalkFail::Tree(e.into())),
+                // A name whose inode is no kind of file. The walk held it to the policy as it
+                // reached the inode, so one that arrives here is one a lenient read goes on
+                // past.
+                Err(_) => return Ok(()),
+            };
             let mut out = TreeEntry::new(entry.path, kind, node);
             // A directory has one name by construction, so its link count says nothing and it
             // is never a second name for anything. Only a node the image says has more than
@@ -2798,14 +3218,24 @@ impl<R: Read + Seek> FsTree for Reader<R> {
         if !dir.is_dir() {
             return Err(crate::tree::not_a_directory(Family::Btrfs));
         }
-        let entries = self.read_dir(dir)?.into_iter().map(|e| (e.name.clone(), e));
+        let entries = self.read_dir(dir)?;
+        self.hold_names_distinct(dir, &entries)?;
+        let entries = entries.into_iter().map(|e| (e.name.clone(), e));
         let mut out = Vec::new();
         for (name, entry) in crate::tree::listed(Family::Btrfs, self.policy(), entries)? {
             // Through the entry's own key, which is a subvolume's root where the entry names
-            // one: a listing crosses into a subvolume as a walk does.
-            let node = self.step(dir, &entry)?;
-            let kind = node_kind(&node)?;
-            out.push(Child::new(name, kind, node));
+            // one: a listing crosses into a subvolume as a walk does, and passes over what one
+            // passes over.
+            let node = match self.step(dir, &entry) {
+                Ok(node) => node,
+                Err(e) => {
+                    self.pass_over(e)?;
+                    continue;
+                }
+            };
+            if let Ok(kind) = node_kind(&node) {
+                out.push(Child::new(name, kind, node));
+            }
         }
         Ok(out)
     }
@@ -2827,7 +3257,7 @@ impl<R: Read + Seek> FsTree for Reader<R> {
 
 /// What a node is, in the shared frame's words: the one projection a walk, a lookup and a
 /// listing all go through.
-fn node_kind(node: &Node) -> Result<NodeKind, TreeError> {
+fn node_kind(node: &Node) -> Result<NodeKind, ReadError> {
     Ok(match node.item.mode_type() {
         MODE_DIR => NodeKind::Directory,
         MODE_REG => NodeKind::File {
@@ -2844,14 +3274,11 @@ fn node_kind(node: &Node) -> Result<NodeKind, TreeError> {
         }
         MODE_FIFO => NodeKind::Fifo,
         MODE_SOCK => NodeKind::Socket,
-        other => {
-            return Err(TreeError::Malformed {
-                family: Family::Btrfs,
-                detail: format!(
-                    "inode {} of subvolume {} records file type {other:#o}, which names no \
-                     file type",
-                    node.inode, node.tree
-                ),
+        file_type => {
+            return Err(ReadError::BadInodeType {
+                tree: node.tree,
+                inode: node.inode,
+                file_type,
             });
         }
     })
@@ -2986,15 +3413,17 @@ mod tests {
         let mut forge = Forge::new();
         forge.block(FS_TREE_AT, &fs_tree(FS_TREE_AT, objectid::FS_TREE, top));
         forge.block(SUB_TREE_AT, &fs_tree(SUB_TREE_AT, SUB_ID, sub));
-        let mut backref = vec![0u8; 18];
-        RootRef {
-            dirid: ROOT_DIR,
-            sequence: 3,
-            name_len: 6,
-        }
-        .write_to(&mut backref);
-        backref.extend_from_slice(b"nested");
-        forge.root_leaf(&[
+        forge.root_leaf(&the_root_tree_of(vec![
+            ref_of(b"nested"),
+            backref_of(b"nested"),
+        ]));
+        forge
+    }
+
+    /// The root tree's records of the filesystem above: the two trees' items, and `links`, in
+    /// key order.
+    fn the_root_tree_of(links: Vec<(DiskKey, Vec<u8>)>) -> Vec<(DiskKey, Vec<u8>)> {
+        let mut items = vec![
             (
                 DiskKey::new(objectid::FS_TREE, ItemType::ROOT_ITEM, 0),
                 root_item(FS_TREE_AT, 0, ROOT_DIR),
@@ -3003,12 +3432,559 @@ mod tests {
                 DiskKey::new(SUB_ID, ItemType::ROOT_ITEM, 0),
                 root_item(SUB_TREE_AT, 0, ROOT_DIR),
             ),
+        ];
+        items.extend(links);
+        items.sort_by_key(|(key, _)| *key);
+        items
+    }
+
+    /// A record saying a subvolume is linked by the top-level root's entry `name`.
+    fn link_record(name: &[u8]) -> Vec<u8> {
+        let mut record = vec![0u8; 18];
+        RootRef {
+            dirid: ROOT_DIR,
+            sequence: 3,
+            name_len: name.len() as u16,
+        }
+        .write_to(&mut record);
+        record.extend_from_slice(name);
+        record
+    }
+
+    /// The nested subvolume's own record of the entry it is linked by.
+    fn backref_of(name: &[u8]) -> (DiskKey, Vec<u8>) {
+        (
+            DiskKey::new(SUB_ID, ItemType::ROOT_BACKREF, objectid::FS_TREE),
+            link_record(name),
+        )
+    }
+
+    /// The record the top-level tree keeps of the nested subvolume's link.
+    fn ref_of(name: &[u8]) -> (DiskKey, Vec<u8>) {
+        (
+            DiskKey::new(objectid::FS_TREE, ItemType::ROOT_REF, SUB_ID),
+            link_record(name),
+        )
+    }
+
+    fn open_leniently(forge: &Forge) -> Reader<crate::btrfs::forge::Sparse> {
+        Reader::open_with(
+            forge.source(),
+            &OpenOptions::new().policy(ReadPolicy::Lenient),
+        )
+        .expect("a lenient read opens it")
+    }
+
+    /// What `reader` says it has gone on past, as text.
+    fn passed<R: Read + Seek>(reader: &Reader<R>) -> Vec<String> {
+        reader
+            .passed_deviations()
+            .findings()
+            .iter()
+            .map(|finding| finding.detail.clone())
+            .collect()
+    }
+
+    fn paths_of<R: Read + Seek>(reader: &mut Reader<R>) -> Vec<String> {
+        reader
+            .walk()
+            .expect("a walk")
+            .into_iter()
+            .map(|entry| String::from_utf8(entry.path).expect("the fixtures' names are text"))
+            .collect()
+    }
+
+    #[test]
+    fn a_subvolume_is_held_to_the_records_of_where_it_is_linked() {
+        // A subvolume's files are read by way of the one entry its own record names. Where that
+        // record leads nowhere, every entry naming the subvolume reads as the empty directory a
+        // snapshot keeps, so a read that went on would hand back the filesystem without the
+        // subvolume's files and say nothing: a strict open refuses, and a lenient one enters
+        // the subvolume at the entry that names it.
+        let whole = ["", "/above", "/nested", "/nested/within"];
+        let no_entry = {
+            let mut forge = a_filesystem_with_a_subvolume();
+            let top = vec![(
+                DiskKey::new(ROOT_DIR, ItemType::INODE_ITEM, 0),
+                inode_item(MODE_DIR | 0o755, 0, 1),
+            )];
+            forge.block(FS_TREE_AT, &fs_tree(FS_TREE_AT, objectid::FS_TREE, top));
+            forge
+        };
+        let linked = |links| {
+            let mut forge = a_filesystem_with_a_subvolume();
+            forge.root_leaf(&the_root_tree_of(links));
+            forge
+        };
+        for (what, forge, says, reads) in [
             (
-                DiskKey::new(SUB_ID, ItemType::ROOT_BACKREF, objectid::FS_TREE),
-                backref,
+                "a record naming another entry",
+                linked(vec![ref_of(b"nested"), backref_of(b"other")]),
+                "does not name it",
+                &whole[..],
             ),
-        ]);
-        forge
+            (
+                "no record of its own",
+                linked(vec![ref_of(b"nested")]),
+                "keeps no record",
+                &whole[..],
+            ),
+            (
+                "no record at all",
+                linked(Vec::new()),
+                "keeps no record",
+                &whole[..],
+            ),
+            (
+                "records that lead to an entry that is not there",
+                no_entry,
+                "does not name it",
+                &whole[..1],
+            ),
+        ] {
+            assert!(
+                matches!(
+                    Reader::open(forge.source()).err(),
+                    Some(ReadError::BadSubvolume { tree: SUB_ID, fault }) if fault.contains(says)
+                ),
+                "{what}"
+            );
+            let mut reader = open_leniently(&forge);
+            assert_eq!(paths_of(&mut reader), reads, "{what}");
+            assert!(
+                passed(&reader).iter().any(|said| said.contains(says)),
+                "{what}: {:?}",
+                passed(&reader)
+            );
+            let report = reader.scan();
+            let found: Vec<&Anomaly> = report
+                .anomalies()
+                .iter()
+                .filter(|a| a.detail.contains(says))
+                .collect();
+            assert_eq!(found.len(), 1, "{what}: {:?}", report.anomalies());
+            assert_eq!(
+                (found[0].severity, found[0].tree),
+                (Severity::Structural, Some(SUB_ID)),
+                "{what}"
+            );
+        }
+
+        // The parent keeps the same record from its side, which no read goes through: the
+        // subvolume's files are reached, and the two records contradict each other.
+        for links in [
+            vec![ref_of(b"other"), backref_of(b"nested")],
+            vec![backref_of(b"nested")],
+        ] {
+            let forge = linked(links);
+            assert!(matches!(
+                Reader::open(forge.source()).err(),
+                Some(ReadError::SubvolumeLinks { tree: SUB_ID })
+            ));
+            let mut reader = open_leniently(&forge);
+            assert_eq!(paths_of(&mut reader), whole);
+            let report = reader.scan();
+            assert_eq!(report.anomalies().len(), 1, "{:?}", report.anomalies());
+            assert_eq!(report.anomalies()[0].severity, Severity::Integrity);
+        }
+
+        // And a record that leads nowhere beside one that holds is what the pinned checker
+        // accepts: the one that holds is the link.
+        let mut stray = backref_of(b"other");
+        stray.0.offset = 999;
+        let forge = linked(vec![ref_of(b"nested"), backref_of(b"nested"), stray]);
+        let mut reader = open(&forge);
+        assert_eq!(paths_of(&mut reader), whole);
+        assert_eq!(reader.subvolumes()[1].name, b"nested");
+        assert!(reader.scan().is_clean());
+    }
+
+    #[test]
+    fn a_subvolume_with_no_root_directory_is_refused_strictly_and_reads_as_empty_leniently() {
+        // The tree is there and holds no directory for a path into it to continue at: no inode
+        // of the number the root item records, and one that is a file.
+        for (what, root, says) in [
+            ("an empty tree", Vec::new(), "holds no root directory"),
+            (
+                "a root that is a file",
+                vec![(
+                    DiskKey::new(ROOT_DIR, ItemType::INODE_ITEM, 0),
+                    inode_item(MODE_REG | 0o644, 0, 1),
+                )],
+                "another kind of file",
+            ),
+        ] {
+            let mut forge = a_filesystem_with_a_subvolume();
+            forge.block(SUB_TREE_AT, &fs_tree(SUB_TREE_AT, SUB_ID, root));
+            assert!(
+                matches!(
+                    Reader::open(forge.source()).err(),
+                    Some(ReadError::BadSubvolume { tree: SUB_ID, fault }) if fault.contains(says)
+                ),
+                "{what}"
+            );
+            let mut reader = open_leniently(&forge);
+            assert_eq!(paths_of(&mut reader), ["", "/above", "/nested"], "{what}");
+            assert!(reader.lookup(b"/nested").expect("the directory").is_dir());
+            assert_eq!(passed(&reader).len(), 1, "{what}: {:?}", passed(&reader));
+            let report = reader.scan();
+            assert_eq!(
+                report.anomalies().len(),
+                1,
+                "{what}: {:?}",
+                report.anomalies()
+            );
+            assert!(report.anomalies()[0].detail.contains(says), "{what}");
+        }
+
+        // The top-level tree is held to the same, and where it has no root directory there is
+        // nowhere for any path to begin.
+        let mut forge = Forge::populated();
+        forge.block(
+            FS_TREE_AT,
+            &fs_tree(FS_TREE_AT, objectid::FS_TREE, Vec::new()),
+        );
+        assert!(matches!(
+            Reader::open(forge.source()).err(),
+            Some(ReadError::BadSubvolume {
+                tree: objectid::FS_TREE,
+                ..
+            })
+        ));
+        let mut reader = open_leniently(&forge);
+        assert!(matches!(reader.walk(), Err(ReadError::MissingInode { .. })));
+        assert!(!reader.scan().is_clean());
+    }
+
+    #[test]
+    fn an_entry_and_the_inode_it_names_are_held_to_one_file_type() {
+        // The entry says a directory and the inode says a file, so the name's contents are
+        // missing from whichever of the two a read follows. A walk, a listing and a lookup all
+        // go through the inode, and each holds it to what the entry records.
+        let mut items = vec![(
+            DiskKey::new(257, ItemType::INODE_ITEM, 0),
+            inode_item(MODE_REG | 0o644, 0, 1),
+        )];
+        items.extend(root_entry(2, b"sub", 257, DirEntryType::Dir));
+        let forge = a_filesystem_holding(items);
+        let mut strict = open(&forge);
+        let root = strict.root().expect("the root");
+        let is_the_refusal =
+            |err: &ReadError| matches!(err, ReadError::EntryType { name, .. } if name == b"sub");
+        assert!(strict.walk().is_err_and(|e| is_the_refusal(&e)));
+        assert!(strict.lookup(b"/sub").is_err_and(|e| is_the_refusal(&e)));
+        assert!(FsTree::list(&mut strict, &root).is_err());
+
+        let mut reader = open_leniently(&forge);
+        assert!(reader.lookup(b"/sub").expect("the inode").is_file());
+        assert_eq!(paths_of(&mut reader), ["", "/sub"]);
+        assert_eq!(passed(&reader).len(), 1, "{:?}", passed(&reader));
+        assert_eq!(
+            reader.passed_deviations().findings()[0].severity,
+            Severity::Integrity
+        );
+
+        // An entry that records no type says nothing to disagree with.
+        let mut items = vec![(
+            DiskKey::new(257, ItemType::INODE_ITEM, 0),
+            inode_item(MODE_REG | 0o644, 0, 1),
+        )];
+        items.extend(root_entry(2, b"file", 257, DirEntryType::Unknown));
+        open(&a_filesystem_holding(items)).walk().expect("it reads");
+    }
+
+    #[test]
+    fn a_lenient_walk_passes_over_a_name_that_leads_to_nothing_and_reads_the_rest() {
+        // Three names that lead nowhere a strict read follows: an inode the tree does not hold,
+        // a location that is no inode and no subvolume, and an inode that is no kind of file;
+        // and an entry naming one of the filesystem's own trees, which is the empty directory.
+        // Each is refused strictly and passed over leniently, with the file beyond them read.
+        let reaching = |entries: Vec<(DiskKey, Vec<u8>)>| {
+            let mut items = vec![
+                (
+                    DiskKey::new(257, ItemType::INODE_ITEM, 0),
+                    inode_item(MODE_REG | 0o644, 3, 1),
+                ),
+                (
+                    DiskKey::new(257, ItemType::EXTENT_DATA, 0),
+                    inline_extent(b"end"),
+                ),
+                (
+                    DiskKey::new(258, ItemType::INODE_ITEM, 0),
+                    inode_item(0o644, 0, 1),
+                ),
+            ];
+            items.extend(entries);
+            items.extend(root_entry(9, b"last", 257, DirEntryType::RegFile));
+            a_filesystem_holding(items)
+        };
+        let at = |kind: ItemType, id: u64, says: DirEntryType| {
+            entry(ROOT_DIR, 2, b"odd", DiskKey::new(id, kind, 0), says)
+        };
+        for (what, entries, says, seen) in [
+            (
+                "a missing inode",
+                at(ItemType::INODE_ITEM, 9999, DirEntryType::RegFile),
+                "holds no inode 9999",
+                false,
+            ),
+            (
+                "a location that names neither",
+                at(ItemType::EXTENT_DATA, 257, DirEntryType::RegFile),
+                "neither an inode nor a subvolume",
+                false,
+            ),
+            (
+                "an inode of no file type",
+                at(ItemType::INODE_ITEM, 258, DirEntryType::RegFile),
+                "names no file type",
+                false,
+            ),
+            (
+                "a tree that is not a subvolume's",
+                at(ItemType::ROOT_ITEM, objectid::CSUM_TREE, DirEntryType::Dir),
+                "not a subvolume's",
+                true,
+            ),
+        ] {
+            let forge = reaching(entries);
+            let refused = read_strictly(&forge).expect_err(what);
+            assert!(refused.to_string().contains(says), "{what}: {refused}");
+            let mut reader = open_leniently(&forge);
+            let mut names = Vec::new();
+            FsTree::walk_tree::<TreeError, _>(&mut reader, |_, entry| {
+                names.push(entry.path);
+                Ok(())
+            })
+            .unwrap_or_else(|e| panic!("{what}: {e}"));
+            let mut expected = vec![b"".to_vec(), b"/last".to_vec()];
+            if seen {
+                expected.insert(1, b"/odd".to_vec());
+            }
+            assert_eq!(names, expected, "{what}");
+            assert_eq!(passed(&reader).len(), 1, "{what}: {:?}", passed(&reader));
+            assert!(passed(&reader)[0].contains(says), "{what}");
+            let root = reader.root().expect("the root");
+            let listed = FsTree::list(&mut reader, &root).expect("a listing");
+            assert_eq!(listed.len(), expected.len() - 1, "{what}");
+            assert!(!reader.scan().is_clean(), "{what}");
+        }
+    }
+
+    #[test]
+    fn a_lookup_of_a_name_found_twice_answers_as_the_listing_does() {
+        // Two entries under one name, in the hashed copy a lookup goes through and in the
+        // listing. The hashed copy holds the file first and the listing the link first, so a
+        // lookup that took whichever its record holds first would reach another entry than a
+        // walk yields.
+        let mut items = vec![
+            (
+                DiskKey::new(257, ItemType::INODE_ITEM, 0),
+                inode_item(MODE_REG | 0o644, 3, 1),
+            ),
+            (
+                DiskKey::new(257, ItemType::EXTENT_DATA, 0),
+                inline_extent(b"one"),
+            ),
+            (
+                DiskKey::new(258, ItemType::INODE_ITEM, 0),
+                inode_item(MODE_LNK | 0o777, 3, 1),
+            ),
+            (
+                DiskKey::new(258, ItemType::EXTENT_DATA, 0),
+                inline_extent(b"two"),
+            ),
+        ];
+        let first = root_entry(2, b"twice", 258, DirEntryType::Symlink);
+        let second = root_entry(3, b"twice", 257, DirEntryType::RegFile);
+        let hashed = |pair: &[(DiskKey, Vec<u8>)]| {
+            pair.iter()
+                .find(|(key, _)| key.kind == ItemType::DIR_ITEM)
+                .cloned()
+                .expect("the copy a lookup finds")
+        };
+        let (key, mut both) = hashed(&second);
+        both.extend_from_slice(&hashed(&first).1);
+        items.push((key, both));
+        for pair in [first, second] {
+            items.extend(
+                pair.into_iter()
+                    .filter(|(key, _)| key.kind == ItemType::DIR_INDEX),
+            );
+        }
+        let forge = a_filesystem_holding(items);
+
+        let mut strict = open(&forge);
+        for refused in [
+            strict.lookup(b"/twice").err(),
+            strict.lookup_no_follow(b"/twice").err(),
+        ] {
+            assert!(matches!(
+                refused,
+                Some(ReadError::RepeatedName { tree: objectid::FS_TREE, directory: ROOT_DIR, ref name })
+                    if name == b"twice"
+            ));
+        }
+        let mut reader = open_leniently(&forge);
+        let walked = reader.walk().expect("a lenient walk");
+        assert_eq!(walked.len(), 2, "the name once: {walked:?}");
+        let found = reader.lookup_no_follow(b"/twice").expect("the name");
+        assert_eq!(found, walked[1].node);
+        assert!(found.is_symlink());
+        assert_eq!(passed(&reader).len(), 1, "{:?}", passed(&reader));
+    }
+
+    #[test]
+    fn data_a_first_copy_lost_is_read_from_the_second_leniently() {
+        use crate::btrfs::ondisk::BlockGroupFlags;
+        use crate::source::{Metadata, TreeBuilder};
+
+        // Three sectors of a file in a mirrored data block group, with the middle one damaged
+        // in the first copy. The checksum tree says which copy of it holds.
+        let time = Timestamp::from_secs(1_700_000_000);
+        let bytes: Vec<u8> = (0..3 * 4096u32).map(|i| (i % 249) as u8).collect();
+        let mut options = crate::btrfs::FormatOptions::new([0x11; 16], time);
+        options.plan.data_profile = crate::btrfs::Profile::Dup;
+        let tree = TreeBuilder::new().file("/f", bytes.clone(), Metadata::new(0o644, time));
+        let healthy = crate::btrfs::format(tree, 256 << 20, options)
+            .expect("a formattable tree")
+            .into_bytes();
+        let copies: Vec<usize> = {
+            let mut reader = Reader::open(std::io::Cursor::new(&healthy[..])).expect("healthy");
+            let chunk = reader
+                .volume()
+                .chunk_map()
+                .chunks()
+                .iter()
+                .find(|chunk| chunk.flags.contains(BlockGroupFlags::DATA))
+                .expect("a data chunk")
+                .clone();
+            let node = reader.lookup(b"/f").expect("the file");
+            let records = reader
+                .extent_records(&node, 0, u64::MAX)
+                .expect("its extent");
+            assert_eq!(records.len(), 1, "one extent");
+            let within = records[0].1.disk_bytenr - chunk.logical;
+            chunk
+                .copies
+                .iter()
+                .map(|at| (at + within) as usize)
+                .collect()
+        };
+        assert_eq!(copies.len(), 2, "the data is mirrored");
+        for &copy in &copies {
+            assert_eq!(
+                healthy[copy..][..bytes.len()],
+                bytes[..],
+                "both copies hold it"
+            );
+        }
+        let lenient = OpenOptions::new().policy(ReadPolicy::Lenient);
+
+        let mut first = healthy.clone();
+        first[copies[0] + 4096 + 9] ^= 0xff;
+        let mut strict = Reader::open(std::io::Cursor::new(first.clone())).expect("it opens");
+        let node = strict.lookup(b"/f").expect("the file");
+        assert!(matches!(
+            strict.read_data(&node),
+            Err(ReadError::DataChecksum { .. })
+        ));
+        let mut reader =
+            Reader::open_with(std::io::Cursor::new(first.clone()), &lenient).expect("it opens");
+        let node = reader.lookup(b"/f").expect("the file");
+        assert_eq!(reader.read_data(&node).expect("a lenient read"), bytes);
+        assert_eq!(
+            reader.unverified_data().count(),
+            0,
+            "every byte is vouched for"
+        );
+        assert_eq!(passed(&reader).len(), 1, "{:?}", passed(&reader));
+        assert!(passed(&reader)[0].contains("read through copy 1"));
+
+        // Damaged in both, the first copy's bytes are what is handed out, and the sector is one
+        // nothing vouches for.
+        let mut both = first;
+        both[copies[1] + 4096 + 11] ^= 0xff;
+        let mut reader = Reader::open_with(std::io::Cursor::new(both), &lenient).expect("it opens");
+        let node = reader.lookup(b"/f").expect("the file");
+        let mut expected = bytes.clone();
+        expected[4096 + 9] ^= 0xff;
+        assert_eq!(reader.read_data(&node).expect("a lenient read"), expected);
+        assert_eq!(reader.unverified_data().count(), 1);
+        assert_eq!(passed(&reader).len(), 1, "{:?}", passed(&reader));
+
+        // And a first copy the source ends before is passed over the same way: the checksums
+        // hold the second, which is what there is.
+        let without_the_first = || Without {
+            bytes: std::io::Cursor::new(healthy.clone()),
+            gone: copies[0] as u64..(copies[0] + bytes.len()) as u64,
+        };
+        let mut strict = Reader::open(without_the_first()).expect("it opens");
+        let node = strict.lookup(b"/f").expect("the file");
+        assert!(matches!(
+            strict.read_data(&node),
+            Err(ReadError::SourceEnds { .. })
+        ));
+        let mut reader = Reader::open_with(without_the_first(), &lenient).expect("it opens");
+        let node = reader.lookup(b"/f").expect("the file");
+        assert_eq!(reader.read_data(&node).expect("a lenient read"), bytes);
+        assert_eq!(passed(&reader).len(), 1, "{:?}", passed(&reader));
+        assert!(passed(&reader)[0].contains("the source ends before"));
+    }
+
+    /// An image whose bytes over `gone` are past the end of it: a read beginning there finds
+    /// the source ended.
+    struct Without {
+        bytes: std::io::Cursor<Vec<u8>>,
+        gone: std::ops::Range<u64>,
+    }
+
+    impl Read for Without {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.gone.contains(&self.bytes.position()) {
+                return Ok(0);
+            }
+            self.bytes.read(buf)
+        }
+    }
+
+    impl Seek for Without {
+        fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.bytes.seek(pos)
+        }
+    }
+
+    #[test]
+    fn a_file_is_named_once_however_many_of_its_sectors_are_damaged() {
+        // Every sector of one file is damaged. The account of deviations is bounded, so a file
+        // that took an entry of it for each would leave no room for the next damaged file: it
+        // takes one, and each sector is in the record kept of them.
+        let sectors = 40;
+        let covering = vec![DATA_BYTE; sectors * 4096];
+        let mut decayed = covering.clone();
+        for sector in decayed.chunks_mut(4096) {
+            sector[7] ^= 1;
+        }
+        let items = a_file(
+            b"data",
+            MODE_REG | 0o644,
+            covering.len() as u64,
+            addressed_extent(
+                ExtentKind::Regular,
+                DATA_AT,
+                covering.len() as u64,
+                0,
+                covering.len() as u64,
+            ),
+        );
+        let forge = a_checksummed_filesystem_holding(items, &decayed, &covering);
+        let mut reader = open_leniently(&forge);
+        let node = reader.lookup(b"/data").expect("the file");
+        assert_eq!(reader.read_data(&node).expect("a lenient read"), decayed);
+        assert_eq!(reader.unverified_data().count(), sectors);
+        assert_eq!(passed(&reader).len(), 1, "{:?}", passed(&reader));
+        assert!(passed(&reader)[0].contains("inode 257"));
+        assert!(!reader.passed_deviations().has_more());
     }
 
     fn open(forge: &Forge) -> Reader<crate::btrfs::forge::Sparse> {
@@ -3490,14 +4466,6 @@ mod tests {
             .collect();
 
         let mut forge = a_filesystem_with_a_subvolume();
-        let mut backref = vec![0u8; 18];
-        RootRef {
-            dirid: ROOT_DIR,
-            sequence: 3,
-            name_len: 6,
-        }
-        .write_to(&mut backref);
-        backref.extend_from_slice(b"nested");
         let short = |at: u64| {
             let mut item = root_item(at, 0, ROOT_DIR);
             item.truncate(RootItem::LEGACY_SIZE);
@@ -3508,14 +4476,12 @@ mod tests {
                 DiskKey::new(objectid::FS_TREE, ItemType::ROOT_ITEM, 0),
                 short(FS_TREE_AT),
             ),
+            ref_of(b"nested"),
             (
                 DiskKey::new(SUB_ID, ItemType::ROOT_ITEM, 0),
                 short(SUB_TREE_AT),
             ),
-            (
-                DiskKey::new(SUB_ID, ItemType::ROOT_BACKREF, objectid::FS_TREE),
-                backref,
-            ),
+            backref_of(b"nested"),
         ]);
         let mut reader = open(&forge);
         assert_eq!(reader.subvolumes().len(), 2);
@@ -3740,21 +4706,63 @@ mod tests {
     fn a_preallocated_extent_reads_back_as_zeros_rather_than_as_what_is_on_the_volume() {
         // An extent that has been allocated and not written holds whatever the volume held
         // before it. Handing that back would be handing back another file's deleted bytes.
-        let forge = a_filesystem_holding(a_file(
-            b"reserved",
-            MODE_REG | 0o644,
-            4096,
-            addressed_extent(ExtentKind::Prealloc, DATA_AT, 4096, 0, 4096),
-        ));
+        // The checksum tree covers the sector ahead of it and the one behind, and not it.
+        let on_the_volume = [DATA_BYTE; 3 * 4096];
+        let reserved = |at: u64, sectors: u64| {
+            let items = a_file(
+                b"reserved",
+                MODE_REG | 0o644,
+                sectors * 4096,
+                addressed_extent(ExtentKind::Prealloc, DATA_AT, 3 * 4096, at, sectors * 4096),
+            );
+            let mut forge = a_checksummed_filesystem_holding(items, &on_the_volume, &[]);
+            let sum = |sector: u64| {
+                (
+                    DiskKey::new(
+                        objectid::EXTENT_CSUM,
+                        ItemType::EXTENT_CSUM,
+                        DATA_AT + sector * 4096,
+                    ),
+                    crate::btrfs::ondisk::crc32c_over(&on_the_volume[..4096])
+                        .to_le_bytes()
+                        .to_vec(),
+                )
+            };
+            forge.block(
+                CSUM_TREE_AT,
+                &leaf(CSUM_TREE_AT, objectid::CSUM_TREE, &[sum(0), sum(2)]),
+            );
+            forge
+        };
+        let forge = reserved(4096, 1);
         let mut reader = open(&forge);
         let node = reader.lookup(b"/reserved").expect("the file");
-        assert!(
-            reader
-                .read_data(&node)
-                .expect("its bytes")
-                .iter()
-                .all(|&b| b == 0)
-        );
+        assert_eq!(reader.read_data(&node).expect("its bytes"), [0; 4096]);
+        assert!(reader.scan().is_clean());
+
+        // Checksums are recorded for bytes that were written, so a record saying its run never
+        // was contradicts one that covers any sector of it, the first or a later one: the
+        // zeros a read of it returns are not what the file holds.
+        for (at, sectors) in [(0, 2), (4096, 2)] {
+            let forge = reserved(at, sectors);
+            let mut reader = open(&forge);
+            let node = reader.lookup(b"/reserved").expect("the file");
+            assert!(matches!(
+                reader.read_data(&node),
+                Err(ReadError::BadExtent { inode: 257, fault, .. })
+                    if fault.contains("never written")
+            ));
+            let mut reader = open_leniently(&forge);
+            assert_eq!(
+                reader.read_data(&node).expect("a lenient read"),
+                [0; 8192],
+                "as the record has it"
+            );
+            assert_eq!(passed(&reader).len(), 1, "{:?}", passed(&reader));
+            let report = reader.scan();
+            assert_eq!(report.anomalies().len(), 1, "{:?}", report.anomalies());
+            assert!(report.anomalies()[0].detail.contains("never written"));
+        }
     }
 
     #[test]

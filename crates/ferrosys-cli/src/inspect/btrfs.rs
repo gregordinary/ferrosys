@@ -226,14 +226,17 @@ fn label_text(label: &[u8]) -> String {
     }
 }
 
-/// How a subvolume is named in a report: by its own name where it has one, and as the top-level
-/// tree where it does not.
+/// How a subvolume is named in a report: by the name of the entry it is linked by, where there
+/// is one.
 ///
-/// The top-level tree is a subvolume like the others and is the one with no name, because no
-/// directory entry names it — it is what a mount reaches with no `subvol=` at all.
-fn subvolume_name(name: &[u8]) -> String {
-    if name.is_empty() {
+/// The top-level tree is a subvolume like the others and is the one no directory entry names:
+/// it is what a mount reaches with no `subvol=` at all. Any other with no name is one whose
+/// records lead to no entry naming it, which a damaged filesystem read leniently can hold.
+fn subvolume_name(id: u64, name: &[u8]) -> String {
+    if id == ferrosys::btrfs::ondisk::objectid::FS_TREE {
         "<top-level>".to_string()
+    } else if name.is_empty() {
+        "<linked by no entry>".to_string()
     } else {
         render::printable(name)
     }
@@ -302,7 +305,10 @@ fn table(described: &Described) -> String {
             note += ", default";
         }
         line(
-            &format!("Subvolume {}:", subvolume_name(&subvolume.name)),
+            &format!(
+                "Subvolume {}:",
+                subvolume_name(subvolume.id, &subvolume.name)
+            ),
             note,
         );
     }
@@ -391,7 +397,9 @@ mod tests {
     fn the_top_level_tree_is_named_rather_than_left_blank() {
         // It is a subvolume like the others and it is the one no directory entry names, so the
         // report says what it is instead of showing an empty cell.
-        assert_eq!(subvolume_name(b""), "<top-level>");
-        assert_eq!(subvolume_name(b"@home"), "@home");
+        assert_eq!(subvolume_name(5, b""), "<top-level>");
+        assert_eq!(subvolume_name(256, b"@home"), "@home");
+        // And it is the one that is, so a subvolume nothing links to is not a second of them.
+        assert_eq!(subvolume_name(257, b""), "<linked by no entry>");
     }
 }

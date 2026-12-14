@@ -2479,6 +2479,224 @@ fn a_tree_that_leads_to_blocks_it_does_not_describe_is_rejected_and_refused() {
     }
 }
 
+/// Rewrite the item keyed `key` of the one-leaf tree whose block is at `logical`, through
+/// `edit` over the item's data, in every copy.
+#[cfg(feature = "btrfs")]
+fn amend_item(
+    image: &Path,
+    logical: u64,
+    key: (u64, ferrosys::btrfs::ondisk::ItemType, u64),
+    edit: impl Fn(&mut [u8]),
+) {
+    use ferrosys::btrfs::ondisk::{DiskKey, Header, Item};
+
+    let wanted = DiskKey::new(key.0, key.1, key.2);
+    amend_tree_block(image, logical, |block| {
+        let header = Header::read_from(block).expect("a header");
+        assert_eq!(header.level, 0, "the tree is one leaf");
+        let held = (0..header.nritems as usize)
+            .map(|index| Header::SIZE + index * Item::SIZE)
+            .map(|at| Item::read_from(&block[at..]).expect("an item"))
+            .find(|item| item.key == wanted)
+            .unwrap_or_else(|| panic!("the leaf holds {wanted:?}"));
+        let from = Header::SIZE + held.offset as usize;
+        edit(&mut block[from..from + held.size as usize]);
+    });
+}
+
+/// What a strict extraction would write is what a healthy filesystem holds, or it is refused:
+/// each of these is one value of one record the baseline wrote, changed so that the checker
+/// rejects the filesystem and a read of it would lose files or bytes with nothing said.
+///
+/// A subvolume's files are reached by way of the records of the entry it is linked by, a
+/// directory's by way of its inode being a directory, and a file's bytes by way of a record
+/// that says they were written. The gate holds both directions: the strict read refuses, and
+/// the scan of a lenient one is not clean.
+#[test]
+#[cfg(feature = "btrfs")]
+fn what_the_checker_rejects_and_a_read_would_lose_is_refused_and_named() {
+    use ferrosys::btrfs::ondisk::{ItemType, objectid};
+    use ferrosys::btrfs::{OpenOptions, ReadPolicy, Reader, Volume};
+
+    if !suite_ready() {
+        return;
+    }
+    let lab = Lab::new();
+    let source = source_tree(&lab);
+    let healthy = lab.formatted(
+        "linked.img",
+        ORDINARY,
+        &[
+            "-r",
+            source.to_str().expect("a UTF-8 scratch path"),
+            "--subvol",
+            "rw:dir",
+        ],
+    );
+    btrfs_check_clean(&healthy, &["--check-data-csum"]).expect("the control is clean");
+    let everything = walked(&healthy);
+    assert!(
+        everything.iter().any(|(path, _)| path == "/dir/small.txt"),
+        "the subvolume's file is reached: {everything:?}"
+    );
+
+    let mut volume = Volume::open(File::open(&healthy).expect("open")).expect("it opens");
+    let root_tree = volume.root_tree().bytenr;
+    let fs_tree = volume
+        .tree_roots()
+        .expect("the root tree")
+        .into_iter()
+        .find(|root| root.objectid == objectid::FS_TREE)
+        .expect("a filesystem tree")
+        .bytenr;
+    let sub = everything
+        .iter()
+        .find(|(path, _)| path == "/dir")
+        .expect("the subvolume")
+        .1
+        .tree;
+    let inode = |path: &str| {
+        let found = everything.iter().find(|(at, _)| at == path);
+        found.expect("a path of the source").1.inode
+    };
+    let (empty, large) = (inode("/empty"), inode("/large.bin"));
+    let root_item = (sub, ItemType::ROOT_ITEM, 0);
+    let backref = (sub, ItemType::ROOT_BACKREF, objectid::FS_TREE);
+    let forward = (objectid::FS_TREE, ItemType::ROOT_REF, sub);
+    type Edit = Box<dyn Fn(&mut [u8])>;
+    type Row = (&'static str, u64, (u64, ItemType, u64), Edit);
+    let rows: [Row; 8] = [
+        (
+            "the subvolume's own record names another directory",
+            root_tree,
+            backref,
+            Box::new(|data: &mut [u8]| data[0] ^= 1),
+        ),
+        (
+            "the subvolume's own record names another entry",
+            root_tree,
+            backref,
+            Box::new(|data: &mut [u8]| data[18] ^= 1),
+        ),
+        (
+            "the subvolume's own record gives the entry another place",
+            root_tree,
+            backref,
+            Box::new(|data: &mut [u8]| data[8] ^= 1),
+        ),
+        (
+            "the parent's record names another entry",
+            root_tree,
+            forward,
+            Box::new(|data: &mut [u8]| data[18] ^= 1),
+        ),
+        (
+            "the root item counts a record that is not there",
+            root_tree,
+            root_item,
+            Box::new(|data: &mut [u8]| data[216] = 2),
+        ),
+        (
+            "the root item names a root directory its tree does not hold",
+            root_tree,
+            root_item,
+            Box::new(|data: &mut [u8]| data[168] = 99),
+        ),
+        (
+            // The file type is the top four bits of the mode's low half: a directory's are
+            // 0x4 and a regular file's 0x8.
+            "a directory's inode records a file",
+            fs_tree,
+            (empty, ItemType::INODE_ITEM, 0),
+            Box::new(|data: &mut [u8]| data[53] = (data[53] & 0x0f) | 0x80),
+        ),
+        (
+            "a written extent is recorded as never written",
+            fs_tree,
+            (large, ItemType::EXTENT_DATA, 0),
+            Box::new(|data: &mut [u8]| data[20] = 2),
+        ),
+    ];
+    for (index, (what, tree, key, edit)) in rows.into_iter().enumerate() {
+        let image = copy_of(&lab, &healthy, &format!("lost-{index}.img"));
+        amend_item(&image, tree, key, edit);
+        assert!(
+            btrfs_check_clean(&image, &[]).is_err(),
+            "{what}: the checker rejects it, so this is a control"
+        );
+        let read = Reader::open(File::open(&image).expect("open")).and_then(|mut reader| {
+            for entry in reader.walk()? {
+                reader.read_data(&entry.node)?;
+            }
+            Ok(())
+        });
+        assert!(read.is_err(), "{what}: a strict read refuses it");
+        let mut lenient = Reader::open_with(
+            File::open(&image).expect("open"),
+            &OpenOptions::new().policy(ReadPolicy::Lenient),
+        )
+        .unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert!(!lenient.scan().is_clean(), "{what}: the scan names it");
+        for entry in lenient.walk().unwrap_or_else(|e| panic!("{what}: {e}")) {
+            lenient
+                .read_data(&entry.node)
+                .unwrap_or_else(|e| panic!("{what}: {e}"));
+        }
+        assert!(
+            !ferrosys::FsTree::passed_deviations(&lenient).is_empty(),
+            "{what}: a lenient read says what it went on past"
+        );
+    }
+}
+
+/// A filesystem striped over one device is a filesystem on one device, and reads back whole.
+///
+/// The baseline writes `raid0` on a single device as a chunk of one stripe, and the checker
+/// calls the result healthy: every piece of the run is in the one stripe, in order. Each block
+/// group kind takes the profile, so each is read through such a chunk here.
+#[test]
+#[cfg(feature = "btrfs")]
+fn a_filesystem_striped_over_one_device_reads_back_whole() {
+    use ferrosys::btrfs::{Reader, ondisk::BlockGroupFlags};
+
+    if !suite_ready() {
+        return;
+    }
+    let lab = Lab::new();
+    let source = source_tree(&lab);
+    let from = source.to_str().expect("a UTF-8 scratch path");
+    for (index, profiles) in [
+        &["-d", "raid0"][..],
+        &["-m", "raid0"],
+        &["-d", "raid0", "-m", "raid0"],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut args = vec!["-r", from];
+        args.extend(profiles);
+        let image = lab.formatted(&format!("striped-{index}.img"), ORDINARY, &args);
+        btrfs_check_clean(&image, &["--check-data-csum"]).expect("the checker accepts it");
+        let mut reader = Reader::open(File::open(&image).expect("open")).expect("it opens");
+        assert!(
+            reader
+                .volume()
+                .chunk_map()
+                .chunks()
+                .iter()
+                .any(|chunk| chunk.flags.contains(BlockGroupFlags::RAID0)),
+            "{profiles:?}: the baseline wrote a striped chunk"
+        );
+        let node = reader.lookup(b"/large.bin").expect("the file");
+        assert_eq!(
+            reader.read_data(&node).expect("its bytes"),
+            LARGE_FILE_PATTERN.repeat(LARGE_FILE_REPEATS),
+            "{profiles:?}"
+        );
+        assert!(reader.scan_with_data().is_clean(), "{profiles:?}");
+    }
+}
+
 /// The two places the superblock records the map from logical addresses onto the device, and
 /// the copies of the superblock itself, are each held to say the same thing.
 ///
@@ -2542,7 +2760,7 @@ fn a_mapping_or_a_superblock_copy_that_contradicts_the_live_one_is_refused() {
     );
     assert!(matches!(
         read_back(&moved),
-        Err(ReadError::BadChunk { logical, .. }) if logical == system
+        Err(ReadError::BootstrapConflict { logical, .. }) if logical == system
     ));
     let mut reader =
         Reader::open_with(File::open(&moved).expect("open"), &lenient).expect("it opens");

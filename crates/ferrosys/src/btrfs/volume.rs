@@ -28,6 +28,7 @@ use std::sync::Arc;
 
 use crate::cache::BlockCache;
 use crate::compress::Algorithm;
+use crate::finding::{Deviation as _, PassedDeviations, Severity};
 use crate::io::{Bounded, io_error, offset_of, read_exact_at, read_exact_into};
 use crate::{Limits, OpenOptions, ReadPolicy};
 
@@ -38,6 +39,7 @@ use super::ondisk::{
     MIN_BLOCK_SIZE, MIRRORS, ParseError, RootItem, SUPER_INFO_SIZE, SuperBlock, holds_mirror,
     objectid,
 };
+use super::scan::{Anomaly, Category, mirror_anomaly, owner_anomaly};
 
 /// Every `incompat` bit this crate understands well enough to read a filesystem carrying it.
 ///
@@ -164,12 +166,21 @@ pub enum Mirror {
 }
 
 impl Mirror {
-    /// The transaction this copy was written by, or [`None`] where there is no copy to ask.
+    /// The transaction this copy of the filesystem records, or [`None`] where the location
+    /// holds no copy of it whose record can be relied on.
     #[must_use]
     pub const fn generation(self) -> Option<u64> {
         match self {
-            Mirror::Present { generation } => Some(generation),
-            _ => None,
+            Mirror::Present { generation }
+            | Mirror::Diverged { generation }
+            | Mirror::Unreadable { generation } => Some(generation),
+            Mirror::OutsideDevice
+            | Mirror::Truncated
+            | Mirror::Absent
+            | Mirror::Damaged
+            | Mirror::Unverifiable { .. }
+            | Mirror::Misplaced { .. }
+            | Mirror::Foreign => None,
         }
     }
 }
@@ -232,6 +243,9 @@ pub struct Volume<R> {
     /// Chunks the chunk tree maps differently from the bootstrap array, under a lenient read.
     /// See [`bootstrap_conflicts`](Self::bootstrap_conflicts).
     bootstrap_conflicts: Vec<u64>,
+    /// The deviations the reads of this volume met and went on past. See
+    /// [`passed_deviations`](Self::passed_deviations).
+    passed: PassedDeviations,
     /// The bytes the source holds from `base` on, measured at open through the caller's
     /// region. See [`source_bytes`](Self::source_bytes).
     source_bytes: u64,
@@ -245,6 +259,23 @@ pub(super) struct ReadThrough {
     pub(super) copy: usize,
     /// What the first copy failed.
     pub(super) fault: String,
+}
+
+impl ReadThrough {
+    /// The tree block at `logical`, read this way, as a deviation.
+    pub(super) fn anomaly(&self, logical: u64) -> Anomaly {
+        Anomaly {
+            category: Category::Tree,
+            severity: Severity::Integrity,
+            tree: None,
+            logical: Some(logical),
+            detail: format!(
+                "the first copy of this tree block failed its checks ({}), and it was read \
+                 through copy {}",
+                self.fault, self.copy
+            ),
+        }
+    }
 }
 
 impl<R: Read + Seek> Volume<R> {
@@ -408,6 +439,13 @@ impl<R: Read + Seek> Volume<R> {
                     for &(index, generation) in &passed_over {
                         volume.mirrors[index] = Mirror::Unreadable { generation };
                     }
+                    // What a strict read refuses of the copies, a lenient one has now read past.
+                    let live = volume.superblock.generation;
+                    for (index, state) in volume.mirrors.into_iter().enumerate() {
+                        if let Some(anomaly) = mirror_anomaly(index, state, live) {
+                            volume.passed.note(anomaly.to_finding(0));
+                        }
+                    }
                     return Ok(volume);
                 }
                 Err((refusal, returned)) => {
@@ -535,6 +573,7 @@ impl<R: Read + Seek> Volume<R> {
             read_through: BTreeMap::new(),
             owned_by_another: BTreeMap::new(),
             bootstrap_conflicts: Vec::new(),
+            passed: PassedDeviations::new(),
             source_bytes,
         };
         // The chunk tree whole, since nothing else can be found without it, and the top of
@@ -582,6 +621,31 @@ impl<R: Read + Seek> Volume<R> {
     #[must_use]
     pub fn source_bytes(&self) -> u64 {
         self.source_bytes
+    }
+
+    /// Each deviation from the format that a read of this volume met and went on past: every
+    /// place a strict read stops and a lenient one does not, the open included. Empty under a
+    /// strict read.
+    #[must_use]
+    pub fn passed_deviations(&self) -> &PassedDeviations {
+        &self.passed
+    }
+
+    /// A deviation the read in progress met: an error where the policy refuses it, and
+    /// otherwise one the read goes on past, kept for
+    /// [`passed_deviations`](Self::passed_deviations).
+    pub(super) fn pass(&mut self, err: ReadError) -> Result<(), ReadError> {
+        let anomaly = Anomaly::of(&err);
+        if self.policy.is_fatal(anomaly.severity) {
+            return Err(err);
+        }
+        self.passed.note(anomaly.to_finding(0));
+        Ok(())
+    }
+
+    /// Keep `anomaly`, which a lenient read has gone on past.
+    pub(super) fn note(&mut self, anomaly: &Anomaly) {
+        self.passed.note(anomaly.to_finding(0));
     }
 
     /// The map from logical addresses to places on the device, complete once the chunk tree
@@ -740,13 +804,12 @@ impl<R: Read + Seek> Volume<R> {
             match self.read_copy(logical, physical, len, generation) {
                 Ok(block) => {
                     if let Some(fault) = first {
-                        self.read_through.insert(
-                            logical,
-                            ReadThrough {
-                                copy,
-                                fault: fault.to_string(),
-                            },
-                        );
+                        let through = ReadThrough {
+                            copy,
+                            fault: fault.to_string(),
+                        };
+                        self.passed.note(through.anomaly(logical).to_finding(0));
+                        self.read_through.insert(logical, through);
                     }
                     self.cache.insert(logical, block.clone());
                     return Ok(block);
@@ -775,7 +838,8 @@ impl<R: Read + Seek> Volume<R> {
     ) -> Result<TreeBlock, ReadError> {
         let offset =
             offset_of(self.base, physical, 1).ok_or(ReadError::UnmappedLogical { logical, len })?;
-        let bytes = read_exact_at(&mut self.src, offset, len as usize)?;
+        let bytes = read_exact_at(&mut self.src, offset, len as usize)
+            .map_err(|e| source_fault(e, logical, len))?;
 
         if !self.checksum.holds(&bytes) {
             return Err(ReadError::BadChecksum {
@@ -827,6 +891,8 @@ impl<R: Read + Seek> Volume<R> {
     /// Record that the block at `logical`, reached through a tree that shares no block with
     /// another, records `owner` as the tree it belongs to.
     pub(super) fn found_owned_by(&mut self, logical: u64, owner: u64) {
+        self.passed
+            .note(owner_anomaly(logical, owner).to_finding(0));
         self.owned_by_another.insert(logical, owner);
     }
 
@@ -854,21 +920,33 @@ impl<R: Read + Seek> Volume<R> {
     /// back the bytes at an address and says nothing about whether they are the right ones.
     ///
     /// The whole run must be inside one chunk, which is what the map guarantees for any extent
-    /// a filesystem allocated: an extent never straddles a chunk boundary.
+    /// a filesystem allocated: an extent never straddles a chunk boundary. Where the chunk is
+    /// mirrored, the first copy is the one read.
     ///
     /// # Errors
     ///
-    /// [`ReadError::UnmappedLogical`] where the chunk map does not cover the whole run, and
-    /// [`ReadError::Io`] where the source does not reach that far.
+    /// [`ReadError::UnmappedLogical`] where the chunk map does not cover the whole run,
+    /// [`ReadError::SourceEnds`] where the source ends before the run does, and
+    /// [`ReadError::Io`] where the source fails.
     pub fn read_at(&mut self, logical: u64, buf: &mut [u8]) -> Result<(), ReadError> {
+        self.read_copy_at(logical, 0, buf)
+    }
+
+    /// [`read_at`](Self::read_at), from copy number `copy` of the run, counted from zero in the
+    /// chunk's stripe order. The run's chunk has that many copies.
+    pub(super) fn read_copy_at(
+        &mut self,
+        logical: u64,
+        copy: usize,
+        buf: &mut [u8],
+    ) -> Result<(), ReadError> {
         let len = buf.len() as u64;
-        let physical = self.chunks.translate(logical, len)?;
+        let physical = self.chunks.copies_of(logical, len)?[copy];
         let offset =
             offset_of(self.base, physical, 1).ok_or(ReadError::UnmappedLogical { logical, len })?;
         // Straight into the caller's buffer: this is the per-sector step of a data verify,
         // where an allocating read would cost a fresh buffer per sector of the volume.
-        read_exact_into(&mut self.src, offset, buf)?;
-        Ok(())
+        read_exact_into(&mut self.src, offset, buf).map_err(|e| source_fault(e, logical, len))
     }
 
     /// Read the chunk tree through the bootstrap map, adding every chunk it names.
@@ -926,13 +1004,9 @@ impl<R: Read + Seek> Volume<R> {
                 if repeated == *existing {
                     continue;
                 }
-                if self.policy == ReadPolicy::Strict {
-                    return Err(ReadError::BadChunk {
-                        logical: key.offset,
-                        fault: "the chunk tree maps this chunk differently from the superblock's \
-                                bootstrap array",
-                    });
-                }
+                self.pass(ReadError::BootstrapConflict {
+                    logical: key.offset,
+                })?;
                 self.bootstrap_conflicts.push(key.offset);
                 continue;
             }
@@ -1218,15 +1292,15 @@ impl TreeBlock {
 /// A filesystem beyond this reader is beyond it through every copy, and a source that fails
 /// fails for them all; neither is an answer another copy changes.
 fn names_unreadable_trees(refusal: &ReadError) -> bool {
-    match refusal {
+    !matches!(
+        refusal,
         ReadError::UnsupportedFeatures { .. }
-        | ReadError::UnsupportedChecksum { .. }
-        | ReadError::UnsupportedProfile { .. }
-        | ReadError::MultiDevice { .. }
-        | ReadError::MirrorDisagreement { .. } => false,
-        ReadError::Io { kind, .. } => *kind == std::io::ErrorKind::UnexpectedEof,
-        _ => true,
-    }
+            | ReadError::UnsupportedChecksum { .. }
+            | ReadError::UnsupportedProfile { .. }
+            | ReadError::MultiDevice { .. }
+            | ReadError::MirrorDisagreement { .. }
+            | ReadError::Io { .. }
+    )
 }
 
 /// Whether two superblock records are copies of one: the same bytes outside the checksum
@@ -1301,13 +1375,23 @@ fn check_readable(sb: &SuperBlock) -> Result<(), ReadError> {
 /// The three checks a copy is held to, and the source ending before the copy does. Any other
 /// failure of the source is the source's, and reading a second place on it is no remedy.
 fn is_this_copys(fault: &ReadError) -> bool {
-    match fault {
+    matches!(
+        fault,
         ReadError::BadChecksum { .. }
-        | ReadError::BadTreeBlock { .. }
-        | ReadError::WrongGeneration { .. } => true,
-        ReadError::Io { kind, .. } => *kind == std::io::ErrorKind::UnexpectedEof,
-        _ => false,
+            | ReadError::BadTreeBlock { .. }
+            | ReadError::WrongGeneration { .. }
+            | ReadError::SourceEnds { .. }
+    )
+}
+
+/// What a read of the `len` bytes at `logical` that failed with `err` reports: a source that
+/// ended is one shorter than the filesystem on it, which is the filesystem's own fault at that
+/// address, and any other failure is the source's.
+fn source_fault(err: std::io::Error, logical: u64, len: u64) -> ReadError {
+    if err.kind() == std::io::ErrorKind::UnexpectedEof {
+        return ReadError::SourceEnds { logical, len };
     }
+    err.into()
 }
 
 /// What reading a btrfs can fail on.
@@ -1455,6 +1539,28 @@ pub enum ReadError {
         logical: u64,
         /// How many bytes were wanted there.
         len: u64,
+    },
+    /// The source ends before bytes the filesystem maps to it do, so the source is shorter than
+    /// the filesystem it holds. Every copy of the bytes was looked for where the read is a
+    /// lenient one.
+    #[error("the source ends before the {len} bytes at the logical address {logical} do")]
+    #[non_exhaustive]
+    SourceEnds {
+        /// The address.
+        logical: u64,
+        /// How many bytes were wanted there.
+        len: u64,
+    },
+    /// The chunk tree maps a chunk of the superblock's bootstrap array to another place than
+    /// the array does. The array's mapping is the one that read the chunk tree.
+    #[error(
+        "the chunk tree maps the chunk at {logical} differently from the superblock's bootstrap \
+         array, whose mapping read the chunk tree"
+    )]
+    #[non_exhaustive]
+    BootstrapConflict {
+        /// The chunk's logical start.
+        logical: u64,
     },
     /// A tree block was written by another transaction than the one its root item or its
     /// parent's pointer records for it.
@@ -1614,6 +1720,66 @@ pub enum ReadError {
         directory: u64,
         /// The name listed twice.
         name: Vec<u8>,
+    },
+    /// A directory entry records one file type and what it names another. A lookup answers from
+    /// the entry without reaching the inode on some paths and from the inode on others, so the
+    /// name is two kinds of thing. A strict read refuses it, and a lenient one takes the
+    /// inode's own account.
+    #[error(
+        "the entry {} of directory inode {directory} of subvolume {tree} records one file type \
+         and inode {inode}, which it names, another",
+        crate::escape::printable(.name)
+    )]
+    #[non_exhaustive]
+    EntryType {
+        /// The subvolume the directory is in.
+        tree: u64,
+        /// The directory's inode.
+        directory: u64,
+        /// The name the entry is under.
+        name: Vec<u8>,
+        /// The inode it names, or the id of the subvolume.
+        inode: u64,
+    },
+    /// An inode records a mode naming no file type, so what its name leads to is no kind of
+    /// file.
+    #[error(
+        "inode {inode} of subvolume {tree} records file type {file_type:#o}, which names no \
+         file type"
+    )]
+    #[non_exhaustive]
+    BadInodeType {
+        /// The subvolume.
+        tree: u64,
+        /// The inode.
+        inode: u64,
+        /// The file-type bits its mode records.
+        file_type: u32,
+    },
+    /// A subvolume cannot be reached as the filesystem says it is: its record of where it is
+    /// linked leads to no entry naming it, so no path reaches what it holds, or its tree holds
+    /// no root directory for one to continue in. A strict read refuses the filesystem. A
+    /// lenient one enters the subvolume at any entry naming it, and reads one with no root
+    /// directory as empty.
+    #[error("subvolume {tree}: {fault}")]
+    #[non_exhaustive]
+    BadSubvolume {
+        /// The subvolume's id.
+        tree: u64,
+        /// What is wrong with it.
+        fault: &'static str,
+    },
+    /// The records of where a subvolume is linked do not say the same thing: the subvolume's
+    /// own, its parent's, and the count of the second in the subvolume's root item. Every file
+    /// of it is reached by way of its own.
+    #[error(
+        "the records of the entry subvolume {tree} is linked by, its own, its parent's and its \
+         root item's count of them, do not agree"
+    )]
+    #[non_exhaustive]
+    SubvolumeLinks {
+        /// The subvolume's id.
+        tree: u64,
     },
     /// A directory entry names something that is neither an inode nor a subvolume.
     #[error("an entry of inode {inode} in subvolume {tree}: {fault} (item type {kind})")]
@@ -2386,6 +2552,24 @@ mod tests {
         let lenient = Volume::open_with(short, OpenOptions::new().policy(ReadPolicy::Lenient))
             .expect("lenient");
         assert_eq!(lenient.mirrors()[1], Mirror::Truncated);
+        assert_eq!(lenient.mirrors()[1].generation(), None);
+        let passed = lenient.passed_deviations().findings();
+        assert_eq!(passed.len(), 1, "{passed:?}");
+        assert!(passed[0].detail.contains("copy 1 of the superblock"));
+    }
+
+    #[test]
+    fn every_copy_that_records_a_transaction_answers_with_it() {
+        for (state, generation) in [
+            (Mirror::Present { generation: 7 }, Some(7)),
+            (Mirror::Diverged { generation: 8 }, Some(8)),
+            (Mirror::Unreadable { generation: 9 }, Some(9)),
+            (Mirror::Damaged, None),
+            (Mirror::Foreign, None),
+            (Mirror::OutsideDevice, None),
+        ] {
+            assert_eq!(state.generation(), generation, "{state:?}");
+        }
     }
 
     #[test]
@@ -2442,7 +2626,7 @@ mod tests {
         assert!(
             matches!(
                 Volume::open(forge.source()).err(),
-                Some(ReadError::BadChunk { logical, .. }) if logical == CHUNK_LOGICAL
+                Some(ReadError::BootstrapConflict { logical }) if logical == CHUNK_LOGICAL
             ),
             "a strict open refuses two mappings of one chunk"
         );
@@ -2452,6 +2636,7 @@ mod tests {
         )
         .expect("a lenient open keeps the bootstrap's mapping");
         assert_eq!(lenient.bootstrap_conflicts(), [CHUNK_LOGICAL]);
+        assert_eq!(lenient.passed_deviations().findings().len(), 1);
         assert_eq!(lenient.chunk_map().len(), 1);
         assert_eq!(
             lenient.chunk_map().chunks()[0].copies,

@@ -92,6 +92,42 @@ pub struct Anomaly {
     pub detail: String,
 }
 
+impl Anomaly {
+    /// What a read stopped at, or went on past, as a deviation: graded as
+    /// [`walk_anomaly`] grades it, at the tree and the address it names.
+    pub(super) fn of(err: &ReadError) -> Self {
+        let (category, severity) = walk_anomaly(err);
+        let (tree, logical) = place(err);
+        Self {
+            category,
+            severity,
+            tree,
+            logical,
+            detail: err.to_string(),
+        }
+    }
+}
+
+/// The tree and the logical address `err` names, where it names one.
+const fn place(err: &ReadError) -> (Option<u64>, Option<u64>) {
+    match *err {
+        ReadError::RepeatedDirectory { tree, .. }
+        | ReadError::RepeatedName { tree, .. }
+        | ReadError::EntryType { tree, .. }
+        | ReadError::BadDirEntry { tree, .. }
+        | ReadError::BadInodeType { tree, .. }
+        | ReadError::MissingInode { tree, .. }
+        | ReadError::BadSubvolume { tree, .. }
+        | ReadError::SubvolumeLinks { tree } => (Some(tree), None),
+        ReadError::BootstrapConflict { logical } => (Some(objectid::CHUNK_TREE), Some(logical)),
+        ReadError::DataChecksum { logical }
+        | ReadError::MissingDataChecksum { logical }
+        | ReadError::SourceEnds { logical, .. } => (None, Some(logical)),
+        ReadError::LiveLogTree { log_root } => (None, Some(log_root)),
+        _ => (None, None),
+    }
+}
+
 impl Deviation for Anomaly {
     fn severity(&self) -> Severity {
         self.severity
@@ -190,51 +226,84 @@ impl Scan {
 /// copy the device has no room for was never written and is not a fault, one that is missing or
 /// fails its checksum is an integrity finding, and one recording another place as its own is
 /// what an image carved out at the wrong offset looks like.
-pub(super) fn mirror_anomaly(state: Mirror, live: u64) -> Option<(Severity, &'static str)> {
-    match state {
-        Mirror::OutsideDevice => None,
-        Mirror::Present { generation } if generation == live => None,
-        Mirror::Present { .. } => Some((
+pub(super) fn mirror_anomaly(index: usize, state: Mirror, live: u64) -> Option<Anomaly> {
+    let (severity, detail) = match state {
+        Mirror::OutsideDevice => return None,
+        Mirror::Present { generation } if generation == live => return None,
+        Mirror::Present { .. } => (
             Severity::Conformance,
             "a copy of the superblock is behind the live one",
-        )),
-        Mirror::Truncated => Some((
+        ),
+        Mirror::Truncated => (
             Severity::Structural,
             "the source is shorter than the device it describes, so this copy is not in it",
-        )),
-        Mirror::Absent => Some((
+        ),
+        Mirror::Absent => (
             Severity::Integrity,
             "a copy of the superblock the device has room for is missing",
-        )),
-        Mirror::Damaged => Some((
+        ),
+        Mirror::Damaged => (
             Severity::Integrity,
             "a copy of the superblock fails its own checksum",
-        )),
-        Mirror::Unverifiable { .. } => Some((
+        ),
+        Mirror::Unverifiable { .. } => (
             Severity::Integrity,
             "a copy of the superblock names a checksum algorithm the format does not define",
-        )),
-        Mirror::Misplaced { .. } => Some((
+        ),
+        Mirror::Misplaced { .. } => (
             Severity::Integrity,
             "a copy of the superblock records another place as its own, which is what an image \
              carved out of a disk at the wrong offset looks like",
-        )),
-        Mirror::Diverged { .. } => Some((
+        ),
+        Mirror::Diverged { .. } => (
             Severity::Integrity,
             "a copy of the superblock at the live generation differs from the live one outside \
              its checksum and its own location, so it is not a copy of it",
-        )),
-        Mirror::Foreign => Some((
+        ),
+        Mirror::Foreign => (
             Severity::Integrity,
             "a copy of the superblock the device has room for belongs to another filesystem",
-        )),
-        Mirror::Unreadable { .. } => Some((
+        ),
+        Mirror::Unreadable { .. } => (
             Severity::Integrity,
             "a copy of the superblock is newer than the one the filesystem was read through, \
              and the trees it names cannot be read",
-        )),
+        ),
+    };
+    Some(Anomaly {
+        category: Category::Superblock,
+        severity,
+        tree: None,
+        logical: None,
+        detail: format!("copy {index} of the superblock: {detail}"),
+    })
+}
+
+/// A tree block at `logical` that records `owner` as the tree it belongs to, where it was
+/// reached through another that shares no block.
+pub(super) fn owner_anomaly(logical: u64, owner: u64) -> Anomaly {
+    Anomaly {
+        category: Category::Tree,
+        severity: Severity::Structural,
+        tree: None,
+        logical: Some(logical),
+        detail: format!(
+            "the block was reached through a tree that shares no block with another, and \
+             records another as its owner: {}",
+            tree_name(owner)
+        ),
     }
 }
+
+/// How a live log tree is graded: the one grade a strict read refuses at and a lenient read
+/// reports at.
+///
+/// Above cosmetic, which is where every other family here puts the record of an unclean
+/// unmount, and for the one reason that sets this family apart: the log tree holds writes,
+/// and this reader hands back the filesystem without them. The trees it reads are sound and
+/// a driver produced the state, so it is a deviation from what a read can answer for and no
+/// damage.
+const LIVE_LOG_SEVERITY: Severity = Severity::Conformance;
 
 /// How a failure met while walking one tree is reported rather than returned.
 ///
@@ -248,12 +317,25 @@ pub(super) fn walk_anomaly(err: &ReadError) -> (Category, Severity) {
         ReadError::Io { kind, .. } if *kind != std::io::ErrorKind::UnexpectedEof => {
             (Category::Source, Severity::Structural)
         }
-        ReadError::BadChecksum { .. } | ReadError::DataChecksum { .. } => {
-            (Category::Tree, Severity::Integrity)
-        }
-        ReadError::BadItem { .. } | ReadError::BadRootItem { .. } => {
-            (Category::Item, Severity::Structural)
-        }
+        ReadError::BadChecksum { .. } => (Category::Tree, Severity::Integrity),
+        ReadError::DataChecksum { .. } => (Category::Data, Severity::Integrity),
+        // Nothing says such bytes are wrong, and the pinned checker accepts a file holding a
+        // sector of them (observed): what is missing is the record that would say.
+        ReadError::MissingDataChecksum { .. } => (Category::Data, Severity::Conformance),
+        ReadError::LiveLogTree { .. } => (Category::Superblock, LIVE_LOG_SEVERITY),
+        ReadError::MirrorDisagreement { .. } => (Category::Superblock, Severity::Integrity),
+        ReadError::BootstrapConflict { .. } => (Category::ChunkMap, Severity::Integrity),
+        // Every record parses, and the records disagree about the tree of files they make.
+        ReadError::RepeatedDirectory { .. }
+        | ReadError::RepeatedName { .. }
+        | ReadError::EntryType { .. }
+        | ReadError::SubvolumeLinks { .. } => (Category::Item, Severity::Integrity),
+        ReadError::BadItem { .. }
+        | ReadError::BadRootItem { .. }
+        | ReadError::BadDirEntry { .. }
+        | ReadError::BadInodeType { .. }
+        | ReadError::MissingInode { .. }
+        | ReadError::BadSubvolume { .. } => (Category::Item, Severity::Structural),
         ReadError::UnmappedLogical { .. }
         | ReadError::ChunkOverlap { .. }
         | ReadError::BadChunk { .. }
@@ -353,9 +435,10 @@ mod tests {
         // A copy the device has no room for was never written, which is the format's own rule
         // rather than a fault — and reporting one would make every small filesystem look
         // damaged.
-        assert!(mirror_anomaly(Mirror::OutsideDevice, 8).is_none());
-        assert!(mirror_anomaly(Mirror::Present { generation: 8 }, 8).is_none());
+        assert!(mirror_anomaly(1, Mirror::OutsideDevice, 8).is_none());
+        assert!(mirror_anomaly(1, Mirror::Present { generation: 8 }, 8).is_none());
         for state in [
+            Mirror::Foreign,
             Mirror::Present { generation: 7 },
             Mirror::Truncated,
             Mirror::Absent,
@@ -365,7 +448,12 @@ mod tests {
             Mirror::Diverged { generation: 8 },
             Mirror::Unreadable { generation: 9 },
         ] {
-            assert!(mirror_anomaly(state, 8).is_some(), "{state:?}");
+            let anomaly = mirror_anomaly(1, state, 8).unwrap_or_else(|| panic!("{state:?}"));
+            assert!(
+                anomaly.detail.starts_with("copy 1 of the superblock: "),
+                "{state:?}: {}",
+                anomaly.detail
+            );
         }
     }
 

@@ -2281,7 +2281,12 @@ checksum covers.
 
 A tree block in a mirrored block group has a copy in each stripe. A strict read refuses a
 block whose first copy fails those checks. A lenient read takes the next copy, failing only
-where every copy fails, and `scan` names the block and which copy served it.
+where every copy fails, and `scan` names the block and which copy served it. File data in a
+mirrored block group is read the same way, the checksum recorded for each sector deciding
+which copy of it holds.
+
+Every place a lenient read goes on and a strict one stops is kept. `passed_deviations`, on
+the reader and on the volume beneath it, says what they were.
 
 ### What it refuses to read at all
 
@@ -2363,6 +2368,16 @@ name in the filesystem rather than every name in one tree. Any other entry namin
 subvolume is the one a snapshot keeps for a nested subvolume. It reads as an empty directory
 whose `Node::stub` is true.
 
+The backref is therefore the one way to a subvolume's files. Where it leads to no entry naming
+the subvolume, every entry that does reads as empty, and the files are gone from the read with
+nothing said. So opening a filesystem holds each subvolume to it. A strict open refuses the
+filesystem, and a lenient one enters the subvolume at the entry that names it. The same goes
+for a subvolume whose tree holds no root directory, which a lenient read shows as empty.
+
+An entry also records what type of file it names. A strict read refuses one that disagrees
+with the inode. A lenient read takes the inode's word, and passes over a name that leads to no
+inode at all.
+
 A run of a file that was never written reads back as zeros, and the format spells that two
 ways. With `no-holes` there is no extent record at all, and a reader has to notice the
 absence. Without it there is a record whose extent address is zero. A preallocated extent
@@ -2386,7 +2401,8 @@ sit in a leaf, whose own checksum covers them. A hole and a preallocated extent 
 to check, and a file whose inode carries `NODATASUM` has no
 checksums recorded at all. A run with no checksum recorded is reported rather than passed.
 Treating a missing record as a pass would make the whole check vacuous on the one image it
-most matters for.
+most matters for. A checksum recorded under a preallocated extent is the reverse: the run was
+written, and the zeros it reads as are not what the file holds. That too is a refusal.
 
 ### Scanning a whole filesystem
 
@@ -2396,9 +2412,10 @@ most matters for.
 **A live log tree**. A filesystem that was not cleanly unmounted has a nonzero `log_root`, and
 the committed trees are stale with respect to it. The btrfs reader never replays a log tree,
 so what it reads is the last committed transaction. The finding says so, after the sentence
-every family uses for a filesystem left mounted. It is cosmetic, since the image is
-conformant and every byte read is trustworthy. The message says what is *missing* rather
-than which field held an unexpected value.
+every family uses for a filesystem left mounted. Its grade is conformance, the one a strict
+open refuses at: every byte read is trustworthy, and the filesystem holds writes this reader
+does not hand back. The message says what is *missing* rather than which field held an
+unexpected value.
 
 **A tree block read through a later copy**. Its first copy failed its checks, so a lenient
 read took the next one. The finding names the block and the copy that served it, at the
