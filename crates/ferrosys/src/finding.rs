@@ -547,6 +547,79 @@ pub trait Deviation {
     fn is_source_failure(&self) -> bool;
 }
 
+/// The deviations a read met and read on through, each held once.
+///
+/// A lenient read rejects no image: where it meets a deviation a strict read refuses, it reads
+/// on and hands back what the filesystem holds as best it can. This is its account of where it
+/// did, which is what lets a caller say of what it was handed that the filesystem departed
+/// from its format on the way. A strict read holds none, since it stops at the first.
+///
+/// It is the account of the reads one reader has made and no others: a deviation nothing read
+/// is not here, and finding every one an image holds is a scan's work.
+/// [`FsTree::passed_deviations`](crate::FsTree::passed_deviations) hands it out.
+///
+/// At most [`MAX`](Self::MAX) are held, and [`has_more`](Self::has_more) says where a read met
+/// another past them, so what an image can make a reader hold is bounded.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct PassedDeviations {
+    findings: Vec<Finding>,
+    more: bool,
+}
+
+impl PassedDeviations {
+    /// The most deviations one account holds.
+    pub const MAX: usize = 100;
+
+    /// An account of a read that has met none.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            findings: Vec::new(),
+            more: false,
+        }
+    }
+
+    /// The deviations met, in the order the reads met them.
+    #[must_use]
+    pub fn findings(&self) -> &[Finding] {
+        &self.findings
+    }
+
+    /// Whether a read met another deviation once [`MAX`](Self::MAX) were held.
+    #[must_use]
+    pub fn has_more(&self) -> bool {
+        self.more
+    }
+
+    /// Whether the reads met none.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.findings.is_empty() && !self.more
+    }
+
+    /// Record `finding`, which the read in progress goes on past. One already held is the same
+    /// place read again, and is held once.
+    ///
+    /// Compiled where a family is: with none there is no read to meet one.
+    #[cfg(any(
+        feature = "ext",
+        feature = "fat",
+        feature = "exfat",
+        feature = "btrfs",
+        feature = "apfs"
+    ))]
+    pub(crate) fn note(&mut self, finding: Finding) {
+        if self.more || self.findings.contains(&finding) {
+            return;
+        }
+        if self.findings.len() == Self::MAX {
+            self.more = true;
+            return;
+        }
+        self.findings.push(finding);
+    }
+}
+
 /// Build a [`Finding`] from a family's severity, subsystem, description, and named
 /// coordinates, resolving the one coordinate that addresses bytes into an offset.
 ///
@@ -1083,6 +1156,28 @@ mod tests {
                 .collect(),
             detail: "something is wrong".to_string(),
         }
+    }
+
+    #[cfg(feature = "ext")]
+    #[test]
+    fn what_a_read_passed_over_is_held_once_and_up_to_its_bound() {
+        let mut passed = PassedDeviations::new();
+        assert!(passed.is_empty() && !passed.has_more());
+
+        let at = |block| finding(Severity::Integrity, "Inode", &[("block", block)]);
+        passed.note(at(0));
+        passed.note(at(0));
+        assert_eq!(passed.findings(), [at(0)], "one place read twice is one");
+
+        for block in 0..PassedDeviations::MAX as u64 {
+            passed.note(at(block));
+        }
+        assert_eq!(passed.findings().len(), PassedDeviations::MAX);
+        assert!(!passed.has_more(), "the bound is met and not passed");
+
+        passed.note(at(u64::MAX));
+        assert_eq!(passed.findings().len(), PassedDeviations::MAX);
+        assert!(passed.has_more() && !passed.is_empty());
     }
 
     #[test]

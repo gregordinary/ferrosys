@@ -364,8 +364,8 @@ pub use source::{
 // many families a build carries.
 mod finding;
 pub use finding::{
-    Coordinate, Deviation, FINDINGS_SCHEMA_VERSION, Family, Finding, FindingReport, ScanReport,
-    Severity,
+    Coordinate, Deviation, FINDINGS_SCHEMA_VERSION, Family, Finding, FindingReport,
+    PassedDeviations, ScanReport, Severity,
 };
 
 // Where a filesystem begins, how strictly it is read, and what one read may allocate — the

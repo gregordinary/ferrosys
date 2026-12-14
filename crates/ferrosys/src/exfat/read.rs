@@ -1438,7 +1438,7 @@ impl ReadError {
 impl From<ReadError> for TreeError {
     fn from(err: ReadError) -> Self {
         match err {
-            ReadError::Io { kind, message } => TreeError::Io { kind, message },
+            ReadError::Io { kind, message } => TreeError::source(Family::ExFat, kind, message),
             ReadError::FileTooLarge { .. } => {
                 TreeError::limit(Family::ExFat, Bound::FileBytes, &err)
             }

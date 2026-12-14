@@ -4476,7 +4476,7 @@ fn a_tree_deeper_than_a_walk_builds_scans_clean_and_lists_as_a_limit_whichever_f
         let out = run(&["extract", path, "--list"]);
         let said = String::from_utf8_lossy(&out.stderr);
         assert_eq!(code(&out), OPERATIONAL, "{family}: {said}");
-        assert!(said.contains("read exceeded a limit"), "{family}: {said}");
+        assert!(said.contains("limit reached"), "{family}: {said}");
         assert!(!said.contains("--max-file-bytes"), "{family}: {said}");
     }
 }

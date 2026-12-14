@@ -48,7 +48,7 @@ use crate::csum::{Checksummer, Crc32c};
 use crate::extent::{ExtentNode, MAX_EXTENT_DEPTH, parse_node, tail_offset};
 use crate::feature::{FeatureSet, Incompat, LARGE_FILE_MIN_SIZE, Profile, RoCompat};
 use crate::fidelity::Synthesis;
-use crate::finding::{Family, Finding, Findings, Severity};
+use crate::finding::{Family, Finding, Findings, PassedDeviations, Severity};
 use crate::geometry::carries_superblock;
 use crate::io::{Bounded, offset_of, read_exact_at};
 use crate::model::ROOT_INO;
@@ -2097,6 +2097,8 @@ pub struct Reader<R> {
     /// walk holds to the blocks the image has
     /// ([`spend_directory_blocks`](Self::spend_directory_blocks)).
     walk_dir_blocks: u64,
+    /// The deviations the reads of this reader met and went on past.
+    passed: PassedDeviations,
 }
 
 /// What became of a journal needing recovery when the filesystem was opened.
@@ -2312,6 +2314,7 @@ impl<R: Read + Seek> Reader<R> {
             state_on_disk,
             journal: None,
             walk_dir_blocks: 0,
+            passed: PassedDeviations::new(),
         };
         if needs_recovery {
             reader.recover()?;
@@ -2744,6 +2747,18 @@ impl<R: Read + Seek> Reader<R> {
     /// The most blocks one [`read_run`](Self::read_run) reads at this block size.
     fn max_run_blocks(&self) -> usize {
         (MAX_RUN_BYTES / self.block_size.max(1)).max(1)
+    }
+
+    /// A deviation the read in progress met: an error where the policy refuses it, and
+    /// otherwise one the read goes on past, kept for
+    /// [`passed_deviations`](crate::FsTree::passed_deviations).
+    fn pass(&mut self, err: ReadError) -> Result<(), ReadError> {
+        let anomaly = err.anomaly();
+        if self.policy.is_fatal(anomaly.severity) {
+            return Err(err);
+        }
+        self.passed.note(anomaly.to_finding(self.block_size as u32));
+        Ok(())
     }
 
     /// Replay the journal of a filesystem that needs recovery, and lay it over every read.
@@ -6709,9 +6724,7 @@ impl<R: Read + Seek> crate::walk::Walk for Reader<R> {
                 inode: number,
                 file_type: inode.mode & 0o170000,
             };
-            if self.policy.is_fatal(err.anomaly().severity) {
-                return Err(err);
-            }
+            self.pass(err)?;
         }
         Ok(WalkEntry {
             path,
@@ -6732,23 +6745,15 @@ impl<R: Read + Seek> crate::walk::Walk for Reader<R> {
     }
 
     fn repeated(&mut self, entry: &WalkEntry) -> Result<(), ReadError> {
-        let err = ReadError::RepeatedDirectory {
+        self.pass(ReadError::RepeatedDirectory {
             inode: entry.number,
-        };
-        if self.policy.is_fatal(err.anomaly().severity) {
-            return Err(err);
-        }
-        Ok(())
+        })
     }
 
     fn repeated_name(&mut self, pending: &crate::walk::Unjoined<u32>) -> Result<(), ReadError> {
-        let err = ReadError::RepeatedName {
+        self.pass(ReadError::RepeatedName {
             inode: *pending.keep(),
-        };
-        if self.policy.is_fatal(err.anomaly().severity) {
-            return Err(err);
-        }
-        Ok(())
+        })
     }
 
     fn too_large(limit: usize) -> ReadError {
@@ -6819,7 +6824,7 @@ impl<R: Read + Seek> Reader<R> {
 impl From<ReadError> for TreeError {
     fn from(err: ReadError) -> Self {
         match err {
-            ReadError::Io { kind, message } => TreeError::Io { kind, message },
+            ReadError::Io { kind, message } => TreeError::source(Family::Ext, kind, message),
             ReadError::UnsupportedIncompat { .. }
             | ReadError::UnsupportedLayout { .. }
             | ReadError::Encrypted { .. } => TreeError::Unsupported {
@@ -6889,6 +6894,10 @@ impl<R: Read + Seek> FsTree for Reader<R> {
 
     fn max_file_bytes(&self) -> u64 {
         self.limits.max_file_bytes
+    }
+
+    fn passed_deviations(&self) -> &PassedDeviations {
+        &self.passed
     }
 
     fn walk_tree<E, F>(&mut self, mut visit: F) -> Result<(), E>

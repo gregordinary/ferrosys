@@ -1017,6 +1017,50 @@ fn a_budget_bounds_what_the_files_of_one_extraction_write_between_them() {
 }
 
 #[test]
+fn a_budget_counts_the_attributes_an_extraction_writes() {
+    // An image may store one value for any number of nodes, and an extraction writes it for
+    // each, so the values count as the files' bytes do. Counted before the entry's name is
+    // created, so the one that passes the budget leaves nothing behind.
+    let time = Timestamp::from_secs(FAKE);
+    let meta = ferrosys::ext::Metadata::new(0o644, time);
+    let mut source = ferrosys::ext::TreeBuilder::new();
+    for name in ["a", "b", "c"] {
+        source = source
+            .file(format!("/{name}").into_bytes(), b"", meta)
+            .xattr(b"user.note".to_vec(), vec![b'x'; 1_000]);
+    }
+    let image = format(source, 16 * MIB, opts()).expect("format the image");
+    let host = tempfile::tempdir().expect("temp dir");
+    let extract = |out: &std::path::Path, budget| {
+        let mut reader = Reader::open(io::Cursor::new(image.as_bytes())).expect("open");
+        DirectorySink::new(out)
+            .expect("open the destination")
+            .skip_privileged()
+            .skip_unsupported()
+            .budget(budget)
+            .write_tree(&mut reader)
+    };
+
+    let short = destination(&host, "short");
+    let err = extract(&short, 2_999).expect_err("the third attribute passes the budget");
+    assert!(
+        matches!(
+            &err,
+            HostError::Read {
+                source: ferrosys::TreeError::LimitExceeded {
+                    bound: ferrosys::Bound::TotalBytes,
+                    ..
+                },
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    assert!(short.join("b").exists() && !short.join("c").exists());
+    extract(&destination(&host, "whole"), 3_000).expect("a tree within its budget");
+}
+
+#[test]
 fn a_file_of_zeros_is_written_as_a_hole_and_reads_back_whole() {
     // What a hole in the image reads as, and what an unwritten tail reads as: zeros, to the
     // length the file declares. Written out they would cost the destination that length, so

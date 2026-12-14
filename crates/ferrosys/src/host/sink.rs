@@ -115,8 +115,8 @@ use crate::path::{canonical_parts, is_hostile_component};
 use crate::source::Metadata;
 use crate::time::Timestamp;
 use crate::tree::{
-    Attributes, BODY_WINDOW, Budget, FsTree, NodeKind, TreeEntry, TreeError, flags_not_carried,
-    walk_contents,
+    Attributes, BODY_WINDOW, Budget, FsTree, NodeKind, TreeEntry, TreeError, attribute_bytes,
+    flags_not_carried, walk_contents,
 };
 use crate::xattr::Xattr;
 
@@ -324,13 +324,15 @@ impl DirectorySink {
         self
     }
 
-    /// Hold the file content this extraction writes to `bytes`, summed over its files.
+    /// Hold the file content and the attribute values this extraction writes to `bytes`,
+    /// summed over its entries.
     ///
     /// Each file's length is one the filesystem declares, and
     /// [`Limits::max_file_bytes`](crate::Limits::max_file_bytes) holds each alone. Many files
     /// that each declare a length within that cap, and store none of it, make a tree of their
-    /// sum from an image of any size. A file whose length takes the sum past `bytes` is
-    /// refused before its name is created, as [`TreeError::LimitExceeded`] naming
+    /// sum from an image of any size, and so do many nodes whose attributes the image stores as
+    /// one value between them. An entry that takes the sum past `bytes` is refused before its
+    /// name is created, as [`TreeError::LimitExceeded`] naming
     /// [`Bound::TotalBytes`](crate::Bound::TotalBytes). A second name for a file is a link in
     /// the tree and counts nothing.
     ///
@@ -419,6 +421,9 @@ impl DirectorySink {
                 // carries its mode, ownership, times, and attributes across. Its own metadata
                 // waits, like every directory's, until its children are written.
                 let attrs = tree.stat(&entry.node, &synthesis)?;
+                state
+                    .budget
+                    .declare(|| tree.family(), b"/", attribute_bytes(&attrs))?;
                 state.note_synthesis(&attrs, b"/");
                 state.note_flags(tree, &entry.node, b"/")?;
                 state.settle_root()?;
@@ -566,6 +571,9 @@ impl Extraction<'_> {
         }
 
         let attrs = tree.stat(&entry.node, synthesis)?;
+        // Counted with the file's own length below, before a name is made for either.
+        self.budget
+            .declare(|| tree.family(), &entry.path, attribute_bytes(&attrs))?;
         self.note_synthesis(&attrs, &entry.path);
         self.note_flags(tree, &entry.node, &entry.path)?;
 

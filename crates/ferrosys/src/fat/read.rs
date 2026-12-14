@@ -1348,7 +1348,7 @@ impl<R: Read + Seek> crate::walk::Walk for Reader<R> {
 impl From<ReadError> for TreeError {
     fn from(err: ReadError) -> Self {
         match err {
-            ReadError::Io { kind, message } => TreeError::Io { kind, message },
+            ReadError::Io { kind, message } => TreeError::source(Family::Fat, kind, message),
             ReadError::FileTooLarge { .. } => TreeError::limit(Family::Fat, Bound::FileBytes, &err),
             ReadError::PathTooLong { .. } => TreeError::limit(Family::Fat, Bound::PathBytes, &err),
             ReadError::WalkTooLarge { .. } => TreeError::limit(Family::Fat, Bound::Entries, &err),

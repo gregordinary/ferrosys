@@ -4138,7 +4138,7 @@ impl<E> From<ReadError> for WalkFail<E> {
 impl From<ReadError> for TreeError {
     fn from(err: ReadError) -> Self {
         match err {
-            ReadError::Io { kind, message } => TreeError::Io { kind, message },
+            ReadError::Io { kind, message } => TreeError::source(Family::Apfs, kind, message),
             ReadError::FileTooLarge { .. } | ReadError::AttributeTooLarge { .. } => {
                 TreeError::limit(Family::Apfs, Bound::FileBytes, &err)
             }

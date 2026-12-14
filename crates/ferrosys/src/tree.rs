@@ -22,7 +22,7 @@
 //! knowing which family invented it.
 
 use crate::fidelity::{Property, Synthesis};
-use crate::finding::Family;
+use crate::finding::{Family, PassedDeviations};
 use crate::source::Metadata;
 use crate::xattr::Xattr;
 
@@ -52,12 +52,14 @@ pub(crate) const BODY_WINDOW: usize = 1 << 20;
 pub enum TreeError {
     /// The underlying source could not be read or sought.
     ///
+    /// A failure of the environment, and no verdict on the filesystem: a disk that returns an
+    /// error, or a permission withheld. A source that *ends* before what the filesystem says
+    /// it holds is a property of what is being read, and is
+    /// [`Malformed`](Self::Malformed) whichever family reads it.
+    ///
     /// The `kind` is [`std::io::Error`]'s own classification, kept beside the message rather
-    /// than folded into it because it is what a caller *acts* on: a truncated image
-    /// ([`UnexpectedEof`](std::io::ErrorKind::UnexpectedEof)) is a property of what is being
-    /// read, while a permission failure
-    /// ([`PermissionDenied`](std::io::ErrorKind::PermissionDenied)) is a property of the
-    /// environment, and telling them apart should not require matching on text.
+    /// than folded into it because it is what a caller *acts* on, and acting on it should not
+    /// require matching on text.
     ///
     /// It does not appear in the rendered message, because the message already says it:
     /// `message` is the underlying error rendered by [`std::io::Error`], which opens with the
@@ -76,7 +78,8 @@ pub enum TreeError {
         message: String,
     },
     /// The filesystem's bytes are not what its format requires: a structure did not parse,
-    /// a reference pointed outside the image, or something failed its own checksum.
+    /// a reference pointed outside the image, something failed its own checksum, or the
+    /// source ends before the filesystem does.
     #[error("malformed {family} filesystem: {detail}", family = .family.as_str())]
     #[non_exhaustive]
     Malformed {
@@ -95,13 +98,13 @@ pub enum TreeError {
         /// That reader's own message.
         detail: String,
     },
-    /// A read would have exceeded a bound: one the caller set through
-    /// [`Limits`](crate::Limits), or the longest path a walk builds.
+    /// A read or an extraction would have exceeded a bound: one the caller set, through
+    /// [`Limits`](crate::Limits) or as a sink's budget, or the longest path a walk builds.
     ///
     /// No verdict that the filesystem is malformed: a sound one can reach the caller's caps
     /// and the longest path. [`Bound::Entries`] is also reached by an image whose storage
     /// describes fewer names than it claims.
-    #[error("{family} read exceeded a limit: {detail}", family = .family.as_str())]
+    #[error("{family} limit reached: {detail}", family = .family.as_str())]
     #[non_exhaustive]
     LimitExceeded {
         /// The family whose reader stopped.
@@ -130,6 +133,27 @@ pub enum TreeError {
 }
 
 impl TreeError {
+    /// What a read of `family`'s source that failed with `kind` reports.
+    ///
+    /// A source that ended is one shorter than the filesystem on it, which is the image's own
+    /// fault and the same verdict in every family; any other failure is the source's.
+    #[cfg(any(
+        feature = "ext",
+        feature = "fat",
+        feature = "exfat",
+        feature = "btrfs",
+        feature = "apfs"
+    ))]
+    pub(crate) fn source(family: Family, kind: std::io::ErrorKind, message: String) -> Self {
+        if kind == std::io::ErrorKind::UnexpectedEof {
+            return TreeError::Malformed {
+                family,
+                detail: format!("the source ends before the filesystem does: {message}"),
+            };
+        }
+        TreeError::Io { kind, message }
+    }
+
     /// What a read `bound` stopped reports, in `family`'s words: `reason` is the family's own
     /// account of the bound it reached.
     pub(crate) fn limit(family: Family, bound: Bound, reason: &impl std::fmt::Display) -> Self {
@@ -146,8 +170,9 @@ impl TreeError {
 /// [`FileBytes`](Self::FileBytes) is the caller's, set through [`Limits`](crate::Limits), and a
 /// read past it is one a larger setting carries out. [`Entries`](Self::Entries) is the
 /// caller's cap too, or the names the image's storage has room to describe where that is
-/// lower, which a well-formed filesystem never reaches. [`PathBytes`](Self::PathBytes) is this
-/// crate's own and has no setting.
+/// lower, which a well-formed filesystem never reaches. [`TotalBytes`](Self::TotalBytes) is the
+/// caller's as well, set on the sink an extraction writes through.
+/// [`PathBytes`](Self::PathBytes) is this crate's own and has no setting.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[non_exhaustive]
 pub enum Bound {
@@ -162,18 +187,20 @@ pub enum Bound {
     /// nested deeper than the paths a walk hands out reach. Every format here holds such a
     /// tree, and a scan reads one whole.
     PathBytes,
-    /// A sink's budget, which is the caller's: the files of one extraction declaring more
-    /// bytes between them than the sink was told it may write.
+    /// A sink's budget, which is the caller's: the files and the attributes of one extraction
+    /// declaring more bytes between them than the sink was told it may write.
     TotalBytes,
 }
 
-/// What one extraction may write as file content, and how much of it its files have declared.
+/// What one extraction may write as file content and attribute values, and how much of it its
+/// entries have declared.
 ///
 /// A file's length is a claim the image makes, and [`Limits::max_file_bytes`](crate::Limits)
 /// holds each claim alone. A tree of many files, each within that cap and each a hole or an
-/// unwritten tail that reads as zeros, declares their sum, and an extraction writes it. The
-/// budget is what holds the sum. It is a sink's, since the sum is of one extraction and a
-/// reader serves any number of them.
+/// unwritten tail that reads as zeros, declares their sum, and an extraction writes it. So does
+/// a tree whose nodes' attributes name one stored value between them, which is written once
+/// for each. The budget is what holds the sum. It is a sink's, since the sum is of one
+/// extraction and a reader serves any number of them.
 #[cfg(any(
     feature = "tar",
     all(feature = "dir", any(target_os = "linux", target_os = "android"))
@@ -193,7 +220,8 @@ impl Budget {
         Self { cap, declared: 0 }
     }
 
-    /// Count the `size` bytes the file at `path` declares, before any of them is written.
+    /// Count the `size` bytes the entry at `path` declares, as its content or as the values of
+    /// its attributes, before any of them is written.
     ///
     /// `family` names the family the error reports, and is called only when the count passes
     /// the budget.
@@ -226,8 +254,8 @@ impl Budget {
                 family(),
                 Bound::TotalBytes,
                 &format_args!(
-                    "{}: the files reached so far declare {} bytes between them, more than \
-                     the {}-byte budget this extraction is held to",
+                    "{}: the entries reached so far declare {} bytes of content and attributes \
+                     between them, more than the {}-byte budget this extraction is held to",
                     crate::escape::printable(path),
                     self.declared,
                     self.cap
@@ -726,6 +754,18 @@ pub trait FsTree {
     /// A [`TreeError`] where what the account is read from cannot be read.
     fn usage(&mut self) -> Result<Usage, TreeError>;
 
+    /// What this reader has read on through: each deviation from its format that a read met and
+    /// went past, where a strict read stops. Empty for a strict reader, and for a lenient one
+    /// whose reads met none.
+    ///
+    /// A caller that drains a filesystem leniently asks this afterwards, and learns whether
+    /// what it was handed is what a strict read would have handed it. The bytes of a file that
+    /// failed their checksum are named here, as a structure that did is.
+    fn passed_deviations(&self) -> &PassedDeviations {
+        static NONE: PassedDeviations = PassedDeviations::new();
+        &NONE
+    }
+
     /// Refuse a file whose declared length is past the cap this read is held to — the
     /// caller's [`Limits::max_file_bytes`](crate::Limits::max_file_bytes), which defaults to
     /// no cap at all.
@@ -833,6 +873,29 @@ pub struct Survey {
     /// The bytes its regular files declare between them, a file with more than one name
     /// counted once: what an extraction of the tree writes as file content.
     pub file_bytes: u64,
+    /// The bytes the values of its extended attributes hold between them, a node with more
+    /// than one name counted once: what an extraction writes beside the file content.
+    ///
+    /// A filesystem may store one value for any number of nodes, so the sum has no relation
+    /// to the room the values take in the image.
+    pub attribute_bytes: u64,
+}
+
+impl Survey {
+    /// The bytes an extraction of the tree writes as file content and attribute values, which
+    /// is what a sink's budget counts.
+    #[must_use]
+    pub const fn declared_bytes(&self) -> u64 {
+        self.file_bytes.saturating_add(self.attribute_bytes)
+    }
+}
+
+/// The bytes the values of `attrs`' extended attributes hold between them.
+pub(crate) fn attribute_bytes(attrs: &Attributes) -> u64 {
+    attrs
+        .xattrs
+        .iter()
+        .fold(0, |sum, xattr| sum.saturating_add(xattr.value.len() as u64))
 }
 
 /// Ask of every entry in `tree` what an extraction asks of it before reading a file's bytes,
@@ -853,12 +916,15 @@ pub fn survey<T: FsTree>(tree: &mut T, synthesis: &Synthesis) -> Result<Survey, 
     let mut found = Survey::default();
     walk_contents(tree, |tree, entry| -> Result<(), TreeError> {
         found.entries += 1;
-        tree.stat(&entry.node, synthesis)?;
         // A second name for a node is written as a link to the first, which states the node
-        // once.
+        // once, so it is asked about once.
         if entry.shared.is_some_and(|id| !seen.insert(id)) {
             return Ok(());
         }
+        let attrs = tree.stat(&entry.node, synthesis)?;
+        found.attribute_bytes = found
+            .attribute_bytes
+            .saturating_add(attribute_bytes(&attrs));
         tree.bsd_flags(&entry.node)?;
         match entry.kind {
             NodeKind::Symlink => {
@@ -947,6 +1013,54 @@ pub(crate) enum WalkFail<R, E> {
 #[cfg(test)]
 mod tests {
     use super::{NodeKind, TreeEntry};
+
+    #[cfg(feature = "ext")]
+    #[test]
+    fn a_survey_counts_a_nodes_attributes_once_however_many_names_it_has() {
+        use crate::ext::{FormatOptions, format};
+        use crate::source::{Metadata, TreeBuilder};
+        use crate::time::Timestamp;
+
+        let time = Timestamp::from_secs(1_700_000_000);
+        let meta = Metadata::new(0o644, time);
+        let source = TreeBuilder::new()
+            .file(b"/a".to_vec(), b"four", meta)
+            .xattr(b"user.k".to_vec(), vec![7; 30])
+            .hardlink(b"/b".to_vec(), b"/a".to_vec(), meta)
+            .hardlink(b"/c".to_vec(), b"/a".to_vec(), meta);
+        let options = FormatOptions::new([1; 16], time, [2; 16]);
+        let image = format(source, 8 << 20, options)
+            .expect("format")
+            .into_bytes();
+        let mut reader = crate::read::Reader::open(std::io::Cursor::new(image)).expect("open");
+
+        let found = super::survey(&mut reader, &Default::default()).expect("survey");
+        assert_eq!(found.entries, 4, "the root and three names");
+        assert_eq!(found.file_bytes, 4);
+        assert_eq!(found.attribute_bytes, 30);
+        assert_eq!(found.declared_bytes(), 34);
+    }
+
+    #[cfg(feature = "ext")]
+    #[test]
+    fn a_source_that_ends_is_the_images_fault_and_one_that_fails_is_not() {
+        use super::TreeError;
+        use crate::finding::Family;
+        use std::io::ErrorKind;
+
+        let of = |kind| TreeError::source(Family::Ext, kind, "why".to_string());
+        assert!(matches!(
+            of(ErrorKind::UnexpectedEof),
+            TreeError::Malformed { .. }
+        ));
+        assert!(matches!(
+            of(ErrorKind::PermissionDenied),
+            TreeError::Io {
+                kind: ErrorKind::PermissionDenied,
+                ..
+            }
+        ));
+    }
 
     #[cfg(feature = "ext")]
     #[test]

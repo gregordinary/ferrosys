@@ -2689,7 +2689,7 @@ impl<E> From<ReadError> for WalkFail<E> {
 impl From<ReadError> for TreeError {
     fn from(err: ReadError) -> Self {
         match err {
-            ReadError::Io { kind, message } => TreeError::Io { kind, message },
+            ReadError::Io { kind, message } => TreeError::source(Family::Btrfs, kind, message),
             ReadError::FileTooLarge { .. } => {
                 TreeError::limit(Family::Btrfs, Bound::FileBytes, &err)
             }
