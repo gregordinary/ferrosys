@@ -12,7 +12,7 @@ Input is rustdoc's JSON output, which is nightly-only and versioned: the script
 asserts the format version it was written against rather than guessing at a
 changed schema. Regenerate with `ci/public-api.sh --bless`.
 
-Three details the snapshot carries deliberately, because each is a contract this
+Four details the snapshot carries deliberately, because each is a contract this
 crate makes and none is visible in one item's signature:
 
 - `#[non_exhaustive]`, on items and on individual enum variants. Whether a type
@@ -25,6 +25,9 @@ crate makes and none is visible in one item's signature:
   block with parameters or a `where` clause ends with that block's header, and a
   trait implementation is rendered with its parameters, its `where` clause, and
   the associated types and constants it sets.
+- An implementation for a type of another crate: one of this crate's traits for a
+  `Vec`, or a conversion into an error of the standard library's. It belongs to no
+  type here, and a caller who passes that `Vec` is compiled by it all the same.
 
 An item of a kind this renderer has no line for stops the run. A surface with a
 kind left out is a snapshot that reads as complete and is narrower than the crate.
@@ -70,12 +73,15 @@ class Renderer:
         # rendered under both; the same type at the same path is rendered once, which
         # is what stops a re-export cycle.
         self.seen: set[tuple[int, str]] = set()
+        # The `impl` blocks rendered under the type they are written for.
+        self.rendered_impls: set[int] = set()
 
     # ── entry point ──
 
     def render(self) -> list[str]:
         crate_name = self.index[self.root]["name"]
         self.walk_module(self.root, crate_name)
+        self.render_impls_for_other_crates()
         return sorted(self.lines)
 
     def emit(self, line: str) -> None:
@@ -288,14 +294,14 @@ class Renderer:
             impl = impl_item["inner"]["impl"]
             if impl["is_synthetic"] or impl.get("blanket_impl") is not None:
                 continue
+            self.rendered_impls.add(impl_id)
             # What the block asks of its parameters, and the type it is written for with
             # the arguments it gives it: `impl<R: Read> Reader<R>` and `impl Reader<File>`
             # are different promises about the same methods.
             generics = self.generics(impl["generics"])
             where = self.where_clause(impl["generics"])
             target = self.impl_target(impl["for"], path)
-            trait = impl.get("trait")
-            if trait is None:
+            if impl.get("trait") is None:
                 # A block that asks nothing adds nothing to its items' lines.
                 block = f" in impl{generics} {target}{where}" if generics or where else ""
                 for member_id in impl["items"]:
@@ -306,29 +312,73 @@ class Renderer:
                         member, f"{path}::{member['name']}", in_trait=False, block=block
                     )
                 continue
-            trait_name = trait["path"]
-            if trait_name in AUTO_TRAITS:
+            self.render_trait_impl(impl, target, path)
+
+    def render_trait_impl(self, impl: dict, target: str, path: str) -> None:
+        """Render a trait implementation written for `target`, whose associated items are
+        named under `path`."""
+        trait = impl["trait"]
+        trait_name = trait["path"]
+        if trait_name in AUTO_TRAITS:
+            return
+        generics = self.generics(impl["generics"])
+        where = self.where_clause(impl["generics"])
+        negative = "!" if impl["is_negative"] else ""
+        unsafe = "unsafe " if impl.get("is_unsafe") else ""
+        args = self.generic_args(trait.get("args"))
+        self.emit(f"{unsafe}impl{generics} {negative}{trait_name}{args} for {target}{where}")
+        # The associated types and constants the implementation sets. A method's signature
+        # is the trait's, and these are the part of an implementation a consumer names:
+        # `<Reader as FsTree>::Node`.
+        for member_id in impl["items"]:
+            member = self.index.get(member_id)
+            if member is None:
                 continue
-            negative = "!" if impl["is_negative"] else ""
-            unsafe = "unsafe " if impl.get("is_unsafe") else ""
-            args = self.generic_args(trait.get("args"))
-            self.emit(f"{unsafe}impl{generics} {negative}{trait_name}{args} for {target}{where}")
-            # The associated types and constants the implementation sets. A method's
-            # signature is the trait's, and these are the part of an implementation a
-            # consumer names: `<Reader as FsTree>::Node`.
-            for member_id in impl["items"]:
-                member = self.index.get(member_id)
-                if member is None:
-                    continue
-                kind, inner = next(iter(member["inner"].items()))
-                name = f"<{path} as {trait_name}{args}>::{member['name']}"
-                if kind == "assoc_type" and inner.get("type") is not None:
-                    self.emit(
-                        f"pub type {name}{self.generics(inner.get('generics'))}"
-                        f" = {self.ty(inner['type'])}"
-                    )
-                elif kind == "assoc_const":
-                    self.emit(f"pub const {name}: {self.ty(inner['type'])}")
+            kind, inner = next(iter(member["inner"].items()))
+            name = f"<{path} as {trait_name}{args}>::{member['name']}"
+            if kind == "assoc_type" and inner.get("type") is not None:
+                self.emit(
+                    f"pub type {name}{self.generics(inner.get('generics'))}"
+                    f" = {self.ty(inner['type'])}"
+                )
+            elif kind == "assoc_const":
+                self.emit(f"pub const {name}: {self.ty(inner['type'])}")
+
+    def render_impls_for_other_crates(self) -> None:
+        """Render each trait implementation no type of this crate carries.
+
+        One that names an item of this crate a consumer cannot reach, the trait, the type or
+        an argument of either, is nothing a consumer can call, and is left out.
+        """
+        here = self.index[self.root]["crate_id"]
+        reached = {item_id for item_id, _ in self.seen}
+        for impl_id, item in self.index.items():
+            impl = item["inner"].get("impl")
+            if impl is None or item["crate_id"] != here or impl_id in self.rendered_impls:
+                continue
+            if impl.get("trait") is None or impl["is_synthetic"]:
+                continue
+            if impl.get("blanket_impl") is not None:
+                continue
+            named = self.named_here([impl["trait"], impl["for"]], here)
+            if named <= reached:
+                target = self.ty(impl["for"])
+                self.render_trait_impl(impl, target, target)
+
+    def named_here(self, node: object, here: int) -> set[int]:
+        """Every item of this crate a type or a trait reference names, at any depth."""
+        found: set[int] = set()
+        if isinstance(node, dict):
+            # A path to an item carries the item's id beside the path.
+            item = self.index.get(node["id"]) if "id" in node and "path" in node else None
+            if item is not None and item["crate_id"] == here:
+                found.add(node["id"])
+            for value in node.values():
+                found |= self.named_here(value, here)
+        elif isinstance(node, list):
+            for value in node:
+                found |= self.named_here(value, here)
+        return found
 
     def impl_target(self, target: dict, path: str) -> str:
         """The type an `impl` block is written for, under the public path it is rendered
