@@ -3872,6 +3872,168 @@ mod tests {
     }
 
     #[test]
+    fn a_tree_is_one_image_whatever_order_its_source_yields_it_in() {
+        // A tree of three directories, files of every way content is kept, a link, a fifo, and
+        // a file of three names. A source yields a directory before what it holds and is free
+        // in everything else, which of a file's names comes first as the entry among it, so
+        // each order here shuffles the names of one depth and gives the file itself another of
+        // its names.
+        let time = Timestamp::from_secs(1_650_000_000);
+        let meta = |mode| crate::Metadata::new(mode, time);
+        let names = [&b"/a/one"[..], b"/b/c/two", b"/three"];
+        let tree = |first: usize| {
+            let mut source = crate::TreeBuilder::new();
+            for (dir, mode) in [("/a", 0o755), ("/b", 0o750), ("/b/c", 0o700)] {
+                source = source.directory(dir, meta(mode));
+            }
+            for i in 0..40usize {
+                let dir = ["", "/a", "/b", "/b/c"][i % 4];
+                source = source.file(
+                    format!("{dir}/file-{i:02}"),
+                    vec![i as u8; i * 700],
+                    meta(0o644),
+                );
+                if i % 5 == 0 {
+                    source = source
+                        .xattr("user.small", vec![i as u8; 9])
+                        .xattr("user.large", vec![i as u8; 9_000 + i]);
+                }
+            }
+            source = source
+                .symlink("/a/link", "../b/file-02", meta(0o777))
+                .fifo("/b/pipe", meta(0o600))
+                .file(names[first].to_vec(), "of three names", meta(0o640));
+            for (at, name) in names.iter().enumerate() {
+                if at != first {
+                    source = source.hardlink(name.to_vec(), names[first].to_vec(), meta(0o640));
+                }
+            }
+            let mut entries = crate::Source::into_entries(source);
+            // A directory stays ahead of what it holds, which its depth alone decides.
+            let mut state = first as u64 + 1;
+            entries.sort_by_cached_key(|entry| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let depth = entry.path.iter().filter(|b| **b == b'/').count();
+                (depth, state)
+            });
+            entries
+        };
+        let order = |entries: &[SourceEntry]| -> Vec<Vec<u8>> {
+            entries.iter().map(|entry| entry.path.clone()).collect()
+        };
+        for names in [NameKind::CaseFolding, NameKind::CaseKeeping] {
+            let options = FormatOptions::new(
+                [0x11; 16],
+                time,
+                VolumeRequest::new(VolumeName::new("Data").expect("a name"), [0x22; 16])
+                    .names(names),
+            );
+            let image = |first: usize| {
+                let entries = tree(first);
+                let order = order(&entries);
+                let image = format(entries, 16 << 20, options.clone()).expect("formats");
+                (order, image.into_bytes())
+            };
+            let (first_order, first) = image(0);
+            for other in [1, 2] {
+                let (other_order, other) = image(other);
+                assert_ne!(first_order, other_order, "the orders differ");
+                assert!(first == other, "one tree in another order is another image");
+            }
+        }
+    }
+
+    /// A destination whose blocks of zeros cost nothing, so a file of holes is written at what
+    /// it holds.
+    struct Holed(Held);
+
+    impl Write for Holed {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            static ZEROS: [u8; 4096] = [0; 4096];
+            let size = self.0.size;
+            if !self.0.pos.is_multiple_of(size as u64)
+                || buf.len() < size
+                || buf[..size] != ZEROS[..size]
+            {
+                return self.0.write(&buf[..buf.len().min(size)]);
+            }
+            self.0.blocks.remove(&(self.0.pos / size as u64));
+            self.0.pos += size as u64;
+            self.0.len = self.0.len.max(self.0.pos);
+            Ok(size)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Seek for Holed {
+        fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+            self.0.seek(to)
+        }
+    }
+
+    #[test]
+    fn a_stream_past_four_gibibytes_is_written_and_reads_back_at_every_offset() {
+        // A file three bytes past 2^32 and a window more, with bytes at its start, across the
+        // 2^32nd, and at its end: a length or an offset held in 32 bits anywhere on the way
+        // loses one of them.
+        const PAST: u64 = 1 << 32;
+        let len = PAST + (1 << 20) + 3;
+        let mut file = tempfile::tempfile().expect("a file");
+        file.set_len(len).expect("a length");
+        let marks: [(u64, &[u8]); 3] = [
+            (0, b"the first bytes"),
+            (PAST - 7, b"across the boundary"),
+            (len - 9, b"last nine"),
+        ];
+        for (at, bytes) in marks {
+            file.seek(SeekFrom::Start(at)).expect("a seek");
+            file.write_all(bytes).expect("the bytes");
+        }
+        let range = crate::FileRange::new(std::sync::Arc::new(file), "big", 0, len);
+        let time = Timestamp::from_secs(1_700_000_000);
+        let source = crate::TreeBuilder::new()
+            .file("/big", range, crate::Metadata::new(0o644, time))
+            .file(
+                "/after",
+                "what follows it",
+                crate::Metadata::new(0o644, time),
+            );
+        let options = FormatOptions::new(
+            [0x11; 16],
+            time,
+            VolumeRequest::new(VolumeName::new("Data").expect("a name"), [0x22; 16]),
+        );
+        let mut sink = Holed(Held::empty(4096));
+        format_to(&mut sink, source, 5 << 30, options).expect("formats");
+        assert!(sink.0.blocks.len() < 1_000, "the holes cost nothing");
+
+        let mut reader = Reader::open(sink.0.rewound()).expect("opens");
+        let node = reader.lookup(b"/big").expect("found");
+        assert_eq!(node.size(), len);
+        for (at, bytes) in marks {
+            let mut read = vec![0xFF; bytes.len() + 64];
+            let from = at.saturating_sub(64);
+            read.resize((at - from) as usize + bytes.len(), 0xFF);
+            assert_eq!(reader.read_into(&node, from, &mut read), Ok(read.len()));
+            let (before, held) = read.split_at((at - from) as usize);
+            assert_eq!(held, bytes, "at {at}");
+            assert!(before.iter().all(|b| *b == 0), "before {at}");
+        }
+        let after = reader.lookup(b"/after").expect("found");
+        assert_eq!(
+            reader.read_data(&after).ok().as_deref(),
+            Some(&b"what follows it"[..])
+        );
+        let report = reader.scan();
+        assert!(report.is_clean(), "{:?}", report.anomalies());
+    }
+
+    #[test]
     fn an_identifier_zero_or_repeated_and_a_time_out_of_range_are_refused() {
         let volume =
             |uuid: [u8; 16]| VolumeRequest::new(VolumeName::new("Data").expect("a name"), uuid);
