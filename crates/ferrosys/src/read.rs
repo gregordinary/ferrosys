@@ -545,6 +545,47 @@ impl InodeUse {
     }
 }
 
+/// The tree the directories of a filesystem make, as a scan reads them one by one: which
+/// directory names which, against what each one's `..` says.
+#[derive(Default)]
+struct Parentage {
+    /// The directories an entry has named, the root among them: no entry names it, so one that
+    /// does is its second name.
+    named: HashSet<u32>,
+    /// The directories of which one half has been read and not the other.
+    half: HashMap<u32, Half>,
+}
+
+/// One half of what ties a directory to its parent.
+#[derive(Clone, Copy)]
+enum Half {
+    /// The directory that names it.
+    NamedBy(u32),
+    /// The inode its `..` names.
+    Up(u32),
+}
+
+impl Parentage {
+    /// Record one half of what ties directory `dir` to its parent, and answer the fault the
+    /// two make where the other was recorded before it and they disagree.
+    fn tie(&mut self, dir: u32, half: Half) -> Option<ReadError> {
+        let (expected, found) = match (self.half.remove(&dir), half) {
+            (Some(Half::NamedBy(by)), Half::Up(up)) | (Some(Half::Up(up)), Half::NamedBy(by)) => {
+                (by, up)
+            }
+            _ => {
+                self.half.insert(dir, half);
+                return None;
+            }
+        };
+        (expected != found).then_some(ReadError::DotEntryTarget {
+            name: "..",
+            found,
+            expected,
+        })
+    }
+}
+
 /// What a scan knows of the inodes a directory entry may name, which a read does not ask.
 #[derive(Clone, Copy)]
 struct ScannedInodes<'a> {
@@ -594,6 +635,23 @@ fn inline_extension(inode: &Inode) -> Result<Vec<u8>, ReadError> {
 /// dot entry.
 fn inline_dir_regions(inode: &Inode) -> Result<[Vec<u8>; 2], ReadError> {
     Ok([inode.block[4..].to_vec(), inline_extension(inode)?])
+}
+
+/// The inode number inline directory `inode` records as its parent's.
+fn inline_parent(inode: &Inode) -> u32 {
+    get_u32(&inode.block, 0)
+}
+
+/// Where the parent inline directory `inode` records is not the directory that names it, as
+/// far as `whose` knows that one.
+fn inline_parent_fault(inode: &Inode, whose: Whose) -> Option<ReadError> {
+    let found = inline_parent(inode);
+    let expected = whose.parent.filter(|&expected| expected != found)?;
+    Some(ReadError::DotEntryTarget {
+        name: "..",
+        found,
+        expected,
+    })
 }
 
 /// Refuse to hand back what an encrypted inode holds: a file's data, a directory's names, or
@@ -692,28 +750,102 @@ struct DirectoryMap {
     /// The physical blocks mapped past the size, in logical order: none, on a directory
     /// whose size is right.
     past: Vec<u64>,
-    /// Where the two disagree.
+    /// Where the two disagree, or where the map does not read.
     fault: Option<ReadError>,
     /// The blocks this directory claims, its own and the ones its map is kept in: what is
     /// held to the blocks the filesystem has.
     claimed: u64,
 }
 
-/// What an inode maps from some logical block on.
-struct MappedFrom {
-    /// The physical blocks holding data there, in logical order.
-    blocks: Vec<u64>,
-    /// The mapping blocks finding them named.
+/// What an inode maps from some logical block on, as far as its map reads.
+struct Mapped {
+    /// Each logical block holding data, beside the physical block it is, in logical order.
+    blocks: Vec<(u64, u64)>,
+    /// How many mapping blocks finding them named.
     nodes: u64,
+    /// Where the map stopped reading, where it did.
+    fault: Option<ReadError>,
 }
 
 /// Which of a directory record's faults one is: the record does not frame, its name is one
-/// no directory could hold, or the inode it names is not one the filesystem has in use.
+/// no directory could hold, the inode it names is not one the filesystem has in use, or it is
+/// not the dot entry the format puts where it is, or is one where the format puts none.
 #[derive(Clone, Copy, Debug)]
 enum RecordFault {
     Framing,
     Name,
     Reference,
+    Dot,
+}
+
+/// The directory a run of records belongs to, as far as the read of it knows: what its dot
+/// entries are held to naming.
+///
+/// A caller that hands an [`Inode`] to be listed says nothing of which inode it is, and a
+/// lookup reaches a directory without a listing of its parent, so either may be unknown.
+#[derive(Clone, Copy, Default)]
+struct Whose {
+    /// The directory's own inode number.
+    own: Option<u32>,
+    /// The number of the directory that names it, which is the root's own for the root.
+    parent: Option<u32>,
+}
+
+/// Where a run of directory records sits in its directory, which is what decides whether its
+/// dot entries belong there.
+#[derive(Clone, Copy)]
+enum Place {
+    /// The directory's first block, which opens with its `.` and its `..`.
+    First(Whose),
+    /// Any other run of records, which holds neither.
+    Later,
+}
+
+impl Place {
+    /// The place of the block at logical block `logical` of the directory `whose` is.
+    fn of_block(logical: u64, whose: Whose) -> Self {
+        if logical == 0 {
+            Place::First(whose)
+        } else {
+            Place::Later
+        }
+    }
+
+    /// What the record at `index` of the run breaks of the rule its place states, where it
+    /// breaks one: `inode` and `name` are the record's.
+    fn fault(self, index: usize, inode: u32, name: &[u8]) -> Option<ReadError> {
+        if let Place::First(whose) = self {
+            let opening = [
+                (".", whose.own, "the directory's first entry is not its `.`"),
+                (
+                    "..",
+                    whose.parent,
+                    "the directory's second entry is not its `..`",
+                ),
+            ];
+            if let Some(&(dot, expected, fault)) = opening.get(index) {
+                if inode == 0 || name != dot.as_bytes() {
+                    return Some(ReadError::BadDotEntry { fault });
+                }
+                return expected
+                    .filter(|&expected| expected != inode)
+                    .map(|expected| ReadError::DotEntryTarget {
+                        name: dot,
+                        found: inode,
+                        expected,
+                    });
+            }
+        }
+        if inode == 0 {
+            return None;
+        }
+        let fault = match name {
+            b"." => "a `.` entry sits where the format puts none",
+            b".." => "a `..` entry sits where the format puts none",
+            _ => return None,
+        };
+        Some(ReadError::BadDotEntry { fault })
+    }
 }
 
 /// What a multiple-mount protection sequence other than the clean one says, in the terms the
@@ -1195,6 +1327,34 @@ pub enum ReadError {
     RepeatedName {
         /// The inode number the second entry names.
         inode: u32,
+    },
+    /// A directory's `.` or `..` entry is missing or is not the first or second it holds, or a
+    /// dot entry sits where the format puts none.
+    ///
+    /// The format opens a directory's first block with the two, in that order, and puts
+    /// neither anywhere else; an inline directory holds neither at all (documented). The pinned
+    /// `e2fsck` refuses each departure (observed). A dot entry anywhere else is still no entry
+    /// of the directory: every listing leaves the two out by their names, so the inode it names
+    /// is one the directory does not show.
+    #[error("{fault}")]
+    #[non_exhaustive]
+    BadDotEntry {
+        /// What is wrong with it.
+        fault: &'static str,
+    },
+    /// A directory's `.` entry names an inode other than the directory's own, or its `..` one
+    /// other than the directory that names it: the entry and the tree it sits in disagree
+    /// about where the directory is. An inline directory records its parent's number in place
+    /// of a `..`, which is held to the same.
+    #[error("the `{name}` entry names inode {found} where the format requires {expected}")]
+    #[non_exhaustive]
+    DotEntryTarget {
+        /// `.` or `..`.
+        name: &'static str,
+        /// The inode the entry names.
+        found: u32,
+        /// The inode the format requires it to name.
+        expected: u32,
     },
     /// An inode's size and the blocks it maps disagree about how much it holds.
     ///
@@ -1795,9 +1955,11 @@ impl ReadError {
                     ..Location::default()
                 },
             ),
-            // Two entries under one name: located at the directory holding them, by the walk
-            // that read it.
-            ReadError::RepeatedName { .. } => (
+            // Two entries under one name, or a dot entry that is not the one the format puts
+            // there: located at the directory holding them, by the walk that read it.
+            ReadError::RepeatedName { .. }
+            | ReadError::BadDotEntry { .. }
+            | ReadError::DotEntryTarget { .. } => (
                 Severity::Integrity,
                 Category::Directory,
                 Location::default(),
@@ -3310,7 +3472,12 @@ impl<R: Read + Seek> Reader<R> {
                 check_checksum("inode", u64::from(n), stored, computed)?;
                 self.verify_extent_nodes(n, &inode, &csum)?;
                 if is_dir(&inode) {
-                    let map = self.directory_map(&inode)?;
+                    let map = self.directory_map(&inode);
+                    if let Some(fault) = map.fault
+                        && !matches!(fault, ReadError::SizeDisagreesWithMap { .. })
+                    {
+                        return Err(fault);
+                    }
                     if !self.spend_directory_blocks(&mut dir_blocks, map.claimed) {
                         return Err(ReadError::DirectoryBlocksShared { inode: n });
                     }
@@ -4103,9 +4270,10 @@ impl<R: Read + Seek> Reader<R> {
             uninit_groups: &uninit_groups,
             in_use: &inode_use,
         };
-        // The directories an entry has named so far, to find one two entries name. The root
-        // is reached with no entry naming it, so an entry that does is its second name.
-        let mut named_dirs = HashSet::from([ROOT_INO]);
+        let mut parentage = Parentage {
+            named: HashSet::from([ROOT_INO]),
+            ..Parentage::default()
+        };
         'inodes: for g in 0..self.group_count().min(group_bound) {
             if examined >= max_inodes {
                 break;
@@ -4196,30 +4364,21 @@ impl<R: Read + Seek> Reader<R> {
                         // make every directory claim every block, and walking each would cost
                         // directories times blocks. So the walk costs at most twice the
                         // blocks the image holds.
-                        let map = if is_dir(&inode) && !outspent {
-                            let mapped = self.directory_map(&inode);
-                            // The walk of the map above named what does not read of it. Under
-                            // checksums this is the pass over the directory's blocks as well,
-                            // which says that it could not be made.
-                            if let Err(e) = &mapped
-                                && has_csum
-                            {
-                                anomalies.push(anomaly_in_mapping(e, n, Category::Directory));
-                            }
-                            mapped.ok()
-                        } else {
-                            None
-                        };
+                        let map = (is_dir(&inode) && !outspent).then(|| self.directory_map(&inode));
                         if let Some(map) = &map {
                             if !self.spend_directory_blocks(&mut dir_blocks, map.claimed) {
                                 outspent = true;
                                 anomalies
                                     .push(ReadError::DirectoryBlocksShared { inode: n }.anomaly());
                             }
-                            // A fault of the map itself is the map's, named by its walk above.
-                            if let Some(fault @ ReadError::SizeDisagreesWithMap { .. }) = &map.fault
+                            // A map that does not read is named by the walk of it above.
+                            // Under checksums this is the pass over the directory's blocks as
+                            // well, which says that it could not be made whole.
+                            if let Some(fault) = &map.fault
+                                && (has_csum
+                                    || matches!(fault, ReadError::SizeDisagreesWithMap { .. }))
                             {
-                                anomalies.push(anomaly_at_inode(fault, n));
+                                anomalies.push(anomaly_in_mapping(fault, n, Category::Directory));
                             }
                             // A directory entry whose name a real filesystem could not hold, or
                             // whose inode the filesystem does not have, is a structural fault
@@ -4231,7 +4390,7 @@ impl<R: Read + Seek> Reader<R> {
                                 map,
                                 has_csum,
                                 scanned,
-                                &mut named_dirs,
+                                &mut parentage,
                                 &mut anomalies,
                             );
                             // Whether the index leads to every name the directory holds, which
@@ -4521,14 +4680,15 @@ impl<R: Read + Seek> Reader<R> {
     }
 
     /// Flag directory `ino` for the faults its entry records carry: a name a real ext4
-    /// filesystem could not hold, a reference to an inode the filesystem does not have, and
-    /// a record that does not frame — or a block that cannot be read at all, which is the
-    /// same failure one step earlier. `map` is the directory's blocks.
+    /// filesystem could not hold, a reference to an inode the filesystem does not have, dot
+    /// entries other than the two the format opens a directory with, a name held twice, a
+    /// directory named twice, and a record that does not frame — or a block that cannot be
+    /// read at all, which is the same failure one step earlier. `map` is the directory's
+    /// blocks.
     ///
-    /// All three are structural, and all three are checked on every image rather than only
-    /// a checksummed one — the records are exactly as they were written, so no checksum
-    /// disagrees with them, and an image crafted to carry one recomputes its checksums over
-    /// it. A block that cannot be read is the exception: where the image carries checksums,
+    /// Each is checked on every image rather than only a checksummed one — the records are
+    /// exactly as they were written, so no checksum disagrees with them, and an image crafted
+    /// to carry one recomputes its checksums over it. A block that cannot be read is the exception: where the image carries checksums,
     /// the checksum pass reads every directory block and names it there, so `has_csum` is
     /// what keeps it from being named twice.
     ///
@@ -4549,7 +4709,7 @@ impl<R: Read + Seek> Reader<R> {
     /// Each physical block is read once, and each kind of fault is reported once for the
     /// whole directory, so a crafted map cannot make one inode's finding into thousands.
     /// The walk carries on past a fault it has reported, since the records after it may
-    /// hold another kind, and stops once all three have been found.
+    /// hold another kind, and stops once every kind has been found.
     #[allow(clippy::too_many_arguments)]
     fn scan_dirents(
         &mut self,
@@ -4558,7 +4718,7 @@ impl<R: Read + Seek> Reader<R> {
         map: &DirectoryMap,
         has_csum: bool,
         scanned: ScannedInodes<'_>,
-        named_dirs: &mut HashSet<u32>,
+        parentage: &mut Parentage,
         out: &mut Findings<Anomaly>,
     ) {
         // The blocks mapped past the size are the directory's as well: the size is what is
@@ -4582,12 +4742,24 @@ impl<R: Read + Seek> Reader<R> {
         let mut read = HashSet::new();
         let names = Names::of(inode);
         let (mut bad_name, mut bad_reference, mut bad_framing) = (false, false, false);
+        // The directory that names this one is known once every directory is read, so what its
+        // `..` names is held to that there and not here.
+        let whose = Whose {
+            own: Some(ino),
+            parent: (ino == ROOT_INO).then_some(ROOT_INO),
+        };
+        let mut bad_dot = false;
+        let mut up = inline.as_ref().map(|_| inline_parent(inode));
+        if inline.is_some()
+            && let Some(fault) = inline_parent_fault(inode, whose)
+        {
+            out.push(anomaly_at_inode(&fault, ino));
+            bad_dot = true;
+        }
         // The names the directory holds, to find one held twice, and whether one was found:
-        // past the first the names are no longer kept. An entry's type byte says which
-        // entries name directories, where the filesystem records one.
+        // past the first the names are no longer kept.
         let mut held: HashSet<Vec<u8>> = HashSet::new();
         let (mut repeated_name, mut repeated_dir) = (false, false);
-        let typed = self.feature.has_filetype();
         for k in 0..count {
             let read_block = match &inline {
                 Some(regions) => Ok(regions[k].clone()),
@@ -4622,6 +4794,7 @@ impl<R: Read + Seek> Reader<R> {
                     RecordFault::Framing => &mut bad_framing,
                     RecordFault::Name => &mut bad_name,
                     RecordFault::Reference => &mut bad_reference,
+                    RecordFault::Dot => &mut bad_dot,
                 };
                 if !*named {
                     out.push(anomaly_at_inode(&e, ino));
@@ -4630,23 +4803,24 @@ impl<R: Read + Seek> Reader<R> {
                 Ok(())
             };
             let mut repeats = Vec::new();
+            let mut named = Vec::new();
+            let place = match inline {
+                Some(_) => Place::Later,
+                None => Place::of_block(k as u64, whose),
+            };
             let _ = self.for_each_entry_in_block(
                 &block,
+                place,
                 names,
                 Some(scanned),
                 &mut on_fault,
                 &mut |entry: Entry| {
                     // The two entries a directory holds for itself and its parent name
                     // directories the tree reaches by their own names.
-                    if !crate::path::is_dot_entry(&entry.name) {
-                        if typed
-                            && entry.file_type == FileType::Dir
-                            && !named_dirs.insert(entry.inode)
-                            && !repeated_dir
-                        {
-                            repeated_dir = true;
-                            repeats.push(ReadError::RepeatedDirectory { inode: entry.inode });
-                        }
+                    if entry.name == b".." && matches!(place, Place::First(_)) {
+                        up.get_or_insert(entry.inode);
+                    } else if !crate::path::is_dot_entry(&entry.name) {
+                        named.push(entry.inode);
                         if !repeated_name && !held.insert(entry.name) {
                             repeated_name = true;
                             repeats.push(ReadError::RepeatedName { inode: entry.inode });
@@ -4658,12 +4832,44 @@ impl<R: Read + Seek> Reader<R> {
             if repeated_name {
                 held = HashSet::new();
             }
+            // The inode an entry names says whether the entry is a directory's name, as it does
+            // to a walk. An inode that does not read is the inode loop's to report.
+            for number in named {
+                let Ok(raw) = self.inode_raw(number) else {
+                    continue;
+                };
+                if get_u16(&raw, 0) & 0o170000 != 0o040000 {
+                    continue;
+                }
+                if !parentage.named.insert(number) {
+                    if !repeated_dir {
+                        repeated_dir = true;
+                        repeats.push(ReadError::RepeatedDirectory { inode: number });
+                    }
+                } else if let Some(fault) = parentage.tie(number, Half::NamedBy(ino)) {
+                    out.push(anomaly_at_inode(&fault, number));
+                }
+            }
             for e in &repeats {
                 out.push(anomaly_at_inode(e, ino));
             }
-            if bad_name && bad_reference && bad_framing && repeated_name && repeated_dir {
-                return;
+            let found = [
+                bad_name,
+                bad_reference,
+                bad_framing,
+                bad_dot,
+                repeated_name,
+                repeated_dir,
+            ];
+            if found.into_iter().all(|found| found) {
+                break;
             }
+        }
+        if ino != ROOT_INO
+            && let Some(up) = up
+            && let Some(fault) = parentage.tie(ino, Half::Up(up))
+        {
+            out.push(anomaly_at_inode(&fault, ino));
         }
     }
 
@@ -5097,60 +5303,56 @@ impl<R: Read + Seek> Reader<R> {
     /// directory the two are one account: the size is whole blocks, each of them mapped, and
     /// none is mapped after the last. Where they differ, what is here is both: the blocks the
     /// size covers, by their logical place, and the ones mapped past it, so a read that goes
-    /// on past the fault still reaches every entry the directory's blocks hold.
+    /// on past the fault still reaches every entry the directory's blocks hold. A map that
+    /// stops reading part-way gives the blocks before it does, and the same is true of them.
     ///
     /// An inline directory has no blocks, and its size is no count of them.
-    ///
-    /// # Errors
-    ///
-    /// As [`data_blocks`](Self::data_blocks), for the blocks the size covers. A map that does
-    /// not read past them is the fault handed back.
-    fn directory_map(&mut self, inode: &Inode) -> Result<DirectoryMap, ReadError> {
+    fn directory_map(&mut self, inode: &Inode) -> DirectoryMap {
         if is_inline(inode) {
-            return Ok(DirectoryMap {
+            return DirectoryMap {
                 blocks: Vec::new(),
                 past: Vec::new(),
                 fault: None,
                 claimed: 0,
-            });
+            };
         }
-        let blocks = self.data_blocks(inode)?;
+        let mut blocks = vec![0u64; self.logical_block_count(inode)];
         let covered = blocks.len() as u64;
-        let bound = usize::try_from(self.materialized_block_bound()).unwrap_or(usize::MAX);
-        let (past, mut fault) = match self.mapped_from(inode, covered, bound) {
-            Ok(past) => (past, None),
-            Err(e) => (
-                MappedFrom {
-                    blocks: Vec::new(),
-                    nodes: 0,
-                },
-                Some(e),
-            ),
-        };
+        // A sound directory maps no more blocks than there are, so this many and one more is
+        // as far as a map is worth following.
+        let most = usize::try_from(self.materialized_block_bound()).unwrap_or(usize::MAX);
+        let mapped = self.mapped_from(inode, 0, most.saturating_add(1));
+        let mut past = Vec::new();
+        for (logical, phys) in mapped.blocks {
+            match blocks.get_mut(usize::try_from(logical).unwrap_or(usize::MAX)) {
+                Some(place) => *place = phys,
+                None => past.push(phys),
+            }
+        }
         let size = inode.size;
         let whole = covered.checked_mul(self.block_size as u64) == Some(size);
-        let disagrees = if size == 0 {
-            Some("leaves the directory no block, and every directory has one")
-        } else if !size.is_multiple_of(self.block_size as u64) {
-            Some("is no whole number of blocks, which a directory's is")
-        } else if !whole {
-            Some("is more than the filesystem's blocks hold, and a directory has no holes")
-        } else if !past.blocks.is_empty() {
-            Some("ends before a block the directory maps")
-        } else if blocks.contains(&0) {
-            Some("covers a block the directory maps to none")
-        } else {
-            None
-        };
-        if fault.is_none() {
-            fault = disagrees.map(|fault| ReadError::SizeDisagreesWithMap { size, fault });
-        }
-        Ok(DirectoryMap {
-            claimed: covered + past.blocks.len() as u64 + past.nodes,
+        let fault = mapped.fault.or_else(|| {
+            let fault = if size == 0 {
+                "leaves the directory no block, and every directory has one"
+            } else if !size.is_multiple_of(self.block_size as u64) {
+                "is no whole number of blocks, which a directory's is"
+            } else if !whole {
+                "is more than the filesystem's blocks hold, and a directory has no holes"
+            } else if !past.is_empty() {
+                "ends before a block the directory maps"
+            } else if blocks.contains(&0) {
+                "covers a block the directory maps to none"
+            } else {
+                return None;
+            };
+            Some(ReadError::SizeDisagreesWithMap { size, fault })
+        });
+        DirectoryMap {
+            claimed: covered + past.len() as u64 + mapped.nodes,
             blocks,
-            past: past.blocks,
+            past,
             fault,
-        })
+        }
     }
 
     /// What regular file `inode`'s size leaves out of what it maps, or passes the reach of.
@@ -5175,7 +5377,10 @@ impl<R: Read + Seek> Reader<R> {
         if is_inline(inode) {
             return Ok(None);
         }
-        let past = self.mapped_from(inode, size / self.block_size as u64 + 1, 1)?;
+        let past = self.mapped_from(inode, size / self.block_size as u64 + 1, 1);
+        if let Some(fault) = past.fault {
+            return Err(fault);
+        }
         Ok(
             (!past.blocks.is_empty()).then_some(ReadError::SizeDisagreesWithMap {
                 size,
@@ -5219,60 +5424,69 @@ impl<R: Read + Seek> Reader<R> {
         reach.saturating_mul(bs)
     }
 
-    /// The physical blocks `inode` maps to data at or after logical block `from`, at most
-    /// `most` of them, and how many mapping blocks finding them read.
+    /// The blocks `inode` maps to data at or after logical block `from`, at most `most` of
+    /// them.
     ///
-    /// Only the mapping structures from `from` on are followed, so this costs a read of the
-    /// end of the map and not of the map. Each mapping block is followed once: one the map
-    /// names again is reported as [`ReadError::MappingBlockShared`], which is what bounds the
-    /// search of a map built to have no end.
-    fn mapped_from(
-        &mut self,
-        inode: &Inode,
-        from: u64,
-        most: usize,
-    ) -> Result<MappedFrom, ReadError> {
+    /// Only the mapping structures from `from` on are followed, so asking after the end of a
+    /// file costs a read of the end of its map. Each mapping block is followed once: one the
+    /// map names again is [`ReadError::MappingBlockShared`], which is what bounds the reading of
+    /// a map built to have no end.
+    fn mapped_from(&mut self, inode: &Inode, from: u64, most: usize) -> Mapped {
         let mut blocks = Vec::new();
         let mut nodes = HashSet::new();
-        if !maps_data(inode) {
-            return Ok(MappedFrom { blocks, nodes: 0 });
-        }
-        if inode.flags.contains(InodeFlags::EXTENTS) {
+        let read = if !maps_data(inode) {
+            Ok(())
+        } else if inode.flags.contains(InodeFlags::EXTENTS) {
             let mut leaves = Vec::new();
-            self.walk_extent_node(
+            let read = self.walk_extent_node(
                 &inode.block,
                 0,
                 &(0..u64::MAX),
                 &(from..u64::MAX),
                 &mut nodes,
                 &mut leaves,
-            )?;
+            );
             for leaf in leaves.into_iter().filter(|leaf| leaf.initialized) {
                 let lo = u64::from(leaf.block);
-                let skip = from.saturating_sub(lo);
-                let held = (skip..u64::from(leaf.len)).map(|at| leaf.start + at);
+                let held = (from.saturating_sub(lo)..u64::from(leaf.len))
+                    .map(|at| (lo + at, leaf.start + at));
                 blocks.extend(held.take(most - blocks.len()));
             }
+            read
         } else {
-            for i in usize::try_from(from).unwrap_or(usize::MAX)..DIRECT_BLOCKS {
-                let ptr = u64::from(get_u32(&inode.block, i * 4));
-                if ptr != 0 && blocks.len() < most {
-                    self.check_block(ptr)?;
-                    blocks.push(ptr);
-                }
-            }
-            let mut base = DIRECT_BLOCKS as u64;
-            for level in 1..=INDIRECT_LEVELS {
-                let slot = DIRECT_BLOCKS + level as usize - 1;
-                let root = u64::from(get_u32(&inode.block, slot * 4));
-                self.indirect_from(root, level, base, from, most, &mut nodes, &mut blocks)?;
-                base = base.saturating_add((self.block_size as u64 / 4).saturating_pow(level));
-            }
-        }
-        Ok(MappedFrom {
+            self.block_map_from(inode, from, most, &mut nodes, &mut blocks)
+        };
+        Mapped {
             blocks,
             nodes: nodes.len() as u64,
-        })
+            fault: read.err(),
+        }
+    }
+
+    /// [`mapped_from`](Self::mapped_from), through a classic block map.
+    fn block_map_from(
+        &mut self,
+        inode: &Inode,
+        from: u64,
+        most: usize,
+        nodes: &mut HashSet<u64>,
+        out: &mut Vec<(u64, u64)>,
+    ) -> Result<(), ReadError> {
+        for i in usize::try_from(from).unwrap_or(usize::MAX)..DIRECT_BLOCKS {
+            let ptr = u64::from(get_u32(&inode.block, i * 4));
+            if ptr != 0 && out.len() < most {
+                self.check_block(ptr)?;
+                out.push((i as u64, ptr));
+            }
+        }
+        let mut base = DIRECT_BLOCKS as u64;
+        for level in 1..=INDIRECT_LEVELS {
+            let slot = DIRECT_BLOCKS + level as usize - 1;
+            let root = u64::from(get_u32(&inode.block, slot * 4));
+            self.indirect_from(root, level, base, from, most, nodes, out)?;
+            base = base.saturating_add((self.block_size as u64 / 4).saturating_pow(level));
+        }
+        Ok(())
     }
 
     /// [`mapped_from`](Self::mapped_from), through the indirect block `block`, `level` levels
@@ -5286,7 +5500,7 @@ impl<R: Read + Seek> Reader<R> {
         from: u64,
         most: usize,
         nodes: &mut HashSet<u64>,
-        out: &mut Vec<u64>,
+        out: &mut Vec<(u64, u64)>,
     ) -> Result<(), ReadError> {
         let per_block = self.block_size as u64 / 4;
         let end = base.saturating_add(per_block.saturating_pow(level));
@@ -5305,12 +5519,12 @@ impl<R: Read + Seek> Reader<R> {
                 break;
             }
             let ptr = u64::from(get_u32(&buf, i as usize * 4));
+            let lo = base.saturating_add(i.saturating_mul(span));
             if level > 1 {
-                let lo = base.saturating_add(i.saturating_mul(span));
                 self.indirect_from(ptr, level - 1, lo, from, most, nodes, out)?;
             } else if ptr != 0 {
                 self.check_block(ptr)?;
-                out.push(ptr);
+                out.push((lo, ptr));
             }
         }
         Ok(())
@@ -6242,7 +6456,7 @@ impl<R: Read + Seek> Reader<R> {
     pub fn read_dir(&mut self, inode: &Inode) -> Result<Vec<Entry>, ReadError> {
         let mut map = self.listed_map(inode)?;
         self.hold_map(&mut map)?;
-        self.gather_entries(inode, map)
+        self.gather_entries(inode, map, Whose::default())
     }
 
     /// Every entry of directory `inode`, whose map is `map`, held to the bounds
@@ -6251,10 +6465,11 @@ impl<R: Read + Seek> Reader<R> {
         &mut self,
         inode: &Inode,
         map: DirectoryMap,
+        whose: Whose,
     ) -> Result<Vec<Entry>, ReadError> {
         let cap = self.limits.max_walk_entries.min(self.max_names());
         let mut entries = Vec::new();
-        self.for_each_dir_entry(inode, map, |entry| {
+        self.for_each_dir_entry(inode, map, whose, |entry| {
             if entries.len() >= cap {
                 return Err(ReadError::WalkTooLarge { limit: cap });
             }
@@ -6273,12 +6488,15 @@ impl<R: Read + Seek> Reader<R> {
             return Err(ReadError::InodeNotADirectory);
         }
         refuse_ciphertext(inode)?;
-        self.directory_map(inode)
+        Ok(self.directory_map(inode))
     }
 
-    /// Refuse a directory whose size and map disagree, where the policy refuses it.
+    /// Refuse a directory whose size and map disagree or whose map does not read, where the
+    /// policy refuses it. A source that failed under the map is refused whatever the policy:
+    /// it says nothing of the directory, and what it would have said is missing.
     fn hold_map(&mut self, map: &mut DirectoryMap) -> Result<(), ReadError> {
         match map.fault.take() {
+            Some(fault) if fault.anomaly().category == Category::Source => Err(fault),
             Some(fault) => self.pass(fault),
             None => Ok(()),
         }
@@ -6291,27 +6509,25 @@ impl<R: Read + Seek> Reader<R> {
     /// a large directory only as far as the name it is after, rather than materializing
     /// every entry to use one.
     ///
-    /// `map` is the directory's, from [`listed_map`](Self::listed_map).
+    /// `map` is the directory's, from [`listed_map`](Self::listed_map), and `whose` what is
+    /// known of which directory it is.
     fn for_each_dir_entry<F>(
         &mut self,
         inode: &Inode,
         map: DirectoryMap,
+        whose: Whose,
         mut visit: F,
     ) -> Result<(), ReadError>
     where
         F: FnMut(Entry) -> Result<std::ops::ControlFlow<()>, ReadError>,
     {
-        let mut on_fault = Self::read_record_fault(self.policy);
         if is_inline(inode) {
+            if let Some(fault) = inline_parent_fault(inode, whose) {
+                self.pass(fault)?;
+            }
             for region in inline_dir_regions(inode)? {
                 if self
-                    .for_each_entry_in_block(
-                        &region,
-                        Names::Plain,
-                        None,
-                        &mut on_fault,
-                        &mut visit,
-                    )?
+                    .read_entries(&region, Place::Later, &mut visit)?
                     .is_break()
                 {
                     return Ok(());
@@ -6322,7 +6538,7 @@ impl<R: Read + Seek> Reader<R> {
         let mut seen_blocks = HashSet::new();
         // The blocks past the size hold entries as the ones it covers do, so a read that goes
         // on past a size that is wrong lists them.
-        for phys in map.blocks.into_iter().chain(map.past) {
+        for (logical, phys) in (0..).zip(map.blocks.into_iter().chain(map.past)) {
             // A directory block a mapping does not name holds no entries, and one it names
             // twice holds them once.
             if phys == 0 || !seen_blocks.insert(phys) {
@@ -6330,7 +6546,7 @@ impl<R: Read + Seek> Reader<R> {
             }
             let block = self.block(phys)?;
             if self
-                .for_each_entry_in_block(&block, Names::Plain, None, &mut on_fault, &mut visit)?
+                .read_entries(&block, Place::of_block(logical, whose), &mut visit)?
                 .is_break()
             {
                 return Ok(());
@@ -6348,10 +6564,12 @@ impl<R: Read + Seek> Reader<R> {
     /// finding and goes on. A record that does not frame ends the block either way, since
     /// nothing after it is framed. `scanned`, where given, is what a scan knows of the
     /// inodes: a reference into a group whose inodes are not initialized is a fault, and so
-    /// is one to an inode the bitmaps mark free.
+    /// is one to an inode the bitmaps mark free. `place` is where the records sit, which the
+    /// dot entries among them are held to.
     fn for_each_entry_in_block<F>(
         &self,
         block: &[u8],
+        place: Place,
         names: Names,
         scanned: Option<ScannedInodes<'_>>,
         on_fault: &mut dyn FnMut(RecordFault, ReadError) -> Result<(), ReadError>,
@@ -6367,7 +6585,10 @@ impl<R: Read + Seek> Reader<R> {
         // tiles real entries across the whole block, so a legitimate entry can begin
         // in those last twelve bytes. Stopping short of the block's end would drop
         // it.
-        while off < block.len() {
+        for index in 0.. {
+            if off >= block.len() {
+                break;
+            }
             let (entry, rec_len) = match DirEntry::read_from(&block[off..], block.len()) {
                 Ok(parsed) => parsed,
                 Err(e) => {
@@ -6383,6 +6604,9 @@ impl<R: Read + Seek> Reader<R> {
             if rec_len == 0 {
                 on_fault(RecordFault::Framing, ReadError::BadDirectory)?;
                 break;
+            }
+            if let Some(fault) = place.fault(index, entry.inode, &entry.name) {
+                on_fault(RecordFault::Dot, fault)?;
             }
             if entry.inode != 0 {
                 // An entry naming an inode the filesystem does not have and an entry
@@ -6440,17 +6664,48 @@ impl<R: Read + Seek> Reader<R> {
     }
 
     /// What a read does with a directory record's fault: refuse it where the policy is fatal
-    /// at a structural fault, and leave the record out otherwise. A record that does not
-    /// frame is refused whatever the policy, since the directory past it cannot be listed.
+    /// at it, and otherwise keep it in `passed` and go on, with a record whose name or
+    /// reference is the fault left out. A record that does not frame is refused whatever the
+    /// policy, since the directory past it cannot be listed.
     fn read_record_fault(
         policy: ReadPolicy,
+        passed: &mut Vec<ReadError>,
     ) -> impl FnMut(RecordFault, ReadError) -> Result<(), ReadError> {
-        let fatal = policy.is_fatal(Severity::Structural);
         move |kind, e| match kind {
             RecordFault::Framing => Err(e),
-            RecordFault::Name | RecordFault::Reference if fatal => Err(e),
-            RecordFault::Name | RecordFault::Reference => Ok(()),
+            _ if policy.is_fatal(e.anomaly().severity) => Err(e),
+            _ => {
+                passed.push(e);
+                Ok(())
+            }
         }
+    }
+
+    /// Walk the records of one run as a read does: [`for_each_entry_in_block`](
+    /// Self::for_each_entry_in_block) with each fault held to the policy, and kept where the
+    /// read goes on past it.
+    fn read_entries<F>(
+        &mut self,
+        block: &[u8],
+        place: Place,
+        visit: &mut F,
+    ) -> Result<std::ops::ControlFlow<()>, ReadError>
+    where
+        F: FnMut(Entry) -> Result<std::ops::ControlFlow<()>, ReadError>,
+    {
+        let mut passed = Vec::new();
+        let walked = self.for_each_entry_in_block(
+            block,
+            place,
+            Names::Plain,
+            None,
+            &mut Self::read_record_fault(self.policy, &mut passed),
+            visit,
+        );
+        for fault in &passed {
+            self.note(fault);
+        }
+        walked
     }
 
     /// The hash index of `dir`, or `None` where it has none this reader can follow: no index
@@ -6535,7 +6790,7 @@ impl<R: Read + Seek> Reader<R> {
         Ok(Some(path))
     }
 
-    /// Find `name` in the directory `dir` through its hash index.
+    /// Find `name` in the directory `dir`, inode `number`, through its hash index.
     ///
     /// The lookup the format documents. The name is hashed with the algorithm the index root
     /// records and the filesystem's seed; the descent takes, at each level, the last entry
@@ -6552,7 +6807,12 @@ impl<R: Read + Seek> Reader<R> {
     /// block of the directory instead. The leaves hold every name whatever the index says, so
     /// the answer is the same and only its cost differs. Whether the index leads to every name
     /// it holds is the scan's question.
-    fn find_indexed(&mut self, dir: &Inode, name: &[u8]) -> Result<Indexed, ReadError> {
+    fn find_indexed(
+        &mut self,
+        number: u32,
+        dir: &Inode,
+        name: &[u8],
+    ) -> Result<Indexed, ReadError> {
         use crate::hash::{dir_hash, unmoved_major};
 
         refuse_ciphertext(dir)?;
@@ -6566,14 +6826,23 @@ impl<R: Read + Seek> Reader<R> {
         }
         // A directory whose size and map disagree is one this reads the whole of, where a
         // policy lets it be read at all: the index may lead into blocks the size leaves out.
-        let map = self.directory_map(dir)?;
-        if let Some(fault) = map.fault {
-            self.pass(fault)?;
+        let mut map = self.directory_map(dir);
+        if map.fault.is_some() {
+            self.hold_map(&mut map)?;
             return Ok(Indexed::Unusable);
         }
         let Some(index) = self.dir_index(dir, &map.blocks)? else {
             return Ok(Indexed::Unusable);
         };
+        // The root opens with the directory's dot entries, as the first block of any directory
+        // does, so a lookup through an index holds them as one through the entries does.
+        let whose = Whose {
+            own: Some(number),
+            parent: None,
+        };
+        let _ = self.read_entries(&index.root, Place::First(whose), &mut |_| {
+            Ok(std::ops::ControlFlow::Continue(()))
+        })?;
         let hash = dir_hash(name, index.version, index.signedness, &self.sb.hash_seed);
         let unmoved = unmoved_major(hash.major);
         let Some(mut path) = self.descend(&index, Some(hash.major))? else {
@@ -6588,21 +6857,15 @@ impl<R: Read + Seek> Reader<R> {
                 return Ok(Indexed::Unusable);
             };
             let mut found = 0;
-            let mut on_fault = Self::read_record_fault(self.policy);
-            let hit = self.for_each_entry_in_block(
-                &leaf,
-                Names::Plain,
-                None,
-                &mut on_fault,
-                &mut |entry: Entry| {
-                    Ok(if entry.name == name {
-                        found = entry.inode;
-                        std::ops::ControlFlow::Break(())
-                    } else {
-                        std::ops::ControlFlow::Continue(())
-                    })
-                },
-            )?;
+            let place = Place::of_block(u64::from(entries[*at].block), whose);
+            let hit = self.read_entries(&leaf, place, &mut |entry: Entry| {
+                Ok(if entry.name == name {
+                    found = entry.inode;
+                    std::ops::ControlFlow::Break(())
+                } else {
+                    std::ops::ControlFlow::Continue(())
+                })
+            })?;
             if hit.is_break() {
                 return Ok(Indexed::Found(found));
             }
@@ -6683,6 +6946,7 @@ impl<R: Read + Seek> Reader<R> {
             let mut held = None;
             let _ = self.for_each_entry_in_block(
                 &block,
+                Place::Later,
                 names,
                 None,
                 &mut |_, _| Ok(()),
@@ -6715,10 +6979,14 @@ impl<R: Read + Seek> Reader<R> {
             };
             let mut misplaced = None;
             // The records' own faults are the record scan's to name; this asks only where
-            // each name sits.
-            let mut on_fault = Self::read_record_fault(self.policy);
+            // each name sits, and stops where the records do.
+            let mut on_fault = |kind, e| match kind {
+                RecordFault::Framing => Err(e),
+                _ => Ok(()),
+            };
             let walked = self.for_each_entry_in_block(
                 &block,
+                Place::Later,
                 names,
                 None,
                 &mut on_fault,
@@ -6928,7 +7196,7 @@ impl<R: Read + Seek> Reader<R> {
         &mut self,
         mut visit: impl FnMut(&mut Self, WalkEntry) -> Result<(), E>,
     ) -> Result<(), E> {
-        crate::walk::drive(self, |reader, entry| visit(reader, entry))
+        crate::walk::drive(self, |reader, placed: Placed| visit(reader, placed.entry))
     }
 }
 
@@ -6975,7 +7243,7 @@ impl<R: Read + Seek> crate::resolve::Resolve for Reader<R> {
         dir: &Self::Node,
         name: &[u8],
     ) -> Result<Option<Self::Node>, ReadError> {
-        match self.find_indexed(&dir.1, name)? {
+        match self.find_indexed(dir.0, &dir.1, name)? {
             Indexed::Found(ino) => return Ok(Some((ino, self.inode(ino)?))),
             Indexed::Absent => return Ok(None),
             Indexed::Unusable => {}
@@ -6986,7 +7254,11 @@ impl<R: Read + Seek> crate::resolve::Resolve for Reader<R> {
         let mut found = None;
         let mut map = self.listed_map(&dir.1)?;
         self.hold_map(&mut map)?;
-        self.for_each_dir_entry(&dir.1, map, |e| {
+        let whose = Whose {
+            own: Some(dir.0),
+            parent: None,
+        };
+        self.for_each_dir_entry(&dir.1, map, whose, |e| {
             Ok(if e.name == name {
                 found = Some(e.inode);
                 std::ops::ControlFlow::Break(())
@@ -7031,6 +7303,22 @@ impl<R: Read + Seek> crate::resolve::Resolve for Reader<R> {
     }
 }
 
+/// What the walk's frontier holds of a name it has reached and not visited.
+#[derive(Clone, Copy)]
+pub(crate) struct Pending {
+    /// The inode the name leads to.
+    number: u32,
+    /// The directory holding the name.
+    parent: u32,
+}
+
+/// A name the walk visits, beside the directory that holds it, which a directory's own `..`
+/// is held to naming.
+pub(crate) struct Placed {
+    entry: WalkEntry,
+    parent: u32,
+}
+
 /// The ext family's half of the shared walk: an inode number on the frontier, an inode
 /// number as the cycle key, and a directory listing as the children.
 impl<R: Read + Seek> crate::walk::Walk for Reader<R> {
@@ -7038,8 +7326,8 @@ impl<R: Read + Seek> crate::walk::Walk for Reader<R> {
     /// which is the inode size less 128 bytes, and holding one per pending name would make
     /// the frontier cost what the whole tree does. The inode is read at the pop instead,
     /// which is the same one read per name the listing would have done — moved, not added.
-    type Keep = u32;
-    type Entry = WalkEntry;
+    type Keep = Pending;
+    type Entry = Placed;
     type Key = u32;
     type Error = ReadError;
 
@@ -7065,12 +7353,12 @@ impl<R: Read + Seek> crate::walk::Walk for Reader<R> {
             });
         }
         self.walk_dir_blocks = 0;
-        let children = self.walk_directory(ROOT_INO, &root, &Rc::from(&[][..]))?;
+        let children = self.walk_directory(ROOT_INO, ROOT_INO, &root, &Rc::from(&[][..]))?;
         Ok((children, vec![ROOT_INO]))
     }
 
-    fn resolve(&mut self, pending: crate::walk::Unjoined<u32>) -> Result<WalkEntry, ReadError> {
-        let (path, number) = pending.into_joined();
+    fn resolve(&mut self, pending: crate::walk::Unjoined<Pending>) -> Result<Placed, ReadError> {
+        let (path, Pending { number, parent }) = pending.into_joined();
         let inode = self.inode(number)?;
         // A name leading to an inode that is no kind of file is a tree with a hole where
         // the name is. A strict walk refuses it, and a lenient one hands the inode out as
@@ -7083,33 +7371,41 @@ impl<R: Read + Seek> crate::walk::Walk for Reader<R> {
             self.pass(err)?;
         }
         self.hold_file_size(&inode)?;
-        Ok(WalkEntry {
-            path,
-            number,
-            inode,
+        Ok(Placed {
+            entry: WalkEntry {
+                path,
+                number,
+                inode,
+            },
+            parent,
         })
     }
 
-    fn descend_key(&self, entry: &WalkEntry) -> Option<u32> {
-        is_dir(&entry.inode).then_some(entry.number)
+    fn descend_key(&self, placed: &Placed) -> Option<u32> {
+        is_dir(&placed.entry.inode).then_some(placed.entry.number)
     }
 
     fn children(
         &mut self,
-        entry: &WalkEntry,
-    ) -> Result<Vec<crate::walk::Unjoined<u32>>, ReadError> {
-        self.walk_directory(entry.number, &entry.inode, &Rc::from(entry.path.as_slice()))
+        placed: &Placed,
+    ) -> Result<Vec<crate::walk::Unjoined<Pending>>, ReadError> {
+        let WalkEntry {
+            path,
+            number,
+            inode,
+        } = &placed.entry;
+        self.walk_directory(*number, placed.parent, inode, &Rc::from(path.as_slice()))
     }
 
-    fn repeated(&mut self, entry: &WalkEntry) -> Result<(), ReadError> {
+    fn repeated(&mut self, placed: &Placed) -> Result<(), ReadError> {
         self.pass(ReadError::RepeatedDirectory {
-            inode: entry.number,
+            inode: placed.entry.number,
         })
     }
 
-    fn repeated_name(&mut self, pending: &crate::walk::Unjoined<u32>) -> Result<(), ReadError> {
+    fn repeated_name(&mut self, pending: &crate::walk::Unjoined<Pending>) -> Result<(), ReadError> {
         self.pass(ReadError::RepeatedName {
-            inode: *pending.keep(),
+            inode: pending.keep().number,
         })
     }
 
@@ -7119,8 +7415,8 @@ impl<R: Read + Seek> crate::walk::Walk for Reader<R> {
 }
 
 impl<R: Read + Seek> Reader<R> {
-    /// The names below directory `number` for the walk in progress, with the directory's
-    /// blocks counted against what the walk's directories may claim together.
+    /// The names below directory `number`, which `parent` names, for the walk in progress, with
+    /// the directory's blocks counted against what the walk's directories may claim together.
     ///
     /// A walk reads every directory it reaches, so the sum of what they claim is what it
     /// costs. Past the blocks the image holds, the walk is refused under either policy, as it
@@ -7129,9 +7425,10 @@ impl<R: Read + Seek> Reader<R> {
     fn walk_directory(
         &mut self,
         number: u32,
+        parent: u32,
         inode: &Inode,
         prefix: &Rc<[u8]>,
-    ) -> Result<Vec<crate::walk::Unjoined<u32>>, ReadError> {
+    ) -> Result<Vec<crate::walk::Unjoined<Pending>>, ReadError> {
         let mut map = self.listed_map(inode)?;
         let mut spent = self.walk_dir_blocks;
         let within = self.spend_directory_blocks(&mut spent, map.claimed);
@@ -7140,23 +7437,29 @@ impl<R: Read + Seek> Reader<R> {
             return Err(ReadError::DirectoryBlocksShared { inode: number });
         }
         self.hold_map(&mut map)?;
-        self.walk_children(inode, map, prefix)
+        self.walk_children(number, parent, inode, map, prefix)
     }
 
-    /// The names below directory `inode`, each beside the directory's path with its inode
-    /// number, in reverse name order so a stack pops them in name order. `.` and `..` are
-    /// skipped.
+    /// The names below directory `inode`, number `number` and named by `parent`, each beside
+    /// the directory's path with its inode number, in reverse name order so a stack pops them
+    /// in name order. `.` and `..` are skipped.
     ///
     /// The inode itself is deliberately not read here: the walk reads it when the name comes
-    /// off the stack, so a pending name costs its name and four bytes rather than a whole
+    /// off the stack, so a pending name costs its name and a few bytes rather than a whole
     /// [`Inode`].
     fn walk_children(
         &mut self,
+        number: u32,
+        parent: u32,
         inode: &Inode,
         map: DirectoryMap,
         prefix: &Rc<[u8]>,
-    ) -> Result<Vec<crate::walk::Unjoined<u32>>, ReadError> {
-        let mut entries = self.gather_entries(inode, map)?;
+    ) -> Result<Vec<crate::walk::Unjoined<Pending>>, ReadError> {
+        let whose = Whose {
+            own: Some(number),
+            parent: Some(parent),
+        };
+        let mut entries = self.gather_entries(inode, map, whose)?;
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         let mut children = Vec::new();
         for e in entries.into_iter().rev() {
@@ -7167,7 +7470,11 @@ impl<R: Read + Seek> Reader<R> {
             if crate::path::is_dot_entry(&e.name) {
                 continue;
             }
-            let child = crate::walk::Unjoined::below(prefix, e.name, e.inode)
+            let pending = Pending {
+                number: e.inode,
+                parent: number,
+            };
+            let child = crate::walk::Unjoined::below(prefix, e.name, pending)
                 .map_err(|_| ReadError::PathTooLong { limit: MAX_PATH })?;
             children.push(child);
         }
@@ -7480,8 +7787,16 @@ mod tests {
     impl<R: Read + Seek> Reader<R> {
         /// The index of the directory `dir`, over its own map.
         fn index_of(&mut self, dir: &Inode) -> Result<Option<DirIndex>, ReadError> {
-            let map = self.directory_map(dir)?;
+            let map = self.directory_map(dir);
             self.dir_index(dir, &map.blocks)
+        }
+
+        /// What the index of the directory `dir` answers for `name`. The directory's number is
+        /// the one its own `.` names.
+        fn find_in(&mut self, dir: &Inode, name: &[u8]) -> Result<Indexed, ReadError> {
+            let map = self.directory_map(dir);
+            let number = get_u32(&self.block(map.blocks[0])?, 0);
+            self.find_indexed(number, dir, name)
         }
     }
     use crate::geometry::GrowReservation;
@@ -9803,7 +10118,7 @@ mod tests {
     fn a_name_in_an_indexed_directory_is_found_through_its_index() {
         let (source, reads) = Counting::new(two_level_directory());
         let mut r = Reader::open(source).unwrap();
-        let (_, dir) = r.lookup(b"/bigdir").unwrap();
+        let (number, dir) = r.lookup(b"/bigdir").unwrap();
         let listed = r.read_dir(&dir).unwrap();
         assert_eq!(
             listed.len(),
@@ -9812,7 +10127,7 @@ mod tests {
         );
         for entry in listed.iter().filter(|e| e.name != b"." && e.name != b"..") {
             assert_eq!(
-                r.find_indexed(&dir, &entry.name).unwrap(),
+                r.find_in(&dir, &entry.name).unwrap(),
                 Indexed::Found(entry.inode),
                 "{}",
                 String::from_utf8_lossy(&entry.name)
@@ -9824,14 +10139,14 @@ mod tests {
         let mut near = held.to_vec();
         *near.last_mut().unwrap() = b'y';
         for absent in [&b"entry-9999"[..], &near] {
-            assert_eq!(r.find_indexed(&dir, absent).unwrap(), Indexed::Absent);
+            assert_eq!(r.find_in(&dir, absent).unwrap(), Indexed::Absent);
         }
 
         // Through the index, one name costs the root, one interior node, and one leaf of a
         // directory over two hundred blocks long.
         reads.borrow_mut().clear();
         assert!(matches!(
-            r.find_indexed(&dir, held).unwrap(),
+            r.find_indexed(number, &dir, held).unwrap(),
             Indexed::Found(_)
         ));
         let read = reads.borrow().len();
@@ -9905,16 +10220,13 @@ mod tests {
                 .expect("listed")
                 .inode;
             assert_eq!(
-                r.find_indexed(&dir, &name(suffix)).unwrap(),
+                r.find_in(&dir, &name(suffix)).unwrap(),
                 Indexed::Found(want),
                 "{suffix}"
             );
         }
         // A name of the same shape that is not in the run is absent, after the run's leaves.
-        assert_eq!(
-            r.find_indexed(&dir, &name("zzzzzzzz")).unwrap(),
-            Indexed::Absent
-        );
+        assert_eq!(r.find_in(&dir, &name("zzzzzzzz")).unwrap(), Indexed::Absent);
         assert!(r.scan().is_clean(), "{:?}", r.scan().anomalies());
     }
 
@@ -9978,7 +10290,7 @@ mod tests {
         let (_, dir) = r.lookup(b"/d").unwrap();
         for name in &ends {
             assert!(
-                matches!(r.find_indexed(&dir, name).unwrap(), Indexed::Found(_)),
+                matches!(r.find_in(&dir, name).unwrap(), Indexed::Found(_)),
                 "{}",
                 String::from_utf8_lossy(name)
             );
@@ -10032,7 +10344,7 @@ mod tests {
                 .iter()
                 .any(|e| e.name == entry.name)
         );
-        assert_eq!(r.find_indexed(&dir, &entry.name).unwrap(), Indexed::Absent);
+        assert_eq!(r.find_in(&dir, &entry.name).unwrap(), Indexed::Absent);
     }
 
     #[test]
@@ -10899,9 +11211,9 @@ mod tests {
     #[test]
     fn a_scan_names_a_name_held_twice_and_a_directory_named_twice() {
         // The root's block holds `/a`, `/b` and `/d`. Renaming the entry for `b` to `a`
-        // leaves two entries under one name; pointing it at `/d`'s inode instead, with a
-        // directory's type byte, leaves one directory with two names. Each record frames and
-        // names an inode in use, so nothing but the repeat is there to report.
+        // leaves two entries under one name; pointing it at `/d`'s inode instead leaves one
+        // directory with two names, whatever the entry's type byte still says of it. Each
+        // record frames and names an inode in use.
         let time = Timestamp::from_secs(1_700_000_000);
         let src = TreeBuilder::new()
             .file(b"/a".to_vec(), b"x".to_vec(), Metadata::new(0o644, time))
@@ -10968,7 +11280,7 @@ mod tests {
 
         let mut two_names = pristine.clone();
         two_names[at..at + 4].copy_from_slice(&d.to_le_bytes());
-        two_names[at + 7] = 2;
+        assert_eq!(two_names[at + 7], 1, "the entry still says a regular file");
         let mut r = Reader::open(std::io::Cursor::new(&two_names)).unwrap();
         let report = r.scan();
         let repeated = ReadError::RepeatedDirectory { inode: d }.to_string();
@@ -10982,6 +11294,105 @@ mod tests {
             r.walk(),
             Err(ReadError::RepeatedDirectory { inode }) if inode == d
         ));
+    }
+
+    /// Where in `bytes` the record naming `name` sits in the first block of the directory at
+    /// `dir`, which the image's own map places.
+    fn record_at(bytes: &[u8], dir: &[u8], name: &[u8]) -> usize {
+        let mut r = Reader::open(std::io::Cursor::new(bytes)).unwrap();
+        let inode = r.lookup(dir).unwrap().1;
+        let block = r.data_blocks(&inode).unwrap()[0] as usize * 4096;
+        let mut at = block;
+        while at < block + 4096 {
+            let (entry, rec_len) = DirEntry::read_from(&bytes[at..block + 4096], 4096).unwrap();
+            if entry.inode != 0 && entry.name == name {
+                return at;
+            }
+            at += rec_len;
+        }
+        panic!("{} is not in the block", crate::escape::printable(name));
+    }
+
+    #[test]
+    fn a_directorys_dot_entries_are_held_to_the_two_the_format_puts_there() {
+        // Every listing leaves `.` and `..` out by their names, so a file whose entry is
+        // renamed to either is one no listing shows, and a `..` naming another directory is a
+        // tree that disagrees with itself. Each is refused strictly and named by the scan, and
+        // a lenient walk passes it over and says so.
+        let m = |mode| Metadata::new(mode, Timestamp::from_secs(1_700_000_000));
+        let source = TreeBuilder::new()
+            .directory(b"/d".to_vec(), m(0o755))
+            .file(b"/d/aaaa".to_vec(), b"x".to_vec(), m(0o644))
+            .file(b"/d/bbbb".to_vec(), b"y".to_vec(), m(0o644))
+            .directory(b"/e".to_vec(), m(0o755));
+        let image = format(source, 16 * MIB, opts_no_csum())
+            .unwrap()
+            .into_bytes();
+        let number = |path: &[u8]| {
+            let mut r = Reader::open(std::io::Cursor::new(&image)).unwrap();
+            r.lookup(path).unwrap().0
+        };
+        let (d, e, file) = (number(b"/d"), number(b"/e"), number(b"/d/aaaa"));
+        let rename = |bytes: &mut [u8], from: &[u8], to: &[u8]| {
+            let at = record_at(&image, b"/d", from);
+            bytes[at + 6] = to.len() as u8;
+            bytes[at + 8..at + 8 + from.len().max(to.len())].fill(0);
+            bytes[at + 8..at + 8 + to.len()].copy_from_slice(to);
+        };
+        let point = |bytes: &mut [u8], name: &[u8], to: u32| {
+            let at = record_at(&image, b"/d", name);
+            bytes[at..at + 4].copy_from_slice(&to.to_le_bytes());
+        };
+
+        // What each case does, what both the scan and a strict walk say of it, and whether a
+        // listing of the directory alone, which knows neither its number nor its parent's,
+        // refuses it too.
+        type Damage<'a> = &'a dyn Fn(&mut [u8]);
+        let cases: [(Damage<'_>, &str, bool); 7] = [
+            (
+                &|b| rename(b, b"aaaa", b"."),
+                "a `.` entry sits where the format puts none",
+                true,
+            ),
+            (
+                &|b| rename(b, b"aaaa", b".."),
+                "a `..` entry sits where the format puts none",
+                true,
+            ),
+            (
+                &|b| rename(b, b".", b"x"),
+                "first entry is not its `.`",
+                true,
+            ),
+            (
+                &|b| point(b, b"..", 0),
+                "second entry is not its `..`",
+                true,
+            ),
+            (&|b| point(b, b".", e), "the `.` entry names inode", false),
+            (&|b| point(b, b"..", e), "the `..` entry names inode", false),
+            (
+                &|b| point(b, b"..", file),
+                "the `..` entry names inode",
+                false,
+            ),
+        ];
+        for (damage, says, listing) in cases {
+            let mut bytes = image.clone();
+            damage(&mut bytes);
+            assert!(scan_says(&bytes, says), "{says}");
+            let mut r = Reader::open(std::io::Cursor::new(&bytes)).unwrap();
+            let refused = r.walk().expect_err(says).to_string();
+            assert!(refused.contains(says), "{says}: {refused}");
+            let inode = r.inode(d).unwrap();
+            assert_eq!(r.read_dir(&inode).is_err(), listing, "{says}");
+
+            let mut r = leniently(&bytes);
+            let walked = r.walk().expect("a lenient walk");
+            assert!(walked.iter().any(|w| w.path == b"/d/bbbb"), "{says}");
+            let passed = r.passed_deviations().findings();
+            assert!(passed.iter().any(|f| f.detail.contains(says)), "{passed:?}");
+        }
     }
 
     #[test]
