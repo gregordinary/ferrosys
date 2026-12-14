@@ -439,7 +439,7 @@ impl<R: Read + Seek> Volume<R> {
                     for &(index, generation) in &passed_over {
                         volume.mirrors[index] = Mirror::Unreadable { generation };
                     }
-                    // What a strict read refuses of the copies, a lenient one has now read past.
+                    // A lenient open has gone on past each copy a strict one refuses.
                     let live = volume.superblock.generation;
                     for (index, state) in volume.mirrors.into_iter().enumerate() {
                         if let Some(anomaly) = mirror_anomaly(index, state, live) {

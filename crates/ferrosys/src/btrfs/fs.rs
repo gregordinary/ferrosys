@@ -178,8 +178,8 @@ pub struct Subvolume {
     /// When it was created.
     pub otime: Timestamp,
     /// The subvolume it appears in, or [`None`] for the top-level tree, and for a subvolume
-    /// whose own record of where it is linked leads to no entry naming it, which only a lenient
-    /// read hands out.
+    /// whose own record of where it is linked leads to no entry naming it, or to a directory
+    /// that does not read.
     pub parent: Option<u64>,
     /// The inode of the directory it appears in, within its parent's tree.
     pub parent_dir: u64,
