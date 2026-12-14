@@ -91,11 +91,11 @@ pub(super) struct Member {
     /// accessors read the archive's bytes, never a value folded in from a PAX
     /// record, so a record and its header field stay distinguishable.
     pub header: Header,
-    /// The member's path: the `L` long name if it has one, else a PAX `path`
-    /// record, else the header's name (with its `ustar` prefix joined).
+    /// The member's path: the `L` long name or the PAX `path` record, which agree where it
+    /// has both, else the header's name (with its `ustar` prefix joined).
     pub path: Vec<u8>,
-    /// The link target for a symlink or hard link: the `K` long link if present,
-    /// else a PAX `linkpath` record, else the header's link name.
+    /// The link target for a symlink or hard link: the `K` long link or the PAX `linkpath`
+    /// record, which agree where it has both, else the header's link name.
     pub link: Option<Vec<u8>>,
     /// The PAX records that apply to this member, in archive order.
     pub records: PaxRecords,
@@ -254,19 +254,13 @@ fn read_members_with<R: Read>(
                     records: std::mem::take(&mut records),
                     body: MemberBody::Bytes(Vec::new()),
                 };
-                member.path = match long_path.take() {
-                    Some(p) => p,
-                    None => match member.record(b"path") {
-                        Some(v) => v.to_vec(),
-                        None => header.path_bytes().into_owned(),
-                    },
+                member.path = match named(long_path.take(), member.record(b"path"))? {
+                    Some(path) => path,
+                    None => header.path_bytes().into_owned(),
                 };
-                member.link = match long_link.take() {
-                    Some(l) => Some(l),
-                    None => match member.record(b"linkpath") {
-                        Some(v) => Some(v.to_vec()),
-                        None => header.link_name_bytes().map(std::borrow::Cow::into_owned),
-                    },
+                member.link = match named(long_link.take(), member.record(b"linkpath"))? {
+                    Some(link) => Some(link),
+                    None => header.link_name_bytes().map(std::borrow::Cow::into_owned),
                 };
                 // An old-GNU sparse member ('S') can continue its hole map into
                 // further header blocks, so the block after it is not necessarily
@@ -317,6 +311,27 @@ fn read_members_with<R: Read>(
         }
     }
     Ok(members)
+}
+
+/// The name a member's decorations give it, the member's own or its link target's: the GNU
+/// long name before it or the PAX record, whichever it has.
+///
+/// One with both says it twice. GNU tar 1.35 takes the record wherever it stands, and bsdtar
+/// 3.8.9 takes whichever header comes later (observed), so where the two differ the archive has
+/// no one meaning and is refused.
+///
+/// # Errors
+///
+/// [`ArchiveError::Bad`] where the two are there and differ.
+fn named(long: Option<Vec<u8>>, record: Option<&[u8]>) -> Result<Option<Vec<u8>>, ArchiveError> {
+    match (long, record) {
+        (Some(long), Some(record)) if long != record => Err(ArchiveError::Bad {
+            path: record.to_vec(),
+            reason: "a GNU long name and a PAX record name this member differently",
+        }),
+        (Some(long), _) => Ok(Some(long)),
+        (None, record) => Ok(record.map(<[u8]>::to_vec)),
+    }
 }
 
 /// Whether a member of this type is its header alone: every type but a file's, and but the

@@ -1236,6 +1236,61 @@ fn a_gnu_long_name_names_the_member() {
 }
 
 #[test]
+fn a_member_named_by_a_gnu_header_and_a_pax_record_is_refused_where_the_two_differ() {
+    // GNU tar takes the record wherever it stands and bsdtar whichever header is the later, so
+    // an archive that names a member both ways and differently has no one reading. Where the
+    // two agree there is only one name to take.
+    let both = |long: &str, record: &str, long_first: bool, key: &str, kind: EntryType| {
+        let mut b = Builder::new(Vec::new());
+        let long_header = |b: &mut Builder<Vec<u8>>| {
+            let body = [long.as_bytes(), b"\0"].concat();
+            let mut h = Header::new_gnu();
+            h.set_entry_type(match key {
+                "path" => EntryType::GNULongName,
+                _ => EntryType::GNULongLink,
+            });
+            h.set_path("././@LongLink").unwrap();
+            h.set_size(body.len() as u64);
+            h.set_cksum();
+            b.append(&h, &body[..]).unwrap();
+        };
+        if long_first {
+            long_header(&mut b);
+        }
+        b.append_pax_extensions([(key, record.as_bytes())]).unwrap();
+        if !long_first {
+            long_header(&mut b);
+        }
+        let h = typed_header(kind, "inheader", 0);
+        b.append(&h, io::empty()).unwrap();
+        b.into_inner().unwrap()
+    };
+    for (key, kind) in [
+        ("path", EntryType::Regular),
+        ("linkpath", EntryType::Symlink),
+    ] {
+        for long_first in [true, false] {
+            let refused = both("one", "other", long_first, key, kind);
+            for paths in parsed_paths(&refused) {
+                assert!(
+                    matches!(&paths, Err(ArchiveError::Bad { reason, .. })
+                        if reason.contains("name this member differently")),
+                    "{paths:?}"
+                );
+            }
+            let agreed = both("one", "one", long_first, key, kind);
+            let entries = ArchiveSource::from_reader(&agreed[..])
+                .expect("parses")
+                .into_entries();
+            match key {
+                "path" => assert_eq!(entries[0].path, b"/one"),
+                _ => assert_eq!(entries[0].kind, EntryKind::Symlink(b"one".to_vec())),
+            }
+        }
+    }
+}
+
+#[test]
 fn a_pax_size_record_frames_the_member() {
     // A `size` record overrides the header's octal size field, which caps at 8 GiB.
     // Framing from the header's value would start the next member at the wrong
@@ -1384,19 +1439,20 @@ fn a_size_record_on_a_member_that_holds_no_body_is_refused_unless_it_is_zero() {
 }
 
 #[test]
-fn a_regular_member_whose_name_ends_in_a_slash_is_a_directory() {
+fn a_file_member_whose_name_ends_in_a_slash_is_a_directory() {
     // The oldest tar format has no type for a directory and marks one by the slash its name
     // ends in. GNU tar and bsdtar read such a member as a directory in every header form,
-    // its name from the header or from a PAX record. Read as a file, the member after it
-    // names a parent that is no directory and the archive is refused.
-    let regular = |header: Header, name: &str, pax: Option<&str>| {
+    // its name from the header or from a PAX record, and of the contiguous type as of the
+    // regular one. Read as a file, the member after it names a parent that is no directory
+    // and the archive is refused.
+    let member = |kind: EntryType, header: Header, name: &str, pax: Option<&str>| {
         let mut b = Builder::new(Vec::new());
         if let Some(path) = pax {
             b.append_pax_extensions([("path", path.as_bytes())])
                 .unwrap();
         }
         let mut h = header;
-        h.set_entry_type(EntryType::Regular);
+        h.set_entry_type(kind);
         h.set_mode(0o750);
         h.set_uid(0);
         h.set_gid(0);
@@ -1412,10 +1468,16 @@ fn a_regular_member_whose_name_ends_in_a_slash_is_a_directory() {
         b.into_inner().unwrap()
     };
     for tar_bytes in [
-        regular(Header::new_old(), "dir/", None),
-        regular(Header::new_ustar(), "dir/", None),
-        regular(Header::new_gnu(), "dir/", None),
-        regular(Header::new_ustar(), "placeholder", Some("dir/")),
+        member(EntryType::Regular, Header::new_old(), "dir/", None),
+        member(EntryType::Regular, Header::new_ustar(), "dir/", None),
+        member(EntryType::Regular, Header::new_gnu(), "dir/", None),
+        member(
+            EntryType::Regular,
+            Header::new_ustar(),
+            "placeholder",
+            Some("dir/"),
+        ),
+        member(EntryType::Continuous, Header::new_ustar(), "dir/", None),
     ] {
         let source = ArchiveSource::from_reader(&tar_bytes[..]).expect("parses");
         let entries = source.into_entries();
