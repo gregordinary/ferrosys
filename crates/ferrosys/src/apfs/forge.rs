@@ -1999,6 +1999,10 @@ mod tests {
 
     #[test]
     fn every_image_committed_beside_the_crate_is_the_one_the_forge_makes() {
+        if !crate::not_run::in_repository() {
+            crate::not_run::not_run("the published package holds none of the images");
+            return;
+        }
         // A committed image is a seed the fuzzer starts from or a fixture the command line is
         // held to, and its description is the forge's. One the forge does not make is an image
         // whose description is of another.

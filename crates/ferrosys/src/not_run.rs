@@ -7,6 +7,16 @@
 
 use std::io::Write as _;
 
+/// Whether the unit tests run from the repository and not from the published package, which
+/// holds this crate alone: neither the fuzz corpus nor the scripts under `ci/`. A test that
+/// reads one of those has nothing to read there. In the repository the same file missing is a
+/// file that went, and the test that reads it fails.
+pub(crate) fn in_repository() -> bool {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../ci")
+        .is_dir()
+}
+
 /// Record that the test on this thread is returning without having asserted, and why.
 ///
 /// A line is the test's name and the reason. Where no runner asked, nothing is written.

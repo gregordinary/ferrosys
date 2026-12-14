@@ -646,6 +646,10 @@ fn every_committed_fuzz_seed_still_opens_and_walks_without_naming_a_family() {
     // it is checked rather than assumed. Written in root vocabulary, which is what lets one
     // case cover every family's seeds: whichever claims an image, the walk is the same four
     // operations.
+    if !util::in_repository("the fuzz corpus") {
+        return;
+    }
+
     // The corpora and the feature each needs to be read. The directories themselves are
     // committed files and always present; what varies by build is whether the family that
     // claims a corpus's images is compiled in, and only that is a reason to skip one — a

@@ -350,6 +350,22 @@ pub fn not_run(why: &str) {
     }
 }
 
+/// Whether the suite runs from the repository, whose files `needs` names, and not from the
+/// published package.
+///
+/// The package holds this crate alone: its tests and their fixtures, and neither the fuzz
+/// corpus nor the scripts under `ci/`. A test that reads one of those has nothing to read
+/// there, and records that it did not run. In the repository the same file missing is a file
+/// that went, and the test that reads it fails.
+pub fn in_repository(needs: &str) -> bool {
+    if ci_dir().is_dir() {
+        return true;
+    }
+    eprintln!("\n!!! SKIPPING: the published package does not hold {needs} !!!\n");
+    not_run(&format!("the published package does not hold {needs}"));
+    false
+}
+
 /// Report a tool that is not there, and decide whether that ends the run.
 fn missing(name: &str) -> bool {
     assert!(
@@ -389,6 +405,9 @@ fn check_version(name: &str, suite: Suite, banner: &str) {
 /// `FERROSYS_REQUIRE_HOST_TOOLS` an absent corpus fails the run, as a missing tool does: a gate
 /// that read nothing verified nothing.
 pub fn apfs_corpus() -> Option<PathBuf> {
+    if !in_repository("the script that fetches the APFS corpus") {
+        return None;
+    }
     let ask = |flag: &str| {
         let out = Command::new("bash")
             .arg(ci_dir().join("fetch-apfs-corpus.sh"))

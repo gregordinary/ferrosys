@@ -4994,6 +4994,12 @@ mod tests {
     pub(super) fn apfs_corpus() -> Option<std::path::PathBuf> {
         let script =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ci/fetch-apfs-corpus.sh");
+        if !crate::not_run::in_repository() {
+            eprintln!(
+                "\n!!! SKIPPING what reads the APFS corpus: this is the published package !!!\n"
+            );
+            return None;
+        }
         let ask = |flag: &str| {
             let out = std::process::Command::new("bash")
                 .arg(&script)

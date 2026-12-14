@@ -25,6 +25,8 @@
 //! [`PEAK_MEMORY`].
 #![cfg(any(feature = "btrfs", feature = "apfs"))]
 
+mod util;
+
 use std::collections::HashSet;
 use std::io::Cursor;
 use std::path::PathBuf;
@@ -75,6 +77,9 @@ fn limits() -> Limits {
         .max_file_bytes(READ_CAP)
         .max_walk_entries(WALK_CAP)
 }
+
+/// What both sweeps read, in the words a run from the published package is told it lacks.
+const CORPUS: &str = "the fuzz corpus";
 
 /// One seed of the fuzz corpus, by its path under `fuzz/seeds`.
 fn seed(path: &str) -> Vec<u8> {
@@ -396,6 +401,9 @@ mod btrfs {
 
     #[test]
     fn the_btrfs_reader_answers_every_damaged_image_with_a_value_or_an_error() {
+        if !util::in_repository(CORPUS) {
+            return;
+        }
         let mut watch = Watch::start();
         let mut kinds = HashSet::new();
         let mut laid_out = 0;
@@ -609,6 +617,9 @@ mod apfs {
 
     #[test]
     fn the_apfs_reader_answers_every_damaged_image_with_a_value_or_an_error() {
+        if !util::in_repository(CORPUS) {
+            return;
+        }
         let mut watch = Watch::start();
         let mut kinds = HashSet::new();
         let mut laid_out = 0;
