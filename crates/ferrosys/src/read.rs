@@ -5782,7 +5782,7 @@ impl<R: Read + Seek> Reader<R> {
             bad_dot = true;
         }
         // The names the directory holds, to find one held twice, and whether one was found:
-        // past the first the names are no longer kept.
+        // past the first, none is kept.
         let mut held: HashSet<Vec<u8>> = HashSet::new();
         let (mut repeated_name, mut repeated_dir) = (false, false);
         for k in 0..count {
@@ -12603,7 +12603,7 @@ mod tests {
         assert_eq!(named_a, [a]);
 
         // The entry's type byte as it was, which says a regular file, and one that says the
-        // directory it now names.
+        // directory it names.
         assert_eq!(pristine[at + 7], 1);
         for recorded in [1, 2] {
             let mut two_names = pristine.clone();
