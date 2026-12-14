@@ -3601,6 +3601,31 @@ impl Held {
                 );
             }
         }
+        // An attribute's stream is that attribute's alone, and no file's content: a clone's
+        // attribute has a stream of its own over the blocks its source's has (observed, macOS 14
+        // to 27, on a clone of a file holding a resource fork). A stream two attributes name is
+        // one value the volume stores once and a read hands out for each, and one of them may be
+        // reading another file's data.
+        let mut named: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
+        for (inode, stream, _) in &self.attribute_streams {
+            named.entry(*stream).or_insert((*inode, 0)).1 += 1;
+        }
+        for (stream, (inode, attributes)) in named {
+            let files = users.get(&stream).copied().unwrap_or(0);
+            if attributes > 1 || files > 0 {
+                scan.at(
+                    Category::Record,
+                    Severity::Integrity,
+                    None,
+                    Some(inode),
+                    format!(
+                        "stream {stream} is named by {attributes} attributes and {files} files, \
+                         the first attribute inode {inode}'s, and an attribute's stream is its \
+                         own"
+                    ),
+                );
+            }
+        }
         // A fourth, of attribute streams too: the stream's extents cover it from its first
         // byte to the end of its allocation, one after another, a hole included.
         let mut checked = std::collections::BTreeSet::new();
@@ -8225,6 +8250,38 @@ mod tests {
         assert_eq!(
             namespace_findings(&forge),
             [(Category::Record, Severity::Integrity, Some(17), "parent")]
+        );
+    }
+
+    #[test]
+    fn an_attributes_stream_another_attribute_or_a_file_names_is_integrity_damage() {
+        // `/hello`'s stream attribute and one of `/dir`'s naming its stream: the volume stores
+        // the value once, and a read hands it out for each.
+        let mut forge = Forge::populated();
+        let shared = forge::xattr(16, b"user.big", 0, b"").0;
+        let (_, value) = forge
+            .records
+            .iter()
+            .find(|(key, _)| *key == shared)
+            .expect("the attribute")
+            .clone();
+        let again = forge::xattr(17, b"user.big", 0, b"").0;
+        forge.add((again, value.clone()));
+        assert_eq!(
+            scanned(&forge),
+            [(Category::Record, Severity::Integrity, Some(16))]
+        );
+        // One naming a file's own data stream.
+        let mut forge = Forge::populated();
+        let mut of_a_file = value;
+        put_u64(&mut of_a_file, 4, 20);
+        put_u64(&mut of_a_file, 4 + 8, 100);
+        put_u64(&mut of_a_file, 4 + 16, BLOCK as u64);
+        let key = forge::xattr(17, b"user.file", 0, b"").0;
+        forge.add((key, of_a_file));
+        assert_eq!(
+            scanned(&forge),
+            [(Category::Record, Severity::Integrity, Some(17))]
         );
     }
 
