@@ -61,11 +61,11 @@ use super::names;
 use super::ondisk::{
     BSD_COMPRESSED, DECMPFS_XATTR, DataStream, EntryKey, EntryValue, ExtendedField, FileExtent,
     INTERNAL_BEING_TRUNCATED, INTERNAL_COMPRESSED, INTERNAL_EVER_CLONED,
-    INTERNAL_WITH_RESOURCE_FORK, INTERNAL_WITHOUT_RESOURCE_FORK, InodeValue, KeyHeader, MapKey,
-    ParseError, PhysicalExtent, RESOURCE_FORK_XATTR, SIBLING_ID_FIELD, SYMLINK_XATTR, SiblingLink,
-    SnapshotExtension, SnapshotMeta, Storage, VolumeSuperblock, XattrValue, container_incompat,
-    extended_fields, field, inode_field, inode_number, kind, record_kind, split_device,
-    volume_flags, xattr_flags, xattr_name,
+    INTERNAL_WITH_RESOURCE_FORK, INTERNAL_WITHOUT_RESOURCE_FORK, InodeValue, KeyHeader, ParseError,
+    PhysicalExtent, RESOURCE_FORK_XATTR, SIBLING_ID_FIELD, SYMLINK_XATTR, SiblingLink,
+    SnapshotExtension, SnapshotMeta, Storage, VolumeSuperblock, XattrValue, extended_fields, field,
+    inode_field, inode_number, kind, record_kind, split_device, volume_flags, xattr_flags,
+    xattr_name,
 };
 use super::scan::{Category, Scan, ScanReport, classify};
 
@@ -2103,7 +2103,7 @@ impl<R: Read + Seek> Reader<R> {
             scan.found.push(anomaly);
         }
         let largest = self.scan_object_maps(&mut scan);
-        self.scan_container(&mut scan, largest);
+        self.container.hold_account(&mut scan, largest);
         super::space::check(&mut self.container, &mut scan);
 
         // Every record, so every node is verified on the way and every inode is counted.
@@ -2139,10 +2139,6 @@ impl<R: Read + Seek> Reader<R> {
     /// map checks only the nodes it reaches. Answers the largest identifier either maps, where
     /// both were read whole.
     fn scan_object_maps(&mut self, scan: &mut Scan) -> Option<u64> {
-        let maps = [
-            ("container's object-map", self.container.container_map()),
-            ("volume's object-map", self.map_tree),
-        ];
         // The snapshot tree is read whole as well, though it maps nothing.
         if let Some(tree) = self.snapshot_tree() {
             match btree::census(&mut self.container, &tree, &mut |_, _| Ok(true)) {
@@ -2150,123 +2146,9 @@ impl<R: Read + Seek> Reader<R> {
                 Err(e) => scan.failed(None, "the snapshot tree", &e),
             }
         }
-        let mut largest = Some(0);
-        for (what, tree) in maps {
-            let mut most = 0;
-            let walked = btree::census(&mut self.container, &tree, &mut |key, _| {
-                most = most.max(MapKey::read_from(key)?.oid);
-                Ok(true)
-            });
-            match walked {
-                Ok(census) => {
-                    scan.census(what, &census);
-                    largest = largest.map(|l| l.max(most));
-                }
-                Err(e) => {
-                    scan.failed(None, &format!("the {what} tree"), &e);
-                    largest = None;
-                }
-            }
-        }
-        largest
-    }
-
-    /// Hold the live container superblock's account of the container to what it holds, where
-    /// `largest` is the largest identifier the container's and the volume's object maps hold.
-    ///
-    /// The next object identifier is past every one in use, since new ones increase
-    /// (reference p. 12), and the next transaction past the live one; the identifier is not
-    /// zero; and the most volumes the container may hold is its size over 512 MiB, rounded up,
-    /// at most 100 (p. 32), and no smaller than the volumes it lists. `fsck_apfs` refuses each of
-    /// the first three, and its repair does not clear them, and every container `newfs_apfs`
-    /// formats keeps the fourth (observed, macOS 15, 26 and 27). Each is a number the container
-    /// keeps about itself, and a writer taking it from the image would reuse a transaction or an
-    /// identifier, or offer a slot the container does not have.
-    fn scan_container(&mut self, scan: &mut Scan, largest: Option<u64>) {
-        // A container longer than its source: the blocks past the source's end are blocks it
-        // counts on and does not have, as btrfs reports a device shorter than it describes.
-        let sb = self.container.superblock().clone();
-        let at = Some(self.container.checkpoint_address());
-        let bytes = u128::from(sb.block_count) * u128::from(sb.block_size);
-        match self.container.source_bytes() {
-            Ok(have) if u128::from(have) < bytes => scan.at(
-                Category::Checkpoint,
-                Severity::Structural,
-                at,
-                None,
-                format!(
-                    "the container records {} blocks, {bytes} bytes, and the source holds {have} \
-                     from where the container begins",
-                    sb.block_count
-                ),
-            ),
-            Ok(_) => {}
-            Err(e) => scan.failed(None, "the source's length", &e),
-        }
-        if sb.incompatible_features & container_incompat::VERSION2 == 0 {
-            scan.at(
-                Category::Checkpoint,
-                Severity::Conformance,
-                at,
-                None,
-                "the container records no format version, and is read as the second".to_string(),
-            );
-        }
-        // A volume whose superblock could not be read is one no read of the container reaches.
-        for unread in self.container.unreadable_volumes() {
-            scan.failed(
-                None,
-                &format!("the volume in slot {}", unread.slot),
-                &unread.error,
-            );
-        }
-        let sb = self.container.superblock();
-        let mut deviation = |detail: String| {
-            scan.at(
-                Category::Checkpoint,
-                Severity::Conformance,
-                Some(self.container.checkpoint_address()),
-                None,
-                detail,
-            );
-        };
-        if let Some(largest) = largest
-            && largest >= sb.next_oid
-        {
-            deviation(format!(
-                "the container records {} as its next object identifier and its object maps hold \
-                 object {largest}",
-                sb.next_oid
-            ));
-        }
-        if sb.next_xid <= sb.header.xid {
-            deviation(format!(
-                "the container records {} as its next transaction and its live checkpoint is \
-                 transaction {}",
-                sb.next_xid, sb.header.xid
-            ));
-        }
-        if sb.uuid == [0; 16] {
-            deviation("the container's identifier is zero".to_string());
-        }
-        let bytes = u128::from(sb.block_count) * u128::from(sb.block_size);
-        let most = bytes.div_ceil(512 << 20).min(100);
-        if u128::from(sb.max_volumes) != most {
-            deviation(format!(
-                "the container records {} as the most volumes it holds, and a container of {bytes} \
-                 bytes holds {most}",
-                sb.max_volumes
-            ));
-        }
-        if let Some((slot, _)) = sb.volumes().last()
-            && slot >= sb.max_volumes as usize
-        {
-            deviation(format!(
-                "the container lists a volume in slot {slot} and records {} as the most volumes \
-                 it holds",
-                sb.max_volumes
-            ));
-        }
+        let container = self.container.scan_map(scan, None);
+        let volume = self.container.scan_map(scan, Some(self.map_tree));
+        Some(container?.max(volume?))
     }
 
     /// Hold the blocks every extent at a nonzero block uses to the extent-reference trees that

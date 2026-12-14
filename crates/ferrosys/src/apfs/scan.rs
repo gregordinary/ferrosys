@@ -12,7 +12,7 @@
 //! manager is one macOS does not load. Every node of
 //! the container's object map, the volume's object map, the file-system tree and each
 //! extent-reference tree is read, so every checksum, every tree-shape check and every
-//! node-layout check in [`btree`](super::btree) is made. Then the volume is held to its own
+//! node-layout check in [`btree`] is made. Then the volume is held to its own
 //! account of itself, by rules each observed on every volume macOS 15, 26 and 27 wrote:
 //!
 //! - **A tree's root** records how many records and nodes the tree holds, and no key or value
@@ -89,12 +89,13 @@
 //! compressed file's chunk table, a link's target.
 
 use std::collections::BTreeMap;
+use std::io::{Read, Seek};
 
 use crate::finding::{Deviation, Family, Finding, Findings, Severity, project};
 
-use super::btree::Census;
-use super::container::ReadError;
-use super::ondisk::record_kind;
+use super::btree::{self, Census, TreeRoot};
+use super::container::{Container, ReadError};
+use super::ondisk::{MapKey, container_incompat, record_kind};
 
 /// What a whole-volume [`scan`](super::Reader::scan) found.
 ///
@@ -369,6 +370,152 @@ impl Scan {
     }
 }
 
+impl<R: Read + Seek> Container<R> {
+    /// Scan what the container keeps that no one volume does, and report every deviation met.
+    ///
+    /// Block zero against the live checkpoint and each checkpoint passed over at opening, the
+    /// container's object map whole, the container superblock's account of itself, each volume
+    /// whose superblock could not be read, and the container's record of the blocks it uses
+    /// against what reaches them, for which the object map and the trees of every volume this
+    /// crate reads are walked. What a volume holds is its own scan's to judge
+    /// ([`Reader::scan`](super::Reader::scan)), which makes these checks as well: this is the
+    /// scan of a container none of whose volumes a reader opens, or the one asked for does not.
+    pub fn scan(&mut self) -> ScanReport {
+        self.set_scanning(true);
+        let mut scan = Scan::new(self.limits().max_findings, self.block_size());
+        for anomaly in self.checkpoint_anomalies() {
+            scan.found.push(anomaly);
+        }
+        let largest = self.scan_map(&mut scan, None);
+        self.hold_account(&mut scan, largest);
+        super::space::check(self, &mut scan);
+        self.set_scanning(false);
+        scan.finish()
+    }
+
+    /// Walk the container's object map whole, or the volume's whose mapping tree is `volume`,
+    /// and answer the largest identifier it maps, where it was read whole.
+    pub(super) fn scan_map(&mut self, scan: &mut Scan, volume: Option<TreeRoot>) -> Option<u64> {
+        let (what, tree) = match volume {
+            Some(tree) => ("volume's object-map", tree),
+            None => ("container's object-map", self.container_map()),
+        };
+        let mut most = 0;
+        let walked = btree::census(self, &tree, &mut |key, _| {
+            most = most.max(MapKey::read_from(key)?.oid);
+            Ok(true)
+        });
+        match walked {
+            Ok(census) => {
+                scan.census(what, &census);
+                Some(most)
+            }
+            Err(e) => {
+                scan.failed(None, &format!("the {what} tree"), &e);
+                None
+            }
+        }
+    }
+
+    /// Hold the live container superblock's account of the container to what it holds, where
+    /// `largest` is the largest identifier the container's and the volume's object maps hold.
+    ///
+    /// The next object identifier is past every one in use, since new ones increase
+    /// (reference p. 12), and the next transaction past the live one; the identifier is not
+    /// zero; and the most volumes the container may hold is its size over 512 MiB, rounded up,
+    /// at most 100 (p. 32), and no smaller than the volumes it lists. `fsck_apfs` refuses each of
+    /// the first three, and its repair does not clear them, and every container `newfs_apfs`
+    /// formats keeps the fourth (observed, macOS 15, 26 and 27). Each is a number the container
+    /// keeps about itself, and a writer taking it from the image would reuse a transaction or an
+    /// identifier, or offer a slot the container does not have.
+    pub(super) fn hold_account(&mut self, scan: &mut Scan, largest: Option<u64>) {
+        // A container longer than its source: the blocks past the source's end are blocks it
+        // counts on and does not have, as btrfs reports a device shorter than it describes.
+        let sb = self.superblock().clone();
+        let at = Some(self.checkpoint_address());
+        let bytes = u128::from(sb.block_count) * u128::from(sb.block_size);
+        match self.source_bytes() {
+            Ok(have) if u128::from(have) < bytes => scan.at(
+                Category::Checkpoint,
+                Severity::Structural,
+                at,
+                None,
+                format!(
+                    "the container records {} blocks, {bytes} bytes, and the source holds {have} \
+                     from where the container begins",
+                    sb.block_count
+                ),
+            ),
+            Ok(_) => {}
+            Err(e) => scan.failed(None, "the source's length", &e),
+        }
+        if sb.incompatible_features & container_incompat::VERSION2 == 0 {
+            scan.at(
+                Category::Checkpoint,
+                Severity::Conformance,
+                at,
+                None,
+                "the container records no format version, and is read as the second".to_string(),
+            );
+        }
+        // A volume whose superblock could not be read is one no read of the container reaches.
+        for unread in self.unreadable_volumes() {
+            scan.failed(
+                None,
+                &format!("the volume in slot {}", unread.slot),
+                &unread.error,
+            );
+        }
+        let sb = self.superblock();
+        let mut deviation = |detail: String| {
+            scan.at(
+                Category::Checkpoint,
+                Severity::Conformance,
+                Some(self.checkpoint_address()),
+                None,
+                detail,
+            );
+        };
+        if let Some(largest) = largest
+            && largest >= sb.next_oid
+        {
+            deviation(format!(
+                "the container records {} as its next object identifier and its object maps hold \
+                 object {largest}",
+                sb.next_oid
+            ));
+        }
+        if sb.next_xid <= sb.header.xid {
+            deviation(format!(
+                "the container records {} as its next transaction and its live checkpoint is \
+                 transaction {}",
+                sb.next_xid, sb.header.xid
+            ));
+        }
+        if sb.uuid == [0; 16] {
+            deviation("the container's identifier is zero".to_string());
+        }
+        let bytes = u128::from(sb.block_count) * u128::from(sb.block_size);
+        let most = bytes.div_ceil(512 << 20).min(100);
+        if u128::from(sb.max_volumes) != most {
+            deviation(format!(
+                "the container records {} as the most volumes it holds, and a container of {bytes} \
+                 bytes holds {most}",
+                sb.max_volumes
+            ));
+        }
+        if let Some((slot, _)) = sb.volumes().last()
+            && slot >= sb.max_volumes as usize
+        {
+            deviation(format!(
+                "the container lists a volume in slot {slot} and records {} as the most volumes \
+                 it holds",
+                sb.max_volumes
+            ));
+        }
+    }
+}
+
 /// The record kinds this reader interprets, or knows to need nothing from.
 const INTERPRETED: [u8; 7] = [
     record_kind::INODE,
@@ -404,5 +551,96 @@ pub(super) fn classify(err: &ReadError) -> (Category, Severity, Option<u64>) {
         | ReadError::RepeatedName { .. }
         | ReadError::MisplacedDirectory { .. } => (Category::Record, Severity::Integrity, None),
         _ => (Category::Record, Severity::Structural, None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::forge::{self, BLOCK, Forge, SECOND_MAP_AT, VOLUME_MAP_AT};
+    use super::super::ondisk::seal;
+    use super::super::{OpenOptions, Reader, VolumeSelector};
+    use super::*;
+    use crate::ReadPolicy;
+    use crate::bytes::put_u64;
+    use std::io::Cursor;
+
+    /// The container `image` holds, opened leniently.
+    fn container(image: &[u8]) -> Container<Cursor<Vec<u8>>> {
+        let options = crate::OpenOptions::new().policy(ReadPolicy::Lenient);
+        Container::open_with(Cursor::new(image.to_vec()), &options).expect("the container opens")
+    }
+
+    /// The forged container with a second volume.
+    fn of_two() -> Vec<u8> {
+        let mut forge = Forge::populated();
+        forge.second = Some(forge::second_volume(b"Other", 1));
+        forge.container.max_volumes = 1;
+        forge.image()
+    }
+
+    #[test]
+    fn a_containers_scan_finds_what_is_the_containers_and_a_volumes_scan_finds_it_too() {
+        let sound = of_two();
+        let mut whole = container(&sound);
+        let listed: Vec<_> = whole.scan().anomalies().to_vec();
+        let volume = Reader::over(container(&sound), container(&sound).volumes()[0].clone())
+            .expect("the volume opens")
+            .scan()
+            .anomalies()
+            .to_vec();
+        assert_eq!(listed, volume, "the volume adds nothing of its own");
+
+        // The next transaction no later than the live one, and a block the bitmap marks free.
+        let mut image = sound.clone();
+        for block in [0, whole.checkpoint_address()] {
+            let at = block as usize * BLOCK;
+            put_u64(&mut image, at + 96, 1);
+            seal(&mut image[at..at + BLOCK]);
+        }
+        let at = forge::CHUNK_BITMAP_AT as usize * BLOCK;
+        image[at] ^= 1 << 5;
+        let found = container(&image).scan();
+        for part in ["as its next transaction", "marked free"] {
+            assert!(
+                found.anomalies().iter().any(|a| a.detail.contains(part)),
+                "{part}: {:?}",
+                found.anomalies()
+            );
+        }
+        assert!(whole.passed_deviations().is_empty());
+    }
+
+    #[test]
+    fn a_container_is_scanned_where_a_volume_of_it_does_not_open() {
+        for (slot, map) in [(0, VOLUME_MAP_AT), (1, SECOND_MAP_AT)] {
+            let mut image = of_two();
+            image[map as usize * BLOCK + 100] ^= 1;
+            let mut container = container(&image);
+            let volume = container.volumes()[slot].clone();
+            let found = container.scan();
+            let named = format!("volume {slot}'s object map");
+            assert!(
+                found
+                    .anomalies()
+                    .iter()
+                    .any(|a| a.severity == Severity::Integrity && a.detail.contains(&named)),
+                "{:?}",
+                found.anomalies()
+            );
+            assert!(matches!(
+                Reader::over(container, volume),
+                Err(ReadError::BadChecksum { block, .. }) if block == map
+            ));
+            // The other volume opens, and its own scan reports this one's map as well.
+            let options = OpenOptions::new().volume(VolumeSelector::Slot(1 - slot));
+            let mut other = Reader::open_with(Cursor::new(image), &options).expect("it opens");
+            assert!(
+                other
+                    .scan()
+                    .anomalies()
+                    .iter()
+                    .any(|a| a.detail.contains(&named))
+            );
+        }
     }
 }

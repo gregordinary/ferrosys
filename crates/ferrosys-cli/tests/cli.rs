@@ -5063,6 +5063,66 @@ fn a_read_naming_no_volume_passes_over_a_first_slot_it_refuses_and_says_so() {
 }
 
 #[test]
+fn a_container_whose_volume_does_not_open_is_reported_on_and_the_run_fails() {
+    // The object map of each volume in turn, blocks 21 and 231, with a byte its checksum
+    // does not cover. Opening the volume refuses it, and the container and the other volume are
+    // there to report on; the run fails as the open did, whatever the report was made of.
+    let dir = scratch();
+    for (slot, other, block) in [(0, 1, 21), (1, 0, 231)] {
+        let image = apfs_two(&dir);
+        let mut bytes = std::fs::read(&image).expect("read the image");
+        bytes[block * 4096 + 100] ^= 1;
+        std::fs::write(&image, bytes).expect("write the image");
+        let path = image.to_str().expect("a text path");
+        let chosen = slot.to_string();
+        let refused = format!("object map at block {block}: the checksum does not cover it");
+        for option in [&[][..], &["--quick"], &["--json"], &["--sarif"]] {
+            let args = [&["inspect", path, "--volume", &chosen][..], option].concat();
+            let out = run(&args);
+            assert_eq!(code(&out), 4, "{args:?}");
+            let said = String::from_utf8_lossy(&out.stderr);
+            assert!(said.contains(&refused), "{args:?}: {said}");
+            let report = String::from_utf8_lossy(&out.stdout);
+            match option {
+                ["--json"] => {
+                    for field in [
+                        format!(r#""readable":false,"refusal":"{refused}","reported_on":false"#),
+                        r#""readable":true,"reported_on":false"#.to_string(),
+                        r#""clean":false"#.to_string(),
+                    ] {
+                        assert!(report.contains(&field), "{field}\n{report}");
+                    }
+                }
+                ["--sarif"] => assert!(report.contains(&refused), "{report}"),
+                _ => {
+                    for line in [
+                        format!("Read here:                no: {refused}"),
+                        "Read here:                yes\n".to_string(),
+                    ] {
+                        assert!(report.contains(&line), "{line}\n{report}");
+                    }
+                    let scanned = report.contains(&format!("volume {slot}'s object map"));
+                    assert_eq!(scanned, option.is_empty(), "{report}");
+                }
+            }
+        }
+        // The other volume reads as it did.
+        let out = run(&["extract", path, "--volume", &other.to_string(), "--list"]);
+        assert_eq!(code(&out), OK, "{}", String::from_utf8_lossy(&out.stderr));
+    }
+    // A container that does not open has nothing to report, and says why it does not.
+    let image = apfs_two(&dir);
+    let mut bytes = std::fs::read(&image).expect("read the image");
+    for block in 1..9 {
+        bytes[block * 4096 + 100] ^= 1;
+    }
+    std::fs::write(&image, bytes).expect("write the image");
+    let out = run(&["inspect", image.to_str().expect("a text path")]);
+    assert_eq!(code(&out), 4);
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
 fn a_volume_is_chosen_by_its_identifier_and_a_name_two_volumes_share_is_refused() {
     let dir = scratch();
     let image = apfs_two(&dir);

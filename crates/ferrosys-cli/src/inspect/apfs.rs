@@ -13,11 +13,18 @@
 //! says which one the scan read. That is the volume
 //! `--volume` names, or the one in the container's first slot, and `--snapshot` names one of
 //! its snapshots instead of the volume as it is.
+//!
+//! Where that volume does not open for what its own objects hold, the container and every other
+//! volume in it are reported on all the same, with why that one is not read, and the scan is of
+//! what the container keeps that no one volume does.
 
 use std::fs::File;
 
+use ferrosys::FindingReport;
 use ferrosys::apfs::ondisk::role_name;
-use ferrosys::apfs::{BlockZero, NameKind, Reader, Snapshot, UnreadableVolume, VolumeEntry};
+use ferrosys::apfs::{
+    BlockZero, Container, NameKind, Reader, Snapshot, UnreadableVolume, VolumeEntry,
+};
 
 use crate::args::InspectArgs;
 use crate::inspect::{Dialect, Head, Report};
@@ -29,6 +36,43 @@ pub fn report(
     args: &InspectArgs,
     dialect: Dialect,
 ) -> Result<Report, Error> {
+    refuse_options(args)?;
+
+    // A scan reads every node of the volume's file-system tree and holds the volume to its
+    // own counts. It does not read file data, which APFS carries no checksum over.
+    let findings = if args.quick {
+        None
+    } else {
+        Some(reader.scan().to_report())
+    };
+
+    Ok(rendered(&Described::of(&mut reader), findings, dialect))
+}
+
+/// Describe `container` without the volume a report of it would read, the one in `slot` where
+/// its superblock was read, which `refused` says did not open.
+pub fn report_without(
+    mut container: Container<File>,
+    slot: Option<usize>,
+    refused: &Error,
+    args: &InspectArgs,
+    dialect: Dialect,
+) -> Result<Report, Error> {
+    refuse_options(args)?;
+    let findings = if args.quick {
+        None
+    } else {
+        Some(container.scan().to_report())
+    };
+    let mut described = Described::of_container(&container);
+    if let Error::Apfs { source, .. } = refused {
+        described.unopened = slot.map(|slot| (slot, source.to_string()));
+    }
+    Ok(rendered(&described, findings, dialect))
+}
+
+/// Refuse the options that ask for what this format does not hold.
+fn refuse_options(args: &InspectArgs) -> Result<(), Error> {
     super::refuse_data(
         args,
         "apfs",
@@ -39,17 +83,11 @@ pub fn report(
         "apfs",
         "block groups are how an ext filesystem divides itself, and an APFS container is one \
          pool of blocks its volumes share",
-    )?;
+    )
+}
 
-    // A scan reads every node of the volume's file-system tree and holds the volume to its
-    // own counts. It does not read file data, which APFS carries no checksum over.
-    let findings = if args.quick {
-        None
-    } else {
-        Some(reader.scan().to_report())
-    };
-
-    let described = Described::of(&mut reader);
+/// The report of what was described, in whichever dialect was asked for.
+fn rendered(described: &Described, findings: Option<FindingReport>, dialect: Dialect) -> Report {
     let head = Head {
         family: "apfs",
         // One format with no lineage to spell, so the family is the variant.
@@ -61,15 +99,15 @@ pub fn report(
         identifier: render::uuid(&described.uuid),
     };
     let body = match dialect {
-        Dialect::Table => table(&described),
-        Dialect::Json => json(&described),
+        Dialect::Table => table(described),
+        Dialect::Json => json(described),
         Dialect::None => String::new(),
     };
-    Ok(Report {
+    Report {
         head,
         findings,
         body,
-    })
+    }
 }
 
 /// Everything the two renderings say, gathered once so they say the same things.
@@ -88,8 +126,10 @@ struct Described {
     volumes: Vec<VolumeEntry>,
     /// The volumes the container lists whose superblock could not be read.
     unreadable: Vec<UnreadableVolume>,
-    /// The slot of the volume the report reads.
-    reading: usize,
+    /// The slot of the volume the report reads, where it reads one.
+    reading: Option<usize>,
+    /// The slot of the volume asked for that did not open, and why.
+    unopened: Option<(usize, String)>,
     /// The snapshot it reads, where it reads one.
     snapshot: Option<Snapshot>,
     /// The snapshots of the volume the report reads, or why its snapshot tree could not be
@@ -98,10 +138,10 @@ struct Described {
 }
 
 impl Described {
-    fn of(reader: &mut Reader<File>) -> Self {
-        let container = reader.container();
+    /// The container by itself, read at no volume.
+    fn of_container(container: &Container<File>) -> Self {
         let sb = container.superblock();
-        let described = Self {
+        Self {
             uuid: sb.uuid,
             block_size: sb.block_size,
             block_count: sb.block_count,
@@ -116,18 +156,37 @@ impl Described {
             max_volumes: sb.max_volumes,
             volumes: container.volumes().to_vec(),
             unreadable: container.unreadable_volumes().to_vec(),
-            reading: reader.volume().slot,
-            snapshot: reader.snapshot().cloned(),
+            reading: None,
+            unopened: None,
+            snapshot: None,
             snapshots: Ok(Vec::new()),
-        };
+        }
+    }
+
+    /// The container, and the volume of it `reader` reads.
+    fn of(reader: &mut Reader<File>) -> Self {
         // Listing what the volume keeps is a read of its snapshot tree, which a damaged one
         // fails. The scan reports that as a finding, and the description says it, so a report
         // made without a scan does not read as a volume with no snapshots.
         let snapshots = reader.snapshots().map_err(|e| e.to_string());
         Self {
+            reading: Some(reader.volume().slot),
+            snapshot: reader.snapshot().cloned(),
             snapshots,
-            ..described
+            ..Self::of_container(reader.container())
         }
+    }
+
+    /// Why this tool does not read `volume`, where it does not.
+    fn unread(&self, volume: &VolumeEntry) -> Option<String> {
+        let unopened = self
+            .unopened
+            .as_ref()
+            .filter(|(slot, _)| *slot == volume.slot);
+        volume
+            .refusal()
+            .map(|why| why.to_string())
+            .or_else(|| unopened.map(|(_, why)| why.clone()))
     }
 }
 
@@ -246,8 +305,10 @@ fn table(described: &Described) -> String {
         line("  Formatted by:", render::printable(sb.formatted_by.name()));
         line(
             "  Read here:",
-            match volume.refusal() {
-                None if volume.slot == described.reading => "yes, and reported on".to_string(),
+            match described.unread(volume) {
+                None if described.reading == Some(volume.slot) => {
+                    "yes, and reported on".to_string()
+                }
                 None => "yes".to_string(),
                 Some(why) => format!("no: {why}"),
             },
@@ -333,14 +394,14 @@ fn json(described: &Described) -> String {
         }
         o.u64("blocks_allocated", sb.allocated_blocks);
         o.bytes("formatted_by", sb.formatted_by.name());
-        match volume.refusal() {
+        match described.unread(volume) {
             None => o.bool("readable", true),
             Some(why) => {
                 o.bool("readable", false);
-                o.str("refusal", &why.to_string());
+                o.str("refusal", &why);
             }
         }
-        o.bool("reported_on", volume.slot == described.reading);
+        o.bool("reported_on", described.reading == Some(volume.slot));
         o.end();
     }
     v.end();

@@ -1064,6 +1064,11 @@ A volume whose superblock cannot be read is listed as `<unreadable>`, with the r
 other volumes of the container still read, and only a choice of that one is refused. A read
 naming no volume stops there rather than passing damage over.
 
+A volume whose superblock reads and whose own object map does not is one nothing in it can be
+read through. The report is then of the container without it: every volume as above, with why
+that one is not read, and the findings of what the container keeps for all of them. The run
+exits 4, since the volume it was asked about did not open.
+
 `--volume` and `--snapshot` belong to this family, and are refused for an image of any
 other. None of the others holds more than one filesystem.
 

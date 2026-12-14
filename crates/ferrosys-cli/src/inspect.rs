@@ -112,7 +112,7 @@ pub fn run(args: InspectArgs) -> Result<(), Error> {
         .policy(ReadPolicy::Lenient);
     options.len = args.length;
     let said = std::cell::Cell::new(false);
-    let reader = crate::apfs::open_choosing(
+    let opened = crate::apfs::open_choosing(
         file,
         &path,
         &options,
@@ -120,7 +120,7 @@ pub fn run(args: InspectArgs) -> Result<(), Error> {
         &said,
         args.family,
         args.charset,
-    )?;
+    );
 
     // SARIF is a findings dialect: it projects the scan alone, not the description the table
     // and JSON reports lead with, so no family is asked to render a body for it.
@@ -130,17 +130,28 @@ pub fn run(args: InspectArgs) -> Result<(), Error> {
         (false, false) => Dialect::Table,
     };
 
-    let report = match reader {
-        FsReader::Ext(reader) => ext::report(reader, &args, dialect)?,
-        FsReader::Fat(reader) => fat::report(reader, &args, dialect)?,
-        FsReader::ExFat(reader) => exfat::report(reader, &args, dialect)?,
-        FsReader::Btrfs(reader) => btrfs::report(reader, &args, dialect)?,
-        FsReader::Apfs(reader) => apfs::report(reader, &args, dialect)?,
+    // An APFS container whose volume does not open is reported on without it, and the failure
+    // is then the run's: the report is of everything but what was asked for.
+    let (report, refused) = match opened {
+        Ok(FsReader::Ext(reader)) => (ext::report(reader, &args, dialect)?, None),
+        Ok(FsReader::Fat(reader)) => (fat::report(reader, &args, dialect)?, None),
+        Ok(FsReader::ExFat(reader)) => (exfat::report(reader, &args, dialect)?, None),
+        Ok(FsReader::Btrfs(reader)) => (btrfs::report(reader, &args, dialect)?, None),
+        Ok(FsReader::Apfs(reader)) => (apfs::report(reader, &args, dialect)?, None),
         // A family the library compiled in and this command has no body for. The binary
         // compiles every family the library has, so nothing in this workspace reaches it;
         // it is here because the enum is `#[non_exhaustive]` and a newer library linked
         // against an older tool would.
-        _ => return Err(Error::UnsupportedFamily),
+        Ok(_) => return Err(Error::UnsupportedFamily),
+        Err(refused) => {
+            let alone =
+                crate::apfs::without_its_volume(&args.image, &options, &args.choice, &refused);
+            let Some((container, slot)) = alone else {
+                return Err(refused);
+            };
+            let report = apfs::report_without(container, slot, &refused, &args, dialect)?;
+            (report, Some(refused))
+        }
     };
 
     if args.sarif {
@@ -160,6 +171,9 @@ pub fn run(args: InspectArgs) -> Result<(), Error> {
         emit(json(&report, args.offset).as_bytes())?;
     } else {
         emit(table(&report).as_bytes())?;
+    }
+    if let Some(refused) = refused {
+        return Err(refused);
     }
 
     // The verdict. A scan that was not run reaches none, and the parser refuses the one way

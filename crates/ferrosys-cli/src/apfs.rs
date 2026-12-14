@@ -123,6 +123,36 @@ pub fn open_choosing(
     Ok(FsReader::Apfs(reader))
 }
 
+/// The container in `image` by itself, and the slot of the volume `choice` names in it, where
+/// opening that volume failed as `refused` for what the container's own bytes hold: what a
+/// report falls back to, since a container whose one volume does not open is still one to
+/// report on. [`None`] where the failure says nothing of the sort, or the container does not
+/// open either.
+pub fn without_its_volume(
+    image: &std::path::Path,
+    options: &ferrosys::OpenOptions,
+    choice: &VolumeChoice,
+    refused: &Error,
+) -> Option<(Container<File>, Option<usize>)> {
+    let Error::Apfs { source, .. } = refused else {
+        return None;
+    };
+    if !matches!(
+        ferrosys::TreeError::from(source.clone()),
+        ferrosys::TreeError::Malformed { .. }
+    ) {
+        return None;
+    }
+    let container = Container::open_with(File::open(image).ok()?, options).ok()?;
+    let chosen = match choice.volume.as_deref() {
+        Some(wanted) => named(&container, wanted),
+        // What was passed over on the way was said when the volume was opened.
+        None => first_read(&container, &Cell::new(true)),
+    };
+    let slot = chosen.ok().map(|volume| volume.slot);
+    Some((container, slot))
+}
+
 /// Why no volume was chosen, before it is told with the image's path.
 enum Unchosen {
     /// The volume chosen, or the first slot, refused, with its reason.
