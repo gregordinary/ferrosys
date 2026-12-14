@@ -130,13 +130,17 @@ impl ExtentNode {
     /// it ends, and ends where the range does at the latest. A tree breaking it maps a
     /// logical block one way to a read of the whole file and another to a read of part of
     /// it, since a windowed read follows only the subtrees whose ranges meet its window.
+    ///
+    /// A leaf maps at least one block. One recording a length of none covers nothing where its
+    /// place says blocks are, so a read of them would find zeros; the pinned `e2fsck` refuses
+    /// it (observed).
     pub(crate) fn holds_range(&self, range: &std::ops::Range<u64>) -> bool {
         let mut next_free = range.start;
         match self {
             Self::Leaves(leaves) => leaves.iter().all(|leaf| {
                 let lo = u64::from(leaf.block);
                 let hi = lo + u64::from(leaf.len);
-                let held = lo >= next_free && hi <= range.end;
+                let held = leaf.len > 0 && lo >= next_free && hi <= range.end;
                 next_free = hi;
                 held
             }),

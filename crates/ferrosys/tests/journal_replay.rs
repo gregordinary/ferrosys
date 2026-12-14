@@ -879,8 +879,8 @@ fn a_version_1_journal_superblock_at_rest_is_read_and_left_where_it_is() {
     let kept = image[record..record + KIB].to_vec();
     let mut change = ferrosys::ext::IdentityChange::new();
     change.uuid = Some([0x5a; 16]);
-    let report = ferrosys::ext::rewrite_identity(&mut Cursor::new(&mut image), &change)
-        .expect("a new UUID");
+    let report =
+        ferrosys::ext::rewrite_identity(&mut Cursor::new(&mut image), &change).expect("a new UUID");
     assert!(!report.journal_superblock, "the record holds no UUID");
     assert_eq!(image[record..record + KIB], kept[..]);
     assert!(scan(&image).is_clean(), "{:?}", scan(&image).anomalies());

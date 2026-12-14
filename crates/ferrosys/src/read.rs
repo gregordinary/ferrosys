@@ -62,7 +62,7 @@ use crate::ondisk::{
     DX_TAIL_LEN, DirEntry, DxEntry, EXTENT_ENTRY_SIZE, EXTENT_TAIL_LEN, FileType,
     GOOD_OLD_FIRST_INODE, GOOD_OLD_INODE_SIZE, GroupDescriptor, Inode, InodeFlags, MMP_MAGIC,
     MMP_SEQ_CLEAN, MMP_SEQ_FSCK, MMP_SEQ_MAX, Mmp, ParseError, STATE_CLEAN, STATE_ERRORS,
-    SuperBlock, XATTR_CHECKSUM_OFFSET, decode_device, dx_tail_offset, get_u16, get_u32,
+    SuperBlock, XATTR_CHECKSUM_OFFSET, decode_device, dx_limit, dx_tail_offset, get_u16, get_u32,
     orphan_entries_len, parse_block_stored, parse_inline_stored, put_u16, read_dx_entries,
     read_dx_root_info, read_orphan_tail, superblock_checksum,
 };
@@ -1381,6 +1381,18 @@ pub enum ReadError {
         /// The first block mapped that is the filesystem's.
         block: u64,
     },
+    /// A directory's hash index is not one the format describes, so a lookup through it finds
+    /// nothing it can follow.
+    ///
+    /// The directory's blocks hold every name whatever the index says, so this reader finds
+    /// each by reading them, and what a driver that trusts the index finds is another matter.
+    /// The pinned `e2fsck` rebuilds one (observed for each fault named).
+    #[error("the directory's index {fault}")]
+    #[non_exhaustive]
+    BadDirectoryIndex {
+        /// What is wrong with it.
+        fault: &'static str,
+    },
     /// The superblock records that names hash as signed bytes and that they hash as unsigned
     /// ones.
     ///
@@ -2133,6 +2145,7 @@ impl ReadError {
             // there, or a type that is not the inode's: located at the directory holding them,
             // by the walk that read it.
             ReadError::RepeatedName { .. }
+            | ReadError::BadDirectoryIndex { .. }
             | ReadError::DirEntryType { .. }
             | ReadError::BadDotEntry { .. }
             | ReadError::DotEntryTarget { .. } => (
@@ -3103,10 +3116,19 @@ impl<R: Read + Seek> Reader<R> {
     fn read_home(&mut self, offset: u64, len: usize) -> Result<Vec<u8>, ReadError> {
         // A base-relative offset a malformed field pushed past the 64-bit range is an
         // out-of-range reference, not an overflow.
-        let pos = offset_of(self.base, offset, 1).ok_or(ReadError::OutOfRange {
+        let past = ReadError::OutOfRange {
             what: "bytes",
             index: offset,
-        })?;
+        };
+        let Some(pos) = offset_of(self.base, offset, 1) else {
+            return Err(past);
+        };
+        // So is one past the end of the source, which is answered here: a source may take an
+        // offset it could never reach for a fault of its own rather than for its end, as a
+        // file does one past 2^63.
+        if offset.saturating_add(len as u64) > self.source_len {
+            return Err(past);
+        }
         match read_exact_at(&mut self.src, pos, len) {
             Ok(buf) => Ok(buf),
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Err(ReadError::OutOfRange {
@@ -4345,6 +4367,9 @@ impl<R: Read + Seek> Reader<R> {
         if unsupported != 0 {
             anomalies.push(ReadError::UnsupportedIncompat { bits: unsupported }.anomaly());
         }
+        for fault in self.superblock_faults() {
+            anomalies.push(fault.anomaly());
+        }
         // A journal that could not be replayed, and copies a replay skipped. Both were found
         // at open, where a strict read would have refused them.
         match self.journal.as_deref().map(|j| &j.outcome) {
@@ -4736,6 +4761,64 @@ impl<R: Read + Seek> Reader<R> {
         }
 
         anomalies.into_report(self.block_size as u32)
+    }
+
+    /// The superblock's fields no read here follows and a driver does, held to the bounds the
+    /// pinned `e2fsck` holds them to before it looks at anything else (observed, each a value
+    /// either side of the bound): past one, it calls the superblock corrupt or names a feature
+    /// the filesystem does not have.
+    fn superblock_faults(&self) -> Vec<ReadError> {
+        let sb = &self.sb;
+        let bigalloc = self.feature.ro_compat.bits() & RO_COMPAT_BIGALLOC != 0;
+        // Without `bigalloc` a cluster is a block, and each field is the block's.
+        let clusters = !bigalloc
+            && (sb.log_cluster_size != sb.log_block_size
+                || sb.clusters_per_group != sb.blocks_per_group);
+        let journal_named = !self.feature.has_journal() && sb.journal_inum != 0;
+        let faults = [
+            // Two revisions are defined.
+            (sb.rev_level > 1, "s_rev_level", u64::from(sb.rev_level)),
+            // Half the filesystem is the most held back for the super-user.
+            (
+                sb.r_blocks_count > sb.blocks_count / 2,
+                "s_r_blocks_count",
+                sb.r_blocks_count,
+            ),
+            // One block of the resize inode's map names every block set aside.
+            (
+                usize::from(sb.reserved_gdt_blocks) > self.block_size / 4,
+                "s_reserved_gdt_blocks",
+                u64::from(sb.reserved_gdt_blocks),
+            ),
+            (
+                clusters && sb.log_cluster_size != sb.log_block_size,
+                "s_log_cluster_size",
+                u64::from(sb.log_cluster_size),
+            ),
+            (
+                clusters && sb.clusters_per_group != sb.blocks_per_group,
+                "s_clusters_per_group",
+                u64::from(sb.clusters_per_group),
+            ),
+            (
+                sb.log_groups_per_flex > 31,
+                "s_log_groups_per_flex",
+                u64::from(sb.log_groups_per_flex),
+            ),
+            // A journal is there where `has_journal` says so, and named by nothing else.
+            (journal_named, "s_journal_inum", u64::from(sb.journal_inum)),
+        ];
+        faults
+            .into_iter()
+            .filter(|(wrong, ..)| *wrong)
+            .map(|(_, field, value)| {
+                ReadError::Parse(ParseError::InvalidField {
+                    structure: "superblock",
+                    field,
+                    value,
+                })
+            })
+            .collect()
     }
 
     /// Report where the block bitmaps disagree with the descriptors' counts or mark free what
@@ -5151,10 +5234,15 @@ impl<R: Read + Seek> Reader<R> {
     /// and that read is bounded at [`MAX_XATTR_VALUE`]. So what a scan allocates here is
     /// bounded by the regions themselves and not by a length an entry claims.
     ///
+    /// - An extra area the inode has no room for, since its attributes begin where that ends.
+    ///
     /// Returns whether the attribute block itself could not be fetched, so the caller's
     /// checksum pass over the same block reports nothing a second time.
     fn scan_stored_values(&mut self, ino: u32, inode: &Inode, out: &mut Findings<Anomaly>) -> bool {
         let mut block_unread = false;
+        if let Some(fault) = self.extra_size_fault(inode) {
+            out.push(anomaly_at_inode(&fault, ino));
+        }
         match self.stored_xattrs(inode) {
             Ok(stored) => {
                 for entry in &stored {
@@ -5471,10 +5559,11 @@ impl<R: Read + Seek> Reader<R> {
         }
         match parsed {
             ExtentNode::Leaves(leaves) => {
+                let first_data_block = u64::from(self.sb.first_data_block);
                 for leaf in leaves {
                     let end = leaf.start.saturating_add(u64::from(leaf.len));
                     mapped.hold(leaf.start, u64::from(leaf.len));
-                    if leaf.start >= self.sb.blocks_count || end > self.sb.blocks_count {
+                    if leaf.start < first_data_block || end > self.sb.blocks_count {
                         out.push(anomaly_in_mapping(
                             &ReadError::OutOfRange {
                                 what: "block",
@@ -5741,10 +5830,12 @@ impl<R: Read + Seek> Reader<R> {
                 // Validate each leaf against the block count before it reaches a reader
                 // that would allocate for and read every block it names, the same bound
                 // `scan_extent_node` applies. A leaf past the filesystem is a reference
-                // out of range, not silently followed.
+                // out of range, not silently followed, and so is one to the block ahead of the
+                // first a file may have.
+                let first_data_block = u64::from(self.sb.first_data_block);
                 for leaf in &leaves {
                     let end = leaf.start.saturating_add(u64::from(leaf.len));
-                    if leaf.start >= self.sb.blocks_count || end > self.sb.blocks_count {
+                    if leaf.start < first_data_block || end > self.sb.blocks_count {
                         return Err(ReadError::OutOfRange {
                             what: "block",
                             index: leaf.start,
@@ -6862,6 +6953,9 @@ impl<R: Read + Seek> Reader<R> {
     ///
     /// [`ReadError`] variants if the attribute block or an entry cannot be read.
     pub fn xattrs(&mut self, inode: &Inode) -> Result<Vec<Xattr>, ReadError> {
+        if let Some(fault) = self.extra_size_fault(inode) {
+            self.pass(fault)?;
+        }
         let stored = self.stored_xattrs(inode)?;
         // The format's own entries are not attributes of the file, and a value kept in an
         // inode of its own is read from there. A value inode two entries name is read once.
@@ -6924,6 +7018,22 @@ impl<R: Read + Seek> Reader<R> {
             stored.extend(parse_block_stored(&block)?);
         }
         Ok(stored)
+    }
+
+    /// Where inode `inode` declares an extra area no inode has: one past its own end, or of a
+    /// length that is no whole number of words.
+    ///
+    /// The attributes an inode holds in its body begin where that area ends, so one declared
+    /// wrongly is an inode whose attributes are looked for where they are not. The pinned
+    /// `e2fsck` takes any multiple of four up to the room the inode has (observed).
+    fn extra_size_fault(&self, inode: &Inode) -> Option<ReadError> {
+        let room = usize::from(self.sb.inode_size) - GOOD_OLD_INODE_SIZE;
+        let sound = inode.extra_isize.is_multiple_of(4) && usize::from(inode.extra_isize) <= room;
+        (!sound).then_some(ReadError::Parse(ParseError::InvalidField {
+            structure: "Inode",
+            field: "i_extra_isize",
+            value: u64::from(inode.extra_isize),
+        }))
     }
 
     /// The inode `number` an attribute keeps its `size`-byte value in, held to being one
@@ -7005,9 +7115,10 @@ impl<R: Read + Seek> Reader<R> {
     ///
     /// A regular file's size may be past what the two hold, and the bytes between read as
     /// zeros, as a hole does. Observed: the pinned `mke2fs -d` writes a source file that is
-    /// all zeros, of any length tried up to 100 GiB, as an inline inode recording the whole
-    /// length over sixty zero bytes and an empty `system.data`, and the pinned `e2fsck`
-    /// passes it. [`read_into`](Self::read_into) and [`read_data_to`](Self::read_data_to)
+    /// all zeros, of any length tried up to 100 GiB at a 4 KiB block, as an inline inode
+    /// recording the whole length over sixty zero bytes and an empty `system.data`, and the
+    /// pinned `e2fsck` passes it up to the largest file a block map reaches
+    /// ([`largest_file`](Self::largest_file)). [`read_into`](Self::read_into) and [`read_data_to`](Self::read_data_to)
     /// supply those zeros without holding them.
     fn inline_stored(&self, inode: &Inode) -> Result<Vec<u8>, ReadError> {
         let mut content = inode.block.to_vec();
@@ -7393,13 +7504,7 @@ impl<R: Read + Seek> Reader<R> {
         let Some(version) = HashVersion::from_u8(version) else {
             return Ok(None);
         };
-        // Two interior levels with `large_dir`, one without.
-        let deepest = if self.feature.incompat.bits() & INCOMPAT_LARGEDIR != 0 {
-            DX_MAX_INDIRECT_LEVELS + 1
-        } else {
-            DX_MAX_INDIRECT_LEVELS
-        };
-        if levels > deepest {
+        if levels > self.deepest_index() {
             return Ok(None);
         }
         Ok(Some(DirIndex {
@@ -7565,6 +7670,18 @@ impl<R: Read + Seek> Reader<R> {
         if dir.flags.contains(InodeFlags::CASEFOLD) {
             return;
         }
+        if !dir.flags.contains(InodeFlags::INDEX) || !self.feature.has_dir_index() {
+            return;
+        }
+        // The shape of the index, and then what it leads to, which is asked of one whose shape
+        // holds. A block of it that does not read is the record scan's to name.
+        if let Ok(Some(fault)) = self.index_fault(&map.blocks) {
+            out.push(anomaly_at_inode(
+                &ReadError::BadDirectoryIndex { fault },
+                ino,
+            ));
+            return;
+        }
         let Ok(Some(index)) = self.dir_index(dir, &map.blocks) else {
             return;
         };
@@ -7670,6 +7787,84 @@ impl<R: Read + Seek> Reader<R> {
                 ));
                 return;
             }
+        }
+    }
+
+    /// What is wrong with the shape of the index over `blocks`, a directory's map, where
+    /// something is: its root's header, each node's, and how the nodes name their blocks.
+    ///
+    /// Each rule is one the pinned `e2fsck` holds an index to (observed): the root's reserved
+    /// word is zero, its header eight bytes long, its flags none that change what it means, its
+    /// hash one of the three, and its depth within what the filesystem allows; and every node
+    /// has room for exactly the entries its block holds, fills no more of it than there is, and
+    /// names its blocks in hash order, each once in the whole index.
+    fn index_fault(&mut self, blocks: &[u64]) -> Result<Option<&'static str>, ReadError> {
+        let Some(root) = self.dir_block_at(blocks, 0)? else {
+            return Ok(None);
+        };
+        // Past the two dot entries: the reserved word, the hash, the header's own length, the
+        // depth and the flags (documented, the ext4 Hash Tree Directories table of the root).
+        let [hash, length, levels, flags] = [28, 29, 30, 31].map(|at| root[at]);
+        if get_u32(&root, 24) != 0 || length != 8 {
+            return Ok(Some("has a root whose header is not one"));
+        }
+        if flags & 1 != 0 {
+            return Ok(Some("has a root with a flag this reader does not know"));
+        }
+        if crate::hash::HashVersion::from_u8(hash).is_none() {
+            return Ok(Some("names a hash the format does not put there"));
+        }
+        if levels > self.deepest_index() {
+            return Ok(Some("is deeper than the filesystem allows"));
+        }
+        let checksums = self.feature.has_metadata_csum();
+        let mut named = HashSet::from([0u32]);
+        let mut level = vec![root];
+        for depth in 0..=levels {
+            let count_offset = if depth == 0 {
+                DX_ROOT_COUNT_OFFSET
+            } else {
+                DX_NODE_COUNT_OFFSET
+            };
+            let mut below = Vec::new();
+            for node in &level {
+                let limit = usize::from(get_u16(node, count_offset));
+                let Ok(entries) = read_dx_entries(node, count_offset) else {
+                    return Ok(Some("has a node whose entry count is not one"));
+                };
+                if limit != dx_limit(self.block_size, count_offset, checksums)
+                    || entries.len() > limit
+                {
+                    return Ok(Some("has a node whose room is not its block's"));
+                }
+                if !entries.is_sorted_by_key(|entry| entry.hash) {
+                    return Ok(Some("has a node out of hash order"));
+                }
+                for entry in &entries {
+                    if !named.insert(entry.block) {
+                        return Ok(Some("names one block twice"));
+                    }
+                    let held = blocks.get(entry.block as usize).is_some_and(|&b| b != 0);
+                    if !held {
+                        return Ok(Some("names a block the directory does not have"));
+                    }
+                    if depth < levels {
+                        below.extend(self.dir_block_at(blocks, entry.block)?);
+                    }
+                }
+            }
+            level = below;
+        }
+        Ok(None)
+    }
+
+    /// The most levels below its root an index of this filesystem has: two with `large_dir`,
+    /// and one without.
+    fn deepest_index(&self) -> u8 {
+        if self.feature.incompat.bits() & INCOMPAT_LARGEDIR != 0 {
+            DX_MAX_INDIRECT_LEVELS + 1
+        } else {
+            DX_MAX_INDIRECT_LEVELS
         }
     }
 
@@ -14232,6 +14427,206 @@ mod tests {
             &mapped,
             &ReadError::StructureMapped { block }.to_string()
         ));
+    }
+
+    #[test]
+    fn a_scan_names_an_index_whose_shape_is_not_one() {
+        // Each byte changed is one a lookup's descent follows or the pinned `e2fsck` holds to
+        // one value. A read that cannot follow the index reads the directory's blocks, so every
+        // name is still found, and the scan is what says the index is not one.
+        let mut o = opts_no_csum();
+        o.feature.block_size = 1024;
+        o.grow = GrowReservation::None;
+        let time = Timestamp::from_secs(1_700_000_000);
+        let mut src = TreeBuilder::new().directory(b"/bigdir".to_vec(), Metadata::new(0o755, time));
+        for i in 0..800u32 {
+            src = src.file(big_entry(i), Vec::new(), Metadata::new(0o644, time));
+        }
+        let image = format(src, 64 * MIB, o).unwrap().into_bytes();
+        let (root, node) = {
+            let mut r = Reader::open(std::io::Cursor::new(&image)).unwrap();
+            assert!(r.scan().is_clean(), "{:?}", r.scan().anomalies());
+            let dir = r.lookup(b"/bigdir").unwrap().1;
+            let blocks = r.data_blocks(&dir).unwrap();
+            let index = r.dir_index(&dir, &blocks).unwrap().expect("an index");
+            assert_eq!(index.levels, 1, "the fixture has an interior level");
+            let entries = read_dx_entries(&index.root, DX_ROOT_COUNT_OFFSET).unwrap();
+            let node = blocks[entries[0].block as usize];
+            (blocks[0] as usize * 1024, node as usize * 1024)
+        };
+        let second = node + DX_NODE_COUNT_OFFSET + DX_ENTRY_LEN;
+        let cases: [(usize, &[u8], &str); 10] = [
+            (root + 24, &[1], "has a root whose header is not one"),
+            (root + 29, &[0], "has a root whose header is not one"),
+            (
+                root + 31,
+                &[1],
+                "has a root with a flag this reader does not know",
+            ),
+            (
+                root + 28,
+                &[4],
+                "names a hash the format does not put there",
+            ),
+            (
+                root + 28,
+                &[6],
+                "names a hash the format does not put there",
+            ),
+            (root + 30, &[3], "is deeper than the filesystem allows"),
+            (
+                root + 32,
+                &[123, 0],
+                "has a node whose room is not its block's",
+            ),
+            (
+                root + 34,
+                &[0, 0],
+                "has a node whose entry count is not one",
+            ),
+            // The second entry of the node: its hash raised past the third's, and its block the
+            // root's own.
+            (
+                second,
+                &[0xfe, 0xff, 0xff, 0xff],
+                "has a node out of hash order",
+            ),
+            (second + 4, &[0, 0, 0, 0], "names one block twice"),
+        ];
+        for (at, bytes, fault) in cases {
+            let mut damaged = image.clone();
+            damaged[at..at + bytes.len()].copy_from_slice(bytes);
+            let says = ReadError::BadDirectoryIndex { fault }.to_string();
+            assert!(scan_says(&damaged, &says), "{fault}");
+        }
+        // A fault of the root's own header leaves no index to follow, and every name is found.
+        let mut damaged = image.clone();
+        damaged[root + 30] = 3;
+        let mut r = Reader::open(std::io::Cursor::new(&damaged)).unwrap();
+        for i in [0, 417, 799] {
+            r.lookup(&big_entry(i)).expect("read entry by entry");
+        }
+    }
+
+    #[test]
+    fn a_leaf_of_no_blocks_is_refused_and_named() {
+        // The leaf's length is the 16-bit word four bytes into it, after the header's twelve.
+        // Read as covering nothing, the blocks it stands for would read as zeros.
+        let m = Metadata::new(0o644, Timestamp::from_secs(1_700_000_000));
+        let source = TreeBuilder::new().file(b"/f".to_vec(), vec![7; 4096], m);
+        let mut bytes = format(source, 16 * MIB, opts_no_csum())
+            .unwrap()
+            .into_bytes();
+        let number = Reader::open(std::io::Cursor::new(&bytes))
+            .unwrap()
+            .lookup(b"/f")
+            .unwrap()
+            .0;
+        let at = inode_offset(&bytes, number) + 0x28 + 12 + 4;
+        assert_eq!(get_u16(&bytes, at), 1);
+        bytes[at] = 0;
+        let mut r = Reader::open(std::io::Cursor::new(&bytes)).unwrap();
+        let inode = r.inode(number).unwrap();
+        assert!(matches!(r.read_data(&inode), Err(ReadError::BadExtentTree)));
+        assert!(scan_says(&bytes, &ReadError::BadExtentTree.to_string()));
+    }
+
+    #[test]
+    fn an_extra_area_no_inode_has_is_refused_where_its_attributes_are_read() {
+        let time = Timestamp::from_secs(1_700_000_000);
+        let source = TreeBuilder::new()
+            .file(b"/f".to_vec(), b"x".to_vec(), Metadata::new(0o644, time))
+            .xattr(b"user.note".to_vec(), b"kept".to_vec());
+        let image = format(source, 16 * MIB, opts_no_csum())
+            .unwrap()
+            .into_bytes();
+        let number = Reader::open(std::io::Cursor::new(&image))
+            .unwrap()
+            .lookup(b"/f")
+            .unwrap()
+            .0;
+        let at = inode_offset(&image, number) + Inode::EXTRA_ISIZE_OFFSET;
+        for (size, sound) in [
+            (32u16, true),
+            (28, true),
+            (128, true),
+            (30, false),
+            (132, false),
+        ] {
+            let mut bytes = image.clone();
+            bytes[at..at + 2].copy_from_slice(&size.to_le_bytes());
+            let mut r = Reader::open(std::io::Cursor::new(&bytes)).unwrap();
+            let inode = r.inode(number).unwrap();
+            assert_eq!(r.xattrs(&inode).is_ok(), sound, "{size}");
+            assert_eq!(scan_says(&bytes, "i_extra_isize"), !sound, "{size}");
+            leniently(&bytes).xattrs(&inode).expect("a lenient read");
+        }
+    }
+
+    #[test]
+    fn a_superblock_field_no_read_follows_is_held_to_its_bound() {
+        // Each is a word a driver or a checker acts on and this reader does not, so the scan is
+        // what says it is out of range.
+        let image = format(TreeBuilder::new(), 16 * MIB, opts_ext2())
+            .unwrap()
+            .into_bytes();
+        let held = 1024;
+        let half = get_u32(&image, held + 4) / 2;
+        for (field, at, sound, wrong) in [
+            ("s_rev_level", 0x4c, 1, 2),
+            ("s_r_blocks_count", 0x08, half, half + 1),
+            ("s_log_cluster_size", 0x1c, 2, 3),
+            ("s_clusters_per_group", 0x24, 32768, 32767),
+            ("s_journal_inum", 0xe0, 0, 8),
+        ] {
+            for (value, says) in [(sound, false), (wrong, true)] {
+                let mut bytes = image.clone();
+                bytes[held + at..held + at + 4].copy_from_slice(&u32::to_le_bytes(value));
+                assert_eq!(scan_says(&bytes, field), says, "{field} {value}");
+            }
+        }
+        let mut bytes = image.clone();
+        bytes[held + 0xce..held + 0xd0].copy_from_slice(&1025u16.to_le_bytes());
+        assert!(scan_says(&bytes, "s_reserved_gdt_blocks"));
+    }
+
+    /// A source that fails a seek past the largest offset a file has, as a host's does.
+    struct FileLike<'a>(std::io::Cursor<&'a [u8]>);
+
+    impl Read for FileLike<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.0.read(buf)
+        }
+    }
+
+    impl Seek for FileLike<'_> {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            match pos {
+                SeekFrom::Start(at) if at > i64::MAX as u64 => {
+                    Err(std::io::ErrorKind::InvalidInput.into())
+                }
+                pos => self.0.seek(pos),
+            }
+        }
+    }
+
+    #[test]
+    fn a_reference_no_file_reaches_is_out_of_range_and_no_fault_of_the_source() {
+        // An offset past 2^63 is one a host refuses to seek to, which says nothing of the host:
+        // the reference is past the end of the image, as a nearer one is.
+        let image = format(TreeBuilder::new(), 16 * MIB, opts())
+            .unwrap()
+            .into_bytes();
+        let mut r = Reader::open(FileLike(std::io::Cursor::new(&image))).unwrap();
+        for offset in [image.len() as u64 - 1, 1 << 40, u64::MAX - 4096] {
+            let read = r.read_home(offset, 4096);
+            assert!(
+                matches!(read, Err(ReadError::OutOfRange { index, .. }) if index == offset),
+                "{offset}: {read:?}"
+            );
+        }
+        r.read_home(image.len() as u64 - 4096, 4096)
+            .expect("the last block");
     }
 
     #[test]
