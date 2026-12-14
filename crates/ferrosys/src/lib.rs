@@ -324,7 +324,9 @@ pub use naming::NamedChoice;
 // Image detection and the family selector it returns. `Filesystem` and `DetectError` are
 // always present; `detect` dispatches across whichever families are compiled in.
 mod detect;
-pub use detect::{DetectError, DetectOptions, Filesystem, detect, detect_all, detect_with};
+pub use detect::{
+    DetectError, DetectOptions, Filesystem, detect, detect_all, detect_as, detect_with,
+};
 
 // What a path is made of, and which of its components a directory can hold. Both questions
 // are asked by every family and on both sides of each of them — a source keying entries, a

@@ -9,7 +9,10 @@
 //! the image. A filesystem formatted over another can leave the first one's structures where
 //! the second writes nothing, so two claims are a source that does not say on its own which
 //! filesystem it holds: [`detect`] refuses it as [`DetectError::Ambiguous`], naming both, and
-//! the caller names the family to read.
+//! the caller names the family to read, which [`detect_as`] asks alone. A medium that held a
+//! btrfs and was formatted as exFAT is one such source (observed, with the pinned
+//! `mkfs.exfat` at every size tried): the btrfs superblock at 64 KiB outlives the format, and
+//! each filesystem's own checker accepts the image.
 //!
 //! Detection is deliberately more forgiving than reading. A classifier answers "what is
 //! this", and an image that is recognizably ext but not conformant is still ext — so a
@@ -207,6 +210,14 @@ pub enum DetectError {
         /// Every family that claims the image, in the order [`detect_all`] lists them.
         families: Vec<Filesystem>,
     },
+    /// The one family asked does not claim the image: what it holds, if anything, is another
+    /// filesystem. A statement about the question, and none about the image.
+    #[error("no {} filesystem claims this image", .family.as_str())]
+    #[non_exhaustive]
+    NotClaimed {
+        /// The family that was asked.
+        family: crate::finding::Family,
+    },
 }
 
 /// The families of an ambiguous claim, as a sentence lists them: `ext4 and btrfs`.
@@ -392,6 +403,57 @@ pub fn detect_all<R: Read + Seek>(
         return Err(DetectError::Unrecognized);
     }
     Ok(claims)
+}
+
+/// What `family` classifies the image as, where it claims it, whatever the others make of it.
+///
+/// The family is asked as [`detect_all`] asks it. A btrfs is asked by its first structures and
+/// then by a later copy of its superblock, which [`detect_all`] asks only where no family
+/// claims the image: a caller naming the family is asking whether one is there at all.
+///
+/// # Errors
+///
+/// [`DetectError::Io`] when the source cannot be read, and [`DetectError::NotClaimed`] when
+/// `family` does not claim the image.
+#[cfg_attr(
+    not(any(
+        feature = "ext",
+        feature = "fat",
+        feature = "exfat",
+        feature = "btrfs",
+        feature = "apfs"
+    )),
+    allow(unused_variables, unused_mut, unreachable_code)
+)]
+pub fn detect_as<R: Read + Seek>(
+    family: crate::finding::Family,
+    src: R,
+    options: &DetectOptions,
+) -> Result<Filesystem, DetectError> {
+    #[cfg(any(
+        feature = "ext",
+        feature = "fat",
+        feature = "exfat",
+        feature = "btrfs",
+        feature = "apfs"
+    ))]
+    let mut src = crate::io::Bounded::new(src, options.base, options.len);
+    let claim: Option<Filesystem> = match family {
+        #[cfg(feature = "ext")]
+        crate::finding::Family::Ext => ext_claim(&mut src, options)?,
+        #[cfg(feature = "fat")]
+        crate::finding::Family::Fat => crate::fat::claim(&mut src, options)?,
+        #[cfg(feature = "exfat")]
+        crate::finding::Family::ExFat => crate::exfat::claim(&mut src, options)?,
+        #[cfg(feature = "btrfs")]
+        crate::finding::Family::Btrfs => match crate::btrfs::claim(&mut src, options)? {
+            Some(claim) => Some(claim),
+            None => crate::btrfs::claim_through_copies(&mut src, options)?,
+        },
+        #[cfg(feature = "apfs")]
+        crate::finding::Family::Apfs => crate::apfs::claim(&mut src, options)?,
+    };
+    claim.ok_or(DetectError::NotClaimed { family })
 }
 
 /// Whether the ext family claims the image, and as what.
@@ -582,7 +644,7 @@ mod agnostic_tests {
     )
 ))]
 mod every_family {
-    use super::{DetectError, DetectOptions, Filesystem, detect, detect_with};
+    use super::{DetectError, DetectOptions, Filesystem, detect, detect_as, detect_with};
     use std::io::Cursor;
 
     /// One image per compiled-in family, as `(what detection must answer, the bytes)`.
@@ -643,6 +705,40 @@ mod every_family {
         // is in it, so the label is part of the answer rather than a second question.
         for (want, bytes) in images() {
             assert_eq!(detect(Cursor::new(bytes)).expect("detect"), want);
+        }
+    }
+
+    /// Each family claims its own image and no other's, and one asked of another family's image
+    /// answers that it does not claim it, so an open under its name says the same rather than
+    /// calling a sound filesystem malformed.
+    #[cfg(any(
+        feature = "ext",
+        feature = "fat",
+        feature = "exfat",
+        feature = "btrfs",
+        feature = "apfs"
+    ))]
+    #[test]
+    fn a_family_asked_by_name_claims_its_own_image_and_no_other() {
+        let images = images();
+        for (held, bytes) in &images {
+            for (asked, _) in &images {
+                let family = asked.family();
+                let claim = detect_as(family, Cursor::new(bytes), &DetectOptions::new());
+                let opened = crate::open_as(family, Cursor::new(bytes), &crate::OpenOptions::new());
+                if family == held.family() {
+                    assert_eq!(claim, Ok(*held));
+                    // The fixture here may be no more than what a probe reads, which its
+                    // reader may then refuse, and refuse as a filesystem of its family.
+                    assert!(!matches!(opened, Err(crate::OpenError::Detect(_))));
+                } else {
+                    assert_eq!(claim, Err(DetectError::NotClaimed { family }));
+                    assert_eq!(
+                        opened.err(),
+                        Some(crate::OpenError::Detect(DetectError::NotClaimed { family })),
+                    );
+                }
+            }
         }
     }
 

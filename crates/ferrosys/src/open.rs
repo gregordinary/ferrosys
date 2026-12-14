@@ -161,21 +161,45 @@ pub fn open_with<R: Read + Seek>(
     // Classified through the same handle the reader will use, so the answer and the read
     // are about one source rather than two that might differ.
     let found = crate::detect_with(&mut src, &detect)?;
-    open_as(found.family(), src, options)
+    open_family(found.family(), src, options)
 }
 
-/// Open the filesystem an image holds under `options` as `family`, without asking which
-/// family claims it.
+/// Open the filesystem an image holds under `options` as `family`, whatever other families
+/// make of it.
 ///
 /// What a caller does who knows what the image holds: an image two families claim, which
 /// [`open_with`] refuses as [`DetectError::Ambiguous`](crate::DetectError::Ambiguous), is
-/// read as the one named. The family's reader is opened as [`open_with`] opens it, and
-/// refuses an image that is not that family's as it refuses one that is damaged.
+/// read as the one named. The family's reader is opened as [`open_with`] opens it.
+///
+/// An image its reader does not open is one of two things, and the error says which: a
+/// filesystem of that family the reader refuses, or no filesystem of that family, which says
+/// nothing about what the image does hold.
 ///
 /// # Errors
 ///
-/// [`OpenError::Refused`] when the family's reader refuses the image.
+/// [`OpenError::Refused`] when the family claims the image, as
+/// [`detect_as`](crate::detect_as) answers it, and its reader refuses it.
+/// [`OpenError::Detect`] with [`DetectError::NotClaimed`](crate::DetectError::NotClaimed) when
+/// the family does not claim it, and with [`DetectError::Io`](crate::DetectError::Io) when the
+/// source failed while it was asked.
 pub fn open_as<R: Read + Seek>(
+    family: crate::finding::Family,
+    mut src: R,
+    options: &OpenOptions,
+) -> Result<FsReader<R>, OpenError> {
+    let mut detect = crate::DetectOptions::new().base(options.base);
+    detect.len = options.len;
+    let claim = crate::detect_as(family, &mut src, &detect);
+    // The claim classifies a refusal and gates nothing: an image the reader opens is one it
+    // reads, whatever the signature that would have said so.
+    open_family(family, src, options).map_err(|refused| match claim {
+        Err(unclaimed) => unclaimed.into(),
+        Ok(_) => refused,
+    })
+}
+
+/// [`open_as`], for an image `family` is known to claim.
+fn open_family<R: Read + Seek>(
     family: crate::finding::Family,
     src: R,
     options: &OpenOptions,
