@@ -1956,6 +1956,175 @@ mod populated {
         file
     }
 
+    /// Whether this crate's reader says `bytes` is damaged: a scan that finds anything, or a
+    /// strict read of the whole tree, contents included, that is refused.
+    fn called_damaged(bytes: &[u8]) -> bool {
+        use ferrosys::ReadPolicy;
+        use ferrosys::fat::{OpenOptions, ReadError, Reader};
+        use std::io::Cursor;
+
+        let lenient = OpenOptions::new().policy(ReadPolicy::Lenient);
+        let named =
+            Reader::open_with(Cursor::new(bytes), &lenient).is_ok_and(|mut r| !r.scan().is_clean());
+        let refused = || {
+            Reader::open(Cursor::new(bytes))
+                .and_then(|mut r| {
+                    r.walk_with::<ReadError>(|r, entry| {
+                        r.read_data_to(&entry.node, std::io::sink()).map(drop)
+                    })
+                })
+                .is_err()
+        };
+        named || refused()
+    }
+
+    /// What `fsck.fat -n` says of the volume at `path` beyond what it says of every volume.
+    fn complaints(path: &std::path::Path) -> Vec<String> {
+        match fsck_fat_clean(path) {
+            Ok(_) => Vec::new(),
+            Err(said) => said
+                .lines()
+                .filter(|line| {
+                    !super::util::is_clean_fsck_fat_line(line)
+                        && !line.starts_with("fsck.fat")
+                        && !matches!(*line, "stdout:" | "stderr:")
+                })
+                .map(str::to_string)
+                .collect(),
+        }
+    }
+
+    /// The bytes of a volume that decide what a reader makes of it, each with what it is part
+    /// of: the parameter block, the information sector, the table entries in use, and every slot
+    /// of every directory up to the one that ends it. The copies of the table are held to the
+    /// first, so a few entries of one are as good as all.
+    fn deciding_bytes(bytes: &[u8]) -> Vec<(&'static str, usize)> {
+        use ferrosys::fat::{Reader, Storage};
+
+        let mut r = Reader::open(std::io::Cursor::new(bytes)).expect("a strict open");
+        let layout = *r.layout();
+        let byte = |sector: u32| sector as usize * layout.bytes_per_sector as usize;
+        let mut at: Vec<_> = (0..90).chain(510..512).map(|n| ("boot", n)).collect();
+        if let Some(fat32) = layout.fat32 {
+            let info = byte(u32::from(fat32.fs_info_sector));
+            at.extend((0..4).chain(484..512).map(|n| ("information", info + n)));
+        }
+
+        let mut directories = Vec::new();
+        let mut last = 2;
+        if let Some(root) = layout.root_dir_start_sector() {
+            directories.push((byte(root), layout.root_entries as usize));
+        }
+        let mut nodes = vec![r.root()];
+        nodes.extend(r.walk().expect("a strict walk").iter().map(|e| e.node));
+        for node in nodes {
+            let Storage::Chain(start) = node.storage else {
+                continue;
+            };
+            let chain = r.chain(start).expect("a chain");
+            last = last.max(*chain.last().expect("a chain holds a cluster"));
+            if node.is_dir() {
+                let slots = layout.bytes_per_cluster() as usize / 32;
+                directories.extend(chain.iter().map(|&cluster| {
+                    let first = layout.cluster_start_sector(cluster).expect("a cluster");
+                    (byte(first), slots)
+                }));
+            }
+        }
+        for (first, slots) in directories {
+            let used = (0..slots)
+                .position(|slot| bytes[first + slot * 32] == 0)
+                .map_or(slots, |end| end + 1);
+            at.extend((first..first + used * 32).map(|n| ("directory", n)));
+        }
+
+        let bits = match layout.fat_type {
+            FatType::Fat12 => 12,
+            FatType::Fat16 => 16,
+            FatType::Fat32 => 32,
+        };
+        for copy in 0..layout.fats {
+            let table = byte(layout.fat_start_sector(copy).expect("a table"));
+            let entries = if copy == 0 { last as usize + 2 } else { 4 };
+            at.extend((0..entries * bits / 8).map(|n| ("table", table + n)));
+        }
+        at
+    }
+
+    #[test]
+    fn what_the_checker_rejects_this_reader_calls_damaged() {
+        // A clean scan is this crate's word that a volume is sound, so it is held here to a
+        // second opinion: each byte that decides what a reader makes of a small volume is given
+        // three other values in turn, and wherever that makes the checker complain of something,
+        // a scan finds something or a strict read is refused. What either of them says the
+        // damage is is their own.
+        //
+        // One complaint is left out. A volume may record no backup boot sector, which both this
+        // crate's writer and the checker's own formatter do where the reserved region has no
+        // room for one, and the checker asks for it all the same (observed).
+        if !available("fsck.fat") {
+            return;
+        }
+        use std::os::unix::fs::FileExt as _;
+        for (kind, request, size) in [
+            ("fat12", FatTypeRequest::Exactly(FatType::Fat12), 4),
+            ("fat16", FatTypeRequest::Exactly(FatType::Fat16), 1),
+            ("fat32", FatTypeRequest::UndersizedFat32, 1),
+        ] {
+            let options = FormatOptions::new(0x1234_abcd, TIME)
+                .label(VolumeLabel::new("TREE").expect("a valid label"))
+                .plan(
+                    PlanRequest::new(0)
+                        .fat_type(request)
+                        .cluster_size(ferrosys::fat::ClusterSize::Sectors(size)),
+                );
+            let image = tempfile::NamedTempFile::new().expect("create a temporary image");
+            format_to(tree(), 3 << 20, options, image.as_file()).expect("format");
+            let mut bytes = std::fs::read(image.path()).expect("read the image");
+            assert!(!called_damaged(&bytes), "{kind}: the fixture is not clean");
+            // What the checker says of the volume as it is: nothing, but for the undersized
+            // FAT32, whose count it warns about.
+            let usual = complaints(image.path());
+
+            let mut rejected = 0;
+            let mut missed = Vec::new();
+            for (part, at) in deciding_bytes(&bytes) {
+                let was = bytes[at];
+                let mut values = vec![was ^ 0xff, was.wrapping_add(1), 0];
+                values.sort_unstable();
+                values.dedup();
+                for value in values.into_iter().filter(|&value| value != was) {
+                    bytes[at] = value;
+                    let patch = |byte| image.as_file().write_all_at(&[byte], at as u64);
+                    patch(value).expect("patch the image");
+                    let said = complaints(image.path());
+                    patch(was).expect("restore the image");
+                    if said == usual || said.iter().any(|s| s == "There is no backup boot sector.")
+                    {
+                        continue;
+                    }
+                    rejected += 1;
+                    if !called_damaged(&bytes) {
+                        missed.push(format!(
+                            "{part} {at:#x} {was:#04x} -> {value:#04x}: {said:?}"
+                        ));
+                    }
+                }
+                bytes[at] = was;
+            }
+            assert!(
+                missed.is_empty(),
+                "{kind}: {} of {rejected} rejected volumes are called clean:\n{}",
+                missed.len(),
+                missed.join("\n")
+            );
+            assert!(
+                rejected > 500,
+                "{kind}: the checker rejected only {rejected}"
+            );
+        }
+    }
+
     /// The three volumes, one per type, and what to call each in a failure.
     const VOLUMES: &[(&str, u64, FatType)] = &[
         ("fat12", 2, FatType::Fat12),

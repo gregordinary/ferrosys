@@ -2605,6 +2605,172 @@ fn a_damaged_set_checksum_on_a_volume_this_crate_wrote_is_rejected() {
     );
 }
 
+/// Whether this crate's reader says `bytes` is damaged: a scan that finds anything, or a strict
+/// read of the whole tree, contents included, that is refused.
+fn called_damaged(bytes: &[u8]) -> bool {
+    use ferrosys::exfat::{ReadError, Reader};
+    use ferrosys::{OpenOptions, ReadPolicy};
+
+    let lenient = OpenOptions::new().policy(ReadPolicy::Lenient);
+    let named =
+        Reader::open_with(Cursor::new(bytes), &lenient).is_ok_and(|mut r| !r.scan().is_clean());
+    let refused = || {
+        Reader::open(Cursor::new(bytes))
+            .and_then(|mut r| {
+                r.walk_with::<ReadError>(|r, entry| {
+                    r.read_data_to(&entry.node, std::io::sink()).map(drop)
+                })
+            })
+            .is_err()
+    };
+    named || refused()
+}
+
+/// One byte of a volume that decides what a reader makes of it: the part it is of, and the
+/// bytes whose checksum covers it, with where that checksum is kept.
+struct Deciding {
+    part: &'static str,
+    at: usize,
+    set: Option<Range<usize>>,
+}
+
+/// The deciding bytes of `bytes`, a volume this crate wrote: the main boot sector's fields, the
+/// table entries in use, the bitmap's bytes for the clusters in use, and every slot of every
+/// directory up to the one that ends it.
+fn deciding_bytes(bytes: &[u8]) -> Vec<Deciding> {
+    let boot = Boot::parse(&bytes[..512]);
+    let plain = |part, at| Deciding {
+        part,
+        at,
+        set: None,
+    };
+    let mut out: Vec<_> = (0..114)
+        .chain(510..512)
+        .map(|at| plain("boot", at))
+        .collect();
+
+    let mut reader = ferrosys::exfat::Reader::open(Cursor::new(bytes)).expect("a strict open");
+    let layout = *reader.layout();
+    let mut nodes = vec![reader.root()];
+    nodes.extend(reader.walk().expect("a strict walk").iter().map(|e| e.node));
+    let mut last = boot.root_cluster;
+    for node in &nodes {
+        let Some(first) = node.storage.first_cluster() else {
+            continue;
+        };
+        let clusters = node.data_length.div_ceil(boot.cluster_size()) as u32;
+        last = last.max(first + clusters - 1);
+        if !node.is_dir() {
+            continue;
+        }
+        // Every stream this crate writes is consecutive.
+        let start = boot.cluster_at(first) as usize;
+        let mut slot = start;
+        while bytes[slot] != 0 && slot < start + node.data_length as usize {
+            let count = if bytes[slot] == 0x85 {
+                bytes[slot + 1] as usize
+            } else {
+                0
+            };
+            let set = slot..slot + (count + 1) * 32;
+            out.extend(set.clone().map(|at| Deciding {
+                part: "directory",
+                at,
+                set: (bytes[slot] == 0x85).then(|| set.clone()),
+            }));
+            slot = set.end;
+        }
+        out.extend((slot..slot + 32).map(|at| plain("directory", at)));
+    }
+    let table = boot.fat_entry_at(0) as usize;
+    out.extend((table..table + (last as usize + 2) * 4).map(|at| plain("table", at)));
+    let bitmap = boot.cluster_at(layout.bitmap_cluster) as usize;
+    out.extend((bitmap..bitmap + last as usize / 8 + 1).map(|at| plain("bitmap", at)));
+    out
+}
+
+#[test]
+fn what_the_checker_rejects_this_reader_calls_damaged() {
+    // A clean scan is this crate's word that a volume is sound, so it is held here to a second
+    // opinion: each byte that decides what a reader makes of a small volume is given other
+    // values in turn, with the checksum over it made to hold, and wherever that makes the checker
+    // complain, a scan finds something or a strict read is refused. What either of them says the
+    // damage is is their own.
+    if !available("fsck.exfat") {
+        return;
+    }
+    use std::os::unix::fs::FileExt as _;
+    let options = FormatOptions::new(PINNED_SERIAL).plan(
+        ferrosys::exfat::PlanRequest::new(0).cluster_size(ferrosys::exfat::ClusterSize::Bytes(512)),
+    );
+    let clean = ferrosys::exfat::format(tree_source(), 4 << 20, options)
+        .expect("format")
+        .into_bytes();
+    let image = tempfile::NamedTempFile::new().expect("create a temporary image");
+    let write = |bytes: &[u8], range: &Range<usize>| {
+        image
+            .as_file()
+            .write_all_at(&bytes[range.clone()], range.start as u64)
+            .expect("write the image");
+    };
+    write(&clean, &(0..clean.len()));
+    fsck_exfat_clean(image.path()).expect("the volume is clean before it is damaged");
+    assert!(!called_damaged(&clean), "the fixture is not clean");
+
+    let mut bytes = clean.clone();
+    let mut rejected = 0;
+    let mut missed = Vec::new();
+    for Deciding { part, at, set } in deciding_bytes(&clean) {
+        let was = clean[at];
+        let mut values = vec![was ^ 0xff, was.wrapping_add(1), was.wrapping_sub(1), 0];
+        values.sort_unstable();
+        values.dedup();
+        for value in values.into_iter().filter(|&value| value != was) {
+            bytes[at] = value;
+            // What the byte says is what is judged, and not that it was changed.
+            let mut changed = Vec::new();
+            changed.push(at..at + 1);
+            if let Some(set) = &set {
+                let sum = set.start + 2..set.start + 4;
+                if !sum.contains(&at) {
+                    let computed = set_checksum(&bytes[set.clone()]);
+                    bytes[sum.clone()].copy_from_slice(&computed.to_le_bytes());
+                    changed.push(sum);
+                }
+            } else if part == "boot" {
+                let covered = 11 * 512;
+                let computed = boot_checksum(&bytes[..covered]).to_le_bytes();
+                for word in bytes[covered..covered + 512].chunks_mut(4) {
+                    word.copy_from_slice(&computed);
+                }
+                changed.push(covered..covered + 512);
+            }
+            for range in &changed {
+                write(&bytes, range);
+            }
+            if let Err(said) = fsck_exfat_clean(image.path()) {
+                rejected += 1;
+                if !called_damaged(&bytes) {
+                    missed.push(format!(
+                        "{part} {at:#x} {was:#04x} -> {value:#04x}:\n{said}"
+                    ));
+                }
+            }
+            for range in changed {
+                bytes[range.clone()].copy_from_slice(&clean[range.clone()]);
+                write(&clean, &range);
+            }
+        }
+    }
+    assert!(
+        missed.is_empty(),
+        "{} of {rejected} rejected volumes are called clean:\n{}",
+        missed.len(),
+        missed.join("\n")
+    );
+    assert!(rejected > 500, "the checker rejected only {rejected}");
+}
+
 #[test]
 fn a_name_hash_no_name_produces_on_a_volume_this_crate_wrote_is_rejected() {
     if !available("mkfs.exfat") || !available("fsck.exfat") {
