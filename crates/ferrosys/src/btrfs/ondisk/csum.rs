@@ -121,7 +121,8 @@ impl ChecksumType {
     /// The digest is what is held. The bytes of the field behind a digest shorter than it
     /// are outside the question: [`seal`](Self::seal) writes zeros there, and the pinned
     /// checker accepts a superblock and a tree block that carry something else there
-    /// (observed). [`padding_is_clear`] asks about them on their own.
+    /// (observed), so no read here refuses an object for them. [`padding_is_clear`] is what
+    /// tells one that carries something there from one that does not.
     ///
     /// `object` is the bytes as they came off the device. A structure read and written back
     /// through a type that models part of it is not the bytes another tool checksummed.
@@ -224,8 +225,12 @@ pub fn stored_crc32c(object: &[u8]) -> u32 {
     get_u32(object, 0)
 }
 
-/// Whether the bytes of the field past this algorithm's digest are the zeros the format
-/// leaves there.
+/// Whether the bytes of `object`'s checksum field past a digest of `digest_len` bytes are the
+/// zeros [`ChecksumType::seal`] writes there.
+///
+/// Apart from [`ChecksumType::holds`], which answers for the digest alone: an object that holds
+/// and whose padding is not clear is intact, and was sealed by something that fills the field
+/// another way.
 ///
 /// # Panics
 ///
