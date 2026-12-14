@@ -199,6 +199,33 @@ pub(crate) fn read_exact_into<R: Read + Seek>(
     src.read_exact(buf)
 }
 
+/// Write `len` bytes to `out`, a window of at most `window` at a time, each filled by `read`
+/// from the offset it is given. Returns how many were written, which is fewer where `read`
+/// places none.
+///
+/// A file streamed to a writer, for the families whose reads of a file hold no more of it than
+/// one allocation unit.
+#[cfg(feature = "fat")]
+pub(crate) fn stream<E: From<std::io::Error>>(
+    len: u64,
+    window: usize,
+    mut out: impl Write,
+    mut read: impl FnMut(u64, &mut [u8]) -> std::result::Result<usize, E>,
+) -> std::result::Result<u64, E> {
+    let mut buf = vec![0u8; window];
+    let mut done = 0u64;
+    while done < len {
+        let want = window.min(usize::try_from(len - done).unwrap_or(usize::MAX));
+        let got = read(done, &mut buf[..want])?;
+        if got == 0 {
+            break;
+        }
+        out.write_all(&buf[..got])?;
+        done += got as u64;
+    }
+    Ok(done)
+}
+
 /// A source that ends where the filesystem's region does: the end a caller named, or the
 /// source's own, whichever comes first.
 ///

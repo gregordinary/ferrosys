@@ -1990,11 +1990,11 @@ fn short_file_volume() -> Vec<u8> {
 
 #[cfg(all(feature = "tar", feature = "fat"))]
 #[test]
-fn an_archive_refuses_a_file_whose_storage_yields_less_than_its_length() {
-    // A tar member's header declares the length, and `tar` pads a body to what it copied, so
-    // a short body would leave every member after it read out of step. The archive is refused
-    // as an extraction to a directory refuses the same file.
-    use ferrosys::{ArchiveError, ArchiveSink};
+fn an_archive_of_a_lenient_read_holds_each_file_at_its_length() {
+    // A lenient read hands back the length an entry records, with zeros for what the volume
+    // does not hold, so one such file costs the archive nothing but the file: the member after
+    // it is read in step, and the reader says what it went past.
+    use std::io::Read as _;
 
     let bytes = short_file_volume();
     let mut reader = ferrosys::fat::Reader::open_with(
@@ -2003,13 +2003,101 @@ fn an_archive_refuses_a_file_whose_storage_yields_less_than_its_length() {
     )
     .expect("a lenient open");
     let mut archive = Vec::new();
-    let result = ArchiveSink::new(&mut archive).write_tree(&mut reader);
+    ferrosys::ArchiveSink::new(&mut archive)
+        .write_tree(&mut reader)
+        .expect("a lenient read of the tree");
+    let mut members = std::collections::BTreeMap::new();
+    for member in tar::Archive::new(archive.as_slice())
+        .entries()
+        .expect("members")
+    {
+        let mut member = member.expect("a member");
+        let mut body = Vec::new();
+        member.read_to_end(&mut body).expect("its body");
+        members.insert(member.path_bytes().into_owned(), body);
+    }
+    assert_eq!(members[&b"./SHORT"[..]], [0; 100]);
+    assert_eq!(members[&b"./NEXT"[..]], b"next");
+    assert!(!reader.passed_deviations().is_empty());
+}
+
+/// A tree of one file that declares a hundred bytes and yields ten, as a filesystem changing
+/// under the read does.
+#[cfg(all(feature = "tar", feature = "fat"))]
+struct Short;
+
+#[cfg(all(feature = "tar", feature = "fat"))]
+impl FsTree for Short {
+    type Node = bool;
+
+    fn family(&self) -> Family {
+        Family::Fat
+    }
+
+    fn max_file_bytes(&self) -> u64 {
+        u64::MAX
+    }
+
+    fn walk_tree<E, F>(&mut self, mut visit: F) -> Result<(), E>
+    where
+        E: From<TreeError>,
+        F: FnMut(&mut Self, ferrosys::TreeEntry<bool>) -> Result<(), E>,
+    {
+        use ferrosys::{NodeKind, TreeEntry};
+        visit(self, TreeEntry::new(Vec::new(), NodeKind::Directory, false))?;
+        let file = NodeKind::File { size: 100 };
+        visit(self, TreeEntry::new(b"/SHORT".to_vec(), file, true))
+    }
+
+    fn stat(
+        &mut self,
+        _: &bool,
+        _: &ferrosys::Synthesis,
+    ) -> Result<ferrosys::Attributes, TreeError> {
+        let time = ferrosys::Timestamp::from_secs(1_700_000_000);
+        let meta = ferrosys::Metadata::new(0o644, time);
+        Ok(ferrosys::Attributes::read(meta, Vec::new()))
+    }
+
+    fn read_bytes(&mut self, _: &bool, offset: u64, buf: &mut [u8]) -> Result<usize, TreeError> {
+        let left = usize::try_from(10u64.saturating_sub(offset)).expect("ten at most");
+        let filled = left.min(buf.len());
+        buf[..filled].fill(b's');
+        Ok(filled)
+    }
+
+    fn link_target(&mut self, _: &bool) -> Result<Vec<u8>, TreeError> {
+        unreachable!("the tree holds no link")
+    }
+
+    fn find(&mut self, _: &[u8]) -> Result<ferrosys::Child<bool>, TreeError> {
+        unreachable!("nothing looks a path up")
+    }
+
+    fn list(&mut self, _: &bool) -> Result<Vec<ferrosys::Child<bool>>, TreeError> {
+        unreachable!("nothing lists a directory")
+    }
+
+    fn usage(&mut self) -> Result<ferrosys::Usage, TreeError> {
+        unreachable!("nothing asks for the room")
+    }
+}
+
+#[cfg(all(feature = "tar", feature = "fat"))]
+#[test]
+fn an_archive_refuses_a_file_whose_storage_yields_less_than_its_length() {
+    // A tar member's header declares the length, and `tar` pads a body to what it copied, so
+    // a short body would leave every member after it read out of step. The archive is refused
+    // as an extraction to a directory refuses the same file.
+    use ferrosys::{ArchiveError, ArchiveSink};
+
+    let result = ArchiveSink::new(&mut Vec::new()).write_tree(&mut Short);
     assert!(
         matches!(
             result,
             Err(ArchiveError::ShortRead {
                 size: 100,
-                got: 0,
+                got: 10,
                 ..
             })
         ),

@@ -173,6 +173,31 @@ pub(crate) fn is_dot_entry(name: &[u8]) -> bool {
     name == b"." || name == b".."
 }
 
+/// The names of one directory that read as a name before them does and are not known to be it,
+/// each as its position among `names` and that of the first it reads as.
+///
+/// A name comes with whether its stored units are ill-formed UTF-16. Such a name reads with a
+/// replacement character where a unit pairs with nothing, so what it reads as is a text that
+/// other units read as too: a path holds the text, and a tree has room for the first alone.
+/// Two well-formed names alike are one name, which is another question and not answered here.
+#[cfg(feature = "fat")]
+pub(crate) fn read_alike<'a>(
+    names: impl Iterator<Item = (&'a [u8], bool)> + Clone,
+) -> Vec<(usize, usize)> {
+    let mut alike = Vec::new();
+    if !names.clone().any(|(_, ill_formed)| ill_formed) {
+        return alike;
+    }
+    let mut first = std::collections::HashMap::new();
+    for (at, (name, ill_formed)) in names.enumerate() {
+        let &mut (before, before_ill_formed) = first.entry(name).or_insert((at, ill_formed));
+        if before != at && (ill_formed || before_ill_formed) {
+            alike.push((at, before));
+        }
+    }
+    alike
+}
+
 /// Characters reserved in a name on the formats that inherited the DOS filename rules. Each
 /// is a path separator, a wildcard, or a redirection a shell or a driver interprets rather
 /// than stores.
@@ -261,6 +286,26 @@ mod tests {
                 "the component rule contains the entry rule"
             );
         }
+    }
+
+    #[cfg(feature = "fat")]
+    #[test]
+    fn a_name_read_with_a_replacement_is_held_to_the_names_it_reads_as() {
+        let text = "a\u{fffd}".as_bytes();
+        let pairs = |names: &[(&[u8], bool)]| read_alike(names.iter().copied());
+        assert_eq!(
+            pairs(&[(text, true), (b"b", false), (text, true)]),
+            [(2, 0)]
+        );
+        // A name that holds the replacement character itself reads as the ill-formed one does.
+        assert_eq!(pairs(&[(text, false), (text, true)]), [(1, 0)]);
+        assert_eq!(
+            pairs(&[(text, true), (text, true), (text, false)]),
+            [(1, 0), (2, 0)]
+        );
+        // Two well-formed names alike are one name, which a directory's folding answers for.
+        assert_eq!(pairs(&[(b"a", false), (b"a", false)]), []);
+        assert_eq!(pairs(&[(b"a", false), (b"a", false), (text, true)]), []);
     }
 
     #[cfg(any(feature = "fat", feature = "exfat"))]

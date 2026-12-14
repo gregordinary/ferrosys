@@ -24,7 +24,9 @@ const PAGE_CLUSTERS: u32 = 64 * PAGE_WORDS as u32;
 /// volume holds, where a bit for every cluster would be 32 MiB for each directory read on the
 /// largest FAT32 volume and 512 MiB on the largest exFAT one. A set holding every cluster of a
 /// volume is one bit per cluster and a thirtieth again for finding the pages. The count it is
-/// bounded by is one each family's geometry has already held to what the source holds.
+/// bounded by is the one the volume records, which each family's geometry has held to what the
+/// format addresses. The source may hold fewer, and a set costs no more for that: a read adds
+/// the clusters it reaches.
 pub(crate) struct ClusterSet {
     /// The set's pages, by index: page `p` holds clusters `4096 * p` to `4096 * p + 4095`.
     pages: HashMap<u32, Box<[u64; PAGE_WORDS]>>,

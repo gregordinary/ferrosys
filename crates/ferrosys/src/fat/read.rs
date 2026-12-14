@@ -64,12 +64,12 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::ops::ControlFlow;
 use std::rc::Rc;
 
-use crate::bytes::get_u16;
+use crate::bytes::{get_u16, get_u32};
 use crate::cluster_set::{ChainCursor, ClusterSet, Sought};
 use crate::fidelity::Synthesis;
-use crate::finding::{Family, Finding, Findings, Severity};
+use crate::finding::{Family, Finding, Findings, PassedDeviations, Severity};
 use crate::io::{Bounded, offset_of, read_exact_at};
-use crate::path::{is_hostile_component, is_reserved_name_char};
+use crate::path::{is_hostile_component, is_reserved_name_char, read_alike};
 use crate::policy::MAX_PATH;
 use crate::policy::{Limits, ReadPolicy};
 use crate::time::{DosTimestamp, Timestamp};
@@ -82,9 +82,9 @@ use super::geometry::{
 };
 use super::model::{MAX_DIRECTORY_BYTES, MAX_DIRECTORY_ENTRIES};
 use super::ondisk::{
-    Attributes as DirAttributes, BootSector, BootSectorTail, DIR_ENTRY_SIZE, DirEntry, FsInfo,
-    LFN_CHARS_PER_ENTRY, LFN_LAST_ENTRY, LFN_MAX_ENTRIES, LFN_PADDING, LfnEntry, NAME_DELETED,
-    NAME_END, NAME_LEADING_E5, ParseError, VOLUME_DIRTY,
+    Attributes as DirAttributes, BootSector, BootSectorTail, DIR_ENTRY_SIZE, DirEntry,
+    FSINFO_TRAIL_SIGNATURE, FsInfo, LFN_CHARS_PER_ENTRY, LFN_LAST_ENTRY, LFN_MAX_ENTRIES,
+    LFN_PADDING, LfnEntry, NAME_DELETED, NAME_END, NAME_LEADING_E5, ParseError, VOLUME_DIRTY,
 };
 use super::table;
 
@@ -363,6 +363,35 @@ pub enum ReadError {
         /// The entry's index within the root directory.
         index: u32,
     },
+    /// The root's volume label entry holds a byte no label may contain: a control code, or one
+    /// of the characters a short name's field reserves (documented). The pinned `fsck.fat`
+    /// removes such a label (observed), and this crate's writer refuses one. The label is
+    /// still handed back as it is stored.
+    #[error("the volume label at entry {index} carries byte {byte:#04x}, which no label may")]
+    #[non_exhaustive]
+    LabelForbiddenByte {
+        /// The entry's index within the root directory.
+        index: u32,
+        /// The first such byte.
+        byte: u8,
+    },
+    /// The root's volume label entry records a first cluster or a length, where a label has no
+    /// storage (documented). Nothing reads either. The pinned `fsck.fat` takes both for a
+    /// file's and repairs them (observed).
+    #[error("entry {index} is a volume label and records a first cluster or a length")]
+    #[non_exhaustive]
+    LabelWithStorage {
+        /// The entry's index within the root directory.
+        index: u32,
+    },
+    /// The boot sector's copy of the volume label is not the label the root directory holds.
+    ///
+    /// The root's entry is the label, and a driver renaming the volume writes there alone, so
+    /// the copy is a second record nothing keeps in step
+    /// ([`Reader::volume_label`]). The pinned `fsck.fat` copies the one over the other
+    /// (observed).
+    #[error("the boot sector's volume label is not the one the root directory holds")]
+    LabelCopyDiffers,
     /// The information sector's free-cluster count names more clusters than the volume has.
     ///
     /// The count is a hint and may be stale, but a value past the clusters is not a stale
@@ -388,6 +417,21 @@ pub enum ReadError {
         /// The clusters the table marks free.
         counted: u32,
     },
+    /// An entry sets a bit the format reserves, in a byte nothing reads a name or its contents
+    /// from: the type or the first-cluster field of a long-name entry, which are zero in every
+    /// one, or a bit of a short entry's case byte past the two that say a part of the name is
+    /// lower case (documented).
+    ///
+    /// The entry reads as it would without them. The pinned `fsck.fat` clears the first two, and
+    /// repairs a short name whose case byte has bit 5 set (observed).
+    #[error("the {field} of entry {index} holds a value the format reserves")]
+    #[non_exhaustive]
+    ReservedEntryBits {
+        /// The entry's index within its directory.
+        index: u32,
+        /// Which field.
+        field: &'static str,
+    },
     /// A long name's slots are not filled as the format fills them: a name shorter than its
     /// entries ends in one zero unit and is padded with `0xFFFF` after it (documented).
     ///
@@ -407,13 +451,28 @@ pub enum ReadError {
         /// The cluster named.
         cluster: u32,
     },
+    /// An entry's first cluster is not one the volume has.
+    ///
+    /// The allocation table is whole sectors, so it holds entries past the one for the
+    /// volume's last cluster, and what such an entry holds describes no cluster: an entry
+    /// naming one has no storage, whatever the table says there. Clusters number from two, so
+    /// one is no cluster either, and zero is how an entry says it has none. The pinned
+    /// `fsck.fat` truncates the file for both (observed).
+    #[error("the entry at {index} begins at cluster {cluster}, which this volume does not have")]
+    #[non_exhaustive]
+    FirstClusterOutOfRange {
+        /// The entry's index within its directory.
+        index: u32,
+        /// The cluster the entry names.
+        cluster: u32,
+    },
     /// The volume counts more sectors than its source holds from where it begins: an image
     /// cut short, or a volume longer than the region it was opened in.
     ///
     /// A scan reports it, at [`Severity::Structural`]: the sectors past the source's end are
     /// sectors the volume counts on and does not have. Opening does not refuse it, under
     /// either policy, since every sector the source does hold reads as it is; a read that
-    /// reaches past the end fails there.
+    /// reaches past the end meets [`SourceEnds`](Self::SourceEnds) there.
     #[error("the volume counts {sectors} sectors and its source holds {held}")]
     #[non_exhaustive]
     SourceTooShort {
@@ -421,6 +480,18 @@ pub enum ReadError {
         sectors: u32,
         /// The whole sectors the source holds from where the volume begins.
         held: u32,
+    },
+    /// A read reached a sector the volume counts and its source ends before.
+    ///
+    /// A strict read stops there. A lenient read takes the storage to end at that sector: a
+    /// directory holds the entries before it, and a file's bytes from it on are zeros.
+    #[error("the source ends before sector {sector}, in {region}")]
+    #[non_exhaustive]
+    SourceEnds {
+        /// The first sector the read needed and the source does not hold.
+        sector: u32,
+        /// The part of the volume the sector is in.
+        region: &'static str,
     },
     /// A structure names a sector past the volume's own sector count.
     #[error("sector {sector} is past the volume's {total_sectors} sectors")]
@@ -469,8 +540,9 @@ pub enum ReadError {
     /// A chain ended before the length the entry that owns it records.
     ///
     /// FAT has no sparse files: a length is a claim about clusters, and a chain that stops
-    /// short means the length and the allocation disagree. Handing back a short buffer would
-    /// report success for a file that is not all there.
+    /// short means the length and the allocation disagree. A strict read refuses the file, and
+    /// a lenient one hands back the length the entry records, with zeros where the chain holds
+    /// nothing, and says that it did.
     #[error("a chain from cluster {start} ends before byte {read} of the {size} its entry records")]
     #[non_exhaustive]
     ChainTooShort {
@@ -637,8 +709,7 @@ pub enum ReadError {
     /// character it stands for is not something the volume records.
     ///
     /// Name a [`ShortNameCharset`] to interpret it. The name is still read under a lenient
-    /// policy, with its bytes exactly as they sit on disk. The volume label is held in the
-    /// same field and to the same question.
+    /// policy, with its bytes exactly as they sit on disk.
     #[error(
         "the short name at entry {index} carries byte {byte:#04x}, above ASCII, and this \
          volume records no code page; name one to interpret it"
@@ -648,6 +719,20 @@ pub enum ReadError {
         /// The entry's index within its directory.
         index: u32,
         /// The first byte above ASCII in the name.
+        byte: u8,
+    },
+    /// The volume label in the root carries a byte above ASCII and no code page was named, so
+    /// what character it stands for is not something the volume records, as it is not for a
+    /// short name ([`UninterpretedShortName`](Self::UninterpretedShortName)).
+    #[error(
+        "the volume label at entry {index} carries byte {byte:#04x}, above ASCII, and this \
+         volume records no code page; name one to interpret it"
+    )]
+    #[non_exhaustive]
+    UninterpretedLabel {
+        /// The entry's index within the root directory.
+        index: u32,
+        /// The first byte above ASCII in the label.
         byte: u8,
     },
     /// An entry's name is one no directory can hold: `.` or `..`, or a name carrying a path
@@ -707,6 +792,24 @@ pub enum ReadError {
         /// The entry's index within its directory.
         index: u32,
         /// The index of the earlier entry it cannot be told from.
+        first: u32,
+    },
+    /// Two entries of one directory carry names that read as one text, where a name of the two
+    /// is not well-formed UTF-16 and reads with a replacement character for what pairs with
+    /// nothing.
+    ///
+    /// The names the volume stores may differ, so the two are not one name
+    /// ([`IndistinguishableNames`](Self::IndistinguishableNames)). A path holds the text, so a
+    /// walk hands back the first of the two.
+    #[error(
+        "the names at entries {first} and {index} read as one text once what is not well-formed \
+         UTF-16 in them is replaced, so a tree holds only the first"
+    )]
+    #[non_exhaustive]
+    NamesReadAlike {
+        /// The second entry's index within its directory.
+        index: u32,
+        /// The index of the entry whose name it reads as.
         first: u32,
     },
     /// A directory entry names a directory the tree already reaches by another name, or one
@@ -911,6 +1014,12 @@ pub enum ReadError {
 
 crate::io::io_error!(ReadError);
 
+/// The parts of a volume a sector lies in, as [`ReadError::SourceEnds`] names them.
+const RESERVED_REGION: &str = "the reserved sectors";
+const TABLE_REGION: &str = "the file allocation table";
+const ROOT_REGION: &str = "the root directory region";
+const DATA_REGION: &str = "the data area";
+
 impl ReadError {
     /// How this failure classifies as a deviation from what this crate emits.
     ///
@@ -955,20 +1064,25 @@ impl ReadError {
                 Category::BootSector,
                 at(Some(0), None, None),
             ),
-            // Readable here and outside what the format's guidance covers.
-            ReadError::LargeCluster { .. } => (
+            // Readable here and outside what the format's guidance covers, and a second record
+            // of the label that no driver keeps in step with the first.
+            ReadError::LargeCluster { .. } | ReadError::LabelCopyDiffers => (
                 Severity::Cosmetic,
                 Category::BootSector,
                 at(Some(0), None, None),
             ),
             // A field nothing reads for a directory, and bytes nothing reads after a name.
-            ReadError::DirectoryWithSize { index, .. } | ReadError::LongNamePadding { index } => (
+            ReadError::DirectoryWithSize { index, .. }
+            | ReadError::ReservedEntryBits { index, .. }
+            | ReadError::LongNamePadding { index } => (
                 Severity::Cosmetic,
                 Category::Directory,
                 at(None, None, Some(*index)),
             ),
             ReadError::LabelWithDirectoryAttribute { index }
             | ReadError::SecondVolumeLabel { index }
+            | ReadError::LabelForbiddenByte { index, .. }
+            | ReadError::LabelWithStorage { index }
             | ReadError::LabelBeginsWithSpace { index } => (
                 Severity::Conformance,
                 Category::Directory,
@@ -994,6 +1108,15 @@ impl ReadError {
             ReadError::SectorOutOfRange { sector, .. } => (
                 Severity::Structural,
                 Category::BootSector,
+                at(Some(*sector), None, None),
+            ),
+            ReadError::SourceEnds { sector, region } => (
+                Severity::Structural,
+                match *region {
+                    RESERVED_REGION => Category::BootSector,
+                    ROOT_REGION => Category::Directory,
+                    _ => Category::AllocationTable,
+                },
                 at(Some(*sector), None, None),
             ),
             ReadError::BadChainEntry { cluster, .. }
@@ -1075,8 +1198,9 @@ impl ReadError {
             // an entry describing bytes that are not there.
             //
             // A directory with no cluster is the same again: an entry describing a directory
-            // whose storage is not there.
+            // whose storage is not there. So is a first cluster the volume does not have.
             ReadError::HostileName { index }
+            | ReadError::FirstClusterOutOfRange { index, .. }
             | ReadError::SizeWithoutAllocation { index, .. }
             | ReadError::DirectoryWithoutAllocation { index } => (
                 Severity::Structural,
@@ -1106,6 +1230,9 @@ impl ReadError {
             ReadError::IllFormedLongName { index }
             | ReadError::ReservedCharacter { index, .. }
             | ReadError::UninterpretedShortName { index, .. }
+            | ReadError::UninterpretedLabel { index, .. }
+            // The names are what departs from the format, and the entries read whole.
+            | ReadError::NamesReadAlike { index, .. }
             | ReadError::EntriesAfterEnd { index }
             // Read whole, as a driver reads it, and larger than the format lets a driver grow
             // one.
@@ -1202,7 +1329,6 @@ impl<R: Read + Seek> crate::resolve::Resolve for Reader<R> {
         //
         // Folded as `lookup_keys` folds it, so what a lookup takes for one name is what a scan
         // reports two entries sharing.
-        let policy = self.policy;
         let decoded = self.charset.interprets();
         let wanted = fold_key(name, true);
         let is_wanted = |held: &[u8], text: bool| {
@@ -1216,12 +1342,8 @@ impl<R: Read + Seek> crate::resolve::Resolve for Reader<R> {
         let mut exact_alias = None;
         let mut folded = None;
         let mut folded_alias = None;
-        self.parse_entries(
-            dir,
-            Placement::UNKNOWN,
-            &mut OnDeviation::Policy(policy),
-            None,
-            |_, e, _| {
+        self.holding(|reader, deviations| {
+            reader.parse_entries(dir, Placement::UNKNOWN, deviations, None, |_, e, _| {
                 if e.name == name {
                     exact = Some(e.node);
                     return Ok(ControlFlow::Break(()));
@@ -1236,8 +1358,8 @@ impl<R: Read + Seek> crate::resolve::Resolve for Reader<R> {
                     folded_alias = Some(e.node);
                 }
                 Ok(ControlFlow::Continue(()))
-            },
-        )?;
+            })
+        })?;
         Ok(exact.or(exact_alias).or(folded).or(folded_alias))
     }
 
@@ -1325,16 +1447,13 @@ impl<R: Read + Seek> crate::walk::Walk for Reader<R> {
         let Storage::Chain(cluster) = placed.entry.node.storage else {
             return Ok(());
         };
-        let err = ReadError::RepeatedDirectory { cluster };
-        if self.policy.is_fatal(err.anomaly().severity) {
-            return Err(err);
-        }
-        Ok(())
+        self.pass(ReadError::RepeatedDirectory { cluster })
     }
 
     /// The listing has judged it already: a name listed twice is two names equal once their
-    /// case is folded, which [`parse_dir`](Reader::parse_dir) holds every pair of a directory
-    /// to under the reader's policy, so one reaching the walk is one a lenient read passed.
+    /// case is folded, or two that read as one text, and [`parse_dir`](Reader::parse_dir) holds
+    /// every pair of a directory to both under the reader's policy, so one reaching the walk is
+    /// one a lenient read passed.
     fn repeated_name(&mut self, _: &crate::walk::Unjoined<(Node, u32)>) -> Result<(), ReadError> {
         Ok(())
     }
@@ -1475,6 +1594,10 @@ pub struct Entry {
     pub has_long_name: bool,
     /// A handle to what the entry points at.
     pub node: Node,
+    /// Whether the long name's units are not well-formed UTF-16, so the text above holds a
+    /// replacement character where a unit paired with nothing. Two such names alike as text
+    /// are not known to be one name.
+    ill_formed: bool,
 }
 
 /// One name a [`walk`](Reader::walk) reached: its path, and a handle to what is there.
@@ -1635,6 +1758,15 @@ pub struct Reader<R> {
     walk_dirs: Option<ClusterSet>,
     /// The clusters the lengths of the files the walk in progress has reached come to.
     walk_clusters: u64,
+    /// The whole sectors the source holds from where the volume begins, which a read past is
+    /// answered by rather than tried.
+    held_sectors: u32,
+    /// The deviations the reads of this reader met and went on past.
+    passed: PassedDeviations,
+    /// The file whose contents a lenient read last went past a fault in, as its first cluster
+    /// and its length. A file is read a window at a time and each window past the fault meets
+    /// it again, so the file's first is the one recorded.
+    faulted_file: Option<(u32, u64)>,
 }
 
 /// What a directory parse does with a deviation it meets.
@@ -1642,10 +1774,31 @@ pub struct Reader<R> {
 /// One parser serves both dispositions, which is what makes a scan describe a fault exactly
 /// as the read that stops at it would have.
 enum OnDeviation<'a> {
-    /// An ordinary read: fatal under the policy, and otherwise passed over.
-    Policy(ReadPolicy),
+    /// An ordinary read: fatal under the policy, and otherwise gone past and kept.
+    Policy {
+        policy: ReadPolicy,
+        passed: &'a mut PassedDeviations,
+        /// The volume's sector size, which a location is addressed in.
+        unit: u32,
+    },
     /// A scan: every deviation collected, none fatal.
-    Collect(&'a mut Findings<Anomaly>),
+    Collect {
+        findings: &'a mut Findings<Anomaly>,
+        /// What ended the directory's chain where the scan claimed it, and so what the scan has
+        /// named already.
+        claim: Claim,
+    },
+}
+
+/// What claiming a chain, cluster by cluster, came to.
+enum Claim {
+    /// The chain was followed to its end, and holds this many bytes.
+    Whole(u64),
+    /// The node has no chain to claim.
+    Absent,
+    /// The chain was followed to a fault the scan reported there, which is this one where the
+    /// fault was the table's to give.
+    Ended(Option<ReadError>),
 }
 
 /// Where a directory sits in the tree, as far as the read that reaches it knows: what its `..`
@@ -1688,17 +1841,15 @@ impl OnDeviation<'_> {
     /// Record `err`, having happened at `at`. Returns it as an error where the policy in
     /// force makes it fatal.
     fn record(&mut self, at: Location, err: ReadError) -> Result<(), ReadError> {
+        let mut anomaly = err.anomaly();
+        anomaly.location = anomaly.location.or(at);
         match self {
-            OnDeviation::Policy(policy) => {
-                if policy.is_fatal(err.anomaly().severity) {
-                    Err(err)
-                } else {
-                    Ok(())
-                }
-            }
-            OnDeviation::Collect(findings) => {
-                let mut anomaly = err.anomaly();
-                anomaly.location = anomaly.location.or(at);
+            OnDeviation::Policy {
+                policy,
+                passed,
+                unit,
+            } => passed.hold(*policy, err, &anomaly, *unit),
+            OnDeviation::Collect { findings, .. } => {
                 findings.push(anomaly);
                 Ok(())
             }
@@ -1706,7 +1857,8 @@ impl OnDeviation<'_> {
     }
 
     /// Answer for a name field holding a byte above ASCII, which only a code page gives a
-    /// meaning: the field of an entry handed back by its short name, and the volume label's.
+    /// meaning: the field of an entry handed back by its short name, and the volume label's,
+    /// which `is_label` says it is.
     ///
     /// Naming a charset is what makes the bytes recognized, so the same volume is a
     /// conformance deviation under [`ShortNameCharset::Verbatim`] and a cosmetic remark once
@@ -1717,20 +1869,31 @@ impl OnDeviation<'_> {
         at: Location,
         index: u32,
         field: &[u8],
+        is_label: bool,
     ) -> Result<(), ReadError> {
         let Some(byte) = field.iter().copied().find(|b| *b >= 0x80) else {
             return Ok(());
         };
-        let err = ReadError::UninterpretedShortName { index, byte };
+        let (err, named) = if is_label {
+            (
+                ReadError::UninterpretedLabel { index, byte },
+                "volume label",
+            )
+        } else {
+            (
+                ReadError::UninterpretedShortName { index, byte },
+                "short name",
+            )
+        };
         if charset == ShortNameCharset::Verbatim {
             return self.record(at, err);
         }
-        if let OnDeviation::Collect(findings) = self {
+        if let OnDeviation::Collect { findings, .. } = self {
             let mut anomaly = err.anomaly();
             anomaly.severity = Severity::Cosmetic;
             anomaly.detail = format!(
-                "the short name at entry {index} carries byte {byte:#04x}, above ASCII, read \
-                 as code page {}",
+                "the {named} at entry {index} carries byte {byte:#04x}, above ASCII, read as \
+                 code page {}",
                 charset.as_str()
             );
             anomaly.location = anomaly.location.or(at);
@@ -1743,12 +1906,19 @@ impl OnDeviation<'_> {
     ///
     /// A read holds it to the policy as it holds any deviation. A scan claims every chain
     /// link by link before it reads a directory and names what ends one there, so the same
-    /// fault met again by the read of the directory is not a second finding.
+    /// fault met again by the read of the directory is not a second finding. A fault the claim
+    /// did not meet is: claiming a cluster does not read it, so the source ending before one is
+    /// met by the read alone.
     fn chain_fault(&mut self, fault: ReadError) -> Result<(), ReadError> {
-        match self {
-            OnDeviation::Policy(_) => self.record(Location::default(), fault),
-            OnDeviation::Collect(_) => Ok(()),
+        if let OnDeviation::Collect {
+            claim: Claim::Ended(named),
+            ..
+        } = self
+            && (named.as_ref() == Some(&fault) || !matches!(fault, ReadError::SourceEnds { .. }))
+        {
+            return Ok(());
         }
+        self.record(Location::default(), fault)
     }
 }
 
@@ -1786,12 +1956,12 @@ impl<R: Read + Seek> Reader<R> {
         })?;
 
         let mut open_anomalies = Vec::new();
+        let mut passed = PassedDeviations::new();
         // A source ending before the sectors the block counts. Every sector it does hold
         // reads as it is, so the volume opens and the scan says how far short it is.
-        let held = available / u64::from(layout.bytes_per_sector);
-        if let Ok(held) = u32::try_from(held)
-            && held < layout.total_sectors
-        {
+        let held =
+            u32::try_from(available / u64::from(layout.bytes_per_sector)).unwrap_or(u32::MAX);
+        if held < layout.total_sectors {
             open_anomalies.push(
                 ReadError::SourceTooShort {
                     sectors: layout.total_sectors,
@@ -1810,10 +1980,12 @@ impl<R: Read + Seek> Reader<R> {
             let err = ReadError::AmbiguousClusterCount {
                 clusters: layout.clusters,
             };
-            if options.common.policy.is_fatal(err.anomaly().severity) {
+            let anomaly = err.anomaly();
+            if options.common.policy.is_fatal(anomaly.severity) {
                 return Err(err);
             }
-            open_anomalies.push(err.anomaly());
+            passed.note(anomaly.to_finding(u32::from(boot.bytes_per_sector)));
+            open_anomalies.push(anomaly);
         }
         if layout.bytes_per_cluster() > MAX_BYTES_PER_CLUSTER {
             open_anomalies.push(
@@ -1839,9 +2011,40 @@ impl<R: Read + Seek> Reader<R> {
             chain_cursor: None,
             walk_dirs: None,
             walk_clusters: 0,
+            held_sectors: held,
+            passed,
+            faulted_file: None,
         };
         reader.read_volume_state();
         Ok(reader)
+    }
+
+    /// A deviation the read in progress met: an error where the policy refuses it, and
+    /// otherwise one the read goes on past, kept for
+    /// [`passed_deviations`](crate::FsTree::passed_deviations).
+    fn pass(&mut self, err: ReadError) -> Result<(), ReadError> {
+        self.holding(|_, deviations| deviations.record(Location::default(), err))
+    }
+
+    /// Run `read` with this reader's policy as what it does with a deviation, keeping the ones
+    /// it goes on past.
+    fn holding<T>(
+        &mut self,
+        read: impl FnOnce(&mut Self, &mut OnDeviation<'_>) -> Result<T, ReadError>,
+    ) -> Result<T, ReadError> {
+        let mut passed = std::mem::take(&mut self.passed);
+        let mut deviations = OnDeviation::Policy {
+            policy: self.policy,
+            passed: &mut passed,
+            unit: self.layout.bytes_per_sector,
+        };
+        let out = read(self, &mut deviations);
+        debug_assert!(
+            self.passed.is_empty(),
+            "a read keeps what it passes in one place"
+        );
+        self.passed = passed;
+        out
     }
 
     /// Read how the last driver to have the volume put it down, from the two places a FAT
@@ -1975,6 +2178,30 @@ impl<R: Read + Seek> Reader<R> {
     ///
     /// [`ReadError`] variants if the root directory cannot be read.
     pub fn volume_label(&mut self) -> Result<Option<Vec<u8>>, ReadError> {
+        let (found, fault) = self.label_entry()?;
+        // The root's chain ending at a fault before a label was met leaves the question
+        // open, which a strict read says and a lenient one answers from what was read.
+        if let Some(fault) = fault {
+            self.pass(fault)?;
+        }
+        let stored = match found {
+            Some(name) => name,
+            None => match self.boot_label() {
+                None | Some(super::ondisk::VolumeInfo::NO_NAME) => return Ok(None),
+                Some(stored) => stored,
+            },
+        };
+        // A field of nothing but padding names nothing.
+        let label = volume_label(&stored);
+        if label.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(self.charset.decode(&label)))
+    }
+
+    /// The name field of the root directory's volume label entry, and where it holds none, what
+    /// ended the root's chain before its end if something did.
+    fn label_entry(&mut self) -> Result<(Option<[u8; 11]>, Option<ReadError>), ReadError> {
         let root = self.root();
         let mut found = None;
         // `for_each_slot` hands back *every* slot, live or not, because that is what the
@@ -1996,38 +2223,16 @@ impl<R: Read + Seek> Reader<R> {
             }
             Ok(ControlFlow::Continue(()))
         })?;
-        // The root's chain ending at a fault before a label was met leaves the question
-        // open, which a strict read says and a lenient one answers from what was read.
-        if let Some(fault) = fault
-            && found.is_none()
-            && self.policy.is_fatal(fault.anomaly().severity)
-        {
-            return Err(fault);
-        }
-        if let Some(name) = found {
-            // A field of nothing but padding names nothing.
-            let label = volume_label(&name);
-            if label.is_empty() {
-                return Ok(None);
-            }
-            return Ok(Some(self.charset.decode(&label)));
-        }
-        // The boot sector holds a label where its extended signature says the field is
-        // there. Without the signature the eleven bytes are whatever the sector holds at
-        // that offset, boot code on a volume old enough to lack them (documented).
+        Ok((found, fault))
+    }
+
+    /// The label field of the boot sector, or `None` where its extended signature does not say
+    /// the field is there. Without the signature the eleven bytes are whatever the sector holds
+    /// at that offset, boot code on a volume old enough to lack them (documented).
+    fn boot_label(&self) -> Option<[u8; 11]> {
         let volume = self.boot.tail.volume();
-        if volume.ext_boot_signature != super::ondisk::EXTENDED_BOOT_SIGNATURE {
-            return Ok(None);
-        }
-        let stored = volume.label;
-        if stored == super::ondisk::VolumeInfo::NO_NAME {
-            return Ok(None);
-        }
-        let trimmed = volume_label(&stored);
-        if trimmed.is_empty() {
-            return Ok(None);
-        }
-        Ok(Some(self.charset.decode(&trimmed)))
+        (volume.ext_boot_signature == super::ondisk::EXTENDED_BOOT_SIGNATURE)
+            .then_some(volume.label)
     }
 
     // -- byte-level access ------------------------------------------------------------
@@ -2051,7 +2256,8 @@ impl<R: Read + Seek> Reader<R> {
     /// `count` sectors from `first`, refusing a range the volume does not describe.
     ///
     /// The bound is the volume's own sector count, so a structure naming a sector past the
-    /// filesystem is answered rather than read out of whatever follows it in the source.
+    /// filesystem is answered rather than read out of whatever follows it in the source. A
+    /// sector the volume has and the source does not is [`ReadError::SourceEnds`].
     fn read_sectors(&mut self, first: u32, count: u32) -> Result<Vec<u8>, ReadError> {
         // The refusal names the sector asked for and the volume's own bound: which
         // structure named the sector varies by caller, so pinning the message to one
@@ -2064,10 +2270,48 @@ impl<R: Read + Seek> Reader<R> {
             .checked_add(count)
             .filter(|end| *end <= self.layout.total_sectors)
             .ok_or_else(out_of_range)?;
-        debug_assert!(end <= self.layout.total_sectors);
+        if end > self.held_sectors {
+            return Err(self.source_ends(first.max(self.held_sectors)));
+        }
         let offset = self.sector_offset(first).ok_or_else(out_of_range)?;
         let len = count as usize * self.layout.bytes_per_sector as usize;
         Ok(read_exact_at(&mut self.src, offset, len)?)
+    }
+
+    /// The source ending before `sector`, named with the part of the volume it is in.
+    fn source_ends(&self, sector: u32) -> ReadError {
+        let layout = &self.layout;
+        let tables_end = layout.reserved_sectors + layout.fats * layout.fat_sectors;
+        let region = if sector < layout.reserved_sectors {
+            RESERVED_REGION
+        } else if sector < tables_end {
+            TABLE_REGION
+        } else if sector < layout.first_data_sector {
+            ROOT_REGION
+        } else {
+            DATA_REGION
+        };
+        ReadError::SourceEnds { sector, region }
+    }
+
+    /// [`read_sectors`](Self::read_sectors), reading as many of them as the source holds: the
+    /// bytes of the sectors before its end, beside what the rest is refused with.
+    fn read_held(
+        &mut self,
+        first: u32,
+        count: u32,
+    ) -> Result<(Vec<u8>, Option<ReadError>), ReadError> {
+        match self.read_sectors(first, count) {
+            Ok(bytes) => Ok((bytes, None)),
+            Err(short @ ReadError::SourceEnds { sector, .. }) => {
+                let bytes = match sector - first {
+                    0 => Vec::new(),
+                    held => self.read_sectors(first, held)?,
+                };
+                Ok((bytes, Some(short)))
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// How many sectors a read must cover to hold the whole entry at `sector_in_table`,
@@ -2228,13 +2472,14 @@ impl<R: Read + Seek> Reader<R> {
         Ok(out)
     }
 
-    /// The bytes of cluster `n`.
-    fn read_cluster(&mut self, n: u32) -> Result<Vec<u8>, ReadError> {
+    /// The bytes of cluster `n`, as far as the source holds them, beside what the rest is
+    /// refused with.
+    fn read_cluster(&mut self, n: u32) -> Result<(Vec<u8>, Option<ReadError>), ReadError> {
         let first = self
             .layout
             .cluster_start_sector(n)
             .ok_or(ReadError::ClusterOutOfRange { cluster: n })?;
-        self.read_sectors(first, self.layout.sectors_per_cluster)
+        self.read_held(first, self.layout.sectors_per_cluster)
     }
 
     // -- directories ------------------------------------------------------------------
@@ -2257,8 +2502,9 @@ impl<R: Read + Seek> Reader<R> {
     ///
     /// A chain that cannot be followed further ends the directory after the clusters before
     /// the fault, every slot of which was handed to `visit`: the fault is the `Some` this
-    /// returns, for the caller to hold to its policy. `None` is a directory read to its end
-    /// or to where `visit` stopped it.
+    /// returns, for the caller to hold to its policy. So does storage the source ends before,
+    /// after the sectors it holds. `None` is a directory read to its end or to where `visit`
+    /// stopped it.
     ///
     /// # Errors
     ///
@@ -2308,7 +2554,7 @@ impl<R: Read + Seek> Reader<R> {
                 };
                 count = self.layout.sectors_per_cluster;
             }
-            let bytes = self.read_sectors(first, count).map_err(E::from)?;
+            let (bytes, short) = self.read_held(first, count).map_err(E::from)?;
             for (i, chunk) in bytes.as_chunks::<DIR_ENTRY_SIZE>().0.iter().enumerate() {
                 // Every chunk is exactly `DIR_ENTRY_SIZE` bytes, so the parse cannot be
                 // short; the error path stands because the parser is fallible in general.
@@ -2324,6 +2570,9 @@ impl<R: Read + Seek> Reader<R> {
                 if visit(self, slot)?.is_break() {
                     return Ok(None);
                 }
+            }
+            if short.is_some() {
+                return Ok(short);
             }
 
             next = match cluster {
@@ -2349,11 +2598,13 @@ impl<R: Read + Seek> Reader<R> {
                         }
                         Some((0, 0, Some(following)))
                     }
-                    // What the table holds where the chain's next link would be: the chain's
-                    // own fault, and the end of what the directory holds.
+                    // What the table holds where the chain's next link would be, or the
+                    // source ending before that entry: the chain's own fault, and the end of
+                    // what the directory holds.
                     Err(
                         fault @ (ReadError::BadChainEntry { .. }
-                        | ReadError::ClusterOutOfRange { .. }),
+                        | ReadError::ClusterOutOfRange { .. }
+                        | ReadError::SourceEnds { .. }),
                     ) => return Ok(Some(fault)),
                     // The table could not be read, which is the source's failure.
                     Err(e) => return Err(E::from(e)),
@@ -2389,13 +2640,9 @@ impl<R: Read + Seek> Reader<R> {
     /// [`ReadPolicy::Strict`] — whichever deviation its entries carry, including
     /// [`ReadError::HostileName`].
     pub fn read_dir(&mut self, node: &Node) -> Result<Vec<Entry>, ReadError> {
-        let policy = self.policy;
-        self.parse_dir(
-            node,
-            Placement::UNKNOWN,
-            &mut OnDeviation::Policy(policy),
-            None,
-        )
+        self.holding(|reader, deviations| {
+            reader.parse_dir(node, Placement::UNKNOWN, deviations, None)
+        })
     }
 
     /// A directory's entries gathered into a list, held to [`Limits::max_walk_entries`] and
@@ -2418,6 +2665,8 @@ impl<R: Read + Seek> Reader<R> {
         // directory is read, since `deviations` is the parser's while it runs.
         let mut names: std::collections::HashMap<Vec<u8>, u32> = std::collections::HashMap::new();
         let mut repeats = Vec::new();
+        // The entry each of `out` is, for naming one after the directory is read.
+        let mut indexes = Vec::new();
         let decoded = self.charset.interprets();
         self.parse_entries(node, placement, deviations, read, |_, entry, at| {
             if out.len() >= cap {
@@ -2431,11 +2680,20 @@ impl<R: Read + Seek> Reader<R> {
             for key in keys {
                 names.entry(key).or_insert(index);
             }
+            indexes.push(index);
             out.push(entry);
             Ok(ControlFlow::Continue(()))
         })?;
         for (at, repeat) in repeats {
             deviations.record(at, repeat)?;
+        }
+        let texts = out.iter().map(|entry| (&entry.name[..], entry.ill_formed));
+        for (again, first) in read_alike(texts) {
+            let (index, first) = (indexes[again], indexes[first]);
+            deviations.record(
+                Location::default(),
+                ReadError::NamesReadAlike { index, first },
+            )?;
         }
         Ok(out)
     }
@@ -2599,6 +2857,16 @@ impl<R: Read + Seek> Reader<R> {
             }
             if entry.attributes.is_long_name() {
                 let lfn = LfnEntry::read_from(&raw_bytes(&entry))?;
+                // The bytes a short entry keeps its case and the low half of its cluster in are
+                // a long-name entry's type and a cluster field it has no use for.
+                for (value, field) in [
+                    (u16::from(entry.case_flags), "type"),
+                    (entry.first_cluster_lo, "first cluster"),
+                ] {
+                    if value != 0 {
+                        deviations.record(at, ReadError::ReservedEntryBits { index, field })?;
+                    }
+                }
                 if pending.accept(&lfn) {
                     // A fresh sequence start wiped a run still being assembled, whose
                     // slots now belong to nothing.
@@ -2608,6 +2876,15 @@ impl<R: Read + Seek> Reader<R> {
             }
 
             // A short entry ends whatever run preceded it.
+            if entry.case_flags & !(NT_LOWER_BASE | NT_LOWER_EXT) != 0 {
+                deviations.record(
+                    at,
+                    ReadError::ReservedEntryBits {
+                        index,
+                        field: "case byte",
+                    },
+                )?;
+            }
             let run = pending.take();
             let short_name = render_short(&entry.name, entry.case_flags);
 
@@ -2628,9 +2905,21 @@ impl<R: Read + Seek> Reader<R> {
                     if entry.name[0] == b' ' {
                         deviations.record(at, ReadError::LabelBeginsWithSpace { index })?;
                     }
+                    // Held to what the writer refuses in one. Padding is spaces, so a label
+                    // of fewer than eleven bytes holds nothing else after them.
+                    if let Some(&byte) = entry
+                        .name
+                        .iter()
+                        .find(|&&byte| super::materialize::is_reserved_label_byte(byte))
+                    {
+                        deviations.record(at, ReadError::LabelForbiddenByte { index, byte })?;
+                    }
+                    if first_cluster(&entry, fat_type) != 0 || entry.size != 0 {
+                        deviations.record(at, ReadError::LabelWithStorage { index })?;
+                    }
                     // The label is read under the code page a short name is, and a byte
                     // above ASCII in it is the same question asked of the same field.
-                    deviations.above_ascii(charset, at, index, &entry.name)?;
+                    deviations.above_ascii(charset, at, index, &entry.name, true)?;
                 }
                 // A run in front of the label belongs to nothing: the format hangs a long
                 // name off an ordinary entry alone, and the label is not a name in the
@@ -2668,6 +2957,7 @@ impl<R: Read + Seek> Reader<R> {
             }
 
             let mut has_long_name = false;
+            let mut replaced = false;
             let mut name = None;
             match run {
                 LongRun::None => {}
@@ -2711,6 +3001,7 @@ impl<R: Read + Seek> Reader<R> {
                             deviations.record(at, ReadError::IllFormedLongName { index })?;
                         }
                         has_long_name = true;
+                        replaced = ill_formed;
                         name = Some(decoded);
                     }
                 }
@@ -2721,7 +3012,7 @@ impl<R: Read + Seek> Reader<R> {
                 None => {
                     // Falling back to the short name is where its code page matters, so the
                     // deviation is raised for the name that is actually handed back.
-                    deviations.above_ascii(charset, at, index, &short_name)?;
+                    deviations.above_ascii(charset, at, index, &short_name, false)?;
                     charset.decode(&short_name)
                 }
             };
@@ -2800,6 +3091,13 @@ impl<R: Read + Seek> Reader<R> {
             if node.is_dir() && matches!(node.storage, Storage::None) {
                 deviations.record(at, ReadError::DirectoryWithoutAllocation { index })?;
             }
+            // Asked of the entry itself, since nothing the table holds answers it: the table
+            // has entries past the last cluster's, and one marking the end of a chain there
+            // makes a cluster the volume lacks read as a whole chain of one.
+            let cluster = first_cluster(&entry, fat_type);
+            if cluster == 1 || cluster > reader.layout.clusters + 1 {
+                deviations.record(at, ReadError::FirstClusterOutOfRange { index, cluster })?;
+            }
 
             let flow = each(
                 reader,
@@ -2808,6 +3106,7 @@ impl<R: Read + Seek> Reader<R> {
                     short_name: charset.decode(&short_name),
                     has_long_name,
                     node,
+                    ill_formed: replaced,
                 },
                 at,
             )?;
@@ -2888,9 +3187,15 @@ impl<R: Read + Seek> Reader<R> {
     /// bytes and yields none: a directory's storage is its entries, and handing those back
     /// as file contents would be a directory entry read as data.
     ///
+    /// A file whose chain does not hold the length its entry records is refused under
+    /// [`ReadPolicy::Strict`]. Under [`ReadPolicy::Lenient`] the bytes the volume does hold
+    /// come back in their places and the rest as zeros, to the length the entry records, and
+    /// the fault is one of the [`passed_deviations`](crate::FsTree::passed_deviations).
+    ///
     /// # Errors
     ///
-    /// [`ReadError`] variants where the chain cannot be followed.
+    /// [`ReadError`] variants where the chain cannot be followed or the source ends before a
+    /// cluster of it, under a strict policy, and [`ReadError::Io`] where the source fails.
     pub fn read_into(
         &mut self,
         node: &Node,
@@ -2900,38 +3205,75 @@ impl<R: Read + Seek> Reader<R> {
         if node.is_dir() || node.is_volume_label() {
             return Ok(0);
         }
-        let Storage::Chain(start) = node.storage else {
-            return Ok(0);
-        };
         let size = u64::from(node.size);
         if offset >= size || buf.is_empty() {
             return Ok(0);
         }
-        let bytes_per_cluster = u64::from(self.layout.bytes_per_cluster());
+        // A file with no chain holds none of its length, so all of it is past the chain's end.
+        let start = match node.storage {
+            Storage::Chain(start) => start,
+            Storage::None | Storage::RootRegion => 0,
+        };
+        let bytes_per_cluster = self.layout.bytes_per_cluster() as usize;
         let want = buf.len().min((size - offset) as usize);
         let mut done = 0usize;
         while done < want {
             let at = offset + done as u64;
-            let index = at / bytes_per_cluster;
-            let within = (at % bytes_per_cluster) as usize;
-            let Some(cluster) = self.cluster_at(start, index)? else {
-                // The chain ran out with bytes still to come, which is the length and the
-                // allocation disagreeing. What is reported is the byte this read needed:
-                // a read from an offset lands here without walking the earlier clusters,
-                // so where exactly the chain ends is not known — only that it ends before
-                // the byte that was asked for.
-                return Err(ReadError::ChainTooShort {
-                    start,
-                    size,
-                    read: at,
-                });
+            let index = at / bytes_per_cluster as u64;
+            let within = (at % bytes_per_cluster as u64) as usize;
+            let take = (bytes_per_cluster - within).min(want - done);
+            let ended = match node.storage {
+                Storage::Chain(_) => match self.cluster_at(start, index) {
+                    Ok(Some(cluster)) => Ok(cluster),
+                    Ok(None) => Err(None),
+                    Err(e @ ReadError::Io { .. }) => return Err(e),
+                    Err(fault) => Err(Some(fault)),
+                },
+                Storage::None | Storage::RootRegion => Err(None),
             };
-            let bytes = self.read_cluster(cluster)?;
-            let take = (bytes.len() - within).min(want - done);
-            buf[done..done + take].copy_from_slice(&bytes[within..within + take]);
-            done += take;
+            match ended {
+                Ok(cluster) => {
+                    let (bytes, short) = self.read_cluster(cluster)?;
+                    if let Some(short) = short {
+                        self.pass_contents((start, size), short)?;
+                    }
+                    let held = bytes.len().saturating_sub(within).min(take);
+                    let out = &mut buf[done..done + take];
+                    out[..held].copy_from_slice(&bytes[within..within + held]);
+                    out[held..].fill(0);
+                    done += take;
+                }
+                // Nothing past the chain's end or a fault in it is reachable, so the rest of
+                // the file is what the volume does not hold.
+                Err(fault) => {
+                    // The chain ran out with bytes still to come, which is the length and the
+                    // allocation disagreeing. What is reported is the byte this read needed: a
+                    // read from an offset lands here without walking the earlier clusters, so
+                    // where exactly the chain ends is not known, only that it ends before the
+                    // byte that was asked for.
+                    let fault = fault.unwrap_or(ReadError::ChainTooShort {
+                        start,
+                        size,
+                        read: at,
+                    });
+                    self.pass_contents((start, size), fault)?;
+                    buf[done..want].fill(0);
+                    done = want;
+                }
+            }
         }
         Ok(done)
+    }
+
+    /// [`pass`](Self::pass), for a fault in the contents of `file`, its first cluster and its
+    /// length, recorded once for the file.
+    fn pass_contents(&mut self, file: (u32, u64), fault: ReadError) -> Result<(), ReadError> {
+        if !self.policy.is_fatal(fault.anomaly().severity) && self.faulted_file == Some(file) {
+            return Ok(());
+        }
+        self.pass(fault)?;
+        self.faulted_file = Some(file);
+        Ok(())
     }
 
     /// A file's length as a whole-file read sees it: the length its directory entry records,
@@ -2962,40 +3304,23 @@ impl<R: Read + Seek> Reader<R> {
     ///
     /// # Errors
     ///
-    /// [`ReadError::FileTooLarge`] where the length exceeds [`Limits::max_file_bytes`],
-    /// [`ReadError`] variants where the chain cannot be followed,
-    /// [`ReadError::ChainTooShort`] where it ends before the length the entry records, and
-    /// whatever `out` returns.
-    pub fn read_data_to(&mut self, node: &Node, mut out: impl Write) -> Result<u64, ReadError> {
+    /// [`ReadError::FileTooLarge`] where the length exceeds [`Limits::max_file_bytes`], the
+    /// errors of [`read_into`](Self::read_into), and whatever `out` returns.
+    pub fn read_data_to(&mut self, node: &Node, out: impl Write) -> Result<u64, ReadError> {
         if node.is_dir() || node.is_volume_label() {
             return Ok(0);
         }
         let size = self.whole_file_len(node)?;
-        let mut buf = vec![0u8; self.layout.bytes_per_cluster() as usize];
-        let mut done = 0u64;
-        while done < size {
-            let want = buf.len().min((size - done) as usize);
-            let got = self.read_into(node, done, &mut buf[..want])?;
-            if got == 0 {
-                return Err(ReadError::ChainTooShort {
-                    start: match node.storage {
-                        Storage::Chain(start) => start,
-                        _ => 0,
-                    },
-                    size,
-                    read: done,
-                });
-            }
-            out.write_all(&buf[..got])?;
-            done += got as u64;
-        }
-        Ok(done)
+        let window = self.layout.bytes_per_cluster() as usize;
+        crate::io::stream(size, window, out, |at, buf| self.read_into(node, at, buf))
     }
 
     /// A file's whole contents.
     ///
     /// The buffer grows as bytes arrive rather than being sized from the length field up
-    /// front, so a crafted length costs nothing beyond the bytes the volume actually holds.
+    /// front, so under [`ReadPolicy::Strict`] a crafted length costs nothing beyond the bytes
+    /// the volume actually holds. Under [`ReadPolicy::Lenient`] the file comes back at the
+    /// length its entry records, which [`Limits::max_file_bytes`] bounds.
     ///
     /// # Errors
     ///
@@ -3089,16 +3414,17 @@ impl<R: Read + Seek> Reader<R> {
     /// The entries of `node`, read as one of the walk's directories: each cluster it reads
     /// joins the walk's own, which is the reader's between reads and lent for this one.
     fn walk_dir(&mut self, node: &Node, placement: Placement<'_>) -> Result<Vec<Entry>, ReadError> {
-        let mut deviations = OnDeviation::Policy(self.policy);
         let mut read = self.walk_dirs.take();
-        let entries = self.parse_dir(node, placement, &mut deviations, read.as_mut());
+        let entries = self.holding(|reader, deviations| {
+            reader.parse_dir(node, placement, deviations, read.as_mut())
+        });
         self.walk_dirs = read;
         let entries = entries?;
         let sizes = entries.iter().map(|entry| entry.node.size);
         let (clusters, past) = self.files_past_volume(self.walk_clusters, sizes);
         self.walk_clusters = clusters;
         if let Some(past) = past {
-            deviations.record(Location::default(), past)?;
+            self.pass(past)?;
         }
         Ok(entries)
     }
@@ -3374,6 +3700,7 @@ impl<R: Read + Seek> Reader<R> {
             findings.push(ReadError::MediaFailure.anomaly());
         }
         self.scan_reserved(&mut findings);
+        self.scan_label(&mut findings);
         self.scan_tables(&mut findings);
         let reached = self.scan_tree(&mut findings);
         // A scan its source failed did not look at what the failed reads held, so it cannot
@@ -3428,17 +3755,14 @@ impl<R: Read + Seek> Reader<R> {
                 (Err(e), _) | (_, Err(e)) => findings.push(e.anomaly()),
             }
         }
-        // The bottom half of the trailing signature, which is two zero bytes. The parser does
-        // not require the signature because its top half duplicates the boot signature and a
-        // foreign tool may have written that for reasons of its own — an argument that
-        // reaches exactly those two bytes and not these. Nothing accounts for a value here,
-        // so it is remarked on; the field is inert, so it is a remark and not a fault.
+        // The trailing signature. The parser does not require it, since the two signatures
+        // ahead of the counts say the sector is one, so a value the format does not define is
+        // a remark: the field is inert. The pinned `fsck.fat` resets the sector for it
+        // (observed).
         let info_sector = u32::from(fat32.fs_info_sector);
         if let Ok(bytes) = self.read_sectors(info_sector, 1)
-            && let Some(low) = bytes
-                .get(FsInfo::TRAIL_OFFSET..FsInfo::TRAIL_OFFSET + 2)
-                .map(|b| get_u16(b, 0))
-            && low != 0
+            && let found = get_u32(&bytes, FsInfo::TRAIL_OFFSET)
+            && found != FSINFO_TRAIL_SIGNATURE
         {
             findings.push(Anomaly {
                 severity: Severity::Cosmetic,
@@ -3448,8 +3772,8 @@ impl<R: Read + Seek> Reader<R> {
                     ..Location::default()
                 },
                 detail: format!(
-                    "the information sector's trailing signature carries {low:#06x} where the \
-                     format defines two zero bytes"
+                    "the information sector's trailing signature is {found:#010x} where the \
+                     format defines {FSINFO_TRAIL_SIGNATURE:#010x}"
                 ),
             });
         }
@@ -3478,6 +3802,18 @@ impl<R: Read + Seek> Reader<R> {
             }
             Ok(None) => {}
             Err(e) => findings.push(e.anomaly()),
+        }
+    }
+
+    /// The boot sector's copy of the volume label against the root directory's entry, which is
+    /// the label. A root that cannot be read says nothing, and is reported where it is walked.
+    fn scan_label(&mut self, findings: &mut Findings<Anomaly>) {
+        let Ok((held, None)) = self.label_entry() else {
+            return;
+        };
+        let held = held.unwrap_or(super::ondisk::VolumeInfo::NO_NAME);
+        if self.boot_label() != Some(held) {
+            findings.push(ReadError::LabelCopyDiffers.anomaly());
         }
     }
 
@@ -3588,9 +3924,9 @@ impl<R: Read + Seek> Reader<R> {
             }
             // The node's own chain, claimed cluster by cluster so a second claim is a
             // cross-link rather than a second traversal.
-            let claimed = self.claim_chain(&node, &label, &mut reached, findings);
+            let claim = self.claim_chain(&node, &label, &mut reached, findings);
             if node.is_dir() {
-                let mut deviations = OnDeviation::Collect(findings);
+                let mut deviations = OnDeviation::Collect { findings, claim };
                 let placement = Placement {
                     parent,
                     path: Some(&label),
@@ -3650,7 +3986,7 @@ impl<R: Read + Seek> Reader<R> {
                         ));
                     }
                 }
-            } else if let Some(chain_bytes) = claimed {
+            } else if let Claim::Whole(chain_bytes) = claim {
                 // A file's length is a claim about its clusters, and FAT has no holes, so
                 // the two disagreeing is worth saying even where every cluster reads. This
                 // compares a length against a chain and so needs one: the shape with no chain
@@ -3659,10 +3995,25 @@ impl<R: Read + Seek> Reader<R> {
                 let bpc = u64::from(self.layout.bytes_per_cluster());
                 let need = size.div_ceil(bpc.max(1)) * bpc;
                 if chain_bytes != need {
+                    // A chain past the length is clusters spent on nothing, and the file reads
+                    // whole. One short of it is bytes the file does not have, which is what a
+                    // read of the file refuses and so is graded as that.
+                    let severity = if chain_bytes < need {
+                        Severity::Structural
+                    } else {
+                        Severity::Conformance
+                    };
+                    let cluster = match node.storage {
+                        Storage::Chain(start) => Some(start),
+                        Storage::None | Storage::RootRegion => None,
+                    };
                     findings.push(Anomaly {
-                        severity: Severity::Conformance,
+                        severity,
                         category: Category::AllocationTable,
-                        location: Location::default(),
+                        location: Location {
+                            cluster,
+                            ..Location::default()
+                        },
                         detail: format!(
                             "{}: a length of {size} bytes needs {need} bytes of clusters and \
                              its chain holds {chain_bytes}",
@@ -3676,17 +4027,22 @@ impl<R: Read + Seek> Reader<R> {
     }
 
     /// Follow one node's chain, marking each cluster reached and reporting a cluster two
-    /// chains both claim. Returns the bytes the chain holds, where it could be followed.
+    /// chains both claim. Returns what following it came to.
     fn claim_chain(
         &mut self,
         node: &Node,
         path: &[u8],
         reached: &mut ClusterSet,
         findings: &mut Findings<Anomaly>,
-    ) -> Option<u64> {
+    ) -> Claim {
         let Storage::Chain(start) = node.storage else {
-            return None;
+            return Claim::Absent;
         };
+        // An entry beginning at a cluster the volume lacks was reported where it was parsed,
+        // and there is nothing to claim.
+        if start - 2 >= self.layout.clusters {
+            return Claim::Ended(None);
+        }
         let mut current = start;
         let mut count = 0u64;
         let mut own = ClusterSet::new(self.layout.clusters);
@@ -3718,7 +4074,7 @@ impl<R: Read + Seek> Reader<R> {
                     },
                     detail,
                 });
-                return None;
+                return Claim::Ended(None);
             }
             own.insert(current);
             count += 1;
@@ -3730,18 +4086,18 @@ impl<R: Read + Seek> Reader<R> {
                     }
                     .anomaly(),
                 );
-                return None;
+                return Claim::Ended(None);
             }
             match self.next_cluster(current) {
                 Ok(Some(next)) => current = next,
                 Ok(None) => break,
                 Err(e) => {
                     findings.push(e.anomaly());
-                    return None;
+                    return Claim::Ended(Some(e));
                 }
             }
         }
-        Some(count * u64::from(self.layout.bytes_per_cluster()))
+        Claim::Whole(count * u64::from(self.layout.bytes_per_cluster()))
     }
 
     /// Count what the table says of every cluster: free, and allocated with no chain in
@@ -4145,10 +4501,14 @@ fn fold_key(name: &[u8], text: bool) -> Vec<u8> {
 
 /// The names a driver finds `entry` by, each folded as it compares them: its name, and its
 /// short name where that is a second one. `decoded` is whether short names are read under a
-/// code page.
+/// code page. A long name read with a replacement character stands for units the text does not
+/// hold, so it is not a key: it is neither held against the others nor held for them.
 fn lookup_keys(entry: &Entry, decoded: bool) -> Vec<Vec<u8>> {
-    let name = fold_key(&entry.name, entry.has_long_name || decoded);
     let short = fold_key(&entry.short_name, decoded);
+    if entry.ill_formed {
+        return vec![short];
+    }
+    let name = fold_key(&entry.name, entry.has_long_name || decoded);
     if short == name {
         vec![name]
     } else {
@@ -4219,6 +4579,10 @@ impl<R: Read + Seek> FsTree for Reader<R> {
 
     fn max_file_bytes(&self) -> u64 {
         self.limits.max_file_bytes
+    }
+
+    fn passed_deviations(&self) -> &PassedDeviations {
+        &self.passed
     }
 
     fn walk_tree<E, F>(&mut self, mut visit: F) -> Result<(), E>
@@ -4932,8 +5296,12 @@ mod tests {
         let (strict, report) = walked_and_scanned(&bytes);
         let err = strict.expect_err("a strict walk refuses it");
         assert!(
-            matches!(err, ReadError::UninterpretedShortName { byte: 0x8E, .. }),
+            matches!(err, ReadError::UninterpretedLabel { byte: 0x8E, .. }),
             "{err:?}"
+        );
+        assert!(
+            err.to_string().contains("the volume label at entry"),
+            "{err}"
         );
         assert!(
             report
@@ -5645,18 +6013,254 @@ mod tests {
         bytes[off + 26..off + 28].copy_from_slice(&((cluster & 0xffff) as u16).to_le_bytes());
     }
 
-    /// What a strict walk and a scan make of `bytes`.
-    fn walked_and_scanned(bytes: &[u8]) -> (Result<Vec<WalkEntry>, ReadError>, ScanReport) {
-        let strict = Reader::open(Cursor::new(bytes))
-            .expect("a strict open")
-            .walk();
-        let report = Reader::open_with(
+    /// A lenient reader over `bytes`.
+    fn lenient(bytes: &[u8]) -> Reader<Cursor<&[u8]>> {
+        Reader::open_with(
             Cursor::new(bytes),
             &OpenOptions::new().policy(ReadPolicy::Lenient),
         )
         .expect("a lenient open")
-        .scan();
-        (strict, report)
+    }
+
+    /// What a strict walk and a scan make of `bytes`.
+    ///
+    /// A lenient walk is held to the strict one on the way: where the strict one stops at a
+    /// deviation, the lenient one reads the tree and says it went past that one, and where it
+    /// does not, the lenient one has nothing to say.
+    fn walked_and_scanned(bytes: &[u8]) -> (Result<Vec<WalkEntry>, ReadError>, ScanReport) {
+        let strict = Reader::open(Cursor::new(bytes))
+            .expect("a strict open")
+            .walk();
+        let mut read = lenient(bytes);
+        read.walk().expect("a lenient walk");
+        let passed = read.passed_deviations();
+        match &strict {
+            Ok(_) => assert!(passed.is_empty(), "{:#?}", passed.findings()),
+            Err(err) => assert!(
+                passed
+                    .findings()
+                    .iter()
+                    .any(|f| f.detail == err.to_string()),
+                "{err}: {:#?}",
+                passed.findings()
+            ),
+        }
+        (strict, lenient(bytes).scan())
+    }
+
+    #[test]
+    fn a_first_cluster_the_volume_lacks_is_refused_whatever_the_tables_slack_holds() {
+        // The table is whole sectors, so it has entries past the last cluster's. An entry
+        // beginning at one of those, where the slack holds the mark that ends a chain, reads as
+        // a whole chain of one cluster until its storage is asked for. The pinned `fsck.fat`
+        // truncates such a file (observed).
+        for (fat_type, image) in each_type() {
+            let layout = *image.layout();
+            let past = layout.clusters + 2;
+            assert!(
+                past < layout.max_table_entries(),
+                "{fat_type:?}: the fixture's table has slack"
+            );
+            for slack in [table::FREE, table::tail_entry(fat_type)] {
+                for name in [b"README  TXT", b"EFI        "] {
+                    let mut bytes = image.as_bytes().to_vec();
+                    for copy in 0..layout.fats {
+                        let table = at(&layout, layout.fat_start_sector(copy).expect("a table"));
+                        let end = at(&layout, layout.fat_sectors);
+                        table::write_entry(fat_type, &mut bytes[table..table + end], past, slack);
+                    }
+                    let entry = entry_of(&image, name);
+                    point_at(&mut bytes, entry, past);
+                    let (strict, report) = walked_and_scanned(&bytes);
+                    let err = strict.expect_err("a strict walk refuses it");
+                    assert!(
+                        matches!(err, ReadError::FirstClusterOutOfRange { cluster, .. } if cluster == past),
+                        "{fat_type:?}: {err:?}"
+                    );
+                    assert_eq!(
+                        report
+                            .anomalies()
+                            .iter()
+                            .filter(|a| a.severity == Severity::Structural)
+                            .map(|a| a.detail.clone())
+                            .collect::<Vec<_>>(),
+                        [err.to_string()],
+                        "{fat_type:?}: the entry is named once"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_length_past_its_chain_is_graded_as_the_read_that_refuses_it() {
+        // `/a-long-file-name.text` records 5,000 bytes over the clusters they take. Its length
+        // is moved past the chain's end, and then to less than the chain holds.
+        let image = image(64, FatTypeRequest::Exactly(FatType::Fat16));
+        let bpc = image.layout().bytes_per_cluster();
+        let entry = entry_of(&image, b"A-LONG~2TEX");
+        let held = 5000u32.div_ceil(bpc) * bpc;
+        let with_length = |size: u32| {
+            let mut bytes = image.as_bytes().to_vec();
+            bytes[entry + 28..entry + 32].copy_from_slice(&size.to_le_bytes());
+            bytes
+        };
+
+        let long = with_length(held + 1);
+        let (strict, report) = walked_and_scanned(&long);
+        strict.expect("no name departs from the format");
+        assert_eq!(report.worst_severity(), Some(Severity::Structural));
+        let mut r = Reader::open(Cursor::new(&long[..])).expect("open");
+        let file = r.lookup(b"/a-long-file-name.text").expect("lookup");
+        let err = r
+            .read_data(&file)
+            .map(|data| data.len())
+            .expect_err("a strict read refuses it");
+        assert!(
+            matches!(err, ReadError::ChainTooShort { read, .. } if read == u64::from(held)),
+            "{err:?}"
+        );
+
+        // A lenient read hands back the length the entry records: the bytes the chain holds
+        // and a zero for the one it does not.
+        let mut r = lenient(&long);
+        let file = r.lookup(b"/a-long-file-name.text").expect("lookup");
+        assert!(r.passed_deviations().is_empty());
+        let data = r.read_data(&file).expect("a lenient read");
+        assert_eq!(data.len(), held as usize + 1);
+        assert_eq!(&data[..5000], &[b'x'; 5000][..]);
+        assert_eq!(data[held as usize], 0);
+        let passed = r.passed_deviations().findings().to_vec();
+        assert_eq!(passed.len(), 1, "{passed:#?}");
+        // Read again a window at a time: each window past the chain's end meets the same
+        // fault, which is the file's and is held once.
+        let mut window = [0xaa_u8; 1];
+        for at in [u64::from(held), u64::from(held) - 1, u64::from(held)] {
+            assert_eq!(r.read_into(&file, at, &mut window).expect("a window"), 1);
+            assert_eq!(window, [0]);
+        }
+        assert_eq!(r.passed_deviations().findings(), passed);
+
+        let (strict, report) = walked_and_scanned(&with_length(held - bpc));
+        strict.expect("no name departs from the format");
+        assert_eq!(report.worst_severity(), Some(Severity::Conformance));
+    }
+
+    #[test]
+    fn a_source_ending_anywhere_is_read_to_its_end_and_never_fails_as_the_source() {
+        // A volume cut at every sector it has anything in, and at a byte inside one. What is
+        // left opens; a strict read stops at the cut or reads what lies before it; a lenient
+        // one hands back every file at its length; and one that hands back anything but the
+        // volume's own tree says where it read past.
+        for (fat_type, image) in [
+            (
+                FatType::Fat12,
+                image(2, FatTypeRequest::Exactly(FatType::Fat12)),
+            ),
+            (
+                FatType::Fat16,
+                image(16, FatTypeRequest::Exactly(FatType::Fat16)),
+            ),
+            (FatType::Fat32, image(2, FatTypeRequest::UndersizedFat32)),
+        ] {
+            let whole = image.as_bytes();
+            let contents = |r: &mut Reader<Cursor<&[u8]>>| {
+                let mut out = Vec::new();
+                r.walk_with::<ReadError>(|r, entry| {
+                    let data = r.read_data(&entry.node)?;
+                    if !entry.node.is_dir() {
+                        assert_eq!(data.len(), entry.node.size as usize);
+                    }
+                    out.push((entry.path, data));
+                    Ok(())
+                })
+                .map(|()| out)
+            };
+            let tree = contents(&mut reader(&image)).expect("the whole volume");
+            let layout = *image.layout();
+            let used = whole.iter().rposition(|&b| b != 0).expect("bytes") + 1;
+            let step = layout.bytes_per_sector as usize;
+            let (mut refused, mut differed) = (0, 0);
+            for cut in (step..used + step)
+                .step_by(step)
+                .flat_map(|at| [at, at + 7])
+            {
+                let bytes = &whole[..cut];
+                let mut r = Reader::open(Cursor::new(bytes)).expect("a strict open");
+                match contents(&mut r) {
+                    Ok(read) => assert_eq!(read, tree, "{fat_type:?} at {cut}"),
+                    Err(ReadError::SourceEnds { sector, .. }) => {
+                        refused += 1;
+                        assert!(sector as usize >= cut / step, "{fat_type:?} at {cut}");
+                    }
+                    Err(e) => panic!("{fat_type:?} at {cut}: {e:?}"),
+                }
+                let mut r = lenient(bytes);
+                let read = contents(&mut r).expect("a lenient read");
+                if read != tree {
+                    differed += 1;
+                    assert!(!r.passed_deviations().is_empty(), "{fat_type:?} at {cut}");
+                }
+                let report = lenient(bytes).scan();
+                assert_eq!(report.worst_severity(), Some(Severity::Structural));
+                assert!(report.source_failures().is_empty());
+                for anomaly in report.anomalies() {
+                    assert!(
+                        !anomaly.detail.contains("i/o error"),
+                        "{fat_type:?} at {cut}: {}",
+                        anomaly.detail
+                    );
+                }
+            }
+            assert!(refused > 10 && differed > 10, "{refused} {differed}");
+        }
+    }
+
+    #[test]
+    fn two_long_names_that_read_as_one_text_are_not_called_one_name() {
+        // The last unit of each of two long names replaced by a surrogate with no partner, a
+        // different one in each. The names the volume stores differ and the text they read as
+        // does not, so a path has room for the first alone, and a walk says it left the other
+        // out.
+        let m = Metadata::new(0o644, TIME);
+        let source = TreeBuilder::new()
+            .file(b"/a long names 1".to_vec(), b"one".to_vec(), m)
+            .file(b"/a long names 2".to_vec(), b"two".to_vec(), m);
+        let image = format(
+            source,
+            16 << 20,
+            options().plan(PlanRequest::new(0).fat_type(FatTypeRequest::Exactly(FatType::Fat16))),
+        )
+        .expect("format");
+        let mut bytes = image.as_bytes().to_vec();
+        for (digit, unit) in [(b'1', 0xD800u16), (b'2', 0xD801)] {
+            // The fourteenth unit, which opens the run's second entry: the first on disk.
+            let at = bytes
+                .windows(5)
+                .position(|w| w == [0x42, digit, 0, 0, 0])
+                .expect("the entry holding the last unit");
+            bytes[at + 1..at + 3].copy_from_slice(&unit.to_le_bytes());
+        }
+        let (strict, report) = walked_and_scanned(&bytes);
+        assert!(matches!(
+            strict.expect_err("a strict walk refuses it"),
+            ReadError::IllFormedLongName { .. }
+        ));
+        let table = report.to_report().to_table();
+        assert!(table.contains("read as one text"), "{table}");
+        assert_eq!(
+            report.worst_severity(),
+            Some(Severity::Conformance),
+            "{table}"
+        );
+        let mut r = lenient(&bytes);
+        assert_eq!(r.walk().expect("a lenient walk").len(), 1);
+        assert!(
+            r.passed_deviations()
+                .findings()
+                .iter()
+                .any(|f| f.detail.contains("read as one text"))
+        );
     }
 
     #[test]
@@ -6337,6 +6941,19 @@ mod tests {
             },
             ReadError::CrossLinkedDirectory { cluster: 3 },
             ReadError::SizeWithoutAllocation { index: 0, size: 1 },
+            ReadError::FirstClusterOutOfRange {
+                index: 0,
+                cluster: 9,
+            },
+            ReadError::SourceEnds {
+                sector: 9,
+                region: DATA_REGION,
+            },
+            ReadError::UninterpretedLabel {
+                index: 0,
+                byte: 0x8E,
+            },
+            ReadError::NamesReadAlike { index: 3, first: 0 },
             ReadError::DirectoryWithoutAllocation { index: 0 },
             ReadError::DirectoryWithSize { index: 0, size: 1 },
             ReadError::BadDotEntry {
@@ -6354,6 +6971,13 @@ mod tests {
             ReadError::LabelWithDirectoryAttribute { index: 0 },
             ReadError::SecondVolumeLabel { index: 0 },
             ReadError::LabelBeginsWithSpace { index: 0 },
+            ReadError::LabelForbiddenByte { index: 0, byte: 0 },
+            ReadError::LabelWithStorage { index: 0 },
+            ReadError::LabelCopyDiffers,
+            ReadError::ReservedEntryBits {
+                index: 0,
+                field: "type",
+            },
             ReadError::LostClusters { count: 1, first: 2 },
             ReadError::FreeCountOutOfRange {
                 stated: 9,
@@ -7414,17 +8038,17 @@ mod tests {
         assert_eq!(found[0].severity, Severity::Structural);
         assert!(!report.is_clean());
 
-        // And the read objects too: the scan says so first and the read says so again, so a
-        // caller reaching this entry either way is told.
+        // A lenient read of the file hands back the length the entry records, none of which
+        // the volume holds, and has said so at the entry and at the file.
         let node = r.lookup(b"/empty").expect("lookup");
-        assert!(matches!(
-            r.read_data(&node),
-            Err(ReadError::ChainTooShort {
-                start: 0,
-                size: 10,
-                read: 0
-            })
-        ));
+        assert_eq!(r.read_data(&node).expect("a lenient read"), [0; 10]);
+        let passed = r.passed_deviations().findings();
+        assert!(passed.iter().any(|f| f.detail == err.to_string()));
+        assert!(
+            passed
+                .iter()
+                .any(|f| f.detail.contains("ends before byte 0"))
+        );
     }
 
     #[test]
@@ -7541,39 +8165,110 @@ mod tests {
     }
 
     #[test]
-    fn the_half_of_the_information_sector_signature_nothing_explains_is_checked() {
-        // The trailing signature's top half is the `55 AA` a stray boot signature accounts
-        // for, so the parser does not require it. Its bottom half is two zero bytes that
-        // nothing accounts for, and a value there is a false clean if the scan is silent
-        // about it — which is the one thing a conformance surface must not be.
-        let report = damaged(FatTypeRequest::Exactly(FatType::Fat32), |bytes, layout| {
-            let info = at(
-                layout,
-                u32::from(layout.fat32.expect("a FAT32 layout").fs_info_sector),
-            );
-            bytes[info + FsInfo::TRAIL_OFFSET] ^= 0x01;
-        });
-        let found: Vec<_> = report
-            .anomalies()
-            .iter()
-            .filter(|a| a.category == Category::InfoSector)
-            .collect();
-        assert_eq!(found.len(), 1, "{:#?}", report.anomalies());
-        assert_eq!(found[0].severity, Severity::Cosmetic);
-        assert!(found[0].detail.contains("trailing signature"));
-        // Inert, so it is a remark: a strict read still opens the volume.
-        assert!(!report.has_fatal(ReadPolicy::Strict));
+    fn an_information_sector_whose_trailing_signature_is_not_the_formats_is_remarked_on() {
+        // The parser does not require the field, and a scan silent about a value there would
+        // call a volume clean whose information sector the pinned `fsck.fat` resets. It is
+        // inert, so it is a remark in either half, and a strict read opens the volume.
+        for offset in [0, 3] {
+            let report = damaged(FatTypeRequest::Exactly(FatType::Fat32), |bytes, layout| {
+                let info = at(
+                    layout,
+                    u32::from(layout.fat32.expect("a FAT32 layout").fs_info_sector),
+                );
+                bytes[info + FsInfo::TRAIL_OFFSET + offset] ^= 0x01;
+            });
+            let found: Vec<_> = report
+                .anomalies()
+                .iter()
+                .filter(|a| a.category == Category::InfoSector)
+                .collect();
+            assert_eq!(found.len(), 1, "{:#?}", report.anomalies());
+            assert_eq!(found[0].severity, Severity::Cosmetic);
+            assert!(found[0].detail.contains("trailing signature"));
+            assert!(!report.has_fatal(ReadPolicy::Strict));
+        }
+    }
 
-        // And the half the parser's reasoning does cover stays unchecked, which is the
-        // leniency that reasoning argues for rather than an oversight.
-        let report = damaged(FatTypeRequest::Exactly(FatType::Fat32), |bytes, layout| {
-            let info = at(
-                layout,
-                u32::from(layout.fat32.expect("a FAT32 layout").fs_info_sector),
+    #[test]
+    fn what_a_label_entry_and_a_long_name_entry_leave_zero_is_remarked_on_where_it_is_not() {
+        // Each is a byte or two that no driver reads the tree by, so a scan is the only thing
+        // that says it is there. The pinned `fsck.fat` repairs every one (observed). `grade` is
+        // what the scan makes of it, and what is conformance a strict walk refuses.
+        let image = image(64, FatTypeRequest::Exactly(FatType::Fat16));
+        let label = entry_of(&image, b"FERROSYS   ");
+        // The long-name entry ahead of a short one, which is the first of the name's.
+        let long = entry_of(&image, b"README  TXT") - DIR_ENTRY_SIZE;
+        let short = long + DIR_ENTRY_SIZE;
+        for (at, value, grade, says) in [
+            (label + 3, 0u8, Severity::Conformance, "carries byte 0x00"),
+            (label + 3, b'.', Severity::Conformance, "carries byte 0x2e"),
+            (
+                label + 26,
+                1,
+                Severity::Conformance,
+                "records a first cluster or a length",
+            ),
+            (
+                label + 29,
+                1,
+                Severity::Conformance,
+                "records a first cluster or a length",
+            ),
+            (long + 12, 1, Severity::Cosmetic, "the type of entry"),
+            (
+                long + 27,
+                1,
+                Severity::Cosmetic,
+                "the first cluster of entry",
+            ),
+            (
+                short + 12,
+                0x80,
+                Severity::Cosmetic,
+                "the case byte of entry",
+            ),
+        ] {
+            let mut bytes = image.as_bytes().to_vec();
+            bytes[at] = value;
+            let (strict, report) = walked_and_scanned(&bytes);
+            let table = report.to_report().to_table();
+            assert_eq!(strict.is_err(), grade == Severity::Conformance, "{table}");
+            assert_eq!(report.worst_severity(), Some(grade), "{table}");
+            assert!(table.contains(says), "{says}: {table}");
+        }
+    }
+
+    #[test]
+    fn a_boot_sector_whose_label_is_not_the_roots_is_remarked_on() {
+        // The root's entry is the label and the boot sector's copy is a second record of it.
+        // A volume with no label records as much in the copy, so each half is asked of the
+        // other.
+        let labelled = image(64, FatTypeRequest::Exactly(FatType::Fat16));
+        let unlabelled = format(
+            tree(),
+            64 << 20,
+            options().plan(PlanRequest::new(0).fat_type(FatTypeRequest::Exactly(FatType::Fat16))),
+        )
+        .expect("format");
+        for (image, copy) in [(labelled, b"NO NAME    "), (unlabelled, b"FERROSYS   ")] {
+            assert!(reader(&image).scan().is_clean());
+            let mut bytes = image.into_bytes();
+            // The label field of a FAT12 or FAT16 parameter block (documented).
+            bytes[43..54].copy_from_slice(copy);
+            let (strict, report) = walked_and_scanned(&bytes);
+            strict.expect("a second record is not a fault in the first");
+            assert_eq!(
+                report.anomalies().len(),
+                1,
+                "{}",
+                report.to_report().to_table()
             );
-            bytes[info + FsInfo::TRAIL_OFFSET + 3] ^= 0xFF;
-        });
-        assert!(report.is_clean(), "{:#?}", report.anomalies());
+            assert_eq!(
+                report.anomalies()[0].detail,
+                ReadError::LabelCopyDiffers.to_string()
+            );
+            assert_eq!(report.worst_severity(), Some(Severity::Cosmetic));
+        }
     }
 
     #[test]
@@ -8136,21 +8831,34 @@ mod tests {
             r.chain(start),
             Err(ReadError::ChainTooLong { .. })
         ));
-        // A read of the file stops where its chain returns, under either policy: its length
-        // is more than the two clusters the loop holds, so a read that followed the chain to
-        // the length would hand the first cluster out a second time as the file's third.
-        assert!(5000 > 2 * u64::from(layout.bytes_per_cluster()));
-        let file = r.lookup(b"/a-long-file-name.text").expect("lookup");
+        // A read of the file stops where its chain returns: its length is more than the two
+        // clusters the loop holds, so a read that followed the chain to the length would hand
+        // the first cluster out a second time as the file's third. A strict read refuses the
+        // file there, and a lenient one has nothing to put past it but zeros.
+        let past_the_loop = 2 * u64::from(layout.bytes_per_cluster());
+        assert!(5000 > past_the_loop);
+        let mut window = [0xaa_u8; 16];
+        let mut strict = Reader::open(Cursor::new(bytes.as_slice())).expect("open");
+        let file = strict.lookup(b"/a-long-file-name.text").expect("lookup");
         assert!(
-            matches!(r.read_data(&file), Err(ReadError::ChainTooLong { start: from, .. }) if from == start),
+            matches!(strict.read_data(&file), Err(ReadError::ChainTooLong { start: from, .. }) if from == start),
             "a read round the loop"
         );
-        let mut window = [0u8; 16];
-        let past_the_loop = 2 * u64::from(layout.bytes_per_cluster());
         assert!(matches!(
-            r.read_into(&file, past_the_loop, &mut window),
+            strict.read_into(&file, past_the_loop, &mut window),
             Err(ReadError::ChainTooLong { .. })
         ));
+        let data = r.read_data(&file).expect("a lenient read");
+        let (held, lacked) = data.split_at(past_the_loop as usize);
+        assert!(held.iter().all(|&b| b == b'x') && lacked.iter().all(|&b| b == 0));
+        assert_eq!(data.len(), 5000);
+        assert_eq!(
+            r.read_into(&file, past_the_loop, &mut window)
+                .expect("a window"),
+            window.len()
+        );
+        assert_eq!(window, [0; 16]);
+        assert_eq!(r.passed_deviations().findings().len(), 1);
         // A *directory* whose chain cycles is the other half, and the expensive one. The
         // chain walks above stop at a repeat in two steps; the slot walk a directory read
         // goes through had no such check and re-read the cycling cluster once per cluster

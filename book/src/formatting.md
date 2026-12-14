@@ -1398,6 +1398,20 @@ A lookup reads a directory only as far as an exact match and gathers nothing. So
 name matched only without regard to case reads on to the directory's end, since an exact
 match further on is the one returned.
 
+### A file the volume does not hold whole
+
+FAT has no holes, so a file's length is a claim about its clusters. A chain can end before
+the length does, reach an entry no chain holds, or return to a cluster it has been to. The
+image can also end before a cluster the chain names.
+
+A strict read refuses the file, with an error that says which of those it met. Under
+`ReadPolicy::Lenient` the file comes back at the length its entry records. The bytes the
+volume holds are in their places, and the rest are zeros.
+
+A lenient reader says where it did that. `FsTree::passed_deviations` holds each deviation its
+reads went past, and a file's first fault is one of them. An exFAT reader answers the same
+way for a stream its allocation does not hold.
+
 ### Short names above ASCII
 
 An eleven-byte short name is bytes in whatever code page the machine that created the entry

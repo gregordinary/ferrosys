@@ -415,9 +415,8 @@ impl FsInfo {
 
     /// Where the trailing signature sits: the last four bytes of the sector.
     ///
-    /// Its top half is the `55 AA` boot signature and its bottom half is two zero bytes, so
-    /// the two halves have different evidential weight and are treated differently — see
-    /// [`read_from`](Self::read_from).
+    /// [`read_from`](Self::read_from) does not require it, and a scan remarks on a value the
+    /// format does not define.
     pub const TRAIL_OFFSET: usize = 508;
 
     /// Parse an information sector from the start of `buf`.
@@ -427,12 +426,10 @@ impl FsInfo {
     /// [`ParseError::TooShort`] when `buf` is shorter than [`SIZE`](Self::SIZE), and
     /// [`ParseError::BadMagic`] when either lead-in signature is wrong.
     ///
-    /// Neither half of the trailing signature is required. Its top two bytes duplicate the
-    /// boot signature, which is the one value in the sector that a foreign tool is most
-    /// likely to have written for its own reasons; its bottom two are zero, which nothing
-    /// else accounts for, and a value there is reported by
-    /// [`scan`](crate::fat::Reader::scan) rather than refused here — the sector carries no
-    /// placement and no chain, so nothing a read does depends on it.
+    /// The trailing signature is not required. The two ahead of the counts say the sector is
+    /// one, and it carries no placement and no chain, so nothing a read does depends on it:
+    /// a value the format does not define is reported by [`scan`](crate::fat::Reader::scan)
+    /// rather than refused here.
     pub fn read_from(buf: &[u8]) -> Result<Self, ParseError> {
         if buf.len() < Self::SIZE {
             return Err(ParseError::TooShort {

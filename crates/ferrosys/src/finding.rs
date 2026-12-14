@@ -609,8 +609,30 @@ impl PassedDeviations {
         self.findings.is_empty() && !self.more
     }
 
+    /// Hold `err`, a deviation the read in progress met and `anomaly` describes, to `policy`: an
+    /// error where the policy refuses it, and otherwise one the read goes on past, recorded here.
+    /// `unit` is the filesystem's addressing unit, as [`Deviation::to_finding`] takes it.
+    ///
+    /// Compiled where a family's reader judges its deviations through it, which is FAT's and
+    /// exFAT's.
+    #[cfg(feature = "fat")]
+    pub(crate) fn hold<E>(
+        &mut self,
+        policy: crate::ReadPolicy,
+        err: E,
+        anomaly: &impl Deviation,
+        unit: u32,
+    ) -> Result<(), E> {
+        if policy.is_fatal(anomaly.severity()) {
+            return Err(err);
+        }
+        self.note(anomaly.to_finding(unit));
+        Ok(())
+    }
+
     /// Record `finding`, which the read in progress goes on past. One already held is the same
-    /// place read again, and is held once.
+    /// place read again, and is held once. One a strict read goes on past as well is no
+    /// departure from what such a read hands back, and is not held.
     ///
     /// Compiled where a family is: with none there is no read to meet one.
     #[cfg(any(
@@ -621,6 +643,9 @@ impl PassedDeviations {
         feature = "apfs"
     ))]
     pub(crate) fn note(&mut self, finding: Finding) {
+        if !crate::ReadPolicy::Strict.is_fatal(finding.severity) {
+            return;
+        }
         if self.more || self.findings.contains(&finding) {
             return;
         }
