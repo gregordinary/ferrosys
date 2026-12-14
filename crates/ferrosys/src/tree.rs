@@ -33,10 +33,6 @@ use crate::xattr::Xattr;
 /// It is a ceiling rather than the size: a file shorter than this gets a buffer its own size,
 /// so a root filesystem of many small files does not allocate and zero a mebibyte per entry
 /// to move a few hundred bytes through it.
-#[cfg(any(
-    feature = "tar",
-    all(feature = "dir", any(target_os = "linux", target_os = "android"))
-))]
 pub(crate) const BODY_WINDOW: usize = 1 << 20;
 
 /// A failure reading a filesystem through the extraction surface.
@@ -830,6 +826,23 @@ pub trait FsTree {
         &NONE
     }
 
+    /// Go on past `error`, which stopped a read of a file's content, where this reader reads on
+    /// past what is wrong with the filesystem: the deviation is kept among
+    /// [`passed_deviations`](Self::passed_deviations), and the caller has zeros stand for the
+    /// bytes the filesystem could not give it. [`write_content`] is what does.
+    ///
+    /// `Ok` is the answer of a lenient reader to a [`TreeError::Malformed`] and of no other. A
+    /// strict one hands `error` back, and so does every reader where the source failed, where
+    /// the content is stored in a way this build does not follow, and where a bound stopped the
+    /// read: none of those is the filesystem's own damage.
+    ///
+    /// # Errors
+    ///
+    /// `error` itself, where this reader does not go on past it.
+    fn read_on_past(&mut self, error: TreeError) -> Result<(), TreeError> {
+        Err(error)
+    }
+
     /// Refuse a file whose declared length is past the cap this read is held to — the
     /// caller's [`Limits::max_file_bytes`](crate::Limits::max_file_bytes), which defaults to
     /// no cap at all.
@@ -926,6 +939,121 @@ where
         }
         visit(tree, entry)
     })
+}
+
+/// Keep `error` in `passed`, where `policy` reads on past damage and the error is the
+/// filesystem's: what each family's [`FsTree::read_on_past`] answers with.
+#[cfg(any(
+    feature = "ext",
+    feature = "fat",
+    feature = "exfat",
+    feature = "btrfs",
+    feature = "apfs"
+))]
+pub(crate) fn read_on_past(
+    policy: crate::policy::ReadPolicy,
+    passed: &mut PassedDeviations,
+    error: TreeError,
+) -> Result<(), TreeError> {
+    use crate::finding::{Finding, Severity};
+    match &error {
+        TreeError::Malformed { family, detail } if !policy.is_fatal(Severity::Structural) => {
+            passed.note(Finding {
+                severity: Severity::Structural,
+                family: *family,
+                category: "file content".into(),
+                offset: None,
+                coordinates: Vec::new(),
+                detail: format!("{detail}; zeros stand for what does not read"),
+            });
+            Ok(())
+        }
+        _ => Err(error),
+    }
+}
+
+/// The bytes a read that failed is taken again in, so that what does read of them is kept.
+const SALVAGE: usize = 4096;
+
+/// [`FsTree::read_bytes`], for a caller writing a file's content out at its whole length: where
+/// a lenient reader cannot give some of `buf`, zeros stand for what it cannot and the rest is
+/// read.
+pub(crate) fn read_content<T: FsTree>(
+    tree: &mut T,
+    node: &T::Node,
+    offset: u64,
+    buf: &mut [u8],
+) -> Result<usize, TreeError> {
+    match tree.read_bytes(node, offset, buf) {
+        Ok(filled) => return Ok(filled),
+        Err(error) => tree.read_on_past(error)?,
+    }
+    // The run failed as one, for any part of it. A piece at a time keeps the parts that read.
+    let mut at = offset;
+    for piece in buf.chunks_mut(SALVAGE) {
+        let filled = match tree.read_bytes(node, at, piece) {
+            Ok(filled) => filled,
+            Err(TreeError::Malformed { .. }) => 0,
+            Err(error) => return Err(error),
+        };
+        piece[filled..].fill(0);
+        at += piece.len() as u64;
+    }
+    Ok(buf.len())
+}
+
+/// Write the content of the regular file `node`, which `size` is the length of, to `out`.
+///
+/// The bytes are read a window at a time, so a file of any length costs a working set. A strict
+/// reader stops at the first it cannot give. A lenient one goes on: zeros stand for what the
+/// filesystem does not hold, `out` takes the file's whole length, and
+/// [`passed_deviations`](FsTree::passed_deviations) says what was gone past.
+///
+/// Returns whether any of it was read by going on past a deviation.
+///
+/// # Errors
+///
+/// A [`TreeError`] where the content does not read and this reader does not go on past it, and
+/// [`TreeError::Io`] where `out` refuses a write. [`TreeError::Malformed`] also where the file
+/// yields fewer bytes than its length.
+// With no family compiled in, `family()` cannot return, for the reason
+// [`FsTree::check_file_size`] gives.
+#[cfg_attr(
+    not(any(
+        feature = "ext",
+        feature = "fat",
+        feature = "exfat",
+        feature = "btrfs",
+        feature = "apfs"
+    )),
+    allow(unreachable_code, unused_variables)
+)]
+pub fn write_content<T: FsTree>(
+    tree: &mut T,
+    node: &T::Node,
+    size: u64,
+    out: &mut (impl std::io::Write + ?Sized),
+) -> Result<bool, TreeError> {
+    let before = tree.passed_deviations().met();
+    let window = usize::try_from(size).unwrap_or(usize::MAX).min(BODY_WINDOW);
+    let mut buf = vec![0u8; window];
+    let mut at = 0u64;
+    while at < size {
+        let want = usize::try_from(size - at).unwrap_or(usize::MAX).min(window);
+        let filled = read_content(tree, node, at, &mut buf[..want])?;
+        if filled == 0 {
+            return Err(TreeError::Malformed {
+                family: tree.family(),
+                detail: format!("the file holds {at} of the {size} bytes it records"),
+            });
+        }
+        out.write_all(&buf[..filled]).map_err(|e| {
+            let (kind, message) = crate::io::io_fault(&e);
+            TreeError::Io { kind, message }
+        })?;
+        at += filled as u64;
+    }
+    Ok(tree.passed_deviations().met() != before)
 }
 
 /// What [`survey`] found a tree to hold.
@@ -1134,6 +1262,136 @@ mod tests {
             &names.held[&1].dir,
             &names.held[&2].dir
         ));
+    }
+
+    /// A tree of one file, every byte its offset's own, of which the bytes from 5,000 to 9,000
+    /// fail any read that takes one of them.
+    #[cfg(feature = "ext")]
+    struct Holed {
+        policy: crate::policy::ReadPolicy,
+        error: super::TreeError,
+        passed: super::PassedDeviations,
+    }
+
+    #[cfg(feature = "ext")]
+    impl super::FsTree for Holed {
+        type Node = ();
+
+        fn family(&self) -> crate::finding::Family {
+            crate::finding::Family::Ext
+        }
+
+        fn max_file_bytes(&self) -> u64 {
+            u64::MAX
+        }
+
+        fn walk_tree<E, F>(&mut self, _: F) -> Result<(), E>
+        where
+            E: From<super::TreeError>,
+            F: FnMut(&mut Self, TreeEntry<()>) -> Result<(), E>,
+        {
+            unreachable!("nothing walks it")
+        }
+
+        fn stat(
+            &mut self,
+            (): &(),
+            _: &super::Synthesis,
+        ) -> Result<super::Attributes, super::TreeError> {
+            unreachable!("nothing stats it")
+        }
+
+        fn read_bytes(
+            &mut self,
+            (): &(),
+            offset: u64,
+            buf: &mut [u8],
+        ) -> Result<usize, super::TreeError> {
+            if offset < 9_000 && offset + buf.len() as u64 > 5_000 {
+                return Err(self.error.clone());
+            }
+            for (at, byte) in (offset..).zip(buf.iter_mut()) {
+                *byte = at as u8 | 1;
+            }
+            Ok(buf.len())
+        }
+
+        fn link_target(&mut self, (): &()) -> Result<Vec<u8>, super::TreeError> {
+            unreachable!("it is no link")
+        }
+
+        fn find(&mut self, _: &[u8]) -> Result<super::Child<()>, super::TreeError> {
+            unreachable!("nothing looks a path up")
+        }
+
+        fn list(&mut self, (): &()) -> Result<Vec<super::Child<()>>, super::TreeError> {
+            unreachable!("nothing lists it")
+        }
+
+        fn usage(&mut self) -> Result<super::Usage, super::TreeError> {
+            unreachable!("nothing asks for the room")
+        }
+
+        fn passed_deviations(&self) -> &super::PassedDeviations {
+            &self.passed
+        }
+
+        fn read_on_past(&mut self, error: super::TreeError) -> Result<(), super::TreeError> {
+            super::read_on_past(self.policy, &mut self.passed, error)
+        }
+    }
+
+    #[cfg(feature = "ext")]
+    #[test]
+    fn content_a_lenient_read_cannot_give_is_zeros_at_the_files_whole_length() {
+        use super::TreeError;
+        use crate::policy::ReadPolicy;
+
+        let malformed = TreeError::Malformed {
+            family: crate::finding::Family::Ext,
+            detail: "a block past the image".to_string(),
+        };
+        let written = |policy, error| {
+            let mut tree = Holed {
+                policy,
+                error,
+                passed: super::PassedDeviations::new(),
+            };
+            let mut out = Vec::new();
+            let past = super::write_content(&mut tree, &(), 20_000, &mut out);
+            (past, out, tree.passed.findings().len())
+        };
+
+        let (past, out, kept) = written(ReadPolicy::Lenient, malformed.clone());
+        assert_eq!(
+            (past, kept),
+            (Ok(true), 1),
+            "one run of bytes is one account of it"
+        );
+        assert_eq!(out.len(), 20_000);
+        for (at, &byte) in out.iter().enumerate() {
+            // The pieces the failing bytes lie in, and no more than those.
+            let lost = (4_096..12_288).contains(&at);
+            assert_eq!(byte, if lost { 0 } else { at as u8 | 1 }, "byte {at}");
+        }
+
+        // A strict read stops there, and so does any read where what failed is not the
+        // filesystem's own damage.
+        let (past, _, kept) = written(ReadPolicy::Strict, malformed.clone());
+        assert_eq!((past, kept), (Err(malformed), 0));
+        for other in [
+            TreeError::Io {
+                kind: std::io::ErrorKind::Other,
+                message: "the medium failed".to_string(),
+            },
+            TreeError::Unsupported {
+                family: crate::finding::Family::Ext,
+                detail: "encrypted".to_string(),
+            },
+        ] {
+            let (past, _, kept) = written(ReadPolicy::Lenient, other.clone());
+            assert_eq!((past, kept), (Err(other), 0));
+        }
     }
 
     #[cfg(feature = "ext")]

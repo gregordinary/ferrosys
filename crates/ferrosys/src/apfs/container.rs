@@ -704,6 +704,11 @@ impl<R: Read + Seek> Container<R> {
         &self.passed
     }
 
+    /// The same account, for a read above this one to add to.
+    pub(crate) fn passed_deviations_mut(&mut self) -> &mut PassedDeviations {
+        &mut self.passed
+    }
+
     /// A deviation of `severity` the read in progress met, concerning `inode` where it concerns
     /// one: an error where the policy refuses it, and otherwise one the read goes on past and
     /// keeps.

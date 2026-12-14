@@ -4585,6 +4585,10 @@ impl<R: Read + Seek> FsTree for Reader<R> {
         &self.passed
     }
 
+    fn read_on_past(&mut self, error: TreeError) -> Result<(), TreeError> {
+        crate::tree::read_on_past(self.policy, &mut self.passed, error)
+    }
+
     fn walk_tree<E, F>(&mut self, mut visit: F) -> Result<(), E>
     where
         E: From<TreeError>,

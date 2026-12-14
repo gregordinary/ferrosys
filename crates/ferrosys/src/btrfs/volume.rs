@@ -631,6 +631,11 @@ impl<R: Read + Seek> Volume<R> {
         &self.passed
     }
 
+    /// The same account, for a read above this one to add to.
+    pub(crate) fn passed_deviations_mut(&mut self) -> &mut PassedDeviations {
+        &mut self.passed
+    }
+
     /// A deviation the read in progress met: an error where the policy refuses it, and
     /// otherwise one the read goes on past, kept for
     /// [`passed_deviations`](Self::passed_deviations).

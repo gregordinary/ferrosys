@@ -413,7 +413,7 @@ pub use fidelity::{AcceptedLoss, Direction, FidelityRecord, FidelityReport, Prop
 mod tree;
 pub use tree::{
     Attributes, Bound, Child, CompressedForm, FsTree, NodeKind, Survey, TreeEntry, TreeError,
-    Usage, survey,
+    Usage, survey, write_content,
 };
 
 // A tree this crate reads, handed back to the write side as a source.

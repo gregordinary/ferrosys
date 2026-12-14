@@ -596,10 +596,6 @@ impl PassedDeviations {
     }
 
     /// How many times a read went past a deviation, whether or not it was one already held.
-    #[cfg(any(
-        feature = "tar",
-        all(feature = "dir", any(target_os = "linux", target_os = "android"))
-    ))]
     pub(crate) fn met(&self) -> u64 {
         self.met
     }
