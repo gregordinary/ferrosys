@@ -291,10 +291,12 @@ impl DosTimestamp {
     /// encode.
     pub const SECS_MIN: i64 = 315_532_800;
 
-    /// The last instant the encoding represents: 2107-12-31T23:59:58Z, in seconds since the
-    /// Unix epoch. The year field is seven bits wide, reaching 1980 + 127, and the seconds
-    /// field counts two-second units, so the final odd second is not representable either.
-    pub const SECS_MAX: i64 = 4_354_819_198;
+    /// The last second the encoding represents: 2107-12-31T23:59:59Z, in seconds since the
+    /// Unix epoch. The year field is seven bits wide, reaching 1980 + 127.
+    ///
+    /// The second is odd, so it is [`tenth`](Self::tenth) that holds it, as it holds every odd
+    /// second: a field the format gives no hundredths to records the second before it.
+    pub const SECS_MAX: i64 = 4_354_819_199;
 
     /// The largest value [`tenth`](Self::tenth) holds: 199 hundredths, which is the odd
     /// second the two-second unit dropped plus the ninety-nine hundredths within it.
@@ -403,10 +405,7 @@ impl DosTimestamp {
             && stated.second == reached.second
     }
 
-    /// Whether `time` is an instant this encoding represents.
-    ///
-    /// The final odd second of 2107 is excluded along with everything past it: the seconds
-    /// field counts two-second units, so there is no encoding for it.
+    /// Whether `time` is an instant this encoding represents, to the granularity it has.
     #[must_use]
     pub const fn represents(time: Timestamp) -> bool {
         time.secs >= Self::SECS_MIN && time.secs <= Self::SECS_MAX
@@ -589,8 +588,8 @@ mod dos_tests {
             what: "the last instant the encoding represents",
             secs: DosTimestamp::SECS_MAX,
             nanos: 0,
-            calendar: (2107, 12, 31, 23, 59, 58),
-            tenth: 0,
+            calendar: (2107, 12, 31, 23, 59, 59),
+            tenth: 100,
         },
         Known {
             what: "the baseline formatter's invariant instant",
