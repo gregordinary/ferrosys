@@ -47,6 +47,7 @@ rule|crates/ferrosys/src/io.rs|all|io::read_exact_at, or io::ByteSink::write_at 
 # the trait does; the rule is about a second way of *calling* it.
 skip|crates/ferrosys/src/btrfs/forge.rs:SeekFrom::Start|the sparse test device implements `Seek`, and this is the match arm every implementation of the trait has
 skip|crates/ferrosys/src/apfs/materialize.rs:SeekFrom::Start|the byte gate's sparse destination and the sparse source it reads a container back through each implement `Seek`, and these are the match arms every implementation of the trait has
+skip|crates/ferrosys/src/apfs/space.rs:SeekFrom::Start|the source that holds every block of a container of any size implements `Seek`, and this is the match arm every implementation of the trait has
 
 # A byte offset built from a number an image supplied is checked in one place. An unchecked
 # product or sum here is not a read that fails; it is a successful read of the wrong bytes.

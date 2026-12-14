@@ -2965,7 +2965,7 @@ fn reused_block(runs: &[FileExtent], bs: u64) -> Option<u64> {
 
 /// Sort `runs`, each a first block and the block past its end, and merge the ones that touch
 /// or overlap, so a cover is a search for one run.
-fn merge_runs(runs: &mut Vec<(u64, u64)>) {
+pub(super) fn merge_runs(runs: &mut Vec<(u64, u64)>) {
     runs.sort_unstable();
     let mut merged: Vec<(u64, u64)> = Vec::with_capacity(runs.len());
     for &(start, end) in runs.iter() {
