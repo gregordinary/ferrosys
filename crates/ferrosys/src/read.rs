@@ -768,13 +768,15 @@ struct Mapped {
 }
 
 /// Which of a directory record's faults one is: the record does not frame, its name is one
-/// no directory could hold, the inode it names is not one the filesystem has in use, or it is
-/// not the dot entry the format puts where it is, or is one where the format puts none.
+/// no directory could hold, the inode it names is not one a file of the filesystem has in use,
+/// its type is none the format defines, or it is not the dot entry the format puts where it
+/// is, or is one where the format puts none.
 #[derive(Clone, Copy, Debug)]
 enum RecordFault {
     Framing,
     Name,
     Reference,
+    Type,
     Dot,
 }
 
@@ -1245,6 +1247,36 @@ pub enum ReadError {
     DirEntryNoSuchInode {
         /// The inode number the entry names.
         inode: u32,
+    },
+    /// A directory entry names an inode the format keeps for itself: one below the first an
+    /// ordinary file takes, and not the root.
+    ///
+    /// Those inodes hold the filesystem's own structures, its journal and the blocks it sets
+    /// aside to grow into among them, and no name in the tree leads to one. The pinned
+    /// `e2fsck` calls the entry's inode number invalid, as it does one past the last inode
+    /// (observed).
+    #[error("a directory entry names inode {inode}, which the filesystem keeps for itself")]
+    #[non_exhaustive]
+    DirEntryReservedInode {
+        /// The inode number the entry names.
+        inode: u32,
+    },
+    /// A directory entry records a file type that is not its inode's, on a filesystem whose
+    /// entries record one.
+    ///
+    /// The inode is what a read follows, so the node is read for what it is. The pinned
+    /// `e2fsck` corrects the byte, whether it holds another type or none the format defines,
+    /// and takes the zero that says the type is not recorded (observed).
+    #[error(
+        "a directory entry records file type {recorded} for inode {inode}, which is not what the \
+         inode is"
+    )]
+    #[non_exhaustive]
+    DirEntryType {
+        /// The inode number the entry names.
+        inode: u32,
+        /// The type byte the entry records.
+        recorded: u8,
     },
     /// A directory entry names an inode the inode bitmap marks free.
     ///
@@ -1900,6 +1932,7 @@ impl ReadError {
             // A name no directory could hold is a fault in the directory holding it, located
             // the same way and by the same callers as the reference fault above.
             ReadError::DirEntryNoSuchInode { .. }
+            | ReadError::DirEntryReservedInode { .. }
             | ReadError::DirEntryUnusedInode { .. }
             | ReadError::InodeInUninitGroup { .. }
             | ReadError::HostileName { .. }
@@ -1955,9 +1988,11 @@ impl ReadError {
                     ..Location::default()
                 },
             ),
-            // Two entries under one name, or a dot entry that is not the one the format puts
-            // there: located at the directory holding them, by the walk that read it.
+            // Two entries under one name, a dot entry that is not the one the format puts
+            // there, or a type that is not the inode's: located at the directory holding them,
+            // by the walk that read it.
             ReadError::RepeatedName { .. }
+            | ReadError::DirEntryType { .. }
             | ReadError::BadDotEntry { .. }
             | ReadError::DotEntryTarget { .. } => (
                 Severity::Integrity,
@@ -2754,6 +2789,18 @@ impl<R: Read + Seek> Reader<R> {
                 structure: "superblock",
                 field: "s_inodes_count",
                 value: u64::from(sb.inodes_count),
+            }));
+        }
+        // The first inode an ordinary file takes: the ten below eleven are the format's own at
+        // every revision, and it is one the filesystem has. What is below it is what no entry
+        // may name and what a scan holds to no file type, so a value past the last inode would
+        // hold nothing to anything. The pinned `e2fsck` refuses the superblock at either end
+        // (observed).
+        if sb.first_ino < GOOD_OLD_FIRST_INODE || sb.first_ino > sb.inodes_count {
+            return Err(ReadError::Parse(ParseError::InvalidField {
+                structure: "superblock",
+                field: "s_first_ino",
+                value: u64::from(sb.first_ino),
             }));
         }
         Ok((sb, feature, block_size))
@@ -4680,8 +4727,8 @@ impl<R: Read + Seek> Reader<R> {
     }
 
     /// Flag directory `ino` for the faults its entry records carry: a name a real ext4
-    /// filesystem could not hold, a reference to an inode the filesystem does not have, dot
-    /// entries other than the two the format opens a directory with, a name held twice, a
+    /// filesystem could not hold, a reference to an inode that is not a file's, a type that is
+    /// not the inode's, dot entries other than the two the format opens a directory with, a name held twice, a
     /// directory named twice, and a record that does not frame — or a block that cannot be
     /// read at all, which is the same failure one step earlier. `map` is the directory's
     /// blocks.
@@ -4748,7 +4795,7 @@ impl<R: Read + Seek> Reader<R> {
             own: Some(ino),
             parent: (ino == ROOT_INO).then_some(ROOT_INO),
         };
-        let mut bad_dot = false;
+        let (mut bad_dot, mut bad_type) = (false, false);
         let mut up = inline.as_ref().map(|_| inline_parent(inode));
         if inline.is_some()
             && let Some(fault) = inline_parent_fault(inode, whose)
@@ -4794,6 +4841,7 @@ impl<R: Read + Seek> Reader<R> {
                     RecordFault::Framing => &mut bad_framing,
                     RecordFault::Name => &mut bad_name,
                     RecordFault::Reference => &mut bad_reference,
+                    RecordFault::Type => &mut bad_type,
                     RecordFault::Dot => &mut bad_dot,
                 };
                 if !*named {
@@ -4802,7 +4850,7 @@ impl<R: Read + Seek> Reader<R> {
                 }
                 Ok(())
             };
-            let mut repeats = Vec::new();
+            let mut met = Vec::new();
             let mut named = Vec::new();
             let place = match inline {
                 Some(_) => Place::Later,
@@ -4820,10 +4868,10 @@ impl<R: Read + Seek> Reader<R> {
                     if entry.name == b".." && matches!(place, Place::First(_)) {
                         up.get_or_insert(entry.inode);
                     } else if !crate::path::is_dot_entry(&entry.name) {
-                        named.push(entry.inode);
+                        named.push((entry.inode, entry.file_type));
                         if !repeated_name && !held.insert(entry.name) {
                             repeated_name = true;
-                            repeats.push(ReadError::RepeatedName { inode: entry.inode });
+                            met.push(ReadError::RepeatedName { inode: entry.inode });
                         }
                     }
                     Ok(std::ops::ControlFlow::Continue(()))
@@ -4833,30 +4881,40 @@ impl<R: Read + Seek> Reader<R> {
                 held = HashSet::new();
             }
             // The inode an entry names says whether the entry is a directory's name, as it does
-            // to a walk. An inode that does not read is the inode loop's to report.
-            for number in named {
+            // to a walk. An inode that does not read, or that is no kind of file, is the inode
+            // loop's to report.
+            for (number, recorded) in named {
                 let Ok(raw) = self.inode_raw(number) else {
                     continue;
                 };
-                if get_u16(&raw, 0) & 0o170000 != 0o040000 {
+                let mode = get_u16(&raw, 0);
+                if !bad_type
+                    && names_a_file_type(mode)
+                    && let Some(fault) = self.entry_type_fault(number, recorded, mode)
+                {
+                    bad_type = true;
+                    met.push(fault);
+                }
+                if mode & 0o170000 != 0o040000 {
                     continue;
                 }
                 if !parentage.named.insert(number) {
                     if !repeated_dir {
                         repeated_dir = true;
-                        repeats.push(ReadError::RepeatedDirectory { inode: number });
+                        met.push(ReadError::RepeatedDirectory { inode: number });
                     }
                 } else if let Some(fault) = parentage.tie(number, Half::NamedBy(ino)) {
                     out.push(anomaly_at_inode(&fault, number));
                 }
             }
-            for e in &repeats {
+            for e in &met {
                 out.push(anomaly_at_inode(e, ino));
             }
             let found = [
                 bad_name,
                 bad_reference,
                 bad_framing,
+                bad_type,
                 bad_dot,
                 repeated_name,
                 repeated_dir,
@@ -5237,7 +5295,21 @@ impl<R: Read + Seek> Reader<R> {
         Ok(())
     }
 
-    /// Reject a directory entry naming an inode the filesystem does not have.
+    /// Where the type `recorded` by an entry naming inode `inode` is not the one its `mode`
+    /// gives it, on a filesystem whose entries record types. An entry that records none says
+    /// nothing to disagree with.
+    fn entry_type_fault(&self, inode: u32, recorded: FileType, mode: u16) -> Option<ReadError> {
+        let agrees = !self.feature.has_filetype()
+            || recorded == FileType::Unknown
+            || recorded == FileType::from_mode(mode);
+        (!agrees).then(|| ReadError::DirEntryType {
+            inode,
+            recorded: recorded.to_u8(),
+        })
+    }
+
+    /// Reject a directory entry naming an inode the filesystem does not have, or one it keeps
+    /// for itself.
     ///
     /// An entry's inode number is a reference like a block pointer, and the superblock's
     /// inode count is what bounds it. Inodes are numbered from one, and the zero an
@@ -5246,6 +5318,11 @@ impl<R: Read + Seek> Reader<R> {
     fn check_dir_entry_inode(&self, inode: u32) -> Result<(), ReadError> {
         if inode > self.sb.inodes_count {
             return Err(ReadError::DirEntryNoSuchInode { inode });
+        }
+        // The root's own number is below the first an ordinary file takes, and its `.` and `..`
+        // name it, as a `..` does in each directory of the root.
+        if inode < self.sb.first_ino && inode != ROOT_INO {
+            return Err(ReadError::DirEntryReservedInode { inode });
         }
         Ok(())
     }
@@ -6578,6 +6655,7 @@ impl<R: Read + Seek> Reader<R> {
     where
         F: FnMut(Entry) -> Result<std::ops::ControlFlow<()>, ReadError>,
     {
+        let typed = self.feature.has_filetype();
         let mut off = 0;
         // Walk to the end of the block. Under `metadata_csum` the final twelve
         // bytes are a checksum tail, which parses as a zero-inode slot and is
@@ -6648,6 +6726,16 @@ impl<R: Read + Seek> Reader<R> {
                     on_fault(kind, e)?;
                     off += rec_len;
                     continue;
+                }
+                // A byte that is no type at all leaves the entry's own name and reference as
+                // they are, so the entry is kept.
+                let recorded = block[off + 7];
+                if typed && recorded != 0 && entry.file_type == FileType::Unknown {
+                    let inode = entry.inode;
+                    on_fault(
+                        RecordFault::Type,
+                        ReadError::DirEntryType { inode, recorded },
+                    )?;
                 }
                 let keep = visit(Entry {
                     name: entry.name,
@@ -7310,6 +7398,8 @@ pub(crate) struct Pending {
     number: u32,
     /// The directory holding the name.
     parent: u32,
+    /// What the entry says the inode is.
+    recorded: FileType,
 }
 
 /// A name the walk visits, beside the directory that holds it, which a directory's own `..`
@@ -7358,7 +7448,12 @@ impl<R: Read + Seek> crate::walk::Walk for Reader<R> {
     }
 
     fn resolve(&mut self, pending: crate::walk::Unjoined<Pending>) -> Result<Placed, ReadError> {
-        let (path, Pending { number, parent }) = pending.into_joined();
+        let (path, pending) = pending.into_joined();
+        let Pending {
+            number,
+            parent,
+            recorded,
+        } = pending;
         let inode = self.inode(number)?;
         // A name leading to an inode that is no kind of file is a tree with a hole where
         // the name is. A strict walk refuses it, and a lenient one hands the inode out as
@@ -7369,6 +7464,8 @@ impl<R: Read + Seek> crate::walk::Walk for Reader<R> {
                 file_type: inode.mode & 0o170000,
             };
             self.pass(err)?;
+        } else if let Some(fault) = self.entry_type_fault(number, recorded, inode.mode) {
+            self.pass(fault)?;
         }
         self.hold_file_size(&inode)?;
         Ok(Placed {
@@ -7473,6 +7570,7 @@ impl<R: Read + Seek> Reader<R> {
             let pending = Pending {
                 number: e.inode,
                 parent: number,
+                recorded: e.file_type,
             };
             let child = crate::walk::Unjoined::below(prefix, e.name, pending)
                 .map_err(|_| ReadError::PathTooLong { limit: MAX_PATH })?;
@@ -11278,22 +11376,26 @@ mod tests {
             .collect();
         assert_eq!(named_a, [a]);
 
-        let mut two_names = pristine.clone();
-        two_names[at..at + 4].copy_from_slice(&d.to_le_bytes());
-        assert_eq!(two_names[at + 7], 1, "the entry still says a regular file");
-        let mut r = Reader::open(std::io::Cursor::new(&two_names)).unwrap();
-        let report = r.scan();
-        let repeated = ReadError::RepeatedDirectory { inode: d }.to_string();
-        assert!(
-            report.anomalies().iter().any(|a| a.detail == repeated),
-            "{:?}",
-            report.anomalies()
-        );
-        // The strict walk refuses that tree, and the scan above is what named it.
-        assert!(matches!(
-            r.walk(),
-            Err(ReadError::RepeatedDirectory { inode }) if inode == d
-        ));
+        // The entry's type byte as it was, which says a regular file, and one that says the
+        // directory it now names.
+        assert_eq!(pristine[at + 7], 1);
+        for recorded in [1, 2] {
+            let mut two_names = pristine.clone();
+            two_names[at..at + 4].copy_from_slice(&d.to_le_bytes());
+            two_names[at + 7] = recorded;
+            let repeated = ReadError::RepeatedDirectory { inode: d }.to_string();
+            assert!(scan_says(&two_names, &repeated), "type {recorded}");
+            let mistyped = ReadError::DirEntryType { inode: d, recorded }.to_string();
+            assert_eq!(scan_says(&two_names, &mistyped), recorded == 1);
+            // The strict walk refuses that tree, for whichever of the two it meets first.
+            let refused = Reader::open(std::io::Cursor::new(&two_names))
+                .unwrap()
+                .walk()
+                .expect_err("a directory with two names")
+                .to_string();
+            let expected = if recorded == 1 { &mistyped } else { &repeated };
+            assert_eq!(&refused, expected);
+        }
     }
 
     /// Where in `bytes` the record naming `name` sits in the first block of the directory at
@@ -11311,6 +11413,85 @@ mod tests {
             at += rec_len;
         }
         panic!("{} is not in the block", crate::escape::printable(name));
+    }
+
+    #[test]
+    fn an_entry_naming_an_inode_the_format_keeps_for_itself_is_a_fault() {
+        // Inode 8 is the journal and 7 the blocks set aside to grow into: each is a regular
+        // file in use, so a read that followed an entry to one would hand out the
+        // filesystem's own structures as somebody's file. Inode 5 is unused and no kind of
+        // file. A strict read refuses each where the entry is read, the scan names it, and a
+        // lenient read leaves the entry out.
+        let m = Metadata::new(0o644, Timestamp::from_secs(1_700_000_000));
+        let source = TreeBuilder::new()
+            .file(b"/a".to_vec(), b"x".to_vec(), m)
+            .file(b"/f".to_vec(), b"y".to_vec(), m);
+        let image = format(source, 64 * MIB, opts_no_csum())
+            .unwrap()
+            .into_bytes();
+        let at = record_at(&image, b"/", b"f");
+        for reserved in [5u32, 7, 8] {
+            let mut bytes = image.clone();
+            bytes[at..at + 4].copy_from_slice(&reserved.to_le_bytes());
+            let mut r = Reader::open(std::io::Cursor::new(&bytes)).unwrap();
+            for refused in [r.walk().map(drop), r.lookup(b"/f").map(drop)] {
+                assert!(
+                    matches!(refused, Err(ReadError::DirEntryReservedInode { inode }) if inode == reserved),
+                    "{reserved}: {refused:?}"
+                );
+            }
+            let fault = ReadError::DirEntryReservedInode { inode: reserved };
+            assert!(scan_says(&bytes, &fault.to_string()), "{reserved}");
+            assert_eq!(paths_of(&bytes), [&b"/a"[..], b"/lost+found"]);
+            let mut r = leniently(&bytes);
+            r.walk().unwrap();
+            assert_eq!(
+                r.passed_deviations().findings()[0].detail,
+                fault.to_string()
+            );
+        }
+    }
+
+    #[test]
+    fn the_first_ordinary_inode_is_one_the_filesystem_has_past_the_formats_own() {
+        // The field says which inodes no entry may name. Under eleven it gives the format's own
+        // away, and past the last inode it would hold no inode to being a kind of file.
+        let image = format(TreeBuilder::new(), 16 * MIB, opts_no_csum())
+            .unwrap()
+            .into_bytes();
+        let count = get_u32(&image, 1024);
+        for (first, opens) in [(0, false), (10, false), (11, true), (count + 1, false)] {
+            let mut bytes = image.clone();
+            bytes[1024 + 0x54..1024 + 0x58].copy_from_slice(&u32::to_le_bytes(first));
+            let opened = Reader::open(std::io::Cursor::new(&bytes));
+            assert_eq!(opened.is_ok(), opens, "s_first_ino {first}");
+        }
+    }
+
+    #[test]
+    fn an_entrys_type_is_held_to_its_inodes() {
+        // The inode is what a read follows, so each of these reads as the file it is. What is
+        // wrong is the entry: it says another type, or one the format does not define. Zero is
+        // an entry that says nothing.
+        let m = Metadata::new(0o644, Timestamp::from_secs(1_700_000_000));
+        let source = TreeBuilder::new().file(b"/f".to_vec(), b"y".to_vec(), m);
+        let plain = format(source, 16 * MIB, opts_no_csum())
+            .unwrap()
+            .into_bytes();
+        let at = record_at(&plain, b"/", b"f") + 7;
+        for (recorded, sound) in [(0u8, true), (1, true), (2, false), (7, false), (253, false)] {
+            let mut bytes = plain.clone();
+            bytes[at] = recorded;
+            let mut r = Reader::open(std::io::Cursor::new(&bytes)).unwrap();
+            let walked = r.walk();
+            assert_eq!(walked.is_ok(), sound, "type {recorded}: {walked:?}");
+            assert_eq!(r.scan().is_clean(), sound, "type {recorded}");
+            let mut r = leniently(&bytes);
+            let file = r.lookup(b"/f").unwrap().1;
+            assert_eq!(r.read_data(&file).unwrap(), b"y");
+            assert_eq!(r.walk().unwrap().len(), 2);
+            assert_eq!(r.passed_deviations().is_empty(), sound, "type {recorded}");
+        }
     }
 
     #[test]
