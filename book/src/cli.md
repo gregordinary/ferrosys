@@ -307,8 +307,9 @@ Six btrfs words follow from something else. Every record is written in the form
 `mixed-backref` and `skinny-metadata` name, so a list that leaves either cleared is refused.
 A list that begins with `none` therefore names both. The option `--metadata-uuid` sets
 `metadata-uuid` and `--default-subvol` sets `default-subvol`. Either word named without its
-option is refused. The word `free-space-tree-valid` is carried wherever `free-space-tree` is.
-The word `big-metadata` is carried wherever a tree block is longer than 4 KiB, and a list
+option is refused.
+
+The word `free-space-tree-valid` is carried wherever `free-space-tree` is. The word `big-metadata` is carried wherever a tree block is longer than 4 KiB, and a list
 that clears it changes nothing. Naming it beside `--node-size 4096` is refused.
 
 Clearing `extref` suits a tree whose files each have few names in one directory. The names
@@ -438,9 +439,11 @@ first. `--accept-loss time-precision` keeps the whole second of every time and d
 rest.
 
 A build that lost nothing says `nothing dropped or synthesized`. ext holds the other
-properties a tar archive or a host tree states, so naming them changes nothing here. What no
-property names is refused whatever you accept: a time outside the years the inode's fields
-reach, and a set of attributes longer than an inode and one block hold.
+properties a tar archive or a host tree states, so naming them changes nothing here.
+
+Two refusals stand whatever you accept, since no property names them. One is a time outside
+the years the inode's fields reach. The other is a set of attributes longer than an inode and
+one block hold.
 
 #### `--json`
 
@@ -1082,9 +1085,9 @@ other volumes of the container still read, and only a choice of that one is refu
 naming no volume stops there rather than passing damage over.
 
 A volume whose superblock reads and whose own object map does not is one nothing in it can be
-read through. The report is then of the container without it: every volume as above, with why
-that one is not read, and the findings of what the container keeps for all of them. The run
-exits 4, since the volume it was asked about did not open.
+read through. The report is then of the container without it. It lists every volume as above,
+with why that one is not read. Its findings are of what the container keeps for all of them.
+The run exits 4, since the volume it was asked about did not open.
 
 `--volume` and `--snapshot` belong to this family, and are refused for an image of any
 other. None of the others holds more than one filesystem.

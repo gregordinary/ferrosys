@@ -37,6 +37,7 @@
 #[non_exhaustive] pub ferrosys::AclError::UndefinedId
 #[non_exhaustive] pub ferrosys::DetectError::Ambiguous
 #[non_exhaustive] pub ferrosys::DetectError::Io
+#[non_exhaustive] pub ferrosys::DetectError::NotClaimed
 #[non_exhaustive] pub ferrosys::OpenError::Refused
 #[non_exhaustive] pub ferrosys::RemovalError::NotHeld
 #[non_exhaustive] pub ferrosys::TreeError::Io
@@ -127,6 +128,7 @@
 #[non_exhaustive] pub ferrosys::apfs::ReadError::RepeatedDirectory
 #[non_exhaustive] pub ferrosys::apfs::ReadError::RepeatedName
 #[non_exhaustive] pub ferrosys::apfs::ReadError::RevertPending
+#[non_exhaustive] pub ferrosys::apfs::ReadError::SourceEnds
 #[non_exhaustive] pub ferrosys::apfs::ReadError::SymlinkLoop
 #[non_exhaustive] pub ferrosys::apfs::ReadError::TooManyEntries
 #[non_exhaustive] pub ferrosys::apfs::ReadError::UnhashedNames
@@ -218,6 +220,7 @@ impl Clone for ferrosys::Metadata
 impl Clone for ferrosys::NodeKind
 impl Clone for ferrosys::OpenError
 impl Clone for ferrosys::OpenOptions
+impl Clone for ferrosys::PassedDeviations
 impl Clone for ferrosys::Property
 impl Clone for ferrosys::ReadPolicy
 impl Clone for ferrosys::RemovalError
@@ -411,6 +414,7 @@ impl Debug for ferrosys::Metadata
 impl Debug for ferrosys::NodeKind
 impl Debug for ferrosys::OpenError
 impl Debug for ferrosys::OpenOptions
+impl Debug for ferrosys::PassedDeviations
 impl Debug for ferrosys::Property
 impl Debug for ferrosys::ReadPolicy
 impl Debug for ferrosys::RemovalError
@@ -510,6 +514,7 @@ impl Default for ferrosys::FindingReport
 impl Default for ferrosys::LayeredSource
 impl Default for ferrosys::Limits
 impl Default for ferrosys::OpenOptions
+impl Default for ferrosys::PassedDeviations
 impl Default for ferrosys::ReadPolicy
 impl Default for ferrosys::Slack
 impl Default for ferrosys::Survey
@@ -538,6 +543,7 @@ impl Deviation for ferrosys::apfs::Anomaly
 impl Display for ferrosys::AclError
 impl Display for ferrosys::Civil
 impl Display for ferrosys::DetectError
+impl Display for ferrosys::Finding
 impl Display for ferrosys::OpenError
 impl Display for ferrosys::RemovalError
 impl Display for ferrosys::TreeError
@@ -582,6 +588,7 @@ impl Eq for ferrosys::Metadata
 impl Eq for ferrosys::NodeKind
 impl Eq for ferrosys::OpenError
 impl Eq for ferrosys::OpenOptions
+impl Eq for ferrosys::PassedDeviations
 impl Eq for ferrosys::Property
 impl Eq for ferrosys::ReadPolicy
 impl Eq for ferrosys::RemovalError
@@ -747,6 +754,7 @@ impl PartialEq for ferrosys::Metadata
 impl PartialEq for ferrosys::NodeKind
 impl PartialEq for ferrosys::OpenError
 impl PartialEq for ferrosys::OpenOptions
+impl PartialEq for ferrosys::PassedDeviations
 impl PartialEq for ferrosys::Property
 impl PartialEq for ferrosys::ReadPolicy
 impl PartialEq for ferrosys::RemovalError
@@ -840,6 +848,7 @@ impl PartialOrd for ferrosys::Severity
 impl PartialOrd for ferrosys::apfs::ondisk::FreeQueueKey
 impl PartialOrd for ferrosys::apfs::ondisk::KeyHeader
 impl PartialOrd for ferrosys::apfs::ondisk::MapKey
+impl Source for Vec<SourceEntry>
 impl Source for ferrosys::ImageSource
 impl Source for ferrosys::LayeredSource
 impl Source for ferrosys::TreeBuilder
@@ -893,10 +902,12 @@ pub const ferrosys::Acl::READ: u16
 pub const ferrosys::Acl::WRITE: u16
 pub const ferrosys::Darwin::COMPRESSED: u32
 pub const ferrosys::FINDINGS_SCHEMA_VERSION: u32
+pub const ferrosys::FidelityReport::MAX_READ_PAST: usize
 pub const ferrosys::FidelityReport::MAX_RECORDS: usize
 pub const ferrosys::FindingReport::MAX_FINDINGS: usize
 pub const ferrosys::MAX_SYMLINK_HOPS: u32
 pub const ferrosys::NamedChoice::NAMES: &'static [Self]
+pub const ferrosys::PassedDeviations::MAX: usize
 pub const ferrosys::Severity::NAMES: &'static [Self]
 pub const ferrosys::Slack::MAX_SHARE: u16
 pub const ferrosys::Timestamp::NANOS_PER_SEC: u32
@@ -1091,8 +1102,10 @@ pub const fn ferrosys::OpenOptions::len(self, len: u64) -> Self
 pub const fn ferrosys::OpenOptions::limits(self, limits: Limits) -> Self
 pub const fn ferrosys::OpenOptions::new() -> Self
 pub const fn ferrosys::OpenOptions::policy(self, policy: ReadPolicy) -> Self
+pub const fn ferrosys::PassedDeviations::new() -> Self
 pub const fn ferrosys::Property::as_str(self) -> &'static str
 pub const fn ferrosys::Severity::as_str(self) -> &'static str
+pub const fn ferrosys::Survey::declared_bytes(&self) -> u64
 pub const fn ferrosys::Synthesis::modes(self, file_mode: u16, dir_mode: u16) -> Self
 pub const fn ferrosys::Synthesis::new() -> Self
 pub const fn ferrosys::Synthesis::owner(self, uid: u32, gid: u32) -> Self
@@ -1202,6 +1215,7 @@ pub ferrosys::Darwin::compressed: Option<CompressedFile>
 pub ferrosys::DetectError::Ambiguous::families: Vec<Filesystem>
 pub ferrosys::DetectError::Io::kind: std::io::ErrorKind
 pub ferrosys::DetectError::Io::message: String
+pub ferrosys::DetectError::NotClaimed::family: crate::finding::Family
 pub ferrosys::DetectError::Unrecognized
 pub ferrosys::DetectOptions::base: u64
 pub ferrosys::DetectOptions::len: Option<u64>
@@ -1268,6 +1282,7 @@ pub ferrosys::OpenOptions::len: Option<u64>
 pub ferrosys::OpenOptions::limits: Limits
 pub ferrosys::OpenOptions::policy: ReadPolicy
 pub ferrosys::Property::AccessTime
+pub ferrosys::Property::BirthTime
 pub ferrosys::Property::BsdFlags
 pub ferrosys::Property::ChangeTime
 pub ferrosys::Property::ExtendedAttributes
@@ -1294,6 +1309,7 @@ pub ferrosys::SourceEntry::kind: EntryKind
 pub ferrosys::SourceEntry::meta: Metadata
 pub ferrosys::SourceEntry::path: Vec<u8>
 pub ferrosys::SourceEntry::xattrs: Vec<crate::xattr::Xattr>
+pub ferrosys::Survey::attribute_bytes: u64
 pub ferrosys::Survey::entries: u64
 pub ferrosys::Survey::file_bytes: u64
 pub ferrosys::Synthesis::dir_mode: u16
@@ -1584,7 +1600,9 @@ pub ferrosys::apfs::ReadError::PathTooLong::path: Vec<u8>
 pub ferrosys::apfs::ReadError::RepeatedDirectory::inode: u64
 pub ferrosys::apfs::ReadError::RepeatedName::directory: u64
 pub ferrosys::apfs::ReadError::RepeatedName::name: Vec<u8>
+pub ferrosys::apfs::ReadError::RepeatedName::other: Vec<u8>
 pub ferrosys::apfs::ReadError::RevertPending::slot: usize
+pub ferrosys::apfs::ReadError::SourceEnds::block: u64
 pub ferrosys::apfs::ReadError::SymlinkLoop::path: Vec<u8>
 pub ferrosys::apfs::ReadError::TooManyEntries::limit: usize
 pub ferrosys::apfs::ReadError::UnhashedNames::slot: usize
@@ -1957,9 +1975,11 @@ pub fn ferrosys::Deviation::is_source_failure(&self) -> bool /* required */
 pub fn ferrosys::Deviation::severity(&self) -> Severity /* required */
 pub fn ferrosys::Deviation::to_finding(&self, unit: u32) -> Finding /* required */
 pub fn ferrosys::FidelityReport::count(&self, direction: Direction, property: Property) -> u64
+pub fn ferrosys::FidelityReport::has_more_read_past(&self) -> bool
 pub fn ferrosys::FidelityReport::is_faithful(&self) -> bool
 pub fn ferrosys::FidelityReport::is_truncated(&self) -> bool
 pub fn ferrosys::FidelityReport::new() -> Self
+pub fn ferrosys::FidelityReport::read_past(&self) -> &[Vec<u8>]
 pub fn ferrosys::FidelityReport::record(&mut self, direction: Direction, path: &[u8], property: Property)
 pub fn ferrosys::FidelityReport::records(&self) -> &[FidelityRecord]
 pub fn ferrosys::FidelityReport::summary(&self) -> Vec<(Direction, Property, u64)>
@@ -1993,8 +2013,10 @@ pub fn ferrosys::FsTree::find(&mut self, path: &[u8]) -> Result<Child<Self::Node
 pub fn ferrosys::FsTree::link_target(&mut self, node: &Self::Node) -> Result<Vec<u8>, TreeError> /* required */
 pub fn ferrosys::FsTree::list(&mut self, dir: &Self::Node) -> Result<Vec<Child<Self::Node>>, TreeError> /* required */
 pub fn ferrosys::FsTree::max_file_bytes(&self) -> u64 /* required */
+pub fn ferrosys::FsTree::passed_deviations(&self) -> &PassedDeviations
 pub fn ferrosys::FsTree::read_bytes(&mut self, node: &Self::Node, offset: u64, buf: &mut [u8]) -> Result<usize, TreeError> /* required */
 pub fn ferrosys::FsTree::read_fork(&mut self, node: &Self::Node, offset: u64, buf: &mut [u8]) -> Result<usize, TreeError>
+pub fn ferrosys::FsTree::read_on_past(&mut self, error: TreeError) -> Result<(), TreeError>
 pub fn ferrosys::FsTree::stat(&mut self, node: &Self::Node, synthesis: &Synthesis) -> Result<Attributes, TreeError> /* required */
 pub fn ferrosys::FsTree::usage(&mut self) -> Result<Usage, TreeError> /* required */
 pub fn ferrosys::FsTree::walk_tree<E, F>(&mut self, visit: F) -> Result<(), E> where E: From<TreeError>, F: FnMut(&mut Self, TreeEntry<Self::Node>) -> Result<(), E> /* required */
@@ -2012,6 +2034,9 @@ pub fn ferrosys::Metadata::with_birth_time(self, btime: Timestamp) -> Self
 pub fn ferrosys::Metadata::with_times(self, atime: Timestamp, ctime: Timestamp, mtime: Timestamp) -> Self
 pub fn ferrosys::NamedChoice::as_str(self) -> &'static str /* required */
 pub fn ferrosys::NamedChoice::from_name(name: &str) -> Option<Self> /* required */
+pub fn ferrosys::PassedDeviations::findings(&self) -> &[Finding]
+pub fn ferrosys::PassedDeviations::has_more(&self) -> bool
+pub fn ferrosys::PassedDeviations::is_empty(&self) -> bool
 pub fn ferrosys::ReadPolicy::is_fatal(self, severity: Severity) -> bool
 pub fn ferrosys::ScanReport::anomalies(&self) -> &[A] in impl<A> ferrosys::ScanReport<A>
 pub fn ferrosys::ScanReport::has_fatal(&self, policy: crate::ReadPolicy) -> bool in impl<A: Deviation> ferrosys::ScanReport<A>
@@ -2051,6 +2076,7 @@ pub fn ferrosys::apfs::Container::open_with(src: R, options: &OpenOptions) -> Re
 pub fn ferrosys::apfs::Container::passed_over(&self) -> &[PassedOver] in impl<R: Read + Seek> ferrosys::apfs::Container<R>
 pub fn ferrosys::apfs::Container::policy(&self) -> ReadPolicy in impl<R: Read + Seek> ferrosys::apfs::Container<R>
 pub fn ferrosys::apfs::Container::read_blocks(&mut self, block: u64, buf: &mut [u8]) -> Result<(), ReadError> in impl<R: Read + Seek> ferrosys::apfs::Container<R>
+pub fn ferrosys::apfs::Container::scan(&mut self) -> ScanReport in impl<R: Read + Seek> ferrosys::apfs::Container<R>
 pub fn ferrosys::apfs::Container::superblock(&self) -> &ContainerSuperblock in impl<R: Read + Seek> ferrosys::apfs::Container<R>
 pub fn ferrosys::apfs::Container::unreadable_volumes(&self) -> &[UnreadableVolume] in impl<R: Read + Seek> ferrosys::apfs::Container<R>
 pub fn ferrosys::apfs::Container::volumes(&self) -> &[VolumeEntry] in impl<R: Read + Seek> ferrosys::apfs::Container<R>
@@ -2206,6 +2232,7 @@ pub fn ferrosys::apfs::plan_layout(request: &PlanRequest) -> Result<ApfsLayout, 
 pub fn ferrosys::crc32c(seed: u32, data: &[u8]) -> u32
 pub fn ferrosys::detect<R: Read + Seek>(src: R) -> Result<Filesystem, DetectError>
 pub fn ferrosys::detect_all<R: Read + Seek>(src: R, options: &DetectOptions) -> Result<Vec<Filesystem>, DetectError>
+pub fn ferrosys::detect_as<R: Read + Seek>(family: crate::finding::Family, src: R, options: &DetectOptions) -> Result<Filesystem, DetectError>
 pub fn ferrosys::detect_with<R: Read + Seek>(src: R, options: &DetectOptions) -> Result<Filesystem, DetectError>
 pub fn ferrosys::hex(bytes: &[u8]) -> String
 pub fn ferrosys::json::Array::end(self) in impl<'a> ferrosys::json::Array<'a>
@@ -2229,6 +2256,7 @@ pub fn ferrosys::open_with<R: Read + Seek>(src: R, options: &crate::policy::Open
 pub fn ferrosys::printable(bytes: &[u8]) -> String
 pub fn ferrosys::push_json_string(out: &mut String, s: &str)
 pub fn ferrosys::survey<T: FsTree>(tree: &mut T, synthesis: &crate::fidelity::Synthesis) -> Result<Survey, TreeError>
+pub fn ferrosys::write_content<T: FsTree>(tree: &mut T, node: &T::Node, size: u64, out: &mut impl std::io::Write + ?Sized) -> Result<bool, TreeError>
 pub mod ferrosys
 pub mod ferrosys::apfs
 pub mod ferrosys::apfs::ondisk
@@ -2251,6 +2279,7 @@ pub struct ferrosys::FindingReport { /* private fields */ }
 pub struct ferrosys::ImageFile { /* private fields */ }
 pub struct ferrosys::ImageSource { /* private fields */ }
 pub struct ferrosys::LayeredSource { /* private fields */ }
+pub struct ferrosys::PassedDeviations { /* private fields */ }
 pub struct ferrosys::ScanReport<A> { /* private fields */ }
 pub struct ferrosys::Timestamp
 pub struct ferrosys::TreeBuilder { /* private fields */ }

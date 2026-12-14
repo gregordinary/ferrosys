@@ -37,6 +37,7 @@
 #[non_exhaustive] pub ferrosys::AclError::UndefinedId
 #[non_exhaustive] pub ferrosys::DetectError::Ambiguous
 #[non_exhaustive] pub ferrosys::DetectError::Io
+#[non_exhaustive] pub ferrosys::DetectError::NotClaimed
 #[non_exhaustive] pub ferrosys::HostError::Acl
 #[non_exhaustive] pub ferrosys::HostError::FlagsNotHeld
 #[non_exhaustive] pub ferrosys::HostError::HostileName
@@ -125,6 +126,7 @@
 #[non_exhaustive] pub ferrosys::fat::ReadError::EntriesAfterEnd
 #[non_exhaustive] pub ferrosys::fat::ReadError::FileTooLarge
 #[non_exhaustive] pub ferrosys::fat::ReadError::FilesPastVolume
+#[non_exhaustive] pub ferrosys::fat::ReadError::FirstClusterOutOfRange
 #[non_exhaustive] pub ferrosys::fat::ReadError::FreeCountOutOfRange
 #[non_exhaustive] pub ferrosys::fat::ReadError::FreeCountStale
 #[non_exhaustive] pub ferrosys::fat::ReadError::HostileName
@@ -132,7 +134,9 @@
 #[non_exhaustive] pub ferrosys::fat::ReadError::IndistinguishableNames
 #[non_exhaustive] pub ferrosys::fat::ReadError::Io
 #[non_exhaustive] pub ferrosys::fat::ReadError::LabelBeginsWithSpace
+#[non_exhaustive] pub ferrosys::fat::ReadError::LabelForbiddenByte
 #[non_exhaustive] pub ferrosys::fat::ReadError::LabelWithDirectoryAttribute
+#[non_exhaustive] pub ferrosys::fat::ReadError::LabelWithStorage
 #[non_exhaustive] pub ferrosys::fat::ReadError::LargeCluster
 #[non_exhaustive] pub ferrosys::fat::ReadError::LongNameChecksum
 #[non_exhaustive] pub ferrosys::fat::ReadError::LongNamePadding
@@ -140,18 +144,22 @@
 #[non_exhaustive] pub ferrosys::fat::ReadError::LostClusters
 #[non_exhaustive] pub ferrosys::fat::ReadError::MalformedTimestamp
 #[non_exhaustive] pub ferrosys::fat::ReadError::MisplacedVolumeLabel
+#[non_exhaustive] pub ferrosys::fat::ReadError::NamesReadAlike
 #[non_exhaustive] pub ferrosys::fat::ReadError::NotADirectory
 #[non_exhaustive] pub ferrosys::fat::ReadError::NotFound
 #[non_exhaustive] pub ferrosys::fat::ReadError::OrphanedLongName
 #[non_exhaustive] pub ferrosys::fat::ReadError::PathTooLong
 #[non_exhaustive] pub ferrosys::fat::ReadError::RepeatedDirectory
 #[non_exhaustive] pub ferrosys::fat::ReadError::ReservedCharacter
+#[non_exhaustive] pub ferrosys::fat::ReadError::ReservedEntryBits
 #[non_exhaustive] pub ferrosys::fat::ReadError::SecondVolumeLabel
 #[non_exhaustive] pub ferrosys::fat::ReadError::SectorOutOfRange
 #[non_exhaustive] pub ferrosys::fat::ReadError::SizeWithoutAllocation
+#[non_exhaustive] pub ferrosys::fat::ReadError::SourceEnds
 #[non_exhaustive] pub ferrosys::fat::ReadError::SourceTooShort
 #[non_exhaustive] pub ferrosys::fat::ReadError::TableMismatch
 #[non_exhaustive] pub ferrosys::fat::ReadError::TablePaddingMismatch
+#[non_exhaustive] pub ferrosys::fat::ReadError::UninterpretedLabel
 #[non_exhaustive] pub ferrosys::fat::ReadError::UninterpretedShortName
 #[non_exhaustive] pub ferrosys::fat::ReadError::UnsetTimestamp
 #[non_exhaustive] pub ferrosys::fat::ReadError::WalkTooLarge
@@ -176,7 +184,7 @@
 #[non_exhaustive] pub struct ferrosys::TreeEntry<N>
 #[non_exhaustive] pub struct ferrosys::Usage
 #[non_exhaustive] pub struct ferrosys::fat::Anomaly
-#[non_exhaustive] pub struct ferrosys::fat::Entry
+#[non_exhaustive] pub struct ferrosys::fat::Entry { /* private fields */ }
 #[non_exhaustive] pub struct ferrosys::fat::Fat32Layout
 #[non_exhaustive] pub struct ferrosys::fat::FatLayout
 #[non_exhaustive] pub struct ferrosys::fat::FormatOptions
@@ -220,6 +228,7 @@ impl Clone for ferrosys::Metadata
 impl Clone for ferrosys::NodeKind
 impl Clone for ferrosys::OpenError
 impl Clone for ferrosys::OpenOptions
+impl Clone for ferrosys::PassedDeviations
 impl Clone for ferrosys::Property
 impl Clone for ferrosys::ReadPolicy
 impl Clone for ferrosys::RemovalError
@@ -358,6 +367,7 @@ impl Debug for ferrosys::Metadata
 impl Debug for ferrosys::NodeKind
 impl Debug for ferrosys::OpenError
 impl Debug for ferrosys::OpenOptions
+impl Debug for ferrosys::PassedDeviations
 impl Debug for ferrosys::Property
 impl Debug for ferrosys::ReadPolicy
 impl Debug for ferrosys::RemovalError
@@ -420,6 +430,7 @@ impl Default for ferrosys::FindingReport
 impl Default for ferrosys::LayeredSource
 impl Default for ferrosys::Limits
 impl Default for ferrosys::OpenOptions
+impl Default for ferrosys::PassedDeviations
 impl Default for ferrosys::ReadPolicy
 impl Default for ferrosys::Slack
 impl Default for ferrosys::Survey
@@ -441,6 +452,7 @@ impl Deviation for ferrosys::fat::Anomaly
 impl Display for ferrosys::AclError
 impl Display for ferrosys::Civil
 impl Display for ferrosys::DetectError
+impl Display for ferrosys::Finding
 impl Display for ferrosys::HostError
 impl Display for ferrosys::OpenError
 impl Display for ferrosys::RemovalError
@@ -485,6 +497,7 @@ impl Eq for ferrosys::Metadata
 impl Eq for ferrosys::NodeKind
 impl Eq for ferrosys::OpenError
 impl Eq for ferrosys::OpenOptions
+impl Eq for ferrosys::PassedDeviations
 impl Eq for ferrosys::Property
 impl Eq for ferrosys::ReadPolicy
 impl Eq for ferrosys::RemovalError
@@ -612,6 +625,7 @@ impl PartialEq for ferrosys::Metadata
 impl PartialEq for ferrosys::NodeKind
 impl PartialEq for ferrosys::OpenError
 impl PartialEq for ferrosys::OpenOptions
+impl PartialEq for ferrosys::PassedDeviations
 impl PartialEq for ferrosys::Property
 impl PartialEq for ferrosys::ReadPolicy
 impl PartialEq for ferrosys::RemovalError
@@ -663,6 +677,7 @@ impl PartialEq for ferrosys::fat::ondisk::ParseError
 impl PartialEq for ferrosys::fat::ondisk::VolumeInfo
 impl PartialOrd for ferrosys::Severity
 impl PartialOrd for ferrosys::fat::FatType
+impl Source for Vec<SourceEntry>
 impl Source for ferrosys::DirectorySource
 impl Source for ferrosys::ImageSource
 impl Source for ferrosys::LayeredSource
@@ -698,10 +713,12 @@ pub const ferrosys::DosTimestamp::SECS_MIN: i64
 pub const ferrosys::ExtractReport::MAX_DROPPED_XATTRS: usize
 pub const ferrosys::ExtractReport::MAX_SKIPPED: usize
 pub const ferrosys::FINDINGS_SCHEMA_VERSION: u32
+pub const ferrosys::FidelityReport::MAX_READ_PAST: usize
 pub const ferrosys::FidelityReport::MAX_RECORDS: usize
 pub const ferrosys::FindingReport::MAX_FINDINGS: usize
 pub const ferrosys::MAX_SYMLINK_HOPS: u32
 pub const ferrosys::NamedChoice::NAMES: &'static [Self]
+pub const ferrosys::PassedDeviations::MAX: usize
 pub const ferrosys::Severity::NAMES: &'static [Self]
 pub const ferrosys::Slack::MAX_SHARE: u16
 pub const ferrosys::Timestamp::NANOS_PER_SEC: u32
@@ -790,8 +807,10 @@ pub const fn ferrosys::OpenOptions::len(self, len: u64) -> Self
 pub const fn ferrosys::OpenOptions::limits(self, limits: Limits) -> Self
 pub const fn ferrosys::OpenOptions::new() -> Self
 pub const fn ferrosys::OpenOptions::policy(self, policy: ReadPolicy) -> Self
+pub const fn ferrosys::PassedDeviations::new() -> Self
 pub const fn ferrosys::Property::as_str(self) -> &'static str
 pub const fn ferrosys::Severity::as_str(self) -> &'static str
+pub const fn ferrosys::Survey::declared_bytes(&self) -> u64
 pub const fn ferrosys::Synthesis::modes(self, file_mode: u16, dir_mode: u16) -> Self
 pub const fn ferrosys::Synthesis::new() -> Self
 pub const fn ferrosys::Synthesis::owner(self, uid: u32, gid: u32) -> Self
@@ -915,6 +934,7 @@ pub ferrosys::Darwin::compressed: Option<CompressedFile>
 pub ferrosys::DetectError::Ambiguous::families: Vec<Filesystem>
 pub ferrosys::DetectError::Io::kind: std::io::ErrorKind
 pub ferrosys::DetectError::Io::message: String
+pub ferrosys::DetectError::NotClaimed::family: crate::finding::Family
 pub ferrosys::DetectError::Unrecognized
 pub ferrosys::DetectOptions::base: u64
 pub ferrosys::DetectOptions::len: Option<u64>
@@ -1032,6 +1052,7 @@ pub ferrosys::OpenOptions::len: Option<u64>
 pub ferrosys::OpenOptions::limits: Limits
 pub ferrosys::OpenOptions::policy: ReadPolicy
 pub ferrosys::Property::AccessTime
+pub ferrosys::Property::BirthTime
 pub ferrosys::Property::BsdFlags
 pub ferrosys::Property::ChangeTime
 pub ferrosys::Property::ExtendedAttributes
@@ -1058,6 +1079,7 @@ pub ferrosys::SourceEntry::kind: EntryKind
 pub ferrosys::SourceEntry::meta: Metadata
 pub ferrosys::SourceEntry::path: Vec<u8>
 pub ferrosys::SourceEntry::xattrs: Vec<crate::xattr::Xattr>
+pub ferrosys::Survey::attribute_bytes: u64
 pub ferrosys::Survey::entries: u64
 pub ferrosys::Survey::file_bytes: u64
 pub ferrosys::Synthesis::dir_mode: u16
@@ -1177,6 +1199,7 @@ pub ferrosys::fat::GeometryError::ReservedSectorsTooMany::limit: u32
 pub ferrosys::fat::GeometryError::ReservedSectorsTooMany::reserved: u32
 pub ferrosys::fat::GeometryError::RootEntriesOnFat32::root_entries: u32
 pub ferrosys::fat::GeometryError::RootEntriesUnsupported::limit: u32
+pub ferrosys::fat::GeometryError::RootEntriesUnsupported::requested: u32
 pub ferrosys::fat::GeometryError::RootEntriesUnsupported::root_entries: u32
 pub ferrosys::fat::GeometryError::SectorSizeUnsupported::bytes_per_sector: u32
 pub ferrosys::fat::GeometryError::VolumeTooLarge::limit: u64
@@ -1276,6 +1299,8 @@ pub ferrosys::fat::ReadError::FileTooLarge::limit: u64
 pub ferrosys::fat::ReadError::FileTooLarge::size: u64
 pub ferrosys::fat::ReadError::FilesPastVolume::clusters: u64
 pub ferrosys::fat::ReadError::FilesPastVolume::limit: u32
+pub ferrosys::fat::ReadError::FirstClusterOutOfRange::cluster: u32
+pub ferrosys::fat::ReadError::FirstClusterOutOfRange::index: u32
 pub ferrosys::fat::ReadError::FreeCountOutOfRange::clusters: u32
 pub ferrosys::fat::ReadError::FreeCountOutOfRange::stated: u32
 pub ferrosys::fat::ReadError::FreeCountStale::counted: u32
@@ -1287,7 +1312,11 @@ pub ferrosys::fat::ReadError::IndistinguishableNames::index: u32
 pub ferrosys::fat::ReadError::Io::kind: std::io::ErrorKind
 pub ferrosys::fat::ReadError::Io::message: String
 pub ferrosys::fat::ReadError::LabelBeginsWithSpace::index: u32
+pub ferrosys::fat::ReadError::LabelCopyDiffers
+pub ferrosys::fat::ReadError::LabelForbiddenByte::byte: u8
+pub ferrosys::fat::ReadError::LabelForbiddenByte::index: u32
 pub ferrosys::fat::ReadError::LabelWithDirectoryAttribute::index: u32
+pub ferrosys::fat::ReadError::LabelWithStorage::index: u32
 pub ferrosys::fat::ReadError::LargeCluster::bytes: u32
 pub ferrosys::fat::ReadError::LongNameChecksum::expected: u8
 pub ferrosys::fat::ReadError::LongNameChecksum::found: u8
@@ -1301,6 +1330,8 @@ pub ferrosys::fat::ReadError::MalformedTimestamp::field: &'static str
 pub ferrosys::fat::ReadError::MalformedTimestamp::index: u32
 pub ferrosys::fat::ReadError::MediaFailure
 pub ferrosys::fat::ReadError::MisplacedVolumeLabel::index: u32
+pub ferrosys::fat::ReadError::NamesReadAlike::first: u32
+pub ferrosys::fat::ReadError::NamesReadAlike::index: u32
 pub ferrosys::fat::ReadError::NotADirectory::path: Vec<u8>
 pub ferrosys::fat::ReadError::NotFound::path: Vec<u8>
 pub ferrosys::fat::ReadError::OrphanedLongName::index: u32
@@ -1310,11 +1341,15 @@ pub ferrosys::fat::ReadError::RepeatedDirectory::cluster: u32
 pub ferrosys::fat::ReadError::ReservedCharacter::code: u32
 pub ferrosys::fat::ReadError::ReservedCharacter::field: &'static str
 pub ferrosys::fat::ReadError::ReservedCharacter::index: u32
+pub ferrosys::fat::ReadError::ReservedEntryBits::field: &'static str
+pub ferrosys::fat::ReadError::ReservedEntryBits::index: u32
 pub ferrosys::fat::ReadError::SecondVolumeLabel::index: u32
 pub ferrosys::fat::ReadError::SectorOutOfRange::sector: u32
 pub ferrosys::fat::ReadError::SectorOutOfRange::total_sectors: u32
 pub ferrosys::fat::ReadError::SizeWithoutAllocation::index: u32
 pub ferrosys::fat::ReadError::SizeWithoutAllocation::size: u32
+pub ferrosys::fat::ReadError::SourceEnds::region: &'static str
+pub ferrosys::fat::ReadError::SourceEnds::sector: u32
 pub ferrosys::fat::ReadError::SourceTooShort::held: u32
 pub ferrosys::fat::ReadError::SourceTooShort::sectors: u32
 pub ferrosys::fat::ReadError::TableMismatch::cluster: u32
@@ -1322,6 +1357,8 @@ pub ferrosys::fat::ReadError::TableMismatch::copy: u32
 pub ferrosys::fat::ReadError::TableMismatch::first: u32
 pub ferrosys::fat::ReadError::TableMismatch::other: u32
 pub ferrosys::fat::ReadError::TablePaddingMismatch::copy: u32
+pub ferrosys::fat::ReadError::UninterpretedLabel::byte: u8
+pub ferrosys::fat::ReadError::UninterpretedLabel::index: u32
 pub ferrosys::fat::ReadError::UninterpretedShortName::byte: u8
 pub ferrosys::fat::ReadError::UninterpretedShortName::index: u32
 pub ferrosys::fat::ReadError::UnsetTimestamp::field: &'static str
@@ -1430,9 +1467,11 @@ pub fn ferrosys::DirectorySource::owner(self, uid: u32, gid: u32) -> Self
 pub fn ferrosys::DirectorySource::times_from_modification(self) -> Self
 pub fn ferrosys::DosTimestamp::encode(time: Timestamp) -> Option<Self>
 pub fn ferrosys::FidelityReport::count(&self, direction: Direction, property: Property) -> u64
+pub fn ferrosys::FidelityReport::has_more_read_past(&self) -> bool
 pub fn ferrosys::FidelityReport::is_faithful(&self) -> bool
 pub fn ferrosys::FidelityReport::is_truncated(&self) -> bool
 pub fn ferrosys::FidelityReport::new() -> Self
+pub fn ferrosys::FidelityReport::read_past(&self) -> &[Vec<u8>]
 pub fn ferrosys::FidelityReport::record(&mut self, direction: Direction, path: &[u8], property: Property)
 pub fn ferrosys::FidelityReport::records(&self) -> &[FidelityRecord]
 pub fn ferrosys::FidelityReport::summary(&self) -> Vec<(Direction, Property, u64)>
@@ -1466,8 +1505,10 @@ pub fn ferrosys::FsTree::find(&mut self, path: &[u8]) -> Result<Child<Self::Node
 pub fn ferrosys::FsTree::link_target(&mut self, node: &Self::Node) -> Result<Vec<u8>, TreeError> /* required */
 pub fn ferrosys::FsTree::list(&mut self, dir: &Self::Node) -> Result<Vec<Child<Self::Node>>, TreeError> /* required */
 pub fn ferrosys::FsTree::max_file_bytes(&self) -> u64 /* required */
+pub fn ferrosys::FsTree::passed_deviations(&self) -> &PassedDeviations
 pub fn ferrosys::FsTree::read_bytes(&mut self, node: &Self::Node, offset: u64, buf: &mut [u8]) -> Result<usize, TreeError> /* required */
 pub fn ferrosys::FsTree::read_fork(&mut self, node: &Self::Node, offset: u64, buf: &mut [u8]) -> Result<usize, TreeError>
+pub fn ferrosys::FsTree::read_on_past(&mut self, error: TreeError) -> Result<(), TreeError>
 pub fn ferrosys::FsTree::stat(&mut self, node: &Self::Node, synthesis: &Synthesis) -> Result<Attributes, TreeError> /* required */
 pub fn ferrosys::FsTree::usage(&mut self) -> Result<Usage, TreeError> /* required */
 pub fn ferrosys::FsTree::walk_tree<E, F>(&mut self, visit: F) -> Result<(), E> where E: From<TreeError>, F: FnMut(&mut Self, TreeEntry<Self::Node>) -> Result<(), E> /* required */
@@ -1485,6 +1526,9 @@ pub fn ferrosys::Metadata::with_birth_time(self, btime: Timestamp) -> Self
 pub fn ferrosys::Metadata::with_times(self, atime: Timestamp, ctime: Timestamp, mtime: Timestamp) -> Self
 pub fn ferrosys::NamedChoice::as_str(self) -> &'static str /* required */
 pub fn ferrosys::NamedChoice::from_name(name: &str) -> Option<Self> /* required */
+pub fn ferrosys::PassedDeviations::findings(&self) -> &[Finding]
+pub fn ferrosys::PassedDeviations::has_more(&self) -> bool
+pub fn ferrosys::PassedDeviations::is_empty(&self) -> bool
 pub fn ferrosys::ReadPolicy::is_fatal(self, severity: Severity) -> bool
 pub fn ferrosys::ScanReport::anomalies(&self) -> &[A] in impl<A> ferrosys::ScanReport<A>
 pub fn ferrosys::ScanReport::has_fatal(&self, policy: crate::ReadPolicy) -> bool in impl<A: Deviation> ferrosys::ScanReport<A>
@@ -1515,6 +1559,7 @@ pub fn ferrosys::Usage::new(unit: u64, total: u64, free: u64) -> Self
 pub fn ferrosys::crc32c(seed: u32, data: &[u8]) -> u32
 pub fn ferrosys::detect<R: Read + Seek>(src: R) -> Result<Filesystem, DetectError>
 pub fn ferrosys::detect_all<R: Read + Seek>(src: R, options: &DetectOptions) -> Result<Vec<Filesystem>, DetectError>
+pub fn ferrosys::detect_as<R: Read + Seek>(family: crate::finding::Family, src: R, options: &DetectOptions) -> Result<Filesystem, DetectError>
 pub fn ferrosys::detect_with<R: Read + Seek>(src: R, options: &DetectOptions) -> Result<Filesystem, DetectError>
 pub fn ferrosys::fat::Anomaly::to_finding(&self, bytes_per_sector: u32) -> Finding
 pub fn ferrosys::fat::BootCode::as_bytes(&self) -> &[u8]
@@ -1589,6 +1634,7 @@ pub fn ferrosys::open_with<R: Read + Seek>(src: R, options: &crate::policy::Open
 pub fn ferrosys::printable(bytes: &[u8]) -> String
 pub fn ferrosys::push_json_string(out: &mut String, s: &str)
 pub fn ferrosys::survey<T: FsTree>(tree: &mut T, synthesis: &crate::fidelity::Synthesis) -> Result<Survey, TreeError>
+pub fn ferrosys::write_content<T: FsTree>(tree: &mut T, node: &T::Node, size: u64, out: &mut impl std::io::Write + ?Sized) -> Result<bool, TreeError>
 pub mod ferrosys
 pub mod ferrosys::fat
 pub mod ferrosys::fat::ondisk
@@ -1606,6 +1652,7 @@ pub struct ferrosys::FindingReport { /* private fields */ }
 pub struct ferrosys::ImageFile { /* private fields */ }
 pub struct ferrosys::ImageSource { /* private fields */ }
 pub struct ferrosys::LayeredSource { /* private fields */ }
+pub struct ferrosys::PassedDeviations { /* private fields */ }
 pub struct ferrosys::ScanReport<A> { /* private fields */ }
 pub struct ferrosys::Timestamp
 pub struct ferrosys::TreeBuilder { /* private fields */ }

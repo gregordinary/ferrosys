@@ -9,10 +9,189 @@ breaking change bumps the minor, and the patch covers backward-compatible fixes.
 
 ## [Unreleased]
 
+An extraction reads on past damaged content unless it is told to be strict, names what it went
+past, and says so in its exit status. Every verb of the command gives one image one verdict. The
+readers refuse or report what each family's own checker refuses, where a strict read returned
+less than the image holds and said nothing.
+
+These are the changes a caller can see:
+
+- `ferrosys extract` without `--strict` writes every file. Data that fails its checksum is written
+  as the image holds it, and zeros stand for content the image cannot give. The run names each
+  file and each deviation on the standard error, and exits 1. `--strict` stops at the first.
+- Exit status 1 is a command carried out by reading the filesystem on past what `--strict`
+  refuses. An extraction that fell back to a lenient read exited 0.
+- The JSON documents the command writes are schema 4. A listing and a stat end with `lenient`,
+  `deviations` and `more_deviations`.
+- `open_as` answers `DetectError::NotClaimed` for an image the family named does not claim, and
+  the commands that take `-t` exit 8 for one. `ferrosys identity -t` takes `ext` alone.
+- A source that ends before its filesystem does is `TreeError::Malformed` in every family, and
+  each reader names the place it ends at: `SourceEnds` in FAT, exFAT, btrfs and APFS.
+- A sink's budget, and `Survey`, count the values of extended attributes beside file content.
+- A lenient read keeps what it went past, in `FsTree::passed_deviations`. Each sink's
+  `FidelityReport::read_past` names the entries it touched, and a report naming one is not
+  faithful.
+- A strict read of an ext filesystem refuses what the pinned `e2fsck` refuses and this reader read
+  past: a directory whose size is not the blocks it maps, a `.` or `..` entry out of its place or
+  naming another inode, an entry naming an inode the format keeps for itself or recording another
+  file type than the inode's, a link whose target does not end where its size says, a file whose
+  size leaves out a block it maps, an extent leaf of no blocks, an extent node at another depth
+  than the node above puts it at, and an attribute whose value lies over another's or does not
+  begin on a four-byte word.
+- An ext scan names more at the severities `inspect` exits 4 for: bitmaps that disagree with their
+  counts, inodes in use that no entry names, link counts, and indexes that are not one.
+- `ext::FormatOptions::accepted_loss` drops what it names where ext refused it whatever it named:
+  BSD flags, a birth time and the fraction of a second at a 128-byte inode, and every attribute
+  under a feature set without `ext_attr`.
+- An ext format refuses an attribute named `system.data`, as `ModelError::XattrNameReserved`. One
+  that refuses an entry for a bound its directory index, its map or its block count has names the
+  entry, as `FormatError::EntryNotHeld` with the bound in `source`.
+- `ext::HashSignedness::from_flags` answers `Unsigned` where both flags are set.
+- A strict open of a btrfs refuses a filesystem where a subvolume is not where its records say, as
+  `ReadError::BadSubvolume` or `ReadError::SubvolumeLinks`, or whose subvolume holds no root
+  directory. Each opened, and the subvolume's files were missing from the read.
+- A strict btrfs read refuses an entry recording one file type and naming an inode of another
+  (`ReadError::EntryType`), an entry naming one of the filesystem's own trees, checksums recorded
+  under an extent that says it was never written, and a lookup of a name its hashed record holds
+  twice.
+- The btrfs chunk tree contradicting the superblock's bootstrap array is
+  `ReadError::BootstrapConflict`, where it was `ReadError::BadChunk`.
+- A btrfs built from a source records zero in its root directories' `nbytes`, as `mkfs.btrfs` does
+  of one it fills, so an image differs from the one 0.9.0 wrote from the same inputs.
+- `FormatPlan::fit` on btrfs can settle on a smaller size than 0.9.0 did for the same source.
+- A lenient read of a FAT or exFAT file hands back the length its entry records, with zeros where
+  the volume holds nothing. It was refused partway.
+- A lenient open of an exFAT volume reads one whose root directory's chain breaks, whose root
+  describes no allocation bitmap or no up-case table, or whose source ends inside the boot
+  regions, the allocation table or the root. `FsTree::usage` is an error where no bitmap covers
+  the volume.
+- A strict read of a FAT or exFAT volume refuses an entry beginning at a cluster the volume does
+  not have, as `ReadError::FirstClusterOutOfRange`.
+- A strict read of a FAT volume refuses a volume label holding a control code or a reserved
+  character, and a label entry recording a cluster or a length. One of an exFAT volume refuses a
+  name with a unit after its last.
+- `fat::VolumeLabel::from_bytes` refuses a byte above ASCII.
+- `DosTimestamp::SECS_MAX` is 2107-12-31T23:59:59, the last second the encoding holds.
+- An APFS directory listing two entries the volume compares as one name lists one name twice. Two
+  spellings apart in case on a volume that folds it, or in normalization on any, are refused by a
+  strict walk, listing and lookup. `apfs::ReadError::RepeatedName` carries both spellings.
+- A tar member that a GNU long name and a PAX record name differently is refused, and a contiguous
+  member whose name ends in `/` is a directory.
+
+### Added
+
+- **`FsTree::passed_deviations` and `PassedDeviations`**: what a lenient read met and went on
+  past, each place once and up to a bound. `FsTree::read_on_past` is how a sink asks a reader to.
+- **`write_content`** writes one file at its whole length to any writer, as the sinks do.
+- **`detect_as`** asks one family whether it claims an image.
+- **`ArchiveSink::survey`** asks of a tree everything an archive asks before any of it is written.
+- **`Survey::attribute_bytes` and `Survey::declared_bytes`.**
+- **`Finding` displays as one line.**
+- **`Property::BirthTime`**, which `--accept-loss birth-time` names.
+- **`apfs::Container::scan`** scans what an APFS container keeps that no one volume does: its
+  checkpoints, its object map, its superblock's account of itself, the volumes it cannot read,
+  and its record of the blocks it uses.
+- **A btrfs striped over one device is read.** `mkfs.btrfs -d raid0` on a single device writes a
+  chunk of one stripe, which holds the whole run.
+
 ### Changed
 
 - **The `serde` feature's floor is serde 1.0.230.** The release below it, 1.0.229, is
   yanked from crates.io.
+- **What ext loses is what you accept.** `--accept-loss` reaches every property an ext filesystem
+  has no field for, and the receipt counts the entries that lost each.
+- **An extraction to an archive finds what no archive holds before it writes anything**: a socket,
+  a device number past the header's field, an attribute name no record spells, and an ACL that
+  does not decode.
+- **`inspect` exits 8 for a filesystem carrying a feature this build does not follow**, and prints
+  its report. A scan that is not certain how to read a filesystem has no verdict on it.
+- **`--max-total-bytes` holds `--list --json` too**, which writes every attribute's value, and is
+  refused with a mode that writes neither a tree's content nor its attributes.
+- **A lenient walk and listing of an ext, btrfs or APFS tree go on past a name that leads to no
+  kind of file.** The first ended the read. ext goes on past a link whose target does not read,
+  btrfs past an inode its tree does not hold, and APFS past a compressed file whose header does
+  not read.
+- **A lenient APFS read takes one entry of a name listed twice**, the one a lookup finds. A
+  listing handed out the entry listed first, and a lookup the other.
+
+### Fixed
+
+- **`extract --list` lists an image holding a file past the per-file cap.** A listing reads no
+  file, and was refused for the length of one.
+- **A bound met before anything is written names the option that raises it.**
+- **`extract --list` and an image source read a node once however many names it has.** The cost
+  grew with hard links times attributes.
+- **A failed lenient retry leaves the strict refusal as the answer**, under its own exit status.
+- **One failure is one exit status.** A stored ACL that does not decode exits 4 from `--to-dir` as
+  from `--to-tar`, and one in the archive a format reads exits 8. `identity` exits 4 for a journal
+  holding transactions its superblock does not ask to have recovered.
+- **An archive whose destination refuses a write names the destination**, and the command's
+  messages escape the paths they print.
+- **`--charset` beside `--volume` or `--snapshot` is refused as each is alone**, and
+  `--accept-loss all,ownership` is `all`.
+- **The table of a tree's hard links holds each directory's path once.**
+- **A directory whose size is wrong does not lose its names.** A strict read of a filesystem
+  without checksums listed an ext directory to its recorded size, so one recording none was read
+  as empty and extracted as that. A lenient read lists every block it maps.
+- **A file renamed to `.` or `..` is not passed over in silence.** An ext directory's two dot
+  entries are held to their places and to what they name.
+- **An ext entry naming the journal is not the journal as a file.** An entry naming an inode below
+  the first an ordinary file takes is refused, and a superblock recording that number out of range
+  is too.
+- **A damaged ext bitmap is reported**, with or without checksums, and so is a file no entry
+  names.
+- **Lookups find every name where an ext superblock records both hash signednesses.**
+- **An ext link target is a path or a fault.** An empty target, one holding a NUL, and one its
+  size cuts short are refused by a strict read and named by the scan.
+- **The default growth reservation never refuses an empty ext filesystem that formats without
+  one.** It takes the room the bitmaps, the inode tables and the filesystem's own directories
+  leave, so a two-tebibyte ext2 at a 1 KiB block formats. A tree that fills the image to within
+  the reservation's share is one to build with `--grow none`.
+- **A hard link's own dropped attribute is in an ext format's receipt.**
+- **An ext journal torn behind a long committed log is recovered.** A descriptor naming more
+  copies than the journal holds ends the walk in its own transaction.
+- **A clean ext3 under a version 1 journal superblock scans clean**, and takes a new UUID.
+- **An ext reference past 2^63 bytes is the image's fault**, and exits 4.
+- **`FormatPlan::fit` on ext answers a refusal every size shares with its cause.**
+- **A lenient btrfs read takes mirrored file data from the copy that holds.** A sector whose first
+  copy fails its checksum, or that the source ends before, is read from a later copy its checksum
+  vouches for, as a tree block is. It enters a subvolume whose link is damaged at the entry that
+  names it, and reads one with no root directory as empty.
+- **A scan of a btrfs names** a subvolume no entry is linked to, one with no root directory, the
+  two records of a link disagreeing, and checksums under an extent recorded as never written.
+- **The btrfs UUID tree is judged as the index it is.** An entry it lacks is a conformance finding
+  and one that contradicts a root item an integrity one, where both were structural, and neither
+  is asked of a tree the superblock records as behind.
+- **Planning a btrfs costs its records and not its checksums.** A plan of a 100 GiB sparse file
+  under sha256 holds 80 MB where 0.9.0 held 934 MB, and writing 8 GiB of file data holds 8 MB
+  where 0.9.0 held 142 MB.
+- **`btrfs::Mirror::generation` answers for a copy that diverged and for one whose trees do not
+  read.**
+- **A FAT entry beginning past the last cluster is found.** Where the allocation table's slack
+  held an end-of-chain mark, a scan and a strict listing took the entry for a whole file.
+- **A FAT scan grades a length past its chain as structural**, as the read that refuses it does.
+- **A scan of an exFAT volume follows its bitmap's chain once**, where it followed it again for
+  each chained file.
+- **An exFAT directory recording more written than its length is structural**, as a file is.
+- **An exFAT up-case table that cannot be read is reported once**, and no name's hash is judged by
+  it. Names fold in the 128 characters whose mapping the format fixes.
+- **Two names that are not well-formed UTF-16 and read as one text are reported**, as
+  `ReadError::NamesReadAlike`, on FAT and exFAT. A walk yields the first.
+- **`detect` names an exFAT volume whose regions do not fit together**, and the open says why.
+- **A FAT time in the last second of 2107 is rounded down** where it was refused, and a root-entry
+  count refused for what it rounds up to names the count asked for.
+- **A scan of an APFS container takes time in proportion to its source.** Each chunk's bitmap is
+  read once, and a container longer than its source has its chunks compared as far as the source
+  runs.
+- **Reading an APFS volume holds each tree node to its rules once for each read of its block.**
+  Listing a directory of 60,000 files takes a ninth of the time at 4 KiB blocks and a fortieth at
+  64 KiB.
+- **A scan reports an APFS attribute stream that a second attribute or a file names**, and an
+  inode whose mode names no file type.
+- **`inspect` reports on an APFS container whose chosen volume does not open.** The report lists
+  every volume, with why that one is not read, and the container's own findings. The run exits 4.
+- **The published crate's tests pass from the package.** The ones that read the repository's fuzz
+  seeds and scripts report that they did not run.
 
 ### Gates
 
@@ -23,6 +202,25 @@ breaking change bumps the minor, and the patch covers backward-compatible fixes.
 - **The types a caller hands to another thread are `Send` and `Sync`.** A test holds each
   family's reader over a `File`, each format plan, the reports, and every error type to both.
 - **The exFAT gates run against `exfatprogs` 1.4.3.**
+- **What a family's checker rejects, a scan finds or a strict read refuses.** A sweep damages small
+  ext, FAT, exFAT and btrfs filesystems and holds each one the pinned checker complains of to
+  that. What ext leaves to `e2fsck` is listed in the test with the reason.
+- **A FAT and an exFAT volume are cut at every sector they use, and every family's image at nine
+  lengths.** No read fails as an i/o error, and every verb gives a cut image the same status.
+- **The workflow is held to every key it is written with.** `ci/workflow-parity.py` reports a
+  condition, a forgiven failure, a timeout, a shell, a trigger or a permission it does not know.
+  It holds a step that no local gate mirrors to the digest of its script. Each run makes thirty
+  edits that switch something off, and fails where one goes unreported.
+- **The provenance gate reads every tracked file.** One that is not UTF-8 is read a byte to a
+  character, and an image as its printable text. A name inside a string literal accounts for
+  nothing.
+- **The API snapshot holds a trait implemented for another crate's type**, as
+  `Source for Vec<SourceEntry>` is.
+- **Each integration test target is held to the tests in its own file**, beside the floor its tier
+  is held to.
+- **A fuzz target drives what a caller reaches before a family's reader**: classification, the
+  root's open, a survey, an image as a source, and the ext identity rewrite. Each target is built
+  and run over its seeds on every push.
 
 ## [0.9.0] - 2026-12-03
 
@@ -75,8 +273,9 @@ A breaking release, and these are the changes a caller can see:
 - A read of a btrfs file holds every sector to the checksum recorded for it. A strict read
   stops at one that does not match, and a lenient one lists it in `Reader::unverified_data`.
   A strict read of a btrfs holding a log tree is refused as `ReadError::LiveLogTree`.
-- A FAT or exFAT volume longer than its source opens under either policy, and a scan says
-  how far short the source is, as `ReadError::SourceTooShort`.
+- A FAT or exFAT volume longer than its source opens under either policy where the source holds
+  everything an open reads, up to the first cluster of the root directory. A scan says how far
+  short the source is, as `ReadError::SourceTooShort`.
 - A FAT short name that loses more than the case of its letters takes a numeric tail, as
   `mcopy` gives one. A FAT image can differ from the one 0.8.0 wrote from the same tree.
 - An ext image is as long as the size asked for, its last partial block zeros.
@@ -162,6 +361,8 @@ for a filesystem recording neither flag, and `IdentityError::BackupPastEnd` is m
   superblock copy names trees that do not read through the next newest copy.
 - **A deterministic sweep of damaged btrfs and APFS images** in the suite, as the other
   families have.
+- **`CompressedForm`**, the type `FsTree::compressed_form` returns.
+- **`btrfs::DEFAULT_CHECKSUM`**, the algorithm a btrfs format takes where none is named.
 
 ### Changed
 
@@ -204,10 +405,18 @@ for a filesystem recording neither flag, and `IdentityError::BackupPastEnd` is m
   size and allows each subvolume its own tree.
 - **An extraction to a directory writes a run of zeros as a hole.**
 - **A tar member of a directory, link, device or FIFO type is a header alone**, whatever its
-  size field says, as GNU tar and bsdtar read one, and a regular member whose name ends in
-  `/` is a directory.
+  size field says, as GNU tar and bsdtar read one, and a member of type `0` or NUL whose name
+  ends in `/` is a directory.
 - **Set-user-ID and set-group-ID bits are written by the superuser alone** where the
   recorded owner was set, and recorded as dropped otherwise.
+- **A firmlink list naming one directory twice is refused**, as
+  `apfs::FormatError::FirmlinkRepeated`. Two paths are one directory where the volume compares
+  their names as equal, so `/Users` and `/users` are one on a volume that ignores case.
+- **An APFS firmlink list is indexed.** Each line was compared with every entry and every
+  earlier line.
+- **An ACL's repeated ids are found in one pass over its sorted entries.**
+- **`apfs::ChunkGeometry::of` refuses a block size that holds no chunk-info entry** with a
+  message naming the bound. A size of 41 to 71 bytes divided by zero.
 
 ### Fixed
 
@@ -341,6 +550,8 @@ for a filesystem recording neither flag, and `IdentityError::BackupPastEnd` is m
   whose size field says otherwise.
 - **`extract` names the file a write or a read failed at**, takes a tar archive from a pipe,
   and leaves a destination it writes in place flushed.
+- **An APFS format takes the earliest instant an inode records**, -9223372037 seconds and
+  145224192 nanoseconds. It was refused as out of range.
 
 ## [0.8.0] - 2026-11-10
 

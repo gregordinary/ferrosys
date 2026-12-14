@@ -2176,10 +2176,12 @@ images it is pointed at. The failure is not an error. It is a successful read of
 bytes.
 
 A chunk whose stripes are *pieces* rather than whole copies is read from every place a piece
-is at, so one striped over several is refused by name. So is a profile word the format does
-not define, because nothing says what its stripes are. Neither is treated as though the first
-stripe were the chunk. The one case where it is: `mkfs.btrfs -d raid0` on a single device
-writes a chunk of one stripe, which holds the whole run in order and is read as that.
+is at. One striped over several is therefore refused by name. So is a profile word the format
+does not define, because nothing says what its stripes are. Neither is treated as though the
+first stripe were the chunk.
+
+A chunk of one stripe is the whole run in order, and is read as that. The command
+`mkfs.btrfs -d raid0` writes one on a single device.
 
 ### The copies of the superblock
 
@@ -2371,8 +2373,8 @@ name in the filesystem rather than every name in one tree. Any other entry namin
 subvolume is the one a snapshot keeps for a nested subvolume. It reads as an empty directory
 whose `Node::stub` is true.
 
-The backref is therefore the one way to a subvolume's files. Where it leads to no entry naming
-the subvolume, every entry that does reads as empty, and the files are gone from the read with
+The backref is therefore the one way to a subvolume's files. It can lead to no entry naming the
+subvolume. Every entry that does then reads as empty, and the files are gone from the read with
 nothing said. So opening a filesystem holds each subvolume to it. A strict open refuses the
 filesystem, and a lenient one enters the subvolume at the entry that names it. The same goes
 for a subvolume whose tree holds no root directory, which a lenient read shows as empty.
@@ -2402,10 +2404,12 @@ but this one.
 Four kinds of run are skipped, each for a reason the format states. An inline record's bytes
 sit in a leaf, whose own checksum covers them. A hole and a preallocated extent hold nothing
 to check, and a file whose inode carries `NODATASUM` has no
-checksums recorded at all. A run with no checksum recorded is reported rather than passed.
-Treating a missing record as a pass would make the whole check vacuous on the one image it
-most matters for. A checksum recorded under a preallocated extent is the reverse: the run was
-written, and the zeros it reads as are not what the file holds. That too is a refusal.
+checksums recorded at all.
+
+A run with no checksum recorded is reported rather than passed. Treating a missing record as a
+pass would make the whole check vacuous on the one image it most matters for. A checksum
+recorded under a preallocated extent is the reverse. The run was written, and the zeros it
+reads as are not what the file holds. That too is a refusal.
 
 ### Scanning a whole filesystem
 
@@ -2415,8 +2419,9 @@ written, and the zeros it reads as are not what the file holds. That too is a re
 **A live log tree**. A filesystem that was not cleanly unmounted has a nonzero `log_root`, and
 the committed trees are stale with respect to it. The btrfs reader never replays a log tree,
 so what it reads is the last committed transaction. The finding says so, after the sentence
-every family uses for a filesystem left mounted. Its grade is conformance, the one a strict
-open refuses at: every byte read is trustworthy, and the filesystem holds writes this reader
+every family uses for a filesystem left mounted.
+
+Its grade is conformance, the one a strict open refuses at. Every byte read is trustworthy, and the filesystem holds writes this reader
 does not hand back. The message says what is *missing* rather than which field held an
 unexpected value.
 
