@@ -46,7 +46,7 @@ use std::rc::Rc;
 use crate::acl::Acl;
 use crate::csum::{Checksummer, Crc32c};
 use crate::extent::{ExtentNode, MAX_EXTENT_DEPTH, node_capacity, parse_node, tail_offset};
-use crate::feature::{FeatureSet, Incompat, LARGE_FILE_MIN_SIZE, Profile, RoCompat};
+use crate::feature::{Compat, FeatureSet, Incompat, LARGE_FILE_MIN_SIZE, Profile, RoCompat};
 use crate::fidelity::Synthesis;
 use crate::finding::{Family, Finding, Findings, PassedDeviations, Severity};
 use crate::geometry::carries_superblock;
@@ -610,6 +610,8 @@ struct References {
     named: HashMap<u32, Box<[u8]>>,
     /// The entries past the first that name an inode, for one more than one does.
     more: HashMap<u32, u32>,
+    /// How many inodes name each attribute block.
+    attribute_blocks: BTreeMap<u64, u32>,
     /// Whether every entry of every directory was counted. What names an inode is not known
     /// where one was not.
     whole: bool,
@@ -621,6 +623,7 @@ impl References {
             per_group: per_group.max(1),
             named: HashMap::new(),
             more: HashMap::new(),
+            attribute_blocks: BTreeMap::new(),
             whole: true,
         }
     }
@@ -1399,7 +1402,8 @@ pub enum ReadError {
     GroupCount {
         /// The group.
         group: u32,
-        /// What is counted: `free blocks`, `free clusters`, `free inodes` or `directories`.
+        /// What is counted: `free blocks`, `free clusters`, `free inodes`, `unused inodes` or
+        /// `directories`.
         what: &'static str,
         /// The count its descriptor records.
         recorded: u32,
@@ -1445,6 +1449,24 @@ pub enum ReadError {
         /// The first block mapped that is the filesystem's.
         block: u64,
     },
+    /// An inode holds a value in a field that means nothing there: the upper half of a size, a
+    /// block count or a block number that the inode's kind or the feature words do not give it,
+    /// the address of a fragment, which no filesystem keeps, or the time of a deletion on an
+    /// inode in use.
+    ///
+    /// No read follows one: a high half is joined to its field where a feature says it is one.
+    /// The pinned `e2fsck` sets each to zero (observed), so one that is not is a record of
+    /// something else, or of damage.
+    #[error("inode {inode} holds {value:#x} in {field}, which means nothing there")]
+    #[non_exhaustive]
+    MeaninglessField {
+        /// The inode.
+        inode: u32,
+        /// The field, by the format's name for it.
+        field: &'static str,
+        /// What it holds.
+        value: u32,
+    },
     /// An inode carries a flag whose feature the filesystem does not have: encrypted content,
     /// content kept inline, or a directory whose names compare without case. The flag decides
     /// how the inode's content is read, so the inode and the superblock disagree about what it
@@ -1484,6 +1506,20 @@ pub enum ReadError {
         /// The count it records.
         recorded: u16,
         /// The entries that name it.
+        found: u32,
+    },
+    /// An attribute block's count of the inodes sharing it is not the number that name it.
+    ///
+    /// A driver frees the block when its count reaches zero, so a count short of the inodes is
+    /// a set of attributes that goes while a file still has it.
+    #[error("attribute block {block} records {recorded} inodes sharing it and {found} name it")]
+    #[non_exhaustive]
+    AttributeBlockCount {
+        /// The block.
+        block: u64,
+        /// The count it records.
+        recorded: u32,
+        /// The inodes in use that name it.
         found: u32,
     },
     /// A directory's hash index is not one the format describes, so a lookup through it finds
@@ -2453,6 +2489,14 @@ impl ReadError {
                 Category::Inode,
                 Location::at_inode(*inode),
             ),
+            ReadError::AttributeBlockCount { block, .. } => (
+                Severity::Integrity,
+                Category::Xattr,
+                Location {
+                    block: Some(*block),
+                    ..Location::default()
+                },
+            ),
             // Two records of what is in use, each of which reads.
             ReadError::GroupCount { group, what, .. } => (
                 Severity::Integrity,
@@ -2523,6 +2567,11 @@ impl ReadError {
                     group: Some(*group),
                     ..Location::default()
                 },
+            ),
+            ReadError::MeaninglessField { inode, .. } => (
+                Severity::Conformance,
+                Category::Inode,
+                Location::at_inode(*inode),
             ),
             ReadError::IndexFlagWithoutFeature { inode } => (
                 Severity::Conformance,
@@ -4729,6 +4778,9 @@ impl<R: Read + Seek> Reader<R> {
                         // it is a disagreement between two fields, not a corruption a
                         // checksum would catch.
                         self.scan_feature_coherence(n, &inode, &mut anomalies);
+                        if let Some(fault) = self.meaningless_field(n, &inode, &raw) {
+                            anomalies.push(fault.anomaly());
+                        }
                         // An inode in use is one of the seven kinds of file, and the root
                         // is a directory. The inodes below the first ordinary one are the
                         // format's own, most of them unused and recording no type.
@@ -4747,6 +4799,10 @@ impl<R: Read + Seek> Reader<R> {
                             anomalies.push(ReadError::RootNotADirectory { file_type }.anomaly());
                         }
                         let xattr_block_unread = self.scan_stored_values(n, &inode, &mut anomalies);
+                        if inode.file_acl != 0 && !xattr_block_unread {
+                            let blocks = &mut parentage.references.attribute_blocks;
+                            *blocks.entry(inode.file_acl).or_default() += 1;
+                        }
                         directories += u32::from(is_dir(&inode));
                         self.scan_inode_map(
                             n,
@@ -4910,7 +4966,10 @@ impl<R: Read + Seek> Reader<R> {
         let journal_misnamed = named != has_journal && !(has_journal && external);
         // A journal on another device is named by that device's identifier, and one in the
         // filesystem by its inode.
-        let uuid = get_u32(&self.sb_raw, JOURNAL_UUID_OFFSET);
+        let uuid = (0..4)
+            .map(|word| get_u32(&self.sb_raw, JOURNAL_UUID_OFFSET + word * 4))
+            .find(|&word| word != 0)
+            .unwrap_or(0);
         let uuid_misplaced = uuid != 0 && (named || !has_journal);
         let faults = [
             // Two revisions are defined.
@@ -4942,6 +5001,14 @@ impl<R: Read + Seek> Reader<R> {
                 "s_log_groups_per_flex",
                 u64::from(sb.log_groups_per_flex),
             ),
+            // Two ways to keep a descriptor table that grows, of which a filesystem has one:
+            // blocks set aside beside it, or a table in pieces.
+            (
+                self.feature.incompat.contains(Incompat::META_BG)
+                    && self.feature.compat.contains(Compat::RESIZE_INODE),
+                "s_feature_incompat",
+                u64::from(sb.feature_incompat),
+            ),
             // A journal is there where `has_journal` says so, and named by nothing else.
             (
                 journal_misnamed,
@@ -4963,8 +5030,44 @@ impl<R: Read + Seek> Reader<R> {
             .collect()
     }
 
+    /// The first field of inode `ino`, whose bytes are `raw`, that holds a value and has no
+    /// meaning there. See [`ReadError::MeaninglessField`].
+    ///
+    /// The fields past the size are the creator's own to define, so only a filesystem Linux
+    /// made is held to them.
+    fn meaningless_field(&self, ino: u32, inode: &Inode, raw: &[u8]) -> Option<ReadError> {
+        let sized_high = is_regular(inode)
+            || is_dir(inode) && self.feature.incompat.bits() & INCOMPAT_LARGEDIR != 0;
+        let linux = self.sb.creator_os == 0;
+        let deleted = inode.links_count > 0 && !self.orphans_pending();
+        let word = |at| u32::from(get_u16(raw, at));
+        [
+            ("i_dtime", deleted, get_u32(raw, 0x14)),
+            ("i_size_high", !sized_high, get_u32(raw, 0x6c)),
+            ("i_obso_faddr", true, get_u32(raw, 0x70)),
+            (
+                "l_i_blocks_high",
+                linux && !self.feature.has_huge_file(),
+                word(0x74),
+            ),
+            (
+                "l_i_file_acl_high",
+                linux && !self.feature.is_64bit(),
+                word(0x76),
+            ),
+        ]
+        .into_iter()
+        .find(|&(_, meaningless, value)| meaningless && value != 0)
+        .map(|(field, _, value)| ReadError::MeaninglessField {
+            inode: ino,
+            field,
+            value,
+        })
+    }
+
     /// Report each inode in use that no entry names, and each whose link count is not the
-    /// number that do, from `references`, the entries of every directory.
+    /// number that do, from `references`, the entries of every directory; and each attribute
+    /// block whose count of the inodes sharing it is not the number that do.
     ///
     /// The inodes below the first an ordinary file takes are the format's own and no entry
     /// names them, and so are the ones it puts past that: the orphan file, a quota's, and an
@@ -4980,6 +5083,37 @@ impl<R: Read + Seek> Reader<R> {
             self.sb.orphan_file_inum,
             get_u32(&self.sb_raw, PROJECT_QUOTA_OFFSET),
         ];
+        // The word after the magic counts the inodes, and the one after that the blocks, which
+        // is one (documented, the ext4 Extended Attributes page).
+        for (&at, &found) in &references.attribute_blocks {
+            if out.is_full() {
+                return;
+            }
+            let Ok(block) = self.block(at) else {
+                continue;
+            };
+            let (recorded, blocks) = (get_u32(&block, 4), get_u32(&block, 8));
+            if recorded != found {
+                out.push(
+                    ReadError::AttributeBlockCount {
+                        block: at,
+                        recorded,
+                        found,
+                    }
+                    .anomaly(),
+                );
+            }
+            if blocks != 1 {
+                let mut anomaly = ReadError::Parse(ParseError::InvalidField {
+                    structure: "XattrBlock",
+                    field: "h_blocks",
+                    value: u64::from(blocks),
+                })
+                .anomaly();
+                anomaly.location.block = Some(at);
+                out.push(anomaly);
+            }
+        }
         let pending = self.orphans_pending();
         for g in 0..in_use.groups.len() as u32 {
             for inode in in_use.numbers(g) {
@@ -5199,7 +5333,7 @@ impl<R: Read + Seek> Reader<R> {
     }
 
     /// Report where group `g`'s inode bitmap, which marks `numbers` in use, disagrees with the
-    /// descriptor's count, marks free an inode the format keeps for itself, or leaves the bits
+    /// descriptor's counts, marks free an inode the format keeps for itself, or leaves the bits
     /// past the group's last inode clear.
     fn scan_inodes_in_use(&mut self, g: u32, numbers: &[u32], out: &mut Findings<Anomaly>) {
         let Ok(desc) = self.group_descriptor(g) else {
@@ -5239,7 +5373,25 @@ impl<R: Read + Seek> Reader<R> {
                 .anomaly(),
             );
         }
-        if desc.flags & BG_INODE_UNINIT != 0 && self.uninit_flags_apply() {
+        // How many inodes at the end of the group's table no driver has used, which a checker
+        // takes as leave not to read them. The features that mark a group uninitialized are what
+        // define the count (documented), and an inode in use among them is one it passes over.
+        let applies = self.uninit_flags_apply();
+        let past_the_last = numbers.last().map_or(per_group, |&last| {
+            (first + u64::from(per_group) - 1 - u64::from(last)) as u32
+        });
+        if desc.itable_unused > if applies { past_the_last } else { 0 } {
+            out.push(
+                ReadError::GroupCount {
+                    group: g,
+                    what: "unused inodes",
+                    recorded: desc.itable_unused,
+                    counted: if applies { past_the_last } else { 0 },
+                }
+                .anomaly(),
+            );
+        }
+        if desc.flags & BG_INODE_UNINIT != 0 && applies {
             return;
         }
         let Ok(bitmap) = self.block(desc.inode_bitmap) else {
@@ -6273,7 +6425,7 @@ impl<R: Read + Seek> Reader<R> {
             }
         }
         let size = inode.size;
-        let whole = covered.checked_mul(self.block_size as u64) == Some(size);
+        let whole = offset_of(0, covered, self.block_size as u64) == Some(size);
         let fault = mapped.fault.or_else(|| {
             let fault = if size == 0 {
                 "leaves the directory no block, and every directory has one"
@@ -12567,9 +12719,7 @@ mod tests {
                 let source = TreeBuilder::new()
                     .symlink(b"/link".to_vec(), target.clone(), m(0o777))
                     .file(b"/z".to_vec(), b"z".to_vec(), m(0o644));
-                let image = format(source, 16 * MIB, options.clone())
-                    .unwrap()
-                    .into_bytes();
+                let image = format(source, 16 * MIB, options).unwrap().into_bytes();
                 let mut r = Reader::open(std::io::Cursor::new(&image)).unwrap();
                 let (number, link) = r.lookup_no_follow(b"/link").unwrap();
                 assert_eq!(r.read_symlink(&link).unwrap(), target);
@@ -12583,7 +12733,7 @@ mod tests {
 
                 // A block area whose size reaches sixty is read as a map instead, so a size
                 // past the target stays below that here.
-                let damage: [(&dyn Fn(&mut [u8]), &str, &[u8]); 4] = [
+                let damage: [(Damage<'_>, &str, &[u8]); 4] = [
                     (
                         &|b| b[stored + 4] = 0,
                         "ends before the size the link records",
@@ -12721,7 +12871,6 @@ mod tests {
         // What each case does, what both the scan and a strict walk say of it, and whether a
         // listing of the directory alone, which knows neither its number nor its parent's,
         // refuses it too.
-        type Damage<'a> = &'a dyn Fn(&mut [u8]);
         let cases: [(Damage<'_>, &str, bool); 7] = [
             (
                 &|b| rename(b, b"aaaa", b"."),
@@ -13019,6 +13168,9 @@ mod tests {
             );
         }
     }
+
+    /// What one case of a test does to an image.
+    type Damage<'a> = &'a dyn Fn(&mut [u8]);
 
     /// `bytes` opened leniently.
     fn leniently(bytes: &[u8]) -> Reader<std::io::Cursor<&[u8]>> {
@@ -14609,7 +14761,8 @@ mod tests {
             let block_bitmap = desc.block_bitmap as usize * 4096;
             let inode_bitmap = desc.inode_bitmap as usize * 4096;
             // The descriptor table is the block after the superblock's, and its first record
-            // holds the free counts and the directory count at 12, 14 and 16.
+            // holds the free counts and the directory count at 12, 14 and 16, and at 28 the
+            // inodes no driver has used, which these filesystems have no feature to say.
             let record = 4096;
             let set16 = |b: &mut [u8], at: usize, v: u32| {
                 b[at..at + 2].copy_from_slice(&(v as u16).to_le_bytes());
@@ -14628,7 +14781,7 @@ mod tests {
                 .to_string()
             };
             let padding = |what| ReadError::BitmapPadding { group: 0, what }.to_string();
-            let cases: [(&dyn Fn(&mut [u8]), Vec<String>); 8] = [
+            let cases: [(Damage<'_>, Vec<String>); 9] = [
                 (
                     &|b| b[block_bitmap..block_bitmap + 512].fill(0),
                     vec![
@@ -14669,6 +14822,10 @@ mod tests {
                 (
                     &|b| set16(b, record + 16, 9),
                     vec![count("directories", 9, desc.used_dirs_count)],
+                ),
+                (
+                    &|b| set16(b, record + 28, 9),
+                    vec![count("unused inodes", 9, 0)],
                 ),
                 (&|b| b[block_bitmap + 4095] = 0x7f, vec![padding("block")]),
                 (&|b| b[inode_bitmap + 4095] = 0x7f, vec![padding("inode")]),
@@ -14784,6 +14941,39 @@ mod tests {
         deleted[1024 + LAST_ORPHAN_OFFSET..1024 + LAST_ORPHAN_OFFSET + 4]
             .copy_from_slice(&b.to_le_bytes());
         assert!(leniently(&deleted).scan().is_clean());
+    }
+
+    #[test]
+    fn a_scan_counts_the_inodes_sharing_an_attribute_block() {
+        let m = Metadata::new(0o644, Timestamp::from_secs(1_700_000_000));
+        let source = TreeBuilder::new()
+            .file(b"/f".to_vec(), b"x".to_vec(), m)
+            .xattr(b"user.long".to_vec(), vec![b'v'; 300]);
+        let image = format(source, 16 * MIB, opts_no_csum())
+            .unwrap()
+            .into_bytes();
+        let mut r = Reader::open(std::io::Cursor::new(&image)).unwrap();
+        assert!(r.scan().is_clean(), "{:?}", r.scan().anomalies());
+        let block = r.lookup(b"/f").unwrap().1.file_acl;
+        assert_ne!(block, 0, "the fixture spills to a block");
+        let at = block as usize * 4096;
+        for (word, value, says) in [
+            (
+                4,
+                2,
+                ReadError::AttributeBlockCount {
+                    block,
+                    recorded: 2,
+                    found: 1,
+                }
+                .to_string(),
+            ),
+            (8, 2, "h_blocks".to_string()),
+        ] {
+            let mut bytes = image.clone();
+            bytes[at + word] = value;
+            assert!(scan_says(&bytes, &says), "{says}");
+        }
     }
 
     #[test]
@@ -15002,6 +15192,47 @@ mod tests {
     }
 
     #[test]
+    fn a_scan_names_a_value_in_a_field_that_means_nothing_there() {
+        // Each word is one a read of the inode does not join to anything: the filesystem is
+        // ext2, whose features define no upper half, and the node is a directory, whose size is
+        // one word. A strict read takes the tree as it is, and the scan says what the checker
+        // would. On ext4 the halves are the fields' own.
+        let m = Metadata::new(0o755, Timestamp::from_secs(1_700_000_000));
+        let built = |options: FormatOptions| {
+            let source = TreeBuilder::new().directory(b"/d".to_vec(), m);
+            let image = format(source, 16 * MIB, options).unwrap().into_bytes();
+            let mut r = Reader::open(std::io::Cursor::new(&image)).unwrap();
+            assert!(r.scan().is_clean(), "{:?}", r.scan().anomalies());
+            let number = r.lookup(b"/d").unwrap().0;
+            let at = inode_offset(&image, number);
+            (image, number, at)
+        };
+        let (image, inode, at) = built(opts_ext2());
+        for (field, offset) in [
+            ("i_dtime", 0x14),
+            ("i_size_high", 0x6c),
+            ("i_obso_faddr", 0x70),
+            ("l_i_blocks_high", 0x74),
+            ("l_i_file_acl_high", 0x76),
+        ] {
+            let mut bytes = image.clone();
+            bytes[at + offset] = 5;
+            let value = 5;
+            let fault = ReadError::MeaninglessField {
+                inode,
+                field,
+                value,
+            };
+            assert!(scan_says(&bytes, &fault.to_string()), "{field}");
+            let mut r = Reader::open(std::io::Cursor::new(&bytes)).unwrap();
+            assert_eq!(r.walk().expect("the tree reads").len(), 2, "{field}");
+        }
+        let (mut bytes, _, at) = built(opts_no_csum());
+        bytes[at + 0x74] = 5;
+        assert!(!scan_says(&bytes, "means nothing there"));
+    }
+
+    #[test]
     fn a_superblock_field_no_read_follows_is_held_to_its_bound() {
         // Each is a word a driver or a checker acts on and this reader does not, so the scan is
         // what says it is out of range.
@@ -15044,12 +15275,11 @@ mod tests {
 
     impl Seek for FileLike<'_> {
         fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
-            match pos {
-                SeekFrom::Start(at) if at > i64::MAX as u64 => {
-                    Err(std::io::ErrorKind::InvalidInput.into())
-                }
-                pos => self.0.seek(pos),
+            let at = self.0.seek(pos)?;
+            if at > i64::MAX as u64 {
+                return Err(std::io::ErrorKind::InvalidInput.into());
             }
+            Ok(at)
         }
     }
 

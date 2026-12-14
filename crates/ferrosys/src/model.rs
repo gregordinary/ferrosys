@@ -2451,7 +2451,7 @@ mod tests {
             ),
             (
                 "whole seconds",
-                small.clone(),
+                small,
                 file(Metadata::new(0o644, fine)),
                 Property::TimePrecision,
             ),
@@ -2476,12 +2476,12 @@ mod tests {
         ];
         for (says, config, entry, property) in cases {
             for accepted in [AcceptedLoss::NONE, AcceptedLoss::ALL.without(property)] {
-                let mut refusing = config.clone();
+                let mut refusing = config;
                 refusing.accepted_loss = accepted;
                 let err = build_model(vec![entry.clone()], refusing).expect_err(says);
                 assert!(err.to_string().contains(says), "{says}: {err}");
             }
-            let mut accepting = config.clone();
+            let mut accepting = config;
             accepting.accepted_loss = AcceptedLoss::NONE.and(property);
             let model = build_model(vec![entry], accepting).expect(says);
             assert_eq!(

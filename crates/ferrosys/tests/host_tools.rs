@@ -858,26 +858,20 @@ fn the_block_mapped_family_passes_e2fsck() {
     }
 }
 
-/// The classic block map's triple-indirect level — the least-trodden branch of the
-/// writer's `build_indirect` and the reader's `walk_indirect`/`scan_indirect` — is
-/// reached only by a file past the double-indirect span. At a 1024-byte block that span
-/// ends at logical block `12 + 256 + 256*256 = 65804`, so a file a few blocks larger is
-/// the smallest that enters the triple-indirect tree. This writes one, checks `e2fsck`
-/// accepts its structure, reads it back byte-for-byte, and scans it clean — so both the
-/// writer's and the reader's level-3 paths run end to end.
 #[test]
 fn an_inode_table_filling_its_group_to_the_last_blocks_passes_e2fsck() {
     if !available("e2fsck") {
         return;
     }
-    // One inode per 1058 bytes at a 1024-byte block and a 1024-byte inode is the densest
-    // request whose table still fits a group carrying a superblock copy, four blocks short
-    // of the group's end. One step denser and the plan is refused. The tables leave room
-    // for little else, so the filesystem is written empty.
+    // One inode per 1030 bytes at a 1024-byte block and a 1024-byte inode is a table of most
+    // of its group. The largest reservation takes what a group carrying a superblock copy has
+    // left, so the table ends where the group does. One inode per block is a table as long as
+    // the group, which no reservation makes room for. The tables leave room for little else,
+    // so the filesystem is written empty.
     let mut o = block_mapped_options(Profile::Ext2, 1024);
     o.feature.inode_size = 1024;
     o.grow = GrowReservation::Max;
-    o.inodes = InodeCount::BytesPerInode(NonZeroU64::new(1058).unwrap());
+    o.inodes = InodeCount::BytesPerInode(NonZeroU64::new(1030).unwrap());
     let plan = FormatPlan::new(TreeBuilder::new(), 64 * MIB, o).expect("plan");
     let layout = plan.layout().clone();
     let table = u64::from(layout.inode_table_blocks);
@@ -887,15 +881,12 @@ fn an_inode_table_filling_its_group_to_the_last_blocks_passes_e2fsck() {
         .map(|g| g.start_block + u64::from(g.block_count) - (g.inode_table + table))
         .min()
         .unwrap();
-    assert!(
-        tightest < 8,
-        "the fixture is the tight case: {tightest} blocks spare"
-    );
+    assert_eq!(tightest, 0, "the fixture is the tight case");
     let file = tempfile::NamedTempFile::new().expect("temp file");
     plan.write_to(file.as_file()).expect("write");
     e2fsck_clean(file.path()).expect("e2fsck accepts the tight table");
 
-    o.inodes = InodeCount::BytesPerInode(NonZeroU64::new(1057).unwrap());
+    o.inodes = InodeCount::BytesPerInode(NonZeroU64::new(1024).unwrap());
     let refused = FormatPlan::new(TreeBuilder::new(), 64 * MIB, o).err();
     assert!(
         refused
@@ -906,6 +897,13 @@ fn an_inode_table_filling_its_group_to_the_last_blocks_passes_e2fsck() {
     );
 }
 
+/// The classic block map's triple-indirect level — the least-trodden branch of the
+/// writer's `build_indirect` and the reader's `walk_indirect`/`scan_indirect` — is
+/// reached only by a file past the double-indirect span. At a 1024-byte block that span
+/// ends at logical block `12 + 256 + 256*256 = 65804`, so a file a few blocks larger is
+/// the smallest that enters the triple-indirect tree. This writes one, checks `e2fsck`
+/// accepts its structure, reads it back byte-for-byte, and scans it clean — so both the
+/// writer's and the reader's level-3 paths run end to end.
 #[test]
 fn a_triple_indirect_file_round_trips_and_passes_e2fsck() {
     if !available("e2fsck") {

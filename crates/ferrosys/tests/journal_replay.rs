@@ -861,9 +861,8 @@ fn a_version_1_journal_superblock_at_rest_is_read_and_left_where_it_is() {
         .expect("format an ext3")
         .into_bytes();
     let be = |word: u32| word.to_be_bytes();
-    let record = image
-        .chunks_exact(4 * KIB)
-        .position(|block| block[..8] == [be(MAGIC), be(4)].concat()[..])
+    let record = (0..image.len() / (4 * KIB))
+        .position(|block| image[block * 4 * KIB..][..8] == [be(MAGIC), be(4)].concat()[..])
         .expect("the journal's superblock")
         * 4
         * KIB;
