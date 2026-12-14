@@ -237,8 +237,17 @@ const UNMODELLED_RO_COMPAT: &[(&str, u32)] = &[
     ("project", 0x0000_2000),
     ("shared_blocks", 0x0000_4000),
     ("verity", 0x0000_8000),
-    ("orphan_present", 0x0001_0000),
+    ("orphan_present", RO_COMPAT_ORPHAN_PRESENT),
 ];
+
+/// `orphan_present`: the orphan file may hold inodes a mount is still to finish with. The
+/// driver sets it and clears it, so it is the state of the file the `orphan_file` feature
+/// gives a filesystem rather than a feature of its own.
+const RO_COMPAT_ORPHAN_PRESENT: u32 = 0x0001_0000;
+
+/// Where the superblock keeps `s_last_orphan`, the head of the list of inodes a mount is still
+/// to finish with, and zero where there is none (documented).
+const LAST_ORPHAN_OFFSET: usize = 0xe8;
 
 /// The name `dumpe2fs` prints for the `ro_compat` bit `bit`, whether or not [`RoCompat`]
 /// models it, or `None` when it prints none.
@@ -673,6 +682,29 @@ fn maps_data(inode: &Inode) -> bool {
         0o120000 => !target_in_block_area(inode), // a target in a data block
         _ => false,
     }
+}
+
+/// The blocks of a directory, as its map gives them and as its size counts them.
+struct DirectoryMap {
+    /// The physical block of each logical block the size covers, and zero for one that maps
+    /// to none. An index addresses these by their position.
+    blocks: Vec<u64>,
+    /// The physical blocks mapped past the size, in logical order: none, on a directory
+    /// whose size is right.
+    past: Vec<u64>,
+    /// Where the two disagree.
+    fault: Option<ReadError>,
+    /// The blocks this directory claims, its own and the ones its map is kept in: what is
+    /// held to the blocks the filesystem has.
+    claimed: u64,
+}
+
+/// What an inode maps from some logical block on.
+struct MappedFrom {
+    /// The physical blocks holding data there, in logical order.
+    blocks: Vec<u64>,
+    /// The mapping blocks finding them named.
+    nodes: u64,
 }
 
 /// Which of a directory record's faults one is: the record does not frame, its name is one
@@ -1163,6 +1195,25 @@ pub enum ReadError {
     RepeatedName {
         /// The inode number the second entry names.
         inode: u32,
+    },
+    /// An inode's size and the blocks it maps disagree about how much it holds.
+    ///
+    /// A directory is whole blocks, every one of them mapped, so its size and its map each
+    /// say how many it has. The pinned `e2fsck` holds the size to the end of the last block
+    /// mapped, and allocates a block for each one before it that maps to none (observed). A
+    /// listing taken to the size alone would leave out the entries of every block past it.
+    ///
+    /// A regular file's size may end anywhere, and a block it covers may be a hole. What it
+    /// cannot do is leave out a block holding data, or pass the end of what the file's map
+    /// reaches. The pinned `e2fsck` allows one block beginning exactly at the size, and none
+    /// beginning past it (observed).
+    #[error("a size of {size} bytes {fault}")]
+    #[non_exhaustive]
+    SizeDisagreesWithMap {
+        /// The size the inode records.
+        size: u64,
+        /// How the blocks it maps disagree with it.
+        fault: &'static str,
     },
     /// A directory entry names a directory the tree already reaches by another name, or one
     /// of its own ancestors. An ext directory has one name and one parent, so the tree
@@ -1751,6 +1802,11 @@ impl ReadError {
                 Category::Directory,
                 Location::default(),
             ),
+            // Two parts of one inode that each parse, located at the inode by whatever
+            // read it.
+            ReadError::SizeDisagreesWithMap { .. } => {
+                (Severity::Integrity, Category::Inode, Location::default())
+            }
             ReadError::BadJournal
             | ReadError::JournalUnsupported { .. }
             | ReadError::JournalMalformed { .. } => {
@@ -2753,12 +2809,17 @@ impl<R: Read + Seek> Reader<R> {
     /// otherwise one the read goes on past, kept for
     /// [`passed_deviations`](crate::FsTree::passed_deviations).
     fn pass(&mut self, err: ReadError) -> Result<(), ReadError> {
-        let anomaly = err.anomaly();
-        if self.policy.is_fatal(anomaly.severity) {
+        if self.policy.is_fatal(err.anomaly().severity) {
             return Err(err);
         }
-        self.passed.note(anomaly.to_finding(self.block_size as u32));
+        self.note(&err);
         Ok(())
+    }
+
+    /// Keep `err` as a deviation the read in progress goes on past.
+    fn note(&mut self, err: &ReadError) {
+        self.passed
+            .note(err.anomaly().to_finding(self.block_size as u32));
     }
 
     /// Replay the journal of a filesystem that needs recovery, and lay it over every read.
@@ -3248,10 +3309,13 @@ impl<R: Read + Seek> Reader<R> {
                 let (stored, computed) = self.inode_checksum(n, &raw, &csum);
                 check_checksum("inode", u64::from(n), stored, computed)?;
                 self.verify_extent_nodes(n, &inode, &csum)?;
-                if !self.spend_directory_blocks(&mut dir_blocks, &inode) {
-                    return Err(ReadError::DirectoryBlocksShared { inode: n });
+                if is_dir(&inode) {
+                    let map = self.directory_map(&inode)?;
+                    if !self.spend_directory_blocks(&mut dir_blocks, map.claimed) {
+                        return Err(ReadError::DirectoryBlocksShared { inode: n });
+                    }
+                    self.verify_directory_checksums(n, &inode, &map.blocks, &csum)?;
                 }
-                self.verify_directory_checksums(n, &inode, &csum)?;
                 self.verify_xattr_block_checksum(&inode, &csum)?;
             }
         }
@@ -3579,16 +3643,17 @@ impl<R: Read + Seek> Reader<R> {
     /// entries carries a twelve-byte tail whose crc32c covers the block up to it; a
     /// hash-tree index block carries an eight-byte tail covering its in-use entries
     /// followed by the tail with its checksum field zeroed. Both are seeded from the
-    /// filesystem seed folded with the directory's number and generation. Non-directory
-    /// inodes have nothing to check.
+    /// filesystem seed folded with the directory's number and generation. `blocks` is the
+    /// directory's map.
     fn verify_directory_checksums(
         &mut self,
         ino: u32,
         inode: &Inode,
+        blocks: &[u64],
         csum: &Crc32c,
     ) -> Result<(), ReadError> {
         let mut faults = Vec::new();
-        self.collect_directory_faults(ino, inode, csum, &mut faults);
+        self.collect_directory_faults(ino, inode, blocks, csum, &mut faults);
         faults.into_iter().next().map_or(Ok(()), Err)
     }
 
@@ -3599,7 +3664,7 @@ impl<R: Read + Seek> Reader<R> {
     /// root (always logical block 0), the interior index nodes, and the leaves that hold
     /// the names. The roles are found by following the index down from the root, not by
     /// position, so a tree another tool grew leaves-first is read the same as one this
-    /// crate wrote. Non-directory inodes have nothing to check.
+    /// crate wrote.
     ///
     /// Each *physical* block is checked once, as [`scan_extent_node`](Self::scan_extent_node)
     /// and [`scan_indirect`](Self::scan_indirect) also do: a block's tail checksum is a
@@ -3610,22 +3675,13 @@ impl<R: Read + Seek> Reader<R> {
         &mut self,
         ino: u32,
         inode: &Inode,
+        blocks: &[u64],
         csum: &Crc32c,
         faults: &mut Vec<ReadError>,
     ) {
-        if inode.mode & 0o170000 != 0o040000 {
-            return;
-        }
         let indexed = inode.flags.contains(InodeFlags::INDEX);
         let base = recipe::inode_seed(csum, ino, inode.generation);
-        let blocks = match self.data_blocks(inode) {
-            Ok(blocks) => blocks,
-            Err(e) => {
-                faults.push(e);
-                return;
-            }
-        };
-        let (root_indexed, interior) = match self.directory_index_layout(&blocks, indexed) {
+        let (root_indexed, interior) = match self.directory_index_layout(blocks, indexed) {
             Ok(layout) => layout,
             Err(e) => {
                 faults.push(e);
@@ -4140,34 +4196,63 @@ impl<R: Read + Seek> Reader<R> {
                         // make every directory claim every block, and walking each would cost
                         // directories times blocks. So the walk costs at most twice the
                         // blocks the image holds.
-                        let walk_content = !(outspent && is_dir(&inode));
-                        if !outspent && !self.spend_directory_blocks(&mut dir_blocks, &inode) {
-                            outspent = true;
-                            anomalies.push(ReadError::DirectoryBlocksShared { inode: n }.anomaly());
-                        }
-                        // A directory entry whose name a real filesystem could not hold, or
-                        // whose inode the filesystem does not have, is a structural fault
-                        // whether or not the image carries checksums, so both are checked
-                        // outside the `has_csum` block below.
-                        if walk_content {
+                        let map = if is_dir(&inode) && !outspent {
+                            let mapped = self.directory_map(&inode);
+                            // The walk of the map above named what does not read of it. Under
+                            // checksums this is the pass over the directory's blocks as well,
+                            // which says that it could not be made.
+                            if let Err(e) = &mapped
+                                && has_csum
+                            {
+                                anomalies.push(anomaly_in_mapping(e, n, Category::Directory));
+                            }
+                            mapped.ok()
+                        } else {
+                            None
+                        };
+                        if let Some(map) = &map {
+                            if !self.spend_directory_blocks(&mut dir_blocks, map.claimed) {
+                                outspent = true;
+                                anomalies
+                                    .push(ReadError::DirectoryBlocksShared { inode: n }.anomaly());
+                            }
+                            // A fault of the map itself is the map's, named by its walk above.
+                            if let Some(fault @ ReadError::SizeDisagreesWithMap { .. }) = &map.fault
+                            {
+                                anomalies.push(anomaly_at_inode(fault, n));
+                            }
+                            // A directory entry whose name a real filesystem could not hold, or
+                            // whose inode the filesystem does not have, is a structural fault
+                            // whether or not the image carries checksums, so both are checked
+                            // outside the `has_csum` block below.
                             self.scan_dirents(
                                 n,
                                 &inode,
+                                map,
                                 has_csum,
                                 scanned,
                                 &mut named_dirs,
                                 &mut anomalies,
                             );
+                            // Whether the index leads to every name the directory holds, which
+                            // is what a lookup through it relies on.
+                            self.scan_index(n, &inode, map, &mut judged, &mut anomalies);
                         }
-                        // Whether the index leads to every name the directory holds, which
-                        // is what a lookup through it relies on.
-                        if is_dir(&inode) && walk_content {
-                            self.scan_index(n, &inode, &mut judged, &mut anomalies);
+                        if let Ok(Some(fault @ ReadError::SizeDisagreesWithMap { .. })) =
+                            self.file_size_fault(&inode)
+                        {
+                            anomalies.push(anomaly_at_inode(&fault, n));
                         }
                         if has_csum {
                             let mut faults = Vec::new();
-                            if walk_content {
-                                self.collect_directory_faults(n, &inode, &csum, &mut faults);
+                            if let Some(map) = &map {
+                                self.collect_directory_faults(
+                                    n,
+                                    &inode,
+                                    &map.blocks,
+                                    &csum,
+                                    &mut faults,
+                                );
                             }
                             for e in &faults {
                                 anomalies.push(anomaly_in_mapping(e, n, Category::Directory));
@@ -4438,7 +4523,7 @@ impl<R: Read + Seek> Reader<R> {
     /// Flag directory `ino` for the faults its entry records carry: a name a real ext4
     /// filesystem could not hold, a reference to an inode the filesystem does not have, and
     /// a record that does not frame — or a block that cannot be read at all, which is the
-    /// same failure one step earlier. A non-directory has no entries.
+    /// same failure one step earlier. `map` is the directory's blocks.
     ///
     /// All three are structural, and all three are checked on every image rather than only
     /// a checksummed one — the records are exactly as they were written, so no checksum
@@ -4465,23 +4550,20 @@ impl<R: Read + Seek> Reader<R> {
     /// whole directory, so a crafted map cannot make one inode's finding into thousands.
     /// The walk carries on past a fault it has reported, since the records after it may
     /// hold another kind, and stops once all three have been found.
+    #[allow(clippy::too_many_arguments)]
     fn scan_dirents(
         &mut self,
         ino: u32,
         inode: &Inode,
+        map: &DirectoryMap,
         has_csum: bool,
         scanned: ScannedInodes<'_>,
         named_dirs: &mut HashSet<u32>,
         out: &mut Findings<Anomaly>,
     ) {
-        if !is_dir(inode) {
-            return;
-        }
-        // An unreadable mapping is already faulted by the block-map and checksum checks,
-        // so it yields nothing here rather than a second, redundant fault.
-        let Ok(blocks) = self.data_blocks(inode) else {
-            return;
-        };
+        // The blocks mapped past the size are the directory's as well: the size is what is
+        // wrong about one that has any, and a lenient read lists them.
+        let blocks: Vec<u64> = map.blocks.iter().chain(&map.past).copied().collect();
         // An inline directory's entries are its two regions, held to the rules a block's are.
         let inline = if is_inline(inode) {
             match inline_dir_regions(inode) {
@@ -5009,6 +5091,231 @@ impl<R: Read + Seek> Reader<R> {
         self.map_window(inode, 0, want)
     }
 
+    /// Map directory `inode`'s blocks and hold its size to them.
+    ///
+    /// The size says how many blocks a listing reads and the map says which, and on a sound
+    /// directory the two are one account: the size is whole blocks, each of them mapped, and
+    /// none is mapped after the last. Where they differ, what is here is both: the blocks the
+    /// size covers, by their logical place, and the ones mapped past it, so a read that goes
+    /// on past the fault still reaches every entry the directory's blocks hold.
+    ///
+    /// An inline directory has no blocks, and its size is no count of them.
+    ///
+    /// # Errors
+    ///
+    /// As [`data_blocks`](Self::data_blocks), for the blocks the size covers. A map that does
+    /// not read past them is the fault handed back.
+    fn directory_map(&mut self, inode: &Inode) -> Result<DirectoryMap, ReadError> {
+        if is_inline(inode) {
+            return Ok(DirectoryMap {
+                blocks: Vec::new(),
+                past: Vec::new(),
+                fault: None,
+                claimed: 0,
+            });
+        }
+        let blocks = self.data_blocks(inode)?;
+        let covered = blocks.len() as u64;
+        let bound = usize::try_from(self.materialized_block_bound()).unwrap_or(usize::MAX);
+        let (past, mut fault) = match self.mapped_from(inode, covered, bound) {
+            Ok(past) => (past, None),
+            Err(e) => (
+                MappedFrom {
+                    blocks: Vec::new(),
+                    nodes: 0,
+                },
+                Some(e),
+            ),
+        };
+        let size = inode.size;
+        let whole = covered.checked_mul(self.block_size as u64) == Some(size);
+        let disagrees = if size == 0 {
+            Some("leaves the directory no block, and every directory has one")
+        } else if !size.is_multiple_of(self.block_size as u64) {
+            Some("is no whole number of blocks, which a directory's is")
+        } else if !whole {
+            Some("is more than the filesystem's blocks hold, and a directory has no holes")
+        } else if !past.blocks.is_empty() {
+            Some("ends before a block the directory maps")
+        } else if blocks.contains(&0) {
+            Some("covers a block the directory maps to none")
+        } else {
+            None
+        };
+        if fault.is_none() {
+            fault = disagrees.map(|fault| ReadError::SizeDisagreesWithMap { size, fault });
+        }
+        Ok(DirectoryMap {
+            claimed: covered + past.blocks.len() as u64 + past.nodes,
+            blocks,
+            past: past.blocks,
+            fault,
+        })
+    }
+
+    /// What regular file `inode`'s size leaves out of what it maps, or passes the reach of.
+    ///
+    /// One block beginning exactly at the size is not a disagreement, and neither is an
+    /// uninitialized extent wherever it lies: that is room set aside for data the file does
+    /// not hold yet.
+    ///
+    /// A filesystem whose last driver left inodes for its next mount to finish with holds
+    /// files whose size has been cut and whose blocks have not, so nothing is asked there.
+    fn file_size_fault(&mut self, inode: &Inode) -> Result<Option<ReadError>, ReadError> {
+        if !is_regular(inode) || self.orphans_pending() {
+            return Ok(None);
+        }
+        let size = inode.size;
+        if size > self.largest_file(inode) {
+            return Ok(Some(ReadError::SizeDisagreesWithMap {
+                size,
+                fault: "is past the end of what a file's blocks reach",
+            }));
+        }
+        if is_inline(inode) {
+            return Ok(None);
+        }
+        let past = self.mapped_from(inode, size / self.block_size as u64 + 1, 1)?;
+        Ok(
+            (!past.blocks.is_empty()).then_some(ReadError::SizeDisagreesWithMap {
+                size,
+                fault: "ends before a block the file maps",
+            }),
+        )
+    }
+
+    /// Refuse a regular file whose size and map disagree, where the policy refuses it.
+    fn hold_file_size(&mut self, inode: &Inode) -> Result<(), ReadError> {
+        match self.file_size_fault(inode)? {
+            Some(fault) => self.pass(fault),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether the filesystem records inodes a mount is still to finish with: deleted while
+    /// open, or cut short part-way. The superblock heads a list of them, and with
+    /// `orphan_file` a feature bit says the file of them holds some (documented).
+    fn orphans_pending(&self) -> bool {
+        get_u32(&self.sb_raw, LAST_ORPHAN_OFFSET) != 0
+            || self.feature.ro_compat.bits() & RO_COMPAT_ORPHAN_PRESENT != 0
+    }
+
+    /// The largest size regular file `inode` can record.
+    ///
+    /// An extent addresses a logical block in 32 bits, and the size stays below the end of
+    /// the last (documented: a file under extents is at most 2^32 blocks). A block map
+    /// reaches its direct blocks and three levels of indirection, and an inline file is held
+    /// to the same. The pinned `e2fsck` takes a size up to each and refuses the next byte,
+    /// at 1, 2 and 4 KiB blocks (observed).
+    fn largest_file(&self, inode: &Inode) -> u64 {
+        let bs = self.block_size as u64;
+        if inode.flags.contains(InodeFlags::EXTENTS) {
+            return MAX_LOGICAL_BLOCKS.saturating_mul(bs) - 1;
+        }
+        let per_block = bs / 4;
+        let reach = (1..=INDIRECT_LEVELS).fold(DIRECT_BLOCKS as u64, |sum, level| {
+            sum.saturating_add(per_block.saturating_pow(level))
+        });
+        reach.saturating_mul(bs)
+    }
+
+    /// The physical blocks `inode` maps to data at or after logical block `from`, at most
+    /// `most` of them, and how many mapping blocks finding them read.
+    ///
+    /// Only the mapping structures from `from` on are followed, so this costs a read of the
+    /// end of the map and not of the map. Each mapping block is followed once: one the map
+    /// names again is reported as [`ReadError::MappingBlockShared`], which is what bounds the
+    /// search of a map built to have no end.
+    fn mapped_from(
+        &mut self,
+        inode: &Inode,
+        from: u64,
+        most: usize,
+    ) -> Result<MappedFrom, ReadError> {
+        let mut blocks = Vec::new();
+        let mut nodes = HashSet::new();
+        if !maps_data(inode) {
+            return Ok(MappedFrom { blocks, nodes: 0 });
+        }
+        if inode.flags.contains(InodeFlags::EXTENTS) {
+            let mut leaves = Vec::new();
+            self.walk_extent_node(
+                &inode.block,
+                0,
+                &(0..u64::MAX),
+                &(from..u64::MAX),
+                &mut nodes,
+                &mut leaves,
+            )?;
+            for leaf in leaves.into_iter().filter(|leaf| leaf.initialized) {
+                let lo = u64::from(leaf.block);
+                let skip = from.saturating_sub(lo);
+                let held = (skip..u64::from(leaf.len)).map(|at| leaf.start + at);
+                blocks.extend(held.take(most - blocks.len()));
+            }
+        } else {
+            for i in usize::try_from(from).unwrap_or(usize::MAX)..DIRECT_BLOCKS {
+                let ptr = u64::from(get_u32(&inode.block, i * 4));
+                if ptr != 0 && blocks.len() < most {
+                    self.check_block(ptr)?;
+                    blocks.push(ptr);
+                }
+            }
+            let mut base = DIRECT_BLOCKS as u64;
+            for level in 1..=INDIRECT_LEVELS {
+                let slot = DIRECT_BLOCKS + level as usize - 1;
+                let root = u64::from(get_u32(&inode.block, slot * 4));
+                self.indirect_from(root, level, base, from, most, &mut nodes, &mut blocks)?;
+                base = base.saturating_add((self.block_size as u64 / 4).saturating_pow(level));
+            }
+        }
+        Ok(MappedFrom {
+            blocks,
+            nodes: nodes.len() as u64,
+        })
+    }
+
+    /// [`mapped_from`](Self::mapped_from), through the indirect block `block`, `level` levels
+    /// deep, whose own span begins at logical block `base`.
+    #[allow(clippy::too_many_arguments)]
+    fn indirect_from(
+        &mut self,
+        block: u64,
+        level: u32,
+        base: u64,
+        from: u64,
+        most: usize,
+        nodes: &mut HashSet<u64>,
+        out: &mut Vec<u64>,
+    ) -> Result<(), ReadError> {
+        let per_block = self.block_size as u64 / 4;
+        let end = base.saturating_add(per_block.saturating_pow(level));
+        if block == 0 || end <= from || out.len() >= most {
+            return Ok(());
+        }
+        if !nodes.insert(block) {
+            return Err(ReadError::MappingBlockShared { block });
+        }
+        let buf = self.block(block)?;
+        let span = per_block.saturating_pow(level - 1);
+        // The first slot whose span reaches `from`; every one after it does too.
+        let first = from.saturating_sub(base) / span;
+        for i in first..per_block {
+            if out.len() >= most {
+                break;
+            }
+            let ptr = u64::from(get_u32(&buf, i as usize * 4));
+            if level > 1 {
+                let lo = base.saturating_add(i.saturating_mul(span));
+                self.indirect_from(ptr, level - 1, lo, from, most, nodes, out)?;
+            } else if ptr != 0 {
+                self.check_block(ptr)?;
+                out.push(ptr);
+            }
+        }
+        Ok(())
+    }
+
     /// The blocks the image can actually hold: the filesystem's own block count, bounded
     /// by the blocks the source is long enough to carry.
     ///
@@ -5022,19 +5329,16 @@ impl<R: Read + Seek> Reader<R> {
             .min(self.source_len() / self.block_size as u64)
     }
 
-    /// Add directory `inode`'s logical blocks to `spent`, and say whether the sum is still
-    /// within the blocks the image holds.
+    /// Add the blocks a directory claims to `spent`, and say whether the sum is still within
+    /// the blocks the image holds.
     ///
     /// A directory has no holes and no block belongs to two, so on a sound filesystem the
     /// directories together claim no more blocks than there are. A sum past that is
     /// directories sharing their blocks or claiming blocks they do not map, and reading each
-    /// costs the length it claims: a map slot per logical block, and a read per block it
-    /// names. Held to the sum, what every directory of an image costs together is the image.
-    fn spend_directory_blocks(&mut self, spent: &mut u64, inode: &Inode) -> bool {
-        if !is_dir(inode) || is_inline(inode) {
-            return true;
-        }
-        *spent = spent.saturating_add(self.logical_block_count(inode) as u64);
+    /// costs what it claims: a map slot per logical block, and a read per block it names.
+    /// Held to the sum, what every directory of an image costs together is the image.
+    fn spend_directory_blocks(&mut self, spent: &mut u64, claimed: u64) -> bool {
+        *spent = spent.saturating_add(claimed);
         *spent <= self.materialized_block_bound()
     }
 
@@ -5342,6 +5646,7 @@ impl<R: Read + Seek> Reader<R> {
         refuse_ciphertext(inode)?;
         // The cap a whole-file read applies, applied first whatever holds the content.
         let want = self.whole_file_len(inode)?;
+        self.hold_file_size(inode)?;
         let bs = self.block_size as u64;
         let zeros = vec![0u8; self.block_size];
         if is_inline(inode) {
@@ -5459,6 +5764,11 @@ impl<R: Read + Seek> Reader<R> {
         let mut filled = 0usize;
         let want_len = usize::try_from(want).unwrap_or(usize::MAX);
         let map = self.map_window(inode, first, count)?;
+        // The end of the file is where its size is the answer, so this is where the size is
+        // held to the blocks behind it.
+        if offset + want == size {
+            self.hold_file_size(inode)?;
+        }
         // As in `read_data_to`: a run of adjacent blocks in one read, everything else a
         // block at a time.
         for run in runs(&map, self.max_run_blocks()) {
@@ -5930,9 +6240,21 @@ impl<R: Read + Seek> Reader<R> {
     /// entries than the bounds allow; [`ReadError::InodeNotADirectory`] if `inode` is not a
     /// directory; [`ReadError`] variants if the directory's blocks cannot be read or parsed.
     pub fn read_dir(&mut self, inode: &Inode) -> Result<Vec<Entry>, ReadError> {
+        let mut map = self.listed_map(inode)?;
+        self.hold_map(&mut map)?;
+        self.gather_entries(inode, map)
+    }
+
+    /// Every entry of directory `inode`, whose map is `map`, held to the bounds
+    /// [`read_dir`](Self::read_dir) states.
+    fn gather_entries(
+        &mut self,
+        inode: &Inode,
+        map: DirectoryMap,
+    ) -> Result<Vec<Entry>, ReadError> {
         let cap = self.limits.max_walk_entries.min(self.max_names());
         let mut entries = Vec::new();
-        self.for_each_dir_entry(inode, |entry| {
+        self.for_each_dir_entry(inode, map, |entry| {
             if entries.len() >= cap {
                 return Err(ReadError::WalkTooLarge { limit: cap });
             }
@@ -5942,16 +6264,8 @@ impl<R: Read + Seek> Reader<R> {
         Ok(entries)
     }
 
-    /// Walk every live entry of a directory, calling `visit` until it answers `Break`.
-    ///
-    /// The one place directory bytes become names and references: `read_dir` collects
-    /// through it, and a path resolution stops through it — so resolving a component reads
-    /// a large directory only as far as the name it is after, rather than materializing
-    /// every entry to use one.
-    fn for_each_dir_entry<F>(&mut self, inode: &Inode, mut visit: F) -> Result<(), ReadError>
-    where
-        F: FnMut(Entry) -> Result<std::ops::ControlFlow<()>, ReadError>,
-    {
+    /// The map of directory `inode`, once it is one whose names can be listed.
+    fn listed_map(&mut self, inode: &Inode) -> Result<DirectoryMap, ReadError> {
         // Asked here, where every listing passes: a directory's length is held to the
         // blocks the image has, and a regular file's is not, so a file read as a directory
         // would have its size decide how large a map is built.
@@ -5959,6 +6273,34 @@ impl<R: Read + Seek> Reader<R> {
             return Err(ReadError::InodeNotADirectory);
         }
         refuse_ciphertext(inode)?;
+        self.directory_map(inode)
+    }
+
+    /// Refuse a directory whose size and map disagree, where the policy refuses it.
+    fn hold_map(&mut self, map: &mut DirectoryMap) -> Result<(), ReadError> {
+        match map.fault.take() {
+            Some(fault) => self.pass(fault),
+            None => Ok(()),
+        }
+    }
+
+    /// Walk every live entry of a directory, calling `visit` until it answers `Break`.
+    ///
+    /// The one place directory bytes become names and references: `read_dir` collects
+    /// through it, and a path resolution stops through it — so resolving a component reads
+    /// a large directory only as far as the name it is after, rather than materializing
+    /// every entry to use one.
+    ///
+    /// `map` is the directory's, from [`listed_map`](Self::listed_map).
+    fn for_each_dir_entry<F>(
+        &mut self,
+        inode: &Inode,
+        map: DirectoryMap,
+        mut visit: F,
+    ) -> Result<(), ReadError>
+    where
+        F: FnMut(Entry) -> Result<std::ops::ControlFlow<()>, ReadError>,
+    {
         let mut on_fault = Self::read_record_fault(self.policy);
         if is_inline(inode) {
             for region in inline_dir_regions(inode)? {
@@ -5978,7 +6320,9 @@ impl<R: Read + Seek> Reader<R> {
             return Ok(());
         }
         let mut seen_blocks = HashSet::new();
-        for phys in self.data_blocks(inode)? {
+        // The blocks past the size hold entries as the ones it covers do, so a read that goes
+        // on past a size that is wrong lists them.
+        for phys in map.blocks.into_iter().chain(map.past) {
             // A directory block a mapping does not name holds no entries, and one it names
             // twice holds them once.
             if phys == 0 || !seen_blocks.insert(phys) {
@@ -6112,15 +6456,14 @@ impl<R: Read + Seek> Reader<R> {
     /// The hash index of `dir`, or `None` where it has none this reader can follow: no index
     /// flag, a filesystem without `dir_index`, a root that does not parse, an algorithm this
     /// crate does not compute, a superblock recording neither way a name's bytes hash, or a
-    /// depth past what the format allows without `largedir`.
-    fn dir_index(&mut self, dir: &Inode) -> Result<Option<DirIndex>, ReadError> {
+    /// depth past what the format allows without `largedir`. `blocks` is `dir`'s map.
+    fn dir_index(&mut self, dir: &Inode, blocks: &[u64]) -> Result<Option<DirIndex>, ReadError> {
         use crate::hash::{HashSignedness, HashVersion};
 
         if !dir.flags.contains(InodeFlags::INDEX) || !self.feature.has_dir_index() {
             return Ok(None);
         }
-        let blocks = self.data_blocks(dir)?;
-        let Some(root) = self.dir_block_at(&blocks, 0)? else {
+        let Some(root) = self.dir_block_at(blocks, 0)? else {
             return Ok(None);
         };
         let Ok((code, levels)) = read_dx_root_info(&root) else {
@@ -6152,7 +6495,7 @@ impl<R: Read + Seek> Reader<R> {
             return Ok(None);
         }
         Ok(Some(DirIndex {
-            blocks,
+            blocks: blocks.to_vec(),
             root,
             levels,
             version,
@@ -6218,7 +6561,17 @@ impl<R: Read + Seek> Reader<R> {
         if dir.flags.contains(InodeFlags::CASEFOLD) {
             return Ok(Indexed::Unusable);
         }
-        let Some(index) = self.dir_index(dir)? else {
+        if !dir.flags.contains(InodeFlags::INDEX) {
+            return Ok(Indexed::Unusable);
+        }
+        // A directory whose size and map disagree is one this reads the whole of, where a
+        // policy lets it be read at all: the index may lead into blocks the size leaves out.
+        let map = self.directory_map(dir)?;
+        if let Some(fault) = map.fault {
+            self.pass(fault)?;
+            return Ok(Indexed::Unusable);
+        }
+        let Some(index) = self.dir_index(dir, &map.blocks)? else {
             return Ok(Indexed::Unusable);
         };
         let hash = dir_hash(name, index.version, index.signedness, &self.sb.hash_seed);
@@ -6284,6 +6637,7 @@ impl<R: Read + Seek> Reader<R> {
         &mut self,
         ino: u32,
         dir: &Inode,
+        map: &DirectoryMap,
         judged: &mut HashSet<JudgedLeaf>,
         out: &mut Findings<Anomaly>,
     ) {
@@ -6295,7 +6649,7 @@ impl<R: Read + Seek> Reader<R> {
         if dir.flags.contains(InodeFlags::CASEFOLD) {
             return;
         }
-        let Ok(Some(index)) = self.dir_index(dir) else {
+        let Ok(Some(index)) = self.dir_index(dir, &map.blocks) else {
             return;
         };
         let Ok(Some(mut path)) = self.descend(&index, None) else {
@@ -6630,7 +6984,9 @@ impl<R: Read + Seek> crate::resolve::Resolve for Reader<R> {
         // for one name, and a large directory read whole per component would cost every
         // entry's allocation to use one of them.
         let mut found = None;
-        self.for_each_dir_entry(&dir.1, |e| {
+        let mut map = self.listed_map(&dir.1)?;
+        self.hold_map(&mut map)?;
+        self.for_each_dir_entry(&dir.1, map, |e| {
             Ok(if e.name == name {
                 found = Some(e.inode);
                 std::ops::ControlFlow::Break(())
@@ -6726,6 +7082,7 @@ impl<R: Read + Seek> crate::walk::Walk for Reader<R> {
             };
             self.pass(err)?;
         }
+        self.hold_file_size(&inode)?;
         Ok(WalkEntry {
             path,
             number,
@@ -6775,13 +7132,15 @@ impl<R: Read + Seek> Reader<R> {
         inode: &Inode,
         prefix: &Rc<[u8]>,
     ) -> Result<Vec<crate::walk::Unjoined<u32>>, ReadError> {
+        let mut map = self.listed_map(inode)?;
         let mut spent = self.walk_dir_blocks;
-        let within = self.spend_directory_blocks(&mut spent, inode);
+        let within = self.spend_directory_blocks(&mut spent, map.claimed);
         self.walk_dir_blocks = spent;
         if !within {
             return Err(ReadError::DirectoryBlocksShared { inode: number });
         }
-        self.walk_children(inode, prefix)
+        self.hold_map(&mut map)?;
+        self.walk_children(inode, map, prefix)
     }
 
     /// The names below directory `inode`, each beside the directory's path with its inode
@@ -6794,9 +7153,10 @@ impl<R: Read + Seek> Reader<R> {
     fn walk_children(
         &mut self,
         inode: &Inode,
+        map: DirectoryMap,
         prefix: &Rc<[u8]>,
     ) -> Result<Vec<crate::walk::Unjoined<u32>>, ReadError> {
-        let mut entries = self.read_dir(inode)?;
+        let mut entries = self.gather_entries(inode, map)?;
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         let mut children = Vec::new();
         for e in entries.into_iter().rev() {
@@ -7116,6 +7476,14 @@ fn not_found_or(path: &[u8], err: ReadError) -> TreeError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl<R: Read + Seek> Reader<R> {
+        /// The index of the directory `dir`, over its own map.
+        fn index_of(&mut self, dir: &Inode) -> Result<Option<DirIndex>, ReadError> {
+            let map = self.directory_map(dir)?;
+            self.dir_index(dir, &map.blocks)
+        }
+    }
     use crate::geometry::GrowReservation;
     use crate::materialize::{FormatOptions, format};
     use crate::source::{Metadata, TreeBuilder};
@@ -9508,7 +9876,7 @@ mod tests {
         let mut r = Reader::open(std::io::Cursor::new(&bytes)).unwrap();
         let (_, dir) = r.lookup(b"/run").unwrap();
         let index = r
-            .dir_index(&dir)
+            .index_of(&dir)
             .unwrap()
             .expect("an index this reader follows");
         let root = read_dx_entries(&index.root, DX_ROOT_COUNT_OFFSET).unwrap();
@@ -9588,7 +9956,7 @@ mod tests {
             let mut r = Reader::open(std::io::Cursor::new(&bytes)).unwrap();
             let (_, dir) = r.lookup(b"/d").unwrap();
             let index = r
-                .dir_index(&dir)
+                .index_of(&dir)
                 .unwrap()
                 .expect("an index this reader follows");
             let root = read_dx_entries(&index.root, DX_ROOT_COUNT_OFFSET).unwrap();
@@ -9624,7 +9992,7 @@ mod tests {
         let mut r = Reader::open(std::io::Cursor::new(bytes)).unwrap();
         let (_, dir) = r.lookup(b"/bigdir").unwrap();
         let index = r
-            .dir_index(&dir)
+            .index_of(&dir)
             .unwrap()
             .expect("an index this reader follows");
         let root = read_dx_entries(&index.root, DX_ROOT_COUNT_OFFSET).unwrap();
@@ -9723,7 +10091,7 @@ mod tests {
             let mut r = Reader::open(std::io::Cursor::new(&bytes)).unwrap();
             let (_, dir) = r.lookup(b"/d").unwrap();
             assert!(
-                r.dir_index(&dir).unwrap().is_some(),
+                r.index_of(&dir).unwrap().is_some(),
                 "the fixture is indexed"
             );
         }
@@ -9736,7 +10104,7 @@ mod tests {
 
         let mut r = Reader::open(std::io::Cursor::new(&bytes)).unwrap();
         let (_, dir) = r.lookup(b"/d").unwrap();
-        assert!(r.dir_index(&dir).unwrap().is_none());
+        assert!(r.index_of(&dir).unwrap().is_none());
         for name in &names {
             let mut path = b"/d/".to_vec();
             path.extend_from_slice(name);
@@ -10279,6 +10647,14 @@ mod tests {
             .with_feature("metadata_csum_seed", false)
             .expect("a known name");
         assert_eq!(o.feature.validate(), Ok(()));
+        o
+    }
+
+    /// The defaults of an ext2 filesystem, whose files are all mapped by block maps.
+    fn opts_ext2() -> FormatOptions {
+        let mut o = opts();
+        o.feature = FeatureSet::EXT2;
+        o.grow = GrowReservation::None;
         o
     }
 
@@ -10859,6 +11235,147 @@ mod tests {
         }
     }
 
+    /// `bytes` opened leniently.
+    fn leniently(bytes: &[u8]) -> Reader<std::io::Cursor<&[u8]>> {
+        Reader::open_with(
+            std::io::Cursor::new(bytes),
+            &OpenOptions::new().policy(ReadPolicy::Lenient),
+        )
+        .expect("a lenient open")
+    }
+
+    /// Whether a scan of `bytes` says `detail`.
+    fn scan_says(bytes: &[u8], detail: &str) -> bool {
+        let report = leniently(bytes).scan();
+        report.anomalies().iter().any(|a| a.detail.contains(detail))
+    }
+
+    /// The paths a lenient walk of `bytes` reaches.
+    fn paths_of(bytes: &[u8]) -> Vec<Vec<u8>> {
+        let entries = leniently(bytes).walk().expect("a lenient walk");
+        entries.into_iter().map(|e| e.path).collect()
+    }
+
+    /// Record `size` as inode `number`'s, both halves.
+    fn set_size(bytes: &mut [u8], number: u32, size: u64) {
+        let at = inode_offset(bytes, number);
+        bytes[at + 4..at + 8].copy_from_slice(&(size as u32).to_le_bytes());
+        bytes[at + 0x6c..at + 0x70].copy_from_slice(&((size >> 32) as u32).to_le_bytes());
+    }
+
+    #[test]
+    fn a_directorys_size_is_held_to_the_blocks_it_maps() {
+        // A directory of two blocks of names. Whatever else its size says, a listing taken to
+        // the size alone would leave names out or read blocks that are not there: a strict
+        // read refuses each, by every way into the directory, the scan names it, and a
+        // lenient read lists every name the directory's blocks hold.
+        let m = |mode| Metadata::new(mode, Timestamp::from_secs(1_700_000_000));
+        for mapped_by_extents in [true, false] {
+            let options = if mapped_by_extents {
+                opts_no_csum()
+            } else {
+                opts_ext2()
+            };
+            let mut src = TreeBuilder::new().directory(b"/d".to_vec(), m(0o755));
+            for i in 0..40 {
+                let name = [format!("/d/{i:03}").as_bytes(), &[b'n'; 200][..]].concat();
+                src = src.file(name, b"x".to_vec(), m(0o644));
+            }
+            let image = format(src, 16 * MIB, options).unwrap().into_bytes();
+            let mut r = Reader::open(std::io::Cursor::new(&image)).unwrap();
+            let (number, dir) = r.lookup(b"/d").unwrap();
+            assert!(dir.size > 2 * 4096, "the directory is more than one block");
+            assert_eq!(
+                dir.flags.contains(InodeFlags::EXTENTS),
+                mapped_by_extents,
+                "the fixture maps as the case says"
+            );
+            assert!(r.scan().is_clean(), "{:?}", r.scan().anomalies());
+            let first = r.read_dir(&dir).unwrap().remove(2).name;
+            let whole = paths_of(&image);
+
+            for size in [0, 4095, 4096, dir.size - 1, dir.size + 4096] {
+                let mut bytes = image.clone();
+                set_size(&mut bytes, number, size);
+                let what = format!("extents {mapped_by_extents}, size {size}");
+                let mut r = Reader::open(std::io::Cursor::new(&bytes)).unwrap();
+                let wrong = r.inode(number).unwrap();
+                let path = [b"/d/", &first[..]].concat();
+                for refused in [
+                    r.walk().map(drop),
+                    r.read_dir(&wrong).map(drop),
+                    r.lookup(&path).map(drop),
+                ] {
+                    assert!(
+                        matches!(refused, Err(ReadError::SizeDisagreesWithMap { size: s, .. }) if s == size),
+                        "{what}: {refused:?}"
+                    );
+                }
+                assert!(
+                    scan_says(&bytes, &format!("a size of {size} bytes")),
+                    "{what}"
+                );
+                assert_eq!(paths_of(&bytes), whole, "{what}");
+                let mut r = leniently(&bytes);
+                r.lookup(&path).expect("a lenient lookup");
+                assert!(!r.passed_deviations().is_empty(), "{what}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_files_size_is_held_to_the_blocks_it_maps() {
+        // Ten blocks of a file. Its size may end anywhere in the last block, at its start, or
+        // past it, where the rest is a hole. One that leaves a block out altogether is a file
+        // cut short, and one past what the map reaches is no file's.
+        let m = Metadata::new(0o644, Timestamp::from_secs(1_700_000_000));
+        for (options, largest) in [
+            (opts_no_csum(), (1u64 << 44) - 1),
+            (opts_ext2(), 4_402_345_721_856),
+        ] {
+            let source = TreeBuilder::new().file(b"/f".to_vec(), vec![7; 40_000], m);
+            let image = format(source, 16 * MIB, options).unwrap().into_bytes();
+            let number = Reader::open(std::io::Cursor::new(&image))
+                .unwrap()
+                .lookup(b"/f")
+                .unwrap()
+                .0;
+            let last = 9 * 4096;
+            for (size, sound) in [
+                (last, true),
+                (last + 1, true),
+                (45_000, true),
+                (largest, true),
+                (last - 1, false),
+                (100, false),
+                (0, false),
+                (largest + 1, false),
+            ] {
+                let mut bytes = image.clone();
+                set_size(&mut bytes, number, size);
+                let mut r = Reader::open(std::io::Cursor::new(&bytes)).unwrap();
+                let inode = r.inode(number).unwrap();
+                let walked = r.walk();
+                assert_eq!(walked.is_ok(), sound, "size {size}: {walked:?}");
+                if size <= 45_000 && size != 0 {
+                    let read = r.read_data(&inode);
+                    assert_eq!(read.is_ok(), sound, "size {size}: {read:?}");
+                    let read = r.read_data_to(&inode, std::io::sink());
+                    assert_eq!(read.is_ok(), sound, "size {size}: {read:?}");
+                }
+                let named = scan_says(&bytes, &format!("a size of {size} bytes"));
+                assert_eq!(named, !sound, "size {size}");
+                leniently(&bytes).walk().expect("a lenient walk");
+
+                // A mount still to finish with an inode may have cut its size and not yet its
+                // blocks, and the superblock says when there is one.
+                bytes[1024 + LAST_ORPHAN_OFFSET] = 12;
+                let mut r = Reader::open(std::io::Cursor::new(&bytes)).unwrap();
+                r.walk().expect("a size a mount is still to finish with");
+            }
+        }
+    }
+
     #[test]
     fn directories_claiming_more_blocks_than_the_image_holds_stop_being_walked() {
         // Eight directories each claim every block of the image and name the same thousand,
@@ -10924,7 +11441,7 @@ mod tests {
         // the blocks it names, so together they claim fewer than the image holds and the
         // scan walks every one.
         for number in [3u32, 4, 5] {
-            craft_extent_inode(&mut bytes, number, 0o040755, 4, 4000, 2000, 4000 * 4096);
+            craft_extent_inode(&mut bytes, number, 0o040755, 1, 4000, 2000, 4000 * 4096);
         }
 
         let mut r = Reader::open_with(
