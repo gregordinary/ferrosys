@@ -6499,11 +6499,22 @@ impl<R: Read + Seek> Reader<R> {
         )
     }
 
-    /// Refuse a node whose size and map disagree, where the policy refuses it.
+    /// Refuse a node whose size and map disagree, or whose map does not read, where the policy
+    /// refuses it.
+    ///
+    /// A map that does not read is a file whose content does not, which a lenient walk has no
+    /// reason to stop at: the name, its metadata and every file after it are still there. The
+    /// read of the content meets the fault again.
     fn hold_file_size(&mut self, inode: &Inode) -> Result<(), ReadError> {
-        match self.file_size_fault(inode)? {
-            Some(fault) => self.pass(fault),
-            None => Ok(()),
+        let fault = match self.file_size_fault(inode) {
+            Ok(None) => return Ok(()),
+            Ok(Some(fault)) => fault,
+            Err(fault) => fault,
+        };
+        match TreeError::from(fault.clone()) {
+            TreeError::Malformed { .. } => self.pass(fault),
+            // The source failed, or the map is kept in a way this reader does not follow.
+            _ => Err(fault),
         }
     }
 

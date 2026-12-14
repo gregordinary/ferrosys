@@ -2927,18 +2927,13 @@ fn a_socket_is_a_typed_error_rather_than_a_missing_file() {
 fn atomic_leaves_the_destination_alone_when_the_walk_fails() {
     // A walk fails part-way, and a named destination is created and truncated before it
     // starts — so without `--atomic` the archive that was already there is gone, replaced
-    // by the fragment written up to the refusal. A file whose one block lies past the end of
-    // the image is met where its content is read, and a strict read stops there; what is
-    // being pinned is the destination's contents, not the refusal.
+    // by the fragment written up to the refusal. A changed byte of file data is met where the
+    // file's content is read, and a strict read stops there; what is being pinned is the
+    // destination's contents, not the refusal.
     let dir = scratch();
-    let image = at(&dir, "fs.img");
+    let image = btrfs_written(&dir, "altered.img");
     let path = image.to_str().expect("a text path");
-    build_unchecked_files(&dir, path, &["a", "b"]);
-    let mut bytes = std::fs::read(&image).expect("read");
-    // The first extent's block, after the header's twelve bytes and eight of its own.
-    let extent = inode_offset(path, &bytes, "/b") + 0x28 + 12 + 8;
-    bytes[extent..extent + 4].copy_from_slice(&0x00ff_ffffu32.to_le_bytes());
-    std::fs::write(&image, &bytes).expect("write");
+    change_a_byte_of_the_large_file(&image);
 
     let out_tar = at(&dir, "existing.tar");
     let previous = b"the archive that was already there";
@@ -2972,10 +2967,27 @@ fn atomic_leaves_the_destination_alone_when_the_walk_fails() {
         previous,
         "written in place, a failed walk does replace what was there"
     );
+}
 
-    // Without `--strict` the same image is written whole: zeros stand for the content that
-    // does not read, at the file's own length, and the run names the file and says so in its
-    // status.
+/// Content the filesystem cannot give at all is zeros at the file's own length, and the files
+/// beside it are written as they are.
+#[test]
+fn a_file_whose_content_does_not_read_is_written_as_zeros_and_named() {
+    let dir = scratch();
+    let image = at(&dir, "fs.img");
+    let path = image.to_str().expect("a text path");
+    build_unchecked_files(&dir, path, &["a", "b"]);
+    let mut bytes = std::fs::read(&image).expect("read");
+    // The first extent's block, after the header's twelve bytes and eight of its own: one past
+    // the end of the image.
+    let extent = inode_offset(path, &bytes, "/b") + 0x28 + 12 + 8;
+    bytes[extent..extent + 4].copy_from_slice(&0x00ff_ffffu32.to_le_bytes());
+    std::fs::write(&image, &bytes).expect("write");
+    let out = run(&["extract", "--strict", path, "--to-tar", "-"]);
+    assert_eq!(code(&out), IMAGE_BAD);
+
+    // Without `--strict` the image is written whole, and the run names the file and says so in
+    // its status.
     let out = run(&["extract", path, "--to-tar", "-"]);
     assert_eq!(code(&out), DEVIATED);
     let mut members = std::collections::BTreeMap::new();
@@ -5723,6 +5735,21 @@ fn amend_image(image: &Path, offset: u64, len: usize, edit: impl FnOnce(&mut [u8
 /// Where the second copy of a btrfs superblock sits.
 const BTRFS_SECOND_SUPERBLOCK: u64 = 64 << 20;
 
+/// Change one byte of the data of the large file [`btrfs_written`] puts in `image`.
+///
+/// The file's bytes are each a function of its position, and are found by searching for them:
+/// the damage lands inside the file without translating an address.
+fn change_a_byte_of_the_large_file(image: &Path) {
+    let bytes = std::fs::read(image).expect("read the image");
+    let marker: Vec<u8> = (0..64u32).map(|at| (at % 251) as u8).collect();
+    let found = bytes
+        .windows(marker.len())
+        .position(|window| window == marker.as_slice())
+        .expect("the large file's bytes are in the image");
+    drop(bytes);
+    amend_image(image, found as u64 + 10, 1, |byte| byte[0] ^= 0xff);
+}
+
 /// A file whose bytes changed under sound metadata is found wherever its bytes are read, and
 /// by nothing that reads metadata alone.
 ///
@@ -5738,16 +5765,7 @@ fn a_btrfs_file_whose_bytes_changed_is_found_by_every_read_of_them() {
     let image = btrfs_written(&dir, "altered.img");
     let path = image.to_str().expect("a text path");
 
-    // The large file's own bytes, each a function of its position, found by searching for
-    // them: the damage lands inside the file without translating an address.
-    let bytes = std::fs::read(&image).expect("read the image");
-    let marker: Vec<u8> = (0..64u32).map(|at| (at % 251) as u8).collect();
-    let found = bytes
-        .windows(marker.len())
-        .position(|window| window == marker.as_slice())
-        .expect("the large file's bytes are in the image");
-    drop(bytes);
-    amend_image(&image, found as u64 + 10, 1, |byte| byte[0] ^= 0xff);
+    change_a_byte_of_the_large_file(&image);
 
     let report = String::from_utf8_lossy(&ok(&["inspect", path])).into_owned();
     assert!(report.contains("no findings"), "{report}");

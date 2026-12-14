@@ -58,8 +58,6 @@ pub enum Property {
     ChangeTime,
     /// The modification time.
     ModificationTime,
-    /// The birth time: when the entry was created, where its source says.
-    BirthTime,
     /// How finely a recorded time is stored — a time kept, but rounded.
     TimePrecision,
     /// The entry's name, exactly as it was given.
@@ -67,6 +65,8 @@ pub enum Property {
     /// The BSD flags a Darwin filesystem records, `UF_HIDDEN` and the rest, which no other
     /// family's vocabulary holds.
     BsdFlags,
+    /// The birth time: when the entry was created, where its source says.
+    BirthTime,
 }
 
 impl Property {
