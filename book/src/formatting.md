@@ -2172,10 +2172,11 @@ A shortcut would be right on every image this crate could produce, and wrong on 
 images it is pointed at. The failure is not an error. It is a successful read of the wrong
 bytes.
 
-A chunk whose copies are *pieces* rather than whole copies needs more than the device in
-hand, so a striped profile is refused by name. So is a profile word the format does not
-define, because nothing says what its stripes are. Neither is treated as though the first
-stripe were the chunk.
+A chunk whose stripes are *pieces* rather than whole copies is read from every place a piece
+is at, so one striped over several is refused by name. So is a profile word the format does
+not define, because nothing says what its stripes are. Neither is treated as though the first
+stripe were the chunk. The one case where it is: `mkfs.btrfs -d raid0` on a single device
+writes a chunk of one stripe, which holds the whole run in order and is read as that.
 
 ### The copies of the superblock
 
@@ -2294,7 +2295,7 @@ name saying what it would take, rather than by an unexpected value:
   filesystem as damaged.
 - A filesystem spanning more than one device. The image in hand is then a part of it rather
   than the whole.
-- A chunk profile whose stripes are not copies.
+- A chunk profile whose stripes are not copies, but for `raid0` over one stripe.
 - A file whose bytes are stored in an encoding this build has no decoder for. The refusal
   names the algorithm and the Cargo feature that compiles its decoder.
 

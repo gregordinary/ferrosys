@@ -98,8 +98,9 @@
 //! The `incompat` feature word is the format telling a reader in advance that it will not
 //! understand what follows, so a bit outside [`SUPPORTED_INCOMPAT`] is a refusal naming the
 //! feature rather than a read that guesses. So is a filesystem spanning more than one device,
-//! and a chunk whose copies are pieces rather than whole — each of those is a filesystem that
-//! is entirely well-formed, and the refusal says what it would take to read it. Every checksum
+//! and a chunk striped over more than one place, whose stripes are pieces rather than copies —
+//! each of those is a filesystem that is entirely well-formed, and the refusal says what it
+//! would take to read it. Every checksum
 //! algorithm the format defines is verified, and a value it does not define is
 //! [`ReadError::UnsupportedChecksum`].
 //!

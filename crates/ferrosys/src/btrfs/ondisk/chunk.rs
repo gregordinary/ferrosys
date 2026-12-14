@@ -115,6 +115,12 @@ impl BlockGroupFlags {
             || profile == Self::RAID6.0
     }
 
+    /// Whether this chunk is `raid0`: pieces across its stripes and nothing more, so that with
+    /// one stripe the stripe is the chunk.
+    pub(in crate::btrfs) const fn is_unmirrored_stripe(self) -> bool {
+        self.0 & Self::PROFILE_MASK.0 == Self::RAID0.0
+    }
+
     /// The name the profile is known by, or [`None`] where the word carries a combination the
     /// format does not define.
     #[must_use]

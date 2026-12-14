@@ -24,10 +24,12 @@
 //!
 //! # What it refuses
 //!
-//! A chunk whose stripes are pieces rather than copies needs more than one device to read, and
+//! A chunk whose stripes are pieces rather than copies needs every device a piece is on, and
 //! a chunk whose profile the format does not define means nothing at all. Both are refused by
 //! name rather than translated as though the first stripe were the whole of them — a wrong
-//! translation is a successful read of the wrong bytes.
+//! translation is a successful read of the wrong bytes. A chunk striped across one device is
+//! the case where the first stripe *is* the whole: `mkfs.btrfs` writes one for `raid0` on a
+//! single device (observed), and it maps as a `single` chunk does.
 //!
 //! This module is pure: it holds a map and answers questions about it. Reading the chunk tree
 //! that fills it is [`Volume`](super::Volume)'s.
@@ -107,9 +109,10 @@ impl ChunkMap {
     /// # Errors
     ///
     /// [`ReadError::BadChunk`] for a chunk that cannot describe a mapping — no length, no
-    /// stripes, a profile whose stripes are not copies, a placement that leaves the device, or
-    /// a logical run that leaves the 64-bit range. [`ReadError::ChunkOverlap`] where the run
-    /// meets one already in the map, since two mappings for one address is two answers.
+    /// stripes, a placement that leaves the device, or a logical run that leaves the 64-bit
+    /// range. [`ReadError::UnsupportedProfile`] for a profile whose stripes are not copies,
+    /// but for one `raid0` stripe, which is the whole chunk. [`ReadError::ChunkOverlap`] where
+    /// the run meets one already in the map, since two mappings for one address is two answers.
     pub fn insert(
         &mut self,
         key: &DiskKey,
@@ -177,7 +180,11 @@ impl ChunkMap {
                 fault: "a chunk records no copy of itself",
             });
         }
-        if !chunk.ty.is_mirrored() {
+        // Striped without redundancy over one stripe, every piece is in that stripe in order.
+        // The other striped profiles have no such form: a mirrored pair and a parity are each
+        // more than one stripe.
+        let whole_in_one = chunk.ty.is_unmirrored_stripe() && chunk.num_stripes == 1;
+        if !chunk.ty.is_mirrored() && !whole_in_one {
             return Err(ReadError::UnsupportedProfile {
                 logical,
                 flags: chunk.ty.bits(),
@@ -477,17 +484,19 @@ mod tests {
 
     #[test]
     fn a_chunk_whose_stripes_are_pieces_rather_than_copies_is_refused_by_name() {
-        // Every striped profile needs more than one device to read. Translating one through
-        // its first stripe would hand back every *n*th piece of the run as though it were the
-        // run.
+        // A run striped across several places is read from all of them. Translating one
+        // through its first stripe would hand back every *n*th piece of the run as though it
+        // were the run. One stripe of a profile that mirrors pairs or keeps a parity is a form
+        // the format does not have.
         let mut map = ChunkMap::new();
-        for striped in [
-            BlockGroupFlags::RAID0,
-            BlockGroupFlags::RAID10,
-            BlockGroupFlags::RAID5,
-            BlockGroupFlags::RAID6,
+        let two = [(DEVID, 0), (DEVID, 2 << 20)];
+        for (striped, stripes) in [
+            (BlockGroupFlags::RAID0, &two[..]),
+            (BlockGroupFlags::RAID10, &two[..1]),
+            (BlockGroupFlags::RAID5, &two[..1]),
+            (BlockGroupFlags::RAID6, &two[..1]),
         ] {
-            let (chunk, buf) = record(1 << 20, BlockGroupFlags::DATA | striped, &[(DEVID, 0)]);
+            let (chunk, buf) = record(1 << 20, BlockGroupFlags::DATA | striped, stripes);
             assert!(matches!(
                 map.insert(&key_at(0), &chunk, &buf, DEVID, DEVICE_BYTES),
                 Err(ReadError::UnsupportedProfile { .. })
@@ -504,6 +513,23 @@ mod tests {
             map.insert(&key_at(0), &chunk, &buf, DEVID, DEVICE_BYTES),
             Err(ReadError::UnsupportedProfile { .. })
         ));
+    }
+
+    #[test]
+    fn a_chunk_striped_over_one_stripe_maps_as_the_run_it_is() {
+        // What `mkfs.btrfs -d raid0` writes on one device (observed): every piece of the run
+        // is in the one stripe, in order.
+        let mut map = ChunkMap::new();
+        let (chunk, buf) = record(
+            1 << 20,
+            BlockGroupFlags::DATA | BlockGroupFlags::RAID0,
+            &[(DEVID, 3 << 20)],
+        );
+        map.insert(&key_at(0), &chunk, &buf, DEVID, DEVICE_BYTES)
+            .expect("one stripe is the whole chunk");
+        for at in [0, 64 << 10, (1 << 20) - 4096] {
+            assert_eq!(map.translate(at, 4096).expect("mapped"), (3 << 20) + at);
+        }
     }
 
     #[test]
