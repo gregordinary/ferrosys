@@ -8,11 +8,14 @@ reads the workflow and the registry a preflight run wrote and fails where they p
   * a workflow step no gate accounts for, or a gate naming a step the workflow dropped;
   * a mirrored step whose command is not the command its gate runs, token for token;
   * a mirrored step that runs more than one command, which belongs in a script both call;
-  * an environment variable the workflow gives a step that its gate does not run under;
+  * a variable the workflow gives a step that its gate does not run under, or the reverse;
+  * a step no gate mirrors whose script is not the one read when it was recorded here;
   * a pin the local run asserts that the workflow states differently;
-  * an action, or a version of one, that nothing here has acknowledged.
+  * an action, or a version of one, that nothing here has acknowledged;
+  * a trigger, a permission, a runner or a workflow-wide variable other than the ones here.
 
     workflow-parity.py <ci.yml> <registry>
+    workflow-parity.py --digests <ci.yml>      what to record for the steps no gate mirrors
 
 The registry is tab-separated, one line a record:
 
@@ -23,45 +26,91 @@ The registry is tab-separated, one line a record:
 
 where the fields that hold several words separate them with the unit separator.
 
-The workflow is read by its shape, which is the shape this file is written in: jobs two
-spaces in, their keys four, steps six, a step's keys eight. A construct outside that shape
-is reported and fails, because a step this cannot read is a command it cannot compare.
+The workflow is read as the part of YAML it is written in, and a key or a construct this
+does not model is reported and fails: a step that is never reached, a job whose failure is
+forgiven and a shell that ignores one each begin with a key, and a key passed over is a gate
+switched off in silence. Each run then makes the edits in `EDITS`, every one of which
+switches something off, and fails where one of them goes unreported.
 """
 
+import hashlib
 import re
 import shlex
 import sys
 
 UNIT = "\x1f"
 
-# Steps deliberately not mirrored, and why. Everything else must be a gate.
+# Steps deliberately not mirrored, and why, each with the digest of its script in every job
+# that has one. Everything else must be a gate.
+#
+# A step no gate mirrors is one nothing compares, and a name says nothing of what runs under
+# it: its script may export a variable to every step after it, or drop the assertion it is
+# there for. So the script is held to the one that was read when the digest was recorded,
+# with the pins of its job it names. After an edit, read the step and record what
+# `--digests` prints.
 NOT_APPLICABLE = {
-    "Toolchain": "rust-toolchain.toml pins the local channel, and the book gate names it "
-                 "for the rustdoc mdbook spawns outside the tree",
-    "Toolchain and target": "the cross gates install their own targets",
-    "Install the pinned nightly for rustdoc JSON": "the public API gate installs it",
-    "Install MSRV toolchain": "the MSRV gate installs it",
-    "Install mdbook": "the book gate requires the pinned mdbook on PATH",
-    "Install cargo-deny": "the dependency gate requires the pinned cargo-deny on PATH",
-    "Install cargo-semver-checks":
+    "Toolchain": (
+        "rust-toolchain.toml pins the local channel, and the book gate names it for the "
+        "rustdoc mdbook spawns outside the tree",
+        {"check": "75c0fa7b71e29a14", "deny": "75c0fa7b71e29a14", "book": "17dd2b7bcfa9d7f0"},
+    ),
+    "Toolchain and target": (
+        "the cross gates install their own targets",
+        {"cross": "96a6d1fe8bbcc82b"},
+    ),
+    "Install the pinned nightly for rustdoc JSON": (
+        "the public API gate installs it",
+        {"public-api": "ba99ee6443f157f8"},
+    ),
+    "Install MSRV toolchain": (
+        "the MSRV gate installs it",
+        {"msrv": "f339834eeef3bf0a"},
+    ),
+    "Install mdbook": (
+        "the book gate requires the pinned mdbook on PATH",
+        {"book": "43f7a19def4d5bcb"},
+    ),
+    "Install cargo-deny": (
+        "the dependency gate requires the pinned cargo-deny on PATH",
+        {"deny": "231341cf4aa4a852"},
+    ),
+    "Install cargo-semver-checks": (
         "the version gate requires the pinned cargo-semver-checks on PATH",
-    "Install the distribution packages the gates and the oracle builds need":
+        {"public-api": "7319258ee602dbc5"},
+    ),
+    "Install the distribution packages the gates and the oracle builds need": (
         "getfattr is required on PATH, and the oracles are asserted where the workflow "
         "builds them",
-    "Build e2fsprogs, put it on PATH, pin its config, assert the version":
+        {"check": "a1ca4351f6beda69"},
+    ),
+    "Build e2fsprogs, put it on PATH, pin its config, assert the version": (
         "the version already on PATH is asserted",
-    "Build dosfstools and mtools, put them on PATH, assert the versions":
+        {"check": "8003047a339ae3f1"},
+    ),
+    "Build dosfstools and mtools, put them on PATH, assert the versions": (
         "the versions already on PATH are asserted",
-    "Build exfatprogs, put it on PATH, assert the version":
+        {"check": "be2116d46c7db4b0"},
+    ),
+    "Build exfatprogs, put it on PATH, assert the version": (
         "the version already on PATH is asserted",
-    "Build the exFAT populator, put it on PATH, assert the version":
+        {"check": "950851e45ad16a76"},
+    ),
+    "Build the exFAT populator, put it on PATH, assert the version": (
         "the version already on PATH is asserted",
-    "Build the codec reference, put it on PATH, assert the version":
+        {"check": "6a9b85496a877349"},
+    ),
+    "Build the codec reference, put it on PATH, assert the version": (
         "the version already on PATH is asserted",
-    "Build btrfs-progs, put it on PATH, assert the version":
+        {"check": "51380db661f593fd"},
+    ),
+    "Build btrfs-progs, put it on PATH, assert the version": (
         "the version already on PATH is asserted",
-    "Fetch the APFS corpus and assert its hash":
+        {"check": "2768889af5348680"},
+    ),
+    "Fetch the APFS corpus and assert its hash": (
         "the corpus already in the cache is asserted",
+        {"check": "a3ead8d64c74b49b"},
+    ),
 }
 
 # Each workflow step, and the gate that mirrors it, by the label that gate registers.
@@ -118,145 +167,224 @@ MIRRORED = {
         "advisories, licenses, sources",
 }
 
-# The actions the workflow runs, each at the version acknowledged here. An action's body is
-# somebody else's script, so a new one, or a new version of one, is a new thing running on
-# the runner that nothing here has read.
-ACTIONS = {"actions/checkout": "v5", "actions/cache": "v5"}
+# The actions the workflow runs, each at the version acknowledged here, with the inputs it is
+# given. An action's body is somebody else's script, so a new one, or a new version of one, is
+# a new thing running on the runner that nothing here has read, and an input nothing here
+# names decides what it does: checkout given a `ref` tests another tree.
+ACTIONS = {
+    "actions/checkout": ("v5", set()),
+    "actions/cache": ("v5", {"path", "key"}),
+}
+
+# What decides when the workflow runs, what its token may do, and what every step of it runs
+# under. Each is a line nobody reads twice, and each one changed stops the gates or opens
+# them to a stranger.
+WORKFLOW = {
+    "on": {"push": {"branches": "[main]"}, "pull_request": None},
+    "env": {"CARGO_TERM_COLOR": "always"},
+    "permissions": {"contents": "read"},
+}
+
+# The runner every job names: GitHub's image pinned, and a self-hosted runner's own.
+RUNS_ON = (
+    "${{ github.server_url == 'https://github.com' && 'ubuntu-24.04' || 'ubuntu-latest' }}"
+)
+
+# The keys this models, of a job and of a step. A condition, a forgiven failure, a timeout
+# and a shell are none of them, and each can switch a gate off.
+JOB_KEYS = {"name", "runs-on", "env", "strategy", "steps"}
+RUN_KEYS = {"name", "run", "env"}
+USES_KEYS = {"name", "uses", "with"}
 
 # Variables a gate may be given here that the workflow gives its step another way: the
 # target directory this run keeps to itself, and the channel the book job writes into the
 # job's environment from rust-toolchain.toml.
 LOCAL_ONLY = {"CARGO_TARGET_DIR", "RUSTUP_TOOLCHAIN"}
 
-# Variables that change what a compiler accepts. A gate runs under exactly the value its
-# step has, and under none where the step has none.
-BOTH_WAYS = {"RUSTFLAGS", "RUSTDOCFLAGS"}
-
 # A job's `env:` entry that names what a later step downloads. It is a pin, held through
-# the registry's `env` records, and no step runs under it.
+# the registry's `env` records and the digest of the step that reads it, and no step runs
+# under it.
 PIN = re.compile(r"_(VERSION|SHA256_[A-Z0-9_]+)$")
 
 
-def unquote(value):
-    value = value.strip()
-    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+class Unread(Exception):
+    """A line of the workflow outside what this models."""
+
+    def __init__(self, number, what):
+        super().__init__(f"line {number}: {what}")
+
+
+KEY = re.compile(r"^([A-Za-z_][\w.-]*):(?: +(.*))?$")
+
+
+class Reader:
+    """The part of YAML the workflow is written in: mappings, lists, plain and quoted
+    scalars on one line, and `|` blocks. Anything else is [`Unread`], the forms that change
+    what a line means among them: a comment after a value, an anchor, a scalar that runs on.
+    """
+
+    def __init__(self, text):
+        self.lines = text.split("\n")
+        self.at = 0
+
+    def peek(self):
+        """The next line holding anything, as its number, its indent and its text."""
+        while self.at < len(self.lines):
+            line = self.lines[self.at]
+            text = line.strip()
+            if text and not text.startswith("#"):
+                indent = len(line) - len(line.lstrip(" "))
+                if line[indent] == "\t":
+                    raise Unread(self.at + 1, "a tab where the indent is")
+                return self.at + 1, indent, text
+            self.at += 1
+        return None
+
+    def node(self, indent):
+        """The mapping or the list whose lines begin `indent` spaces in."""
+        number, _, text = self.peek()
+        if text.startswith("- "):
+            return self.sequence(indent)
+        if not KEY.match(text):
+            raise Unread(number, f"neither a key nor a list item: {text}")
+        return self.mapping(indent)
+
+    def sequence(self, indent):
+        items = []
+        while (found := self.peek()) and found[1] == indent and found[2].startswith("- "):
+            # The item is a mapping whose first key stands two columns past the dash.
+            line = self.lines[self.at]
+            self.lines[self.at] = line[:indent] + "  " + line[indent + 2:]
+            _, inner, text = self.peek()
+            if inner != indent + 2 or not KEY.match(text):
+                raise Unread(found[0], f"a list item that opens on no key: {found[2]}")
+            items.append((found[0], self.mapping(inner)))
+        self.ends(indent)
+        return items
+
+    def mapping(self, indent):
+        out = {}
+        while (found := self.peek()) and found[1] == indent:
+            number, _, text = found
+            match = KEY.match(text)
+            if not match:
+                raise Unread(number, f"no key this reads: {text}")
+            key, value = match.group(1), match.group(2)
+            if key in out:
+                raise Unread(number, f"a second {key!r} in one mapping")
+            self.at += 1
+            if value == "|":
+                out[key] = self.block(indent)
+            elif value:
+                out[key] = scalar(number, value)
+            else:
+                inner = self.peek()
+                out[key] = self.node(inner[1]) if inner and inner[1] > indent else None
+        self.ends(indent)
+        return out
+
+    def ends(self, indent):
+        """What follows a node stands further left; anything deeper belongs to nothing."""
+        found = self.peek()
+        if found and found[1] > indent:
+            raise Unread(found[0], f"an indent nothing opens: {found[2]}")
+
+    def block(self, indent):
+        """The text of a `|` block: every line deeper than its key, less their indent."""
+        taken = []
+        while self.at < len(self.lines):
+            line = self.lines[self.at]
+            if line.strip() and len(line) - len(line.lstrip(" ")) <= indent:
+                break
+            taken.append(line)
+            self.at += 1
+        while taken and not taken[-1].strip():
+            taken.pop()
+        if not taken:
+            raise Unread(self.at, "a block that holds nothing")
+        width = len(taken[0]) - len(taken[0].lstrip(" "))
+        return "\n".join(line[width:] for line in taken)
+
+
+def scalar(number, value):
+    """A value on its key's line, unquoted."""
+    if value[0] in "\"'":
+        if len(value) < 2 or value[-1] != value[0] or value[0] in value[1:-1] or "\\" in value:
+            raise Unread(number, f"a quoted value of a form this does not read: {value}")
         return value[1:-1]
+    if value[0] in "&*!>|@`%{" or " #" in value or ": " in value:
+        raise Unread(number, f"a value of a form this does not read: {value}")
     return value
 
 
-def read_workflow(path):
-    """The workflow's jobs: each one's environment, matrix rows and steps."""
-    jobs, problems = {}, []
-    job = step = None
-    block = None            # (owner dict, key, indent) while inside a `|` scalar
-    section = None          # "job-env", "step-env", "with", or None
-    in_jobs = False
-    matrix_row = None
+def unmodelled(where, number, found, modelled):
+    """A problem for each key of `found` that `modelled` does not hold."""
+    return [
+        f"UNMODELLED: {where} (line {number}) has {key!r}, which this does not read"
+        for key in found if key not in modelled
+    ]
 
-    def close_block():
-        nonlocal block
-        block = None
 
-    for number, raw in enumerate(open(path, encoding="utf-8"), start=1):
-        line = raw.rstrip("\n")
-        indent = len(line) - len(line.lstrip(" "))
-        text = line.strip()
+def read_workflow(text):
+    """The workflow's jobs, each one's environment, matrix rows and steps, and what about the
+    workflow is not what this models."""
+    try:
+        reader = Reader(text)
+        workflow = reader.node(0)
+        if reader.peek():
+            raise Unread(reader.peek()[0], "a line after the workflow ends")
+    except Unread as error:
+        return {}, [f"UNREAD: {error}"]
 
-        if block is not None:
-            owner, key, at = block
-            if not text or indent >= at:
-                owner[key].append(line[at:] if text else "")
-                continue
-            close_block()
-
-        if not text or text.startswith("#"):
+    jobs, problems = {}, unmodelled("the workflow", 1, workflow, {"name", "jobs", *WORKFLOW})
+    for key, held in WORKFLOW.items():
+        if workflow.get(key) != held:
+            problems.append(f"WORKFLOW: `{key}:` is {workflow.get(key)!r}; {held!r} is held here")
+    for job_name, body in (workflow.get("jobs") or {}).items():
+        where = f"the job {job_name!r}"
+        if not isinstance(body, dict):
+            problems.append(f"UNMODELLED: {where} is no mapping")
             continue
-        if indent == 0:
-            in_jobs = text == "jobs:"
-            job = step = section = None
-            continue
-        if not in_jobs:
-            continue
-
-        if indent == 2 and text.endswith(":"):
-            job = {"env": {}, "matrix": [], "steps": []}
-            jobs[text[:-1]] = job
-            step = section = matrix_row = None
-            continue
-        if job is None:
-            problems.append(f"line {number}: a key outside any job: {text}")
-            continue
-
-        if indent == 4:
-            section = "job-env" if text == "env:" else None
-            step = None
-            continue
-        if section == "job-env" and indent == 6:
-            key, _, value = text.partition(":")
-            job["env"][key.strip()] = unquote(value)
-            continue
-
-        # A matrix row: `- target: x` and the keys under it, anywhere under `strategy:`.
-        row = re.match(r"^- (target|flags):\s*(.*)$", text)
-        if row and indent == 10 and step is None:
-            matrix_row = {row.group(1): unquote(row.group(2))}
-            job["matrix"].append(matrix_row)
-            continue
-        if matrix_row is not None and indent == 12 and step is None:
-            key, _, value = text.partition(":")
-            matrix_row[key.strip()] = unquote(value)
-            continue
-
-        if indent == 6 and text.startswith("- "):
-            step = {"name": None, "run": None, "uses": None, "env": {}, "line": number}
-            job["steps"].append(step)
-            section = None
-            text, indent = text[2:], 8
-        if step is None:
-            continue
-
-        if indent == 8:
-            key, _, value = text.partition(":")
-            key, value = key.strip(), value.strip()
-            section = None
-            if key == "name":
-                step["name"] = unquote(value)
-            elif key == "uses":
-                step["uses"] = value
-            elif key == "run":
-                if value == "|":
-                    step["run"] = []
-                    block = (step, "run", 10)
-                elif value.startswith((">", "|")):
-                    problems.append(
-                        f"line {number}: a `run:` scalar of a kind this does not read: {value}"
-                    )
-                else:
-                    step["run"] = [value]
-            elif key == "env":
-                section = "step-env"
-            elif key == "with":
-                section = "with"
-            elif key in ("id", "if"):
-                pass
-            else:
-                problems.append(f"line {number}: a step key this does not read: {key}")
-            continue
-        if indent == 10 and section == "step-env":
-            key, _, value = text.partition(":")
-            step["env"][key.strip()] = unquote(value)
-            continue
-        if indent >= 10 and section == "with":
-            continue
-        # Anything else under a job is its `runs-on`, `strategy` and the like, which carry
-        # no command.
+        problems += unmodelled(where, 1, body, JOB_KEYS)
+        if body.get("runs-on") != RUNS_ON:
+            problems.append(f"RUNNER: {where} runs on {body.get('runs-on')!r}")
+        strategy = body.get("strategy") or {}
+        matrix = strategy.get("matrix") or {}
+        problems += unmodelled(f"the strategy of {where}", 1, strategy, {"fail-fast", "matrix"})
+        problems += unmodelled(f"the matrix of {where}", 1, matrix, {"include"})
+        job = {
+            "env": body.get("env") or {},
+            "matrix": [row for _, row in matrix.get("include") or []],
+            "steps": [],
+        }
+        if not body.get("steps"):
+            problems.append(f"UNMODELLED: {where} has no steps")
+        for number, step in body.get("steps") or []:
+            kind = USES_KEYS if "uses" in step else RUN_KEYS
+            problems += unmodelled(f"a step of {where}", number, step, kind)
+            job["steps"].append({
+                "name": step.get("name"), "run": step.get("run"), "uses": step.get("uses"),
+                "with": step.get("with") or {}, "env": step.get("env") or {}, "line": number,
+            })
+        jobs[job_name] = job
     return jobs, problems
 
 
-def commands(run_lines):
+def digest(step, job):
+    """What an unmirrored step runs: its script and its own variables, and the pins of its
+    job the script names."""
+    named = {
+        key: value for key, value in job["env"].items()
+        if re.search(r"\b" + re.escape(key) + r"\b", step["run"])
+    }
+    given = "".join(f"{key}={value}\n" for key, value in sorted({**named, **step["env"]}.items()))
+    return hashlib.sha256((given + step["run"]).encode()).hexdigest()[:16]
+
+
+def commands(script):
     """The commands a `run:` holds: comment and blank lines out, continuations joined."""
     out, pending = [], ""
-    for line in run_lines:
+    for line in script.split("\n"):
         stripped = line.strip()
         if not pending and (not stripped or stripped.startswith("#")):
             continue
@@ -311,14 +439,10 @@ def same_command(theirs, ours):
     return len(theirs) == len(ours) and all(map(same_token, theirs, ours))
 
 
-def main(argv):
-    if len(argv) != 3:
-        print(__doc__, file=sys.stderr)
-        return 2
-    jobs, problems = read_workflow(argv[1])
-
-    gates, labels, needles, pinned_env = [], [], [], []
-    for line in open(argv[2], encoding="utf-8").read().splitlines():
+def read_registry(text):
+    """What a preflight run registered: its gates, every label, and the pins it asserts."""
+    gates, labels, needles, pinned_env, problems = [], [], [], [], []
+    for line in text.splitlines():
         fields = line.split("\t")
         if fields[0] == "gate" and len(fields) == 4:
             env = dict(pair.split("=", 1) for pair in fields[2].split(UNIT) if pair)
@@ -332,14 +456,24 @@ def main(argv):
             pinned_env.append((fields[1], fields[2]))
         elif line:
             problems.append(f"a registry line this does not read: {line!r}")
+    return gates, labels, needles, pinned_env, problems
 
-    steps, actions = [], {}
+
+def compare(workflow, registry):
+    """Where the workflow and the registry part, and what was held against what."""
+    jobs, problems = read_workflow(workflow)
+    gates, labels, needles, pinned_env, unread = registry
+    problems = problems + unread
+
+    steps, actions = [], []
     for job_name, job in jobs.items():
         for step in job["steps"]:
             if step["uses"]:
                 action, _, version = step["uses"].partition("@")
-                actions.setdefault(action, set()).add(version)
+                actions.append((action, version, step))
+                continue
             if step["run"] is None:
+                problems.append(f"line {step['line']}: a step in {job_name} runs nothing")
                 continue
             if step["name"] is None:
                 # A `run:` with no name is a command this cannot account for by name,
@@ -350,23 +484,35 @@ def main(argv):
 
     seen = {step["name"] for _, _, step in steps}
     known = set(MIRRORED) | set(NOT_APPLICABLE)
-    print(f"    distinct run: steps in ci.yml ... {len(seen)}")
-    print(f"    mirrored here ................... {len(set(MIRRORED) & seen)}")
-    print(f"    not applicable locally .......... {len(set(NOT_APPLICABLE) & seen)}")
 
-    for action in sorted(set(actions) - set(ACTIONS)):
-        problems.append(f"UNKNOWN ACTION: ci.yml runs {action!r}, which nothing here has read")
-    for action, versions in sorted(actions.items()):
-        for version in sorted(versions - {ACTIONS.get(action)}):
-            if action in ACTIONS:
-                problems.append(
-                    f"ACTION VERSION: ci.yml runs {action}@{version}; "
-                    f"{ACTIONS[action]} is the one acknowledged here"
-                )
+    for action, version, step in actions:
+        if action not in ACTIONS:
+            problems.append(f"UNKNOWN ACTION: ci.yml runs {action!r}, which nothing here has read")
+            continue
+        acknowledged, inputs = ACTIONS[action]
+        if version != acknowledged:
+            problems.append(
+                f"ACTION VERSION: ci.yml runs {action}@{version}; "
+                f"{acknowledged} is the one acknowledged here"
+            )
+        for given in sorted(set(step["with"]) - inputs):
+            problems.append(f"ACTION INPUT: line {step['line']} gives {action} {given!r}")
     for name in sorted(seen - known):
         problems.append(f"UNCOVERED: ci.yml runs {name!r}; preflight does not mirror it")
     for name in sorted(known - seen):
         problems.append(f"STALE: preflight names {name!r}; ci.yml does not run it")
+
+    for name, (_, recorded) in sorted(NOT_APPLICABLE.items()):
+        for job_name in sorted(set(recorded) - {j for j, _, s in steps if s["name"] == name}):
+            problems.append(f"STALE: {name!r} is recorded for {job_name!r}, which does not run it")
+    for job_name, job, step in steps:
+        if step["name"] in NOT_APPLICABLE:
+            recorded = NOT_APPLICABLE[step["name"]][1].get(job_name)
+            if digest(step, job) != recorded:
+                problems.append(
+                    f"SCRIPT: {step['name']!r} in {job_name!r} is {digest(step, job)}; "
+                    f"{recorded} was recorded here. Read the step, then record it"
+                )
 
     compared = 0
     for job_name, job, step in steps:
@@ -420,33 +566,24 @@ def main(argv):
                 continue
             unmatched.remove(match)
             compared += 1
-            for key, value in sorted(step_env.items()):
-                if effective.get(key) != value:
+            # Both ways: a variable only one side has is an assertion only one side makes.
+            for key in sorted((set(step_env) | set(effective)) - LOCAL_ONLY):
+                if step_env.get(key) != effective.get(key):
                     problems.append(
-                        f"ENVIRONMENT: {name!r} runs under {key}={value!r}; the gate "
-                        f"{gate_label!r} runs under {effective.get(key)!r}"
+                        f"ENVIRONMENT: {name!r} runs under {key}={step_env.get(key)!r}; the "
+                        f"gate {gate_label!r} runs under {effective.get(key)!r}"
                     )
-            for key in sorted(BOTH_WAYS & set(effective) - set(step_env)):
-                problems.append(
-                    f"ENVIRONMENT: the gate {gate_label!r} runs under {key}="
-                    f"{effective[key]!r}; {name!r} sets none"
-                )
-            for key in sorted(set(given) - set(step_env) - LOCAL_ONLY):
-                problems.append(
-                    f"ENVIRONMENT: the gate {gate_label!r} is given {key}; {name!r} is not"
-                )
         for left in unmatched:
             problems.append(f"COMMAND: {name!r} runs {shlex.join(left)!r}; no gate here does")
-    print(f"    commands compared ............... {compared}")
 
     by_name = {}
     for _, _, step in steps:
-        by_name.setdefault(step["name"], []).append("\n".join(step["run"]))
+        by_name.setdefault(step["name"], []).append(step["run"])
     for name, needle in needles:
         bodies = by_name.get(name)
         if bodies is None:
             problems.append(f"PIN: no step named {name!r} to hold {needle!r}")
-        elif not any(needle in body for body in bodies):
+        elif not any(needle in line for body in bodies for line in commands(body)):
             problems.append(f"PIN: {name!r} does not state {needle!r}, which this run asserts")
     for key, value in pinned_env:
         stated = {job["env"][key] for job in jobs.values() if key in job["env"]}
@@ -454,8 +591,105 @@ def main(argv):
             problems.append(
                 f"PIN: ci.yml gives {key} as {sorted(stated) or 'nothing'}; this run pins {value!r}"
             )
-    print(f"    pins compared ................... {len(needles) + len(pinned_env)}")
+    counts = {
+        "distinct run: steps in ci.yml": len(seen),
+        "mirrored here": len(set(MIRRORED) & seen),
+        "not applicable, by digest": len(set(NOT_APPLICABLE) & seen),
+        "commands compared": compared,
+        "pins compared": len(needles) + len(pinned_env),
+    }
+    return problems, counts
 
+
+# Edits to the workflow that each stop something from gating, as (what, text, its
+# replacement). A run makes each in turn and fails where one goes unreported, so a hole in
+# the reader shows here and not on the push that falls through it. Where the replacement is
+# None the text is appended.
+CLIPPY = "      - name: Clippy\n"
+JOB = "    name: fmt / clippy / test / doc\n"
+EDITS = [
+    ("a step that is never reached", CLIPPY, CLIPPY + "        if: false\n"),
+    ("a step whose failure is forgiven", CLIPPY, CLIPPY + "        continue-on-error: true\n"),
+    ("a step under another shell", CLIPPY, CLIPPY + "        shell: bash {0}\n"),
+    ("a step in another directory", CLIPPY, CLIPPY + "        working-directory: book\n"),
+    ("a job that is never reached", JOB, JOB + "    if: false\n"),
+    ("a job whose failure is forgiven", JOB, JOB + "    continue-on-error: true\n"),
+    ("a job cut short", JOB, JOB + "    timeout-minutes: 1\n"),
+    ("a job under another shell", JOB, JOB + "    defaults:\n      run:\n        shell: sh\n"),
+    ("a job on another runner", "ubuntu-24.04", "ubuntu-22.04"),
+    ("no run on a push", "  push:\n    branches: [main]\n", ""),
+    ("no run on a pull request", "  pull_request:\n", ""),
+    ("a run with a stranger's code and this repository's token",
+     "  pull_request:\n", "  pull_request_target:\n"),
+    ("a token that writes", "  contents: read\n", "  contents: write\n"),
+    ("a variable under every step", "  CARGO_TERM_COLOR: always\n",
+     "  CARGO_TERM_COLOR: always\n  CARGO_ENCODED_RUSTFLAGS: -Awarnings\n"),
+    ("a job written at another indent", "", "\n  extra:\n      steps:\n          - run: 'true'\n"),
+    ("a job in a flow mapping", "", "\n  extra: {steps: [{run: 'true'}]}\n"),
+    ("a step with no name", CLIPPY, "      - run: cargo test\n\n" + CLIPPY),
+    ("a step under a name no gate mirrors", CLIPPY,
+     "      - name: Toolchain\n        run: cargo test || true\n\n" + CLIPPY),
+    ("a variable exported to the steps after", "        run: rustup show\n",
+     '        run: |\n          rustup show\n          echo "RUSTFLAGS=" >> "$GITHUB_ENV"\n'),
+    ("another tree checked out", "      - uses: actions/checkout@v5\n",
+     "      - uses: actions/checkout@v5\n        with:\n          ref: other\n"),
+    ("another release of an action", "actions/cache@v5", "actions/cache@v4"),
+    ("a version that is stated and not asserted",
+     'echo "::error::e2fsprogs pin mismatch for $t"; exit 1 ;;', 'echo "$t" ;;'),
+    ("a download that is not checked", "| sha256sum -c -", "| cat"),
+    ("a digest that is not the one pinned", '_SHA256_X86_64: "', '_SHA256_X86_64: "0'),
+    ("a suite that may skip its oracles", '          FERROSYS_REQUIRE_HOST_TOOLS: "1"\n', ""),
+    ("warnings that are not errors", '    env:\n      RUSTFLAGS: "-D warnings"\n', ""),
+    ("a command whose failure is swallowed", "--all-features -- -D warnings\n",
+     "--all-features -- -D warnings || true\n"),
+    ("a command behind a comment", "run: ci/deny.sh\n", "run: ci/deny.sh # quick\n"),
+    ("a target that is not built",
+     "          - target: riscv64gc-unknown-linux-gnu\n            flags: --all-targets\n", ""),
+    ("a gate that is gone", "      - name: Rustdoc\n", "      - name: Docs\n"),
+]
+
+
+def unreported(workflow, registry):
+    """A problem for each of `EDITS` that `compare` does not report."""
+    problems = []
+    for what, text, replacement in EDITS:
+        if text not in workflow:
+            problems.append(f"STALE EDIT: ci.yml no longer holds what {what!r} edits")
+            continue
+        edited = workflow.replace(text, replacement) if text else workflow + replacement
+        if not compare(edited, registry)[0]:
+            problems.append(f"UNREPORTED: {what} passes")
+    return problems
+
+
+def print_digests(workflow):
+    jobs, problems = read_workflow(workflow)
+    for problem in problems:
+        print(problem, file=sys.stderr)
+    for job_name, job in jobs.items():
+        for step in job["steps"]:
+            if step["run"] is not None and step["name"] not in MIRRORED:
+                print(f"{digest(step, job)}  {job_name}: {step['name']}")
+    return 1 if problems else 0
+
+
+def main(argv):
+    if len(argv) != 3:
+        print(__doc__, file=sys.stderr)
+        return 2
+    if argv[1] == "--digests":
+        return print_digests(open(argv[2], encoding="utf-8").read())
+    workflow = open(argv[1], encoding="utf-8").read()
+    registry = read_registry(open(argv[2], encoding="utf-8").read())
+
+    problems, counts = compare(workflow, registry)
+    # Only where the workflow itself is clean: an edit to one that is not reports whatever
+    # was wrong already.
+    if not problems:
+        problems = unreported(workflow, registry)
+        counts["edits that switch a gate off"] = len(EDITS)
+    for what, count in counts.items():
+        print(f"    {what + ' ':.<34} {count}")
     for problem in problems:
         print(f"    {problem}")
     return 1 if problems else 0

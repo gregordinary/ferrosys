@@ -69,9 +69,10 @@ NAMESPACE_ARTIFACTS=(
 # different fingerprint from an ordinary `cargo build`, and sharing a directory with one
 # would leave each rebuilding what the other just built.
 export CARGO_TARGET_DIR="$root/target/preflight"
-export FERROSYS_API_NIGHTLY="$NIGHTLY"
-# What the runner asserts of the oracle, so a local run cannot pass by not consulting it.
-export FERROSYS_REQUIRE_HOST_TOOLS=1
+# Every other variable is given to the gate whose workflow step has it and to no other: one
+# exported here would reach every gate, and the parity check could not say which steps the
+# workflow gives it to.
+unset FERROSYS_API_NIGHTLY FERROSYS_REQUIRE_HOST_TOOLS
 
 allow_skips=0
 list_only=0
@@ -93,13 +94,14 @@ passed=() ; failed=() ; skipped=()
 registry="$(mktemp)"
 trap 'rm -f "$registry"' EXIT
 
-# Register a gate's command, with the variables that decide what a compiler accepts and
-# what a suite asserts as they stand when the gate runs. Words are separated by the unit
-# separator, so an argument holding a space is still one argument to whoever reads it.
+# Register a gate's command, with the variables that decide what a compiler accepts as they
+# stand when the gate runs. Any other variable a gate runs under is in its command, behind
+# `env`. Words are separated by the unit separator, so an argument holding a space is still
+# one argument to whoever reads it.
 register() {
     local label="$1"; shift
     local name env=()
-    for name in RUSTFLAGS RUSTDOCFLAGS FERROSYS_REQUIRE_HOST_TOOLS FERROSYS_API_NIGHTLY; do
+    for name in RUSTFLAGS RUSTDOCFLAGS; do
         [ -n "${!name+set}" ] && env+=("$name=${!name}")
     done
     local IFS=$'\x1f'
@@ -204,7 +206,8 @@ HOST_TOOLS=(
 )
 
 # Why the host-tool suite cannot run, or nothing and success when it can. The suite
-# itself asserts rather than skips under FERROSYS_REQUIRE_HOST_TOOLS, so running it
+# itself asserts rather than skips under FERROSYS_REQUIRE_HOST_TOOLS, which the gates here
+# and the workflow's step both set, so running it
 # without one of these does not report a gap — it reports a failure that reads like a
 # broken gate. This is what turns that into the honest answer.
 missing_host_tool() {
@@ -308,7 +311,7 @@ host_policy_run() {
         export TMPDIR=/tmp/preflight-atime
         export CARGO_TARGET_DIR="$PREFLIGHT_TARGET"
         exec "$@"
-    ' _ ci/test-floor.sh relatime \
+    ' _ env FERROSYS_REQUIRE_HOST_TOOLS=1 ci/test-floor.sh relatime \
         cargo test --workspace --all-features --profile ci --no-fail-fast -- "${skips[@]}"
 }
 
@@ -319,10 +322,11 @@ if [ "$list_only" = 1 ]; then
 gates preflight runs, mirroring .github/workflows/ci.yml:
 
   check       fmt, clippy, the library and its tests linted in every configuration the
-              library offers, the three consistency gates (one home per concept, no body
-              written twice, and every page that names a family naming all of them), the
-              provenance gate, which holds every file to naming no other implementation's
-              internals, the workspace suite, the base library without the archive source,
+              library offers, the four consistency gates (one home per concept, no body
+              written twice, every page that names a family naming all of them, and the
+              guide asking for the version the crate is), the provenance gate, which holds
+              every file to naming no other implementation's internals, the workspace
+              suite, the base library without the archive source,
               the library under the default features, the library with each family as its
               only one and btrfs and APFS again with their decoders, three fuzz gates, and
               rustdoc over private items. Every test tier is held to its floor in
@@ -339,7 +343,9 @@ and two gates the workflow cannot express:
 
   host policy the suite again over a relatime filesystem, where a host that records
               access times is what the runner is and this machine may not be
-  parity      every run: step in ci.yml is accounted for here, by the command it runs
+  parity      every run: step in ci.yml is accounted for here, by the command it runs or
+              by the digest of a script no gate mirrors, and every edit known to switch a
+              gate off is one the check reports
 EOF
     exit 0
 fi
@@ -365,7 +371,8 @@ gate "the guide asks for the version the crate is" ci/book-version.sh
 # Every test tier runs through ci/test-floor.sh, here and in the workflow, so a tier that
 # selects nothing fails in both places and a floor left far under its count does too.
 workspace_suite=(
-    env FERROSYS_APFS_CORPUS_DIFFERENTIAL=1 FERROSYS_CODEC_DIFFERENTIAL=1
+    env FERROSYS_REQUIRE_HOST_TOOLS=1
+    FERROSYS_APFS_CORPUS_DIFFERENTIAL=1 FERROSYS_CODEC_DIFFERENTIAL=1
     ci/test-floor.sh workspace
     cargo test --workspace --all-features --profile ci --no-fail-fast
 )
@@ -415,9 +422,11 @@ unset RUSTFLAGS
 
 echo
 echo "dependencies"
-# Unlike every other gate here, this one can fail on a tree that has not changed: the
-# advisory database moves on its own, and a graph that was clean at the last push is not
-# thereby clean now. It needs the network for that reason.
+# One of three gates here that can fail on a tree that has not changed: the advisory
+# database moves on its own, and a graph that was clean at the last push is not thereby clean
+# now. The dependency floors resolve what each dependency itself needs against the live
+# index, and the version check compares with the newest release tag, which a later release
+# moves. All three need the network for that reason.
 #
 # The version is asserted as the oracles' are. A release of cargo-deny decides which
 # advisories it can read, so another release on PATH is another gate under this one's name.
@@ -448,28 +457,31 @@ done
 
 echo
 echo "public API"
+public_api=(env FERROSYS_API_NIGHTLY="$NIGHTLY" ci/public-api.sh)
+minimal_versions=(env FERROSYS_API_NIGHTLY="$NIGHTLY" ci/minimal-versions.sh)
+semver=(env FERROSYS_API_NIGHTLY="$NIGHTLY" ci/semver.sh)
 if [ "$plan_only" = 1 ] \
    || rustup toolchain list 2>/dev/null | grep -q "$NIGHTLY" \
    || rustup toolchain install "$NIGHTLY" --profile minimal --no-self-update >/dev/null 2>&1; then
-    gate "public API matches its snapshot" ci/public-api.sh
-    gate "every dependency floor builds" ci/minimal-versions.sh
+    gate "public API matches its snapshot" "${public_api[@]}"
+    gate "every dependency floor builds" "${minimal_versions[@]}"
 else
     skip "public API matches its snapshot" "$NIGHTLY could not be installed" \
-        ci/public-api.sh
+        "${public_api[@]}"
     skip "every dependency floor builds" "$NIGHTLY could not be installed" \
-        ci/minimal-versions.sh
+        "${minimal_versions[@]}"
 fi
 # The release is asserted as cargo-deny's is: a release of this tool decides which changes
 # it can see, so another one on PATH is another gate under this one's name.
 if ! have cargo-semver-checks; then
     skip "an API break comes with a breaking version" \
-        "cargo-semver-checks not on PATH" ci/semver.sh
+        "cargo-semver-checks not on PATH" "${semver[@]}"
 elif [ "$(cargo semver-checks --version 2>/dev/null)" != "cargo-semver-checks $CARGO_SEMVER_CHECKS" ]; then
     skip "an API break comes with a breaking version" \
         "the cargo-semver-checks on PATH is not the $CARGO_SEMVER_CHECKS the workflow pins" \
-        ci/semver.sh
+        "${semver[@]}"
 else
-    gate "an API break comes with a breaking version" ci/semver.sh
+    gate "an API break comes with a breaking version" "${semver[@]}"
 fi
 
 echo
