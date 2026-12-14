@@ -53,7 +53,7 @@ use crate::geometry::carries_superblock;
 use crate::hash::HashSignedness;
 use crate::io::{Bounded, offset_of, read_exact_at};
 use crate::materialize::RESIZE_INO;
-use crate::model::ROOT_INO;
+use crate::model::{MAX_LINKS, ROOT_INO};
 #[cfg(test)]
 use crate::ondisk::parse_inline;
 use crate::ondisk::{
@@ -246,6 +246,10 @@ const UNMODELLED_RO_COMPAT: &[(&str, u32)] = &[
 /// driver sets it and clears it, so it is the state of the file the `orphan_file` feature
 /// gives a filesystem rather than a feature of its own.
 const RO_COMPAT_ORPHAN_PRESENT: u32 = 0x0001_0000;
+
+/// Where the superblock keeps `s_prj_quota_inum`, the inode holding the project quotas, which
+/// is an ordinary number no entry names, and zero where there is none (documented).
+const PROJECT_QUOTA_OFFSET: usize = 0x26c;
 
 /// Where the superblock keeps `s_last_orphan`, the head of the list of inodes a mount is still
 /// to finish with, and zero where there is none (documented).
@@ -590,6 +594,58 @@ impl Structures {
     }
 }
 
+/// How many directory entries name each inode, counted as a scan reads the directories: every
+/// entry, the two a directory opens with among them, as an inode's link count counts them.
+struct References {
+    /// `s_inodes_per_group`.
+    per_group: u32,
+    /// The inodes named, a bit each, for each group an entry named one of.
+    named: HashMap<u32, Box<[u8]>>,
+    /// The entries past the first that name an inode, for one more than one does.
+    more: HashMap<u32, u32>,
+    /// Whether every entry of every directory was counted. What names an inode is not known
+    /// where one was not.
+    whole: bool,
+}
+
+impl References {
+    fn new(per_group: u32) -> Self {
+        Self {
+            per_group: per_group.max(1),
+            named: HashMap::new(),
+            more: HashMap::new(),
+            whole: true,
+        }
+    }
+
+    /// Count an entry naming `inode`, which is one the filesystem has.
+    fn add(&mut self, inode: u32) {
+        let at = inode.saturating_sub(1);
+        let bits = self
+            .named
+            .entry(at / self.per_group)
+            .or_insert_with(|| vec![0; self.per_group.div_ceil(8) as usize].into());
+        let (byte, bit) = (
+            (at % self.per_group / 8) as usize,
+            1 << (at % self.per_group % 8),
+        );
+        if bits[byte] & bit == 0 {
+            bits[byte] |= bit;
+        } else {
+            *self.more.entry(inode).or_default() += 1;
+        }
+    }
+
+    /// How many entries name `inode`.
+    fn count(&self, inode: u32) -> u32 {
+        let at = inode.saturating_sub(1);
+        let named = self.named.get(&(at / self.per_group)).is_some_and(|bits| {
+            bits[(at % self.per_group / 8) as usize] & (1 << (at % self.per_group % 8)) != 0
+        });
+        u32::from(named) + self.more.get(&inode).copied().unwrap_or(0)
+    }
+}
+
 /// What one inode's map names, held to the filesystem's own structures as a scan walks it.
 struct MappedBlocks<'a> {
     structures: &'a Structures,
@@ -608,11 +664,12 @@ impl MappedBlocks<'_> {
 
 /// The tree the directories of a filesystem make, as a scan reads them one by one: which
 /// directory names which, against what each one's `..` says.
-#[derive(Default)]
 struct Parentage {
     /// The directories an entry has named, the root among them: no entry names it, so one that
     /// does is its second name.
     named: HashSet<u32>,
+    /// What names every inode, directory or not.
+    references: References,
     /// The directories of which one half has been read and not the other.
     half: HashMap<u32, Half>,
 }
@@ -1380,6 +1437,35 @@ pub enum ReadError {
     StructureMapped {
         /// The first block mapped that is the filesystem's.
         block: u64,
+    },
+    /// An inode is in use and no directory entry names it, so what it holds is in the
+    /// filesystem and in no tree a read of the filesystem walks.
+    ///
+    /// That is what an entry damaged into naming another inode leaves behind, where each of the
+    /// two still reads. A file deleted while it was open is one a mount is still to finish with,
+    /// and a filesystem recording any is not held to this for an inode of no links. The pinned
+    /// `e2fsck` puts the inode in `/lost+found` (observed).
+    #[error("inode {inode} is in use and no directory entry names it")]
+    #[non_exhaustive]
+    UnreachedInode {
+        /// The inode.
+        inode: u32,
+    },
+    /// An inode's link count is not the number of directory entries that name it, its own `.`
+    /// and its subdirectories' `..` among them for a directory.
+    ///
+    /// A driver frees an inode when its count reaches zero, so a count short of the entries is
+    /// a file that goes while a name still leads to it. A directory of more subdirectories than
+    /// the field holds records one, where the filesystem has `dir_nlink` (documented).
+    #[error("inode {inode} records {recorded} links and {found} directory entries name it")]
+    #[non_exhaustive]
+    LinkCount {
+        /// The inode.
+        inode: u32,
+        /// The count it records.
+        recorded: u16,
+        /// The entries that name it.
+        found: u32,
     },
     /// A directory's hash index is not one the format describes, so a lookup through it finds
     /// nothing it can follow.
@@ -2340,6 +2426,12 @@ impl ReadError {
                     inode: Some(*inode),
                     ..Location::default()
                 },
+            ),
+            // The tree and the inode disagree about whether the one leads to the other.
+            ReadError::UnreachedInode { inode } | ReadError::LinkCount { inode, .. } => (
+                Severity::Integrity,
+                Category::Inode,
+                Location::at_inode(*inode),
             ),
             // Two records of what is in use, each of which reads.
             ReadError::GroupCount { group, what, .. } => (
@@ -4553,10 +4645,12 @@ impl<R: Read + Seek> Reader<R> {
         };
         let mut parentage = Parentage {
             named: HashSet::from([ROOT_INO]),
-            ..Parentage::default()
+            references: References::new(self.sb.inodes_per_group),
+            half: HashMap::new(),
         };
         'inodes: for g in 0..self.group_count().min(group_bound) {
             if examined >= max_inodes {
+                parentage.references.whole = false;
                 break;
             }
             // A report already at its cap collects nothing more, so the walk stops here
@@ -4565,12 +4659,14 @@ impl<R: Read + Seek> Reader<R> {
                 break;
             }
             if let Some(e) = bitmap_faults.remove(&g) {
+                parentage.references.whole = false;
                 anomalies.push(anomaly_in_bitmap(&e, g, Category::Bitmap));
                 continue;
             }
             let mut directories = 0u32;
             for n in inode_use.numbers(g) {
                 if examined >= max_inodes {
+                    parentage.references.whole = false;
                     break 'inodes;
                 }
                 // The walk stops at the cap between inodes rather than mid-inode, so a
@@ -4584,6 +4680,7 @@ impl<R: Read + Seek> Reader<R> {
                 examined += 1;
                 let raw = match self.inode_raw(n) {
                     Err(e) => {
+                        parentage.references.whole = false;
                         anomalies.push(anomaly_at_inode(&e, n));
                         continue;
                     }
@@ -4649,6 +4746,15 @@ impl<R: Read + Seek> Reader<R> {
                         // directories times blocks. So the walk costs at most twice the
                         // blocks the image holds.
                         let map = (is_dir(&inode) && !outspent).then(|| self.directory_map(&inode));
+                        if is_dir(&inode)
+                            && map.as_ref().is_none_or(|map| {
+                                map.fault.as_ref().is_some_and(|fault| {
+                                    !matches!(fault, ReadError::SizeDisagreesWithMap { .. })
+                                })
+                            })
+                        {
+                            parentage.references.whole = false;
+                        }
                         if let Some(map) = &map {
                             if !self.spend_directory_blocks(&mut dir_blocks, map.claimed) {
                                 outspent = true;
@@ -4722,6 +4828,10 @@ impl<R: Read + Seek> Reader<R> {
                     .anomaly(),
                 );
             }
+        }
+
+        if parentage.references.whole && !anomalies.is_full() {
+            self.scan_references(&inode_use, &parentage.references, &mut anomalies);
         }
 
         // The journal of a filesystem that asks for no recovery: a superblock of its own that
@@ -4819,6 +4929,66 @@ impl<R: Read + Seek> Reader<R> {
                 })
             })
             .collect()
+    }
+
+    /// Report each inode in use that no entry names, and each whose link count is not the
+    /// number that do, from `references`, the entries of every directory.
+    ///
+    /// The inodes below the first an ordinary file takes are the format's own and no entry
+    /// names them, and so are the ones it puts past that: the orphan file, a quota's, and an
+    /// inode holding an attribute's value.
+    fn scan_references(
+        &mut self,
+        in_use: &InodeUse,
+        references: &References,
+        out: &mut Findings<Anomaly>,
+    ) {
+        let own = [
+            self.sb.journal_inum,
+            self.sb.orphan_file_inum,
+            get_u32(&self.sb_raw, PROJECT_QUOTA_OFFSET),
+        ];
+        let pending = self.orphans_pending();
+        for g in 0..in_use.groups.len() as u32 {
+            for inode in in_use.numbers(g) {
+                if out.is_full() {
+                    return;
+                }
+                let ordinary = inode == ROOT_INO || inode >= self.sb.first_ino;
+                if !ordinary || own.contains(&inode) {
+                    continue;
+                }
+                let Ok(record) = self.inode(inode) else {
+                    continue;
+                };
+                // One that is no kind of file is reported as that.
+                if !names_a_file_type(record.mode) || record.flags.contains(InodeFlags::EA_INODE) {
+                    continue;
+                }
+                let found = references.count(inode);
+                let recorded = record.links_count;
+                // The field has no room for more subdirectories than this, and says one.
+                let past_the_field = is_dir(&record)
+                    && recorded == 1
+                    && found > u32::from(MAX_LINKS)
+                    && self.feature.has_dir_nlink();
+                if u32::from(recorded) == found && found > 0 || past_the_field {
+                    continue;
+                }
+                if found > 0 {
+                    out.push(
+                        ReadError::LinkCount {
+                            inode,
+                            recorded,
+                            found,
+                        }
+                        .anomaly(),
+                    );
+                } else if recorded > 0 || !pending {
+                    out.push(ReadError::UnreachedInode { inode }.anomaly());
+                }
+            }
+        }
     }
 
     /// Report where the block bitmaps disagree with the descriptors' counts or mark free what
@@ -5367,6 +5537,7 @@ impl<R: Read + Seek> Reader<R> {
             match inline_dir_regions(inode) {
                 Ok(regions) => Some(regions),
                 Err(e) => {
+                    parentage.references.whole = false;
                     out.push(anomaly_at_inode(&e, ino));
                     return;
                 }
@@ -5374,6 +5545,15 @@ impl<R: Read + Seek> Reader<R> {
         } else {
             None
         };
+        // An inline directory stores neither of its own two entries, and is linked as one that
+        // does.
+        if inline.is_some() {
+            for named in [ino, inline_parent(inode)] {
+                if self.check_dir_entry_inode(named).is_ok() {
+                    parentage.references.add(named);
+                }
+            }
+        }
         let count = inline
             .as_ref()
             .map_or(blocks.len(), |regions| regions.len());
@@ -5415,6 +5595,7 @@ impl<R: Read + Seek> Reader<R> {
             let block = match read_block {
                 Ok(block) => block,
                 Err(e) => {
+                    parentage.references.whole = false;
                     if !bad_framing && !has_csum {
                         out.push(anomaly_in_mapping(&e, ino, Category::Directory));
                         bad_framing = true;
@@ -5427,7 +5608,9 @@ impl<R: Read + Seek> Reader<R> {
             // directory, so the scan names it there, with or without checksums, since a
             // checksum says the bytes are the ones written, not that they describe records.
             // Each kind of fault is named once per directory.
+            let mut counted = true;
             let mut on_fault = |kind: RecordFault, e: ReadError| {
+                counted &= !matches!(kind, RecordFault::Framing | RecordFault::Name);
                 let named = match kind {
                     RecordFault::Framing => &mut bad_framing,
                     RecordFault::Name => &mut bad_name,
@@ -5443,6 +5626,7 @@ impl<R: Read + Seek> Reader<R> {
             };
             let mut met = Vec::new();
             let mut named = Vec::new();
+            let mut references = Vec::new();
             let place = match inline {
                 Some(_) => Place::Later,
                 None => Place::of_block(k as u64, whose),
@@ -5454,6 +5638,7 @@ impl<R: Read + Seek> Reader<R> {
                 Some(scanned),
                 &mut on_fault,
                 &mut |entry: Entry| {
+                    references.push(entry.inode);
                     // The two entries a directory holds for itself and its parent name
                     // directories the tree reaches by their own names.
                     if entry.name == b".." && matches!(place, Place::First(_)) {
@@ -5470,6 +5655,10 @@ impl<R: Read + Seek> Reader<R> {
             );
             if repeated_name {
                 held = HashSet::new();
+            }
+            parentage.references.whole &= counted;
+            for inode in references {
+                parentage.references.add(inode);
             }
             // The inode an entry names says whether the entry is a directory's name, as it does
             // to a walk. An inode that does not read, or that is no kind of file, is the inode
@@ -14427,6 +14616,74 @@ mod tests {
             &mapped,
             &ReadError::StructureMapped { block }.to_string()
         ));
+    }
+
+    #[test]
+    fn a_scan_holds_the_inodes_in_use_to_the_entries_that_name_them() {
+        // `/b`'s entry pointed at `/a`'s inode, which is in use and a regular file: the entry
+        // reads, and what `/b` held is in no tree. A strict walk hands out `/a` twice and has
+        // nothing to say, so the scan says what is gone and what is named once too often.
+        let m = |mode| Metadata::new(mode, Timestamp::from_secs(1_700_000_000));
+        let source = TreeBuilder::new()
+            .file(b"/a".to_vec(), b"a".to_vec(), m(0o644))
+            .file(b"/b".to_vec(), b"b".to_vec(), m(0o644))
+            .hardlink(b"/c".to_vec(), b"/a".to_vec(), m(0o644))
+            .directory(b"/d".to_vec(), m(0o755))
+            .directory(b"/d/e".to_vec(), m(0o755));
+        let image = format(source, 16 * MIB, opts_no_csum())
+            .unwrap()
+            .into_bytes();
+        let mut r = Reader::open(std::io::Cursor::new(&image)).unwrap();
+        assert!(r.scan().is_clean(), "{:?}", r.scan().anomalies());
+        let (a, b, d) = (
+            r.lookup(b"/a").unwrap().0,
+            r.lookup(b"/b").unwrap().0,
+            r.lookup(b"/d").unwrap().0,
+        );
+        let links = |inode, recorded, found| {
+            ReadError::LinkCount {
+                inode,
+                recorded,
+                found,
+            }
+            .to_string()
+        };
+
+        let mut repointed = image.clone();
+        let at = record_at(&image, b"/", b"b");
+        repointed[at..at + 4].copy_from_slice(&a.to_le_bytes());
+        Reader::open(std::io::Cursor::new(&repointed))
+            .unwrap()
+            .walk()
+            .expect("the tree reads");
+        let unreached = ReadError::UnreachedInode { inode: b }.to_string();
+        assert!(scan_says(&repointed, &unreached));
+        assert!(scan_says(&repointed, &links(a, 2, 3)));
+
+        // A count is of every entry: the directory's name, its `.`, and its subdirectory's
+        // `..`.
+        for (inode, held) in [(a, 2u16), (d, 3)] {
+            for wrong in [held - 1, held + 1, 0] {
+                let mut bytes = image.clone();
+                let at = inode_offset(&image, inode) + 0x1a;
+                assert_eq!(get_u16(&image, at), held);
+                bytes[at..at + 2].copy_from_slice(&wrong.to_le_bytes());
+                let says = links(inode, wrong, u32::from(held));
+                assert!(scan_says(&bytes, &says), "{says}");
+            }
+        }
+
+        // A file deleted while it was open has no name and no links, and is the next mount's to
+        // finish with where the superblock lists one.
+        let mut deleted = image.clone();
+        let at = record_at(&image, b"/", b"b");
+        deleted[at..at + 4].fill(0);
+        let links_at = inode_offset(&image, b) + 0x1a;
+        deleted[links_at..links_at + 2].fill(0);
+        assert!(scan_says(&deleted, &unreached));
+        deleted[1024 + LAST_ORPHAN_OFFSET..1024 + LAST_ORPHAN_OFFSET + 4]
+            .copy_from_slice(&b.to_le_bytes());
+        assert!(leniently(&deleted).scan().is_clean());
     }
 
     #[test]

@@ -54,7 +54,7 @@ const FAST_SYMLINK_MAX: usize = 60;
 /// 65,000 hard links, so a directory no more than 64,998 subdirectories unless `dir_nlink`
 /// lets it store `1` instead, meaning the count is not known (the ext4 documentation's Index
 /// Nodes page, `i_links_count`).
-const MAX_LINKS: u16 = 65000;
+pub(crate) const MAX_LINKS: u16 = 65000;
 
 /// Refuse an entry carrying BSD flags, which ext holds none of.
 fn validate_darwin(path: &[u8], darwin: Option<&Darwin>) -> Result<(), ModelError> {
