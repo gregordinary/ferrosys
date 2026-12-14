@@ -1397,6 +1397,19 @@ pub enum ReadError {
         /// The inode the format requires it to name.
         expected: u32,
     },
+    /// A symbolic link's target is not a path: it is empty, or the first NUL in what the link
+    /// keeps its target in is not where the inode's size says the target ends.
+    ///
+    /// The format keeps a target in the inode or in one block, as its bytes with a NUL after
+    /// them, and its length as the inode's size. The pinned `e2fsck` calls a link invalid where
+    /// the two disagree, in either place, and where the target is empty (observed). No path
+    /// holds a NUL, so whoever takes the longer of the two has a target no host creates.
+    #[error("a symbolic link's target {fault}")]
+    #[non_exhaustive]
+    BadLinkTarget {
+        /// What is wrong with it.
+        fault: &'static str,
+    },
     /// An inode's size and the blocks it maps disagree about how much it holds.
     ///
     /// A directory is whole blocks, every one of them mapped, so its size and its map each
@@ -2182,9 +2195,10 @@ impl ReadError {
             ReadError::XattrNameWithoutNamespace { .. } => {
                 (Severity::Conformance, Category::Xattr, Location::default())
             }
-            // An inline inode's content and an attribute's value inode are each a structure a
-            // read follows and cannot here, in the inode or the attribute that names it.
-            ReadError::BadInlineData { .. } => {
+            // An inline inode's content, a link's target and an attribute's value inode are
+            // each a structure a read follows and cannot here, in the inode or the attribute
+            // that names it.
+            ReadError::BadInlineData { .. } | ReadError::BadLinkTarget { .. } => {
                 (Severity::Structural, Category::Inode, Location::default())
             }
             ReadError::BadValueInode { inode, .. } => (
@@ -4703,17 +4717,24 @@ impl<R: Read + Seek> Reader<R> {
         // An inline file's content is read as a read of it would be. A directory's content is
         // its entries, which a read takes from the two regions and not by its size, and which
         // [`scan_dirents`](Self::scan_dirents) walks and reports.
-        // A regular file's size may run past what it stores, the rest reading as zeros; a
-        // symbolic link's target is all stored.
-        if is_inline(inode) && !is_dir(inode) {
-            let read = if is_regular(inode) {
-                self.inline_stored(inode)
-            } else {
-                self.inline_content(inode)
+        // A link's is its target, which is held to the rules a read of it is, wherever it is
+        // kept. A block the link maps and does not have is the map's, and reported there.
+        if is_symlink(inode) && !inode.flags.contains(InodeFlags::ENCRYPT) {
+            let fault = match self.stored_target(inode) {
+                Ok((_, fault)) => fault,
+                Err(e @ (ReadError::BadInlineData { .. } | ReadError::FileTooLarge { .. })) => {
+                    Some(e)
+                }
+                Err(_) => None,
             };
-            if let Err(e) = read {
+            if let Some(e) = fault {
                 out.push(anomaly_at_inode(&e, ino));
             }
+        } else if is_inline(inode)
+            && !is_dir(inode)
+            && let Err(e) = self.inline_stored(inode)
+        {
+            out.push(anomaly_at_inode(&e, ino));
         }
         block_unread
     }
@@ -6282,45 +6303,77 @@ impl<R: Read + Seek> Reader<R> {
 
     /// Read a symlink's target, whether stored inline (fast) or in a data block (slow).
     ///
-    /// A target longer than `PATH_MAX` is refused rather than read. A symbolic link's
-    /// target has a structural ceiling that a regular file's contents do not — no path this
-    /// or any other kernel resolves is longer — so trusting `i_size` here is not the
-    /// defensible trade-off it is for a sparse file. Without the bound a slow symlink falls
-    /// through to a whole-file read and allocates whatever its size field claims, which at
-    /// the 32 bits a symlink's size is read at is four gibibytes per link.
+    /// A target longer than `PATH_MAX` is refused rather than read: no path this or any other
+    /// kernel resolves is longer.
+    ///
+    /// The target ends at the first NUL after it, which is where the inode's size says it
+    /// does. Where the two disagree a strict read refuses the link, and a lenient one answers
+    /// the bytes up to the NUL.
     ///
     /// # Errors
     ///
     /// [`ReadError::FileTooLarge`] if the target's declared length is past `PATH_MAX`;
-    /// [`ReadError`] variants if a slow symlink's block cannot be read.
+    /// [`ReadError::BadLinkTarget`] if the target is empty, and under a strict policy if it
+    /// does not end where the inode's size says; [`ReadError`] variants if a slow symlink's
+    /// block cannot be read.
     pub fn read_symlink(&mut self, inode: &Inode) -> Result<Vec<u8>, ReadError> {
         refuse_ciphertext(inode)?;
-        if is_inline(inode) {
-            // Held to the bound a target in blocks is held to: an inode larger than a
-            // kibibyte or so has room for a longer one in its body and `system.data`.
-            let target = self.inline_content(inode)?;
-            if target.len() > MAX_PATH {
-                return Err(ReadError::FileTooLarge {
-                    size: target.len() as u64,
-                    limit: MAX_PATH as u64,
-                });
-            }
-            return Ok(target);
+        let (target, fault) = self.stored_target(inode)?;
+        match fault {
+            Some(fault) if target.is_empty() => return Err(fault),
+            Some(fault) => self.pass(fault)?,
+            None => {}
         }
-        // A target in the block area is shorter than the area, so the size bounds it.
-        if target_in_block_area(inode) {
-            let len = usize::try_from(inode.size)
-                .unwrap_or(usize::MAX)
-                .min(inode.block.len());
-            return Ok(inode.block[..len].to_vec());
-        }
+        Ok(target)
+    }
+
+    /// The target symbolic link `inode` stores, up to the NUL that ends it, and what is wrong
+    /// with it where something is.
+    fn stored_target(&mut self, inode: &Inode) -> Result<(Vec<u8>, Option<ReadError>), ReadError> {
+        // The size is the image's own claim, so it is held to the longest path before it
+        // decides what is read.
+        let too_long = |size| ReadError::FileTooLarge {
+            size,
+            limit: MAX_PATH as u64,
+        };
         if inode.size > MAX_PATH as u64 {
-            return Err(ReadError::FileTooLarge {
-                size: inode.size,
-                limit: MAX_PATH as u64,
-            });
+            return Err(too_long(inode.size));
         }
-        self.read_data(inode)
+        // Everything the link keeps its target in: its two inline regions, its block area, or
+        // its one block, which reads as zeros where the link maps none.
+        let mut target = if is_inline(inode) {
+            let mut regions = inode.block.to_vec();
+            regions.extend(inline_extension(inode)?);
+            regions
+        } else if target_in_block_area(inode) {
+            inode.block.to_vec()
+        } else {
+            match self.map_window(inode, 0, 1)?.first() {
+                Some(&phys) if phys != 0 => self.block(phys)?,
+                _ => Vec::new(),
+            }
+        };
+        // A target kept inline fills its regions to the end, with nothing after it.
+        let end = target.iter().position(|&byte| byte == 0);
+        let ended = end.is_some() || is_inline(inode);
+        target.truncate(end.unwrap_or(target.len()));
+        if target.len() > MAX_PATH {
+            return Err(too_long(target.len() as u64));
+        }
+        let held = target.len() as u64;
+        let fault = if held == 0 {
+            Some("is empty")
+        } else if held < inode.size {
+            Some("ends before the size the link records")
+        } else if held > inode.size || !ended {
+            Some("goes on past the size the link records")
+        } else {
+            None
+        };
+        Ok((
+            target,
+            fault.map(|fault| ReadError::BadLinkTarget { fault }),
+        ))
     }
 
     /// Read an inode's extended attributes, both the inline set stored in the inode
@@ -6481,21 +6534,6 @@ impl<R: Read + Seek> Reader<R> {
         let mut content = inode.block.to_vec();
         content.extend(inline_extension(inode)?);
         content.truncate(usize::try_from(inode.size).unwrap_or(usize::MAX));
-        Ok(content)
-    }
-
-    /// The whole of what an inline inode holds, for an inode whose content its two regions
-    /// hold all of: a symbolic link's target.
-    ///
-    /// A size past what the regions hold is refused here, since a target has no hole to
-    /// read as zeros.
-    fn inline_content(&self, inode: &Inode) -> Result<Vec<u8>, ReadError> {
-        let content = self.inline_stored(inode)?;
-        if inode.size > content.len() as u64 {
-            return Err(ReadError::BadInlineData {
-                fault: "its size is past what its block area and system.data hold",
-            });
-        }
         Ok(content)
     }
 
@@ -6769,6 +6807,34 @@ impl<R: Read + Seek> Reader<R> {
             off += rec_len;
         }
         Ok(std::ops::ControlFlow::Continue(()))
+    }
+
+    /// Whether the shared frame shows the node inode `number` is, or a read goes on past it: a
+    /// name leading to no kind of file, or to a link whose target does not read, names nothing
+    /// a tree can be written out as.
+    ///
+    /// A strict read refuses the first here, and the second where the target is read, so it is
+    /// shown a link whatever its target. A source that failed is not the link's fault, and an
+    /// encrypted target is what it should be: each is the error of whatever reads the target.
+    fn shows(&mut self, number: u32, inode: &Inode) -> Result<bool, ReadError> {
+        if !names_a_file_type(inode.mode) {
+            self.pass(ReadError::BadInodeType {
+                inode: number,
+                file_type: inode.mode & 0o170000,
+            })?;
+            return Ok(false);
+        }
+        if self.policy == ReadPolicy::Lenient && is_symlink(inode) {
+            return match self.read_symlink(inode) {
+                Ok(_) | Err(ReadError::Encrypted { .. }) => Ok(true),
+                Err(e) if e.anomaly().category == Category::Source => Err(e),
+                Err(e) => {
+                    self.note(&e);
+                    Ok(false)
+                }
+            };
+        }
+        Ok(true)
     }
 
     /// What a read does with a directory record's fault: refuse it where the policy is fatal
@@ -7477,7 +7543,7 @@ impl<R: Read + Seek> crate::walk::Walk for Reader<R> {
         let inode = self.inode(number)?;
         // A name leading to an inode that is no kind of file is a tree with a hole where
         // the name is. A strict walk refuses it, and a lenient one hands the inode out as
-        // it is recorded.
+        // it is recorded, for a caller that reads inodes.
         if !names_a_file_type(inode.mode) {
             let err = ReadError::BadInodeType {
                 inode: number,
@@ -7718,6 +7784,9 @@ impl<R: Read + Seek> FsTree for Reader<R> {
         // the length of the walk and unwraps them at the end, so a failure of the
         // filesystem and a failure of the sink each reach the caller as itself.
         let outcome = self.walk_with::<WalkFail<E>>(|reader, entry| {
+            if !reader.shows(entry.number, &entry.inode)? {
+                return Ok(());
+            }
             let node = tree_entry(reader, entry).map_err(WalkFail::Tree)?;
             visit(reader, node).map_err(WalkFail::Visitor)
         });
@@ -7776,6 +7845,9 @@ impl<R: Read + Seek> FsTree for Reader<R> {
         let mut out = Vec::new();
         for (name, number) in crate::tree::listed(Family::Ext, self.policy, entries)? {
             let inode = self.inode(number)?;
+            if !self.shows(number, &inode)? {
+                continue;
+            }
             let kind = node_kind(self, number, &inode)?;
             out.push(Child::new(name, kind, inode));
         }
@@ -8482,7 +8554,8 @@ mod tests {
     fn a_symlink_owning_a_data_block_reads_its_target_from_the_block() {
         // A link whose block area is an extent tree keeps its target in the blocks the tree
         // maps, however short its size field says it is. Splitting on the length alone
-        // would return the extent header that sits in the area as the target.
+        // would return the extent header that sits in the area as the target. The size that
+        // is wrong is what a strict read refuses the link for.
         let time = Timestamp::from_secs(1_700_000_000);
         let target = vec![b'p'; 200];
         let src = TreeBuilder::new().symlink(
@@ -8504,9 +8577,13 @@ mod tests {
         let mut r = Reader::open(std::io::Cursor::new(&bytes)).unwrap();
         let link = r.inode(ino).unwrap();
         assert!(link.blocks > 0, "the symlink owns a data block");
+        assert!(matches!(
+            r.read_symlink(&link),
+            Err(ReadError::BadLinkTarget { .. })
+        ));
         assert_eq!(
-            r.read_symlink(&link).unwrap(),
-            target[..40].to_vec(),
+            leniently(&bytes).read_symlink(&link).unwrap(),
+            target,
             "the target came from the block the inode owns, not from its block area"
         );
     }
@@ -11512,6 +11589,139 @@ mod tests {
             assert_eq!(r.walk().unwrap().len(), 2);
             assert_eq!(r.passed_deviations().is_empty(), sound, "type {recorded}");
         }
+    }
+
+    #[test]
+    fn a_links_target_ends_where_its_size_says() {
+        // A target kept in the inode and one kept in a block. The bytes of a link run to a
+        // NUL, and the size says where that is, so a NUL inside the target, a size short of
+        // it, a size past it and an empty target are each a link that names no path: refused
+        // strictly, named by the scan, and read leniently as the bytes up to the NUL.
+        let m = |mode| Metadata::new(mode, Timestamp::from_secs(1_700_000_000));
+        for options in [opts_no_csum(), opts_ext2()] {
+            for length in [9usize, 200] {
+                let target = vec![b't'; length];
+                let source = TreeBuilder::new()
+                    .symlink(b"/link".to_vec(), target.clone(), m(0o777))
+                    .file(b"/z".to_vec(), b"z".to_vec(), m(0o644));
+                let image = format(source, 16 * MIB, options.clone())
+                    .unwrap()
+                    .into_bytes();
+                let mut r = Reader::open(std::io::Cursor::new(&image)).unwrap();
+                let (number, link) = r.lookup_no_follow(b"/link").unwrap();
+                assert_eq!(r.read_symlink(&link).unwrap(), target);
+                assert!(r.scan().is_clean(), "{:?}", r.scan().anomalies());
+                let stored = if length < 60 {
+                    inode_offset(&image, number) + 0x28
+                } else {
+                    r.map_window(&link, 0, 1).unwrap()[0] as usize * 4096
+                };
+                assert_eq!(image[stored..stored + length], target, "where it is kept");
+
+                // A block area whose size reaches sixty is read as a map instead, so a size
+                // past the target stays below that here.
+                let damage: [(&dyn Fn(&mut [u8]), &str, &[u8]); 4] = [
+                    (
+                        &|b| b[stored + 4] = 0,
+                        "ends before the size the link records",
+                        &target[..4],
+                    ),
+                    (
+                        &|b| set_size(b, number, length as u64 + 1),
+                        "ends before the size the link records",
+                        &target,
+                    ),
+                    (
+                        &|b| set_size(b, number, length as u64 - 1),
+                        "goes on past the size the link records",
+                        &target,
+                    ),
+                    (&|b| b[stored] = 0, "is empty", b""),
+                ];
+                for (damage, says, left) in damage {
+                    let mut bytes = image.clone();
+                    damage(&mut bytes);
+                    let what = format!("{length} bytes, {says}");
+                    let mut r = Reader::open(std::io::Cursor::new(&bytes)).unwrap();
+                    let inode = r.inode(number).unwrap();
+                    assert!(
+                        matches!(r.read_symlink(&inode), Err(ReadError::BadLinkTarget { fault }) if fault == says),
+                        "{what}"
+                    );
+                    assert!(scan_says(&bytes, says), "{what}");
+
+                    // Leniently the link is there with what it holds, and one that holds
+                    // nothing is left out of a tree something is written from.
+                    let mut r = leniently(&bytes);
+                    let mut seen = Vec::new();
+                    r.walk_tree::<TreeError, _>(|r, entry| {
+                        if entry.kind == NodeKind::Symlink {
+                            assert_eq!(r.link_target(&entry.node)?, left, "{what}");
+                        }
+                        seen.push(entry.path);
+                        Ok(())
+                    })
+                    .expect("a lenient walk of the tree");
+                    assert_eq!(seen.contains(&b"/link".to_vec()), !left.is_empty());
+                    assert!(seen.contains(&b"/z".to_vec()), "{what}");
+                    let passed = r.passed_deviations().findings();
+                    assert!(passed.iter().any(|f| f.detail.contains(says)), "{passed:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_lenient_tree_passes_over_a_name_that_is_no_kind_of_file() {
+        // The inode of `/b` with its mode zeroed. Nothing can be written out under that name,
+        // and everything beside it can: a lenient tree and a lenient listing leave the name out
+        // and say so, where a strict one refuses.
+        let m = |mode| Metadata::new(mode, Timestamp::from_secs(1_700_000_000));
+        let mut source = TreeBuilder::new().directory(b"/d".to_vec(), m(0o755));
+        for name in [&b"/d/a"[..], b"/d/b", b"/d/c"] {
+            source = source.file(name.to_vec(), b"x".to_vec(), m(0o644));
+        }
+        let mut bytes = format(source, 16 * MIB, opts_no_csum())
+            .unwrap()
+            .into_bytes();
+        let number = Reader::open(std::io::Cursor::new(&bytes))
+            .unwrap()
+            .lookup(b"/d/b")
+            .unwrap()
+            .0;
+        let at = inode_offset(&bytes, number);
+        bytes[at..at + 2].fill(0);
+
+        let paths = |r: &mut Reader<std::io::Cursor<&[u8]>>| {
+            let mut paths = Vec::new();
+            r.walk_tree::<TreeError, _>(|_, entry| {
+                paths.push(entry.path);
+                Ok(())
+            })
+            .map(|()| paths)
+        };
+        let mut r = leniently(&bytes);
+        assert_eq!(
+            paths(&mut r).expect("a lenient tree"),
+            [&b""[..], b"/d", b"/d/a", b"/d/c", b"/lost+found"]
+        );
+        let says = ReadError::BadInodeType {
+            inode: number,
+            file_type: 0,
+        }
+        .to_string();
+        let passed = r.passed_deviations().findings();
+        assert_eq!(passed.len(), 1, "{passed:?}");
+        assert_eq!(passed[0].detail, says);
+        let dir = r.lookup(b"/d").unwrap().1;
+        let listed: Vec<Vec<u8>> = r.list(&dir).unwrap().into_iter().map(|c| c.name).collect();
+        assert_eq!(listed, [b"a", b"c"]);
+
+        let mut r = Reader::open(std::io::Cursor::new(&bytes[..])).unwrap();
+        assert!(
+            matches!(paths(&mut r), Err(TreeError::Malformed { detail, .. }) if detail == says)
+        );
+        assert!(matches!(r.list(&dir), Err(TreeError::Malformed { detail, .. }) if detail == says));
     }
 
     #[test]
