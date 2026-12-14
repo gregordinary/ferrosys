@@ -29,6 +29,7 @@
 use crate::extent::ExtentError;
 use crate::geometry::{
     GeometryError, GrowReservation, InodeCount, Layout, MAX_32BIT_BLOCKS, MAX_EXTENT_BLOCKS,
+    MIN_INODES_PER_GROUP,
 };
 use crate::materialize::{FormatError, FormatOptions, free_after_placing, plan_geometry};
 use crate::model::{Content, FsModel};
@@ -98,9 +99,25 @@ fn content_floor(model: &FsModel, block_size: u64) -> u64 {
 ///
 /// Size-independent: an invalid feature set. [`plan_layout`](crate::geometry::plan_layout)
 /// validates it before it looks at the size, so every candidate meets it identically and the
-/// first one may as well answer for all of them.
-fn classify(e: GeometryError) -> Probe<Fitted, FormatError> {
+/// first one may as well answer for all of them. So is an absolute inode count that fills the
+/// field recording it: whatever the groups are, sharing the count among them rounds it up past
+/// the field.
+///
+/// A group of the block-mapped family too small for its own inode table points by what sized
+/// the table. A ratio gives every whole group the same one, and the descriptor copy beside it
+/// only grows, so no larger filesystem has more room; an absolute count is spread thinner over
+/// more groups, so a larger one does.
+fn classify(e: GeometryError, inodes: InodeCount) -> Probe<Fitted, FormatError> {
     match e {
+        GeometryError::TooManyInodes { limit, .. }
+            if matches!(inodes, InodeCount::Count(count)
+                if u64::from(count).next_multiple_of(MIN_INODES_PER_GROUP) > limit) =>
+        {
+            Probe::Impossible(FormatError::Geometry(e))
+        }
+        GeometryError::GroupTooSmall { .. } if !matches!(inodes, InodeCount::Count(_)) => {
+            Probe::Exhausted(FormatError::Geometry(e))
+        }
         GeometryError::TooManyGroups { .. }
         | GeometryError::TooManyInodes { .. }
         | GeometryError::DescriptorsExceedGroup { .. }
@@ -128,7 +145,7 @@ fn probe(
     let (layout, journal_blocks) = match plan_geometry(model, options, size_bytes) {
         Ok(planned) => planned,
         // Planning is the one step whose refusals say which way they point.
-        Err(FormatError::Geometry(e)) => return classify(e),
+        Err(FormatError::Geometry(e)) => return classify(e, options.inodes),
         // A count the caller fixed is answered at every size by the same count, so a
         // tree with more nodes than it is refused once rather than climbed past: the
         // per-group rounding grows a little with the groups, and climbing would find the
@@ -363,6 +380,53 @@ mod tests {
             .expect("refused");
         assert!(
             matches!(err, FormatError::JournalTooSmall { requested: 10, .. }),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_refusal_every_size_shares_names_its_cause_and_not_the_ceiling() {
+        // One inode of 1024 bytes for each 1024-byte block is an inode table as long as its
+        // group, whatever the size; and a count that fills the 32-bit field recording it rounds
+        // past the field however many groups share it. Neither is a question of size, and the
+        // answer is the cause rather than what the largest size tried ran into.
+        let mut dense = opts();
+        dense.feature = FeatureSet::EXT2;
+        dense.feature.block_size = 1024;
+        dense.feature.inode_size = 1024;
+        dense.inodes = InodeCount::BytesPerInode(1024.try_into().unwrap());
+        let err = FormatPlan::fit(TreeBuilder::new(), dense, Slack::None)
+            .err()
+            .expect("refused");
+        assert!(
+            matches!(
+                err,
+                FormatError::Geometry(GeometryError::GroupTooSmall { group: 0, .. })
+            ),
+            "{err}"
+        );
+
+        let mut filled = opts();
+        filled.inodes = InodeCount::Count(u32::MAX);
+        let probes = classify(
+            GeometryError::TooManyInodes {
+                blocks: 1 << 20,
+                inodes: 1 << 32,
+                limit: u64::from(u32::MAX),
+            },
+            filled.inodes,
+        );
+        assert!(matches!(probes, Probe::Impossible(_)));
+        let err = FormatPlan::fit(TreeBuilder::new(), filled, Slack::None)
+            .err()
+            .expect("refused");
+        assert!(
+            matches!(
+                err,
+                FormatError::Geometry(
+                    GeometryError::TooManyInodes { .. } | GeometryError::InodesTooDense { .. }
+                )
+            ),
             "{err}"
         );
     }
@@ -752,16 +816,19 @@ mod tests {
             },
         ] {
             assert!(
-                matches!(classify(e), Probe::Exhausted(_)),
+                matches!(classify(e, InodeCount::Auto), Probe::Exhausted(_)),
                 "{e:?} points upward"
             );
         }
         assert!(matches!(
-            classify(GeometryError::TooSmall {
-                blocks: 0,
-                overhead: 0,
-                reserved_gdt_blocks: 0,
-            }),
+            classify(
+                GeometryError::TooSmall {
+                    blocks: 0,
+                    overhead: 0,
+                    reserved_gdt_blocks: 0,
+                },
+                InodeCount::Auto
+            ),
             Probe::TooSmall(_)
         ));
     }
@@ -770,9 +837,10 @@ mod tests {
     fn a_feature_set_that_cannot_be_realized_is_answered_by_the_first_probe() {
         // It is wrong at every size, so the search must not climb through twenty copies of
         // the same complaint to find that out.
-        let err = classify(GeometryError::Feature(
-            crate::feature::FeatureError::FiletypeRequired,
-        ));
+        let err = classify(
+            GeometryError::Feature(crate::feature::FeatureError::FiletypeRequired),
+            InodeCount::Auto,
+        );
         assert!(matches!(err, Probe::Impossible(_)));
     }
 

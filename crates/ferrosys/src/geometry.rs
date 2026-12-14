@@ -242,10 +242,16 @@ pub enum GeometryError {
     /// superblock and descriptor copy where it carries one, its two bitmaps, and its inode
     /// table. Each group of that family keeps its own, so an inode count that makes the
     /// table nearly a group long leaves the groups carrying a copy short of room. Fewer
-    /// inodes, or a smaller inode, shortens the table.
+    /// inodes, or a smaller inode, shortens the table, and a smaller growth reservation
+    /// shortens the copy.
+    ///
+    /// [`GrowReservation::Max`] never contributes here, as it never does to
+    /// [`TooSmall`](Self::TooSmall): a non-zero share of the overhead is always a reservation
+    /// the caller asked for by name.
     #[error(
-        "group {group} of {blocks} blocks cannot hold its {overhead} metadata blocks: the \
-         inode table is too long for the group"
+        "group {group} of {blocks} blocks cannot hold its {overhead} metadata blocks, \
+         {reserved_gdt_blocks} of them reserved to grow into: the inode table is too long for \
+         the group"
     )]
     #[non_exhaustive]
     GroupTooSmall {
@@ -255,6 +261,8 @@ pub enum GeometryError {
         blocks: u64,
         /// Metadata blocks the group must hold.
         overhead: u64,
+        /// How many of those blocks are the descriptor blocks reserved for online growth.
+        reserved_gdt_blocks: u64,
     },
     /// The bitmaps and inode tables a flex block group packs together end past the last
     /// block of the filesystem.
@@ -382,7 +390,7 @@ const GROW_MAX_SHARE: u64 = 64;
 /// at all — a group every tool divides by and no checker accepts. Eight is where `mke2fs`
 /// holds it too, so an explicit [`InodeCount::Count`] spread thinly over many groups yields
 /// the same geometry from either.
-const MIN_INODES_PER_GROUP: u64 = 8;
+pub(crate) const MIN_INODES_PER_GROUP: u64 = 8;
 
 /// Blocks of superblock-plus-descriptor overhead at the start of a group that
 /// carries a copy: one superblock block, the descriptor table, and the reserved
@@ -823,6 +831,29 @@ impl PlanRequest {
 ///   metadata, or [`GeometryError::TablesPastEnd`] if a flex block group's packed tables
 ///   run past the filesystem's last block.
 pub fn plan_layout(request: &PlanRequest) -> Result<Layout, GeometryError> {
+    let planned = plan_reserving(request, u64::MAX);
+    if request.grow != GrowReservation::Max || planned.is_ok() {
+        return planned;
+    }
+    // Headroom is what is left to reserve, never a reason to refuse. So where the share of the
+    // filesystem it would take is more than the metadata beside it leaves room for, the
+    // filesystem is planned without any, which is the answer where there is none to be had,
+    // and the most it does have room for is found between the two. Every plan handed back is
+    // one that was made whole, so nothing here restates what a group has to hold.
+    let mut fits = plan_reserving(request, 0)?;
+    let (mut held, mut refused) = (0, request.feature.block_size as u64 / 4 + 1);
+    while refused - held > 1 {
+        let most = held + (refused - held) / 2;
+        match plan_reserving(request, most) {
+            Ok(layout) => (fits, held) = (layout, most),
+            Err(_) => refused = most,
+        }
+    }
+    Ok(fits)
+}
+
+/// [`plan_layout`], with a [`GrowReservation::Max`] held to at most `most` blocks.
+fn plan_reserving(request: &PlanRequest, most: u64) -> Result<Layout, GeometryError> {
     let &PlanRequest {
         size_bytes,
         feature,
@@ -980,14 +1011,15 @@ pub fn plan_layout(request: &PlanRequest) -> Result<Layout, GeometryError> {
             // superblock and the live table. Filling the map costs the same 1024 blocks
             // (at a 4 KiB block) whatever the size, which is a quarter of a 16 MiB
             // filesystem and nothing at all on a large one — so past the knee this is the
-            // ceiling and below it the share. The group-room bound is what keeps the
-            // promise `Max` documents: near the size where the descriptor run outgrows a
-            // group on its own, an unclamped reservation is what would push it over, and
-            // `Max` must never make a format fail for the room its own headroom took.
+            // ceiling and below it the share. `most` is what keeps the promise `Max`
+            // documents, that it never makes a format fail for the room its own headroom
+            // took: where the metadata beside the reservation leaves it less than this, the
+            // caller asks again with the most there is room for.
             GrowReservation::Max => reserved_limit
                 .min(ceiling_gdt.saturating_sub(gdt))
                 .min(total_blocks / GROW_MAX_SHARE)
-                .min(bpg.saturating_sub(1 + gdt)),
+                .min(bpg.saturating_sub(1 + gdt))
+                .min(most),
         };
 
         // The superblock, descriptor table, and reserved descriptor blocks form one
@@ -1259,6 +1291,11 @@ pub fn plan_layout(request: &PlanRequest) -> Result<Layout, GeometryError> {
                     group: index,
                     blocks: u64::from(g.block_count),
                     overhead: overhead + 2 + itb,
+                    reserved_gdt_blocks: if overhead == 0 {
+                        0
+                    } else {
+                        u64::from(layout.reserved_gdt_blocks)
+                    },
                 });
             }
             g.block_bitmap = base;
@@ -2363,14 +2400,15 @@ mod tests {
             PlanRequest::new(64 * MIB, ext2)
                 .inodes(InodeCount::BytesPerInode(NonZeroU64::new(density).unwrap()))
         };
-        let err = plan_layout(&request(1030)).unwrap_err();
+        let err = plan_layout(&request(1024)).unwrap_err();
         assert!(
             matches!(
                 err,
                 GeometryError::GroupTooSmall {
                     group: 0,
                     blocks: 8192,
-                    overhead
+                    overhead,
+                    reserved_gdt_blocks: 0,
                 } if overhead > 8192
             ),
             "got {err:?}"
@@ -2418,6 +2456,79 @@ mod tests {
         assert!(
             planned > 0 && refused > 0,
             "{planned} planned, {refused} refused"
+        );
+    }
+
+    #[test]
+    fn a_maximum_reservation_plans_wherever_none_does() {
+        // Headroom is what a filesystem has left to set aside, so asking for the most there is
+        // never refuses one that plans without. The room is short in two places: where the
+        // descriptor table has grown to most of a group, on a filesystem of two tebibytes at a
+        // 1 KiB block, and where one inode to a block makes a group's table most of it.
+        let ext2 = |block_size: u32, inode_size: u16| FeatureSet {
+            block_size,
+            inode_size,
+            ..FeatureSet::EXT2
+        };
+        let dense = |bytes: u64| InodeCount::BytesPerInode(NonZeroU64::new(bytes).unwrap());
+        let mut cases = vec![
+            (2_097_152_001_024, ext2(1024, 256), InodeCount::Auto),
+            (2_000_000_000_000, ext2(1024, 256), InodeCount::Auto),
+            (96 * MIB, ext2(4096, 4096), dense(4136)),
+            (64 * MIB, ext2(1024, 1024), dense(1040)),
+        ];
+        for mib in [1, 2, 5, 9, 33, 130, 257] {
+            for feature in [FeatureSet::EXT2, FeatureSet::EXT3, FeatureSet::default()] {
+                for ratio in [4096, 5000, 8192] {
+                    cases.push((mib * MIB, feature, dense(ratio)));
+                }
+            }
+        }
+        let mut squeezed = 0;
+        for (bytes, feature, inodes) in cases {
+            let plan =
+                |grow| plan_layout(&PlanRequest::new(bytes, feature).grow(grow).inodes(inodes));
+            let what = format!("{bytes} bytes, {inodes:?}");
+            let Ok(bare) = plan(GrowReservation::None) else {
+                assert!(plan(GrowReservation::Max).is_err(), "{what}");
+                continue;
+            };
+            let most = plan(GrowReservation::Max).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert!(most.total_blocks <= bare.total_blocks, "{what}");
+            let share = (bare.total_blocks / GROW_MAX_SHARE).min(u64::from(feature.block_size) / 4);
+            squeezed += usize::from(u64::from(most.reserved_gdt_blocks) < share);
+            // One block more is what does not plan, or is past the share.
+            let request = PlanRequest::new(bytes, feature).inodes(inodes);
+            let next = u64::from(most.reserved_gdt_blocks) + 1;
+            if let Ok(l) = plan_reserving(&request, next) {
+                assert_eq!(l.reserved_gdt_blocks, most.reserved_gdt_blocks, "{what}");
+            }
+        }
+        assert!(
+            squeezed >= 3,
+            "{squeezed} cases had less room than the share"
+        );
+    }
+
+    #[test]
+    fn a_named_reservation_a_group_has_no_room_for_is_named_in_the_refusal() {
+        let request = PlanRequest::new(
+            96 * MIB,
+            FeatureSet {
+                block_size: 1024,
+                inode_size: 1024,
+                ..FeatureSet::EXT2
+            },
+        )
+        .inodes(InodeCount::BytesPerInode(NonZeroU64::new(1030).unwrap()))
+        .grow(GrowReservation::UpTo(32 << 30));
+        let err = plan_layout(&request).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                GeometryError::GroupTooSmall { reserved_gdt_blocks, .. } if reserved_gdt_blocks > 0
+            ),
+            "{err:?}"
         );
     }
 

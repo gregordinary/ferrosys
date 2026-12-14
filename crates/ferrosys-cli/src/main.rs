@@ -460,10 +460,17 @@ impl Error {
             ),
             // The growth reservation is part of group 0's overhead, and on a small
             // filesystem it can be most of it. `--grow` is what decides it.
-            Error::ExtFormat(FormatError::Geometry(GeometryError::TooSmall {
-                reserved_gdt_blocks,
-                ..
-            })) if *reserved_gdt_blocks > 0 => Some(format!(
+            // So is it of every group an ext2 or ext3 filesystem keeps a descriptor copy in.
+            Error::ExtFormat(FormatError::Geometry(
+                GeometryError::TooSmall {
+                    reserved_gdt_blocks,
+                    ..
+                }
+                | GeometryError::GroupTooSmall {
+                    reserved_gdt_blocks,
+                    ..
+                },
+            )) if *reserved_gdt_blocks > 0 => Some(format!(
                 "{reserved_gdt_blocks} of those blocks are growth headroom: `--grow none` \
                  reserves none, and `--grow SIZE` reserves only what growing to SIZE needs"
             )),
