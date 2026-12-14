@@ -660,9 +660,10 @@ impl FormatPlan {
     /// last sector written. An interruption during the first stage leaves what the destination
     /// held, part of it zeroed.
     ///
-    /// The pieces cover every byte a reader or a prober could consult, so what the
-    /// destination held before does not matter. [`write_to`](Self::write_to) is these stages
-    /// applied to a seekable sink.
+    /// The pieces cover every byte a reader of the volume consults and the place each family
+    /// this crate reads keeps its first signature, so a destination that held one of them reads
+    /// as this volume alone. The free clusters past those are no piece's, and keep what they
+    /// held. [`write_to`](Self::write_to) is these stages applied to a seekable sink.
     ///
     /// # Example
     ///
@@ -703,13 +704,13 @@ impl FormatPlan {
     ///
     /// The [`stages`](Self::stages) are applied in order, with the sink flushed between
     /// them, so a sink whose flush makes its writes durable keeps the order across a power
-    /// cut. Every byte a reader or a prober could consult is written, so what the sink held
-    /// before does not matter: a reused medium or a file holding an earlier volume is
-    /// formatted as a fresh one is. Nothing is read back.
+    /// cut. Every byte a reader of the volume consults is written, and so is the place each
+    /// family this crate reads keeps its first signature, so a reused medium or a file holding
+    /// an earlier volume reads as this volume alone. Nothing is read back.
     ///
     /// The sink is extended to [`volume_bytes`](Self::volume_bytes) — the size the format was
-    /// asked for — and a file destination stays sparse across the free clusters of the heap,
-    /// which on a fresh volume is all of it but the last mebibyte.
+    /// asked for. The free clusters of the heap but for its last mebibyte are not written, so a
+    /// file destination stays sparse across them and a reused one keeps what they held.
     ///
     /// The plan is not consumed, so the report is readable on either side of the write and one
     /// plan may be written more than once. Two writes of one plan produce the same bytes,
@@ -843,11 +844,11 @@ pub fn format(
 /// Format an exFAT volume of `volume_bytes` populated from `source`, streaming its bytes into
 /// `sink` and returning the plan they realize.
 ///
-/// Every byte a reader or a prober could consult is written and nothing is read back, so what
-/// the sink held before does not matter and the whole image never exists in memory. A file
-/// destination stays sparse across the free clusters of the heap, and is extended to
-/// `volume_bytes`, the size the format was asked for. [`FormatPlan::write_to`] says what is
-/// written and in what order.
+/// Every byte a reader of the volume consults is written and nothing is read back, so the whole
+/// image never exists in memory, and a sink that held another filesystem reads as this volume
+/// alone. A file destination stays sparse across the free clusters of the heap, and is extended
+/// to `volume_bytes`, the size the format was asked for. [`FormatPlan::write_to`] says what is
+/// written, in what order, and what a reused sink keeps.
 ///
 /// The [`FormatPlan`] comes back rather than the layout alone, because a format into a
 /// filesystem that cannot hold everything a source offers owes the caller an account of what it

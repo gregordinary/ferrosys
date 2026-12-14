@@ -1590,10 +1590,11 @@ same place.
 them all. A volume far larger than memory is therefore created into a file that stays
 sparse.
 
-Nothing is read back from the destination, and what it held before does not matter. A
-format writes every byte a reader or a prober could consult, so a reused card comes out the
-same as a fresh file. The free clusters of the heap are left alone, but for those in the
-volume's last mebibyte, so a file destination stays sparse.
+Nothing is read back from the destination. A format writes every byte a reader of the volume
+consults. It also writes the place each family this crate reads keeps its first signature, so
+a reused card reads as the new volume alone. The free clusters of the heap are left alone,
+but for those in the volume's last mebibyte. A file destination therefore stays sparse, and a
+reused one keeps what those clusters held.
 
 ```rust
 # extern crate ferrosys;
@@ -1785,8 +1786,8 @@ small files that fits below a step is fitted there.
 
 ### Writing over what was there before
 
-A destination that held something is formatted the same as a fresh one. Two regions decide
-that. A directory's clusters past its last entry are written as zeros, which end the
+A destination that held something reads the same as a fresh one once formatted. Two regions
+decide that. A directory's clusters past its last entry are written as zeros, which end the
 directory. The allocation bitmap is written whole, so a stale set bit cannot hold a cluster.
 
 Some bytes no driver reads are written as well, because a prober reads them. Everything
