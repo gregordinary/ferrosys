@@ -2003,9 +2003,12 @@ fn an_archive_of_a_lenient_read_holds_each_file_at_its_length() {
     )
     .expect("a lenient open");
     let mut archive = Vec::new();
-    ferrosys::ArchiveSink::new(&mut archive)
+    let fidelity = ferrosys::ArchiveSink::new(&mut archive)
         .write_tree(&mut reader)
         .expect("a lenient read of the tree");
+    // Named by its path, which is what a caller has of it, and the file after it is not.
+    assert_eq!(fidelity.read_past(), [b"/SHORT"]);
+    assert!(!fidelity.has_more_read_past() && !fidelity.is_faithful());
     let mut members = std::collections::BTreeMap::new();
     for member in tar::Archive::new(archive.as_slice())
         .entries()
@@ -2019,6 +2022,34 @@ fn an_archive_of_a_lenient_read_holds_each_file_at_its_length() {
     assert_eq!(members[&b"./SHORT"[..]], [0; 100]);
     assert_eq!(members[&b"./NEXT"[..]], b"next");
     assert!(!reader.passed_deviations().is_empty());
+}
+
+#[cfg(all(
+    feature = "tar",
+    feature = "dir",
+    feature = "fat",
+    any(target_os = "linux", target_os = "android")
+))]
+#[test]
+fn a_tree_of_a_lenient_read_names_each_entry_it_went_past() {
+    // As an archive does, by the same account.
+    let mut reader = ferrosys::fat::Reader::open_with(
+        std::io::Cursor::new(short_file_volume()),
+        &ferrosys::fat::OpenOptions::new().policy(ferrosys::ReadPolicy::Lenient),
+    )
+    .expect("a lenient open");
+    let into = tempfile::tempdir().expect("a directory");
+    let report = ferrosys::DirectorySink::new(into.path())
+        .expect("an empty destination")
+        .skip_privileged()
+        .write_tree(&mut reader)
+        .expect("a lenient read of the tree");
+    assert_eq!(report.fidelity.read_past(), [b"/SHORT"]);
+    let read = |name| std::fs::read(into.path().join(name)).expect("written");
+    assert_eq!(
+        (read("SHORT"), read("NEXT")),
+        (vec![0; 100], b"next".to_vec())
+    );
 }
 
 /// A tree of one file that declares a hundred bytes and yields ten, as a filesystem changing

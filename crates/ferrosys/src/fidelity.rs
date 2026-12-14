@@ -240,6 +240,9 @@ pub struct FidelityReport {
     /// still answer "how much was lost".
     counts: Vec<((Direction, Property), u64)>,
     truncated: bool,
+    /// See [`read_past`](Self::read_past).
+    read_past: Vec<Vec<u8>>,
+    more_read_past: bool,
 }
 
 impl Default for FidelityReport {
@@ -258,6 +261,9 @@ impl FidelityReport {
     /// saying one thing.
     pub const MAX_RECORDS: usize = 10_000;
 
+    /// The most paths [`read_past`](Self::read_past) names.
+    pub const MAX_READ_PAST: usize = 1_000;
+
     /// An empty report.
     #[must_use]
     pub fn new() -> Self {
@@ -265,6 +271,8 @@ impl FidelityReport {
             records: Vec::new(),
             counts: Vec::new(),
             truncated: false,
+            read_past: Vec::new(),
+            more_read_past: false,
         }
     }
 
@@ -288,10 +296,44 @@ impl FidelityReport {
         }
     }
 
-    /// Whether nothing was lost and nothing was invented.
+    /// Record that the read of the entry at `path` went on past a deviation.
+    #[cfg(any(
+        feature = "tar",
+        all(feature = "dir", any(target_os = "linux", target_os = "android"))
+    ))]
+    pub(crate) fn note_read_past(&mut self, path: &[u8]) {
+        if self.read_past.len() < Self::MAX_READ_PAST {
+            self.read_past.push(path.to_vec());
+        } else {
+            self.more_read_past = true;
+        }
+    }
+
+    /// The entries whose content or attributes a lenient read handed out by going on past what
+    /// a strict one stops at: what was written for each may not be what the filesystem was
+    /// given. Empty for a strict read.
+    ///
+    /// The paths alone. What the read met, and where, is the reader's to say, in
+    /// [`FsTree::passed_deviations`](crate::FsTree::passed_deviations), and names the place in
+    /// the filesystem rather than the entry. The list stops at
+    /// [`MAX_READ_PAST`](Self::MAX_READ_PAST) paths, and
+    /// [`has_more_read_past`](Self::has_more_read_past) says the rest are not there.
+    #[must_use]
+    pub fn read_past(&self) -> &[Vec<u8>] {
+        &self.read_past
+    }
+
+    /// Whether more entries were read past a deviation than [`read_past`](Self::read_past)
+    /// names.
+    #[must_use]
+    pub fn has_more_read_past(&self) -> bool {
+        self.more_read_past
+    }
+
+    /// Whether nothing was lost, nothing was invented, and nothing was read past a deviation.
     #[must_use]
     pub fn is_faithful(&self) -> bool {
-        self.counts.is_empty()
+        self.counts.is_empty() && self.read_past.is_empty()
     }
 
     /// The records held, in the order they were made.

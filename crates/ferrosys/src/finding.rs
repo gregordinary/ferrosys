@@ -576,6 +576,9 @@ pub trait Deviation {
 pub struct PassedDeviations {
     findings: Vec<Finding>,
     more: bool,
+    /// How many times a read went past a deviation, one met again counted again: what tells
+    /// whether the reads between two looks at this account met any.
+    met: u64,
 }
 
 impl PassedDeviations {
@@ -588,7 +591,17 @@ impl PassedDeviations {
         Self {
             findings: Vec::new(),
             more: false,
+            met: 0,
         }
+    }
+
+    /// How many times a read went past a deviation, whether or not it was one already held.
+    #[cfg(any(
+        feature = "tar",
+        all(feature = "dir", any(target_os = "linux", target_os = "android"))
+    ))]
+    pub(crate) fn met(&self) -> u64 {
+        self.met
     }
 
     /// The deviations met, in the order the reads met them.
@@ -646,6 +659,7 @@ impl PassedDeviations {
         if !crate::ReadPolicy::Strict.is_fatal(finding.severity) {
             return;
         }
+        self.met = self.met.saturating_add(1);
         if self.more || self.findings.contains(&finding) {
             return;
         }

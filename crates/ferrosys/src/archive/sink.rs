@@ -145,8 +145,10 @@ impl<W: Write> ArchiveSink<W> {
     /// one node written as hard links to the first.
     ///
     /// The returned [`FidelityReport`] names every property the source filesystem had no
-    /// field for and the archive therefore carries an invented value of, and as dropped every
-    /// entry's BSD flags, which a Darwin filesystem records and a tar header has no field for.
+    /// field for and the archive therefore carries an invented value of, as dropped every
+    /// entry's BSD flags, which a Darwin filesystem records and a tar header has no field for,
+    /// and each entry a lenient read went on past a deviation to hand out
+    /// ([`FidelityReport::read_past`]).
     /// It is faithful for a family that records everything a tar member holds.
     ///
     /// # Errors
@@ -169,9 +171,17 @@ impl<W: Write> ArchiveSink<W> {
         // own error vocabulary, so a member that cannot be written and a directory that
         // cannot be read both stop it as themselves. The root arrives first, under the empty
         // path, which is what becomes the `./` member.
-        walk_contents(tree, |tree, entry| {
+        walk_contents(tree, |tree, entry| -> Result<(), ArchiveError> {
+            let before = tree.passed_deviations().met();
             let member = Member::of(tree, entry, &mut named, &synthesis, &mut fidelity)?;
-            self.append(tree, &member)
+            self.append(tree, &member)?;
+            if tree.passed_deviations().met() != before {
+                fidelity.note_read_past(match member.path.as_slice() {
+                    b"" => b"/",
+                    path => path,
+                });
+            }
+            Ok(())
         })?;
 
         self.builder.finish().map_err(ArchiveError::Io)?;
