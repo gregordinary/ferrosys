@@ -2967,6 +2967,48 @@ fn hash_signedness_is_recorded_and_e2fsck_honors_it() {
     assert_eq!(a, b);
 }
 
+#[test]
+fn a_superblock_recording_both_signednesses_is_read_as_e2fsck_reads_it() {
+    // `s_flags` is a superblock word at 0x160, and its two low bits each say how a name's
+    // bytes hash. A superblock setting both says two things, and which of the two an index is
+    // held to is what decides whether a lookup finds a name. `e2fsck` takes the index hashed
+    // unsigned and faults the one hashed signed, so the reader does.
+    if !available("e2fsck") {
+        return;
+    }
+    use ferrosys::ext::{HashSignedness, Reader};
+    for signedness in [HashSignedness::Unsigned, HashSignedness::Signed] {
+        let mut o = options();
+        o.feature = o
+            .feature
+            .with_feature("metadata_csum", false)
+            .and_then(|f| f.with_feature("metadata_csum_seed", false))
+            .expect("known names");
+        o.hash_signedness = signedness;
+        let image = format(accented_dir_source(3000), 64 * MIB, o).expect("format");
+        let mut bytes = image.into_bytes();
+        bytes[1024 + 0x160] |= 3;
+        let file = tempfile::NamedTempFile::new().expect("temp");
+        std::fs::write(file.path(), &bytes).expect("write the image");
+
+        let sound = signedness == HashSignedness::Unsigned;
+        assert_eq!(e2fsck_clean(file.path()).is_ok(), sound, "{signedness}");
+        let mut reader = Reader::open(std::io::Cursor::new(&bytes)).expect("open");
+        let report = reader.scan();
+        let (contradicted, others): (Vec<_>, Vec<_>) = report
+            .anomalies()
+            .iter()
+            .partition(|a| a.detail.contains("signed bytes and as unsigned"));
+        assert_eq!(contradicted.len(), 1, "{signedness}");
+        assert_eq!(others.is_empty(), sound, "{signedness}: {others:?}");
+        if sound {
+            for entry in reader.walk().expect("walk") {
+                reader.lookup(&entry.path).expect("a name the walk reached");
+            }
+        }
+    }
+}
+
 /// Options at a given block size. The grow target is fixed in bytes, so the reserved
 /// descriptor blocks it implies scale with the block size.
 fn options_at(block_size: u32) -> FormatOptions {

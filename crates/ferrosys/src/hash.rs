@@ -118,15 +118,19 @@ impl HashSignedness {
     /// filesystem's names as signed (observed). A reader given `None` has no hash to compute
     /// for a name holding a byte of 0x80 or above, and reads such a directory entry by entry.
     ///
+    /// One recording both is read as [`Unsigned`](Self::Unsigned): the pinned `e2fsck` takes an
+    /// index whose names are hashed unsigned on such a filesystem and refuses one hashed signed
+    /// (observed).
+    ///
     /// This is the one place the bit becomes the choice. A caller describing a superblock
     /// asks here rather than testing [`SIGNED_FLAG`](Self::SIGNED_FLAG) itself, so that
     /// what a report says an image does is what a read of that image does.
     #[must_use]
     pub const fn from_flags(flags: u32) -> Option<Self> {
-        if flags & Self::SIGNED_FLAG != 0 {
-            Some(Self::Signed)
-        } else if flags & Self::UNSIGNED_FLAG != 0 {
+        if flags & Self::UNSIGNED_FLAG != 0 {
             Some(Self::Unsigned)
+        } else if flags & Self::SIGNED_FLAG != 0 {
+            Some(Self::Signed)
         } else {
             None
         }
@@ -661,6 +665,11 @@ mod tests {
             Some(HashSignedness::Unsigned)
         );
         // A superblock recording neither bit does not say, and no answer is made up for it.
+        // Both is unsigned, which is the index the pinned `e2fsck` takes there.
+        assert_eq!(
+            HashSignedness::from_flags(3),
+            Some(HashSignedness::Unsigned)
+        );
         assert_eq!(HashSignedness::from_flags(0), None);
         assert_eq!(HashSignedness::from_flags(0x4), None);
     }

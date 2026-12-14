@@ -50,6 +50,7 @@ use crate::feature::{FeatureSet, Incompat, LARGE_FILE_MIN_SIZE, Profile, RoCompa
 use crate::fidelity::Synthesis;
 use crate::finding::{Family, Finding, Findings, PassedDeviations, Severity};
 use crate::geometry::carries_superblock;
+use crate::hash::HashSignedness;
 use crate::io::{Bounded, offset_of, read_exact_at};
 use crate::model::ROOT_INO;
 #[cfg(test)]
@@ -1261,6 +1262,14 @@ pub enum ReadError {
         /// The inode number the entry names.
         inode: u32,
     },
+    /// The superblock records that names hash as signed bytes and that they hash as unsigned
+    /// ones.
+    ///
+    /// A name of ASCII hashes the same either way, and any other is looked for where one of the
+    /// two puts it. This reader takes the filesystem as hashing unsigned, as the pinned
+    /// `e2fsck` does (observed), so a lookup finds what that tool holds the index to.
+    #[error("the superblock says directory names hash as signed bytes and as unsigned ones")]
+    HashSignednessContradicted,
     /// A directory entry records a file type that is not its inode's, on a filesystem whose
     /// entries record one.
     ///
@@ -2185,6 +2194,12 @@ impl ReadError {
                     inode: Some(*inode),
                     ..Location::default()
                 },
+            ),
+            // Two bits where one says it: the read follows the one a checker does.
+            ReadError::HashSignednessContradicted => (
+                Severity::Conformance,
+                Category::Superblock,
+                Location::default(),
             ),
             // The size and the index are read correctly either way; what is missing is the
             // feature word that should advertise them. Both are conformance deviations —
@@ -4159,6 +4174,11 @@ impl<R: Read + Seek> Reader<R> {
                 }
             }
             Some(Outcome::NotReplayed(fault)) => anomalies.push(fault.anomaly()),
+        }
+        // Which of two hashes a name in an index has, where the superblock says it is both.
+        let both = HashSignedness::SIGNED_FLAG | HashSignedness::UNSIGNED_FLAG;
+        if self.sb.flags & both == both {
+            anomalies.push(ReadError::HashSignednessContradicted.anomaly());
         }
         // How the last driver to have the filesystem put it down, as the superblock on disk
         // records it.
@@ -6801,7 +6821,7 @@ impl<R: Read + Seek> Reader<R> {
     /// crate does not compute, a superblock recording neither way a name's bytes hash, or a
     /// depth past what the format allows without `largedir`. `blocks` is `dir`'s map.
     fn dir_index(&mut self, dir: &Inode, blocks: &[u64]) -> Result<Option<DirIndex>, ReadError> {
-        use crate::hash::{HashSignedness, HashVersion};
+        use crate::hash::HashVersion;
 
         if !dir.flags.contains(InodeFlags::INDEX) || !self.feature.has_dir_index() {
             return Ok(None);
