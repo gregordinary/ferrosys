@@ -26,8 +26,10 @@
 mod util;
 
 use std::collections::BTreeMap;
+use std::io::{Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 
+use ferrosys::ext::ondisk::Inode;
 use ferrosys::ext::{OpenOptions, Profile, ReadError, ReadPolicy, Reader, Severity, Xattr};
 use ferrosys::{Acl, AclEntry, AclQualifier};
 use util::{available, e2fsck_clean, tool};
@@ -1751,6 +1753,25 @@ fn an_inline_file_longer_than_what_it_stores_reads_zeros_to_its_size() {
         .map(|e| (e.path, e.inode.size))
         .collect();
     assert_eq!(listed[&b"/hole5000".to_vec()], 5000);
+
+    // The zeros a size adds cost an image nothing, so what bounds it is the format: the largest
+    // file a block map reaches, which at a 1 KiB block is twelve blocks and the three powers
+    // of 256. `e2fsck` takes a size up to that and refuses the next byte.
+    let reach = (12 + 256 + 256 * 256 + 256 * 256 * 256) * 1024u64;
+    for (size, sound) in [(reach, true), (reach + 1, false)] {
+        let out = tool("debugfs")
+            .args(["-w", "-R", &format!("sif /hole5000 size {size}")])
+            .arg(&image)
+            .output()
+            .expect("spawn debugfs");
+        assert!(out.status.success());
+        let mut reader = Reader::open(std::fs::File::open(&image).expect("open")).expect("open");
+        let held = reader.lookup(b"/hole5000").expect("lookup").1.size;
+        assert_eq!(held, size, "the fixture records the size");
+        assert_eq!(e2fsck_clean(&image).is_ok(), sound, "{size}");
+        assert_eq!(reader.scan().is_clean(), sound, "{size}");
+        assert_eq!(reader.walk().is_ok(), sound, "{size}");
+    }
 }
 
 const SPARSE_MARKER: &[u8] = b"FERROSYS-SPARSE-TAIL";
@@ -2441,4 +2462,385 @@ fn a_filesystem_with_multiple_mount_protection_reads_and_reports_its_record() {
             .iter()
             .any(|a| a.severity == Severity::Integrity)
     );
+}
+
+/// What the pinned `e2fsck` refuses that neither a scan nor a strict read does, by the words of
+/// its first complaint, and why each is left to it. A complaint outside this list is a fault
+/// this crate reads past in silence.
+const LEFT_TO_E2FSCK: &[(&str, &str)] = &[
+    (
+        "i_blocks is",
+        "what an inode is charged is a driver's account of its blocks, and no read follows it",
+    ),
+    (
+        "has illegal block(s)",
+        "the same account, of a link whose target is in its inode: the checker takes one charged \
+         for blocks as keeping its target in them",
+    ),
+    (
+        "blocks claimed by more than one inode",
+        "which file a block belongs to takes an account of every block every file maps, which a \
+         scan does not hold; a block the filesystem keeps for itself is told without one",
+    ),
+    (
+        "Block bitmap differences",
+        "the same account, held against the bitmap; the bitmap's own count and the \
+         filesystem's structures are held to it without one",
+    ),
+    (
+        "is not NULL terminated",
+        "the bytes after a dot entry's name, which its length leaves out",
+    ),
+    (
+        "has a hash (",
+        "an attribute entry's own hash, which no read looks one up by",
+    ),
+    (
+        "e2fsck: aborted",
+        "the same hash, on the `system.data` of an inline inode: the checker gives up on it",
+    ),
+    (
+        "has unsupported feature(s)",
+        "a feature the checker does not know, in a word a reader may ignore",
+    ),
+    (
+        "desc_size",
+        "the descriptor size of a filesystem without `64bit`, which has one size and no field \
+         for it",
+    ),
+];
+
+/// The first thing the pinned `e2fsck` says against `image`, or `None` where it exits zero.
+fn refused_by_e2fsck(image: &Path) -> Option<String> {
+    let out = tool("e2fsck")
+        .args(["-f", "-n"])
+        .arg(image)
+        .output()
+        .expect("spawn e2fsck");
+    if out.status.success() {
+        return None;
+    }
+    let said = [&out.stdout[..], &out.stderr].concat();
+    let said = String::from_utf8_lossy(&said).into_owned();
+    let complaint = said.lines().find(|line| {
+        !line.is_empty()
+            && !line.starts_with("Pass ")
+            && !line.starts_with("e2fsck 1.")
+            && !line.starts_with("ext2fs_open2:")
+            && !line.contains("WARNING: Filesystem still has errors")
+            && !line.contains(" non-contiguous), ")
+    });
+    Some(complaint.unwrap_or("nothing").to_string())
+}
+
+/// Whether a strict reader takes the whole of the filesystem in `bytes`: its tree, each name
+/// looked up again, every attribute, every file and every link.
+fn reads_strictly(bytes: &[u8]) -> bool {
+    let options = OpenOptions::new().limits(ferrosys::Limits::new().max_file_bytes(1 << 20));
+    let Ok(mut reader) = Reader::open_with(std::io::Cursor::new(bytes), &options) else {
+        return false;
+    };
+    let Ok(entries) = reader.walk() else {
+        return false;
+    };
+    entries.iter().all(|entry| {
+        let content = match entry.inode.mode & 0o170000 {
+            // A size the cap is for is one this sweep makes and no fault of the file's.
+            0o100000 if entry.inode.size <= 1 << 20 => {
+                reader.read_data_to(&entry.inode, std::io::sink()).map(drop)
+            }
+            0o120000 => reader.read_symlink(&entry.inode).map(drop),
+            _ => Ok(()),
+        };
+        content.is_ok()
+            && reader.lookup_no_follow(&entry.path).is_ok()
+            && reader.xattrs(&entry.inode).is_ok()
+    })
+}
+
+/// The bytes of `image` a tree is read from, each a range: the superblock's fields, the
+/// descriptors, the ends of the bitmaps, the inodes in use, and the head of each block a
+/// directory or an attribute set occupies.
+fn structures_of(image: &[u8]) -> Vec<std::ops::Range<usize>> {
+    let mut reader = Reader::open(std::io::Cursor::new(image)).expect("open the fixture");
+    let sb = reader.superblock().clone();
+    let block = 1024usize << sb.log_block_size;
+    let desc = reader.group_descriptor(0).expect("the first descriptor");
+    let table = (1 + sb.first_data_block as usize) * block;
+    let mut ranges = vec![1024..1024 + 0x180, table..table + 64];
+    for bitmap in [desc.block_bitmap, desc.inode_bitmap] {
+        let at = bitmap as usize * block;
+        ranges.extend([at..at + 16, at + block - 8..at + block]);
+    }
+    let size = usize::from(sb.inode_size);
+    let inode = |number: u32| {
+        let at = desc.inode_table as usize * block + (number as usize - 1) * size;
+        at..at + size.min(200)
+    };
+    ranges.push(inode(2));
+    let mut heads = std::collections::BTreeSet::new();
+    let root = reader.inode(2).expect("the root");
+    for entry in std::iter::once((2, root)).chain(
+        reader
+            .walk()
+            .expect("walk the fixture")
+            .into_iter()
+            .map(|entry| (entry.number, entry.inode)),
+    ) {
+        let (number, inode_of) = entry;
+        ranges.push(inode(number));
+        if inode_of.mode & 0o170000 == 0o040000 && inode_of.flags.bits() & 0x1000_0000 == 0 {
+            heads.extend(first_blocks(&inode_of));
+        }
+        if inode_of.file_acl != 0 {
+            heads.insert(inode_of.file_acl);
+        }
+    }
+    ranges.extend(heads.into_iter().map(|at| {
+        let at = at as usize * block;
+        at..at + 160
+    }));
+    ranges.sort_by_key(|range| range.start);
+    ranges.dedup();
+    ranges
+}
+
+/// The first data blocks of a directory whose map fits its inode: an extent root's first leaf,
+/// or the first direct blocks.
+fn first_blocks(inode: &Inode) -> Vec<u64> {
+    let word = |at: usize| u32::from_le_bytes(inode.block[at..at + 4].try_into().unwrap());
+    if inode.flags.bits() & 0x0008_0000 != 0 {
+        let blocks = u64::from(word(16) & 0xffff);
+        (0..blocks.min(3))
+            .map(|k| u64::from(word(20)) + k)
+            .collect()
+    } else {
+        (0..3)
+            .map(|k| u64::from(word(k * 4)))
+            .filter(|&b| b != 0)
+            .collect()
+    }
+}
+
+#[test]
+fn what_e2fsck_refuses_is_named_by_a_scan_or_refused_by_a_strict_read() {
+    // The other half of the rule that a scan names whatever a strict read refuses. A strict
+    // read of a whole filesystem that succeeds says the filesystem holds what it handed out,
+    // and a clean scan says nothing is wrong with it; where the checker disagrees, the two said
+    // it of a filesystem with something missing.
+    //
+    // Held over damage to every structure a small tree is made of: each byte inverted, raised
+    // and lowered by one and raised by four, and each word set to the numbers a reference could
+    // hold by mistake, which are the inodes the format keeps, the root, the files and
+    // directories in the tree, and the blocks around them. Without checksums, which would name
+    // every one of them.
+    //
+    // The images are the same bytes on every run, so the cases are: three this crate writes,
+    // and one a Linux kernel wrote files into, whose checksums the pinned `tune2fs` takes off.
+    if !available("e2fsck") || !available("tune2fs") {
+        return;
+    }
+    // The checker waits for each change to reach the disk before it looks, so the images are
+    // kept in memory where the host has somewhere to.
+    let dir = tempfile::tempdir_in("/dev/shm")
+        .or_else(|_| tempfile::tempdir())
+        .expect("temp dir");
+    let images = [
+        ("ext2", small_filesystem(Profile::Ext2)),
+        ("ext4", small_filesystem(Profile::Ext4)),
+        ("ext4 with an index", indexed_filesystem()),
+        ("ext4 with inline_data", inline_filesystem(dir.path())),
+    ];
+
+    // One case of each complaint outside the list, the numbers in it aside.
+    let mut unnamed = BTreeMap::new();
+    let mut met = std::collections::BTreeSet::new();
+    let (mut cases, mut silent) = (0, 0);
+    for (what, image) in images {
+        let path = dir.path().join("damaged");
+        std::fs::write(&path, &image).expect("write the fixture");
+        assert_eq!(refused_by_e2fsck(&path), None, "{what}");
+        assert!(reads_strictly(&image), "{what}: the fixture reads");
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("open the fixture");
+        let clean = |bytes: &[u8]| {
+            let options = OpenOptions::new().policy(ReadPolicy::Lenient);
+            Reader::open_with(std::io::Cursor::new(bytes), &options)
+                .is_ok_and(|mut reader| reader.scan().is_clean())
+        };
+        assert!(clean(&image), "{what}: the fixture scans clean");
+
+        let mut damaged = image.clone();
+        let damage = damage_to(&image);
+        // An odd step, so the cases taken cover every kind of change over every structure.
+        let step = (damage.len() / DAMAGE_CASES) | 1;
+        for (at, with) in damage.into_iter().step_by(step) {
+            let range = at..at + with.len();
+            damaged[range.clone()].copy_from_slice(&with);
+            cases += 1;
+            if clean(&damaged) && reads_strictly(&damaged) {
+                silent += 1;
+                let mut put = |bytes: &[u8]| {
+                    file.seek(SeekFrom::Start(at as u64)).expect("seek");
+                    file.write_all(bytes).expect("write the damage");
+                };
+                put(&with);
+                if let Some(complaint) = refused_by_e2fsck(&path) {
+                    match LEFT_TO_E2FSCK
+                        .iter()
+                        .find(|(words, _)| complaint.contains(words))
+                    {
+                        Some((words, _)) => {
+                            met.insert(*words);
+                        }
+                        None => {
+                            let shape: String =
+                                complaint.chars().filter(|c| !c.is_ascii_digit()).collect();
+                            unnamed
+                                .entry(shape)
+                                .or_insert((what, at, with.clone(), complaint));
+                        }
+                    }
+                }
+                put(&image[range.clone()]);
+            }
+            damaged[range.clone()].copy_from_slice(&image[range]);
+        }
+    }
+    assert!(
+        unnamed.is_empty(),
+        "e2fsck refuses what scans clean and reads strictly: {:?}",
+        unnamed.values().collect::<Vec<_>>()
+    );
+    assert!(cases > 5_000, "only {cases} cases");
+    assert!(silent > 500, "only {silent} cases reached the checker");
+    // An entry of the list nothing meets is one that says nothing about this crate.
+    let unmet: Vec<_> = LEFT_TO_E2FSCK
+        .iter()
+        .map(|(words, _)| *words)
+        .filter(|words| !met.contains(words))
+        .collect();
+    assert!(unmet.is_empty(), "never met: {unmet:?}");
+}
+
+/// About how many of the changes [`damage_to`] lists are made to one image.
+const DAMAGE_CASES: usize = 3_000;
+
+/// Every change the sweep makes to `image`, as where it is and what is put there.
+fn damage_to(image: &[u8]) -> Vec<(usize, Vec<u8>)> {
+    let ranges = structures_of(image);
+    let mut reader = Reader::open(std::io::Cursor::new(image)).expect("open the fixture");
+    let mut numbers: std::collections::BTreeSet<u32> = (0..=12).collect();
+    numbers.extend(reader.walk().expect("walk").iter().map(|e| e.number));
+    let desc = reader.group_descriptor(0).expect("the first descriptor");
+    numbers.extend([desc.block_bitmap, desc.inode_bitmap, desc.inode_table].map(|b| b as u32));
+    numbers.extend([reader.superblock().inodes_count, 0x2000, u32::MAX]);
+
+    let mut out = Vec::new();
+    for range in ranges {
+        for at in range.clone() {
+            let byte = image[at];
+            let beside = image[at - 1] | image.get(at + 1).copied().unwrap_or(0);
+            // A field of zeros beside a set one is damaged too, and a run of them is not.
+            if byte != 0 || beside != 0 {
+                for with in [
+                    !byte,
+                    byte.wrapping_add(1),
+                    byte.wrapping_sub(1),
+                    byte.wrapping_add(4),
+                ] {
+                    out.push((at, vec![with]));
+                }
+            }
+            if at.is_multiple_of(4) && at + 4 <= range.end {
+                let word = &image[at..at + 4];
+                for number in &numbers {
+                    let with = number.to_le_bytes();
+                    if word != with {
+                        out.push((at, with.to_vec()));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `profile` at a 1 KiB block and without checksums or a journal, for a sweep that damages it.
+fn swept_options(profile: Profile) -> ferrosys::ext::FormatOptions {
+    use ferrosys::ext::{FormatOptions, Timestamp};
+    let mut options = FormatOptions::new([0x42; 16], Timestamp::from_secs(1_700_000_000), [7; 16])
+        .profile(profile);
+    options.feature = [
+        "metadata_csum",
+        "metadata_csum_seed",
+        "orphan_file",
+        "has_journal",
+    ]
+    .into_iter()
+    .try_fold(options.feature, |set, name| set.with_feature(name, false))
+    .expect("features by name");
+    options.feature.block_size = 1024;
+    options
+}
+
+/// A megabyte holding one of each thing a tree holds: files of no blocks, one and more than a
+/// block map's direct pointers, a second name, a directory in a directory, and a link in its
+/// inode and one in a block.
+fn small_filesystem(profile: Profile) -> Vec<u8> {
+    use ferrosys::ext::{Metadata, Timestamp, TreeBuilder, format};
+    let m = |mode| Metadata::new(mode, Timestamp::from_secs(1_700_000_000));
+    let source = TreeBuilder::new()
+        .file(b"/big".to_vec(), vec![b'b'; 20_000], m(0o644))
+        .file(b"/small".to_vec(), b"small".to_vec(), m(0o644))
+        .file(b"/empty".to_vec(), Vec::new(), m(0o600))
+        .directory(b"/d".to_vec(), m(0o755))
+        .hardlink(b"/d/second".to_vec(), b"/small".to_vec(), m(0o644))
+        .directory(b"/d/sub".to_vec(), m(0o755))
+        .file(b"/d/sub/deep".to_vec(), vec![b'd'; 3000], m(0o644))
+        .symlink(b"/link".to_vec(), b"d/sub".to_vec(), m(0o777))
+        .symlink(b"/long".to_vec(), vec![b'l'; 100], m(0o777));
+    format(source, 1 << 20, swept_options(profile))
+        .expect("format the fixture")
+        .into_bytes()
+}
+
+/// A megabyte holding an indexed directory and an attribute block.
+fn indexed_filesystem() -> Vec<u8> {
+    use ferrosys::ext::{Metadata, Timestamp, TreeBuilder, format};
+    let m = |mode| Metadata::new(mode, Timestamp::from_secs(1_700_000_000));
+    let mut source = TreeBuilder::new()
+        .file(b"/noted".to_vec(), b"noted".to_vec(), m(0o644))
+        .xattr(b"user.short".to_vec(), b"kept in the inode".to_vec())
+        .xattr(b"user.long".to_vec(), vec![b'v'; 300])
+        .directory(b"/indexed".to_vec(), m(0o755));
+    for i in 0..24 {
+        let mut name = format!("/indexed/{i:02}").into_bytes();
+        name.resize(name.len() + 120, b'n');
+        source = source.file(name, Vec::new(), m(0o644));
+    }
+    format(source, 1 << 20, swept_options(Profile::Ext4))
+        .expect("format the fixture")
+        .into_bytes()
+}
+
+/// The filesystem a Linux kernel kept small files, directories and links inline on, with its
+/// checksums taken off.
+fn inline_filesystem(dir: &Path) -> Vec<u8> {
+    let path = dir.join("inline");
+    util::unsparse_to(include_bytes!("fixtures/ext4-kernel-inline.sparse"), &path);
+    let out = tool("tune2fs")
+        .env("E2FSPROGS_FAKE_TIME", "1700000000")
+        .args(["-O", "^metadata_csum,^metadata_csum_seed"])
+        .arg(&path)
+        .output()
+        .expect("spawn tune2fs");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    std::fs::read(path).expect("read the image")
 }
