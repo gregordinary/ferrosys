@@ -653,6 +653,9 @@ pub(crate) struct BtrfsModel {
     pub content: Content,
     /// What the format could not carry, which for this family is nothing.
     pub fidelity: FidelityReport,
+    /// Whether the source states anything, its root directory included. A filesystem made from
+    /// one that states nothing is an empty one, as `mkfs.btrfs` makes it given no directory.
+    pub filled: bool,
 }
 
 /// Build the model a source implies, for a filesystem of these two block sizes.
@@ -804,6 +807,7 @@ impl Builder {
         // subvolume is created before anything that goes in it.
         entries.sort_by_key(|entry| canonical_key(&entry.path));
         self.classify(&entries)?;
+        let filled = !entries.is_empty();
 
         // The top-level subvolume, whose root directory exists whether or not a source describes
         // it. It carries the caller's identifier from the start, so every record naming it —
@@ -862,6 +866,7 @@ impl Builder {
             contents: self.contents,
             content,
             fidelity: FidelityReport::new(),
+            filled,
         })
     }
 

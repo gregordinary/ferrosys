@@ -2406,7 +2406,16 @@ fn fs_tree_records(
     let mut records = vec![parent_name_record(objectid::FIRST_FREE)];
     for (index, object) in subvolume.objects.iter().enumerate() {
         let extents = &data[index];
-        records.push(inode_record(object, extents, index == 0, layout.node_size));
+        // The root directory of a filesystem made empty is charged the tree block its tree is,
+        // and no directory of one made from a tree is charged anything, a subvolume's root
+        // included: what `mkfs.btrfs` writes without a directory to fill from and with one
+        // (observed).
+        let charged = if index == 0 && !model.filled {
+            u64::from(layout.node_size)
+        } else {
+            0
+        };
+        records.push(inode_record(object, extents, charged));
         records.extend(name_records(object, layout.node_size));
         records.extend(xattr_records(object));
         if let ObjectKind::Directory(entries) = &object.kind {
@@ -2417,20 +2426,12 @@ fn fs_tree_records(
     packed(records, layout.node_size)
 }
 
-/// One object's inode record.
-fn inode_record(
-    object: &ModelObject,
-    extents: &[DataExtent],
-    is_subvolume_root: bool,
-    node_size: u32,
-) -> Record {
+/// One object's inode record, which charges a directory `directory_bytes`.
+fn inode_record(object: &ModelObject, extents: &[DataExtent], directory_bytes: u64) -> Record {
     // What the object is charged with holding. A directory's entries live in the tree rather
-    // than in extents of its own, so it is charged nothing — with the one exception the format's
-    // own tooling makes and this reproduces: a subvolume's root directory is charged the tree
-    // block its tree is.
+    // than in extents of its own.
     let nbytes = match &object.kind {
-        ObjectKind::Directory(_) if is_subvolume_root => u64::from(node_size),
-        ObjectKind::Directory(_) => 0,
+        ObjectKind::Directory(_) => directory_bytes,
         ObjectKind::File { inline: true, .. } | ObjectKind::Symlink(_) => object.size(),
         ObjectKind::File { .. } => extents.iter().map(|extent| extent.length).sum(),
         _ => 0,
@@ -3561,6 +3562,36 @@ mod tests {
         assert_eq!(subvolume.otime, TIME);
         assert!(!subvolume.read_only);
         assert!(reader.scan().is_clean(), "{:?}", reader.scan().anomalies());
+    }
+
+    #[test]
+    fn only_the_root_of_a_filesystem_made_empty_is_charged_a_tree_block() {
+        let charged = |source: TreeBuilder, subvolumes: Vec<SubvolumeRequest>| {
+            let mut options = options();
+            options.subvolumes = subvolumes;
+            let image = format(source, GIB, options).expect("a format").into_bytes();
+            let mut reader = crate::btrfs::Reader::open(Cursor::new(image)).expect("a strict read");
+            let walked = reader.walk().expect("a walk");
+            walked
+                .into_iter()
+                .filter(|entry| entry.node.is_dir())
+                .map(|entry| entry.node.item.nbytes)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(charged(TreeBuilder::new(), Vec::new()), [16384]);
+        // A source stating the root directory alone is one that fills a filesystem.
+        let meta = Metadata::new(0o755, TIME);
+        assert_eq!(charged(TreeBuilder::new().root(meta), Vec::new()), [0]);
+        assert_eq!(
+            charged(
+                TreeBuilder::new()
+                    .directory(b"/sub".to_vec(), meta)
+                    .directory(b"/sub/inner".to_vec(), meta),
+                vec![SubvolumeRequest::new(b"/sub".to_vec(), [9; 16])],
+            ),
+            [0, 0, 0],
+            "the top level, the subvolume's root, and the directory in it"
+        );
     }
 
     #[test]

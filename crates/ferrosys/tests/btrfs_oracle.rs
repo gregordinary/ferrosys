@@ -5965,6 +5965,9 @@ mod populated {
             .expect("the second name");
         fs::set_permissions(root.join("ragged.bin"), PermissionsExt::from_mode(0o604))
             .expect("an unusual mode, so a default cannot pass for it");
+        // Past the tick the last change was stamped in: a read in that same tick leaves an
+        // access time equal to it, which the next read moves again.
+        std::thread::sleep(std::time::Duration::from_millis(20));
         settle_atimes(&root);
         root
     }
@@ -6221,10 +6224,6 @@ mod populated {
     ///   same bytes reach the same file either way, which the path-keyed comparison asserts.
     /// - The baseline writes a symbolic link's target with a trailing byte the inode's own size does
     ///   not count; this crate writes the target and stops, which is what the kernel writes.
-    /// - The baseline copies a host directory's `st_blocks` of zero onto every directory including
-    ///   the root of a subvolume; this crate charges a subvolume's root directory with the tree
-    ///   block its tree is, which is what the same tool writes for a filesystem it creates rather
-    ///   than fills.
     /// - Inode numbers, directory sequences, generations, and the five values the baseline invents.
     #[test]
     fn every_object_this_crate_writes_is_the_object_the_baseline_writes() {
@@ -6254,8 +6253,9 @@ mod populated {
             baseline.keys().collect::<Vec<_>>(),
             "the two filesystems do not hold the same names"
         );
-        // Nine objects, one of which answers to two names: the tree has ten names in it.
-        assert_eq!(ours.len(), 9, "the tree came out {:?}", ours.keys());
+        // The root, and nine objects, one of which answers to two names: the tree has ten names
+        // in it.
+        assert_eq!(ours.len(), 10, "the tree came out {:?}", ours.keys());
         for (name, object) in &ours {
             assert_eq!(
                 object, &baseline[name],
@@ -6397,6 +6397,8 @@ mod populated {
         for (names, _) in named.values_mut() {
             names.sort();
         }
+        // The root directory, which no entry names.
+        named.insert(256, (vec!["/".to_owned()], "DIR".to_owned()));
 
         // Second pass: the inode records themselves, and what each holds.
         let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -6410,15 +6412,13 @@ mod populated {
                      extent_bytes: &mut u64,
                      out: &mut BTreeMap<String, Vec<String>>| {
             if let Some(inode) = current.take() {
-                let Some((names, kind)) = named.get(&inode) else {
-                    // The root directory, which no entry names. Its own record diverges by the one
-                    // field the doc above names, so comparing it would compare that and nothing else.
-                    facts.clear();
-                    *inline = 0;
-                    *extent_bytes = 0;
-                    return;
-                };
+                let (names, kind) = named
+                    .get(&inode)
+                    .unwrap_or_else(|| panic!("inode {inode} is one an entry names"));
                 let mut about = std::mem::take(facts);
+                if kind == "SYMLINK" {
+                    about.retain(|fact| !fact.starts_with("nbytes "));
+                }
                 // The names a directory holds, sorted: this crate numbers a directory's sequence in
                 // sorted order and the baseline in the host's `readdir` order, so what the two
                 // agree on is which names are there.
@@ -6451,10 +6451,21 @@ mod populated {
                     );
                     current = objectid.trim_start_matches('(').parse().ok();
                 }
-                // `generation 0 transid 0 size 38 nbytes 0` — the size is compared and the two
-                // transaction numbers are not.
-                ["generation", _, "transid", _, "size", size, "nbytes", _] => {
+                // `generation 0 transid 0 size 38 nbytes 0` — the two transaction numbers are not
+                // compared, and what a symbolic link is charged is dropped where its record ends:
+                // it counts the byte the baseline stores past the target.
+                [
+                    "generation",
+                    _,
+                    "transid",
+                    _,
+                    "size",
+                    size,
+                    "nbytes",
+                    nbytes,
+                ] => {
                     facts.push(format!("size {size}"));
+                    facts.push(format!("nbytes {nbytes}"));
                 }
                 // `block group 0 mode 100664 links 2 uid 1000 gid 1000 rdev 0`
                 [
