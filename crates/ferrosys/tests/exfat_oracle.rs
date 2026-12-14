@@ -2654,8 +2654,8 @@ fn a_name_hash_no_name_produces_on_a_volume_this_crate_wrote_is_rejected() {
 // `exfatprogs` cannot supply one — `mkfs.exfat` writes no files — and this family has no
 // mtools. relan/exfat's `libexfat` is the second complete implementation of the format,
 // and `ci/exfat-populate.c` is the command line it does not ship: a program that opens an
-// image and makes directories and files through that library's own API, with no mount, no
-// `/dev/fuse`, no loop device, no kernel, and no root.
+// image and makes directories and files through that library's own API, as an ordinary
+// process over an ordinary file.
 //
 // The gates here certify the populator before anything depends on it, which is the order
 // this project works in. Two things have to be true for it to be worth pinning, and neither

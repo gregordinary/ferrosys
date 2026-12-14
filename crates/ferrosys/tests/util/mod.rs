@@ -9,7 +9,7 @@
 //!
 //! Six upstreams are pinned here, one per family of gate: `e2fsprogs` for ext,
 //! `dosfstools` for FAT's formatter and checker, `mtools` for reading and populating a
-//! FAT image without a mount, `exfatprogs` for exFAT, relan/exfat's `libexfat` for
+//! FAT image held in a plain file, `exfatprogs` for exFAT, relan/exfat's `libexfat` for
 //! the one role `exfatprogs` has no tool for — filling a volume — and `btrfs-progs` for
 //! btrfs. Every one of them decides whether an image this crate wrote is acceptable, or
 //! what an image it must read looks like, so every one is held to an exact version — an

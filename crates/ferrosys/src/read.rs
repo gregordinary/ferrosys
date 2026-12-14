@@ -11439,7 +11439,7 @@ mod tests {
             let mut r = Reader::open(std::io::Cursor::new(image.as_bytes())).unwrap();
             let (_, inode) = r.lookup(b"/f").unwrap();
 
-            // A whole-file read still returns the whole file, however it is now built.
+            // A whole-file read returns the whole file.
             assert_eq!(
                 r.read_data(&inode).unwrap(),
                 contents,

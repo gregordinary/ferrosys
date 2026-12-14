@@ -152,7 +152,7 @@ fn conclude(family: &str, watch: &Watch, least: u64) {
     assert!(
         watch.count() >= least,
         "the {family} sweep ran {} cases where at least {least} were laid out, so the seeds \
-         no longer hold the blocks it damages",
+         do not hold the blocks it damages",
         watch.count()
     );
     if let Some(peak) = peak_memory() {

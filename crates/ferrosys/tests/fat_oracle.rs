@@ -1788,7 +1788,7 @@ mod written {
 
     #[test]
     fn the_foreign_reader_finds_the_volume_this_crate_labelled() {
-        // mtools reads the image as a plain file, with no mount and no root. An empty volume
+        // mtools reads the image as a plain file, as an ordinary user. An empty volume
         // has one thing in it to find, and finding it exercises the whole path: the boot
         // sector's geometry, the root region's placement, and the directory entry's bytes.
         if !available("mdir") {

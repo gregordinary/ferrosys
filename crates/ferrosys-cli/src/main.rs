@@ -42,7 +42,7 @@
 //! hash seed defaults to the UUID's bytes. So two runs given the same inputs write the same
 //! bytes, always.
 
-// The tool inherits the library's bar: there is no `unsafe` here, ever.
+// The library's bar is the tool's as well: safe Rust throughout.
 #![forbid(unsafe_code)]
 
 /// Write to the standard error as `eprint!` does, and go on whatever becomes of the write.

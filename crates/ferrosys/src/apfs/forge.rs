@@ -1999,8 +1999,9 @@ mod tests {
 
     #[test]
     fn every_image_committed_beside_the_crate_is_the_one_the_forge_makes() {
-        // A committed image the forge has moved on from is a seed the fuzzer starts from, or a
-        // fixture the command line is held to, that no longer says what its description does.
+        // A committed image is a seed the fuzzer starts from or a fixture the command line is
+        // held to, and its description is the forge's. One the forge does not make is an image
+        // whose description is of another.
         // `FERROSYS_BLESS_APFS_IMAGES=1` writes them again, for a change that means to move them.
         let bless = std::env::var_os("FERROSYS_BLESS_APFS_IMAGES").is_some();
         let mut moved = Vec::new();
@@ -2023,7 +2024,7 @@ mod tests {
         }
         assert!(
             moved.is_empty(),
-            "the forge no longer makes {moved:?}; FERROSYS_BLESS_APFS_IMAGES=1 writes them again"
+            "the forge does not make {moved:?}; FERROSYS_BLESS_APFS_IMAGES=1 writes them again"
         );
     }
 

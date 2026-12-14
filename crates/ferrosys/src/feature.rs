@@ -947,7 +947,7 @@ impl Profile {
     /// This inverts [`feature_set`](Self::feature_set) on the baselines and labels any set,
     /// including one no baseline produces. It reads the words, not the profile a format was
     /// seeded from, so an ext4 set with `extent` cleared classifies as the non-extent family
-    /// it now describes.
+    /// those words describe.
     #[must_use]
     pub const fn of(features: FeatureSet) -> Self {
         if features.has_extents() {

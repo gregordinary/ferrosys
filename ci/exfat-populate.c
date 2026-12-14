@@ -1,5 +1,5 @@
 /*
- * exfat-populate — put a tree into an exFAT volume, without a mount.
+ * exfat-populate — put a tree into an exFAT volume held in a plain file.
  *
  * The exFAT family's foreign-image gate needs a volume this crate did not write, with
  * a tree in it: an image the reader has never seen the writer's side of. `exfatprogs`

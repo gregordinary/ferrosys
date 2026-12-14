@@ -129,7 +129,7 @@ jobs:
       # decides whether a FAT image is acceptable and `mkfs.fat --invariant` is the
       # baseline a FAT image is compared against byte for byte, so a rolling package
       # would let a distro rebuild re-baseline both. mtools is what populates and reads
-      # a FAT image without a mount -- the second implementation that says what is
+      # a FAT image held in a plain file -- the second implementation that says what is
       # actually in one -- and reads the pinned ci/mtools.conf, so the runner's own
       # mtools configuration cannot reach it.
       - name: Cache pinned dosfstools

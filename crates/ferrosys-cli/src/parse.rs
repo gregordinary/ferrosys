@@ -303,8 +303,8 @@ fn text(v: &OsStr) -> Option<&str> {
 /// A byte count: a decimal number with an optional binary suffix — `K`, `M`, `G`, or
 /// `T`, in either case, each a multiple of 1024 of the one before.
 ///
-/// A leading `-` makes the number no longer a byte count, so a negative value is
-/// rejected here rather than anywhere else.
+/// No byte count opens on a `-`, so a negative value is rejected here rather than anywhere
+/// else.
 ///
 /// # Errors
 ///

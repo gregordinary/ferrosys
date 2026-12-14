@@ -746,10 +746,9 @@ mod tests {
         // anything an 8 MiB image holds, and the rewrite stops before computing an offset
         // for any of the hundred thousand groups claimed.
         //
-        // A group size past *that* is refused when the filesystem is opened, so the offset
-        // arithmetic can no longer be driven to overflow at all; the checked multiply
-        // remains because nothing in this function should depend on a bound another one
-        // applies.
+        // A group size past *that* is refused when the filesystem is opened, which keeps the
+        // offset arithmetic within its range. The multiply is checked all the same, so that
+        // nothing in this function depends on a bound another one applies.
         let mut bytes = image(Profile::Ext2);
         let block_size = 1024u32
             << u32::from_le_bytes(bytes[1024 + 0x18..1024 + 0x1c].try_into().expect("a word"));

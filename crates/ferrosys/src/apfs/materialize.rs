@@ -5077,8 +5077,8 @@ mod tests {
         out
     }
 
-    /// Every image macOS is asked to judge is the one the writer writes now, so a verdict
-    /// recorded for it is a verdict on this writer.
+    /// Every image macOS is asked to judge is the one this writer writes, so a verdict recorded
+    /// for it is a verdict on this writer.
     ///
     /// With `FERROSYS_APFS_ACCEPT_OUT=DIR`, each image is also written to `DIR` as a block
     /// dump, `NAME.bd`, beside `NAME.json`, what the reader reads of it. With
