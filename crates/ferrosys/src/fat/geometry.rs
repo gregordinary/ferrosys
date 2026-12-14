@@ -329,11 +329,22 @@ pub enum GeometryError {
         /// The most the boot sector's field holds.
         limit: u32,
     },
-    /// The root directory region has no entries, or more than its 16-bit count holds.
-    #[error("{root_entries} root directory entries: the count must be 1 to {limit}")]
+    /// The root directory region has no entries, or more than its 16-bit count holds once the
+    /// region is the whole sectors, or whole clusters, it is laid out in.
+    #[error(
+        "{requested} root directory entries{}: the count must be 1 to {limit}",
+        if requested == root_entries {
+            String::new()
+        } else {
+            format!(" take a region of {root_entries}")
+        }
+    )]
     #[non_exhaustive]
     RootEntriesUnsupported {
-        /// The count requested, after any rounding to a cluster boundary.
+        /// The count requested.
+        requested: u32,
+        /// The count the region would record, which is the one requested rounded up to what
+        /// fills the region's last sector or cluster.
         root_entries: u32,
         /// The most the boot sector's field holds.
         limit: u32,
@@ -956,6 +967,7 @@ pub fn plan_layout(request: &PlanRequest) -> Result<FatLayout, GeometryError> {
         let n = requested_entries.unwrap_or(512);
         if n == 0 || n > u32::from(u16::MAX) {
             return Err(GeometryError::RootEntriesUnsupported {
+                requested: n,
                 root_entries: n,
                 limit: u32::from(u16::MAX),
             });
@@ -1080,6 +1092,7 @@ pub fn plan_layout(request: &PlanRequest) -> Result<FatLayout, GeometryError> {
     let root_entries = root_sectors * (bytes_per_sector / 32);
     if root_entries > u32::from(u16::MAX) {
         return Err(GeometryError::RootEntriesUnsupported {
+            requested: root_entries_requested,
             root_entries,
             limit: u32::from(u16::MAX),
         });
@@ -2169,6 +2182,18 @@ mod tests {
             plan_layout(&base.root_entries(RootEntries::Count(100_000))),
             Err(GeometryError::RootEntriesUnsupported { .. })
         ));
+        // A count the field holds and the region's whole clusters take past it. The refusal
+        // says what was asked for, and what became of it.
+        let rounded = plan_layout(
+            &PlanRequest::new(64 << 20)
+                .fat_type(FatTypeRequest::Exactly(FatType::Fat16))
+                .root_entries(RootEntries::Count(65_519)),
+        )
+        .expect_err("the rounded count is past the field");
+        assert_eq!(
+            rounded.to_string(),
+            "65519 root directory entries take a region of 65536: the count must be 1 to 65535"
+        );
         // FAT32's root is a chain, so entries reserved in a region it does not have is a
         // refusal rather than a value quietly ignored — a knob that did nothing is not
         // something a caller should have to discover from the output. It is refused whether
