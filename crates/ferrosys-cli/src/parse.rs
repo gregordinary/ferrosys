@@ -871,6 +871,7 @@ const PROPERTY_NAMES: &[(&str, Property)] = &[
     ("access-time", Property::AccessTime),
     ("change-time", Property::ChangeTime),
     ("modification-time", Property::ModificationTime),
+    ("birth-time", Property::BirthTime),
     ("time-precision", Property::TimePrecision),
     ("name", Property::Name),
     ("bsd-flags", Property::BsdFlags),

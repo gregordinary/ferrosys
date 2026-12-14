@@ -26,7 +26,6 @@
 //! whose own structures leave that much is a fixed point found by placing nothing but those
 //! structures. A size found that way is placed into like any other before it is the answer.
 
-use crate::extent::ExtentError;
 use crate::geometry::{
     GeometryError, GrowReservation, InodeCount, Layout, MAX_32BIT_BLOCKS, MAX_EXTENT_BLOCKS,
     MIN_INODES_PER_GROUP,
@@ -166,9 +165,7 @@ fn probe(
     // refused at every size alike.
     let free = match free_after_placing(&layout, options, journal_blocks, model) {
         Ok(free) => free,
-        Err(e @ (FormatError::Dir(_) | FormatError::Extent(ExtentError::FileTooLarge { .. }))) => {
-            return Probe::Impossible(e);
-        }
+        Err(e @ FormatError::EntryNotHeld { .. }) => return Probe::Impossible(e),
         Err(e) => return Probe::TooSmall(e),
     };
     if free < slack.required_free(layout.total_blocks, block_size) {

@@ -214,13 +214,22 @@ pub struct FormatOptions {
     /// fidelity. Unset, each source-derived inode keeps its own times and the
     /// structural inodes take the format [`time`](Self::time).
     pub fixed_time: Option<Timestamp>,
-    /// Which properties of the source the format may leave out. ext holds every property a
-    /// source states except an extended attribute named outside the format's namespaces
-    /// (`user.`, `trusted.`, `security.`, `system.`), so
-    /// [`Property::ExtendedAttributes`](crate::Property::ExtendedAttributes) is the one
-    /// member that changes a format: with it such an attribute is dropped and its entry
-    /// listed in [`FormatPlan::fidelity`], and without it the format is refused. Defaults to
+    /// Which properties of the source the format may leave out. A source stating one that is
+    /// not here and that the filesystem has no place for is refused; one that is here is left
+    /// out and its entry listed in [`FormatPlan::fidelity`]. Defaults to
     /// [`AcceptedLoss::NONE`](crate::AcceptedLoss::NONE).
+    ///
+    /// ext has no place for four things a source may state, and these members change a format:
+    ///
+    /// - [`Property::ExtendedAttributes`](crate::Property::ExtendedAttributes): an attribute
+    ///   named outside the format's namespaces (`user.`, `trusted.`, `security.`, `system.`)
+    ///   or under the one name it keeps for itself, `system.data`; and every attribute where
+    ///   the feature set has no `ext_attr`.
+    /// - [`Property::BsdFlags`](crate::Property::BsdFlags): the flags a Darwin filesystem
+    ///   records.
+    /// - [`Property::BirthTime`](crate::Property::BirthTime) and
+    ///   [`Property::TimePrecision`](crate::Property::TimePrecision): the birth time, and the
+    ///   part of every time below a second, at an `inode_size` of 128.
     pub accepted_loss: crate::fidelity::AcceptedLoss,
 }
 
@@ -305,6 +314,21 @@ pub enum FormatError {
     /// Building an extent tree failed.
     #[error(transparent)]
     Extent(#[from] ExtentError),
+    /// The filesystem's structures cannot describe what one entry of the source holds: a
+    /// directory of more entries than its index addresses, or a file of more blocks than its
+    /// map or its block count does. The `source` is that bound, which is the same for any entry,
+    /// and the `path` is the entry that met it.
+    ///
+    /// A structure of the filesystem's own that meets one, its journal among them, is no entry,
+    /// and its refusal is the bound alone.
+    #[error("entry {}: {source}", crate::escape::printable(.path))]
+    #[non_exhaustive]
+    EntryNotHeld {
+        /// The entry.
+        path: Vec<u8>,
+        /// The bound it met.
+        source: Box<FormatError>,
+    },
     /// Allocating blocks failed.
     #[error(transparent)]
     Alloc(#[from] AllocError),
@@ -818,10 +842,8 @@ impl FormatPlan {
 
     /// What the source stated that the filesystem will leave out.
     ///
-    /// ext holds every property a source states except an extended attribute named outside
-    /// the format's namespaces, so the report is empty unless
-    /// [`FormatOptions::accepted_loss`] let such an attribute be dropped; each entry that
-    /// lost one is listed.
+    /// Empty unless [`FormatOptions::accepted_loss`] let something be dropped, which its
+    /// documentation lists; each entry that lost something is here under what it lost.
     #[must_use]
     pub fn fidelity(&self) -> &crate::fidelity::FidelityReport {
         &self.model.fidelity
@@ -1028,9 +1050,10 @@ impl FormatOptions {
     /// timestamp_clamp none
     /// ```
     ///
-    /// A build that accepts losing extended attributes
-    /// ([`accepted_loss`](Self::accepted_loss)) carries one more line,
-    /// `accepted_loss extended_attributes`, after `timestamp_clamp`.
+    /// A build that accepts losing a property an ext filesystem may have no place for
+    /// ([`accepted_loss`](Self::accepted_loss)) carries one more line after `timestamp_clamp`,
+    /// naming each: `accepted_loss extended_attributes bsd_flags birth_time time_precision`
+    /// where it accepts all four.
     ///
     /// **Nothing here varies with the image.** No UUID, no timestamp, no label, no block
     /// count — those are [`identity_pin`](Self::identity_pin) and
@@ -1196,10 +1219,22 @@ impl FormatOptions {
                 Some(_) => "fixed".to_string(),
             },
         );
-        // The one loss that changes what an ext format writes, and a line only where it is
-        // accepted: a build that accepts none renders the document it always has.
-        if accepted_loss.contains(crate::fidelity::Property::ExtendedAttributes) {
-            line(policy, "accepted_loss", "extended_attributes".to_string());
+        // The losses that change what an ext format writes, and a line only where one is
+        // accepted, so a build that accepts none says nothing of them.
+        use crate::fidelity::Property;
+        let losses = [
+            (Property::ExtendedAttributes, "extended_attributes"),
+            (Property::BsdFlags, "bsd_flags"),
+            (Property::BirthTime, "birth_time"),
+            (Property::TimePrecision, "time_precision"),
+        ];
+        let accepted: Vec<&str> = losses
+            .into_iter()
+            .filter(|&(property, _)| accepted_loss.contains(property))
+            .map(|(_, name)| name)
+            .collect();
+        if !accepted.is_empty() {
+            line(policy, "accepted_loss", accepted.join(" "));
         }
 
         // ── Identity: which image this is ──
@@ -1492,9 +1527,18 @@ impl<'a, S: Sink> Writer<'a, S> {
     /// works — and it is all a fit search runs. Once it returns, the allocator holds the
     /// filesystem's settled free state and every remaining pass only reads it.
     fn place(&mut self, model: &FsModel) -> Result<(), FormatError> {
-        for minode in model.inodes.values() {
-            let inode = self.materialize_inode(minode)?;
-            self.inodes.insert(minode.number, inode);
+        for (&number, minode) in &model.inodes {
+            let inode = self.materialize_inode(minode).map_err(|e| match e {
+                FormatError::Dir(_)
+                | FormatError::Extent(ExtentError::FileTooLarge { .. })
+                | FormatError::FileTooLargeForBlockMap { .. }
+                | FormatError::BlockCountWithoutHugeFile { .. } => FormatError::EntryNotHeld {
+                    path: model.path_of(number),
+                    source: Box::new(e),
+                },
+                e => e,
+            })?;
+            self.inodes.insert(number, inode);
         }
         self.materialize_reserved_inodes()
     }
@@ -3354,6 +3398,48 @@ journal_blocks 1024
             !matches!(err, FormatError::BlockCountWithoutHugeFile { .. }),
             "the count one below the field's reach is a count it records: {err:?}"
         );
+    }
+
+    #[test]
+    fn a_directory_past_its_indexs_reach_is_refused_by_name() {
+        // An index of two levels at a 1 KiB block addresses 123 x 126 entry blocks under
+        // checksums, and a name of 255 bytes leaves room for three entries in each. The bound
+        // is the index's and says nothing of which directory met it, so the refusal names the
+        // directory, at every size alike.
+        let m = crate::source::Metadata::new(0o755, Timestamp::from_secs(1_700_000_000));
+        let mut source = TreeBuilder::new()
+            .directory(b"/srv".to_vec(), m)
+            .directory(b"/srv/mail".to_vec(), m);
+        for i in 0..47_000u32 {
+            let mut name = format!("/srv/mail/{i:06}").into_bytes();
+            name.resize(b"/srv/mail/".len() + 255, b'n');
+            source = source.file(name, Vec::new(), m);
+        }
+        let mut o = opts();
+        o.grow = GrowReservation::None;
+        o.feature.block_size = 1024;
+        o.inodes = InodeCount::Count(60_000);
+        let refused = [
+            format(source.clone(), 512 * MIB, o).map(drop),
+            FormatPlan::fit(source, o, crate::Slack::None).map(drop),
+        ];
+        for refused in refused {
+            let err = refused.expect_err("more entries than an index addresses");
+            assert!(
+                matches!(
+                    &err,
+                    FormatError::EntryNotHeld { path, source }
+                        if path == b"/srv/mail"
+                            && matches!(**source, FormatError::Dir(DirError::IndexTooLarge { .. }))
+                ),
+                "{err:?}"
+            );
+            assert!(
+                err.to_string()
+                    .starts_with("entry /srv/mail: directory index"),
+                "{err}"
+            );
+        }
     }
 
     #[test]

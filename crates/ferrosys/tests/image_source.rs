@@ -528,6 +528,14 @@ fn bsd_flags_are_kept_on_apfs_and_refused_where_a_family_holds_none() {
     // A caller accepts the loss by saying so: through the family's own acceptance, or by
     // clearing the entry's Darwin part.
     fat(source_of(image.clone()), AcceptedLoss::ALL).expect("FAT accepts it when told to");
+    let mut options = ferrosys::ext::FormatOptions::new([0x5a; 16], TIME, [0x33; 16]);
+    options.accepted_loss = AcceptedLoss::NONE.and(Property::BsdFlags);
+    let plan = ferrosys::ext::FormatPlan::new(source_of(image.clone()), 32 << 20, options)
+        .expect("ext accepts it when told to");
+    let lost = plan
+        .fidelity()
+        .count(ferrosys::Direction::Dropped, Property::BsdFlags);
+    assert!(lost > 0, "and says so");
     let cleared: Vec<SourceEntry> = source_of(image)
         .into_entries()
         .into_iter()

@@ -485,19 +485,25 @@ impl Error {
             }
             // A host tree's times carry fractions, which a 128-byte inode has no words for.
             Error::ExtFormat(FormatError::Model(ModelError::FractionNotHeld { .. })) => Some(
-                "an inode of 256 bytes, the default, holds a time to the nanosecond, and \
-                 `--fixed-time SECS` writes every time as whole seconds"
+                "an inode of 256 bytes, the default, holds a time to the nanosecond, \
+                 `--fixed-time SECS` writes every time as whole seconds, and \
+                 `--accept-loss time-precision` keeps each time's own second"
                     .to_string(),
             ),
             // An index of two levels addresses a bounded number of entry blocks, and a
             // directory written without one has no such bound.
-            Error::ExtFormat(FormatError::Dir(ferrosys::ext::DirError::IndexTooLarge {
-                ..
-            })) => Some(
-                "`-O ^dir_index` writes each directory as a list, which holds any number \
-                 of entries, and a larger --block-size raises what an index addresses"
-                    .to_string(),
-            ),
+            Error::ExtFormat(FormatError::EntryNotHeld { source, .. })
+                if matches!(
+                    **source,
+                    FormatError::Dir(ferrosys::ext::DirError::IndexTooLarge { .. })
+                ) =>
+            {
+                Some(
+                    "`-O ^dir_index` writes each directory as a list, which holds any number \
+                     of entries, and a larger --block-size raises what an index addresses"
+                        .to_string(),
+                )
+            }
             Error::ExtFormat(FormatError::JournalDoesNotFit { .. }) => Some(
                 "`--journal N` sets the log's size in filesystem blocks, and `-t ext2` \
                  builds without one"
@@ -1101,17 +1107,22 @@ fidelity (ext, fat, exfat):
   --accept-loss LIST   which properties of the source this build may lose: `all`, or a
                        comma-separated list of ownership, permissions, special-bits, kind,
                        extended-attributes, access-time, change-time, modification-time,
-                       time-precision, name, bsd-flags. Without it a build that would lose
-                       one of them fails and names the entry and the property. The one a
-                       build loses without being asked is time-precision: a time rounded to
-                       what the field holds is counted in the report and refuses nothing.
+                       birth-time, time-precision, name, bsd-flags. Without it a build that
+                       would lose one of them fails and names the entry and the property.
+                       The one a FAT or exFAT build loses without being asked is
+                       time-precision: a time rounded to what the field holds is counted in
+                       the report and refuses nothing.
 
-                       An ext filesystem holds all of them but one. It stores an extended
-                       attribute's namespace as an index, and the indexed namespaces are
-                       user., trusted., security. and system., so an attribute an archive
-                       from another system names outside those has nowhere to go.
-                       extended-attributes lets a build drop such an attribute and keep
-                       every other, and the summary counts the entries that lost one.
+                       An ext filesystem holds all of them but what it has no field for. It
+                       stores an extended attribute's namespace as an index, and the indexed
+                       namespaces are user., trusted., security. and system., so an attribute
+                       an archive from another system names outside those has nowhere to go,
+                       and neither has one named system.data, which is a file's inline
+                       content. extended-attributes lets a build drop such an attribute and
+                       keep every other, or every attribute under -O ^ext_attr. At
+                       --inode-size 128 an inode ends before the birth time and the part of a
+                       time below a second, which birth-time and time-precision let go. The
+                       summary counts the entries that lost each.
 
                        Neither FAT nor exFAT has a field for an owner, a group, permission bits, a
                        symbolic link, a second name for a file, a device number, or an

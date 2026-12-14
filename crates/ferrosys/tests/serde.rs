@@ -65,6 +65,7 @@ fn a_closed_domain_serializes_as_the_word_this_crate_writes_it_as() {
         Property::TimePrecision,
         Property::Name,
         Property::BsdFlags,
+        Property::BirthTime,
     ] {
         assert_eq!(json(&property), serde_json::json!(property.as_str()));
     }

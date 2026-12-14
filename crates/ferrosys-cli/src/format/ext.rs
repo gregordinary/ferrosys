@@ -1,14 +1,14 @@
 //! Writing an ext2, ext3, or ext4 filesystem, and reporting the geometry it took and what
 //! the build cost in fidelity.
 //!
-//! # One property to lose
+//! # What there is to lose
 //!
 //! ext holds everything a source states except an extended attribute named outside the
-//! format's namespaces, which an archive made on another system can carry. A build holding
-//! one is refused until `--accept-loss extended-attributes` says it may go, and the fidelity
-//! summary counts the entries that lost one. The summary is printed on every build, as every
-//! family's is, so a caller writing one build step against all of them asks each the same
-//! question.
+//! format's namespaces, which an archive made on another system can carry, and, at an inode
+//! size of 128, a birth time and the part of any time below a second. A build holding one is
+//! refused until `--accept-loss` names the property, and the fidelity summary counts the
+//! entries that lost it. The summary is printed on every build, as every family's is, so a
+//! caller writing one build step against all of them asks each the same question.
 
 use std::fs::File;
 use std::path::Path;

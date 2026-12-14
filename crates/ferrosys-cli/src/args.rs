@@ -249,8 +249,8 @@ pub struct ExtTarget {
     /// The 16-byte directory-hash seed. Defaults to the UUID's bytes.
     pub hash_seed: [u8; 16],
     /// Which properties of the source the build may lose. Empty by default, so a build that
-    /// would drop something fails and names it. ext holds everything but an extended
-    /// attribute named outside its namespaces, so that is the one loss there is to accept.
+    /// would drop something fails and names it. What ext has nowhere to put is an extended
+    /// attribute named outside its namespaces, and what a 128-byte inode ends before.
     pub accepted_loss: AcceptedLoss,
 }
 

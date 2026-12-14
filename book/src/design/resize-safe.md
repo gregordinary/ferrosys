@@ -41,8 +41,10 @@ one. From 256 MiB up, the reservation is the whole map, about 8 TiB of reach. Be
 it is the share the image can spare: a 16 MiB image reserves 64 blocks and grows online to
 520 GiB.
 
-Growth headroom therefore never costs more than 1.6% of a filesystem. Asking for no target
-can never turn an image that would format into one that does not.
+Growth headroom therefore never costs more than 1.6% of a filesystem. It takes only the room
+the filesystem's other structures leave, so a filesystem that formats without any formats
+with what there is. Asking for no target can never turn an image that would format into one
+that does not.
 
 ## Superblock and descriptor backups
 

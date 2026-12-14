@@ -20,8 +20,8 @@ use std::collections::{BTreeMap, HashMap};
 use crate::feature::{FeatureSet, LARGE_FILE_MIN_SIZE};
 use crate::fidelity::{AcceptedLoss, Direction, FidelityReport, Property};
 use crate::ondisk::{
-    FileType, Inode, has_empty_name, has_indexed_namespace, longest_stored_name, split_for_storage,
-    xattr_block_len,
+    FileType, Inode, has_empty_name, has_indexed_namespace, is_the_formats_own,
+    longest_stored_name, split_for_storage, xattr_block_len,
 };
 use crate::path::canonical_parts;
 use crate::source::{
@@ -56,14 +56,22 @@ const FAST_SYMLINK_MAX: usize = 60;
 /// Nodes page, `i_links_count`).
 pub(crate) const MAX_LINKS: u16 = 65000;
 
-/// Refuse an entry carrying BSD flags, which ext holds none of.
-fn validate_darwin(path: &[u8], darwin: Option<&Darwin>) -> Result<(), ModelError> {
-    match darwin.map(Darwin::stated_flags) {
-        Some(flags) if flags != 0 => Err(ModelError::BsdFlagsNotHeld {
-            path: path.to_vec(),
-            flags,
+/// Account for the BSD flags an entry carries, which ext holds none of: refused, or left out
+/// and recorded where the build accepts losing them.
+fn account_for_darwin(
+    path: &[u8],
+    darwin: Option<&Darwin>,
+    config: &ModelConfig,
+    fidelity: &mut FidelityReport,
+) -> Result<(), ModelError> {
+    match darwin.map_or(0, Darwin::stated_flags) {
+        0 => Ok(()),
+        flags => config.lose(Property::BsdFlags, path, fidelity, || {
+            ModelError::BsdFlagsNotHeld {
+                path: path.to_vec(),
+                flags,
+            }
         }),
-        _ => Ok(()),
     }
 }
 
@@ -214,9 +222,9 @@ pub enum ModelError {
     },
     /// An entry carries BSD flags, which a Darwin filesystem records and this one does not.
     ///
-    /// Refused rather than dropped. A caller who accepts the loss for an entry clears its
-    /// [`darwin`](crate::SourceEntry::darwin) part; a compressed file's stored form is not a
-    /// loss, since its content arrives decoded.
+    /// Refused unless the build accepts losing [`Property::BsdFlags`]. A caller who accepts
+    /// the loss for one entry clears its [`darwin`](crate::SourceEntry::darwin) part; a
+    /// compressed file's stored form is not a loss, since its content arrives decoded.
     #[error(
         "{}: BSD flags {flags:#x} are a Darwin filesystem's, and this one holds none",
         crate::escape::printable(.path)
@@ -229,8 +237,9 @@ pub enum ModelError {
         flags: u32,
     },
     /// An entry states a birth time and its inode has no field for one: a 128-byte inode
-    /// ends before the creation time. Refused rather than dropped. A caller who accepts the
-    /// loss for an entry clears its [`btime`](Metadata::btime).
+    /// ends before the creation time. Refused unless the build accepts losing
+    /// [`Property::BirthTime`]. A caller who accepts the loss for one entry clears its
+    /// [`btime`](Metadata::btime).
     #[error(
         "{}: a 128-byte inode has no field for the birth time the entry states",
         crate::escape::printable(.path)
@@ -433,11 +442,29 @@ pub enum ModelError {
         /// Bytes the spilled attributes need in the block.
         needed: usize,
     },
+    /// An entry carries an extended attribute under a name the format keeps for itself:
+    /// `system.data`, which is where an inode holding its content inline keeps the rest of
+    /// it. Every reader takes an entry of that name for content and shows no attribute, so
+    /// one written under it would not be read back. A set holding one is refused unless the
+    /// build accepts losing [`Property::ExtendedAttributes`], which drops it.
+    #[error(
+        "entry {} carries the extended attribute {}, a name ext keeps for a file's inline content",
+        crate::escape::printable(.path),
+        crate::escape::printable(.name)
+    )]
+    #[non_exhaustive]
+    XattrNameReserved {
+        /// The offending path.
+        path: Vec<u8>,
+        /// The attribute's full name.
+        name: Vec<u8>,
+    },
     /// An entry carries extended attributes on a feature set without `ext_attr`, which is
     /// the feature that says a filesystem holds any. Writing them regardless would leave
     /// inodes pointing at an attribute block the feature words deny, which `e2fsck`
-    /// faults; dropping them would lose data the source supplied. Neither is done: the
-    /// conflict between the attributes and the profile is stated instead.
+    /// faults; dropping them would lose data the source supplied. Neither is done unless the
+    /// build accepts losing [`Property::ExtendedAttributes`], which drops them: the conflict
+    /// between the attributes and the profile is stated instead.
     #[error(
         "entry {} carries extended attributes, which the feature set cannot hold without \
          ext_attr",
@@ -488,7 +515,8 @@ pub enum ModelError {
     },
     /// An entry carries a time with a fraction of a second, whose seconds a 128-byte inode
     /// holds and whose fraction it does not: such an inode ends before the words a fraction
-    /// is stored in. It is rejected rather than rounded to the second.
+    /// is stored in. It is rejected unless the build accepts losing
+    /// [`Property::TimePrecision`], which keeps the whole second.
     #[error(
         "entry {} has a time of {secs}s + {nanos}ns, and a 128-byte inode holds whole seconds \
          alone",
@@ -614,6 +642,37 @@ pub struct FsModel {
 }
 
 impl FsModel {
+    /// A path that leads to inode `number`, the root's being `/`: one of them, for a node of
+    /// more than one name. Empty for a number no entry names.
+    ///
+    /// The model holds its tree as directories naming inodes, so this is a search of them, and
+    /// is for a refusal naming the one entry it is about.
+    pub(crate) fn path_of(&self, number: u32) -> Vec<u8> {
+        let mut path = Vec::new();
+        let mut at = number;
+        // As many steps as there are inodes is more than any path through them has.
+        for _ in 0..=self.inodes.len() {
+            if at == ROOT_INO {
+                return if path.is_empty() { b"/".to_vec() } else { path };
+            }
+            let named = self.inodes.values().find_map(|inode| {
+                let Content::Directory(children) = &inode.content else {
+                    return None;
+                };
+                let child = children
+                    .iter()
+                    .find(|c| c.inode == at && c.name != b"." && c.name != b"..")?;
+                Some((inode.number, &child.name))
+            });
+            let Some((parent, name)) = named else {
+                break;
+            };
+            path = [b"/", &name[..], &path].concat();
+            at = parent;
+        }
+        Vec::new()
+    }
+
     /// This model with nothing in it but the directories every filesystem holds, each empty.
     pub(crate) fn without_entries(&self) -> Self {
         let inodes = [ROOT_INO, LOST_FOUND_INO]
@@ -689,12 +748,24 @@ pub struct ModelConfig {
     /// (`large_file`). When it does not, a file that large is rejected rather than written
     /// into a filesystem whose feature words say it holds no such file.
     pub large_file: bool,
-    /// Which properties of the source the model may leave out. ext holds every property a
-    /// source states except an extended attribute whose name is outside the format's
-    /// namespaces, so [`Property::ExtendedAttributes`] is the one member that changes a
-    /// model: with it, such an attribute is dropped and its entry recorded in
-    /// [`FsModel::fidelity`]; without it, the entry is refused. Defaults to
-    /// [`AcceptedLoss::NONE`].
+    /// Which properties of the source the model may leave out, each entry that lost one being
+    /// recorded in [`FsModel::fidelity`]. Without a property here, an entry that would lose it
+    /// is refused. Defaults to [`AcceptedLoss::NONE`].
+    ///
+    /// ext holds everything a source states but four things, and these are the members that
+    /// change a model:
+    ///
+    /// - [`Property::ExtendedAttributes`]: an attribute whose name is outside the format's
+    ///   namespaces or is the format's own, and every attribute where the feature set has no
+    ///   `ext_attr`.
+    /// - [`Property::BsdFlags`]: the flags a Darwin filesystem records, which no ext inode has
+    ///   a field for.
+    /// - [`Property::TimePrecision`] and [`Property::BirthTime`]: the fraction of a second and
+    ///   the birth time a 128-byte inode ends before.
+    ///
+    /// What an inode holds of a property is not the property: a time outside the range its
+    /// fields reach, and an attribute set longer than its storage, are refused whatever is
+    /// accepted.
     pub accepted_loss: AcceptedLoss,
 }
 
@@ -712,13 +783,7 @@ impl Times {
     /// naming `path` in the error. Checked once per entry, before the times reach an inode.
     /// A 128-byte inode stores no creation time, so only the other three are asked of it.
     fn validate(&self, path: &[u8], inode_size: u16) -> Result<(), ModelError> {
-        let extra = crate::ondisk::extra_isize_for(inode_size);
-        let stored = if crate::ondisk::Inode::has_crtime(inode_size, extra) {
-            &[self.atime, self.ctime, self.mtime, self.crtime][..]
-        } else {
-            &[self.atime, self.ctime, self.mtime][..]
-        };
-        for &t in stored {
+        for t in self.stored(inode_size) {
             if crate::ondisk::time_is_representable(t, inode_size) {
                 continue;
             }
@@ -738,6 +803,30 @@ impl Times {
         }
         Ok(())
     }
+
+    /// The times an inode of `inode_size` has fields for.
+    fn stored(&self, inode_size: u16) -> impl Iterator<Item = Timestamp> {
+        let created = has_crtime(inode_size).then_some(self.crtime);
+        [self.atime, self.ctime, self.mtime]
+            .into_iter()
+            .chain(created)
+    }
+
+    /// These times with each held to its whole second.
+    fn whole_seconds(&self) -> Self {
+        let whole = |t: Timestamp| Timestamp::from_secs(t.secs);
+        Self {
+            atime: whole(self.atime),
+            ctime: whole(self.ctime),
+            mtime: whole(self.mtime),
+            crtime: whole(self.crtime),
+        }
+    }
+}
+
+/// Whether an inode of `inode_size`, as this crate writes one, has a creation time.
+fn has_crtime(inode_size: u16) -> bool {
+    crate::ondisk::Inode::has_crtime(inode_size, crate::ondisk::extra_isize_for(inode_size))
 }
 
 impl ModelConfig {
@@ -768,12 +857,44 @@ impl ModelConfig {
         }
     }
 
+    /// Lose `property` of the entry at `path`: record it as dropped where the build accepts
+    /// that, and otherwise refuse the entry with `refusal`.
+    fn lose(
+        &self,
+        property: Property,
+        path: &[u8],
+        fidelity: &mut FidelityReport,
+        refusal: impl FnOnce() -> ModelError,
+    ) -> Result<(), ModelError> {
+        if !self.accepted_loss.contains(property) {
+            return Err(refusal());
+        }
+        fidelity.record(Direction::Dropped, path, property);
+        Ok(())
+    }
+
+    /// Whether the filesystem has a place for an attribute named `name`.
+    ///
+    /// `ext_attr` is what says a filesystem carries attributes: the inline region and the
+    /// external block both belong to it, so a set on a profile without the feature is a conflict
+    /// between the input and the words the image would advertise. An empty name is answered as
+    /// held, for [`validate_xattrs`] to name as what it is.
+    fn holds_attribute(&self, name: &[u8]) -> bool {
+        self.ext_attr
+            && (name.is_empty() || (has_indexed_namespace(name) && !is_the_formats_own(name)))
+    }
+
     /// Resolve an entry's four timestamps, refusing any its inode cannot hold and naming
     /// `path`: the fixed time on every field when set, otherwise the entry's access, change
     /// and modification times, with its birth time as the creation time, or the modification
-    /// time where it states none. A 128-byte inode has no creation field, so a birth time
-    /// stated for one is refused rather than dropped.
-    fn times(&self, meta: &Metadata, path: &[u8]) -> Result<Times, ModelError> {
+    /// time where it states none. A 128-byte inode has neither a creation field nor a
+    /// fraction of a second, so a birth time or a fraction stated for one is a loss.
+    fn times(
+        &self,
+        meta: &Metadata,
+        path: &[u8],
+        fidelity: &mut FidelityReport,
+    ) -> Result<Times, ModelError> {
         let times = match self.fixed_time {
             Some(t) => Times {
                 atime: t,
@@ -782,12 +903,12 @@ impl ModelConfig {
                 crtime: t,
             },
             None => {
-                let extra = crate::ondisk::extra_isize_for(self.inode_size);
-                if meta.btime.is_some() && !crate::ondisk::Inode::has_crtime(self.inode_size, extra)
-                {
-                    return Err(ModelError::BirthTimeNotHeld {
-                        path: path.to_vec(),
-                    });
+                if meta.btime.is_some() && !has_crtime(self.inode_size) {
+                    self.lose(Property::BirthTime, path, fidelity, || {
+                        ModelError::BirthTimeNotHeld {
+                            path: path.to_vec(),
+                        }
+                    })?;
                 }
                 Times {
                     atime: meta.atime,
@@ -797,8 +918,18 @@ impl ModelConfig {
                 }
             }
         };
-        times.validate(path, self.inode_size)?;
-        Ok(times)
+        match times.validate(path, self.inode_size) {
+            Ok(()) => Ok(times),
+            // Every time that held its fraction is cut to its second, and the cut times are
+            // held to the inode's range as the stated ones were.
+            Err(e @ ModelError::FractionNotHeld { .. }) => {
+                self.lose(Property::TimePrecision, path, fidelity, || e)?;
+                let whole = times.whole_seconds();
+                whole.validate(path, self.inode_size)?;
+                Ok(whole)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// The timestamp for the always-present directories: the fixed time when set,
@@ -842,36 +973,45 @@ fn stored_xattrs(
     Ok((settled.mode, settled.xattrs))
 }
 
-/// The attributes of `xattrs` whose names the format has a namespace index for.
+/// The attributes of `xattrs` the filesystem being written has a place for: those whose names
+/// have a namespace index and are not the format's own, and none where the feature set holds
+/// no attributes.
 ///
-/// A name in no indexed namespace is refused, naming `path` and the attribute, unless the
-/// build accepts losing extended attributes; then every such attribute is left out and the
-/// entry is recorded once in `fidelity`. An empty name is passed through for
-/// [`validate_xattrs`] to name as what it is.
+/// One it has no place for is refused, naming `path` and the attribute, unless the build
+/// accepts losing extended attributes; then every such attribute is left out and the entry is
+/// recorded once in `fidelity`. An empty name is passed through for [`validate_xattrs`] to name
+/// as what it is.
 fn held_names<'a>(
     path: &[u8],
     xattrs: &'a [Xattr],
     config: &ModelConfig,
     fidelity: &mut FidelityReport,
 ) -> Result<Cow<'a, [Xattr]>, ModelError> {
-    let held = |x: &Xattr| x.name.is_empty() || has_indexed_namespace(&x.name);
-    let Some(outside) = xattrs.iter().find(|x| !held(x)) else {
+    let Some(outside) = xattrs.iter().find(|x| !config.holds_attribute(&x.name)) else {
         return Ok(Cow::Borrowed(xattrs));
     };
-    if !config.accepted_loss.contains(Property::ExtendedAttributes) {
-        return Err(ModelError::XattrNamespaceNotHeld {
-            path: path.to_vec(),
-            name: outside.name.clone(),
-        });
-    }
-    fidelity.record(Direction::Dropped, path, Property::ExtendedAttributes);
-    Ok(Cow::Owned(
-        xattrs.iter().filter(|x| held(x)).cloned().collect(),
-    ))
+    config.lose(Property::ExtendedAttributes, path, fidelity, || {
+        let (path, name) = (path.to_vec(), outside.name.clone());
+        if !config.ext_attr {
+            ModelError::XattrsWithoutFeature { path }
+        } else if is_the_formats_own(&name) {
+            ModelError::XattrNameReserved { path, name }
+        } else {
+            ModelError::XattrNamespaceNotHeld { path, name }
+        }
+    })?;
+    let held = xattrs.iter().filter(|x| config.holds_attribute(&x.name));
+    Ok(Cow::Owned(held.cloned().collect()))
 }
 
-/// Validate an entry's extended attributes: the feature set must say the filesystem holds
-/// attributes at all; each name must be present, free of NUL, and unique within the set;
+/// The attributes of `xattrs` the filesystem being written has no place for.
+fn attributes_not_held(xattrs: &[Xattr], config: &ModelConfig) -> Vec<Xattr> {
+    let lost = xattrs.iter().filter(|x| !config.holds_attribute(&x.name));
+    lost.cloned().collect()
+}
+
+/// Validate the extended attributes [`held_names`] kept of an entry's: each name must be
+/// present, free of NUL, and unique within the set;
 /// names must fit `e_name_len`; and the set must fit the storage an inode commands — its
 /// inline region plus one xattr block, split exactly as the writer will split it. The name
 /// rules mirror the non-empty/no-NUL/unique discipline the path components enforce, and
@@ -881,15 +1021,6 @@ fn held_names<'a>(
 fn validate_xattrs(path: &[u8], xattrs: &[Xattr], config: &ModelConfig) -> Result<(), ModelError> {
     if xattrs.is_empty() {
         return Ok(());
-    }
-    // `ext_attr` is what says a filesystem carries attributes: the inline region and the
-    // external block both belong to it. A set on a profile without the feature is a
-    // conflict between the input and the words the image would advertise, so it is named
-    // before anything about the attributes themselves.
-    if !config.ext_attr {
-        return Err(ModelError::XattrsWithoutFeature {
-            path: path.to_vec(),
-        });
     }
     for x in xattrs {
         let reason = if has_empty_name(&x.name) {
@@ -1023,6 +1154,9 @@ pub fn build_model(source: impl Source, config: ModelConfig) -> Result<FsModel, 
     let mut path_ino: BTreeMap<Vec<u8>, u32> = BTreeMap::new();
     let mut dirs: BTreeMap<u32, DirBuild> = BTreeMap::new();
     let mut fidelity = FidelityReport::new();
+    // The attributes each inode's own entry stated and the filesystem has no place for, for the
+    // few that stated any.
+    let mut not_held: HashMap<u32, Vec<Xattr>> = HashMap::new();
 
     if config.first_user_inode < FIRST_USER_INO {
         return Err(ModelError::FirstUserInodeReserved {
@@ -1061,9 +1195,9 @@ pub fn build_model(source: impl Source, config: ModelConfig) -> Result<FsModel, 
     // has one, and the standard 0755 root-owned directory otherwise.
     let root = match &root_entry {
         Some(entry) => {
-            let times = config.times(&entry.meta, &entry.path)?;
+            let times = config.times(&entry.meta, &entry.path, &mut fidelity)?;
             validate_mode(&entry.path, entry.meta.mode)?;
-            validate_darwin(&entry.path, entry.darwin.as_ref())?;
+            account_for_darwin(&entry.path, entry.darwin.as_ref(), &config, &mut fidelity)?;
             let (mode, xattrs) = stored_xattrs(
                 &entry.path,
                 entry.meta.mode,
@@ -1145,9 +1279,14 @@ pub fn build_model(source: impl Source, config: ModelConfig) -> Result<FsModel, 
             ino
         };
         let meta = &n.entry.meta;
-        let times = config.times(meta, &n.entry.path)?;
+        let times = config.times(meta, &n.entry.path, &mut fidelity)?;
         validate_mode(&n.entry.path, meta.mode)?;
-        validate_darwin(&n.entry.path, n.entry.darwin.as_ref())?;
+        account_for_darwin(
+            &n.entry.path,
+            n.entry.darwin.as_ref(),
+            &config,
+            &mut fidelity,
+        )?;
         let directory = matches!(n.entry.kind, EntryKind::Directory);
         let (mode, xattrs) = stored_xattrs(
             &n.entry.path,
@@ -1158,6 +1297,10 @@ pub fn build_model(source: impl Source, config: ModelConfig) -> Result<FsModel, 
             &mut fidelity,
         )?;
         validate_xattrs(&n.entry.path, &xattrs, &config)?;
+        let lost = attributes_not_held(&n.entry.xattrs, &config);
+        if !lost.is_empty() {
+            not_held.insert(ino, lost);
+        }
         // Every kind but a directory shares this leaf construction; a directory's
         // content and link count are filled in during finalization.
         let leaf = |mode: u16, content: Content| ModelInode {
@@ -1307,15 +1450,26 @@ pub fn build_model(source: impl Source, config: ModelConfig) -> Result<FsModel, 
         // and anything else is refused rather than half-applied. Compared in stored form,
         // so the same list stated two ways is the same list.
         if !n.entry.xattrs.is_empty() {
-            // What the member's own set loses is the inode's loss, recorded where the
-            // inode's entry was modelled, so this account of it is discarded.
+            // A member losing what its inode's own entry lost states nothing new there
+            // either, and the loss is recorded under that entry. One losing anything else is
+            // the only place it was stated, so it is recorded under the member.
+            let lost = attributes_not_held(&n.entry.xattrs, &config);
+            let repeated = not_held
+                .get(&target_ino)
+                .is_some_and(|entry| crate::xattr::same_xattrs(&lost, entry));
+            let mut discarded = FidelityReport::new();
+            let account = if repeated {
+                &mut discarded
+            } else {
+                &mut fidelity
+            };
             let (_, stated) = stored_xattrs(
                 &n.entry.path,
                 n.entry.meta.mode,
                 false,
                 &n.entry.xattrs,
                 &config,
-                &mut FidelityReport::new(),
+                account,
             )?;
             if !crate::xattr::same_xattrs(&stated, &inodes[&target_ino].xattrs) {
                 return Err(ModelError::LinkCarriesXattrs {
@@ -2231,6 +2385,128 @@ mod tests {
             ),
             "a duplicate xattr name should be rejected, got {err:?}"
         );
+    }
+
+    #[test]
+    fn a_link_members_lost_attribute_is_recorded_under_the_name_that_stated_it() {
+        // `/f` states what the filesystem holds and its second name states one thing more, so
+        // the member is the only place the loss shows. One that repeats what its file lost
+        // repeats it, and the file's entry is where it is recorded.
+        let foreign = || (b"com.apple.quarantine".to_vec(), b"0081;x".to_vec());
+        let kept = || (b"user.kept".to_vec(), b"1".to_vec());
+        let build = |on_the_file: bool| {
+            let mut src = TreeBuilder::new()
+                .file(b"/f".to_vec(), b"data".to_vec(), meta(0o644))
+                .xattr(kept().0, kept().1);
+            if on_the_file {
+                src = src.xattr(foreign().0, foreign().1);
+            }
+            let src = src
+                .hardlink(b"/g".to_vec(), b"/f".to_vec(), meta(0o644))
+                .xattr(kept().0, kept().1)
+                .xattr(foreign().0, foreign().1);
+            let mut accepting = config();
+            accepting.accepted_loss = AcceptedLoss::NONE.and(Property::ExtendedAttributes);
+            let model = build_model(src, accepting).expect("the loss is accepted");
+            let (dropped, what) = (Direction::Dropped, Property::ExtendedAttributes);
+            assert_eq!(model.fidelity.count(dropped, what), 1);
+            let records = model.fidelity.records();
+            records.iter().map(|r| r.path.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(build(false), [b"/g"]);
+        assert_eq!(build(true), [b"/f"]);
+    }
+
+    #[test]
+    fn each_property_an_inode_has_no_field_for_is_refused_or_lost_by_name() {
+        // Four things a source states and an ext filesystem may have nowhere to put. Each is
+        // refused, under every acceptance but its own, and dropped and recorded under that.
+        let time = Timestamp::from_secs(1_700_000_000);
+        let fine = Timestamp {
+            nanos: 500_000_000,
+            ..time
+        };
+        let file = |m: Metadata| {
+            SourceEntry::new(b"/f".to_vec(), EntryKind::File(b"x".to_vec().into()), m)
+        };
+        let m = Metadata::new(0o644, time);
+        let small = ModelConfig {
+            inode_size: 128,
+            ..config()
+        };
+        let mut bare = config();
+        bare.ext_attr = false;
+        let note = |name: &[u8]| {
+            vec![Xattr {
+                name: name.to_vec(),
+                value: b"1".to_vec(),
+            }]
+        };
+        let cases: [(&str, ModelConfig, SourceEntry, Property); 5] = [
+            (
+                "BSD flags",
+                config(),
+                file(m).with_darwin(Darwin::new(0x8000)),
+                Property::BsdFlags,
+            ),
+            (
+                "whole seconds",
+                small.clone(),
+                file(Metadata::new(0o644, fine)),
+                Property::TimePrecision,
+            ),
+            (
+                "birth time",
+                small,
+                file(m.with_birth_time(time)),
+                Property::BirthTime,
+            ),
+            (
+                "ext_attr",
+                bare,
+                file(m).with_xattrs(note(b"user.note")),
+                Property::ExtendedAttributes,
+            ),
+            (
+                "inline content",
+                config(),
+                file(m).with_xattrs(note(b"system.data")),
+                Property::ExtendedAttributes,
+            ),
+        ];
+        for (says, config, entry, property) in cases {
+            for accepted in [AcceptedLoss::NONE, AcceptedLoss::ALL.without(property)] {
+                let mut refusing = config.clone();
+                refusing.accepted_loss = accepted;
+                let err = build_model(vec![entry.clone()], refusing).expect_err(says);
+                assert!(err.to_string().contains(says), "{says}: {err}");
+            }
+            let mut accepting = config.clone();
+            accepting.accepted_loss = AcceptedLoss::NONE.and(property);
+            let model = build_model(vec![entry], accepting).expect(says);
+            assert_eq!(
+                model.fidelity.count(Direction::Dropped, property),
+                1,
+                "{says}"
+            );
+            let inode = &model.inodes[&FIRST_USER_INO];
+            assert!(inode.xattrs.is_empty(), "{says}");
+            assert_eq!(inode.mtime, time, "{says}: cut to its second");
+        }
+        // Accepting the loss of a fraction is not accepting a second the inode cannot hold.
+        let mut accepting = ModelConfig {
+            inode_size: 128,
+            ..config()
+        };
+        accepting.accepted_loss = AcceptedLoss::ALL;
+        let late = Timestamp {
+            secs: 1 << 40,
+            nanos: 1,
+        };
+        assert!(matches!(
+            build_model(vec![file(Metadata::new(0o644, late))], accepting),
+            Err(ModelError::TimestampOutOfRange { .. })
+        ));
     }
 
     #[test]

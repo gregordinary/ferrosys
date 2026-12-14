@@ -58,6 +58,8 @@ pub enum Property {
     ChangeTime,
     /// The modification time.
     ModificationTime,
+    /// The birth time: when the entry was created, where its source says.
+    BirthTime,
     /// How finely a recorded time is stored — a time kept, but rounded.
     TimePrecision,
     /// The entry's name, exactly as it was given.
@@ -80,6 +82,7 @@ impl Property {
             Property::AccessTime => "access time",
             Property::ChangeTime => "change time",
             Property::ModificationTime => "modification time",
+            Property::BirthTime => "birth time",
             Property::TimePrecision => "time precision",
             Property::Name => "name",
             Property::BsdFlags => "bsd flags",
@@ -103,6 +106,7 @@ impl Property {
             Property::TimePrecision => 1 << 8,
             Property::Name => 1 << 9,
             Property::BsdFlags => 1 << 10,
+            Property::BirthTime => 1 << 11,
         }
     }
 }

@@ -80,6 +80,8 @@ are `user.`, `trusted.`, `security.` and `system.`. A name outside them is refus
 `ModelError::XattrNamespaceNotHeld`, naming the entry and the attribute. Set
 `FormatOptions::accepted_loss` to hold `Property::ExtendedAttributes` and the format drops
 that attribute, keeps the entry's others, and lists the entry in `FormatPlan::fidelity`.
+The name `system.data` is the format's own, for a file's inline content, and is refused and
+dropped the same way.
 
 Each entry's access, change, and modification times default to the one timestamp
 passed to `Metadata::new`. `Metadata::with_times` sets them independently. A
@@ -223,8 +225,9 @@ An entry read from an APFS volume also carries its `Darwin` part. That is its BS
 for a compressed file, the form its content is stored in. APFS writes both. Every other
 family names the flags as `Property::BsdFlags`:
 
-- A FAT or exFAT volume writes the tree without them once `accepted_loss` names the property.
-- An ext or btrfs volume refuses them as `ModelError::BsdFlagsNotHeld`, naming the entry.
+- An ext filesystem or a FAT or exFAT volume writes the tree without them once
+  `accepted_loss` names the property. Until then it refuses them, naming the entry.
+- A btrfs filesystem refuses them as `ModelError::BsdFlagsNotHeld`, naming the entry.
 - Clearing an entry's `darwin` field writes the tree without them on any family.
 
 A compressed file's content is its decoded bytes, so every family writes the file whole.

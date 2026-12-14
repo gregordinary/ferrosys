@@ -402,10 +402,13 @@ with up to two decimal places. `--reserved-percent 1.5` reserves 1.5%. It defaul
 The count is exact, `floor(blocks × percent)` in integer arithmetic, so a filesystem's
 reservation is reproducible to the block.
 
-#### An extended attribute outside ext's namespaces
+#### What an ext filesystem has no field for
 
-An ext filesystem holds every property a source states, with one exception. It stores an
-extended attribute's namespace as an index and the rest of the name as text. The namespaces
+An ext filesystem holds most of what a source states. What it has nowhere to put stops the
+build, and `--accept-loss` is how you name what can go.
+
+The first is an extended attribute outside ext's namespaces. ext stores an attribute's
+namespace as an index and the rest of the name as text. The namespaces
 with an index are `user.`, `trusted.`, `security.` and `system.`. A tree walked off a Linux
 host carries only those. A tar archive made on another system can carry others. A build
 from `from-a-mac.tar` holding one stops, and names the entry and the attribute:
@@ -424,8 +427,19 @@ DIRECTION  PROPERTY             ENTRIES
 dropped    extended-attributes  1
 ```
 
-A build that lost nothing says `nothing dropped or synthesized`. The other properties
-`--accept-loss` names are ones ext holds, so naming them changes nothing here.
+`system.data` is the one name inside those namespaces that ext keeps for itself: it is where
+an inode keeps a small file's content. An attribute of that name is refused and dropped the
+same way. So is every attribute of a build under `-O ^ext_attr`.
+
+The others are a question of `--inode-size 128`. An inode that small ends before the birth
+time, and before the part of a time below a second. `--accept-loss birth-time` drops the
+first. `--accept-loss time-precision` keeps the whole second of every time and drops the
+rest.
+
+A build that lost nothing says `nothing dropped or synthesized`. ext holds the other
+properties a tar archive or a host tree states, so naming them changes nothing here. What no
+property names is refused whatever you accept: a time outside the years the inode's fields
+reach, and a set of attributes longer than an inode and one block hold.
 
 #### `--json`
 

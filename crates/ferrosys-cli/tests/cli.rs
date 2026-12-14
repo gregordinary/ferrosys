@@ -4261,11 +4261,21 @@ fn an_option_belongs_to_a_family_or_to_the_class_that_shares_it() {
 
 /// A tar whose one file carries `attributes`, each a name and a value, as PAX records.
 fn tar_with_attributes(attributes: &[(&str, &str)]) -> Vec<u8> {
+    let named: Vec<(String, &str)> = attributes
+        .iter()
+        .map(|(name, value)| (format!("SCHILY.xattr.{name}"), *value))
+        .collect();
+    let stated: Vec<(&str, &str)> = named.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+    tar_with_records(&stated)
+}
+
+/// A tar whose one file carries `stated`, each a PAX record's key and its value.
+fn tar_with_records(stated: &[(&str, &str)]) -> Vec<u8> {
     let mut records = Vec::new();
-    for (name, value) in attributes {
+    for (key, value) in stated {
         // A PAX record is its own length, a space, `key=value`, and a newline, the length
         // counting every byte of the record.
-        let body = format!(" SCHILY.xattr.{name}={value}\n");
+        let body = format!(" {key}={value}\n");
         let mut len = body.len() + 1;
         while (len.to_string().len() + body.len()) != len {
             len = len.to_string().len() + body.len();
@@ -4356,6 +4366,77 @@ fn an_ext_format_refuses_an_attribute_outside_its_namespaces_until_the_loss_is_a
     let out = run(&["inspect", path]);
     assert_eq!(code(&out), 0);
     assert!(String::from_utf8_lossy(&out.stdout).contains("no findings"));
+}
+
+#[test]
+fn an_ext_format_loses_the_part_of_a_time_a_small_inode_has_no_field_for_where_it_is_accepted() {
+    // A 128-byte inode ends before the fraction of a second. The refusal names the option that
+    // keeps the second and lets the rest go, and the build that takes it says what went.
+    let dir = scratch();
+    let archive = at(&dir, "in.tar");
+    std::fs::write(&archive, tar_with_records(&[("mtime", "1700000000.5")]))
+        .expect("write the archive");
+    let image = at(&dir, "out.img");
+    let (archive, path) = (archive.to_str().unwrap(), image.to_str().unwrap());
+    let run_line = |extra: &[&str]| {
+        let mut line = vec!["format", "--size", "16M", "--uuid", UUID, "--time", TIME];
+        line.extend(["--inode-size", "128", "--from-tar", archive]);
+        line.extend(extra);
+        line.push(path);
+        run(&line)
+    };
+    let out = run_line(&[]);
+    assert_eq!(code(&out), OPERATIONAL);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("--accept-loss time-precision"), "{said}");
+    let out = run_line(&["--accept-loss", "extended-attributes,birth-time"]);
+    assert_eq!(code(&out), OPERATIONAL, "neither is the one it loses");
+
+    for accepted in ["time-precision", "all"] {
+        let out = run_line(&["--accept-loss", accepted, "--json"]);
+        assert_eq!(code(&out), 0, "{}", String::from_utf8_lossy(&out.stderr));
+        let receipt = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            receipt.contains(r#"{"direction":"dropped","property":"time-precision","entries":1}"#),
+            "{receipt}"
+        );
+        let out = run(&["extract", "--stat", "/f", path]);
+        let stat = String::from_utf8_lossy(&out.stdout);
+        assert!(stat.contains("2023-11-14T22:13:20Z (0 ns)"), "{stat}");
+    }
+}
+
+#[test]
+fn a_reservation_no_group_has_room_for_is_answered_with_a_smaller_one() {
+    // One inode of a block's length for nearly every block: the table is most of its group, and
+    // what is named to grow into is more than the rest. The filesystem formats without it, so
+    // the refusal says which option took the room, and the default takes what there is.
+    let dir = scratch();
+    let image = at(&dir, "out.img");
+    let path = image.to_str().unwrap();
+    let run_line = |grow: &[&str]| {
+        let mut line = vec!["format", "-t", "ext2", "--size", "96M", "--uuid", UUID];
+        line.extend([
+            "--time",
+            TIME,
+            "--block-size",
+            "1024",
+            "--inode-size",
+            "1024",
+        ]);
+        line.extend(["--bytes-per-inode", "1030"]);
+        line.extend(grow);
+        line.push(path);
+        run(&line)
+    };
+    let out = run_line(&["--grow", "32G"]);
+    assert_eq!(code(&out), OPERATIONAL);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("growth headroom: `--grow none`"), "{said}");
+    for grow in [&["--grow", "none"][..], &["--grow", "max"], &[]] {
+        let out = run_line(grow);
+        assert_eq!(code(&out), 0, "{}", String::from_utf8_lossy(&out.stderr));
+    }
 }
 
 /// Every family the tool formats, each with what it takes to format a tree losing nothing a

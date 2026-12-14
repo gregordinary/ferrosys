@@ -572,8 +572,16 @@ impl Stored {
     /// which holds what its block area has no room for. The attribute calls expose neither:
     /// the first describes the encryption, and the second is the file's own content.
     pub(crate) fn is_the_formats(&self) -> bool {
-        (self.index == 9 && self.name == b"c") || (self.index == 7 && self.name == b"system.data")
+        (self.index == 9 && self.name == b"c")
+            || (self.index == 7 && is_the_formats_own(&self.name))
     }
+}
+
+/// Whether `name`, in an indexed namespace, is one the format keeps for itself: the
+/// `system.data` an inode keeps its inline content under, which [`Stored::is_the_formats`]
+/// hides from a read and a writer therefore cannot store an attribute under.
+pub(crate) fn is_the_formats_own(name: &[u8]) -> bool {
+    name == b"system.data"
 }
 
 /// Walk the entry list starting at `first_entry`, resolving each value at
