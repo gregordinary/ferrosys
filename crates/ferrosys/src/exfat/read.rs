@@ -66,9 +66,9 @@ use std::rc::Rc;
 use crate::bytes::{get_u16, get_u32, get_u64};
 use crate::cluster_set::{ChainCursor, ClusterSet, Sought};
 use crate::fidelity::Synthesis;
-use crate::finding::{Family, Finding, Findings, Severity};
+use crate::finding::{Family, Finding, Findings, PassedDeviations, Severity};
 use crate::io::{Bounded, offset_of, read_exact_at};
-use crate::path::{is_hostile_component, is_reserved_name_char};
+use crate::path::{is_hostile_component, is_reserved_name_char, read_alike};
 use crate::policy::{Limits, MAX_PATH, OpenOptions, ReadPolicy};
 use crate::time::Timestamp;
 use crate::tree::{Attributes, Bound, Child, FsTree, NodeKind, TreeEntry, TreeError, Usage};
@@ -79,12 +79,13 @@ use super::ondisk::{
     AllocationBitmapEntry, BAD_CLUSTER, BITMAP_IDENTIFIER, BOOT_REGION_SECTORS, CHECKSUM_SECTOR,
     DIR_ENTRY_SIZE, EXTENDED_BOOT_FIRST_SECTOR, EXTENDED_BOOT_SECTORS, EXTENDED_BOOT_SIGNATURE,
     EntryType, FAT_ENTRY_MEDIA, FAT_ENTRY_RESERVED, FILE_SYSTEM_MINOR_REVISION, FileAttributes,
-    FileEntry, FileNameEntry, MAIN_BOOT_REGION_SECTOR, MAX_LABEL_UNITS, MainBootSector,
-    NAME_UNITS_PER_ENTRY, PERCENT_IN_USE_MAX, PERCENT_IN_USE_UNKNOWN, ParseError,
+    FileEntry, FileNameEntry, MAIN_BOOT_REGION_SECTOR, MANDATORY_UPCASE_UNITS, MAX_LABEL_UNITS,
+    MainBootSector, NAME_UNITS_PER_ENTRY, PERCENT_IN_USE_MAX, PERCENT_IN_USE_UNKNOWN, ParseError,
     SECONDARY_ALLOCATION_POSSIBLE, SECONDARY_NO_FAT_CHAIN, StreamExtensionEntry, UpcaseTable,
-    UpcaseTableEntry, VOLUME_FLAG_MEDIA_FAILURE, VOLUME_FLAG_VOLUME_DIRTY, VolumeLabelEntry,
-    boot_checksum, checksum_sector_value, entry_set_checksum, extended_boot_signature, name_hash,
-    percent_in_use, unpack_timestamp, upcase_checksum, utc_offset_minutes,
+    UpcaseTableEntry, VOLUME_FLAG_ACTIVE_FAT, VOLUME_FLAG_MEDIA_FAILURE, VOLUME_FLAG_VOLUME_DIRTY,
+    VolumeLabelEntry, boot_checksum, checksum_sector_value, entry_set_checksum,
+    extended_boot_signature, name_hash, percent_in_use, unpack_timestamp, upcase_checksum,
+    utc_offset_minutes,
 };
 
 /// The most bytes of an up-case table this reader loads.
@@ -420,6 +421,29 @@ pub enum ReadError {
         /// The cluster named.
         cluster: u32,
     },
+    /// A stream's first cluster is not one the volume has.
+    ///
+    /// Clusters number from two, and zero is how an entry says its stream has none.
+    #[error("the entry at {index} begins at cluster {cluster}, which this volume does not have")]
+    #[non_exhaustive]
+    FirstClusterOutOfRange {
+        /// The entry set's index within its directory.
+        index: u32,
+        /// The cluster the stream extension names.
+        cluster: u32,
+    },
+    /// A read reached a sector the volume counts and its source ends before.
+    ///
+    /// A strict read stops there. A lenient read takes the storage to end at that sector: a
+    /// directory holds the entries before it, and a file's bytes from it on are zeros.
+    #[error("the source ends before sector {sector}, in {region}")]
+    #[non_exhaustive]
+    SourceEnds {
+        /// The first sector the read needed and the source does not hold.
+        sector: u64,
+        /// The part of the volume the sector is in.
+        region: &'static str,
+    },
     /// A chain reaches a cluster the allocation table marks as one the medium could not be
     /// relied on for.
     ///
@@ -454,8 +478,9 @@ pub enum ReadError {
     /// A stream's allocation ends before the length its entry records.
     ///
     /// A length is a claim about clusters, and one that stops short means the length and the
-    /// allocation disagree. Handing back a short buffer would report success for a file that
-    /// is not all there.
+    /// allocation disagree. A strict read refuses the file, and a lenient one hands back the
+    /// length the entry records, with zeros where the allocation holds nothing, and says that
+    /// it did.
     #[error("a stream from cluster {start} holds {held} bytes and its entry records {declared}")]
     #[non_exhaustive]
     StreamTooShort {
@@ -482,8 +507,9 @@ pub enum ReadError {
     ///
     /// The allocation bitmap and the up-case table are found by reading the root directory and
     /// nowhere else, so a volume missing one is a volume in which nothing can be allocated or
-    /// nothing can be looked up — and a reader that answered with an empty tree would report a
-    /// working filesystem.
+    /// no name's folding is known. A strict open refuses it. A lenient one reads the tree, which
+    /// needs neither: names fold in the 128 characters whose mapping the format fixes, and no
+    /// question is asked of the bitmap.
     #[error("the root directory describes no {resident}, which every volume carries")]
     #[non_exhaustive]
     MissingResident {
@@ -640,14 +666,15 @@ pub enum ReadError {
         /// The index of the earlier set it cannot be told from.
         first: u32,
     },
-    /// A directory's written length is not its length, where the format makes the two one
+    /// A directory's written length is short of its length, where the format makes the two one
     /// number for a directory (documented).
     ///
     /// A directory is read to its length, which is its allocation: every slot it holds is an
     /// entry or free, and none is a region nothing was written to. The pinned `fsck.exfat`
     /// accepts the pair and reads the directory to its length (observed), so a scan's default
     /// verdict agrees with it, and a strict read, which holds the volume to the format,
-    /// refuses it.
+    /// refuses it. A written length past the length is
+    /// [`ValidLengthPastEnd`](Self::ValidLengthPastEnd), as it is for a file.
     #[error(
         "the directory at entry {index} records {valid} bytes written of its {declared}, \
          where a directory's two lengths are one"
@@ -715,6 +742,24 @@ pub enum ReadError {
         /// The set's first entry index within its directory.
         index: u32,
     },
+    /// Two entries of one directory carry names that read as one text, where a name of the two
+    /// is not well-formed UTF-16 and reads with a replacement character for what pairs with
+    /// nothing.
+    ///
+    /// The names the volume stores may differ, so the two are not one name
+    /// ([`IndistinguishableNames`](Self::IndistinguishableNames)). A path holds the text, so a
+    /// walk hands back the first of the two.
+    #[error(
+        "the names at entries {first} and {index} read as one text once what is not well-formed \
+         UTF-16 in them is replaced, so a tree holds only the first"
+    )]
+    #[non_exhaustive]
+    NamesReadAlike {
+        /// The second entry's index within its directory.
+        index: u32,
+        /// The index of the entry whose name it reads as.
+        first: u32,
+    },
     /// A directory entry set names a directory the tree already reaches by another name, or
     /// one of its own ancestors: two sets share the cluster a directory begins at. An exFAT
     /// directory has one name, so the volume contradicts itself. A walk never descends into
@@ -744,6 +789,25 @@ pub enum ReadError {
         have: usize,
         /// The set's first entry index within its directory.
         index: u32,
+    },
+    /// A name's entries hold something other than zero in the unit after its last.
+    ///
+    /// The stream extension's `NameLength` is where a name ends, and the pinned `fsck.exfat`
+    /// holds the entries to the same end: a unit there makes the two disagree, and it calls
+    /// the volume corrupted (observed). What lies past a zero unit it passes over, and so does
+    /// this. The name is the one `NameLength` states.
+    #[error(
+        "the name at entry {index} is {length} code units and the unit after them is \
+         {unit:#06x} where a name's padding is zero"
+    )]
+    #[non_exhaustive]
+    NameRunsOn {
+        /// The set's first entry index within its directory.
+        index: u32,
+        /// The name's length, as the stream extension records it.
+        length: u8,
+        /// The unit found after it.
+        unit: u16,
     },
     /// A volume label entry sits somewhere other than the root directory, where it is the one
     /// place the format defines for it.
@@ -1011,11 +1075,11 @@ pub enum ReadError {
         /// Which of the three times, in the format's own words.
         field: &'static str,
     },
-    /// A file records more written bytes than it has bytes.
+    /// A file or a directory records more written bytes than it has bytes.
     ///
     /// The two lengths are a claim about the same allocation, and the written one being the
-    /// larger is not a state any sequence of writes reaches. A directory is
-    /// [`DirectoryValidLength`](Self::DirectoryValidLength) for either direction.
+    /// larger is not a state any sequence of writes reaches. The pinned `fsck.exfat` calls the
+    /// volume corrupted for either (observed).
     #[error("a stream records {valid} bytes written of a length of {declared}")]
     #[non_exhaustive]
     ValidLengthPastEnd {
@@ -1066,7 +1130,7 @@ pub enum ReadError {
     /// A scan reports it, at [`Severity::Structural`]: the sectors past the source's end are
     /// sectors the volume counts on and does not have. Opening does not refuse it, under
     /// either policy, since every sector the source does hold reads as it is; a read that
-    /// reaches past the end fails there.
+    /// reaches past the end meets [`SourceEnds`](Self::SourceEnds) there.
     #[error("the volume records {sectors} sectors and its source holds {held}")]
     #[non_exhaustive]
     SourceTooShort {
@@ -1122,6 +1186,17 @@ pub enum ReadError {
     /// the metadata says and what the volume contains are allowed to differ.
     #[error("{}", crate::finding::NOT_CLEANLY_UNMOUNTED)]
     VolumeDirty,
+    /// `VolumeFlags` names the second allocation table and bitmap as the active ones, on a
+    /// volume that has one of each.
+    ///
+    /// The format lets the bit be set only where the volume has two (documented). The one table
+    /// there is is the one read, and the pinned `fsck.exfat` reads it without remark (observed),
+    /// so this is a remark about a bit nothing acts on.
+    #[error(
+        "the volume flags name the second allocation table as the active one, and the volume has \
+         one"
+    )]
+    ActiveTableAbsent,
     /// The driver that last had the volume open recorded a failure of the underlying medium.
     #[error("{}", crate::finding::MEDIUM_FAILURE)]
     MediaFailure,
@@ -1176,6 +1251,11 @@ pub enum ReadError {
 }
 
 crate::io::io_error!(ReadError);
+
+/// The parts of a volume a sector lies in, as [`ReadError::SourceEnds`] names them.
+const BOOT_REGIONS: &str = "the boot regions";
+const TABLE_REGION: &str = "the allocation table";
+const HEAP_REGION: &str = "the cluster heap";
 
 impl ReadError {
     /// How this failure classifies as a deviation from what this crate emits.
@@ -1245,6 +1325,14 @@ impl ReadError {
                 Category::AllocationTable,
                 Location::at_cluster(*cluster),
             ),
+            ReadError::SourceEnds { sector, region } => (
+                Severity::Structural,
+                match *region {
+                    BOOT_REGIONS => Category::BootRegion,
+                    _ => Category::AllocationTable,
+                },
+                Location::at_sector(*sector),
+            ),
             // No cluster coordinate: the index is a slot of the table, and the heap's
             // clusters begin at two — projecting a table slot through the cluster field
             // would name heap cluster 0 or 1, which no volume has. The message names the
@@ -1309,6 +1397,7 @@ impl ReadError {
             // A length with no allocation behind it and a length no allocation could hold are
             // the same fault at two scales: an entry describing bytes that are not there.
             | ReadError::StreamWithoutAllocation { index, .. }
+            | ReadError::FirstClusterOutOfRange { index, .. }
             | ReadError::DirectoryTooLong { index, .. } => (
                 Severity::Structural,
                 Category::Directory,
@@ -1319,6 +1408,9 @@ impl ReadError {
             | ReadError::MisplacedRootEntry { index, .. }
             | ReadError::DuplicateRootEntry { index, .. }
             | ReadError::ExcessNameEntries { index, .. }
+            | ReadError::NameRunsOn { index, .. }
+            // The names are what departs from the format, and the sets read whole.
+            | ReadError::NamesReadAlike { index, .. }
             | ReadError::EntriesAfterEnd { index }
             // Each is a recovered field outside the range the format states for it. The
             // volume reads back whole and a field in it means nothing.
@@ -1400,9 +1492,11 @@ impl ReadError {
             // Both are the format correctly recording a state a driver put it in, so the
             // volume is well-formed and a strict read carries on. A stale fullness is the
             // same shape: the field is outside the region's checksum so a driver may keep it
-            // current, and nothing obliges one to.
+            // current, and nothing obliges one to. A flag naming a table the volume does not have
+            // is a bit nothing acts on.
             ReadError::VolumeDirty
             | ReadError::MediaFailure
+            | ReadError::ActiveTableAbsent
             | ReadError::PercentInUseStale { .. } => (
                 Severity::Cosmetic,
                 Category::BootRegion,
@@ -1657,9 +1751,8 @@ pub struct Reader<R> {
     fat_window: Option<(u64, Vec<u8>)>,
     /// A one-sector window on the allocation bitmap, for the same reason.
     bitmap_window: Option<(u64, Vec<u8>)>,
-    /// Where the bitmap's own chain walk left off: an index into its stream, and the cluster
-    /// at that index.
-    bitmap_at: Option<(u64, u32)>,
+    /// Where the allocation bitmap's clusters are, once a question has been asked of it.
+    bitmap_chain: Option<BitmapChain>,
     /// Where a chain walk left off: the chain's first cluster, the index within it, and the
     /// cluster at that index.
     ///
@@ -1677,6 +1770,42 @@ pub struct Reader<R> {
     walk_dirs: Option<ClusterSet>,
     /// The clusters the lengths of the streams the walk in progress has reached come to.
     walk_clusters: u64,
+    /// The whole sectors the source holds from where the volume begins, which a read past is
+    /// answered by rather than tried.
+    held_sectors: u64,
+    /// The fault in the root directory's chain that ends it, where there is one. The open met
+    /// it and said so.
+    root_chain_fault: Option<Box<ReadError>>,
+    /// What ended the open's read of the root directory before the end of what its chain
+    /// holds, which is the source ending inside it. Said at the open as well.
+    root_read_fault: Option<Box<ReadError>>,
+    /// Whether the up-case table was read. Where it was not, how the volume folds a character
+    /// past the 128 the format fixes is not known, and neither is the hash of a name holding
+    /// one.
+    upcase_read: bool,
+    /// The deviations the reads of this reader met and went on past.
+    passed: PassedDeviations,
+    /// The file whose contents a lenient read last went past a fault in, as its first cluster
+    /// and its length. A file is read a window at a time and each window past the fault meets
+    /// it again, so the file's first is the one recorded.
+    faulted_file: Option<(u32, u64)>,
+}
+
+/// The clusters of the allocation bitmap, as its chain gives them.
+///
+/// Resolved whole the first time the bitmap is asked anything. A scan asks of every cluster
+/// the tree holds, in whatever order the tree holds them, so a question costs finding a run
+/// rather than following the chain to it. A bitmap a formatter lays down is one run, and the
+/// most an image can make of one is a run per cluster: a million clusters at the format's
+/// largest count and smallest cluster.
+struct BitmapChain {
+    /// Each run of consecutive clusters: the index within the bitmap its first one is at, and
+    /// that cluster.
+    runs: Vec<(u64, u32)>,
+    /// How many clusters the runs hold between them.
+    held: u64,
+    /// What ended the chain before the clusters the bitmap's length takes, where it did.
+    fault: Option<ReadError>,
 }
 
 /// One of the cluster heap's format-time residents, as the root directory describes it.
@@ -1695,14 +1824,31 @@ struct Resident {
 /// One parser serves both dispositions, which is what makes a scan describe a fault exactly as
 /// the read that stops at it would have.
 enum OnDeviation<'a> {
-    /// An ordinary read: fatal under the policy, and otherwise passed over.
-    Policy(ReadPolicy),
+    /// An ordinary read: fatal under the policy, and otherwise gone past and kept.
+    Policy {
+        policy: ReadPolicy,
+        passed: &'a mut PassedDeviations,
+        /// The volume's sector size, which a location is addressed in.
+        unit: u32,
+    },
     /// A scan: every deviation collected, none fatal, and every allocation an entry this
     /// reader does not interpret describes gathered for the scan to claim.
     Collect {
         findings: &'a mut Findings<Anomaly>,
         allocations: &'a mut Vec<BenignAllocation>,
+        /// What ended the directory's storage where the scan claimed it, and so what the scan
+        /// has named already.
+        claim: Claim,
     },
+}
+
+/// What claiming a stream's clusters, one by one, came to.
+enum Claim {
+    /// Every cluster of the stream's length was claimed.
+    Whole,
+    /// The claim stopped at a fault the scan reported there, which is this one where the fault
+    /// was the storage's to give.
+    Ended(Option<ReadError>),
 }
 
 /// The deviations an open meets, each held to the policy as it is met.
@@ -1716,6 +1862,10 @@ struct Deviations {
     /// The others, bounded as a scan's report is: what an open holds of them is the caller's
     /// limit and not the volume's to choose.
     kept: Findings<Anomaly>,
+    /// The ones among them a strict open stops at, as the reader answers for what it went past.
+    passed: PassedDeviations,
+    /// The volume's sector size, which a location is addressed in.
+    unit: u32,
 }
 
 impl Deviations {
@@ -1725,6 +1875,7 @@ impl Deviations {
         if self.policy.is_fatal(anomaly.severity) {
             self.refused.get_or_insert(err);
         } else {
+            self.passed.note(anomaly.to_finding(self.unit));
             self.kept.push(anomaly);
         }
     }
@@ -1747,17 +1898,15 @@ impl OnDeviation<'_> {
     /// Record `err`, having happened at `at`. Returns it as an error where the policy in force
     /// makes it fatal.
     fn record(&mut self, at: Location, err: ReadError) -> Result<(), ReadError> {
+        let mut anomaly = err.anomaly();
+        anomaly.location = anomaly.location.or(at);
         match self {
-            OnDeviation::Policy(policy) => {
-                if policy.is_fatal(err.anomaly().severity) {
-                    Err(err)
-                } else {
-                    Ok(())
-                }
-            }
+            OnDeviation::Policy {
+                policy,
+                passed,
+                unit,
+            } => passed.hold(*policy, err, &anomaly, *unit),
             OnDeviation::Collect { findings, .. } => {
-                let mut anomaly = err.anomaly();
-                anomaly.location = anomaly.location.or(at);
                 findings.push(anomaly);
                 Ok(())
             }
@@ -1768,12 +1917,19 @@ impl OnDeviation<'_> {
     ///
     /// A read holds it to the policy as it holds any deviation. A scan claims every stream
     /// cluster by cluster before it reads a directory and names what ends one there, so the
-    /// same fault met again by the read of the directory is not a second finding.
+    /// same fault met again by the read of the directory is not a second finding. A fault the
+    /// claim did not meet is: claiming a cluster does not read it, so the source ending before
+    /// one is met by the read alone.
     fn chain_fault(&mut self, fault: ReadError) -> Result<(), ReadError> {
-        match self {
-            OnDeviation::Policy(_) => self.record(Location::default(), fault),
-            OnDeviation::Collect { .. } => Ok(()),
+        if let OnDeviation::Collect {
+            claim: Claim::Ended(named),
+            ..
+        } = self
+            && (named.as_ref() == Some(&fault) || !matches!(fault, ReadError::SourceEnds { .. }))
+        {
+            return Ok(());
         }
+        self.record(Location::default(), fault)
     }
 
     /// Hand the scan an allocation a benign entry describes. An ordinary read claims nothing.
@@ -1866,9 +2022,10 @@ impl<R: Read + Seek> Reader<R> {
     ///
     /// The boot sector is validated through the same function detection classifies with, so a
     /// volume it does not claim is one this refuses, and what the reader adds is a reason. A
-    /// volume it claims is one this opens, but for one: a volume recording other than one
-    /// allocation table is an exFAT volume, which detection names, and this refuses it by name
-    /// as [`ReadError::TexFat`] or [`ReadError::FatCount`], a variant it does not read.
+    /// volume it claims is one this opens leniently, but for two. A volume whose regions do not
+    /// fit together, or do not fit the volume, has nowhere to read a tree from, and is
+    /// [`ReadError::BadBootSector`]. One recording other than one allocation table is
+    /// [`ReadError::TexFat`] or [`ReadError::FatCount`], a variant this does not read.
     ///
     /// Opening reads more than the boot sector, and it has to: the allocation bitmap and the
     /// up-case table are found by reading the root directory and nowhere else, and a name
@@ -1903,10 +2060,9 @@ impl<R: Read + Seek> Reader<R> {
             layout,
             policy: options.policy,
             limits: options.limits,
-            // Replaced below by the volume's own, once the root directory has been read. The
-            // placeholder folds nothing, so a name resolved before it is replaced is resolved
-            // case-sensitively — which nothing does, the replacement happening inside `open`.
-            upcase: UpcaseTable::new(&[]),
+            // Replaced below by the volume's own, once the root directory has been read and
+            // where it describes one that reads.
+            upcase: UpcaseTable::mandatory(),
             bitmap: Resident {
                 first_cluster: FIRST_CLUSTER,
                 bytes: 0,
@@ -1916,34 +2072,51 @@ impl<R: Read + Seek> Reader<R> {
             open_anomalies: Findings::new(options.limits.max_findings),
             fat_window: None,
             bitmap_window: None,
-            bitmap_at: None,
+            bitmap_chain: None,
             chain_cursor: None,
             walk_dirs: None,
             walk_clusters: 0,
+            held_sectors: available / u64::from(layout.bytes_per_sector),
+            root_chain_fault: None,
+            root_read_fault: None,
+            upcase_read: false,
+            passed: PassedDeviations::new(),
+            faulted_file: None,
         };
 
         let mut deviations = Deviations {
             policy: options.policy,
             refused: None,
             kept: Findings::new(options.limits.max_findings),
+            passed: PassedDeviations::new(),
+            unit: layout.bytes_per_sector,
         };
         // A source ending before the length the sector records. Every sector it does hold
         // reads as it is, so the volume opens under either policy and the scan says how far
-        // short it is.
-        let held = available / u64::from(layout.bytes_per_sector);
-        if held < layout.volume_length {
+        // short it is. What an open or a read needs past the end answers to the policy there.
+        if reader.held_sectors < layout.volume_length {
             deviations.kept.push(
                 ReadError::SourceTooShort {
                     sectors: layout.volume_length,
-                    held,
+                    held: reader.held_sectors,
                 }
                 .anomaly(),
             );
         }
-        reader.check_boot_regions(&mut deviations)?;
+        match reader.check_boot_regions(&mut deviations) {
+            // The regions past the source's end say nothing of the volume, and the main boot
+            // sector, which is what everything after this is read by, is in hand.
+            Err(short @ ReadError::SourceEnds { .. }) => deviations.push(short),
+            checked => checked?,
+        }
         reader.check_revision(&mut deviations);
         reader.check_volume_state(&mut deviations);
-        reader.root_bytes = reader.measure_root()?;
+        let (root_bytes, fault) = reader.measure_root()?;
+        reader.root_bytes = root_bytes;
+        if let Some(fault) = fault {
+            deviations.push(fault.clone());
+            reader.root_chain_fault = Some(Box::new(fault));
+        }
         reader.load_residents(&mut deviations)?;
 
         // The policy's verdict is drawn once, after everything an open reads has been read, so a
@@ -1953,7 +2126,36 @@ impl<R: Read + Seek> Reader<R> {
             return Err(err);
         }
         reader.open_anomalies = deviations.kept;
+        reader.passed = deviations.passed;
         Ok(reader)
+    }
+
+    /// A deviation the read in progress met: an error where the policy refuses it, and
+    /// otherwise one the read goes on past, kept for
+    /// [`passed_deviations`](crate::FsTree::passed_deviations).
+    fn pass(&mut self, err: ReadError) -> Result<(), ReadError> {
+        self.holding(|_, deviations| deviations.record(Location::default(), err))
+    }
+
+    /// Run `read` with this reader's policy as what it does with a deviation, keeping the ones
+    /// it goes on past.
+    fn holding<T>(
+        &mut self,
+        read: impl FnOnce(&mut Self, &mut OnDeviation<'_>) -> Result<T, ReadError>,
+    ) -> Result<T, ReadError> {
+        let mut passed = std::mem::take(&mut self.passed);
+        let mut deviations = OnDeviation::Policy {
+            policy: self.policy,
+            passed: &mut passed,
+            unit: self.layout.bytes_per_sector,
+        };
+        let out = read(self, &mut deviations);
+        debug_assert!(
+            self.passed.is_empty(),
+            "a read keeps what it passes in one place"
+        );
+        self.passed = passed;
+        out
     }
 
     /// The volume's geometry, as its boot sector describes it and its root directory completes
@@ -2186,9 +2388,10 @@ impl<R: Read + Seek> Reader<R> {
             .then(|| "BootCode differs from the main region's".to_string())
     }
 
-    /// Record the two states a driver leaves in `VolumeFlags`.
+    /// Record the two states a driver leaves in `VolumeFlags`, and the flag that names a table
+    /// the volume does not have.
     ///
-    /// Both are cosmetic. The bits are the format correctly recording something that happened
+    /// The two states are cosmetic. The bits are the format correctly recording something that happened
     /// to the volume, so the message says what each means rather than which field held it: a
     /// caller told "the volume was not cleanly unmounted" knows what to do, and one told that
     /// a flag word is `0x0002` does not.
@@ -2198,6 +2401,10 @@ impl<R: Read + Seek> Reader<R> {
         }
         if self.media_failure() {
             out.push(ReadError::MediaFailure);
+        }
+        // A volume with a second table is refused before this is asked.
+        if self.boot.volume_flags & VOLUME_FLAG_ACTIVE_FAT != 0 {
+            out.push(ReadError::ActiveTableAbsent);
         }
     }
 
@@ -2219,7 +2426,10 @@ impl<R: Read + Seek> Reader<R> {
     /// The format records no entry for the root, so there is no length field to read: the root
     /// is exactly as long as the chain the boot sector's first cluster begins. Measured at open
     /// so every later question about the root has a length to answer with.
-    fn measure_root(&mut self) -> Result<u64, ReadError> {
+    ///
+    /// A chain that cannot be followed further ends the root after the clusters before the
+    /// fault, as it ends any directory, and the fault comes back beside the length.
+    fn measure_root(&mut self) -> Result<(u64, Option<ReadError>), ReadError> {
         let start = self.layout.first_cluster_of_root;
         let mut clusters = 1u64;
         let mut current = start;
@@ -2227,25 +2437,33 @@ impl<R: Read + Seek> Reader<R> {
         // first repeat. The set costs what the root holds.
         let mut held = ClusterSet::new(self.layout.cluster_count);
         held.insert(start);
-        while let Some(next) = self.next_cluster(current)? {
-            if !held.insert(next) {
-                return Err(ReadError::ChainTooLong {
-                    start,
-                    clusters: self.layout.cluster_count,
-                });
+        let fault = loop {
+            match self.next_cluster(current) {
+                Ok(None) => break None,
+                Ok(Some(next)) => {
+                    if !held.insert(next) {
+                        break Some(ReadError::ChainTooLong {
+                            start,
+                            clusters: self.layout.cluster_count,
+                        });
+                    }
+                    clusters += 1;
+                    current = next;
+                }
+                Err(e @ ReadError::Io { .. }) => return Err(e),
+                Err(fault) => break Some(fault),
             }
-            clusters += 1;
-            current = next;
-        }
-        Ok(clusters * u64::from(self.layout.bytes_per_cluster))
+        };
+        Ok((clusters * u64::from(self.layout.bytes_per_cluster), fault))
     }
 
     /// Read the root directory's describing entries and load what they name.
     ///
     /// Three entries are found here and nowhere else: the allocation bitmap's, the up-case
     /// table's, and the volume label's. The first two are what a driver must have before it can
-    /// allocate anything or compare any name, which is why a volume missing either is refused
-    /// rather than reported as an empty tree.
+    /// allocate anything or compare any name, so a volume whose root describes no such thing is
+    /// a deviation the policy answers for. A root that could not be read to its end may describe
+    /// it past where the read stopped, and that fault is the deviation.
     fn load_residents(&mut self, out: &mut Deviations) -> Result<(), ReadError> {
         let root = self.root();
         let mut bitmap: Option<AllocationBitmapEntry> = None;
@@ -2320,19 +2538,42 @@ impl<R: Read + Seek> Reader<R> {
         })?;
         // The root's storage ending at a fault is a deviation the open met, like the others.
         if let Some(fault) = fault {
-            out.push(fault);
+            out.push(fault.clone());
+            self.root_read_fault = Some(Box::new(fault));
         }
         if refused {
             return Ok(());
         }
+        let whole = self.root_chain_fault.is_none() && self.root_read_fault.is_none();
+        for (described, resident) in [
+            (bitmap.is_some(), "allocation bitmap"),
+            (upcase.is_some(), "up-case table"),
+        ] {
+            if whole && !described {
+                out.push(ReadError::MissingResident { resident });
+            }
+        }
 
-        let bitmap = bitmap.ok_or(ReadError::MissingResident {
-            resident: "allocation bitmap",
-        })?;
-        let upcase = upcase.ok_or(ReadError::MissingResident {
-            resident: "up-case table",
-        })?;
+        self.layout.bitmap_bytes = 0;
+        if let Some(bitmap) = bitmap {
+            self.load_bitmap(&bitmap, out);
+        }
+        self.layout.upcase_bytes = 0;
+        if let Some(upcase) = upcase {
+            self.layout.upcase_cluster = upcase.first_cluster;
+            self.layout.upcase_bytes = upcase.data_length;
+            if let Some(table) = self.load_upcase(&upcase, out)? {
+                self.upcase = table;
+                self.upcase_read = true;
+            }
+        }
+        self.label = label.and_then(|entry| self.label_of(&entry, out));
+        Ok(())
+    }
 
+    /// Take where the allocation bitmap is from the entry describing it, holding what the entry
+    /// says to the volume's one table and cluster count.
+    fn load_bitmap(&mut self, bitmap: &AllocationBitmapEntry, out: &mut Deviations) {
         // The identifier says which of two bitmaps an entry is, and a volume has two only
         // where it has two allocation tables. This reader reads the one-table volume alone,
         // whose one bitmap is the first, so an entry naming itself the second contradicts the
@@ -2372,13 +2613,6 @@ impl<R: Read + Seek> Reader<R> {
         };
         self.layout.bitmap_cluster = bitmap.first_cluster;
         self.layout.bitmap_bytes = bitmap.data_length;
-
-        self.layout.upcase_cluster = upcase.first_cluster;
-        self.layout.upcase_bytes = upcase.data_length;
-        self.upcase = self.load_upcase(&upcase, out)?;
-
-        self.label = label.and_then(|entry| self.label_of(&entry, out));
-        Ok(())
     }
 
     /// The name a volume label entry carries, or `None` where it carries none.
@@ -2427,35 +2661,36 @@ impl<R: Read + Seek> Reader<R> {
         Some(label)
     }
 
-    /// The folding the volume's up-case table describes.
+    /// The folding the volume's up-case table describes, or `None` where the table cannot be
+    /// read.
     ///
     /// The checksum is verified and a mismatch reported, and the table is decoded either way.
     /// That is the honest answer to a table whose checksum fails under a lenient read: the
     /// bytes are still the volume's own statement about how its names compare, and folding
     /// through a table this crate happens to carry would answer a question about *this* volume
-    /// with a fact about another one. A table that cannot be read at all folds nothing, which
-    /// is the conformant extreme rather than an invention.
+    /// with a fact about another one. A table that cannot be read at all leaves the 128
+    /// mappings the format fixes for every volume, which is as much of this one's folding as is
+    /// known.
     fn load_upcase(
         &mut self,
         entry: &UpcaseTableEntry,
         out: &mut Deviations,
-    ) -> Result<UpcaseTable, ReadError> {
+    ) -> Result<Option<UpcaseTable>, ReadError> {
         if entry.data_length > MAX_UPCASE_BYTES {
             out.push(ReadError::UpcaseTooLong {
                 bytes: entry.data_length,
                 limit: MAX_UPCASE_BYTES,
             });
-            return Ok(UpcaseTable::new(&[]));
+            return Ok(None);
         }
         let bytes = match self.read_chain(entry.first_cluster, entry.data_length) {
             Ok(bytes) => bytes,
             // The source failing is not the volume's to answer for.
             Err(e) if e.anomaly().category == Category::Source => return Err(e),
-            // A table whose clusters cannot be followed is a deviation the open met, and the
-            // volume folds nothing.
+            // A table whose clusters cannot be followed is a deviation the open met.
             Err(e) => {
                 out.push(e);
-                return Ok(UpcaseTable::new(&[]));
+                return Ok(None);
             }
         };
         let computed = upcase_checksum(&bytes);
@@ -2479,7 +2714,7 @@ impl<R: Read + Seek> Reader<R> {
         if let Some((character, maps_to)) = table.mandatory_deviation() {
             out.push(ReadError::UpcaseMandatoryMapping { character, maps_to });
         }
-        Ok(table)
+        Ok(Some(table))
     }
 
     // -- byte-level access --------------------------------------------------------------
@@ -2487,7 +2722,8 @@ impl<R: Read + Seek> Reader<R> {
     /// `count` sectors from `first`, refusing a range the volume does not describe.
     ///
     /// The bound is the volume's own length, so a structure naming a sector past the
-    /// filesystem is answered rather than read out of whatever follows it in the source.
+    /// filesystem is answered rather than read out of whatever follows it in the source. A
+    /// sector the volume has and the source does not is [`ReadError::SourceEnds`].
     fn read_sectors(&mut self, first: u64, count: u64) -> Result<Vec<u8>, ReadError> {
         let out_of_range = || ReadError::BadBootSector {
             detail: format!("sector {first} is past the volume's {} sectors", {
@@ -2498,11 +2734,45 @@ impl<R: Read + Seek> Reader<R> {
             .checked_add(count)
             .filter(|end| *end <= self.layout.volume_length)
             .ok_or_else(out_of_range)?;
-        debug_assert!(end <= self.layout.volume_length);
+        if end > self.held_sectors {
+            return Err(self.source_ends(first.max(self.held_sectors)));
+        }
         let bytes_per_sector = u64::from(self.layout.bytes_per_sector);
         let offset = offset_of(self.base, first, bytes_per_sector).ok_or_else(out_of_range)?;
         let len = usize::try_from(count * bytes_per_sector).map_err(|_| out_of_range())?;
         Ok(read_exact_at(&mut self.src, offset, len)?)
+    }
+
+    /// The source ending before `sector`, named with the part of the volume it is in.
+    fn source_ends(&self, sector: u64) -> ReadError {
+        let region = if sector < u64::from(self.layout.fat_offset) {
+            BOOT_REGIONS
+        } else if sector < u64::from(self.layout.cluster_heap_offset) {
+            TABLE_REGION
+        } else {
+            HEAP_REGION
+        };
+        ReadError::SourceEnds { sector, region }
+    }
+
+    /// [`read_sectors`](Self::read_sectors), reading as many of them as the source holds: the
+    /// bytes of the sectors before its end, beside what the rest is refused with.
+    fn read_held(
+        &mut self,
+        first: u64,
+        count: u64,
+    ) -> Result<(Vec<u8>, Option<ReadError>), ReadError> {
+        match self.read_sectors(first, count) {
+            Ok(bytes) => Ok((bytes, None)),
+            Err(short @ ReadError::SourceEnds { sector, .. }) => {
+                let bytes = match sector - first {
+                    0 => Vec::new(),
+                    held => self.read_sectors(first, held)?,
+                };
+                Ok((bytes, Some(short)))
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Cluster `n`'s bytes.
@@ -2512,6 +2782,95 @@ impl<R: Read + Seek> Reader<R> {
             .cluster_start_sector(n)
             .ok_or(ReadError::ClusterOutOfRange { cluster: n })?;
         self.read_sectors(first, u64::from(self.layout.sectors_per_cluster()))
+    }
+
+    /// Where the allocation bitmap's clusters are, as [`BitmapChain`] holds them, as far as the
+    /// volume has clusters for it to describe.
+    ///
+    /// # Errors
+    ///
+    /// [`ReadError::Io`] where the source fails. A chain that ends early is held with its
+    /// fault, for whoever asks past it.
+    fn bitmap_chain(&mut self) -> Result<&BitmapChain, ReadError> {
+        if self.bitmap_chain.is_none() {
+            let bytes_per_cluster = u64::from(self.layout.bytes_per_cluster);
+            let start = self.bitmap.first_cluster;
+            let wanted = self.bitmap_bytes().div_ceil(bytes_per_cluster);
+            let mut chain = BitmapChain {
+                runs: Vec::new(),
+                held: 0,
+                fault: None,
+            };
+            let mut seen = ClusterSet::new(self.layout.cluster_count);
+            let mut current = start;
+            while chain.held < wanted {
+                if !seen.insert(current) {
+                    chain.fault = Some(ReadError::ChainTooLong {
+                        start,
+                        clusters: self.layout.cluster_count,
+                    });
+                    break;
+                }
+                let follows = chain.runs.last().is_some_and(|&(at, first)| {
+                    u64::from(first) + (chain.held - at) == u64::from(current)
+                });
+                if !follows {
+                    chain.runs.push((chain.held, current));
+                }
+                chain.held += 1;
+                if chain.held == wanted {
+                    break;
+                }
+                current = match self.next_cluster(current) {
+                    Ok(Some(next)) => next,
+                    Ok(None) => {
+                        chain.fault = Some(ReadError::StreamTooShort {
+                            start,
+                            declared: self.bitmap.bytes,
+                            held: chain.held * bytes_per_cluster,
+                        });
+                        break;
+                    }
+                    Err(e @ ReadError::Io { .. }) => return Err(e),
+                    Err(fault) => {
+                        chain.fault = Some(fault);
+                        break;
+                    }
+                };
+            }
+            self.bitmap_chain = Some(chain);
+        }
+        Ok(self.bitmap_chain.as_ref().expect("just resolved"))
+    }
+
+    /// The bytes of the bitmap that describe a cluster the volume has: its recorded length,
+    /// held to one bit per cluster.
+    fn bitmap_bytes(&self) -> u64 {
+        self.bitmap
+            .bytes
+            .min(u64::from(self.layout.cluster_count).div_ceil(8))
+    }
+
+    /// Whether the bitmap reaches the volume's last cluster. One that does not counts none of
+    /// those past it, and a count that leaves clusters out is no account of what is free.
+    fn bitmap_is_whole(&self) -> bool {
+        self.bitmap_bytes() == u64::from(self.layout.cluster_count).div_ceil(8)
+    }
+
+    /// The cluster at `index` of the allocation bitmap.
+    fn bitmap_cluster(&mut self, index: u64) -> Result<u32, ReadError> {
+        let chain = self.bitmap_chain()?;
+        if index >= chain.held {
+            return Err(chain.fault.clone().unwrap_or(ReadError::StreamTooShort {
+                start: self.bitmap.first_cluster,
+                declared: self.bitmap.bytes,
+                held: index,
+            }));
+        }
+        let run = chain.runs.partition_point(|&(at, _)| at <= index) - 1;
+        let (at, first) = chain.runs[run];
+        // Within the run, so within the clusters the chain was followed through.
+        Ok(first + (index - at) as u32)
     }
 
     /// The allocation table's entry for `cluster`.
@@ -2560,31 +2919,13 @@ impl<R: Read + Seek> Reader<R> {
         }
         let bit = u64::from(cluster - FIRST_CLUSTER);
         let at = bit / 8;
-        if at >= self.bitmap.bytes {
+        if at >= self.bitmap_bytes() {
             return Ok(None);
         }
         let bytes_per_cluster = u64::from(self.layout.bytes_per_cluster);
         let bytes_per_sector = u64::from(self.layout.bytes_per_sector);
         let index = at / bytes_per_cluster;
-        // The bitmap's own place in its chain, remembered. The chain cursor beside it is the
-        // one a *stream* walk uses, and a scan interleaves the two — claim a file's cluster,
-        // ask the bitmap about it, claim the next — so sharing one cursor would restart the
-        // bitmap's walk at every question and make a scan quadratic in the bitmap's length.
-        // One entry is enough, because both callers ask about a run of adjacent clusters.
-        let holding = match self.bitmap_at {
-            Some((cached, cluster)) if cached == index => cluster,
-            _ => {
-                let Some(holding) = self.chain_cluster(self.bitmap.first_cluster, index)? else {
-                    return Err(ReadError::StreamTooShort {
-                        start: self.bitmap.first_cluster,
-                        declared: self.bitmap.bytes,
-                        held: index * bytes_per_cluster,
-                    });
-                };
-                self.bitmap_at = Some((index, holding));
-                holding
-            }
-        };
+        let holding = self.bitmap_cluster(index)?;
         let within_cluster = at % bytes_per_cluster;
         let Some(cluster_sector) = self.layout.cluster_start_sector(holding) else {
             return Err(ReadError::ClusterOutOfRange { cluster: holding });
@@ -2721,8 +3062,9 @@ impl<R: Read + Seek> Reader<R> {
     ///
     /// Storage that cannot be followed further ends the directory after the clusters before
     /// the fault, every slot of which was handed to `visit`: the fault is the `Some` this
-    /// returns, for the caller to hold to its policy. `None` is a directory read to its end
-    /// or to where `visit` stopped it.
+    /// returns, for the caller to hold to its policy. So does storage the source ends before,
+    /// after the sectors it holds. `None` is a directory read to its end or to where `visit`
+    /// stopped it.
     ///
     /// # Errors
     ///
@@ -2777,7 +3119,9 @@ impl<R: Read + Seek> Reader<R> {
             let Some(first_sector) = self.layout.cluster_start_sector(cluster) else {
                 return Ok(Some(ReadError::ClusterOutOfRange { cluster }));
             };
-            let bytes = self.read_cluster(cluster).map_err(E::from)?;
+            let (bytes, short) = self
+                .read_held(first_sector, u64::from(self.layout.sectors_per_cluster()))
+                .map_err(E::from)?;
             for (i, chunk) in bytes.as_chunks::<DIR_ENTRY_SIZE>().0.iter().enumerate() {
                 let slot = Slot {
                     bytes: *chunk,
@@ -2789,6 +3133,9 @@ impl<R: Read + Seek> Reader<R> {
                 if visit(self, slot)?.is_break() {
                     return Ok(None);
                 }
+            }
+            if short.is_some() {
+                return Ok(short);
             }
 
             // Only where there is another cluster to reach. Asking for the one past the last
@@ -2807,12 +3154,13 @@ impl<R: Read + Seek> Reader<R> {
             current = match following {
                 Ok(following) => following,
                 // Where the storage's next cluster would be, the table or the heap's end has
-                // none to give: the storage's own fault, and the end of what the directory
-                // holds.
+                // none to give, or the source ends before the table says: the storage's own
+                // fault, and the end of what the directory holds.
                 Err(
                     fault @ (ReadError::BadChainEntry { .. }
                     | ReadError::BadClusterInChain { .. }
-                    | ReadError::ClusterOutOfRange { .. }),
+                    | ReadError::ClusterOutOfRange { .. }
+                    | ReadError::SourceEnds { .. }),
                 ) => return Ok(Some(fault)),
                 // The table could not be read, which is the source's failure.
                 Err(e) => return Err(E::from(e)),
@@ -2848,8 +3196,7 @@ impl<R: Read + Seek> Reader<R> {
     /// [`ReadError::WalkTooLarge`] when it holds more entries than that bound, and — under
     /// [`ReadPolicy::Strict`] — whichever deviation its entries carry.
     pub fn read_dir(&mut self, node: &Node) -> Result<Vec<Entry>, ReadError> {
-        let policy = self.policy;
-        self.parse_dir(node, &mut OnDeviation::Policy(policy), None)
+        self.holding(|reader, deviations| reader.parse_dir(node, deviations, None))
     }
 
     /// A directory's entries gathered into a list, held to [`Limits::max_walk_entries`] and
@@ -2872,6 +3219,8 @@ impl<R: Read + Seek> Reader<R> {
         // while it runs.
         let mut names: std::collections::HashMap<Vec<u16>, u32> = std::collections::HashMap::new();
         let mut repeats = Vec::new();
+        // The entry set each of `out` is, for naming one after the directory is read.
+        let mut indexes = Vec::new();
         self.parse_entries(node, deviations, read, |reader, entry, index| {
             if out.len() >= cap {
                 return Err(ReadError::WalkTooLarge { limit: cap });
@@ -2894,11 +3243,20 @@ impl<R: Read + Seek> Reader<R> {
                     slot.insert(index);
                 }
             }
+            indexes.push(index);
             out.push(entry);
             Ok(ControlFlow::Continue(()))
         })?;
         for (index, repeat) in repeats {
             deviations.record(Location::at_entry(index), repeat)?;
+        }
+        let texts = out.iter().map(|entry| (&entry.name[..], entry.ill_formed));
+        for (again, first) in read_alike(texts) {
+            let (index, first) = (indexes[again], indexes[first]);
+            deviations.record(
+                Location::default(),
+                ReadError::NamesReadAlike { index, first },
+            )?;
         }
         Ok(out)
     }
@@ -3265,12 +3623,27 @@ impl<R: Read + Seek> Reader<R> {
                 },
             )?;
         }
+        if let Some(&unit) = units.get(want)
+            && unit != 0
+        {
+            deviations.record(
+                at,
+                ReadError::NameRunsOn {
+                    index,
+                    length: stream.name_length,
+                    unit,
+                },
+            )?;
+        }
         units.truncate(want);
 
         // The hash is over the folded name, which is the form a lookup compares — so a hash
-        // that disagrees is a file no driver trusting the field will find.
+        // that disagrees is a file no driver trusting the field will find. Where the volume's
+        // table could not be read, only a name folding by the mappings the format fixes has a
+        // hash to compare.
+        let known = self.upcase_read || units.iter().all(|&unit| unit < MANDATORY_UPCASE_UNITS);
         let computed = name_hash(&self.upcase.fold(&units));
-        if computed != stream.name_hash {
+        if known && computed != stream.name_hash {
             deviations.record(
                 at,
                 ReadError::NameHashMismatch {
@@ -3316,10 +3689,11 @@ impl<R: Read + Seek> Reader<R> {
     /// The node a file entry and its stream extension describe, with every field the format
     /// bounds held to its bound and what is incoherent about the pair reported.
     ///
-    /// Each length a deviation is reported for is also *clamped* to what the volume could
-    /// hold. That is what makes the bounds bounds rather than remarks: a lenient read passes
-    /// over every deviation here, and a length nothing narrowed would still drive the read
-    /// that follows it.
+    /// A length past a bound the format puts on it is also *clamped* to the bound. That is what
+    /// makes the bounds bounds rather than remarks: a lenient read passes over every deviation
+    /// here, and a length nothing narrowed would still drive the read that follows it. A length
+    /// within them stands, whether or not the stream has the storage for it: what the storage
+    /// lacks reads as zeros under a lenient policy.
     fn node_of(
         &mut self,
         file: &FileEntry,
@@ -3384,6 +3758,9 @@ impl<R: Read + Seek> Reader<R> {
                 Storage::Chain(stream.first_cluster)
             }
         };
+        if let Some(cluster) = self.unplaced(storage) {
+            deviations.record(at, ReadError::FirstClusterOutOfRange { index, cluster })?;
+        }
         // The flags are judged whatever the stream holds, once what it addresses has been. The
         // writer's `stream_flags` rule, read from the other side: `AllocationPossible` is
         // required on every stream extension, empty or not, and `NoFatChain` describes an
@@ -3401,24 +3778,41 @@ impl<R: Read + Seek> Reader<R> {
         // The two lengths are one number on a volume this crate wrote and routinely differ on
         // a file a driver wrote. Which way a file's differ is what decides whether the pair is
         // a state or a contradiction. A directory's are one number by the format's own rule,
-        // so either direction is a deviation, and the directory is read to its length.
-        let mut valid = stream.valid_data_length;
-        if is_dir && valid != declared {
+        // so a written length short of it is a deviation there, and the directory is read to
+        // its length. The two are compared as the entry records them, since the bounds above
+        // narrow one of the pair alone.
+        let (valid, length) = (stream.valid_data_length, stream.data_length);
+        if valid > length {
+            deviations.record(
+                at,
+                ReadError::ValidLengthPastEnd {
+                    valid,
+                    declared: length,
+                },
+            )?;
+        } else if valid < length && is_dir {
             deviations.record(
                 at,
                 ReadError::DirectoryValidLength {
                     index,
                     valid,
-                    declared,
+                    declared: length,
                 },
             )?;
-            valid = declared;
-        } else if valid > declared {
-            deviations.record(at, ReadError::ValidLengthPastEnd { valid, declared })?;
-            valid = declared;
-        } else if valid < declared {
-            deviations.record(at, ReadError::ValidLengthTrails { valid, declared })?;
+        } else if valid < length {
+            deviations.record(
+                at,
+                ReadError::ValidLengthTrails {
+                    valid,
+                    declared: length,
+                },
+            )?;
         }
+        let valid = if is_dir {
+            declared
+        } else {
+            valid.min(declared)
+        };
 
         Ok(Node {
             storage,
@@ -3427,6 +3821,13 @@ impl<R: Read + Seek> Reader<R> {
             valid_data_length: valid,
             times: Some(times_of(file)),
         })
+    }
+
+    /// The first cluster of `storage`, where the volume has no such cluster.
+    fn unplaced(&self, storage: Storage) -> Option<u32> {
+        storage
+            .first_cluster()
+            .filter(|&cluster| self.layout.cluster_start_sector(cluster).is_none())
     }
 
     /// `declared` held to every bound the format puts on a stream's length, with each one it
@@ -3579,9 +3980,15 @@ impl<R: Read + Seek> Reader<R> {
     /// that back would leak it. Every driver answers the same way, and the discrepancy that
     /// creates the region is reported when the entry is read.
     ///
+    /// A file whose allocation does not hold the length its entry records is refused under
+    /// [`ReadPolicy::Strict`]. Under [`ReadPolicy::Lenient`] the bytes the volume does hold
+    /// come back in their places and the rest as zeros, to the length the entry records, and
+    /// the fault is one of the [`passed_deviations`](crate::FsTree::passed_deviations).
+    ///
     /// # Errors
     ///
-    /// [`ReadError`] variants where the stream cannot be followed.
+    /// [`ReadError`] variants where the stream cannot be followed or the source ends before a
+    /// sector of it, under a strict policy, and [`ReadError::Io`] where the source fails.
     pub fn read_into(
         &mut self,
         node: &Node,
@@ -3612,32 +4019,62 @@ impl<R: Read + Seek> Reader<R> {
                 .min(usize::try_from(node.valid_data_length - at).unwrap_or(usize::MAX));
             let index = at / bytes_per_cluster;
             let within = (at % bytes_per_cluster) as usize;
-            let Some(cluster) = self.stream_cluster(node.storage, index)? else {
+            let start = node.storage.first_cluster().unwrap_or(0);
+            let (cluster, fault) = match self.stream_cluster(node.storage, index) {
+                Ok(Some(cluster)) => (self.layout.cluster_start_sector(cluster), None),
                 // The allocation ran out with bytes still to come, which is the length and the
                 // allocation disagreeing.
-                return Err(ReadError::StreamTooShort {
-                    start: node.storage.first_cluster().unwrap_or(0),
-                    declared: size,
-                    held: index * bytes_per_cluster,
-                });
+                Ok(None) => (
+                    None,
+                    Some(ReadError::StreamTooShort {
+                        start,
+                        declared: size,
+                        held: index * bytes_per_cluster,
+                    }),
+                ),
+                Err(e @ ReadError::Io { .. }) => return Err(e),
+                Err(fault) => (None, Some(fault)),
+            };
+            let Some(first) = cluster else {
+                // Nothing past the allocation's end or a fault in it is reachable, so the rest
+                // of the file is what the volume does not hold.
+                self.pass_contents(
+                    (start, size),
+                    fault.unwrap_or(ReadError::ClusterOutOfRange { cluster: start }),
+                )?;
+                buf[done..want].fill(0);
+                return Ok(want);
             };
             // The sectors of the cluster this read covers, and no others: a cluster may be
             // thirty-two mebibytes, and a caller reading one through a smaller buffer would
             // otherwise read all of it once per call.
             let bytes_per_sector = u64::from(self.layout.bytes_per_sector);
             let take = take.min(usize::try_from(bytes_per_cluster).unwrap_or(usize::MAX) - within);
-            let first = self
-                .layout
-                .cluster_start_sector(cluster)
-                .ok_or(ReadError::ClusterOutOfRange { cluster })?
-                + within as u64 / bytes_per_sector;
             let skip = (within as u64 % bytes_per_sector) as usize;
             let sectors = ((skip + take) as u64).div_ceil(bytes_per_sector);
-            let bytes = self.read_sectors(first, sectors)?;
-            buf[done..done + take].copy_from_slice(&bytes[skip..skip + take]);
+            let (bytes, short) =
+                self.read_held(first + within as u64 / bytes_per_sector, sectors)?;
+            if let Some(short) = short {
+                self.pass_contents((start, size), short)?;
+            }
+            let held = bytes.len().saturating_sub(skip).min(take);
+            let out = &mut buf[done..done + take];
+            out[..held].copy_from_slice(&bytes[skip..skip + held]);
+            out[held..].fill(0);
             done += take;
         }
         Ok(done)
+    }
+
+    /// [`pass`](Self::pass), for a fault in the contents of `file`, its first cluster and its
+    /// length, recorded once for the file.
+    fn pass_contents(&mut self, file: (u32, u64), fault: ReadError) -> Result<(), ReadError> {
+        if !self.policy.is_fatal(fault.anomaly().severity) && self.faulted_file == Some(file) {
+            return Ok(());
+        }
+        self.pass(fault)?;
+        self.faulted_file = Some(file);
+        Ok(())
     }
 
     /// A file's length as a whole-file read sees it: the length its entry records, held to
@@ -3668,39 +4105,24 @@ impl<R: Read + Seek> Reader<R> {
     ///
     /// # Errors
     ///
-    /// [`ReadError::FileTooLarge`] where the length exceeds [`Limits::max_file_bytes`],
-    /// [`ReadError`] variants where the stream cannot be followed,
-    /// [`ReadError::StreamTooShort`] where it ends before the length the entry records, and
-    /// whatever `out` returns.
-    pub fn read_data_to(&mut self, node: &Node, mut out: impl Write) -> Result<u64, ReadError> {
+    /// [`ReadError::FileTooLarge`] where the length exceeds [`Limits::max_file_bytes`], the
+    /// errors of [`read_into`](Self::read_into), and whatever `out` returns.
+    pub fn read_data_to(&mut self, node: &Node, out: impl Write) -> Result<u64, ReadError> {
         if node.is_dir() {
             return Ok(0);
         }
         let size = self.whole_file_len(node)?;
-        let mut buf = vec![0u8; self.layout.bytes_per_cluster as usize];
-        let mut done = 0u64;
-        while done < size {
-            let want = buf
-                .len()
-                .min(usize::try_from(size - done).unwrap_or(usize::MAX));
-            let got = self.read_into(node, done, &mut buf[..want])?;
-            if got == 0 {
-                return Err(ReadError::StreamTooShort {
-                    start: node.storage.first_cluster().unwrap_or(0),
-                    declared: size,
-                    held: done,
-                });
-            }
-            out.write_all(&buf[..got])?;
-            done += got as u64;
-        }
-        Ok(done)
+        let window = self.layout.bytes_per_cluster as usize;
+        crate::io::stream(size, window, out, |at, buf| self.read_into(node, at, buf))
     }
 
     /// A file's whole contents.
     ///
     /// The buffer grows as bytes arrive rather than being sized from the length field up front,
-    /// so a crafted length costs nothing beyond the bytes the volume actually holds.
+    /// so under [`ReadPolicy::Strict`] a length the allocation does not hold costs nothing
+    /// beyond the bytes it does. A written length short of the length, and any fault a
+    /// [`ReadPolicy::Lenient`] read goes past, read as zeros to the length the entry records,
+    /// which [`Limits::max_file_bytes`] bounds.
     ///
     /// # Errors
     ///
@@ -3758,16 +4180,16 @@ impl<R: Read + Seek> Reader<R> {
     /// The entries of `node`, read as one of the walk's directories: each cluster it reads
     /// joins the walk's own, which is the reader's between reads and lent for this one.
     fn walk_dir(&mut self, node: &Node) -> Result<Vec<Entry>, ReadError> {
-        let mut deviations = OnDeviation::Policy(self.policy);
         let mut read = self.walk_dirs.take();
-        let entries = self.parse_dir(node, &mut deviations, read.as_mut());
+        let entries =
+            self.holding(|reader, deviations| reader.parse_dir(node, deviations, read.as_mut()));
         self.walk_dirs = read;
         let entries = entries?;
         let lengths = entries.iter().map(|entry| entry.node.data_length);
         let (clusters, past) = self.streams_past_heap(self.walk_clusters, lengths);
         self.walk_clusters = clusters;
         if let Some(past) = past {
-            deviations.record(Location::default(), past)?;
+            self.pass(past)?;
         }
         Ok(entries)
     }
@@ -3857,8 +4279,12 @@ impl<R: Read + Seek> Reader<R> {
             let found = match self.read_sectors(sector, 1) {
                 Ok(buf) if within + 4 <= buf.len() => get_u32(&buf, within),
                 Ok(_) => continue,
+                // The root's chain is followed through the same table, so a source ending
+                // before it was reported at open.
                 Err(e) => {
-                    findings.push(e.anomaly());
+                    if self.root_chain_fault.as_deref() != Some(&e) {
+                        findings.push(e.anomaly());
+                    }
                     return;
                 }
             };
@@ -3887,13 +4313,31 @@ impl<R: Read + Seek> Reader<R> {
         // The three the format itself allocates. They are not in the tree and they are in the
         // bitmap, so a comparison that did not claim them would call every one of their
         // clusters lost.
+        //
+        // The open followed the up-case table's chain and the root's, and reported a fault it
+        // met in either, so a claim that meets it again has nothing to add.
         let residents = [
-            (self.bitmap.first_cluster, self.bitmap.bytes),
-            (self.layout.upcase_cluster, self.layout.upcase_bytes),
-            (self.layout.first_cluster_of_root, self.root_bytes),
+            (self.bitmap.first_cluster, self.bitmap.bytes, false),
+            (
+                self.layout.upcase_cluster,
+                self.layout.upcase_bytes,
+                !self.upcase_read,
+            ),
+            (
+                self.layout.first_cluster_of_root,
+                self.root_bytes,
+                self.root_chain_fault.is_some(),
+            ),
         ];
-        for (first, bytes) in residents {
-            self.claim_stream(Storage::Chain(first), bytes, &[], &mut reached, findings);
+        for (first, bytes, told) in residents {
+            self.claim_stream(
+                Storage::Chain(first),
+                bytes,
+                &[],
+                told,
+                &mut reached,
+                findings,
+            );
         }
 
         let mut visited = ClusterSet::new(self.layout.cluster_count);
@@ -3912,22 +4356,29 @@ impl<R: Read + Seek> Reader<R> {
             if findings.is_full() {
                 return None;
             }
+            // A stream beginning at a cluster the heap lacks was reported where its entry was
+            // read.
+            let told = self.unplaced(node.storage).is_some();
             if node.is_dir() {
-                // The root's clusters were claimed above with the other residents; every other
-                // directory's are its own.
-                if !label.is_empty() {
+                // The root's clusters were claimed above with the other residents, and what ends
+                // it was reported as the open met it; every other directory's are its own.
+                let claim = if label.is_empty() {
+                    Claim::Ended(self.root_read_fault.as_deref().cloned())
+                } else {
                     self.claim_stream(
                         node.storage,
                         node.data_length,
                         &label,
+                        told,
                         &mut reached,
                         findings,
-                    );
-                }
+                    )
+                };
                 let mut allocations = Vec::new();
                 let mut deviations = OnDeviation::Collect {
                     findings,
                     allocations: &mut allocations,
+                    claim,
                 };
                 let parsed = self.parse_dir(&node, &mut deviations, Some(&mut read));
                 // What the directory's benign entries allocate is the directory's to account
@@ -3941,6 +4392,7 @@ impl<R: Read + Seek> Reader<R> {
                         allocation.storage,
                         allocation.bytes,
                         &owner,
+                        false,
                         &mut reached,
                         findings,
                     );
@@ -3994,6 +4446,7 @@ impl<R: Read + Seek> Reader<R> {
                     node.storage,
                     node.data_length,
                     &label,
+                    told,
                     &mut reached,
                     findings,
                 );
@@ -4008,16 +4461,21 @@ impl<R: Read + Seek> Reader<R> {
     /// A chained stream's table is held to its length besides. A chain running on past the
     /// length is reported, and the clusters past it are claimed as well, so one another stream
     /// also claims is named as cross-linked and none of them reads as lost.
+    ///
+    /// `told` is that a fault in the storage itself is one already reported, so the clusters are
+    /// claimed as far as it and it is not reported again. What comes back is what the claim came
+    /// to.
     fn claim_stream(
         &mut self,
         storage: Storage,
         bytes: u64,
         path: &[u8],
+        told: bool,
         reached: &mut ClusterSet,
         findings: &mut Findings<Anomaly>,
-    ) {
+    ) -> Claim {
         let Some(start) = storage.first_cluster() else {
-            return;
+            return Claim::Whole;
         };
         let bytes_per_cluster = u64::from(self.layout.bytes_per_cluster);
         let clusters = bytes.div_ceil(bytes_per_cluster.max(1));
@@ -4035,33 +4493,33 @@ impl<R: Read + Seek> Reader<R> {
                 _ => self.stream_cluster(storage, index),
             };
             let cluster = match cluster {
-                Ok(Some(cluster)) => cluster,
-                Ok(None) => {
-                    findings.push(
-                        ReadError::StreamTooShort {
-                            start,
-                            declared: bytes,
-                            held: index * bytes_per_cluster,
-                        }
-                        .anomaly(),
-                    );
-                    return;
-                }
+                Ok(Some(cluster)) => Ok(cluster),
+                Ok(None) => Err(ReadError::StreamTooShort {
+                    start,
+                    declared: bytes,
+                    held: index * bytes_per_cluster,
+                }),
+                Err(e) => Err(e),
+            };
+            let cluster = match cluster {
+                Ok(cluster) => cluster,
                 Err(e) => {
-                    findings.push(named(e.anomaly(), path));
-                    return;
+                    if !told {
+                        findings.push(named(e.anomaly(), path));
+                    }
+                    return Claim::Ended(Some(e));
                 }
             };
             if !self.claim_cluster(cluster, start, path, &mut own, reached, findings) {
-                return;
+                return Claim::Ended(None);
             }
             last = Some(cluster);
         }
 
         // Where the length ends, the table ends the chain. A `NoFatChain` stream has no chain
         // in the table to end, and its run is exactly its length.
-        let (Storage::Chain(_), Some(mut cluster)) = (storage, last) else {
-            return;
+        let (Storage::Chain(_), Some(mut cluster), false) = (storage, last, told) else {
+            return Claim::Whole;
         };
         let mut held = clusters;
         loop {
@@ -4095,11 +4553,12 @@ impl<R: Read + Seek> Reader<R> {
                 path,
             ));
         }
+        Claim::Whole
     }
 
     /// Claim one cluster of the stream beginning at `start`, answering whether to go on: a
-    /// cluster already claimed, a bitmap that cannot be read, and a report that is full each
-    /// stop the stream's claim.
+    /// cluster already claimed, a source that fails under the bitmap, and a report that is full
+    /// each stop the stream's claim.
     fn claim_cluster(
         &mut self,
         cluster: u32,
@@ -4131,31 +4590,70 @@ impl<R: Read + Seek> Reader<R> {
         match self.is_allocated(cluster) {
             Ok(Some(true) | None) => {}
             Ok(Some(false)) => findings.push(ReadError::ClusterNotAllocated { cluster }.anomaly()),
-            Err(e) => {
+            Err(e @ ReadError::Io { .. }) => {
                 findings.push(e.anomaly());
                 return false;
             }
+            // The bitmap ends before this cluster's bit, at a fault in its chain or at the
+            // source's end. The chain's is reported where the bitmap was claimed and the
+            // source's where the whole bitmap is read, each once, so here it is a bitmap that
+            // says nothing of the cluster.
+            Err(_) => {}
         }
         !findings.is_full()
     }
 
     /// Count what the allocation bitmap says of every cluster: in use, and in use with no chain
     /// in `reached` holding it. Without `reached`, nothing is counted lost.
+    ///
+    /// The bitmap is read a run of clusters at a time and a word of it at a time, so a volume
+    /// costs its bitmap's length and the clusters in use rather than a question per cluster.
     fn census(&mut self, reached: Option<&ClusterSet>) -> Result<Census, ReadError> {
+        /// The most of the bitmap held at once.
+        const WINDOW: u64 = 1 << 20;
         let mut census = Census {
             in_use: 0,
             lost: 0,
             first_lost: None,
         };
-        for n in 0..self.layout.cluster_count {
-            let cluster = FIRST_CLUSTER + n;
-            if self.is_allocated(cluster)? == Some(true) {
-                census.in_use += 1;
-                if reached.is_some_and(|reached| !reached.contains(cluster)) {
-                    census.lost += 1;
-                    census.first_lost.get_or_insert(cluster);
+        let bytes_per_cluster = u64::from(self.layout.bytes_per_cluster);
+        let bytes_per_sector = u64::from(self.layout.bytes_per_sector);
+        let total = self.bitmap_bytes();
+        // A window is whole clusters, or a part of one that ends at the cluster's end, so each
+        // is sectors that lie together.
+        let window = WINDOW.max(bytes_per_sector).min(bytes_per_cluster);
+        let mut at = 0u64;
+        while at < total {
+            let holding = self.bitmap_cluster(at / bytes_per_cluster)?;
+            let Some(first) = self.layout.cluster_start_sector(holding) else {
+                return Err(ReadError::ClusterOutOfRange { cluster: holding });
+            };
+            let bytes = self.read_sectors(
+                first + at % bytes_per_cluster / bytes_per_sector,
+                window / bytes_per_sector,
+            )?;
+            let held = usize::try_from(total - at).unwrap_or(usize::MAX);
+            let held = &bytes[..bytes.len().min(held)];
+            for (n, word) in held.chunks(8).enumerate() {
+                let mut padded = [0u8; 8];
+                padded[..word.len()].copy_from_slice(word);
+                let mut bits = u64::from_le_bytes(padded);
+                while bits != 0 {
+                    let index = (at + n as u64 * 8) * 8 + u64::from(bits.trailing_zeros());
+                    bits &= bits - 1;
+                    // The last byte may hold bits for clusters the volume does not have.
+                    if index >= u64::from(self.layout.cluster_count) {
+                        break;
+                    }
+                    let cluster = FIRST_CLUSTER + index as u32;
+                    census.in_use += 1;
+                    if reached.is_some_and(|reached| !reached.contains(cluster)) {
+                        census.lost += 1;
+                        census.first_lost.get_or_insert(cluster);
+                    }
                 }
             }
+            at += held.len() as u64;
         }
         Ok(census)
     }
@@ -4170,7 +4668,15 @@ impl<R: Read + Seek> Reader<R> {
         } = match self.census(Some(reached)) {
             Ok(census) => census,
             Err(e) => {
-                findings.push(e.anomaly());
+                // A fault in the bitmap's own chain was reported where its clusters were
+                // claimed.
+                let told = self
+                    .bitmap_chain
+                    .as_ref()
+                    .is_some_and(|chain| chain.fault.as_ref() == Some(&e));
+                if !told {
+                    findings.push(e.anomaly());
+                }
                 return;
             }
         };
@@ -4183,7 +4689,8 @@ impl<R: Read + Seek> Reader<R> {
         // different things to be told: the field is a percentage or `0xFF` for "not known",
         // and it sits outside the boot region's checksum precisely so a driver can keep it
         // current — so a stale value is a number nobody was obliged to update, and a value
-        // between 100 and 255 is a byte that was never a percentage.
+        // between 100 and 255 is a byte that was never a percentage. A bitmap that leaves
+        // clusters out says nothing of the second.
         let stated = self.boot.percent_in_use;
         let actual = percent_in_use(
             u32::try_from(in_use).unwrap_or(u32::MAX),
@@ -4191,7 +4698,7 @@ impl<R: Read + Seek> Reader<R> {
         );
         if stated > PERCENT_IN_USE_MAX && stated != PERCENT_IN_USE_UNKNOWN {
             findings.push(ReadError::PercentInUseOutOfRange { stated }.anomaly());
-        } else if stated != actual && stated != PERCENT_IN_USE_UNKNOWN {
+        } else if self.bitmap_is_whole() && stated != actual && stated != PERCENT_IN_USE_UNKNOWN {
             findings.push(
                 ReadError::PercentInUseStale {
                     stated,
@@ -4243,14 +4750,10 @@ impl<R: Read + Seek> crate::resolve::Resolve for Reader<R> {
         // can fail a lookup that found its name. A folded match reads on to the end, in case
         // an exact one follows.
         let folded = self.fold_name(name);
-        let policy = self.policy;
         let mut exact = None;
         let mut fallback = None;
-        self.parse_entries(
-            dir,
-            &mut OnDeviation::Policy(policy),
-            None,
-            |reader, e, _| {
+        self.holding(|reader, deviations| {
+            reader.parse_entries(dir, deviations, None, |reader, e, _| {
                 if e.name == name {
                     exact = Some(e.node);
                     return Ok(ControlFlow::Break(()));
@@ -4259,8 +4762,8 @@ impl<R: Read + Seek> crate::resolve::Resolve for Reader<R> {
                     fallback = Some(e.node);
                 }
                 Ok(ControlFlow::Continue(()))
-            },
-        )?;
+            })
+        })?;
         Ok(exact.or(fallback))
     }
 
@@ -4321,16 +4824,13 @@ impl<R: Read + Seek> crate::walk::Walk for Reader<R> {
         let Some(cluster) = entry.node.storage.first_cluster() else {
             return Ok(());
         };
-        let err = ReadError::RepeatedDirectory { cluster };
-        if self.policy.is_fatal(err.anomaly().severity) {
-            return Err(err);
-        }
-        Ok(())
+        self.pass(ReadError::RepeatedDirectory { cluster })
     }
 
     /// The listing has judged it already: a name listed twice is two names equal once their
-    /// case is folded, which [`parse_dir`](Reader::parse_dir) holds every pair of a directory
-    /// to under the reader's policy, so one reaching the walk is one a lenient read passed.
+    /// case is folded, or two that read as one text, and [`parse_dir`](Reader::parse_dir) holds
+    /// every pair of a directory to both under the reader's policy, so one reaching the walk is
+    /// one a lenient read passed.
     fn repeated_name(&mut self, _: &crate::walk::Unjoined<Node>) -> Result<(), ReadError> {
         Ok(())
     }
@@ -4349,6 +4849,10 @@ impl<R: Read + Seek> FsTree for Reader<R> {
 
     fn max_file_bytes(&self) -> u64 {
         self.limits.max_file_bytes
+    }
+
+    fn passed_deviations(&self) -> &PassedDeviations {
+        &self.passed
     }
 
     fn walk_tree<E, F>(&mut self, mut visit: F) -> Result<(), E>
@@ -4436,6 +4940,13 @@ impl<R: Read + Seek> FsTree for Reader<R> {
     /// free. The boot sector's percentage in use is a hint a driver keeps outside the boot
     /// checksum and need not keep current, so it is not read.
     fn usage(&mut self) -> Result<Usage, TreeError> {
+        if !self.bitmap_is_whole() {
+            return Err(ReadError::BitmapWrongSize {
+                bytes: self.bitmap.bytes,
+                clusters: self.layout.cluster_count,
+            }
+            .into());
+        }
         let census = self.census(None)?;
         let total = u64::from(self.layout.cluster_count);
         Ok(Usage::new(
@@ -4586,8 +5097,8 @@ fn decode_utf16(units: &[u16]) -> (Vec<u8>, bool) {
 mod tests {
     use super::*;
     use crate::exfat::ondisk::{
-        BOOT_CHECKSUM_SKIPS, RECOMMENDED_UPCASE_TABLE, SECONDARY_NO_FAT_CHAIN, UTC_OFFSET,
-        UTC_OFFSET_VALID, write_checksum_sector, write_upcase_table,
+        BOOT_CHECKSUM_SKIPS, END_OF_CHAIN, RECOMMENDED_UPCASE_TABLE, SECONDARY_NO_FAT_CHAIN,
+        UTC_OFFSET, UTC_OFFSET_VALID, write_checksum_sector, write_upcase_table,
     };
     use crate::exfat::{FormatOptions, VolumeLabel, format};
     use crate::fidelity::Property;
@@ -4658,11 +5169,28 @@ mod tests {
     /// A helper rather than `expect_err`, since a [`Reader`] holds a source and is not a
     /// value to render — so the `Err` side is unwrapped by matching rather than by requiring
     /// the `Ok` side to be printable.
+    ///
+    /// What a strict open stops at, a lenient one that opens the same bytes says it went past.
     fn open_err(bytes: &[u8], policy: ReadPolicy) -> ReadError {
-        match Reader::open_with(Cursor::new(bytes), &OpenOptions::new().policy(policy)) {
+        let open =
+            |policy| Reader::open_with(Cursor::new(bytes), &OpenOptions::new().policy(policy));
+        let err = match open(policy) {
             Err(e) => e,
             Ok(_) => panic!("the image was expected to be refused and was not"),
+        };
+        if let Ok(r) = open(ReadPolicy::Lenient) {
+            assert_passed(&r, &err);
         }
+        err
+    }
+
+    /// Assert that `r`, a lenient reader, says it went past `err`.
+    fn assert_passed(r: &Reader<Cursor<&[u8]>>, err: &ReadError) {
+        let passed = r.passed_deviations().findings();
+        assert!(
+            passed.iter().any(|f| f.detail == err.to_string()),
+            "{err}: {passed:#?}"
+        );
     }
 
     /// The root directory's entries, read strictly.
@@ -4672,12 +5200,19 @@ mod tests {
         r.read_dir(&root)
     }
 
-    /// The root directory's entries, read leniently, so a deviation is collected rather than
-    /// fatal.
+    /// The root directory's entries, read leniently, so a deviation is gone past rather than
+    /// fatal, and is one the reader says it went past.
     fn root_entries_lenient(bytes: &[u8]) -> Vec<Entry> {
         let mut r = lenient(bytes);
         let root = r.root();
-        r.read_dir(&root).expect("a lenient read carries on")
+        let entries = r.read_dir(&root).expect("a lenient read carries on");
+        if let Ok(mut strict) = Reader::open(Cursor::new(bytes)) {
+            match strict.read_dir(&root) {
+                Ok(_) => assert!(r.passed_deviations().is_empty()),
+                Err(err) => assert_passed(&r, &err),
+            }
+        }
+        entries
     }
 
     /// Every path a walk reaches, in the order it yields them.
@@ -5109,11 +5644,13 @@ mod tests {
     }
 
     #[test]
-    fn an_up_case_table_that_cannot_be_followed_folds_nothing_under_a_lenient_read() {
+    fn an_up_case_table_that_cannot_be_followed_leaves_the_mappings_the_format_fixes() {
         // The table spans clusters here, is made a chain by the entry that names it, and has
         // its first link made a value no chain holds. A strict open names the link. A lenient
-        // one opens the volume and compares names as they are written.
-        let mut bytes = image();
+        // one opens the volume and folds the characters every volume folds alike, and a scan
+        // says the link once and judges no name by a folding it does not have.
+        let mut bytes =
+            image_of(tree().file("/caf\u{e9}.txt".to_string().into_bytes(), b"", meta(0o644)));
         let entry = root_resident(&bytes, EntryType::UPCASE_TABLE);
         let first = u32::from_le_bytes(bytes[entry + 20..entry + 24].try_into().unwrap());
         let length = u64::from_le_bytes(bytes[entry + 24..entry + 32].try_into().unwrap());
@@ -5130,20 +5667,30 @@ mod tests {
         );
         let mut r = lenient(&bytes);
         assert!(r.lookup(b"/DCIM/READY.TXT").is_ok());
+        assert!(r.lookup(b"/dcim/ready.txt").is_ok());
         assert!(
             matches!(
-                r.lookup(b"/dcim/ready.txt"),
+                r.lookup("/CAF\u{c9}.TXT".as_bytes()),
                 Err(ReadError::NotFound { .. })
             ),
-            "a volume folding nothing compares names as written"
+            "a folding the format does not fix is the table's, which is not read"
         );
+        let report = r.scan();
+        let said: Vec<_> = report
+            .anomalies()
+            .iter()
+            .filter(|a| a.severity >= Severity::Integrity)
+            .map(|a| a.detail.clone())
+            .collect();
+        assert_eq!(said, [err.to_string()], "{}", report.to_report().to_table());
     }
 
     #[test]
     fn two_names_read_with_a_replacement_character_are_not_called_one_name() {
         // Two names made different lone surrogates, which read as one text. Each is named
         // for what it is, and the pair is not reported as two entries one name reaches: what
-        // they share is the character standing in for units the text does not hold.
+        // they share is the character standing in for units the text does not hold. A path holds
+        // the text, so a walk has room for one of the two, and says it left the other out.
         let mut bytes = image_of(
             TreeBuilder::new()
                 .file(b"/A.TXT".to_vec(), b"a", meta(0o644))
@@ -5173,7 +5720,16 @@ mod tests {
             .iter()
             .filter(|a| a.detail.contains("is not well-formed UTF-16"))
             .count();
-        assert_eq!(ill_formed, 2, "{}", report.to_report().to_table());
+        assert_eq!(ill_formed, 3, "{}", report.to_report().to_table());
+        assert!(report.to_report().to_table().contains("read as one text"));
+        let mut r = lenient(&bytes);
+        assert_eq!(r.walk().expect("a lenient walk").len(), 1);
+        assert!(
+            r.passed_deviations()
+                .findings()
+                .iter()
+                .any(|f| f.detail.contains("read as one text"))
+        );
         assert!(
             !report
                 .anomalies()
@@ -5964,9 +6520,8 @@ mod tests {
         r.layout.cluster_count = 100_000;
         assert!(r.layout.heap_bytes() > MAX_DIRECTORY_BYTES);
 
-        let mut strict = OnDeviation::Policy(ReadPolicy::Strict);
         let err = r
-            .bound_length(MAX_DIRECTORY_BYTES + 1, true, 7, &mut strict)
+            .holding(|r, met| r.bound_length(MAX_DIRECTORY_BYTES + 1, true, 7, met))
             .expect_err("a strict read refuses it");
         assert!(
             matches!(err, ReadError::DirectoryTooLong { index: 7, .. }),
@@ -5975,17 +6530,20 @@ mod tests {
 
         // A lenient read is bounded rather than merely informed, and a file of the same
         // length is not a directory and is not held to a directory's cap.
-        let mut lenient = OnDeviation::Policy(ReadPolicy::Lenient);
-        assert_eq!(
-            r.bound_length(MAX_DIRECTORY_BYTES + 1, true, 7, &mut lenient)
-                .expect("a lenient read carries on"),
-            MAX_DIRECTORY_BYTES
-        );
-        assert_eq!(
-            r.bound_length(MAX_DIRECTORY_BYTES + 1, false, 7, &mut lenient)
-                .expect("a lenient read carries on"),
-            MAX_DIRECTORY_BYTES + 1
-        );
+        r.policy = ReadPolicy::Lenient;
+        for (is_dir, bounded) in [
+            (true, MAX_DIRECTORY_BYTES),
+            (false, MAX_DIRECTORY_BYTES + 1),
+        ] {
+            assert_eq!(
+                r.holding(|r, met| r.bound_length(MAX_DIRECTORY_BYTES + 1, is_dir, 7, met))
+                    .expect("a lenient read carries on"),
+                bounded
+            );
+        }
+        let passed = r.passed_deviations().findings();
+        assert_eq!(passed.len(), 1, "{passed:#?}");
+        assert_eq!(passed[0].detail, err.to_string());
     }
 
     /// A volume holding one 300-byte file, with the byte offsets of that file's entry set and
@@ -6026,6 +6584,45 @@ mod tests {
             "{err}"
         );
         assert_eq!(err.anomaly().severity, Severity::Structural);
+
+        // A lenient read hands back the length the entry records, none of which the volume
+        // holds, so one such file is named and does not end the read of the rest.
+        let mut r = lenient(&bytes);
+        let file = r.lookup(b"/F.BIN").expect("look up");
+        assert_eq!(r.read_data(&file).expect("a lenient read"), vec![0; 9_000]);
+        assert_passed(&r, &err);
+    }
+
+    #[test]
+    fn a_stream_beginning_at_a_cluster_the_heap_lacks_is_named_where_it_is_read() {
+        // In either run shape, one past the heap's last cluster, and the number clusters do not
+        // reach down to. The entry is where a strict read stops, and a scan names it once.
+        let (fixture, set, stream) = a_volume_with_one_file();
+        let past = FIRST_CLUSTER + reader(&fixture).layout().cluster_count;
+        for (chained, cluster) in [(false, past), (true, past), (false, 1), (true, 1)] {
+            let mut bytes = fixture.clone();
+            bytes[stream + 20..stream + 24].copy_from_slice(&cluster.to_le_bytes());
+            if chained {
+                bytes[stream + 1] &= !SECONDARY_NO_FAT_CHAIN;
+            }
+            refresh_set_checksum(&mut bytes, set);
+            let err = root_entries(&bytes).expect_err("a strict read refuses it");
+            assert!(
+                matches!(err, ReadError::FirstClusterOutOfRange { cluster: c, .. } if c == cluster),
+                "{err}"
+            );
+            let structural: Vec<_> = lenient(&bytes)
+                .scan()
+                .anomalies()
+                .iter()
+                .filter(|a| a.severity == Severity::Structural)
+                .map(|a| a.detail.clone())
+                .collect();
+            assert_eq!(structural, [err.to_string()]);
+            let mut r = lenient(&bytes);
+            let file = r.lookup(b"/F.BIN").expect("look up");
+            assert_eq!(r.read_data(&file).expect("a lenient read"), vec![0; 300]);
+        }
     }
 
     #[test]
@@ -6239,10 +6836,11 @@ mod tests {
     }
 
     #[test]
-    fn a_volume_whose_root_names_no_bitmap_or_no_table_is_refused_rather_than_read_empty() {
-        // A reader that answered with an empty tree would report a working filesystem: both
-        // are found by reading the root directory and nowhere else, and a volume without them
-        // is one nothing can allocate in or look a name up in.
+    fn a_volume_whose_root_names_no_bitmap_or_no_table_is_refused_strictly_and_read_leniently() {
+        // Both are found by reading the root directory and nowhere else, and a volume without
+        // them is one nothing can allocate in or whose names fold in a way nothing says. A
+        // strict open refuses it. The tree needs neither, so a lenient open reads it and says
+        // what the volume is without.
         for entry_type in [EntryType::ALLOCATION_BITMAP, EntryType::UPCASE_TABLE] {
             let mut bytes = image();
             let root = reader(&bytes).layout().first_cluster_of_root;
@@ -6253,14 +6851,273 @@ mod tests {
                 .expect("the describing entry");
             // Its in-use bit cleared, which is a slot a reader steps over.
             bytes[slot] = entry_type.cleared().0;
-            for policy in [ReadPolicy::Strict, ReadPolicy::Lenient] {
-                let err = open_err(&bytes, policy);
-                assert!(
-                    matches!(err, ReadError::MissingResident { .. }),
-                    "{entry_type:?} under {policy:?}: {err}"
-                );
-            }
+            let err = open_err(&bytes, ReadPolicy::Strict);
+            assert!(
+                matches!(err, ReadError::MissingResident { .. }),
+                "{entry_type:?}: {err}"
+            );
+            let mut r = lenient(&bytes);
+            assert_eq!(lenient_paths(&bytes), paths(&image()));
+            let file = r
+                .lookup(b"/big.bin")
+                .expect("a name folds by its ASCII letters");
+            assert_eq!(r.read_data(&file).expect("read"), vec![0x5a; 9_000]);
+            let structural: Vec<_> = r
+                .scan()
+                .anomalies()
+                .iter()
+                .filter(|a| a.severity >= Severity::Integrity)
+                .map(|a| a.detail.clone())
+                .collect();
+            assert_eq!(structural, [err.to_string()]);
+            // What is free is the bitmap's to say, and there is none to ask.
+            assert_eq!(
+                r.usage().is_err(),
+                entry_type == EntryType::ALLOCATION_BITMAP
+            );
         }
+    }
+
+    #[test]
+    fn a_root_whose_chain_breaks_holds_what_is_before_the_break() {
+        // A root of two clusters, whose first link is made one no chain holds, one back to
+        // itself, and the entry of a cluster the source ends before. A strict open refuses each.
+        // A lenient one reads the names the first cluster holds, as it does of any directory,
+        // and a scan says the fault once.
+        let mut source = TreeBuilder::new();
+        for n in 0..12 {
+            source = source.file(format!("/NAME{n:02}.TXT").into_bytes(), b"x", meta(0o644));
+        }
+        let fixture = small_clusters(source);
+        let root = reader(&fixture).layout().first_cluster_of_root;
+        assert!(
+            reader(&fixture).root_bytes >= 1024,
+            "the fixture's root spans clusters"
+        );
+        for value in [0, root] {
+            let mut bytes = fixture.clone();
+            link(&mut bytes, root, value);
+            let err = open_err(&bytes, ReadPolicy::Strict);
+            assert!(
+                matches!(
+                    err,
+                    ReadError::BadChainEntry { .. } | ReadError::ChainTooLong { .. }
+                ),
+                "{err}"
+            );
+            let names = lenient_paths(&bytes);
+            assert!((1..12).contains(&names.len()), "{}", names.len());
+            let report = lenient(&bytes).scan();
+            let said = report
+                .anomalies()
+                .iter()
+                .filter(|a| a.severity == Severity::Structural)
+                .map(|a| a.detail.clone())
+                .collect::<Vec<_>>();
+            let table = report.to_report().to_table();
+            assert_eq!(
+                said.iter().filter(|d| **d == err.to_string()).count(),
+                1,
+                "{table}"
+            );
+            assert!(!table.contains("a chain that loops"), "{table}");
+        }
+    }
+
+    #[test]
+    fn a_source_ending_anywhere_is_read_to_its_end_and_never_fails_as_the_source() {
+        // A volume cut at every sector it has anything in, and at a byte inside one. What is
+        // left opens leniently; a strict read stops at the cut or reads what lies before it; a
+        // lenient one hands back every file at its length; and one that hands back anything but
+        // the volume's own tree says where it read past.
+        let mut whole = small_clusters(tree());
+        // One file chained, so its place past the first cluster is the table's to say.
+        let big = set_at(
+            &whole,
+            reader(&whole).layout().first_cluster_of_root,
+            "BIG.BIN",
+        );
+        let first = u32::from_le_bytes(whole[big + 52..big + 56].try_into().expect("four"));
+        for n in 0..9_000u32.div_ceil(512) {
+            let next = if (n + 1) * 512 >= 9_000 {
+                END_OF_CHAIN
+            } else {
+                first + n + 1
+            };
+            link(&mut whole, first + n, next);
+        }
+        chain_stream(&mut whole, big, 9_000);
+        let contents = |r: &mut Reader<Cursor<&[u8]>>| {
+            let mut out = Vec::new();
+            r.walk_with::<ReadError>(|r, entry| {
+                let data = r.read_data(&entry.node)?;
+                if !entry.node.is_dir() {
+                    assert_eq!(data.len() as u64, entry.node.data_length);
+                }
+                out.push((entry.path, data));
+                Ok(())
+            })
+            .map(|()| out)
+        };
+        let tree = contents(&mut reader(&whole)).expect("the whole volume");
+        let used = whole.iter().rposition(|&b| b != 0).expect("bytes") + 1;
+        let (mut refused, mut differed) = (0, 0);
+        for cut in (512..used + 512).step_by(512).flat_map(|at| [at, at + 7]) {
+            let bytes = &whole[..cut];
+            let strict = Reader::open(Cursor::new(bytes)).and_then(|mut r| contents(&mut r));
+            match strict {
+                Ok(read) => assert_eq!(read, tree, "cut at {cut}"),
+                Err(ReadError::SourceEnds { sector, .. }) => {
+                    refused += 1;
+                    assert!(sector as usize >= cut / 512, "cut at {cut}");
+                }
+                Err(e) => panic!("cut at {cut}: {e:?}"),
+            }
+            let mut r = lenient(bytes);
+            let read = contents(&mut r).expect("a lenient read");
+            if read != tree {
+                differed += 1;
+                assert!(!r.passed_deviations().is_empty(), "cut at {cut}");
+            }
+            let report = lenient(bytes).scan();
+            assert_eq!(report.worst_severity(), Some(Severity::Structural));
+            assert!(report.source_failures().is_empty());
+            assert!(
+                report
+                    .anomalies()
+                    .iter()
+                    .all(|a| !a.detail.contains("% in use")),
+                "cut at {cut}: a fullness judged by a bitmap that was not read"
+            );
+            let mut said: Vec<_> = report.anomalies().iter().map(|a| &a.detail).collect();
+            assert!(said.iter().all(|d| !d.contains("i/o error")), "{said:#?}");
+            said.sort();
+            assert!(
+                said.windows(2).all(|pair| pair[0] != pair[1]),
+                "cut at {cut}: {said:#?}"
+            );
+        }
+        assert!(refused > 100 && differed > 100, "{refused} {differed}");
+    }
+
+    #[test]
+    fn the_bitmaps_place_is_followed_once_however_its_clusters_are_asked_about() {
+        // A bitmap of thirty-one clusters, one of them moved to the heap's end, so its chain is
+        // three runs and the table entries of it are sectors apart. Asked about the first
+        // cluster and the last in turn, with a chained stream followed between, it answers as
+        // its chain places it and reads no table entry for it after the first question.
+        let options = FormatOptions::new(0x1234_5678).plan(
+            crate::exfat::PlanRequest::new(0).cluster_size(crate::exfat::ClusterSize::Bytes(512)),
+        );
+        let mut bytes = format(tree(), VOLUME, options)
+            .expect("format")
+            .into_bytes();
+        let layout = *reader(&bytes).layout();
+        let clusters = layout.bitmap_bytes.div_ceil(512);
+        assert_eq!(clusters, 31, "{layout:?}");
+        let spare = spare_cluster(&bytes);
+        relocate(&mut bytes, layout.bitmap_cluster, 16, spare);
+        let want: Vec<u32> = (0..clusters as u32)
+            .map(|n| chain_at(&bytes, layout.bitmap_cluster, n))
+            .collect();
+        assert!(want.contains(&spare));
+
+        let (source, reads) = crate::io::Counting::new(bytes);
+        let mut r = Reader::open(source).expect("open");
+        for (index, want) in want.iter().enumerate().rev() {
+            assert_eq!(r.bitmap_cluster(index as u64).expect("a cluster"), *want);
+        }
+        assert_eq!(r.bitmap_chain.as_ref().expect("resolved").runs.len(), 3);
+        let table = u64::from(layout.fat_offset) * 512..u64::from(layout.cluster_heap_offset) * 512;
+        let before = reads.borrow().len();
+        let last = FIRST_CLUSTER + layout.cluster_count - 1;
+        for _ in 0..50 {
+            assert_eq!(r.is_allocated(FIRST_CLUSTER).expect("a bit"), Some(true));
+            r.chain_cluster(layout.first_cluster_of_root, 0)
+                .expect("a chain");
+            assert_eq!(r.is_allocated(last).expect("a bit"), Some(true));
+        }
+        let asked = reads.borrow()[before..]
+            .iter()
+            .filter(|(at, _)| table.contains(at))
+            .count();
+        assert_eq!(asked, 0, "table reads for the bitmap's place");
+    }
+
+    #[test]
+    fn a_directorys_written_length_past_its_length_is_the_contradiction_a_files_is() {
+        // Observed of the pinned `fsck.exfat`: short of the length it accepts the directory and
+        // reads it whole, and past it calls the volume corrupted.
+        let fixture = image();
+        let root = reader(&fixture).layout().first_cluster_of_root;
+        let set = set_at(&fixture, root, "DCIM");
+        let stream = stream_at(set);
+        let length = u64::from_le_bytes(fixture[stream + 24..stream + 32].try_into().expect("8"));
+        for (valid, severity) in [
+            (length / 2, Severity::Conformance),
+            (length + 512, Severity::Structural),
+        ] {
+            let mut bytes = fixture.clone();
+            bytes[stream + 8..stream + 16].copy_from_slice(&valid.to_le_bytes());
+            refresh_set_checksum(&mut bytes, set);
+            let err = root_entries(&bytes).expect_err("a strict read refuses it");
+            assert_eq!(err.anomaly().severity, severity, "{err}");
+            let report = lenient(&bytes).scan();
+            assert_eq!(report.worst_severity(), Some(severity));
+            assert_eq!(
+                report.anomalies().len(),
+                1,
+                "{}",
+                report.to_report().to_table()
+            );
+            assert_eq!(lenient_paths(&bytes), paths(&fixture));
+        }
+    }
+
+    #[test]
+    fn a_flag_naming_a_table_the_volume_lacks_is_reported() {
+        let mut bytes = image();
+        bytes[106] |= VOLUME_FLAG_ACTIVE_FAT as u8;
+        let report = reader(&bytes).scan();
+        assert_eq!(report.anomalies().len(), 1);
+        assert_eq!(
+            report.anomalies()[0].detail,
+            ReadError::ActiveTableAbsent.to_string()
+        );
+        assert_eq!(report.worst_severity(), Some(Severity::Cosmetic));
+        assert_eq!(paths(&bytes), paths(&image()));
+    }
+
+    #[test]
+    fn a_unit_after_a_names_last_is_where_the_name_and_its_length_disagree() {
+        // `READY.TXT` is nine units of the fifteen its entry holds. The unit after them is
+        // where the pinned `fsck.exfat` ends the name, so one there makes it call the volume
+        // corrupted, and one past that it passes over (observed).
+        let fixture = image_of(TreeBuilder::new().file(b"/READY.TXT".to_vec(), b"x", meta(0o644)));
+        let set = set_at(
+            &fixture,
+            reader(&fixture).layout().first_cluster_of_root,
+            "READY.TXT",
+        );
+        let with_unit = |at: usize| {
+            let mut bytes = fixture.clone();
+            let slot = set + 2 * DIR_ENTRY_SIZE + 2 + 2 * at;
+            bytes[slot..slot + 2].copy_from_slice(&u16::from(b'X').to_le_bytes());
+            refresh_set_checksum(&mut bytes, set);
+            bytes
+        };
+        let runs_on = with_unit(9);
+        assert!(matches!(
+            root_entries(&runs_on),
+            Err(ReadError::NameRunsOn {
+                length: 9,
+                unit: 0x58,
+                ..
+            })
+        ));
+        assert_eq!(lenient(&runs_on).scan().anomalies().len(), 1);
+        assert_eq!(root_entries_lenient(&runs_on)[0].name, b"READY.TXT");
+        assert!(reader(&with_unit(10)).scan().is_clean());
     }
 
     #[test]
@@ -6528,15 +7385,27 @@ mod tests {
             .expect("an entry for the first cluster") as usize;
         bytes[entry..entry + 4].copy_from_slice(&BAD_CLUSTER.to_le_bytes());
 
-        let mut r = lenient(&bytes);
+        let mut r = reader(&bytes);
         let node = r.lookup(b"/F.BIN").expect("look up");
         let err = r
             .read_data(&node)
+            .map(|data| data.len())
             .expect_err("the chain runs into the mark");
         assert!(
             matches!(err, ReadError::BadClusterInChain { cluster } if cluster == BAD_CLUSTER),
             "{err}"
         );
+
+        // A lenient read hands back the length the entry records: the first cluster's bytes,
+        // and zeros for what the chain does not reach, said once for the file.
+        let mut r = lenient(&bytes);
+        let data = r.read_data(&node).expect("a lenient read");
+        let held = r.layout().bytes_per_cluster as usize;
+        assert_eq!(data.len(), 9_000);
+        assert!(data[..held].iter().all(|&b| b == 0x5a));
+        assert!(data[held..].iter().all(|&b| b == 0));
+        assert_passed(&r, &err);
+        assert_eq!(r.passed_deviations().findings().len(), 1);
     }
 
     #[test]
@@ -7833,6 +8702,21 @@ mod tests {
                 found: 0,
                 expected: 1,
             },
+            ReadError::FirstClusterOutOfRange {
+                index: 0,
+                cluster: 1,
+            },
+            ReadError::SourceEnds {
+                sector: 9,
+                region: HEAP_REGION,
+            },
+            ReadError::NamesReadAlike { index: 3, first: 0 },
+            ReadError::NameRunsOn {
+                index: 0,
+                length: 1,
+                unit: 1,
+            },
+            ReadError::ActiveTableAbsent,
             ReadError::MissingResident { resident: "x" },
             ReadError::UpcaseChecksumMismatch {
                 computed: 1,

@@ -369,11 +369,24 @@ pub struct UpcaseTable {
     mapped: std::collections::HashMap<u16, u16>,
 }
 
+/// How many characters, from U+0000, have their mapping fixed by the format (documented): `a`
+/// through `z` map to `A` through `Z`, and every other one to itself.
+pub(crate) const MANDATORY_UPCASE_UNITS: u16 = 128;
+
 impl UpcaseTable {
     /// The folding the format recommends, which is what this crate's writer lays down.
     #[must_use]
     pub fn recommended() -> Self {
         Self::new(&RECOMMENDED_UPCASE_TABLE)
+    }
+
+    /// The mappings the format fixes for every volume, and nothing past them: what is known of
+    /// a volume's folding where its own table cannot be read.
+    pub(crate) fn mandatory() -> Self {
+        let lower = u16::from(b'a')..=u16::from(b'z');
+        Self {
+            mapped: lower.map(|unit| (unit, unit - 0x20)).collect(),
+        }
     }
 
     /// The folding `units` describes, decoding the run compression as it goes.
@@ -430,7 +443,7 @@ impl UpcaseTable {
     /// folding to itself, which for `a` through `z` is a deviation this names too.
     #[must_use]
     pub fn mandatory_deviation(&self) -> Option<(u16, u16)> {
-        (0u16..128).find_map(|character| {
+        (0..MANDATORY_UPCASE_UNITS).find_map(|character| {
             let required = if (u16::from(b'a')..=u16::from(b'z')).contains(&character) {
                 character - 0x20
             } else {

@@ -180,7 +180,7 @@ pub(crate) fn is_dot_entry(name: &[u8]) -> bool {
 /// replacement character where a unit pairs with nothing, so what it reads as is a text that
 /// other units read as too: a path holds the text, and a tree has room for the first alone.
 /// Two well-formed names alike are one name, which is another question and not answered here.
-#[cfg(feature = "fat")]
+#[cfg(any(feature = "fat", feature = "exfat"))]
 pub(crate) fn read_alike<'a>(
     names: impl Iterator<Item = (&'a [u8], bool)> + Clone,
 ) -> Vec<(usize, usize)> {
@@ -288,7 +288,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "fat")]
+    #[cfg(any(feature = "fat", feature = "exfat"))]
     #[test]
     fn a_name_read_with_a_replacement_is_held_to_the_names_it_reads_as() {
         let text = "a\u{fffd}".as_bytes();

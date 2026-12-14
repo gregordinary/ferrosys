@@ -205,7 +205,7 @@ pub(crate) fn read_exact_into<R: Read + Seek>(
 ///
 /// A file streamed to a writer, for the families whose reads of a file hold no more of it than
 /// one allocation unit.
-#[cfg(feature = "fat")]
+#[cfg(any(feature = "fat", feature = "exfat"))]
 pub(crate) fn stream<E: From<std::io::Error>>(
     len: u64,
     window: usize,

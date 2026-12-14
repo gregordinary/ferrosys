@@ -615,7 +615,7 @@ impl PassedDeviations {
     ///
     /// Compiled where a family's reader judges its deviations through it, which is FAT's and
     /// exFAT's.
-    #[cfg(feature = "fat")]
+    #[cfg(any(feature = "fat", feature = "exfat"))]
     pub(crate) fn hold<E>(
         &mut self,
         policy: crate::ReadPolicy,

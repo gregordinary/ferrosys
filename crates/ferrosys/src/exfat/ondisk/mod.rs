@@ -68,6 +68,7 @@ pub use table::{BAD_CLUSTER, END_OF_CHAIN, FAT_ENTRY_MEDIA, FAT_ENTRY_RESERVED};
 pub use time::{
     UTC_OFFSET, UTC_OFFSET_VALID, pack_timestamp, unpack_timestamp, utc_offset_minutes,
 };
+pub(crate) use upcase::MANDATORY_UPCASE_UNITS;
 pub use upcase::{
     RECOMMENDED_UPCASE_BYTES, RECOMMENDED_UPCASE_CHECKSUM, RECOMMENDED_UPCASE_TABLE,
     UPCASE_IDENTITY_RUN, UpcaseTable, write_upcase_table,

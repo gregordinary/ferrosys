@@ -2008,8 +2008,9 @@ the severity the fault deserves.
 | The three times | a date the calendar has, and hundredths of 0 to 199 | `MalformedTimestamp`, naming which of the three |
 | `CharacterCount` | 0 to 11, and a label carries no `U+0000` | `LabelTooLong` past 11, and `LabelNulUnit` for a label holding a NUL, for which `volume_label` answers `None` rather than a name that is not one |
 | The label's characters | only those a name holds | `LabelForbiddenCharacter`, and the label is still handed back |
-| `NameLength` | the set carries exactly the name entries it needs | `IncompleteEntrySet` short of them, `ExcessNameEntries` past them |
+| `NameLength` | the set carries exactly the name entries it needs, and the name ends where it says | `IncompleteEntrySet` short of them, `ExcessNameEntries` past them, and `NameRunsOn` where the unit after the name is not zero |
 | The root's own entries | one bitmap, one up-case table, one label | `DuplicateRootEntry` inside the root, `MisplacedRootEntry` outside it |
+| `ActiveFat` | set only on a volume with two allocation tables | `ActiveTableAbsent` |
 | `PercentInUse` | 0 to 100, or 255 for "not known" | a value between the two is its own remark, distinct from a percentage that is merely stale |
 | The extended boot signature | `0xAA550000` ending each of the eight sectors | `BadExtendedBootSignature`, once per region |
 | A table entry in a chain | never the bad-cluster mark | `BadClusterInChain`, named as that rather than as a cluster number that is too high |
@@ -2067,9 +2068,12 @@ assert!(reader.upcase().folded_units() > 0);
 ### What a volume must carry, and what is refused outright
 
 The allocation bitmap and the up-case table are found by reading the root directory and
-nowhere else. A volume describing neither is one nothing can allocate in, or look a name up
-in. That is refused by name rather than answered with an empty tree, under either policy. A
-reader that reported a working filesystem there would be wrong in the least visible way.
+nowhere else. A volume without one is a volume nothing can allocate in, or one whose names fold
+in a way nothing says. A strict open refuses it by name, as `ReadError::MissingResident`.
+
+A lenient open reads the tree, which needs neither. Without the table, or with one whose
+clusters cannot be followed, names fold in the 128 characters whose mapping the format fixes.
+Without the bitmap, `usage` is an error, since what is free is the bitmap's to say.
 
 A volume recording **two allocation tables** is the transaction-safe variant, and is refused
 by name too. Which of the two is live is a flag rather than a convention. Treating such a
