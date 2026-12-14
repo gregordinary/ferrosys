@@ -1034,6 +1034,32 @@ const fn preference(kind: BlockGroupFlags, profile: Profile, volume_bytes: u64) 
     }
 }
 
+/// The volume sizes at which the length of a chunk of these profiles steps up, ascending.
+///
+/// A replicated chunk shares a tenth of the volume between its copies until the tenth alone
+/// holds its preferred length, and takes the whole of that from there; and replicated metadata
+/// prefers a longer chunk past [`LARGE_VOLUME`]. Each is a step, so a volume just past one
+/// spends more of itself on chunks than a volume just short of it, and may not hold what that
+/// one does. Between two of them a chunk's length grows with the volume.
+pub(super) fn chunk_steps(metadata: Profile, data: Profile) -> Vec<u64> {
+    let mut steps = Vec::new();
+    for (kind, profile) in [
+        (BlockGroupFlags::METADATA, metadata),
+        (BlockGroupFlags::DATA, data),
+    ] {
+        if matches!(profile, Profile::Dup) {
+            let (preferred, _) = preference(kind, profile, 0);
+            steps.push(preferred * VOLUME_SHARE);
+        }
+    }
+    if matches!(metadata, Profile::Dup) {
+        steps.push(LARGE_VOLUME + 1);
+    }
+    steps.sort_unstable();
+    steps.dedup();
+    steps
+}
+
 /// `value` rounded down to a whole number of `unit`s.
 const fn round_down(value: u64, unit: u64) -> u64 {
     value - value % unit

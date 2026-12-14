@@ -8,10 +8,16 @@
 //! **The unit is a sector**, the granularity a device's length is recorded at. A candidate is
 //! planned whole, chunks and reservation, from the tree's summary alone, so a probe is
 //! arithmetic and the tree is built once.
+//!
+//! **The range is searched a step at a time.** A chunk's length steps up at a few volume sizes
+//! ([`chunk_steps`]), and past one a volume may not hold what a smaller volume does. So the
+//! sizes short of the first step are searched whole, then those up to the next, and the first
+//! range that holds a size is where the answer is: a search of all of them at once would climb
+//! over the sizes just short of a step and settle past it.
 
 use crate::btrfs::geometry::{
-    BtrfsLayout, GeometryError, PlanRequest, RESERVED_HEAD, block_sizes, minimum_volume_bytes,
-    mirror_windows, plan_layout,
+    BtrfsLayout, GeometryError, PlanRequest, RESERVED_HEAD, block_sizes, chunk_steps,
+    minimum_volume_bytes, mirror_windows, plan_layout,
 };
 use crate::btrfs::materialize::FormatError;
 use crate::btrfs::ondisk::BlockGroupFlags;
@@ -96,15 +102,25 @@ pub(crate) fn search(request: &PlanRequest, slack: Slack) -> Result<BtrfsLayout,
         .max(request.content.data_bytes)
         .div_ceil(sector);
     let ceiling = u64::MAX / sector;
-    match crate::sizing::bracket(floor, ceiling, |sectors| {
-        probe(request, slack, sector, sectors)
-    }) {
-        Ok((_, layout)) => Ok(layout),
-        Err(Some(e)) => Err(e),
-        Err(None) => Err(FormatError::DoesNotFit {
-            ceiling: ceiling.saturating_mul(sector),
-        }),
+    // The last count of sectors short of each step, and then the last there is.
+    let ends = chunk_steps(request.metadata_profile, request.data_profile)
+        .into_iter()
+        .map(|step| (step - 1) / sector)
+        .chain([ceiling]);
+    let mut from = floor;
+    let mut refused = None;
+    for end in ends.filter(|&end| end >= floor) {
+        match crate::sizing::bracket(from, end, |sectors| probe(request, slack, sector, sectors)) {
+            Ok((_, layout)) => return Ok(layout),
+            Err(e) => refused = e,
+        }
+        // No size answers a refusal that does not depend on the size, so the next range would
+        // only repeat it; asking costs one probe, at the size it begins with.
+        from = end + 1;
     }
+    Err(refused.unwrap_or(FormatError::DoesNotFit {
+        ceiling: ceiling.saturating_mul(sector),
+    }))
 }
 
 #[cfg(test)]
@@ -195,6 +211,61 @@ mod tests {
             layout.volume_bytes
         };
         assert!(fitted(ChecksumType::Sha256) > fitted(ChecksumType::Crc32c));
+    }
+
+    #[test]
+    fn no_volume_smaller_than_a_fitted_one_holds_the_content() {
+        // A chunk's length steps up where a tenth of the volume reaches what the chunk
+        // prefers, so content near a step fits volumes just short of it and not the ones just
+        // past it. Swept over contents on both sides of every step, each fitted size is held
+        // against every volume below it, a megabyte apart.
+        use crate::btrfs::geometry::Content;
+
+        const MIB: u64 = 1 << 20;
+        let mut near_a_step = 0;
+        for (metadata, data) in [
+            (Profile::Dup, Profile::Single),
+            (Profile::Dup, Profile::Dup),
+            (Profile::Single, Profile::Dup),
+        ] {
+            for megabytes in (1856..=2496).step_by(32).chain((4320..=5216).step_by(128)) {
+                let request = PlanRequest::new(0)
+                    .metadata_profile(metadata)
+                    .data_profile(data)
+                    .content(Content {
+                        files: 1,
+                        names: 1,
+                        data_bytes: megabytes * MIB,
+                        data_extents: megabytes,
+                        ..Content::EMPTY
+                    });
+                let holds = |volume_bytes: u64| {
+                    plan_layout(&PlanRequest {
+                        volume_bytes,
+                        ..request
+                    })
+                    .is_ok()
+                };
+                let fitted = search(&request, Slack::None)
+                    .expect("a size holds it")
+                    .volume_bytes;
+                let mut below = megabytes * MIB;
+                while below < fitted {
+                    assert!(
+                        !holds(below),
+                        "{metadata:?}/{data:?}: {megabytes} MiB fits {below} and settled at \
+                         {fitted}"
+                    );
+                    below += MIB;
+                }
+                near_a_step += u32::from((1..=512).any(|more| !holds(fitted + more * MIB)));
+            }
+        }
+        assert!(
+            near_a_step > 5,
+            "{near_a_step} of the contents fit a volume and not some larger one, which is what \
+             the sweep is for"
+        );
     }
 
     #[test]
