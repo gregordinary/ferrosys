@@ -15,8 +15,15 @@
 # fails too, which is the floor that stopped being one: a number that far below the count
 # passes a run that lost a whole target's tests.
 #
+# A tier that runs the integration tests is held target by target as well. Most of those
+# targets hold fewer tests than the twentieth a floor allows, so one could vanish inside it.
+# What a target holds is read from its own file, so there is no number to keep: each
+# `crates/*/tests/*.rs` must have run nineteen twentieths of the tests written in it.
+#
 #   ci/test-floor.sh <key> <command...>    run the command, count its tests, hold the floor
 #   ci/test-floor.sh --count               count the tests in a log on standard input
+#   ci/test-floor.sh --targets             hold each integration target in a log on standard
+#                                          input to the tests its file holds
 set -uo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -25,10 +32,45 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # what a filter left out: the question is how many tests the tier executed.
 count() { awk '/^test result:/ { n += $4 + $6 } END { print n + 0 }'; }
 
-if [ "${1:-}" = "--count" ]; then
-    count
-    exit 0
-fi
+# Each integration target a run printed, as `<file>|<tests it ran>`. Cargo names the target
+# on the line before its output, and a unit-test or a doctest binary ends it.
+targets() {
+    awk '
+        $1 == "Running" { target = ($2 ~ /^tests\//) ? $2 : ""; next }
+        $1 == "Doc-tests" { target = ""; next }
+        target != "" && /^test result:/ { print target "|" $4 + $6; target = "" }
+    '
+}
+
+# Hold the targets a run printed, read from standard input, to the files they come from. A
+# run that printed none is a tier of unit tests, and there is nothing to hold.
+hold_targets() {
+    local ran file name written found least status=0
+    ran="$(targets)"
+    [ -n "$ran" ] || return 0
+    for file in "$root"/crates/*/tests/*.rs; do
+        name="tests/${file##*/}"
+        written="$(grep -cE '^[[:space:]]*#\[test\]' "$file")"
+        found="$(awk -F'|' -v n="$name" '$1 == n { print $2 }' <<< "$ran")"
+        # Nineteen twentieths of what is written, rounded up: at least one, so a target of
+        # one test is still a target.
+        least=$(( (written * 19 + 19) / 20 ))
+        case "$found" in
+            "") echo "test floor: ${file#"$root"/} did not run" >&2; status=1 ;;
+            *[!0-9]*) echo "test floor: more than one target is named $name" >&2; status=1 ;;
+            *)  if [ "$found" -lt "$least" ]; then
+                    echo "test floor: ${file#"$root"/} ran $found of its $written tests" >&2
+                    status=1
+                fi ;;
+        esac
+    done
+    return "$status"
+}
+
+case "${1:-}" in
+    --count) count; exit 0 ;;
+    --targets) hold_targets; exit $? ;;
+esac
 
 key="${1:?usage: ci/test-floor.sh <key> <command...>}"
 shift
@@ -79,4 +121,5 @@ if [ "$floor" -lt "$least" ]; then
          "raise the floor in ci/test-floors.txt to at least $least" >&2
     exit 1
 fi
+hold_targets < "$log" || exit 1
 echo "test floor: \"$key\" ran $ran tests, floor $floor"

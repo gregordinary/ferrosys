@@ -11,6 +11,9 @@
 # A floor is held from both sides. A tier that runs fewer tests than its floor fails. A
 # floor more than a twentieth under what its tier runs fails too, and names the least value
 # that passes: a number far below the count passes a run that lost a whole target's tests.
+# Each integration target is held to the tests in its own file besides, since most hold fewer
+# than a twentieth of the workspace's.
+#
 # So a change that adds many tests raises the floor in the same diff, where the number is
 # read beside the change that moved it, and a number that has to fall is the finding.
 #
