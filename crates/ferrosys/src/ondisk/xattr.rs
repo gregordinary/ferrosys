@@ -600,6 +600,10 @@ fn parse_entries(
     // The values a region really holds cannot exceed the region, so that is the bound. It
     // cannot refuse a well-formed set: every value is stored in the region once.
     let mut value_bytes = 0usize;
+    // Where each value lies. A value's bytes are its own: past the list of entries, and in no
+    // other value's. An entry pointing anywhere else reads back the names of the list, or
+    // another attribute's value, as its own, and the pinned `e2fsck` refuses it (observed).
+    let mut placed: Vec<std::ops::Range<usize>> = Vec::new();
     loop {
         // The list ends at a zero word, which takes four bytes and not a whole header: entries
         // whose values are kept in inodes of their own leave no values in the region, and can
@@ -659,6 +663,9 @@ fn parse_entries(
                     value: value_bytes as u64,
                 });
             }
+            if value_size > 0 {
+                placed.push(vstart..vend);
+            }
             Value::Here(
                 buf.get(vstart..vend)
                     .ok_or(ParseError::InvalidField {
@@ -676,12 +683,62 @@ fn parse_entries(
         });
         off = name_end.next_multiple_of(4);
     }
+    placed.sort_unstable_by_key(|value| value.start);
+    let mut held = off + 4;
+    for value in placed {
+        if value.start < held {
+            return Err(ParseError::InvalidField {
+                structure: "XattrEntry",
+                field: "e_value_offs",
+                value: (value.start - value_base) as u64,
+            });
+        }
+        held = value.end;
+    }
     Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_value_lying_over_the_list_or_another_value_is_refused() {
+        // Two values, laid out as the writer lays them, and each one's offset moved: onto the
+        // list of names, and onto the other's bytes. Either reads as a value of the length the
+        // entry states, and as something nobody stored.
+        let set = [
+            Xattr {
+                name: b"user.a".to_vec(),
+                value: vec![b'A'; 12],
+            },
+            Xattr {
+                name: b"user.b".to_vec(),
+                value: vec![b'B'; 12],
+            },
+        ];
+        let block = encode_block(&set, 1024);
+        assert_eq!(parse_block(&block).expect("the set"), set);
+        let offsets = |block: &[u8]| {
+            let second = BLOCK_HEADER_LEN + (ENTRY_HEADER_LEN + 1).next_multiple_of(4);
+            [BLOCK_HEADER_LEN + 2, second + 2].map(|at| (at, get_u16(block, at)))
+        };
+        let [(first, _), (_, other)] = offsets(&block);
+        for wrong in [BLOCK_HEADER_LEN as u16, other, other + 4] {
+            let mut damaged = block.clone();
+            put_u16(&mut damaged, first, wrong);
+            assert!(
+                matches!(
+                    parse_block(&damaged),
+                    Err(ParseError::InvalidField {
+                        field: "e_value_offs",
+                        ..
+                    })
+                ),
+                "offset {wrong}"
+            );
+        }
+    }
 
     #[test]
     fn a_list_ending_within_a_header_of_its_region_ends_at_its_zero_word() {

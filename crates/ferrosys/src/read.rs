@@ -45,7 +45,7 @@ use std::rc::Rc;
 
 use crate::acl::Acl;
 use crate::csum::{Checksummer, Crc32c};
-use crate::extent::{ExtentNode, MAX_EXTENT_DEPTH, parse_node, tail_offset};
+use crate::extent::{ExtentNode, MAX_EXTENT_DEPTH, node_capacity, parse_node, tail_offset};
 use crate::feature::{FeatureSet, Incompat, LARGE_FILE_MIN_SIZE, Profile, RoCompat};
 use crate::fidelity::Synthesis;
 use crate::finding::{Family, Finding, Findings, PassedDeviations, Severity};
@@ -246,6 +246,13 @@ const UNMODELLED_RO_COMPAT: &[(&str, u32)] = &[
 /// driver sets it and clears it, so it is the state of the file the `orphan_file` feature
 /// gives a filesystem rather than a feature of its own.
 const RO_COMPAT_ORPHAN_PRESENT: u32 = 0x0001_0000;
+
+/// Where the superblock keeps `s_journal_uuid`, the identifier of a journal kept on another
+/// device (documented).
+const JOURNAL_UUID_OFFSET: usize = 0xd0;
+
+/// Where the superblock keeps `s_journal_dev`, the number of that device (documented).
+const JOURNAL_DEVICE_OFFSET: usize = 0xe4;
 
 /// Where the superblock keeps `s_prj_quota_inum`, the inode holding the project quotas, which
 /// is an ordinary number no entry names, and zero where there is none (documented).
@@ -1438,6 +1445,18 @@ pub enum ReadError {
         /// The first block mapped that is the filesystem's.
         block: u64,
     },
+    /// An inode carries a flag whose feature the filesystem does not have: encrypted content,
+    /// content kept inline, or a directory whose names compare without case. The flag decides
+    /// how the inode's content is read, so the inode and the superblock disagree about what it
+    /// holds. The pinned `e2fsck` clears each (observed).
+    #[error("inode {inode} carries the {flag} flag on a filesystem without the feature")]
+    #[non_exhaustive]
+    FlagWithoutFeature {
+        /// The inode.
+        inode: u32,
+        /// The flag, by its feature's name.
+        flag: &'static str,
+    },
     /// An inode is in use and no directory entry names it, so what it holds is in the
     /// filesystem and in no tree a read of the filesystem walks.
     ///
@@ -2381,7 +2400,8 @@ impl ReadError {
                 Category::Superblock,
                 Location::default(),
             ),
-            ReadError::ExtentFlagWithoutFeature { inode } => (
+            ReadError::ExtentFlagWithoutFeature { inode }
+            | ReadError::FlagWithoutFeature { inode, .. } => (
                 Severity::Structural,
                 Category::Inode,
                 Location {
@@ -4884,7 +4904,14 @@ impl<R: Read + Seek> Reader<R> {
         let clusters = !bigalloc
             && (sb.log_cluster_size != sb.log_block_size
                 || sb.clusters_per_group != sb.blocks_per_group);
-        let journal_named = !self.feature.has_journal() && sb.journal_inum != 0;
+        let has_journal = self.feature.has_journal();
+        let external = get_u32(&self.sb_raw, JOURNAL_DEVICE_OFFSET) != 0;
+        let named = sb.journal_inum != 0;
+        let journal_misnamed = named != has_journal && !(has_journal && external);
+        // A journal on another device is named by that device's identifier, and one in the
+        // filesystem by its inode.
+        let uuid = get_u32(&self.sb_raw, JOURNAL_UUID_OFFSET);
+        let uuid_misplaced = uuid != 0 && (named || !has_journal);
         let faults = [
             // Two revisions are defined.
             (sb.rev_level > 1, "s_rev_level", u64::from(sb.rev_level)),
@@ -4916,7 +4943,12 @@ impl<R: Read + Seek> Reader<R> {
                 u64::from(sb.log_groups_per_flex),
             ),
             // A journal is there where `has_journal` says so, and named by nothing else.
-            (journal_named, "s_journal_inum", u64::from(sb.journal_inum)),
+            (
+                journal_misnamed,
+                "s_journal_inum",
+                u64::from(sb.journal_inum),
+            ),
+            (uuid_misplaced, "s_journal_uuid", u64::from(uuid)),
         ];
         faults
             .into_iter()
@@ -5348,6 +5380,21 @@ impl<R: Read + Seek> Reader<R> {
         if inode.flags.contains(InodeFlags::EXTENTS) && !self.feature.has_extents() {
             out.push(ReadError::ExtentFlagWithoutFeature { inode: ino }.anomaly());
         }
+        for (flag, name, feature) in [
+            (InodeFlags::ENCRYPT, "encrypt", INCOMPAT_ENCRYPT),
+            (InodeFlags::INLINE_DATA, "inline_data", INCOMPAT_INLINE_DATA),
+            (InodeFlags::CASEFOLD, "casefold", INCOMPAT_CASEFOLD),
+        ] {
+            if inode.flags.contains(flag) && self.feature.incompat.bits() & feature == 0 {
+                out.push(
+                    ReadError::FlagWithoutFeature {
+                        inode: ino,
+                        flag: name,
+                    }
+                    .anomaly(),
+                );
+            }
+        }
         if inode.file_acl != 0 && !self.feature.has_ext_attr() {
             out.push(
                 ReadError::XattrBlockWithoutFeature {
@@ -5745,6 +5792,19 @@ impl<R: Read + Seek> Reader<R> {
         if !parsed.holds_range(range) {
             out.push(anomaly_at_inode(&ReadError::BadExtentTree, ctx.ino));
             return;
+        }
+        // A node says how many entries it has room for, and what writes to it trusts that. The
+        // pinned `e2fsck` takes the room the node has and as little as two entries fewer in an
+        // inode, or one in a block (observed).
+        let room = get_u16(node, 4);
+        let least = node_capacity(node.len()) - if depth == 0 { 2 } else { 1 };
+        if usize::from(room) < least {
+            let fault = ReadError::Parse(ParseError::InvalidField {
+                structure: "ExtentHeader",
+                field: "eh_max",
+                value: u64::from(room),
+            });
+            out.push(anomaly_at_inode(&fault, ctx.ino));
         }
         match parsed {
             ExtentNode::Leaves(leaves) => {
@@ -6178,13 +6238,24 @@ impl<R: Read + Seek> Reader<R> {
     /// on past the fault still reaches every entry the directory's blocks hold. A map that
     /// stops reading part-way gives the blocks before it does, and the same is true of them.
     ///
-    /// An inline directory has no blocks, and its size is no count of them.
+    /// An inline directory has no blocks, and its size is what it keeps inline.
     fn directory_map(&mut self, inode: &Inode) -> DirectoryMap {
         if is_inline(inode) {
+            // What the two regions hold between them is the size, to the byte: the pinned
+            // `e2fsck` sets any other (observed).
+            let held = inline_extension(inode).map(|rest| inode.block.len() + rest.len());
+            let fault = match held {
+                Ok(held) if held as u64 != inode.size => Some(ReadError::SizeDisagreesWithMap {
+                    size: inode.size,
+                    fault: "is not what the directory keeps inline",
+                }),
+                // Regions that do not read are reported where they are read.
+                _ => None,
+            };
             return DirectoryMap {
                 blocks: Vec::new(),
                 past: Vec::new(),
-                fault: None,
+                fault,
                 claimed: 0,
             };
         }
@@ -6227,7 +6298,8 @@ impl<R: Read + Seek> Reader<R> {
         }
     }
 
-    /// What regular file `inode`'s size leaves out of what it maps, or passes the reach of.
+    /// What the size of `inode`, which is no directory, leaves out of what it maps, or passes
+    /// the reach of.
     ///
     /// One block beginning exactly at the size is not a disagreement, and neither is an
     /// uninitialized extent wherever it lies: that is room set aside for data the file does
@@ -6236,10 +6308,27 @@ impl<R: Read + Seek> Reader<R> {
     /// A filesystem whose last driver left inodes for its next mount to finish with holds
     /// files whose size has been cut and whose blocks have not, so nothing is asked there.
     fn file_size_fault(&mut self, inode: &Inode) -> Result<Option<ReadError>, ReadError> {
-        if !is_regular(inode) || self.orphans_pending() {
+        let size = inode.size;
+        // A device, a pipe and a socket have no content and no size, and the pinned `e2fsck`
+        // sets one that does to none (observed). A link keeps its target in one block where it
+        // keeps it in any.
+        if !is_regular(inode) {
+            let fault = if is_symlink(inode) && maps_data(inode) {
+                let past = self.mapped_from(inode, 1, 1);
+                if let Some(fault) = past.fault {
+                    return Err(fault);
+                }
+                (!past.blocks.is_empty()).then_some("ends before a block the link maps")
+            } else {
+                let contentless = names_a_file_type(inode.mode) && !is_dir(inode);
+                (size != 0 && contentless && !is_symlink(inode))
+                    .then_some("is one no device, pipe or socket has")
+            };
+            return Ok(fault.map(|fault| ReadError::SizeDisagreesWithMap { size, fault }));
+        }
+        if self.orphans_pending() {
             return Ok(None);
         }
-        let size = inode.size;
         if size > self.largest_file(inode) {
             return Ok(Some(ReadError::SizeDisagreesWithMap {
                 size,
@@ -6261,7 +6350,7 @@ impl<R: Read + Seek> Reader<R> {
         )
     }
 
-    /// Refuse a regular file whose size and map disagree, where the policy refuses it.
+    /// Refuse a node whose size and map disagree, where the policy refuses it.
     fn hold_file_size(&mut self, inode: &Inode) -> Result<(), ReadError> {
         match self.file_size_fault(inode)? {
             Some(fault) => self.pass(fault),
@@ -7522,6 +7611,17 @@ impl<R: Read + Seek> Reader<R> {
             }
             if let Some(fault) = place.fault(index, entry.inode, &entry.name) {
                 on_fault(RecordFault::Dot, fault)?;
+            } else if index < 2
+                && matches!(place, Place::First(_))
+                && typed
+                && !matches!(entry.file_type, FileType::Dir | FileType::Unknown)
+            {
+                // Each of the two names a directory, whatever is known of which one.
+                let (inode, recorded) = (entry.inode, entry.file_type.to_u8());
+                on_fault(
+                    RecordFault::Type,
+                    ReadError::DirEntryType { inode, recorded },
+                )?;
             }
             if entry.inode != 0 {
                 // An entry naming an inode the filesystem does not have and an entry
@@ -14821,6 +14921,87 @@ mod tests {
     }
 
     #[test]
+    fn a_scan_names_what_an_inode_says_of_itself_that_cannot_be() {
+        // One file of each kind, and a word of each inode changed: a flag whose feature the
+        // filesystem does not have, a second block under a link, a size on a pipe, and an extent
+        // root with no room for what it holds and little more. The last is a directory whose own
+        // `.` says it is a file.
+        let m = |mode| Metadata::new(mode, Timestamp::from_secs(1_700_000_000));
+        let source = TreeBuilder::new()
+            .directory(b"/d".to_vec(), m(0o755))
+            .file(b"/f".to_vec(), vec![7; 4096], m(0o644))
+            .symlink(b"/l".to_vec(), vec![b't'; 100], m(0o777))
+            .fifo(b"/p".to_vec(), m(0o644));
+        let built = |options: FormatOptions| {
+            let image = format(source.clone(), 16 * MIB, options)
+                .unwrap()
+                .into_bytes();
+            let at = |path: &[u8]| {
+                let mut r = Reader::open(std::io::Cursor::new(&image)).unwrap();
+                assert!(r.scan().is_clean(), "{:?}", r.scan().anomalies());
+                inode_offset(&image, r.lookup_no_follow(path).unwrap().0)
+            };
+            let at = [&b"/d"[..], b"/f", b"/l", b"/p"].map(at);
+            (image, at)
+        };
+        let (flags, size, block) = (0x20, 0x04, 0x28);
+        let (extents, [d, f, _, p]) = built(opts_no_csum());
+        let (mapped, [.., link, _]) = built(opts_ext2());
+        let spare = {
+            let mut r = Reader::open(std::io::Cursor::new(&mapped)).unwrap();
+            let file = r.lookup(b"/f").unwrap().1;
+            get_u32(&file.block, 0)
+        };
+        let dot = record_at(&extents, b"/d", b".") + 7;
+        let cases: [(&[u8], usize, u32, &str); 7] = [
+            (
+                &extents,
+                d + flags,
+                0x4008_0000,
+                "carries the casefold flag on a filesystem without",
+            ),
+            (
+                &extents,
+                f + flags,
+                0x0008_0800,
+                "carries the encrypt flag on a filesystem without",
+            ),
+            (
+                &extents,
+                f + flags,
+                0x1000_0000,
+                "carries the inline_data flag on a filesystem without",
+            ),
+            (
+                &mapped,
+                link + block + 4,
+                spare,
+                "ends before a block the link maps",
+            ),
+            (
+                &extents,
+                p + size,
+                9,
+                "is one no device, pipe or socket has",
+            ),
+            // `eh_max` is the header's third word of sixteen bits, beside the depth.
+            (&extents, f + block + 4, 1, "eh_max"),
+            // The byte's neighbours are the record's name.
+            (
+                &extents,
+                dot,
+                get_u32(&extents, dot) & !0xff | 1,
+                "records file type 1 for inode",
+            ),
+        ];
+        for (image, at, word, says) in cases {
+            let mut bytes = image.to_vec();
+            bytes[at..at + 4].copy_from_slice(&word.to_le_bytes());
+            assert!(scan_says(&bytes, says), "{says}");
+        }
+    }
+
+    #[test]
     fn a_superblock_field_no_read_follows_is_held_to_its_bound() {
         // Each is a word a driver or a checker acts on and this reader does not, so the scan is
         // what says it is out of range.
@@ -14835,6 +15016,7 @@ mod tests {
             ("s_log_cluster_size", 0x1c, 2, 3),
             ("s_clusters_per_group", 0x24, 32768, 32767),
             ("s_journal_inum", 0xe0, 0, 8),
+            ("s_journal_uuid", 0xd0, 0, 1),
         ] {
             for (value, says) in [(sound, false), (wrong, true)] {
                 let mut bytes = image.clone();
@@ -14842,6 +15024,10 @@ mod tests {
                 assert_eq!(scan_says(&bytes, field), says, "{field} {value}");
             }
         }
+        // A journal the feature word promises and nothing names.
+        let mut bytes = image.clone();
+        bytes[held + 0x5c] |= 4;
+        assert!(scan_says(&bytes, "s_journal_inum"));
         let mut bytes = image.clone();
         bytes[held + 0xce..held + 0xd0].copy_from_slice(&1025u16.to_le_bytes());
         assert!(scan_says(&bytes, "s_reserved_gdt_blocks"));
