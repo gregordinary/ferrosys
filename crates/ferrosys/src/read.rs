@@ -2935,16 +2935,19 @@ impl<R: Read + Seek> Reader<R> {
             walk_dir_blocks: 0,
             passed: PassedDeviations::new(),
         };
+        // What a lenient open goes on past is kept as what any read does is.
+        if unsupported != 0 {
+            reader.note(&ReadError::UnsupportedIncompat { bits: unsupported });
+        }
         if needs_recovery {
             reader.recover()?;
-        } else if policy.is_fatal(Severity::Integrity)
-            && let Some(fault @ ReadError::JournalHoldsTransactions { .. }) =
-                reader.journal_at_rest_fault()
+        } else if let Some(fault @ ReadError::JournalHoldsTransactions { .. }) =
+            reader.journal_at_rest_fault()
         {
             // Read strictly, a filesystem whose log holds transactions it does not ask to
             // have recovered is refused: what its home blocks hold may not be what it holds.
             // A journal superblock that is damaged some other way is a scan's to report.
-            return Err(fault);
+            reader.pass(fault)?;
         }
         Ok(reader)
     }
@@ -3424,9 +3427,7 @@ impl<R: Read + Seek> Reader<R> {
         // Nothing of a replay that failed is kept.
         self.journal = None;
         self.table_cache = table_cache(self.block_size);
-        if self.policy.is_fatal(fault.anomaly().severity) {
-            return Err(fault);
-        }
+        self.pass(fault.clone())?;
         self.journal = Some(Box::new(Recovery {
             overlay: BTreeMap::new(),
             outcome: Outcome::NotReplayed(fault),
@@ -3447,10 +3448,8 @@ impl<R: Read + Seek> Reader<R> {
                 computed: s.computed,
             })
             .collect();
-        if let Some(first) = skipped.first()
-            && self.policy.is_fatal(first.anomaly().severity)
-        {
-            return Err(first.clone());
+        for fault in &skipped {
+            self.pass(fault.clone())?;
         }
         let report = JournalReplay {
             transactions: replay.transactions,
@@ -3472,8 +3471,8 @@ impl<R: Read + Seek> Reader<R> {
             });
         }
         let unsupported = unsupported_incompat(feature.incompat);
-        if unsupported != 0 && self.policy.is_fatal(Severity::Structural) {
-            return Err(ReadError::UnsupportedIncompat { bits: unsupported });
+        if unsupported != 0 {
+            self.pass(ReadError::UnsupportedIncompat { bits: unsupported })?;
         }
         self.sb = sb;
         self.sb_raw = sb_bytes;
@@ -4485,7 +4484,16 @@ impl<R: Read + Seek> Reader<R> {
     /// the image carries and the bounds of every reference it follows. It holds each name
     /// of an indexed directory to the leaf its hash leads to, and reports what a journal
     /// replay could not apply or skipped, and the state the last driver left the
-    /// filesystem in. It never stops at
+    /// filesystem in.
+    ///
+    /// What parts of the filesystem say of each other is held together as well, with or
+    /// without checksums: each bitmap to the counts beside it and to the filesystem's own
+    /// structures, each directory's entries to the inodes they name and its size to the blocks
+    /// it maps, and each inode in use to the entries that name it. One account it does not
+    /// hold is which file each block belongs to, so two files mapping one block, or a file
+    /// mapping a block its bitmap marks free, is a checker's to find.
+    ///
+    /// It never stops at
     /// the first finding and, like every read, never panics on malformed input. Apply a
     /// [`ReadPolicy`] threshold to the result with [`ScanReport::has_fatal`].
     ///
@@ -7586,9 +7594,15 @@ impl<R: Read + Seek> Reader<R> {
     ///
     /// What "refused" means is the policy's, and it is the same answer a name no directory
     /// could hold gets: a strict read stops at [`ReadError::DirEntryNoSuchInode`], and a
-    /// lenient one leaves the entry out and lets the scan report it. Two structurally
+    /// lenient one leaves the entry out, keeps the fault in
+    /// [`passed_deviations`](crate::FsTree::passed_deviations), and lets the scan report it. Two structurally
     /// equivalent faults in one record are not given opposite treatments, and a lenient read
     /// keeps the good entries beside the bad one — which is what it exists for.
+    ///
+    /// The directory itself is held to its size being the blocks it maps
+    /// ([`ReadError::SizeDisagreesWithMap`]) and to opening with its `.` and `..` and holding
+    /// neither elsewhere ([`ReadError::BadDotEntry`]). Which inode each of the two names is held
+    /// by a walk, which knows the directory's number and its parent's as an [`Inode`] does not.
     ///
     /// This is one of the reads [`Limits::max_walk_entries`] governs: a directory is a
     /// structure read whole, so the cap on how many entries one read gathers applies here
@@ -12781,6 +12795,40 @@ mod tests {
                     assert!(passed.iter().any(|f| f.detail.contains(says)), "{passed:?}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_lenient_open_keeps_what_it_went_on_past() {
+        // A feature this reader does not follow, and a log holding transactions the superblock
+        // does not ask to have recovered: a strict open refuses each, and a lenient one answers
+        // for it as for anything a read passes.
+        let image = format(TreeBuilder::new(), 64 * MIB, opts_no_csum())
+            .unwrap()
+            .into_bytes();
+        let log = {
+            let mut r = leniently(&image);
+            assert!(r.passed_deviations().is_empty());
+            r.journal_superblock_block().unwrap().expect("a journal") as usize * 4096
+        };
+        let cases: [(Damage<'_>, &str); 2] = [
+            (&|b| b[1024 + 0x63] = 0x40, "0x40000000"),
+            (
+                &|b| b[log + 0x1f] = 1,
+                &ReadError::JournalHoldsTransactions { start: 1 }.to_string(),
+            ),
+        ];
+        for (damage, says) in cases {
+            let mut bytes = image.clone();
+            damage(&mut bytes);
+            assert!(
+                Reader::open(std::io::Cursor::new(&bytes)).is_err(),
+                "{says}"
+            );
+            let r = leniently(&bytes);
+            let passed = r.passed_deviations().findings();
+            assert_eq!(passed.len(), 1, "{passed:?}");
+            assert!(passed[0].detail.contains(says), "{says}: {passed:?}");
         }
     }
 
