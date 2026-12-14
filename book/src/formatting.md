@@ -2492,7 +2492,8 @@ address.
 complete btrfs:
 
 - Ten trees, and one more per subvolume. The ten are the chunk, device, extent, root,
-  filesystem, checksum, UUID, free-space, block-group, and data-relocation trees.
+  filesystem, checksum, UUID, free-space, block-group, and data-relocation trees. A request
+  that clears `free-space-tree` or `block-group-tree` leaves that tree out.
 - Every block checksummed.
 - Every allocated block recorded in the extent tree, with the tree that owns it.
 - A checksum beside every sector of file data, in the algorithm the plan names.
@@ -2585,7 +2586,8 @@ profiles' minimum. Its `Slack` is room for file data. That is the space left in 
 chunks, and the device space no chunk claims shared out between the data profile's copies.
 
 A source holding what `btrfs check` refuses is refused before the destination opens. That is
-a link target that is empty, holds a NUL, or is a sector or longer. It is also a name
+a link target that is empty, holds a NUL, or is a sector or longer. A target of 4096 bytes
+or more is refused at any sector size, being longer than a path. It is also a name
 holding a NUL, or an attribute name past 255 bytes. So is a device number wider than its
 field, and more names sharing a hash than one record joins.
 

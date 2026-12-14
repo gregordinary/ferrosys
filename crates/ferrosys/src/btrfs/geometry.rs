@@ -831,12 +831,11 @@ const fn is_block_size(bytes: u32) -> bool {
 /// The feature words a filesystem will carry, with what the geometry implies folded in.
 ///
 /// Three things happen here that a caller cannot state. `BIG_METADATA` is set exactly where a
-/// tree block exceeds four kibibytes, so it follows from the node size rather than from a
-/// request. btrfs(5) states the bit against the page size; four kibibytes is where the pinned
+/// tree block exceeds four kibibytes, so it follows from the node size: a request that clears
+/// it there still carries it, and one that names it at four kibibytes is refused. btrfs(5) states the bit against the page size; four kibibytes is where the pinned
 /// baseline sets it on a host of 4 KiB pages (observed), and a rule that does not depend on the
-/// host — a word written per request would be wrong
-/// on the one node size where the bit does not belong and right by transcription everywhere
-/// else. `FREE_SPACE_TREE_VALID` says the free-space tree that is there describes the
+/// host — a word written per request would be wrong on the one node size where the bit does not
+/// belong and right by transcription everywhere else. `FREE_SPACE_TREE_VALID` says the free-space tree that is there describes the
 /// filesystem, so it is carried exactly where the tree is, whichever way the request has it:
 /// the format's tooling takes one word for the pair, and the pinned baseline writes neither
 /// bit where that word is cleared (observed). And a feature whose prerequisites were not asked

@@ -1206,8 +1206,9 @@ geometry (btrfs):
                        mixed-backref and skinny-metadata name the form every record here
                        is written in, so a list that leaves either cleared is refused.
                        metadata-uuid and default-subvol are set by --metadata-uuid and
-                       --default-subvol, and free-space-tree-valid goes with
-                       free-space-tree
+                       --default-subvol; free-space-tree-valid goes with
+                       free-space-tree, and big-metadata with a tree block longer
+                       than 4 KiB
 
 determinism (ext):
   --fixed-time SECS    force every inode's times to this value, whatever the source says

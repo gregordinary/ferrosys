@@ -185,9 +185,11 @@ pub enum ModelError {
         /// The offending path.
         path: Vec<u8>,
     },
-    /// A symbolic link's target is empty, holds a NUL, or is a sector or longer. Observed: the
-    /// pinned `btrfs check` refuses an empty target as a bad file extent and one of a sector or
-    /// more as an inline extent too large, and a link's readers take its target as a C string.
+    /// A symbolic link's target is empty, holds a NUL, or is longer than `limit`, which is one
+    /// byte short of a sector and at most 4095. Observed: the pinned `btrfs check` refuses an
+    /// empty target as a bad file extent and one of a sector or more as an inline extent too
+    /// large. A link's readers take its target as a C string, and one of 4096 bytes is longer
+    /// than any path (`PATH_MAX`, its NUL included), whatever the sector holds.
     #[error(
         "{}: a link target of {bytes} bytes, empty, or holding a NUL; a target here is 1 to \
          {limit} bytes",
