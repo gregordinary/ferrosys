@@ -58,7 +58,7 @@ use crate::time::Timestamp;
 use crate::xattr::Xattr;
 
 /// The reserved inode mapping the reserved group-descriptor-table blocks.
-const RESIZE_INO: u32 = 7;
+pub(crate) const RESIZE_INO: u32 = 7;
 
 /// Relabel an out-of-space failure as the journal's own.
 ///
