@@ -52,6 +52,7 @@
 //! too, and defaults to being the same value rather than a second one.
 
 use std::io::{Cursor, Seek, Write};
+use std::sync::Arc;
 
 use crate::Timestamp;
 use crate::fidelity::FidelityReport;
@@ -840,11 +841,12 @@ pub fn format(
 /// Only the blocks the filesystem occupies are written and nothing is read back, so a file
 /// destination stays sparse and the image never exists in memory. What this costs in memory is
 /// the source's entry records, the records of every tree built from them, and one window of a
-/// file's bytes — a file named by range is read a mebibyte at a time as it is placed. Of those
-/// trees, the checksum tree grows with the bytes the files hold, one digest of the filesystem's
-/// checksum algorithm for each sector of them, and the rest with the number of entries. None of
-/// it grows with the volume, so a volume far larger than this machine's memory is a file that
-/// stays sparse.
+/// file's bytes — a file named by range is read a mebibyte at a time as it is placed. The trees
+/// grow with the number of entries. The checksum tree is the one that grows with the bytes the
+/// files hold, one digest of the filesystem's checksum algorithm for each sector of them, and
+/// it is written a leaf at a time beside the data it covers: what is kept of it is sixteen
+/// bytes for each record, which covers many sectors. None of it grows with the volume, so a
+/// volume far larger than this machine's memory is a file that stays sparse.
 ///
 /// The sink is extended to `volume_bytes`, and every byte of it that is not written must read
 /// back as zero — a freshly created file, or one truncated to zero length, satisfies that.
@@ -870,9 +872,9 @@ pub fn format_to<W: Write + Seek>(
 struct Prepared {
     model: BtrfsModel,
     layout: BtrfsLayout,
-    /// Every tree, with every block addressed. The checksum tree's records are sized and
-    /// keyed and hold no digest: a write fills a copy of them as it writes the bytes they
-    /// cover.
+    /// Every tree, with every block addressed. The checksum tree is the one whose records are
+    /// not here: each is known by the address it covers from and its length, and a write
+    /// produces its digests from the bytes they cover as it writes those.
     filesystem: Filesystem,
     /// Where every byte of every file goes.
     data: DataPlan,
@@ -1083,10 +1085,59 @@ struct Record {
     data: Vec<u8>,
 }
 
-impl Record {
-    /// Bytes this record costs a leaf: its data, and the array entry describing it.
-    fn cost(&self) -> usize {
-        self.data.len() + Item::SIZE
+/// One record of the checksum tree: where the run of sectors it covers begins, and how many
+/// bytes of digest it holds for them.
+///
+/// Its bytes are the digests of data a format has yet to write, so a plan holds what its place
+/// in the tree depends on and no more. There is a digest for every sector of every file, which
+/// makes them the one part of a filesystem's metadata that grows with how much its files hold.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct SumRecord {
+    logical: u64,
+    bytes: u32,
+}
+
+impl SumRecord {
+    const fn key(self) -> DiskKey {
+        DiskKey::new(objectid::EXTENT_CSUM, ItemType::EXTENT_CSUM, self.logical)
+    }
+}
+
+/// What one tree holds, in key order.
+///
+/// Shared rather than owned, since a layout is worked out in rounds and what most trees hold is
+/// the same in each.
+#[derive(Clone)]
+enum Contents {
+    /// Every record with its bytes.
+    Records(Arc<Vec<Record>>),
+    /// The checksum tree's records, whose bytes the write produces.
+    Sums(Arc<Vec<SumRecord>>),
+}
+
+impl Contents {
+    fn of(records: Vec<Record>) -> Self {
+        Contents::Records(Arc::new(records))
+    }
+
+    /// How the records divide into blocks.
+    fn shape(&self, node_size: u32) -> Result<Shape, FormatError> {
+        match self {
+            Contents::Records(records) => shape(records, node_size),
+            Contents::Sums(records) => divide(
+                records.iter().map(|record| record.bytes as usize),
+                node_size,
+            ),
+        }
+    }
+
+    /// The key of record `index`, or the lowest there is where the tree holds none.
+    fn key(&self, index: usize) -> DiskKey {
+        match self {
+            Contents::Records(records) => records.get(index).map(|record| record.key),
+            Contents::Sums(records) => records.get(index).map(|record| record.key()),
+        }
+        .unwrap_or(DiskKey::MIN)
     }
 }
 
@@ -1126,15 +1177,22 @@ impl Shape {
 /// [`FormatError::RecordTooLarge`] where one record is larger than a whole leaf, which no
 /// packing can place.
 fn shape(records: &[Record], node_size: u32) -> Result<Shape, FormatError> {
+    divide(records.iter().map(|record| record.data.len()), node_size)
+}
+
+/// [`shape`], from how many bytes of data each record holds, which is all a division into
+/// leaves depends on.
+fn divide(lengths: impl Iterator<Item = usize>, node_size: u32) -> Result<Shape, FormatError> {
     let capacity = node_size as usize - Header::SIZE;
     let mut leaves = Vec::new();
     let mut count = 0usize;
     let mut used = 0usize;
-    for record in records {
-        let cost = record.cost();
+    for bytes in lengths {
+        // A record costs a leaf its data and the array entry describing it.
+        let cost = bytes + Item::SIZE;
         if cost > capacity {
             return Err(FormatError::RecordTooLarge {
-                bytes: record.data.len(),
+                bytes,
                 capacity: capacity - Item::SIZE,
             });
         }
@@ -1439,16 +1497,16 @@ fn plan_data(
     Ok(DataPlan { per_object })
 }
 
-/// The checksum tree's records: their keys and their lengths, with no checksum in them yet.
+/// The checksum tree's records: where each begins and how long it is.
 ///
 /// One record per run of consecutive addresses, capped at [`MAX_CSUM_RECORD`] bytes of checksum
 /// so that a leaf holds more than one. The cap is the same constant the reservation counted
 /// against, which is what makes that count exact rather than an approximation of this.
-fn csum_records(data: &DataPlan, sector_size: u32, checksum: ChecksumType) -> Vec<Record> {
+fn sum_records(data: &DataPlan, sector_size: u32, checksum: ChecksumType) -> Vec<SumRecord> {
     let sector = u64::from(sector_size);
     let digest = checksum.digest_len() as u64;
     let per_record = MAX_CSUM_RECORD / digest;
-    let mut records: Vec<Record> = Vec::new();
+    let mut records: Vec<SumRecord> = Vec::new();
     // One past the last address the record being filled covers, so a run that begins here
     // continues it and a run that begins anywhere else starts a record of its own.
     let mut covered = 0;
@@ -1456,22 +1514,22 @@ fn csum_records(data: &DataPlan, sector_size: u32, checksum: ChecksumType) -> Ve
         let mut at = extent.logical;
         while at < extent.logical_end() {
             let room = match records.last() {
-                Some(last) if at == covered => per_record - last.data.len() as u64 / digest,
+                Some(last) if at == covered => per_record - u64::from(last.bytes) / digest,
                 _ => 0,
             };
             if room == 0 {
-                records.push(Record {
-                    key: DiskKey::new(objectid::EXTENT_CSUM, ItemType::EXTENT_CSUM, at),
-                    data: Vec::new(),
+                records.push(SumRecord {
+                    logical: at,
+                    bytes: 0,
                 });
             }
             let last = records
                 .last_mut()
                 .expect("a record was just pushed or found");
-            let room = per_record - last.data.len() as u64 / digest;
+            let room = per_record - u64::from(last.bytes) / digest;
             let sectors = ((extent.logical_end() - at) / sector).min(room);
-            last.data
-                .resize(last.data.len() + (sectors * digest) as usize, 0);
+            // Held to `MAX_CSUM_RECORD`, which is well inside the field.
+            last.bytes += (sectors * digest) as u32;
             at += sectors * sector;
             covered = at;
         }
@@ -1479,60 +1537,106 @@ fn csum_records(data: &DataPlan, sector_size: u32, checksum: ChecksumType) -> Ve
     records
 }
 
-/// The checksum tree's records, being filled in the order the data is written.
+/// The checksum tree's leaves, written in the order the data is, each as the last sector it
+/// covers is.
 ///
-/// The records were sized from the same extent list this walks, so the two agree by
+/// The records were sized from the same extent list the data pass walks, so the two agree by
 /// construction — and [`finish`](Self::finish) is what says so rather than leaving it assumed.
-struct CsumFill<'a> {
-    records: &'a mut [Record],
-    checksum: ChecksumType,
-    at: usize,
-    offset: usize,
+struct SumLeaves<'a> {
+    tree: &'a BuiltTree,
+    records: &'a [SumRecord],
+    blocks: BlockWriter<'a>,
+    /// The leaf being filled, and the first record in it.
+    leaf: usize,
+    first: usize,
+    /// The digests of that leaf so far, in the order its records hold them, and how many bytes
+    /// of them it holds when it is whole.
+    digests: Vec<u8>,
+    whole: usize,
 }
 
-impl<'a> CsumFill<'a> {
-    fn new(records: &'a mut [Record], checksum: ChecksumType) -> Self {
-        Self {
+impl<'a> SumLeaves<'a> {
+    fn new(tree: &'a BuiltTree, blocks: BlockWriter<'a>) -> Self {
+        let Contents::Sums(records) = &tree.contents else {
+            unreachable!("the checksum tree is placed from the sizes of its records")
+        };
+        let mut leaves = Self {
+            tree,
             records,
-            checksum,
-            at: 0,
-            offset: 0,
-        }
+            blocks,
+            leaf: 0,
+            first: 0,
+            digests: Vec::new(),
+            whole: 0,
+        };
+        leaves.whole = leaves.bytes_of_leaf();
+        leaves
     }
 
-    /// Record one sector's checksum: the digest, without the zeros a metadata object's field
-    /// pads it with.
-    fn push(&mut self, sector: &[u8]) {
-        let (field, len) = (self.checksum.field(sector), self.checksum.digest_len());
-        while self
-            .records
-            .get(self.at)
-            .is_some_and(|record| self.offset == record.data.len())
-        {
-            self.at += 1;
-            self.offset = 0;
-        }
-        let record = &mut self.records[self.at];
-        record.data[self.offset..self.offset + len].copy_from_slice(&field[..len]);
-        self.offset += len;
+    /// The records of the leaf being filled.
+    fn in_leaf(&self) -> &'a [SumRecord] {
+        let held = self.tree.shape.leaves.get(self.leaf).copied().unwrap_or(0);
+        &self.records[self.first..self.first + held]
     }
 
-    /// Assert that every checksum the records were sized for was supplied.
-    fn finish(self) {
-        let filled = self.records[..self.at]
+    fn bytes_of_leaf(&self) -> usize {
+        self.in_leaf()
             .iter()
-            .map(|record| record.data.len())
-            .sum::<usize>()
-            + self.offset;
-        let wanted = self
-            .records
-            .iter()
-            .map(|record| record.data.len())
-            .sum::<usize>();
-        assert_eq!(
-            filled, wanted,
+            .map(|record| record.bytes as usize)
+            .sum()
+    }
+
+    /// Take one sector's checksum: the digest, without the zeros a metadata object's field
+    /// pads it with. A leaf this completes is written.
+    fn push<W: Write + Seek>(
+        &mut self,
+        sink: &mut ByteSink<W>,
+        sector: &[u8],
+    ) -> Result<(), FormatError> {
+        let checksum = self.blocks.layout.checksum;
+        let field = checksum.field(sector);
+        self.digests
+            .extend_from_slice(&field[..checksum.digest_len()]);
+        if self.digests.len() == self.whole {
+            self.write(sink)?;
+        }
+        Ok(())
+    }
+
+    /// Write the leaf being filled, whose digests are all here, and begin the next.
+    fn write<W: Write + Seek>(&mut self, sink: &mut ByteSink<W>) -> Result<(), FormatError> {
+        let records = self.in_leaf();
+        let mut at = 0;
+        let filled = records.iter().map(|record| {
+            let from = at;
+            at += record.bytes as usize;
+            (record.key(), &self.digests[from..at])
+        });
+        self.blocks.leaf(
+            sink,
+            self.tree.objectid,
+            self.tree.levels[0][self.leaf],
+            records.len(),
+            filled,
+        )?;
+        self.first += records.len();
+        self.leaf += 1;
+        self.digests.clear();
+        self.whole = self.bytes_of_leaf();
+        Ok(())
+    }
+
+    /// Write the one leaf of a tree with no records, and assert that every checksum the records
+    /// were sized for was supplied.
+    fn finish<W: Write + Seek>(mut self, sink: &mut ByteSink<W>) -> Result<(), FormatError> {
+        if self.records.is_empty() {
+            self.write(sink)?;
+        }
+        assert!(
+            self.leaf == self.tree.shape.leaves.len() && self.digests.is_empty(),
             "the checksum tree was sized for bytes the data pass did not produce"
         );
+        Ok(())
     }
 }
 
@@ -1547,7 +1651,7 @@ fn write_data<W: Write + Seek>(
     model: &BtrfsModel,
     layout: &BtrfsLayout,
     data: &DataPlan,
-    csums: &mut CsumFill<'_>,
+    csums: &mut SumLeaves<'_>,
 ) -> Result<(), FormatError> {
     let sector = layout.sector_size as usize;
     let mut buffer = Vec::new();
@@ -1576,7 +1680,7 @@ fn write_data<W: Write + Seek>(
                     buffer.resize(n as usize, 0);
                     content.read_at(from, &mut buffer[..held as usize])?;
                     for at in (0..buffer.len()).step_by(sector) {
-                        csums.push(&buffer[at..at + sector]);
+                        csums.push(sink, &buffer[at..at + sector])?;
                     }
                     for offset in copies_of(layout, extent.logical) {
                         sink.write_at(offset + done, &buffer)?;
@@ -1595,7 +1699,7 @@ fn write_data<W: Write + Seek>(
 /// One tree of the filesystem: what it holds, and where each of its blocks sits.
 struct BuiltTree {
     objectid: u64,
-    records: Vec<Record>,
+    contents: Contents,
     shape: Shape,
     /// One entry per level, leaves first: the address of every block of that level, in key
     /// order. The last level holds exactly one address, the root's.
@@ -1603,25 +1707,25 @@ struct BuiltTree {
 }
 
 impl BuiltTree {
-    /// Shape `records`, take the addresses the shape needs, and slice them into levels.
+    /// Shape `contents`, take the addresses the shape needs, and slice them into levels.
     fn place(
         objectid: u64,
-        records: Vec<Record>,
+        contents: Contents,
         layout: &BtrfsLayout,
         allocation: &mut Allocation,
         kind: BlockGroupFlags,
     ) -> Result<Self, FormatError> {
-        let shape = shape(&records, layout.node_size)?;
+        let shape = contents.shape(layout.node_size)?;
         let addresses = allocation
             .take(layout, kind, shape.blocks())
             .ok_or_else(|| exhausted(layout, allocation, kind))?;
-        Ok(Self::from_addresses(objectid, records, shape, addresses))
+        Ok(Self::from_addresses(objectid, contents, shape, addresses))
     }
 
     /// The same, for a tree whose addresses were taken before its records were known.
     fn from_addresses(
         objectid: u64,
-        records: Vec<Record>,
+        contents: Contents,
         shape: Shape,
         addresses: Vec<u64>,
     ) -> Self {
@@ -1637,10 +1741,20 @@ impl BuiltTree {
         }
         Self {
             objectid,
-            records,
+            contents,
             shape,
             levels,
         }
+    }
+
+    /// The first record of every leaf and the one past the last of it, in key order.
+    fn leaves(&self) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+        let mut from = 0;
+        self.shape.leaves.iter().map(move |&held| {
+            let range = from..from + held;
+            from += held;
+            range
+        })
     }
 
     /// The tree's top block, which is what a root item or the superblock points at.
@@ -1793,8 +1907,9 @@ struct Round {
 struct Placed {
     allocation: Allocation,
     data: DataPlan,
-    /// One entry per subvolume, in the model's order: its records, ready but for nothing.
-    subvolume_records: Vec<Vec<Record>>,
+    /// What each tree holds that no round changes: every subvolume's and the checksum tree's,
+    /// by the tree's id.
+    settled: std::collections::BTreeMap<u64, Contents>,
 }
 
 /// Assemble every tree and give every block an address.
@@ -1812,19 +1927,17 @@ fn assemble(
 ) -> Result<(Filesystem, DataPlan), FormatError> {
     let mut allocation = Allocation::new(layout);
     let data = plan_data(model, layout, &mut allocation)?;
-    let mut subvolume_records = Vec::with_capacity(model.subvolumes.len());
-    for (index, subvolume) in model.subvolumes.iter().enumerate() {
-        subvolume_records.push(fs_tree_records(
-            subvolume,
-            &data.per_object[index],
-            model,
-            layout,
-        )?);
+    let mut settled = std::collections::BTreeMap::new();
+    for (subvolume, extents) in model.subvolumes.iter().zip(&data.per_object) {
+        let records = fs_tree_records(subvolume, extents, model, layout)?;
+        settled.insert(subvolume.id, Contents::of(records));
     }
+    let sums = sum_records(&data, layout.sector_size, layout.checksum);
+    settled.insert(objectid::CSUM_TREE, Contents::Sums(Arc::new(sums)));
     let placed = Placed {
         allocation,
         data,
-        subvolume_records,
+        settled,
     };
 
     let mut extent_blocks = 1u64;
@@ -1857,7 +1970,7 @@ fn lay_out(
     // the map has been read, which is the whole reason that block group exists.
     trees.push(BuiltTree::place(
         objectid::CHUNK_TREE,
-        chunk_tree_records(layout, options, volume_bytes),
+        Contents::of(chunk_tree_records(layout, options, volume_bytes)),
         layout,
         &mut allocation,
         BlockGroupFlags::SYSTEM,
@@ -1875,19 +1988,12 @@ fn lay_out(
                 .ok_or_else(|| exhausted(layout, &allocation, BlockGroupFlags::METADATA))?;
             continue;
         }
-        let records = match model
-            .subvolumes
-            .iter()
-            .position(|subvolume| subvolume.id == objectid)
-        {
-            Some(index) => placed.subvolume_records[index].clone(),
-            None => match objectid {
+        let contents = match placed.settled.get(&objectid) {
+            Some(contents) => contents.clone(),
+            None => Contents::of(match objectid {
                 objectid::DEV_TREE => dev_tree_records(layout, options),
                 objectid::DATA_RELOC_TREE => relocation_tree_records(options, layout.node_size),
                 objectid::UUID_TREE => uuid_tree_records(model),
-                objectid::CSUM_TREE => {
-                    csum_records(&placed.data, layout.sector_size, layout.checksum)
-                }
                 objectid::BLOCK_GROUP_TREE => block_group_records(layout, &allocation),
                 objectid::FREE_SPACE_TREE => {
                     free_space_tree_settled(layout, &allocation, extent_blocks, model, options)?
@@ -1899,11 +2005,11 @@ fn lay_out(
                     options,
                     compat_ro,
                 ),
-            },
+            }),
         };
         trees.push(BuiltTree::place(
             objectid,
-            records,
+            contents,
             layout,
             &mut allocation,
             BlockGroupFlags::METADATA,
@@ -1955,9 +2061,12 @@ fn settle(
         records,
         shape: divided,
     } = round;
+    // Placed by the shape alone: there is a record for every extent of every file, and these
+    // are the ones about to be built again.
+    drop(records);
     filesystem.trees.push(BuiltTree::from_addresses(
         objectid::EXTENT_TREE,
-        records,
+        Contents::of(Vec::new()),
         divided,
         reserved,
     ));
@@ -1977,7 +2086,7 @@ fn settle(
         "the extent tree changed shape once its own blocks had levels, and its blocks were \
          addressed against the shape it had"
     );
-    filesystem.trees[at].records = records;
+    filesystem.trees[at].contents = Contents::of(records);
 
     refill(&mut filesystem, model, layout, options)?;
     Ok(filesystem)
@@ -2034,7 +2143,7 @@ fn refill(
             "tree {objectid} changed shape once its records held real values, and its blocks \
              were addressed against the shape it had"
         );
-        filesystem.trees[at].records = records;
+        filesystem.trees[at].contents = Contents::of(records);
     }
     Ok(())
 }
@@ -3030,61 +3139,41 @@ fn write_filesystem<W: Write + Seek>(
     } = prepared;
     let slack = *slack;
     let mut sink = ByteSink::new(sink);
-    let metadata_id = options.metadata_id();
 
-    // The file data first, because writing it is what produces the checksums the checksum tree's
-    // records were sized for. A copy of those records is filled rather than the plan's own, so
-    // one plan writes any number of times, and filling changes no record's length — so nothing
-    // here can move a leaf boundary the addresses were handed out against. The assertion that
-    // every one of them was filled is `CsumFill::finish`.
-    let mut csum_records = filesystem.tree(objectid::CSUM_TREE).records.clone();
-    let mut fill = CsumFill::new(&mut csum_records, layout.checksum);
-    write_data(&mut sink, model, layout, data, &mut fill)?;
-    fill.finish();
+    // The file data first, because writing it is what produces the checksums: each leaf of the
+    // checksum tree is written as the last sector it covers is. Nothing of the plan changes, so
+    // one plan writes any number of times.
+    let mut sums = SumLeaves::new(
+        filesystem.tree(objectid::CSUM_TREE),
+        BlockWriter::new(layout, options),
+    );
+    write_data(&mut sink, model, layout, data, &mut sums)?;
+    sums.finish(&mut sink)?;
 
-    let mut block = vec![0u8; layout.node_size as usize];
+    let mut blocks = BlockWriter::new(layout, options);
     for tree in &filesystem.trees {
-        let records = if tree.objectid == objectid::CSUM_TREE {
-            &csum_records
-        } else {
-            &tree.records
-        };
         // Bottom up, so that each level is written knowing the lowest key of every block
         // beneath it — which is what an internal node records for each of its children.
-        let mut below: Vec<DiskKey> = Vec::new();
-        for (level, addresses) in tree.levels.iter().enumerate() {
+        let mut below: Vec<DiskKey> = tree
+            .leaves()
+            .map(|range| tree.contents.key(range.start))
+            .collect();
+        if let Contents::Records(records) = &tree.contents {
+            for (range, &address) in tree.leaves().zip(&tree.levels[0]) {
+                let records = &records[range];
+                let held = records.iter().map(|r| (r.key, r.data.as_slice()));
+                blocks.leaf(&mut sink, tree.objectid, address, records.len(), held)?;
+            }
+        }
+        for (level, addresses) in tree.levels.iter().enumerate().skip(1) {
             let mut keys = Vec::with_capacity(addresses.len());
             for (within, &address) in addresses.iter().enumerate() {
-                block.fill(0);
-                let header = Header {
-                    csum: [0; CSUM_FIELD_LEN],
-                    fsid: metadata_id,
-                    bytenr: address,
-                    flags: HEADER_FLAG_WRITTEN
-                        | (u64::from(BACKREF_REV_MIXED) << BACKREF_REV_SHIFT),
-                    chunk_tree_uuid: options.chunk_tree_uuid,
-                    generation: GENERATION,
-                    owner: tree.objectid,
-                    nritems: 0,
-                    level: level as u8,
-                };
-                keys.push(if level == 0 {
-                    let from: usize = tree.shape.leaves[..within].iter().sum();
-                    let records = &records[from..from + tree.shape.leaves[within]];
-                    write_leaf(&mut block, &header, records, layout.checksum)
-                } else {
-                    let range = children_range(below.len(), addresses.len(), within);
-                    let children: Vec<(DiskKey, u64)> = range
-                        .clone()
+                let children: Vec<(DiskKey, u64)> =
+                    children_range(below.len(), addresses.len(), within)
                         .map(|at| (below[at], tree.levels[level - 1][at]))
                         .collect();
-                    write_node(&mut block, &header, &children, layout.checksum)
-                });
-                // A block goes to every copy of the logical space holding it, which is what
-                // makes a replicated block group protect anything at all.
-                for offset in copies_of(layout, address) {
-                    sink.write_at(offset, &block)?;
-                }
+                keys.push(children.first().map_or(DiskKey::MIN, |&(key, _)| key));
+                blocks.node(&mut sink, tree.objectid, address, level as u8, &children)?;
             }
             below = keys;
         }
@@ -3138,61 +3227,110 @@ fn copies_of(layout: &BtrfsLayout, logical: u64) -> impl Iterator<Item = u64> + 
         })
 }
 
-/// Fill a leaf the way the format fills one: the item array growing forward from the header,
-/// and the item data growing backward from the end of the block. Answers its lowest key.
-fn write_leaf(
-    block: &mut [u8],
-    header: &Header,
-    records: &[Record],
-    checksum: ChecksumType,
-) -> DiskKey {
-    let mut head = *header;
-    head.nritems = records.len() as u32;
-    head.write_to(block);
-
-    let mut data_end = block.len();
-    for (index, record) in records.iter().enumerate() {
-        data_end -= record.data.len();
-        block[data_end..data_end + record.data.len()].copy_from_slice(&record.data);
-        Item {
-            key: record.key,
-            offset: (data_end - Header::SIZE) as u32,
-            size: record.data.len() as u32,
-        }
-        .write_to(&mut block[Header::SIZE + index * Item::SIZE..]);
-    }
-    assert!(
-        Header::SIZE + records.len() * Item::SIZE <= data_end,
-        "a leaf's item array and its data met, which the shaping exists to prevent"
-    );
-    checksum.seal(block);
-    records.first().map_or(DiskKey::MIN, |record| record.key)
+/// Writes tree blocks: each built in one buffer, sealed, and put at every copy of the logical
+/// space holding it, which is what makes a replicated block group protect anything at all.
+struct BlockWriter<'a> {
+    layout: &'a BtrfsLayout,
+    options: &'a FormatOptions,
+    block: Vec<u8>,
 }
 
-/// Fill an internal node with its children. Answers its lowest key, which is its first child's.
-fn write_node(
-    block: &mut [u8],
-    header: &Header,
-    children: &[(DiskKey, u64)],
-    checksum: ChecksumType,
-) -> DiskKey {
-    assert!(
-        Header::SIZE + children.len() * KeyPtr::SIZE <= block.len(),
-        "an internal node was given more children than a block holds, which the fan-out the          shaping divided by exists to prevent"
-    );
-    let mut head = *header;
-    head.nritems = children.len() as u32;
-    head.write_to(block);
-    for (index, &(key, blockptr)) in children.iter().enumerate() {
-        KeyPtr {
-            key,
-            blockptr,
-            generation: GENERATION,
+impl<'a> BlockWriter<'a> {
+    fn new(layout: &'a BtrfsLayout, options: &'a FormatOptions) -> Self {
+        Self {
+            layout,
+            options,
+            block: vec![0u8; layout.node_size as usize],
         }
-        .write_to(&mut block[Header::SIZE + index * KeyPtr::SIZE..]);
     }
-    checksum.seal(block);
-    children.first().map_or(DiskKey::MIN, |&(key, _)| key)
+
+    /// Clear the buffer and head it as the block at `address`, `level` above the leaves of tree
+    /// `owner`, holding `held` records or children.
+    fn begin(&mut self, owner: u64, address: u64, level: u8, held: usize) {
+        self.block.fill(0);
+        Header {
+            csum: [0; CSUM_FIELD_LEN],
+            fsid: self.options.metadata_id(),
+            bytenr: address,
+            flags: HEADER_FLAG_WRITTEN | (u64::from(BACKREF_REV_MIXED) << BACKREF_REV_SHIFT),
+            chunk_tree_uuid: self.options.chunk_tree_uuid,
+            generation: GENERATION,
+            owner,
+            nritems: held as u32,
+            level,
+        }
+        .write_to(&mut self.block);
+    }
+
+    /// Seal the block in the buffer and write it at each copy of `address`.
+    fn put<W: Write + Seek>(
+        &mut self,
+        sink: &mut ByteSink<W>,
+        address: u64,
+    ) -> Result<(), FormatError> {
+        self.layout.checksum.seal(&mut self.block);
+        for offset in copies_of(self.layout, address) {
+            sink.write_at(offset, &self.block)?;
+        }
+        Ok(())
+    }
+
+    /// Write the leaf at `address` of tree `owner`, holding the `held` records `records`
+    /// yields, the way the format fills one: the item array growing forward from the header, and
+    /// the item data growing backward from the end of the block.
+    fn leaf<'r, W: Write + Seek>(
+        &mut self,
+        sink: &mut ByteSink<W>,
+        owner: u64,
+        address: u64,
+        held: usize,
+        records: impl Iterator<Item = (DiskKey, &'r [u8])>,
+    ) -> Result<(), FormatError> {
+        self.begin(owner, address, 0, held);
+        let mut data_end = self.block.len();
+        for (index, (key, data)) in records.enumerate() {
+            data_end -= data.len();
+            self.block[data_end..data_end + data.len()].copy_from_slice(data);
+            Item {
+                key,
+                offset: (data_end - Header::SIZE) as u32,
+                size: data.len() as u32,
+            }
+            .write_to(&mut self.block[Header::SIZE + index * Item::SIZE..]);
+        }
+        assert!(
+            Header::SIZE + held * Item::SIZE <= data_end,
+            "a leaf's item array and its data met, which the shaping exists to prevent"
+        );
+        self.put(sink, address)
+    }
+
+    /// Write the internal node at `address` of tree `owner`, `level` above the leaves, with its
+    /// children: each the lowest key of a block below, and where that block is.
+    fn node<W: Write + Seek>(
+        &mut self,
+        sink: &mut ByteSink<W>,
+        owner: u64,
+        address: u64,
+        level: u8,
+        children: &[(DiskKey, u64)],
+    ) -> Result<(), FormatError> {
+        assert!(
+            Header::SIZE + children.len() * KeyPtr::SIZE <= self.block.len(),
+            "an internal node was given more children than a block holds, which the fan-out the \
+             shaping divided by exists to prevent"
+        );
+        self.begin(owner, address, level, children.len());
+        for (index, &(key, blockptr)) in children.iter().enumerate() {
+            KeyPtr {
+                key,
+                blockptr,
+                generation: GENERATION,
+            }
+            .write_to(&mut self.block[Header::SIZE + index * KeyPtr::SIZE..]);
+        }
+        self.put(sink, address)
+    }
 }
 
 /// The superblock describing the finished filesystem.
@@ -3423,6 +3561,85 @@ mod tests {
         assert_eq!(subvolume.otime, TIME);
         assert!(!subvolume.read_only);
         assert!(reader.scan().is_clean(), "{:?}", reader.scan().anomalies());
+    }
+
+    #[test]
+    fn a_plan_holds_the_checksum_trees_places_and_none_of_its_digests() {
+        // Sixty-four gibibytes of a file, which no page of the host holds: thirty-two bytes of
+        // digest for each of its sectors is half a gibibyte, and what the plan keeps of them
+        // is where each record begins and how long it is.
+        let host = tempfile::tempfile().expect("a file");
+        let len = 64u64 << 30;
+        host.set_len(len).expect("a sparse file");
+        let range = crate::FileRange::new(Arc::new(host), "sparse", 0, len);
+        let source = TreeBuilder::new().file(
+            b"/sparse".to_vec(),
+            crate::FileContent::Range(range),
+            Metadata::new(0o644, TIME),
+        );
+        let mut options = options();
+        options.plan = options.plan.checksum(ChecksumType::Sha256);
+        let plan = FormatPlan::new(source, 80 << 30, options).expect("it plans");
+        let tree = plan.prepared.filesystem.tree(objectid::CSUM_TREE);
+        let Contents::Sums(records) = &tree.contents else {
+            panic!("the checksum tree is planned from its records' sizes");
+        };
+        let digests: u64 = records.iter().map(|record| u64::from(record.bytes)).sum();
+        assert_eq!(digests, len / 4096 * 32, "a digest for every sector");
+        let held = records.len() * std::mem::size_of::<SumRecord>();
+        assert!(
+            held as u64 * 100 < digests,
+            "{held} bytes held for {digests} of digest"
+        );
+        // The places are in order and cover the data with nothing between them, so the leaves
+        // a write produces from the data's own order are the ones placed here.
+        for pair in records.windows(2) {
+            assert!(pair[0].logical < pair[1].logical);
+        }
+        assert_eq!(
+            tree.shape.leaves.iter().sum::<usize>(),
+            records.len(),
+            "every record is in a leaf"
+        );
+    }
+
+    #[test]
+    fn a_plan_writes_the_same_checksum_tree_every_time() {
+        // Enough data that the checksum tree is several leaves under a node, across records
+        // that end where a data block group does.
+        let source = TreeBuilder::new()
+            .file(
+                b"/a".to_vec(),
+                (0..9_000_000u32)
+                    .map(|i| (i % 253) as u8)
+                    .collect::<Vec<_>>(),
+                Metadata::new(0o644, TIME),
+            )
+            .file(
+                b"/b".to_vec(),
+                vec![7; 5_000_001],
+                Metadata::new(0o644, TIME),
+            );
+        let mut options = options();
+        options.plan = options
+            .plan
+            .checksum(ChecksumType::Sha256)
+            .node_size(crate::btrfs::NodeSize::Bytes(4096));
+        let plan = FormatPlan::new(source, 1 << 30, options).expect("it plans");
+        let tree = plan.prepared.filesystem.tree(objectid::CSUM_TREE);
+        assert!(tree.shape.leaves.len() > 8, "{:?}", tree.shape);
+        assert!(tree.shape.level() >= 1);
+        let write = || {
+            let mut out = Cursor::new(Vec::new());
+            plan.write_to(&mut out).expect("a write");
+            out.into_inner()
+        };
+        let first = write();
+        assert_eq!(first, write(), "a write leaves the plan as it was");
+        let mut reader =
+            crate::btrfs::Reader::open(Cursor::new(&first[..])).expect("a strict read");
+        let report = reader.scan_with_data();
+        assert!(report.is_clean(), "{:?}", report.anomalies());
     }
 
     #[test]
