@@ -1,9 +1,10 @@
 # Fuzzing
 
-libFuzzer targets over the two surfaces that read input this crate did not produce: an
-image handed to a family's reader, and an archive handed to the tar source. Both assert
-the same contract — every malformed input is a returned error, never a crash, an
-out-of-range read, or an allocation sized from a number the input claims.
+libFuzzer targets over the three surfaces that read input this crate did not produce: an
+image handed to a family's reader, an image nobody has named a family for, and an archive
+handed to the tar source. Each asserts the same contract — every malformed input is a
+returned error, never a crash, an out-of-range read, or an allocation sized from a number
+the input claims.
 
 ## Run
 
@@ -14,6 +15,8 @@ cargo install cargo-fuzz
 limits='-malloc_limit_mb=2048 -rss_limit_mb=8192'
 cargo +nightly fuzz run reader_scan corpus/reader_scan seeds/reader_scan \
     -- -max_len=16777216 $limits
+cargo +nightly fuzz run reader_inspect corpus/reader_inspect seeds/reader_inspect \
+    -- -max_len=16777216 $limits
 cargo +nightly fuzz run fat_reader corpus/fat_reader seeds/fat_reader \
     -- -max_len=16777216 $limits
 cargo +nightly fuzz run exfat_reader corpus/exfat_reader seeds/exfat_reader \
@@ -22,8 +25,16 @@ cargo +nightly fuzz run btrfs_reader corpus/btrfs_reader seeds/btrfs_reader \
     -- -max_len=83886080 -malloc_limit_mb=2048 -rss_limit_mb=24576
 cargo +nightly fuzz run apfs_reader corpus/apfs_reader seeds/apfs_reader \
     -- -max_len=1048576 $limits
+cargo +nightly fuzz run image_dispatch corpus/image_dispatch \
+    seeds/reader_scan seeds/fat_reader seeds/exfat_reader seeds/apfs_reader \
+    -- -max_len=16777216 $limits
 cargo +nightly fuzz run archive_parse corpus/archive_parse seeds/archive_parse
 ```
+
+`image_dispatch` has no seeds of its own: it classifies and opens whatever it is handed, so it
+starts from the other targets' images. The btrfs ones are left out of that line because their
+length would be every input's, and a run that has the memory adds `seeds/btrfs_reader` and
+that target's limits.
 
 `-max_len` is the largest seed in the target's directory, and it is not optional. Without
 it libFuzzer caps an input at 1 MiB and truncates every seed to that when it loads them, so
@@ -238,6 +249,13 @@ PY
   since the image bounds each of them. A second open at a nonzero base offset. The lenient
   read is the one the command line falls back to, and the only one that reaches a container
   whose block zero is damaged or whose newer checkpoints were passed over.
+- `image_dispatch` — what a caller reaches before it has a family's reader, and what it
+  reaches through the surface every family shares: the classification and the count of
+  families that claim an image, the root's open under both policies, each family opened by
+  name, a survey, a listing and its lookups, and the tree as a source for another format. It
+  also drives `ext::rewrite_identity`, the one verb that writes into an image it was handed. A
+  change it refuses must leave every byte as it was, and one it makes must leave an image that
+  opens and records what was asked for.
 - `archive_parse` — both tar entry points: `ArchiveSource::from_reader`, which reads
   every body, and `ArchiveSource::from_path`, which locates each body and leaves it on
   disk. The seeking one computes an offset from a declared size, and a PAX `size`
@@ -252,8 +270,9 @@ archive one as `a_mangled_archive_never_panics`, so the never-panic contract is 
 every `cargo test`.
 
 This package sets its own `[workspace]`, so the crate's build never compiles it and a
-target could otherwise rot unnoticed. CI type-checks it on every run, and checks the seeds
-too — every image still opens, the archive still parses and formats, and its generator
+target could otherwise rot unnoticed. On every run, `ci/fuzz-targets.sh` builds each target
+with the pinned toolchain and runs it once over every seed it starts from. CI checks the
+seeds too — every image still opens, the archive still parses and formats, and its generator
 still reproduces it byte for byte — since a seed is the one part of this setup with no
 compiler to catch its drift. The image half of that check is
 `every_committed_fuzz_seed_still_opens_and_walks_without_naming_a_family` in

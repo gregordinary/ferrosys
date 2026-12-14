@@ -149,7 +149,7 @@ MIRRORED = {
         "lib with APFS as the only family",
     "Library builds and passes its tests with APFS and its decoders":
         "lib with APFS and its decoders",
-    "Fuzz targets still type-check": "fuzz targets type-check",
+    "Fuzz targets build and read every seed": "fuzz targets build and read every seed",
     "Fuzz seeds are still readable images": "fuzz seeds are readable images",
     "Fuzz archive seed still parses, and reproduces from its generator":
         "fuzz archive seed parses and reproduces",

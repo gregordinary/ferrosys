@@ -407,8 +407,7 @@ gate "lib with APFS as the only family" ci/test-floor.sh apfs-only \
     cargo test -p ferrosys --no-default-features --features apfs --lib
 gate "lib with APFS and its decoders" ci/test-floor.sh apfs-decoders \
     cargo test -p ferrosys --no-default-features --features apfs,zlib,lzvn,lzfse,lzbitmap --lib
-gate "fuzz targets type-check" \
-    cargo check --manifest-path crates/ferrosys/fuzz/Cargo.toml --all-targets
+gate "fuzz targets build and read every seed" ci/fuzz-targets.sh
 
 # The corpus has no compiler to catch its drift, so each of these reads it: every image
 # seed through the tool, and the archive seed through a format and through its generator.

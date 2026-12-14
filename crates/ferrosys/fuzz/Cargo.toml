@@ -64,6 +64,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "image_dispatch"
+path = "fuzz_targets/image_dispatch.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "archive_parse"
 path = "fuzz_targets/archive_parse.rs"
 test = false

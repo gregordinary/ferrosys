@@ -419,12 +419,14 @@ jobs:
         run: ci/test-floor.sh apfs-decoders cargo test -p ferrosys --no-default-features --features apfs,zlib,lzvn,lzfse,lzbitmap --lib
 
       # The fuzz package sets its own `[workspace]`, so `cargo test --workspace` never
-      # compiles it: a target that stopped matching the reader's API would rot silently
-      # and the never-panic contract would go unfuzzed without anything failing. Type-check
-      # it here. This needs no nightly and no sanitizer — running the fuzzer does, but
-      # keeping the targets compiling is what a per-commit gate can guarantee.
-      - name: Fuzz targets still type-check
-        run: cargo check --manifest-path crates/ferrosys/fuzz/Cargo.toml --all-targets
+      # compiles it: a target that does not match the reader's API would rot silently and
+      # the never-panic contract would go unfuzzed without anything failing. The script
+      # builds every target as an ordinary program and runs each one once over every seed it
+      # starts from, so its assertions are held as well as its types. That takes the pinned
+      # toolchain and seconds; a run that looks for something new is the one that takes a
+      # nightly, a sanitizer and time.
+      - name: Fuzz targets build and read every seed
+        run: ci/fuzz-targets.sh
 
       # A seed that no longer opens is a seed that fuzzes nothing, and the corpus is the
       # one part of the fuzzing setup with no compiler to catch its drift. The script
@@ -502,7 +504,7 @@ jobs:
       #
       # The script makes two invocations over the one `deny.toml`, because the fuzz
       # package declares its own `[workspace]` and a check rooted here never reaches its
-      # graph, the same reason the fuzz targets get a type-check step of their own above.
+      # graph, the same reason the fuzz targets get a step of their own above.
       - name: Dependencies carry no known advisory, and no license this crate cannot grant
         run: ci/deny.sh
 
