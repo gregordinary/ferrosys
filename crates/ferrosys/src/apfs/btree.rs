@@ -195,7 +195,7 @@ fn read_root<R: Read + Seek>(
         bound: None,
         unused: Unused::default(),
     };
-    frame.unused = check_node(&frame.node()?, block, root.order, true)?;
+    frame.unused = held_node(&frame, root.order, true)?;
     Ok(frame)
 }
 
@@ -282,6 +282,37 @@ fn read_node<R: Read + Seek>(
         },
     )?;
     Ok((address, object))
+}
+
+/// What a block was held to as a node, and what that found.
+#[derive(Clone, Copy)]
+pub(crate) struct Held {
+    sizes: EntrySizes,
+    order: Order,
+    is_root: bool,
+    unused: Unused,
+}
+
+/// What [`check_node`] finds of the node `frame` holds, read from the block where the block has
+/// been held to the same before. A block two trees both lead to is held to each tree's own
+/// rules: what it was found to be as the first one's node says nothing of it as another's.
+fn held_node(frame: &Frame, order: Order, is_root: bool) -> Result<Unused, ReadError> {
+    let sizes = frame.sizes;
+    if let Some(held) = frame.object.node.get()
+        && (held.sizes, held.order, held.is_root) == (sizes, order, is_root)
+    {
+        return Ok(held.unused);
+    }
+    let unused = check_node(&frame.node()?, frame.block, order, is_root)?;
+    // A block held to another tree's rules first keeps that answer, and is held to these again
+    // each time they are asked of it.
+    let _ = frame.object.node.set(Held {
+        sizes,
+        order,
+        is_root,
+        unused,
+    });
+    Ok(unused)
 }
 
 /// Hold a node's flags, layout and keys to what its place in the tree says, and say how many
@@ -482,7 +513,7 @@ fn descend<R: Read + Seek>(
             fault: "a node not one level below its parent",
         });
     }
-    let unused = check_node(&framed, block, tree.order, false)?;
+    let unused = held_node(&frame, tree.order, false)?;
     let (first, _) = framed
         .entry(0)
         .map_err(|fault| ReadError::BadNode { block, fault })?;
@@ -925,6 +956,50 @@ mod tests {
         tail.extend_from_slice(name);
         tail.push(0);
         key(dir, record_kind::DIR_ENTRY, &tail)
+    }
+
+    #[test]
+    fn a_node_is_held_once_for_each_read_of_its_block_and_again_for_another_tree() {
+        use super::super::forge::Forge;
+
+        // The container's object map's root, which every lookup through the map begins at.
+        let mut container = Container::open(Forge::populated().cursor()).expect("opens");
+        let tree = container.container_map();
+        let first = read_root(&mut container, &tree).expect("the root reads");
+        assert!(first.object.node.get().is_some(), "held as it was read");
+        let again = read_root(&mut container, &tree).expect("the root reads");
+        assert!(
+            std::sync::Arc::ptr_eq(&first.object, &again.object),
+            "one read of the block"
+        );
+
+        // What a block is marked with is what it answers with, so it is not held twice to one
+        // tree's rules; asked for as another tree's node, or at another place, it is held to
+        // those, which here it fails.
+        let marked = Unused { key: 1, value: 2 };
+        let mut frame = again;
+        frame.object = container.unmarked(frame.block);
+        let held = Held {
+            sizes: frame.sizes,
+            order: tree.order,
+            is_root: true,
+            unused: marked,
+        };
+        assert!(frame.object.node.set(held).is_ok());
+        assert_eq!(held_node(&frame, tree.order, true), Ok(marked));
+        assert!(matches!(
+            held_node(&frame, tree.order, false),
+            Err(ReadError::BadTree { .. })
+        ));
+        assert_eq!(
+            held_node(&frame, Order::FreeQueue, true),
+            check_node(
+                &frame.node().expect("frames"),
+                frame.block,
+                Order::FreeQueue,
+                true
+            )
+        );
     }
 
     /// A key of `kind` whose third part is `name` after its length, as an attribute's and a

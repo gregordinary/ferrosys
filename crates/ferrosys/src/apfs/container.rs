@@ -68,7 +68,7 @@
 //! This module does I/O.
 
 use std::io::{Read, Seek};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::cache::BlockCache;
 use crate::io::{Bounded, io_error, offset_of, read_exact_at};
@@ -98,8 +98,26 @@ pub const SUPPORTED_VOLUME_INCOMPAT: u64 = volume_incompat::CASE_INSENSITIVE
     | volume_incompat::NORMALIZATION_INSENSITIVE
     | volume_incompat::ENCRYPTION_ROLLED;
 
-/// What one checksum-covered block held, as an object.
-pub(crate) type Object = Arc<[u8]>;
+/// What one checksum-covered block held, as an object. Every holder of one read shares it.
+pub(crate) type Object = Arc<Block>;
+
+/// The bytes of one block whose checksum covers them, and, where they are a tree's node, what
+/// holding them to a node's rules found.
+pub(crate) struct Block {
+    bytes: Box<[u8]>,
+    /// What [`btree`] found of the block as a node, once a descent has asked: holding a node
+    /// passes over every byte of it, and the upper nodes of a tree are on the way to each of
+    /// its records, so it is asked once of each read of a block.
+    pub(crate) node: OnceLock<btree::Held>,
+}
+
+impl std::ops::Deref for Block {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
 
 /// How much of the container's object blocks a container holds once read: 1 MiB, which at the
 /// default 4 KiB block is 256 objects. A search passes through the same upper nodes of the same
@@ -719,7 +737,10 @@ impl<R: Read + Seek> Container<R> {
                         block: address,
                     });
                 }
-                let object: Object = bytes.into();
+                let object = Arc::new(Block {
+                    bytes: bytes.into(),
+                    node: OnceLock::new(),
+                });
                 self.cache.insert(address, Arc::clone(&object));
                 object
             }
@@ -756,6 +777,17 @@ impl<R: Read + Seek> Container<R> {
             });
         }
         Ok(object)
+    }
+
+    /// The bytes of the block at `address`, as an object nothing has held to a node's rules.
+    #[cfg(test)]
+    pub(crate) fn unmarked(&mut self, address: u64) -> Object {
+        let mut bytes = vec![0u8; self.block_size() as usize];
+        self.read_blocks(address, &mut bytes).expect("a block");
+        Arc::new(Block {
+            bytes: bytes.into(),
+            node: OnceLock::new(),
+        })
     }
 
     /// The newest version of virtual object `oid` no later than transaction `xid`, in the object
