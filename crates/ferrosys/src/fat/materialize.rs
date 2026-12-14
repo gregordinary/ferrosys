@@ -100,8 +100,7 @@ impl VolumeLabel {
     /// The label is ASCII. The field holds bytes of an OEM code page, and a character
     /// outside ASCII has one byte there that depends on the page, where its UTF-8 form is
     /// two or more bytes that spell other characters in every page: the pinned `fsck.fat`
-    /// removes a label holding them (observed). [`from_bytes`](Self::from_bytes) takes a
-    /// label a caller has encoded.
+    /// removes a label holding them (observed).
     ///
     /// # Errors
     ///
@@ -116,12 +115,13 @@ impl VolumeLabel {
         Self::from_bytes(name.as_bytes())
     }
 
-    /// The label `name`'s bytes state, space-padded and with its ASCII letters upper-cased,
-    /// for a caller whose label is already in an OEM code page.
+    /// The label `name`'s bytes state, space-padded and with its letters upper-cased: what
+    /// [`new`](Self::new) answers, for a caller holding bytes.
     ///
-    /// A byte above ASCII is taken as it stands. What character it is, and whether that
-    /// character is one a label may hold, depends on the code page, which the volume does
-    /// not record and this crate does not choose.
+    /// A byte above ASCII is refused with the others a label may not contain. What character it
+    /// is depends on an OEM code page the volume does not record, so a strict read refuses a
+    /// label holding one, and the pinned `fsck.fat` removes the label and the pinned `mkfs.fat`
+    /// writes none (observed).
     ///
     /// # Errors
     ///
@@ -160,19 +160,20 @@ impl VolumeLabel {
 ///
 /// The rules are the directory entry's, because that is where the label lives. A trailing
 /// space is padding and an interior one is legal, so spaces are allowed past the first byte;
-/// the control characters, the separators DOS reserved, the byte marking an entry deleted,
-/// and a space first are not. Documented: a name field's first byte may not be a space.
-/// Observed: the pinned `mkfs.fat` refuses a label that starts with one, and `fsck.fat`
-/// removes a label entry that does.
+/// the control characters, the separators DOS reserved, every byte above ASCII, and a space
+/// first are not. Documented: a name field's first byte may not be a space. Observed: the
+/// pinned `mkfs.fat` refuses a label that starts with one, and `fsck.fat` removes a label
+/// entry that does.
 fn byte_is_allowed(byte: u8, at: usize) -> bool {
+    byte.is_ascii() && !is_reserved_label_byte(byte) && !(at == 0 && byte == b' ')
+}
+
+/// Whether `byte` is one a volume label may not hold anywhere, whatever code page its bytes are
+/// in: a control code, or a separator DOS reserved. The writer refuses one, and the reader names
+/// one it finds.
+pub(super) fn is_reserved_label_byte(byte: u8) -> bool {
     const RESERVED: &[u8] = b"\"*+,./:;<=>?[\\]|";
-    if byte < 0x20 || RESERVED.contains(&byte) || (at == 0 && byte == b' ') {
-        return false;
-    }
-    // A first byte of 0xE5 marks a directory entry deleted. A short name encodes a genuine
-    // leading 0xE5 as 0x05, but a label has no such escape — a driver reads the label's
-    // eleven bytes as they stand — so it is refused instead.
-    !(at == 0 && byte == super::ondisk::NAME_DELETED)
+    byte < 0x20 || RESERVED.contains(&byte)
 }
 
 impl core::fmt::Debug for VolumeLabel {
@@ -2444,13 +2445,11 @@ mod tests {
                 "{bad} was accepted"
             );
         }
+        // The byte that marks an entry deleted, among the others above ASCII below.
         assert!(matches!(
             VolumeLabel::from_bytes(&[0xE5, b'A']),
             Err(LabelError::InvalidByte { at: 0, .. })
         ));
-        // The same byte anywhere else is a code page's business rather than this crate's, and
-        // is carried through.
-        assert!(VolumeLabel::from_bytes(&[b'A', 0xE5]).is_ok());
         // A name field may not begin with a space, and `fsck.fat` removes a label entry that
         // does; an interior space is part of the name.
         assert!(matches!(
@@ -2462,8 +2461,7 @@ mod tests {
         assert_eq!(VolumeLabel::new(""), Err(LabelError::Empty));
         // Text outside ASCII has no one spelling in the field: its UTF-8 bytes are other
         // characters in every OEM code page, lower-case ones among them, and the pinned
-        // `fsck.fat` removes a label written from them (observed). Bytes a caller has
-        // encoded are taken as they stand.
+        // `fsck.fat` removes a label written from them (observed).
         assert_eq!(
             VolumeLabel::new("A\u{c4}\u{d6}"),
             Err(LabelError::NotAscii {
@@ -2471,11 +2469,17 @@ mod tests {
                 at: 1
             })
         );
+        // A byte of some OEM code page is refused as well, wherever it falls: the volume does
+        // not say which page, and the pinned `fsck.fat` removes the label (observed).
+        for byte in 0x80..=0xFF {
+            assert_eq!(
+                VolumeLabel::from_bytes(&[b'a', byte]),
+                Err(LabelError::InvalidByte { byte, at: 1 })
+            );
+        }
         assert_eq!(
-            VolumeLabel::from_bytes(&[b'a', 0x8E, 0x99])
-                .unwrap()
-                .as_bytes(),
-            b"A\x8e\x99        "
+            VolumeLabel::from_bytes(b"a b").unwrap(),
+            VolumeLabel::new("A B").unwrap()
         );
     }
 
