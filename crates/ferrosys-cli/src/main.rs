@@ -19,6 +19,9 @@
 //! a filesystem could be formed at all:
 //!
 //! - `0` — the command did what it was asked, and any filesystem it read is sound.
+//! - `1` — the command did what it was asked, and the filesystem it read departs from its
+//!   format where a strict read stops: what was written out may not be what the filesystem
+//!   was given.
 //! - `4` — a filesystem was read and it is bad.
 //! - `8` — the command could not be carried out: the host got in the way, the bytes given
 //!   are not a filesystem any compiled-in family reads, or an option named a concept the
@@ -97,12 +100,35 @@ use crate::args::{Command, Topic, UsageError};
 pub mod exit {
     /// The command did what it was asked.
     pub const OK: u8 = 0;
+    /// The command did what it was asked, from a filesystem read on past what a strict read
+    /// refuses.
+    pub const DEVIATED: u8 = 1;
     /// A filesystem was read, and it is bad.
     pub const IMAGE_BAD: u8 = 4;
     /// The command could not be carried out at all.
     pub const OPERATIONAL: u8 = 8;
     /// The command line could not be understood.
     pub const USAGE: u8 = 16;
+}
+
+/// How a run that finished came out.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Outcome {
+    /// Any filesystem the run read is one a strict read accepts, as far as the run read it.
+    Sound,
+    /// The run was carried out in full by reading the filesystem on past what a strict read
+    /// refuses.
+    Deviated,
+}
+
+impl Outcome {
+    /// The exit code this outcome reports.
+    fn exit_code(self) -> u8 {
+        match self {
+            Outcome::Sound => exit::OK,
+            Outcome::Deviated => exit::DEVIATED,
+        }
+    }
 }
 
 /// A run that did not finish, and the exit code that reports it.
@@ -142,31 +168,24 @@ pub enum Error {
          has read it"
     )]
     DestinationIsSource(String),
-    /// The files of the tree being extracted declare more bytes between them than the
-    /// extraction writes. Refused before anything is written.
+    /// The tree being read declares more bytes of content and attributes between its entries
+    /// than the run writes. Refused before anything is written.
     #[error(
-        "the files of this tree declare {declared} bytes between them, past the {budget} bytes \
-         an extraction writes"
+        "the entries of this tree declare {declared} bytes of content and attributes between \
+         them, past the {budget} bytes this run writes"
     )]
     PastBudget {
-        /// What the files declare, a file with more than one name counted once.
+        /// What the entries declare, a node with more than one name counted as often as the
+        /// run would write it.
         declared: u64,
-        /// The most the extraction writes.
+        /// The most the run writes.
         budget: u64,
         /// Whether the budget was named with `--max-total-bytes`, rather than derived from
         /// the image's length.
         named: bool,
     },
-    /// The family `-t` named does not claim the image.
-    #[error("{path}: no {family} filesystem claims this image")]
-    NotClaimed {
-        /// The file that was opened.
-        path: String,
-        /// The family `-t` named.
-        family: &'static str,
-    },
-    /// No compiled-in family recognized the image, or more than one did, so there is no one
-    /// filesystem to classify it as.
+    /// No compiled-in family recognized the image, or more than one did, or the one `-t` named
+    /// did not, so there is no one filesystem to classify it as.
     #[error("{path}: {source}")]
     NotDetected {
         /// The file that was opened.
@@ -213,7 +232,7 @@ pub enum Error {
     },
     /// A FAT volume was opened to read its short names in the code page `--charset` named, and
     /// the volume refused, in the words and the class an open naming none refuses it in.
-    #[error("{path}: fat image refused: {source}")]
+    #[error("{path}: fat image refused: {}", refusal(&TreeError::from(.source.clone())))]
     Fat {
         /// The file that was opened.
         path: String,
@@ -224,7 +243,7 @@ pub enum Error {
     /// An APFS container was opened to read a volume `--volume` or `--snapshot` chose, and the
     /// container or the volume refused, in the words and the class an open naming neither
     /// refuses it in.
-    #[error("{path}: apfs image refused: {source}")]
+    #[error("{path}: apfs image refused: {}", refusal(&TreeError::from(.source.clone())))]
     Apfs {
         /// The file that was opened.
         path: String,
@@ -344,7 +363,11 @@ pub enum Error {
         /// The first line that is not one.
         source: ferrosys::apfs::FirmlinksError,
     },
-    /// The source archive could not be read.
+    /// The archive a format is populated from is not one it can be populated from. No
+    /// filesystem was read, so nothing in the archive is a verdict about one.
+    #[error(transparent)]
+    SourceArchive(ArchiveError),
+    /// The archive an extraction writes could not be made of the filesystem it reads.
     #[error(transparent)]
     Archive(#[from] ArchiveError),
     /// The source directory tree could not be walked.
@@ -381,7 +404,7 @@ pub enum Error {
     /// The classification is the shared one: whether the bytes are wrong, whether the image
     /// uses something this build does not follow, or whether a caller's limit stopped the
     /// read. The family's own message rides along inside it.
-    #[error("the filesystem is malformed: {0}")]
+    #[error("{0}")]
     Tree(#[source] TreeError),
     /// A filesystem was read, and what was asked for is beyond this build: a feature its
     /// reader does not follow, an encoding it carries no decoder for, or content it holds no
@@ -439,11 +462,11 @@ impl Error {
             Error::PastBudget { named: false, .. } => Some(
                 "no --max-total-bytes was given, so the budget is sixteen times the length of \
                  the filesystem being read; a tree whose files are sparse or compressed may \
-                 declare more, and naming a larger --max-total-bytes extracts it"
+                 declare more, and naming a larger --max-total-bytes carries it out"
                     .to_string(),
             ),
             Error::PastBudget { named: true, .. } => {
-                Some("a larger --max-total-bytes extracts this tree".to_string())
+                Some("a larger --max-total-bytes carries this run out".to_string())
             }
             // More than one family claims the image, and the reader is the caller's to name.
             Error::NotDetected {
@@ -554,7 +577,9 @@ impl Error {
             // `inspect` fails the same image on; a UUID the filesystem says is stable or that
             // would invalidate its checksums, and a seed asked for where it does nothing, are
             // verdicts about the *request* — the filesystem is sound and the change cannot be
-            // made — so they read as a command that could not be carried out.
+            // made — so they read as a command that could not be carried out. A log holding
+            // transactions the superblock does not ask to have recovered is the first kind: no
+            // driver leaves one, and every verb refuses the image for it.
             Error::Identity { source, .. } => match source {
                 IdentityError::Io(_) => exit::OPERATIONAL,
                 // What the reader says of the filesystem is classed as every other verb
@@ -565,7 +590,8 @@ impl Error {
                 IdentityError::BackupNotASuperblock { .. }
                 | IdentityError::FilesystemPastEnd { .. }
                 | IdentityError::SuperblockChecksumMismatch { .. }
-                | IdentityError::JournalChecksumMismatch { .. } => exit::IMAGE_BAD,
+                | IdentityError::JournalChecksumMismatch { .. }
+                | IdentityError::JournalHoldsTransactions => exit::IMAGE_BAD,
                 _ => exit::OPERATIONAL,
             },
             // Extraction to a host tree splits along the same line as extraction to an
@@ -578,9 +604,9 @@ impl Error {
             #[cfg(any(target_os = "linux", target_os = "android"))]
             Error::Host(HostError::Read { source, .. }) => read_verdict(source),
             #[cfg(any(target_os = "linux", target_os = "android"))]
-            Error::Host(HostError::HostileName { .. } | HostError::ShortRead { .. }) => {
-                exit::IMAGE_BAD
-            }
+            Error::Host(
+                HostError::HostileName { .. } | HostError::ShortRead { .. } | HostError::Acl { .. },
+            ) => exit::IMAGE_BAD,
             // A tree that cannot be walked and a platform with no walk to run are both
             // failures to carry the command out, so both land here; only one of them
             // exists in any one build.
@@ -592,7 +618,6 @@ impl Error {
             | Error::NotARegularFile(_)
             | Error::DestinationIsSource(_)
             | Error::NotDetected { .. }
-            | Error::NotClaimed { .. }
             | Error::PastBudget { .. }
             | Error::NotExt { .. }
             | Error::IdentityNotExt { .. }
@@ -609,6 +634,7 @@ impl Error {
             | Error::BtrfsFormat(_)
             | Error::ApfsFormat(_)
             | Error::Firmlinks { .. }
+            | Error::SourceArchive(_)
             | Error::Archive(_)
             | Error::ImageIo(_)
             | Error::NoSuchPath(_)
@@ -619,29 +645,63 @@ impl Error {
         }
     }
 
-    /// Whether this is a family refusing an image it recognized, which a read retried
-    /// leniently might get past, rather than a failure of the source or of the command line,
-    /// or an image no family recognizes, which is the same under either policy.
+    /// Whether this is the image's own bytes, or a feature of theirs, refused: what a read
+    /// retried leniently might get past. A failure of the source or of the command line is
+    /// not, nor a bound the caller set, nor an image no family recognizes, each of which is
+    /// the same under either policy.
     fn is_a_refusal(&self) -> bool {
+        let refuses = |reason: &TreeError| {
+            matches!(
+                reason,
+                TreeError::Malformed { .. } | TreeError::Unsupported { .. }
+            )
+        };
         match self {
-            Error::NotAFilesystem { source, .. } => matches!(
-                source,
-                OpenError::Refused { reason, .. }
-                    if !matches!(reason, TreeError::Io { .. } | TreeError::LimitExceeded { .. })
-            ),
-            Error::Apfs { source, .. } => !matches!(source, ferrosys::apfs::ReadError::Io { .. }),
-            Error::Fat { source, .. } => !matches!(source, ferrosys::fat::ReadError::Io { .. }),
+            Error::NotAFilesystem {
+                source: OpenError::Refused { reason, .. },
+                ..
+            } => refuses(reason),
+            Error::Apfs { source, .. } => refuses(&TreeError::from(source.clone())),
+            Error::Fat { source, .. } => refuses(&TreeError::from(source.clone())),
             // What a read refused after the open, for the bytes it met: a lenient read of the
             // same image may read past them.
-            Error::Tree(_) | Error::Image(_) | Error::Unsupported(_) => true,
+            Error::Tree(reason) | Error::Unsupported(reason) => refuses(reason),
+            Error::Archive(ArchiveError::Read(reason)) => refuses(reason),
+            Error::Image(_) => true,
             _ => false,
+        }
+    }
+
+    /// Whether this is a family refusing an image for something this build does not follow,
+    /// which says nothing about whether the filesystem is sound.
+    fn is_unsupported(&self) -> bool {
+        let unsupported = |reason: &TreeError| matches!(reason, TreeError::Unsupported { .. });
+        match self {
+            Error::NotAFilesystem {
+                source: OpenError::Refused { reason, .. },
+                ..
+            } => unsupported(reason),
+            Error::Apfs { source, .. } => unsupported(&TreeError::from(source.clone())),
+            Error::Fat { source, .. } => unsupported(&TreeError::from(source.clone())),
+            Error::Unsupported(_) => true,
+            _ => false,
+        }
+    }
+
+    /// What was refused, as the family said it, for a line that names the image itself.
+    fn reason(&self) -> String {
+        match self {
+            Error::NotAFilesystem { source, .. } => source.to_string(),
+            Error::Fat { source, .. } => refusal(&TreeError::from(source.clone())),
+            Error::Apfs { source, .. } => refusal(&TreeError::from(source.clone())),
+            other => other.to_string(),
         }
     }
 
     /// An I/O failure against a named file.
     fn io(what: impl AsRef<Path>, source: io::Error) -> Self {
         Error::Io {
-            what: what.as_ref().display().to_string(),
+            what: render::path(what.as_ref()),
             source,
         }
     }
@@ -652,14 +712,28 @@ impl Error {
 /// A structure that does not read is the image's fault, and the filesystem is bad. A source
 /// that failed, a feature or a layout this build does not follow, and a bound the caller set
 /// are a command that could not be carried out, and say nothing about whether the filesystem
-/// is sound. Every verb classes a read's failure here, so one image is the same verdict
-/// whichever verb read it.
+/// is sound. Every verb classes a read's failure here, so a failure is the same verdict
+/// whichever verb met it. `inspect` draws its line where `--fail-on` says rather than where a
+/// strict read stops, so an image whose worst finding is below that line is one it passes and
+/// `extract --strict` refuses.
 fn read_verdict(error: &TreeError) -> u8 {
     match error {
         TreeError::Io { .. } | TreeError::Unsupported { .. } | TreeError::LimitExceeded { .. } => {
             exit::OPERATIONAL
         }
         _ => exit::IMAGE_BAD,
+    }
+}
+
+/// A refusal in the family reader's own words, without the classification's, as the root's open
+/// gives one.
+fn refusal(reason: &TreeError) -> String {
+    match reason {
+        TreeError::Io { message, .. } => message.clone(),
+        TreeError::Malformed { detail, .. }
+        | TreeError::Unsupported { detail, .. }
+        | TreeError::LimitExceeded { detail, .. } => detail.clone(),
+        other => other.to_string(),
     }
 }
 
@@ -681,7 +755,8 @@ fn article(word: &str) -> &'static str {
 /// about whether the filesystem is sound.
 fn from_read(e: ReadError) -> Error {
     match e {
-        ReadError::Io { message, .. } => Error::ImageIo(message),
+        // The shared surface says whether the source failed, or ended before the filesystem did.
+        io @ ReadError::Io { .. } => Error::from(TreeError::from(io)),
         ReadError::NotFound { path, .. }
         | ReadError::NotADirectory { path, .. }
         | ReadError::SymlinkLoop { path, .. } => Error::NoSuchPath(path),
@@ -707,7 +782,6 @@ fn from_read(e: ReadError) -> Error {
 fn from_fat_read(e: ferrosys::fat::ReadError) -> Error {
     use ferrosys::fat::ReadError as FatError;
     match e {
-        FatError::Io { message, .. } => Error::ImageIo(message),
         FatError::NotFound { path, .. } | FatError::NotADirectory { path, .. } => {
             Error::NoSuchPath(path)
         }
@@ -724,7 +798,6 @@ fn from_fat_read(e: ferrosys::fat::ReadError) -> Error {
 fn from_exfat_read(e: ferrosys::exfat::ReadError) -> Error {
     use ferrosys::exfat::ReadError as ExFatError;
     match e {
-        ExFatError::Io { message, .. } => Error::ImageIo(message),
         ExFatError::NotFound { path, .. } | ExFatError::NotADirectory { path, .. } => {
             Error::NoSuchPath(path)
         }
@@ -741,7 +814,6 @@ fn from_exfat_read(e: ferrosys::exfat::ReadError) -> Error {
 fn from_btrfs_read(e: ferrosys::btrfs::ReadError) -> Error {
     use ferrosys::btrfs::ReadError as BtrfsError;
     match e {
-        BtrfsError::Io { message, .. } => Error::ImageIo(message),
         BtrfsError::NotFound { path, .. }
         | BtrfsError::NotADirectory { path, .. }
         | BtrfsError::SymlinkLoop { path, .. } => Error::NoSuchPath(path),
@@ -754,7 +826,6 @@ fn from_btrfs_read(e: ferrosys::btrfs::ReadError) -> Error {
 fn from_apfs_read(e: ferrosys::apfs::ReadError) -> Error {
     use ferrosys::apfs::ReadError as ApfsError;
     match e {
-        ApfsError::Io { message, .. } => Error::ImageIo(message),
         ApfsError::NotFound { path, .. }
         | ApfsError::NotADirectory { path, .. }
         | ApfsError::SymlinkLoop { path, .. } => Error::NoSuchPath(path),
@@ -789,7 +860,7 @@ fn main() -> ExitCode {
     let source_date_epoch = std::env::var_os("SOURCE_DATE_EPOCH");
 
     match run(argv, source_date_epoch) {
-        Ok(()) => ExitCode::from(exit::OK),
+        Ok(outcome) => ExitCode::from(outcome.exit_code()),
         Err(e) => {
             noteln!("{}: {e}", args::TOOL);
             if let Some(hint) = e.hint() {
@@ -804,20 +875,23 @@ fn main() -> ExitCode {
 }
 
 /// Parse the command line and carry out what it asked for.
-fn run(argv: Vec<OsString>, source_date_epoch: Option<OsString>) -> Result<(), Error> {
+fn run(argv: Vec<OsString>, source_date_epoch: Option<OsString>) -> Result<Outcome, Error> {
     match args::parse(argv, source_date_epoch)? {
-        Command::Format(a) => format::run(*a),
-        Command::Inspect(a) => inspect::run(a),
-        Command::Extract(a) => extract::run(a),
-        Command::Detect(a) => detect::run(a),
-        Command::Identity(a) => identity::run(a),
+        // The one command that reads on past a deviation and writes out what it read. A scan
+        // reports what it read past, and its verdict is the threshold's.
+        Command::Extract(a) => return extract::run(a),
+        Command::Format(a) => format::run(*a)?,
+        Command::Inspect(a) => inspect::run(a)?,
+        Command::Detect(a) => detect::run(a)?,
+        Command::Identity(a) => identity::run(a)?,
         // Help and the version are what the run was asked to produce, so they are the
         // artifact and go to the standard output.
-        Command::Help(topic) => emit(help(topic).as_bytes()),
+        Command::Help(topic) => emit(help(topic).as_bytes())?,
         Command::Version => {
-            emit(format!("{} {}\n", args::TOOL, env!("CARGO_PKG_VERSION")).as_bytes())
+            emit(format!("{} {}\n", args::TOOL, env!("CARGO_PKG_VERSION")).as_bytes())?;
         }
     }
+    Ok(Outcome::Sound)
 }
 
 /// Write the run's one artifact to the standard output, flushing it and checking the
@@ -878,7 +952,9 @@ filesystems:
                         lists them, and --volume and --snapshot say which one a read reads
 
 exit codes (as e2fsck's):
-  0   the command did what it was asked
+  0   the command did what it was asked, and any filesystem it read is sound
+  1   the command did what it was asked, by reading the filesystem on past what --strict
+      refuses
   4   a filesystem was read and it is bad
   8   the command could not be carried out
   16  the command line could not be understood
@@ -1255,7 +1331,8 @@ The destination must be a regular file. A format writes only the blocks the file
 uses, so every byte it does not write must already read as zero — which a block device
 does not guarantee, and which is why the file is created or truncated as part of
 formatting. That happens only once the archive has parsed and the geometry has planned, so
-a run that fails for any other reason leaves the file that was there untouched.
+a run refused before then leaves the file that was there untouched. One that fails while it
+writes leaves a partial image, unless --atomic is given.
 ";
 
 const INSPECT_HELP: &str = "\
@@ -1328,6 +1405,10 @@ host rather than of the filesystem. It is reported as a source failure beside th
 counts towards no verdict, and exits 8 whatever --fail-on says, since the scan did not
 look at what that read held. A file that ends early is the image's fault, and a finding.
 
+A filesystem carrying a feature this build does not follow is scanned as best it can be, and
+the report is printed. It exits 8 rather than 4, since a scan that is not certain how to read
+a filesystem has no verdict on it.
+
 The four severities mean the same thing for every family; the categories a finding falls
 into are each family's own, since a superblock and a boot sector are not the same subsystem
 under two names.
@@ -1384,9 +1465,10 @@ options:
   --length N           how many bytes from the offset on are the filesystem's; nothing
                        past them is read
   -t FAMILY            read the image as FAMILY — ext, fat, exfat, btrfs or apfs —
-                       without asking which family claims it. An image more than one
-                       family claims is refused, naming them, unless this names the one
-                       to read
+                       whatever other families claim it. An image more than one family
+                       claims is refused, naming them, unless this names the one to read.
+                       One that FAMILY does not claim exits 8, as no verdict on what it
+                       does hold
   --charset PAGE       (fat) the code page a short name's bytes above ASCII are read in:
                        cp437, cp850, cp852, cp865 or cp866. A FAT volume records no code
                        page, so without it such a name is read as the bytes it is, and a
@@ -1397,13 +1479,17 @@ options:
                        Defaults to sixteen times the length of the filesystem being read,
                        which no ordinary file approaches; name a size to read one that is
                        legitimately sparser than that. Over the cap the read is an error
-                       rather than a short file
-  --max-total-bytes N  with --to-tar or --to-dir, refuse an extraction whose files declare
-                       more than N bytes between them, a file with more than one name
-                       counted once. Many files, each within --max-file-bytes and storing
-                       none of what it declares, write their sum. Defaults to sixteen times
-                       the length of the filesystem being read. The lengths are summed
-                       before anything is written, so a refused extraction writes nothing
+                       rather than a short file. --list and --stat state a file's length
+                       and read none of it, so the cap holds no file they name
+  --max-total-bytes N  with --to-tar or --to-dir, refuse an extraction whose files and
+                       extended attributes declare more than N bytes between them, a node
+                       with more than one name counted once. Many files, each within
+                       --max-file-bytes and storing none of what it declares, write their
+                       sum, and an image may store one attribute value for any number of
+                       nodes. With --list --json, the same of the attributes it writes.
+                       Defaults to sixteen times the length of the filesystem being read.
+                       The sum is taken before anything is written, so a refused run
+                       writes nothing
   --skip-privileged    with --to-dir, write what this process may rather than failing on
                        what it may not: a device node it cannot create is left out, the
                        tree is owned by this process, and a security or trusted extended
@@ -1441,12 +1527,12 @@ options:
                        interpreting it best-effort. Extraction writes what it read
                        somewhere, so a filesystem carrying a deviation this reader does not
                        follow produces output that looks complete and is not. Without this
-                       the read falls back to a lenient one — which is what makes a damaged
-                       or unfamiliar image recoverable at all — and names on the standard
-                       error the deviation it decided to interpret through. Every entry's
-                       metadata is read before anything is written, so the fallback is
-                       taken before a byte of output exists; a deviation inside a file's
-                       content is met where the content is read, and stops the run
+                       the read goes on past a deviation, which is what makes a damaged or
+                       unfamiliar image recoverable at all, names each one on the standard
+                       error, and exits 1. Every entry's metadata is read before anything
+                       is written, so output never begins under one reading and ends under
+                       another; a file whose content fails its checksum is written as the
+                       image holds it, and the files after it are written too
   --assume-owner U:G   the owner to record where the filesystem records none. Defaults to
                        0:0. An ext filesystem records ownership on every entry, so this
                        changes nothing about one; it is the answer for a FAT volume, which
@@ -1468,6 +1554,10 @@ where it is empty, which the format makes for itself, so what comes out is what
 
 A JSON mode's `mode` field is the permission bits as a decimal number, since JSON has no
 octal literal — 509 is 0o775 — and `mode_octal` beside it carries the usual spelling.
+
+A JSON document ends by saying how the filesystem was read: `lenient` is whether --strict
+would have refused the run, `deviations` how many deviations it read past, and
+`more_deviations` whether it met more than it counts.
 
 Every entry carries a `synthesized` list naming the properties the report filled in rather
 than read, in the same words `format --accept-loss` takes — so a property a listing shows

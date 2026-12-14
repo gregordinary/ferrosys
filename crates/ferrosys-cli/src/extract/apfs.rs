@@ -6,7 +6,6 @@
 //! records is how many bytes are allocated to it rather than how many blocks.
 
 use std::fs::File;
-use std::io::Write;
 
 use ferrosys::apfs::ondisk::split_device;
 use ferrosys::apfs::{Node, Reader};
@@ -45,20 +44,6 @@ impl Describe<Reader<File>> for Family {
             }
             visit(describe(reader, entry.path, entry.node, xattrs)?)
         })
-    }
-
-    fn cat(
-        &self,
-        reader: &mut Reader<File>,
-        path: &[u8],
-        out: &mut dyn Write,
-    ) -> Result<(), Error> {
-        let node = reader.lookup(path).map_err(from_apfs_read)?;
-        if !node.is_file() {
-            return Err(Error::NotAFile(path.to_vec()));
-        }
-        reader.read_data_to(&node, out).map_err(from_apfs_read)?;
-        Ok(())
     }
 }
 

@@ -37,33 +37,27 @@ pub fn run(args: IdentityArgs) -> Result<(), Error> {
     // another family claims as well is refused before a byte of it is written, unless `-t`
     // names ext: the other family's structures may be the filesystem the image holds, and
     // a rewrite would write ext's fields over them.
-    match args.family {
-        Some(Family::Ext) => {}
-        Some(other) => {
+    let mut detect = DetectOptions::new().base(args.offset);
+    detect.len = args.length;
+    let found = if args.named_ext {
+        ferrosys::detect_as(Family::Ext, &mut file, &detect)
+    } else {
+        ferrosys::detect_with(&mut file, &detect)
+    };
+    match found {
+        Ok(Filesystem::Ext(_)) => {}
+        Ok(other) => {
+            let (family, variant) = crate::detect::words(&other);
             return Err(Error::IdentityNotExt {
-                path: args.image.display().to_string(),
-                holds: other.as_str(),
+                path: crate::render::path(&args.image),
+                holds: variant.unwrap_or(family),
             });
         }
-        None => {
-            let mut detect = DetectOptions::new().base(args.offset);
-            detect.len = args.length;
-            match ferrosys::detect_with(&mut file, &detect) {
-                Ok(Filesystem::Ext(_)) => {}
-                Ok(other) => {
-                    let (family, variant) = crate::detect::words(&other);
-                    return Err(Error::IdentityNotExt {
-                        path: args.image.display().to_string(),
-                        holds: variant.unwrap_or(family),
-                    });
-                }
-                Err(source) => {
-                    return Err(Error::NotDetected {
-                        path: args.image.display().to_string(),
-                        source,
-                    });
-                }
-            }
+        Err(source) => {
+            return Err(Error::NotDetected {
+                path: crate::render::path(&args.image),
+                source,
+            });
         }
     }
 
@@ -75,7 +69,7 @@ pub fn run(args: IdentityArgs) -> Result<(), Error> {
     let report =
         rewrite_identity_at(&mut file, &change, args.offset, args.length).map_err(|source| {
             Error::Identity {
-                path: args.image.display().to_string(),
+                path: crate::render::path(&args.image),
                 source,
             }
         })?;

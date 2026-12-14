@@ -110,7 +110,7 @@ fn options(args: &FormatArgs, target: &ApfsTarget) -> Result<(FormatOptions, Rea
     if let (Some(path), Some(group)) = (&target.firmlinks, target.volume_group) {
         let text = std::fs::read(path).map_err(|e| Error::io(path, e))?;
         let links = Firmlinks::parse(&text).map_err(|source| Error::Firmlinks {
-            path: path.display().to_string(),
+            path: crate::render::path(path),
             source,
         })?;
         // A slot past the volumes is the library's refusal to name, which it does before

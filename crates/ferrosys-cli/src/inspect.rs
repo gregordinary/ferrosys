@@ -98,8 +98,7 @@ pub enum Dialect {
 
 /// Report on the filesystem the arguments name.
 pub fn run(args: InspectArgs) -> Result<(), Error> {
-    let path = args.image.display().to_string();
-    let file = File::open(&args.image).map_err(|e| Error::io(&args.image, e))?;
+    let path = crate::render::path(&args.image);
 
     // The read collects rather than aborts: an image is worth describing even when it is
     // malformed, and what to make of the deviations is the verdict's business, not the
@@ -107,20 +106,25 @@ pub fn run(args: InspectArgs) -> Result<(), Error> {
     //
     // Opening goes through the root rather than through one family's reader, which is what
     // makes the envelope's family field an answer rather than a constant.
-    let mut options = OpenOptions::new()
-        .base(args.offset)
-        .policy(ReadPolicy::Lenient);
-    options.len = args.length;
     let said = std::cell::Cell::new(false);
-    let opened = crate::apfs::open_choosing(
-        file,
-        &path,
-        &options,
-        &args.choice,
-        &said,
-        args.family,
-        args.charset,
-    );
+    let under = |policy| {
+        let mut options = OpenOptions::new().base(args.offset).policy(policy);
+        options.len = args.length;
+        options
+    };
+    let open = |policy| {
+        let file = File::open(&args.image).map_err(|e| Error::io(&args.image, e))?;
+        crate::apfs::open_choosing(
+            file,
+            &path,
+            &under(policy),
+            &args.choice,
+            &said,
+            args.family,
+            args.charset,
+        )
+    };
+    let opened = open(ReadPolicy::Lenient);
 
     // SARIF is a findings dialect: it projects the scan alone, not the description the table
     // and JSON reports lead with, so no family is asked to render a body for it.
@@ -144,8 +148,12 @@ pub fn run(args: InspectArgs) -> Result<(), Error> {
         // against an older tool would.
         Ok(_) => return Err(Error::UnsupportedFamily),
         Err(refused) => {
-            let alone =
-                crate::apfs::without_its_volume(&args.image, &options, &args.choice, &refused);
+            let alone = crate::apfs::without_its_volume(
+                &args.image,
+                &under(ReadPolicy::Lenient),
+                &args.choice,
+                &refused,
+            );
             let Some((container, slot)) = alone else {
                 return Err(refused);
             };
@@ -179,10 +187,21 @@ pub fn run(args: InspectArgs) -> Result<(), Error> {
     // The verdict. A scan that was not run reaches none, and the parser refuses the one way
     // a caller could ask for both — `--quick` with `--fail-on` — so a threshold that arrives
     // here always has a scan to judge.
-    match &report.findings {
-        Some(findings) => verdict(findings, args.fail_on),
-        None => Ok(()),
+    let Some(findings) = &report.findings else {
+        return Ok(());
+    };
+    let judged = verdict(findings, args.fail_on);
+    // A filesystem carrying something this build does not follow is scanned as best it can be,
+    // under a reading the reader is not certain of, so what the scan made of it is no verdict
+    // on the filesystem. A strict open is what says so, and it is asked only where the answer
+    // would be a bad one.
+    if matches!(judged, Err(Error::Verdict { .. }))
+        && let Err(refused) = open(ReadPolicy::Strict)
+        && refused.is_unsupported()
+    {
+        return Err(refused);
     }
+    judged
 }
 
 /// What a scan's report makes of the run, under `threshold`.

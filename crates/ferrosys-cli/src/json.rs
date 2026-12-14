@@ -17,7 +17,7 @@
 /// including the library's own findings report (`ferrosys::FINDINGS_SCHEMA_VERSION`), so a
 /// consumer reads one field wherever it looks. The tool's version says what wrote a
 /// document; this says what the document *is*, and the two move independently.
-pub const SCHEMA_VERSION: u64 = 3;
+pub const SCHEMA_VERSION: u64 = 4;
 
 /// The library's JSON writer, which is what builds every document here. It escapes every
 /// string it is given through the library's own escaper, so a name out of an image reaches a
@@ -86,10 +86,21 @@ impl Streamed {
         out
     }
 
-    /// Everything after the last element: the close of the array and of the document, and
-    /// the newline every document ends in.
-    pub fn tail(&self) -> &'static str {
-        "]}\n"
+    /// Everything after the last element: the close of the array, the fields `build` adds after
+    /// it, the close of the document, and the newline every document ends in.
+    pub fn tail(&self, build: impl FnOnce(&mut Object<'_>)) -> String {
+        let mut fields = String::new();
+        let mut o = Object::new(&mut fields);
+        build(&mut o);
+        o.end();
+        // The fields go on from the array rather than opening an object of their own.
+        match fields
+            .strip_prefix("{")
+            .expect("an object opens with a brace")
+        {
+            "}" => "]}\n".to_string(),
+            rest => format!("],{rest}\n"),
+        }
     }
 }
 
@@ -109,13 +120,14 @@ mod tests {
                     j.end();
                 }
                 a.end();
+                o.bool("whole", true);
             });
             let mut streamed = Streamed::new("entries");
             let mut out = streamed.head();
             for name in &names[..count] {
                 out.push_str(&streamed.element(|j| j.str("path", name)));
             }
-            out.push_str(streamed.tail());
+            out.push_str(&streamed.tail(|o| o.bool("whole", true)));
             assert_eq!(out, whole, "{count} elements");
         }
     }
@@ -126,8 +138,8 @@ mod tests {
         // schema field wherever it looks, and a document that did not end in a newline would
         // run into whatever followed it on a stream.
         let out = document(|o| o.bool("written", true));
-        assert_eq!(out, "{\"schema\":3,\"written\":true}\n");
+        assert_eq!(out, "{\"schema\":4,\"written\":true}\n");
         // Empty but for the envelope is still a document.
-        assert_eq!(document(|_| {}), "{\"schema\":3}\n");
+        assert_eq!(document(|_| {}), "{\"schema\":4}\n");
     }
 }

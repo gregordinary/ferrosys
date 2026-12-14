@@ -19,7 +19,6 @@
 //! listing shows, because it is what every driver reports and what a copy of the file produces.
 
 use std::fs::File;
-use std::io::Write;
 
 use ferrosys::exfat::{Node, Reader};
 use ferrosys::{FsTree, NodeKind, Synthesis};
@@ -62,20 +61,6 @@ impl Describe<Reader<File>> for Family {
             }
             visit(describe(reader, entry.path, entry.node, synthesis)?)
         })
-    }
-
-    fn cat(
-        &self,
-        reader: &mut Reader<File>,
-        path: &[u8],
-        out: &mut dyn Write,
-    ) -> Result<(), Error> {
-        let node = reader.lookup(path).map_err(from_exfat_read)?;
-        if node.is_dir() {
-            return Err(Error::NotAFile(path.to_vec()));
-        }
-        reader.read_data_to(&node, out).map_err(from_exfat_read)?;
-        Ok(())
     }
 }
 

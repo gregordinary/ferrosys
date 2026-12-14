@@ -801,7 +801,7 @@ pub fn hex32(v: &OsStr) -> Result<u32, ValueError> {
 }
 
 /// Which properties of a source a build may lose: a comma-separated list of property names,
-/// or `all`.
+/// or `all`, which covers whatever is named beside it.
 ///
 /// The names are the properties themselves rather than one switch, because a caller who
 /// accepted losing permission bits has not thereby accepted every symbolic link in the tree
@@ -819,13 +819,15 @@ pub fn accepted_loss(v: &OsStr) -> Result<AcceptedLoss, ValueError> {
             expected: accepted_loss_names(),
         });
     };
-    if s == ACCEPT_ALL {
-        return Ok(AcceptedLoss::ALL);
-    }
     let mut set = AcceptedLoss::NONE;
+    let mut all = false;
     for element in s.split(',') {
         if element.is_empty() {
             return Err(ValueError::EmptyProperty(shown(v)));
+        }
+        if element == ACCEPT_ALL {
+            all = true;
+            continue;
         }
         let Some(property) = PROPERTY_NAMES
             .iter()
@@ -839,7 +841,7 @@ pub fn accepted_loss(v: &OsStr) -> Result<AcceptedLoss, ValueError> {
         };
         set = set.and(property);
     }
-    Ok(set)
+    Ok(if all { AcceptedLoss::ALL } else { set })
 }
 
 /// The name of a property, as this tool writes it.
@@ -1696,6 +1698,12 @@ mod tests {
         // `all` is the deliberate exception, and it covers a property a later version of
         // the library names as well.
         assert_eq!(accepted_loss(os("all")).unwrap(), AcceptedLoss::ALL);
+        // Beside another it is still everything, and what it is beside is still a name.
+        assert_eq!(
+            accepted_loss(os("all,ownership")).unwrap(),
+            AcceptedLoss::ALL
+        );
+        assert!(accepted_loss(os("all,ownreship")).is_err());
         // Nothing named at all is the default, which refuses every loss.
         assert!(AcceptedLoss::NONE.is_empty());
 

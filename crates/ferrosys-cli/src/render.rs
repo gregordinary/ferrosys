@@ -17,6 +17,12 @@ use ferrosys::{Acl, AclQualifier, Timestamp};
 
 use crate::args::os;
 
+/// A path on this host, for a person to read: its control characters escaped, as a name out of
+/// an image is, so a path never moves a terminal's cursor whoever chose it.
+pub fn path(path: &Path) -> String {
+    printable(os::bytes(path.as_os_str()))
+}
+
 /// The canonical dashed form of a 16-byte identifier: the filesystem UUID, and the
 /// directory-hash seed, which is written the same way.
 ///

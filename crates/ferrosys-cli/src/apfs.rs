@@ -19,7 +19,7 @@ use std::fs::File;
 
 use ferrosys::apfs::{Container, ReadError, Reader, UnreadableVolume, VolumeEntry};
 
-use ferrosys::{DetectOptions, Family, FsReader};
+use ferrosys::{DetectError, DetectOptions, Family, FsReader};
 
 use crate::args::VolumeChoice;
 use crate::{Error, render};
@@ -42,47 +42,29 @@ pub fn open_choosing(
     family: Option<Family>,
     charset: Option<ferrosys::fat::ShortNameCharset>,
 ) -> Result<FsReader<File>, Error> {
-    let found = match family {
-        Some(family) => family,
-        None => {
-            let mut detect = DetectOptions::new().base(options.base);
-            detect.len = options.len;
-            ferrosys::detect_with(&mut file, &detect)
-                .map_err(|source| Error::NotAFilesystem {
-                    path: path.to_string(),
-                    source: source.into(),
-                })?
-                .family()
-        }
+    let mut detect = DetectOptions::new().base(options.base);
+    detect.len = options.len;
+    let not_one = |source: DetectError| Error::NotAFilesystem {
+        path: path.to_string(),
+        source: source.into(),
     };
-    if let Some(charset) = charset {
-        if found != Family::Fat {
-            return Err(Error::NotForFamily {
-                option: "--charset",
-                family: found.as_str(),
-                reason: "a code page is what a FAT volume's short names are read in, and this \
-                         family stores its names as text",
-            });
-        }
-        let fat = ferrosys::fat::OpenOptions::new()
-            .common(*options)
-            .charset(charset);
-        return ferrosys::fat::Reader::open_with(file, &fat)
-            .map(FsReader::Fat)
-            .map_err(|source| Error::Fat {
-                path: path.to_string(),
-                source,
-            });
-    }
-    if found != Family::Apfs {
-        let Some(option) = choice.named_option() else {
-            return ferrosys::open_as(found, file, options).map_err(|source| {
-                Error::NotAFilesystem {
-                    path: path.to_string(),
-                    source,
-                }
-            });
-        };
+    // Where a family is named, whether it claims the image is what says which of two things a
+    // refusal below is: a damaged filesystem of that family, or no filesystem of it.
+    let (found, unclaimed) = match family {
+        Some(family) => (
+            family,
+            ferrosys::detect_as(family, &mut file, &detect).err(),
+        ),
+        None => (
+            ferrosys::detect_with(&mut file, &detect)
+                .map_err(not_one)?
+                .family(),
+            None,
+        ),
+    };
+    if found != Family::Apfs
+        && let Some(option) = choice.named_option()
+    {
         // A btrfs keeps snapshots too, as subvolumes a path reaches, so its refusal says so
         // rather than that it has none.
         let reason = if found == Family::Btrfs && option == "--snapshot" {
@@ -97,6 +79,34 @@ pub fn open_choosing(
             reason,
         });
     }
+    if let Some(charset) = charset {
+        if found != Family::Fat {
+            return Err(Error::NotForFamily {
+                option: "--charset",
+                family: found.as_str(),
+                reason: "a code page is what a FAT volume's short names are read in, and this \
+                         family stores its names as text",
+            });
+        }
+        let fat = ferrosys::fat::OpenOptions::new()
+            .common(*options)
+            .charset(charset);
+        return ferrosys::fat::Reader::open_with(file, &fat)
+            .map(FsReader::Fat)
+            .map_err(|source| match &unclaimed {
+                Some(unclaimed) => not_one(unclaimed.clone()),
+                None => Error::Fat {
+                    path: path.to_string(),
+                    source,
+                },
+            });
+    }
+    if found != Family::Apfs {
+        return ferrosys::open_as(found, file, options).map_err(|source| Error::NotAFilesystem {
+            path: path.to_string(),
+            source,
+        });
+    }
     // What the container and the volume refuse is refused as the root's open refuses it; a
     // snapshot is read once its volume has opened, so what it fails on is classed as a read of
     // the volume is.
@@ -104,7 +114,10 @@ pub fn open_choosing(
         path: path.to_string(),
         source,
     };
-    let container = Container::open_with(file, options).map_err(refused)?;
+    let container = Container::open_with(file, options).map_err(|source| match &unclaimed {
+        Some(unclaimed) => not_one(unclaimed.clone()),
+        None => refused(source),
+    })?;
     let entry = match choice.volume.as_deref() {
         Some(wanted) => named(&container, wanted).map_err(|e| e.into_error(path))?,
         None => first_read(&container, said).map_err(|e| e.into_error(path))?,

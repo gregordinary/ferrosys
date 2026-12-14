@@ -38,14 +38,18 @@ pub fn words(found: &Filesystem) -> (&'static str, Option<&'static str>) {
 
 /// Classify the image the arguments name.
 pub fn run(args: crate::args::DetectArgs) -> Result<(), Error> {
-    let path = args.image.display().to_string();
+    let path = crate::render::path(&args.image);
     let file = File::open(&args.image).map_err(|e| Error::io(&args.image, e))?;
     let mut options = DetectOptions::new().base(args.offset);
     options.len = args.length;
-    let found = ferrosys::detect_with(file, &options);
+    // A family named with `-t` asks whether that family claims the image, and as what.
+    let found = match args.family {
+        Some(family) => ferrosys::detect_as(family, file, &options),
+        None => ferrosys::detect_with(file, &options),
+    };
     let claims = match &found {
         Ok(one) => vec![*one],
-        Err(DetectError::Unrecognized) => Vec::new(),
+        Err(DetectError::Unrecognized | DetectError::NotClaimed { .. }) => Vec::new(),
         Err(DetectError::Ambiguous { families, .. }) => families.clone(),
         // The source could not be read, so there is no answer about what it holds: the
         // failure is the whole of what the run says.
@@ -54,14 +58,6 @@ pub fn run(args: crate::args::DetectArgs) -> Result<(), Error> {
                 .map(drop)
                 .map_err(|source| Error::NotDetected { path, source });
         }
-    };
-    // A family named with `-t` asks whether that family claims the image, and as what.
-    let claims: Vec<Filesystem> = match args.family {
-        Some(family) => claims
-            .into_iter()
-            .filter(|c| c.family() == family)
-            .collect(),
-        None => claims,
     };
 
     // The classification is the artifact of the run, so it goes to the standard output —
@@ -112,14 +108,7 @@ pub fn run(args: crate::args::DetectArgs) -> Result<(), Error> {
     // Nothing was classified, or more than one family was: the bytes are not one filesystem
     // this build knows, which is the same verdict `inspect` reports when it cannot open an
     // image at all.
-    match (claims.len(), args.family) {
-        (1, _) => Ok(()),
-        (0, Some(family)) => Err(Error::NotClaimed {
-            path,
-            family: family.as_str(),
-        }),
-        _ => found
-            .map(drop)
-            .map_err(|source| Error::NotDetected { path, source }),
-    }
+    found
+        .map(drop)
+        .map_err(|source| Error::NotDetected { path, source })
 }

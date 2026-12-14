@@ -210,6 +210,8 @@ fn check_version(name: &str, suite: Suite, banner: &str) {
 
 /// The exit codes the tool contracts to, mirroring `e2fsck`'s.
 const OK: i32 = 0;
+/// Carried out, from a filesystem read past what a strict read refuses.
+const DEVIATED: i32 = 1;
 const IMAGE_BAD: i32 = 4;
 const OPERATIONAL: i32 = 8;
 const USAGE: i32 = 16;
@@ -2087,7 +2089,7 @@ import json, sys
 doc = json.load(sys.stdin)
 # Every document this tool emits names its shape with the same field, so a consumer
 # reads one key wherever it looks.
-assert doc["schema"] == 3, doc["schema"]
+assert doc["schema"] == 4, doc["schema"]
 assert "version" not in doc, "the envelope field is `schema` in every document"
 # The head means the same thing whatever family answered, so a consumer that reads only
 # these five fields and the findings never learns what a group descriptor is.
@@ -2635,7 +2637,7 @@ fn the_json_documents_carry_attributes_and_both_spellings_of_a_mode() {
     let judge = r#"
 import json, sys
 doc = json.load(sys.stdin)
-assert doc["schema"] == 3, doc["schema"]
+assert doc["schema"] == 4, doc["schema"]
 by_path = {e["path"]: e for e in doc["entries"]}
 h = by_path["/etc/hostname"]
 assert h["mode"] == 0o644 and h["mode_octal"] == "0644", h
@@ -2660,7 +2662,7 @@ assert "xattrs" not in by_path["/etc"], by_path["/etc"]
     let stat_judge = r#"
 import json, sys
 doc = json.load(sys.stdin)
-assert doc["schema"] == 3, doc["schema"]
+assert doc["schema"] == 4, doc["schema"]
 e = doc["entry"]
 assert e["path"] == "/etc/hostname" and e["mode_octal"] == "0644", e
 assert e["crtime"] == e["mtime"], e
@@ -2925,20 +2927,26 @@ fn a_socket_is_a_typed_error_rather_than_a_missing_file() {
 fn atomic_leaves_the_destination_alone_when_the_walk_fails() {
     // A walk fails part-way, and a named destination is created and truncated before it
     // starts — so without `--atomic` the archive that was already there is gone, replaced
-    // by the fragment written up to the refusal. The socket image is the reliable way to
-    // fail mid-walk; what is being pinned is the destination's contents, not the refusal.
+    // by the fragment written up to the refusal. A file whose one block lies past the end of
+    // the image is met where its content is read, and a strict read stops there; what is
+    // being pinned is the destination's contents, not the refusal.
     let dir = scratch();
     let image = at(&dir, "fs.img");
-    build_image_with_socket(&image);
     let path = image.to_str().expect("a text path");
+    build_unchecked_files(&dir, path, &["a", "b"]);
+    let mut bytes = std::fs::read(&image).expect("read");
+    // The first extent's block, after the header's twelve bytes and eight of its own.
+    let extent = inode_offset(path, &bytes, "/b") + 0x28 + 12 + 8;
+    bytes[extent..extent + 4].copy_from_slice(&0x00ff_ffffu32.to_le_bytes());
+    std::fs::write(&image, &bytes).expect("write");
 
     let out_tar = at(&dir, "existing.tar");
     let previous = b"the archive that was already there";
     std::fs::write(&out_tar, previous).expect("seed the destination");
     let dest = out_tar.to_str().expect("a text path");
 
-    let out = run(&["extract", path, "--to-tar", dest, "--atomic"]);
-    assert_eq!(code(&out), OPERATIONAL);
+    let out = run(&["extract", "--strict", path, "--to-tar", dest, "--atomic"]);
+    assert_eq!(code(&out), IMAGE_BAD);
     assert_eq!(
         std::fs::read(&out_tar).expect("the destination still exists"),
         previous,
@@ -2956,14 +2964,117 @@ fn atomic_leaves_the_destination_alone_when_the_walk_fails() {
     );
 
     // The same walk without `--atomic` writes in place, which is what the option exists
-    // to opt out of: the destination is truncated before the walk reaches the socket.
-    let out = run(&["extract", path, "--to-tar", dest]);
-    assert_eq!(code(&out), OPERATIONAL);
+    // to opt out of: the destination is truncated before the file that does not read is met.
+    let out = run(&["extract", "--strict", path, "--to-tar", dest]);
+    assert_eq!(code(&out), IMAGE_BAD);
     assert_ne!(
         std::fs::read(&out_tar).expect("the destination still exists"),
         previous,
         "written in place, a failed walk does replace what was there"
     );
+
+    // Without `--strict` the same image is written whole: zeros stand for the content that
+    // does not read, at the file's own length, and the run names the file and says so in its
+    // status.
+    let out = run(&["extract", path, "--to-tar", "-"]);
+    assert_eq!(code(&out), DEVIATED);
+    let mut members = std::collections::BTreeMap::new();
+    for member in tar::Archive::new(out.stdout.as_slice())
+        .entries()
+        .expect("entries")
+    {
+        let mut member = member.expect("a whole member");
+        let mut body = Vec::new();
+        std::io::Read::read_to_end(&mut member, &mut body).expect("its body");
+        members.insert(member.path_bytes().into_owned(), body);
+    }
+    assert_eq!(members[&b"./a"[..]], b"x");
+    assert_eq!(members[&b"./b"[..]], [0]);
+    for mode in [&["--to-tar", "-"][..], &["--cat", "/b"]] {
+        let mut args = vec!["extract", path];
+        args.extend_from_slice(mode);
+        let out = run(&args);
+        assert_eq!(code(&out), DEVIATED, "{mode:?}");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(said.contains("/b: read past damage"), "{mode:?}: {said}");
+    }
+    assert_eq!(run(&["extract", path, "--cat", "/b"]).stdout, [0]);
+}
+
+/// What an archive cannot hold is met before the destination is touched, atomic or not: a
+/// socket is refused with nothing written.
+#[test]
+fn an_entry_no_archive_holds_is_refused_before_anything_is_written() {
+    let dir = scratch();
+    let image = at(&dir, "fs.img");
+    build_image_with_socket(&image);
+    let path = image.to_str().expect("a text path");
+
+    let out = run(&["extract", path, "--to-tar", "-"]);
+    assert_eq!(code(&out), OPERATIONAL);
+    assert!(out.stdout.is_empty(), "nothing was written");
+
+    let out_tar = at(&dir, "existing.tar");
+    std::fs::write(&out_tar, b"what was there").expect("seed the destination");
+    let out = run(&[
+        "extract",
+        path,
+        "--to-tar",
+        out_tar.to_str().expect("a text path"),
+    ]);
+    assert_eq!(code(&out), OPERATIONAL);
+    assert_eq!(std::fs::read(&out_tar).expect("read"), b"what was there");
+}
+
+/// Where the inode of `name` begins in the one-group ext image at `path`, whose bytes are
+/// `bytes`.
+fn inode_offset(path: &str, bytes: &[u8], name: &str) -> usize {
+    let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().expect("four bytes"));
+    let block = 1024usize << word(1024 + 0x18);
+    let inode_size = usize::from(u16::from_le_bytes([bytes[1024 + 0x58], bytes[1024 + 0x59]]));
+    // One group, so one descriptor, in the block after the superblock's.
+    let table = word(block + 8) as usize * block;
+    let stat = String::from_utf8(ok(&["extract", path, "--stat", name, "--json"])).expect("text");
+    let number: usize = stat
+        .split("\"inode\":")
+        .nth(1)
+        .and_then(|rest| rest.split(',').next())
+        .and_then(|n| n.parse().ok())
+        .expect("an inode number");
+    table + (number - 1) * inode_size
+}
+
+/// A 16 MiB ext4 at `path`, without metadata checksums, holding a one-byte file of each of
+/// `names`, so a test changes a field of an inode and nothing else is wrong with the image.
+fn build_unchecked_files(dir: &tempfile::TempDir, path: &str, names: &[&str]) {
+    let archive = at(dir, "files.tar");
+    let mut b = tar::Builder::new(Vec::new());
+    for name in names {
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(tar::EntryType::Regular);
+        h.set_size(1);
+        h.set_mode(0o644);
+        h.set_uid(0);
+        h.set_gid(0);
+        h.set_mtime(1_700_000_000);
+        h.set_cksum();
+        b.append_data(&mut h, name, &b"x"[..]).expect("append");
+    }
+    std::fs::write(&archive, b.into_inner().expect("archive")).expect("write");
+    ok(&[
+        "format",
+        "--size",
+        "16M",
+        "--uuid",
+        UUID,
+        "--time",
+        TIME,
+        "-O",
+        "^metadata_csum,^metadata_csum_seed",
+        "--from-tar",
+        archive.to_str().expect("a text path"),
+        path,
+    ]);
 }
 
 /// A filesystem holding a socket, which no archive can express — built through the
@@ -5618,8 +5729,9 @@ const BTRFS_SECOND_SUPERBLOCK: u64 = 64 << 20;
 /// The filesystem records a checksum for every sector of file data, and reading a file holds
 /// each sector to it: an extraction stops at the altered one, `inspect --data` reports the
 /// file, and a plain `inspect`, which reads no file data, says nothing is wrong and says so
-/// honestly. A read that fell back to lenient writes the bytes as the volume holds them and
-/// names each sector it has no assurance of.
+/// honestly. A strict read stops there. Any other writes the bytes as the volume holds them,
+/// and every file after them, names each sector it has no assurance of, and ends with the
+/// status that says so.
 #[test]
 fn a_btrfs_file_whose_bytes_changed_is_found_by_every_read_of_them() {
     let dir = scratch();
@@ -5648,29 +5760,53 @@ fn a_btrfs_file_whose_bytes_changed_is_found_by_every_read_of_them() {
         "{report}"
     );
 
+    let into = at(&dir, "tree");
     for mode in [
         &["--cat", "/people/user/blob.bin"][..],
-        &["--to-tar", "-"][..],
+        &["--to-tar", "-"],
+        &[
+            "--to-dir",
+            into.to_str().expect("a text path"),
+            "--skip-privileged",
+        ],
     ] {
         let mut args = vec!["extract", path];
         args.extend_from_slice(mode);
         let out = run(&args);
-        assert_eq!(code(&out), IMAGE_BAD, "{mode:?}");
         let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(code(&out), DEVIATED, "{mode:?}: {err}");
         assert!(
             err.contains("does not match the checksum recorded for it"),
             "{mode:?}: {err}"
         );
+        // Nothing but that file's content is wrong, so nothing else was read leniently.
+        assert!(!err.contains("leniently"), "{mode:?}: {err}");
+        if mode[0] == "--to-tar" {
+            let names: Vec<_> = tar::Archive::new(out.stdout.as_slice())
+                .entries()
+                .expect("entries")
+                .map(|e| e.expect("a whole member").path_bytes().into_owned())
+                .collect();
+            assert!(names.contains(&b"./system/etc/hostname".to_vec()));
+        }
+        args.push("--strict");
+        if mode[0] != "--to-dir" {
+            let out = run(&args);
+            assert_eq!(code(&out), IMAGE_BAD, "{mode:?} --strict");
+        }
     }
-    // Every other file still reads: the refusal is the one sector's.
+    assert_eq!(
+        std::fs::read(into.join("system/etc/hostname")).expect("written past the damage"),
+        b"ferrosys\n"
+    );
+    // A file the damage is not in is read as it was written, and the run says nothing.
     assert_eq!(
         ok(&["extract", path, "--cat", "/system/etc/hostname"]),
         b"ferrosys\n"
     );
 
     // With a copy of the superblock gone as well, a strict open refuses the filesystem and
-    // the read falls back to a lenient one. That read writes the file out as the volume holds
-    // it, and says which bytes of it nothing vouches for.
+    // the whole of it is read leniently, which the run says before it says what it read past.
     amend_image(&image, BTRFS_SECOND_SUPERBLOCK, 4096, |copy| copy.fill(0));
     let archive = at(&dir, "altered.tar");
     let out = run(&[
@@ -5679,11 +5815,16 @@ fn a_btrfs_file_whose_bytes_changed_is_found_by_every_read_of_them() {
         "--to-tar",
         archive.to_str().expect("a text path"),
     ]);
-    assert_eq!(code(&out), OK, "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        code(&out),
+        DEVIATED,
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("leniently"), "{err}");
     assert!(
-        err.contains("does not match the checksum recorded for it; it was written out"),
+        err.contains("does not match the checksum recorded for it"),
         "{err}"
     );
     let out = run(&["extract", "--strict", path, "--to-tar", "-"]);
@@ -5743,7 +5884,12 @@ fn a_btrfs_holding_a_log_tree_is_read_with_a_notice_and_refused_strictly() {
         "--to-tar",
         archive.to_str().expect("a text path"),
     ]);
-    assert_eq!(code(&out), OK, "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        code(&out),
+        DEVIATED,
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("leniently"), "{err}");
     assert!(err.contains("log tree"), "{err}");
@@ -7077,7 +7223,7 @@ import json, sys
 doc = json.load(sys.stdin)
 # The five head fields mean the same thing whatever family answered, so a consumer that
 # reads only these never learns which one did.
-assert doc["schema"] == 3, doc
+assert doc["schema"] == 4, doc
 assert isinstance(doc["size"], int) and doc["size"] > 0, doc
 assert isinstance(doc["allocation_unit"], int) and doc["allocation_unit"] > 0, doc
 assert doc["identifier"], doc
@@ -7203,7 +7349,7 @@ fn a_strict_read_refuses_what_the_default_interprets_and_says_which_refusal_it_f
     let out = run(&["extract", "--to-tar", tar, path]);
     assert_eq!(
         code(&out),
-        OK,
+        DEVIATED,
         "the default recovers what it can:\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
@@ -7367,7 +7513,7 @@ fn every_family_writes_a_receipt_a_consumer_reads_the_same_way() {
         let judge = r#"
 import json, sys
 doc = json.load(sys.stdin)
-assert doc["schema"] == 3, doc
+assert doc["schema"] == 4, doc
 # How much of the destination the filesystem occupies -- what a step after this one acts on.
 assert doc["written"] > 0, doc
 # And what the build cost the source, from the families that can cost it anything. ext holds
@@ -7579,12 +7725,16 @@ fn an_image_two_families_claim_is_refused_by_every_read_verb_until_t_names_one()
     ok(&["extract", "-t", "btrfs", path, "--list"]);
 
     // `identity` refuses before it writes a byte, and names ext only where `-t` does.
-    for argv in [
-        &["identity", "--label", "renamed", path][..],
-        &["identity", "-t", "btrfs", "--label", "renamed", path],
+    // Another family is one it does not rewrite, whatever the image holds.
+    for (argv, status) in [
+        (&["identity", "--label", "renamed", path][..], OPERATIONAL),
+        (
+            &["identity", "-t", "btrfs", "--label", "renamed", path],
+            USAGE,
+        ),
     ] {
         let out = run(argv);
-        assert_eq!(code(&out), OPERATIONAL, "{argv:?}");
+        assert_eq!(code(&out), status, "{argv:?}");
         assert!(
             std::fs::read(&both).expect("read") == bytes,
             "{argv:?} wrote to the image"
@@ -7624,26 +7774,28 @@ fn a_filesystem_its_family_refuses_is_bad_and_one_this_build_does_not_follow_is_
         let word = u32::from_le_bytes(bytes[at..at + 4].try_into().expect("four bytes"));
         bytes[at..at + 4].copy_from_slice(&change(word).to_le_bytes());
     };
-    // `s_inodes_count`, then `s_feature_incompat` with a bit no revision defines. A lenient
-    // read reads past the second — a scan names the bit among its findings, and an
-    // extraction falls back to interpreting it — so the verbs held to it are the strict ones.
-    let strict: [&[&str]; 2] = [
+    // `s_inodes_count`, then `s_feature_incompat` with a bit no revision defines. An
+    // extraction not told to be strict reads past the second, so it is the one verb with
+    // another answer there. A scan reads past it too and reports it, and has no verdict on a
+    // filesystem it is not certain how to read.
+    let every: [&[&str]; 3] = [
+        &["inspect", path],
         &["extract", "--strict", path, "--list"],
         &["identity", "--label", "x", path],
     ];
-    let lenient: [&[&str]; 2] = [&["inspect", path], &["extract", path, "--list"]];
+    let lenient: [&[&str]; 1] = [&["extract", path, "--list"]];
     for (offset, change, verdict, verbs) in [
         (
             1024usize,
             (&|n: u32| n + 1) as &dyn Fn(u32) -> u32,
             IMAGE_BAD,
-            [&lenient[..], &strict].concat(),
+            [&lenient[..], &every].concat(),
         ),
         (
             1024 + 0x60,
             &|n: u32| n | 0x8000_0000,
             OPERATIONAL,
-            strict.to_vec(),
+            every.to_vec(),
         ),
     ] {
         let mut bytes = pristine.clone();
@@ -7701,14 +7853,29 @@ fn a_tree_a_strict_read_refuses_past_its_open_is_read_leniently_from_the_start()
     };
     // A file the lookup reaches past the entry, and the whole tree three ways.
     let out = run(&["extract", path, "--cat", "/readme.txt"]);
-    assert_eq!(code(&out), OK, "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        code(&out),
+        DEVIATED,
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(out.stdout, b"hello\n");
     leniently(&out);
     let out = run(&["extract", path, "--stat", "/readme.txt"]);
-    assert_eq!(code(&out), OK, "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        code(&out),
+        DEVIATED,
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     leniently(&out);
     let out = run(&["extract", path, "--list"]);
-    assert_eq!(code(&out), OK, "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        code(&out),
+        DEVIATED,
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     leniently(&out);
     assert!(
         String::from_utf8_lossy(&out.stdout).contains("FI/BOOT/BOOTX64.EFI"),
@@ -7716,7 +7883,12 @@ fn a_tree_a_strict_read_refuses_past_its_open_is_read_leniently_from_the_start()
         String::from_utf8_lossy(&out.stdout)
     );
     let out = run(&["extract", path, "--to-tar", "-"]);
-    assert_eq!(code(&out), OK, "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        code(&out),
+        DEVIATED,
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     leniently(&out);
     let mut names: Vec<Vec<u8>> = tar::Archive::new(out.stdout.as_slice())
         .entries()
@@ -7772,6 +7944,259 @@ fn a_code_page_is_refused_for_a_family_whose_names_are_text() {
     }
 }
 
+#[test]
+fn an_image_cut_short_is_the_images_fault_under_every_verb_and_policy() {
+    // One tree in each family, its image cut at lengths from inside the first structures to a
+    // byte short of whole. An image still recognized is a filesystem that is not all there:
+    // a verb reads what it needs, or says the filesystem is bad. None of them reports a
+    // failure of its own, which is what a disk returning an error is.
+    let dir = scratch();
+    let archive = at(&dir, "tree.tar");
+    let mut b = tar::Builder::new(Vec::new());
+    for name in ["a", "b"] {
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(tar::EntryType::Regular);
+        h.set_size(2 << 20);
+        h.set_mode(0o644);
+        h.set_uid(0);
+        h.set_gid(0);
+        h.set_mtime(1_700_000_000);
+        h.set_cksum();
+        b.append_data(&mut h, name, &vec![b'x'; 2 << 20][..])
+            .expect("append");
+    }
+    std::fs::write(&archive, b.into_inner().expect("archive")).expect("write");
+
+    for (family, options) in every_family() {
+        let image = at(&dir, "whole.img");
+        let mut argv = vec!["format", "-t", family];
+        argv.extend_from_slice(&options);
+        argv.extend_from_slice(&[
+            "--from-tar",
+            archive.to_str().expect("a text path"),
+            image.to_str().expect("a text path"),
+        ]);
+        ok(&argv);
+        let whole = std::fs::metadata(&image).expect("the image").len();
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&image)
+            .expect("open the image");
+        let path = image.to_str().expect("a text path");
+        let mut recognized = 0;
+        // Longest first, since a cut takes what is past it.
+        for cut in [
+            whole - 1,
+            whole / 2,
+            whole / 4,
+            1_000_000,
+            300_000,
+            100_000,
+            60_000,
+            5_000,
+            600,
+        ] {
+            file.set_len(cut).expect("cut the image");
+            let held = code(&run(&["detect", path])) == OK;
+            recognized += u32::from(held);
+            for verb in [
+                &["inspect", path][..],
+                &["extract", path, "--list"],
+                &["extract", path, "--to-tar", "-"],
+                &["extract", path, "--strict", "--list"],
+                &["extract", path, "--strict", "--to-tar", "-"],
+            ] {
+                let out = run(verb);
+                let said = String::from_utf8_lossy(&out.stderr);
+                let status = code(&out);
+                assert_eq!(
+                    status == OPERATIONAL,
+                    !held,
+                    "{family} cut to {cut}, {verb:?} exits {status}: {said}"
+                );
+                if verb[0] == "inspect" && held {
+                    assert_eq!(status, IMAGE_BAD, "{family} cut to {cut}: {said}");
+                }
+                assert!(!said.contains("failed to fill"), "{family} {cut}: {said}");
+            }
+        }
+        assert!(recognized >= 5, "{family}: {recognized} cuts recognized");
+    }
+}
+
+#[test]
+fn a_listing_reads_no_file_and_so_is_held_to_no_file_size() {
+    // A sparse file past the default cap, which an ordinary filesystem holding a disk image
+    // has. A listing states its length and reads none of it. A mode that writes the file out
+    // refuses it before writing anything, and says which option raises the cap.
+    let dir = scratch();
+    let image = at(&dir, "ext.img");
+    let path = image.to_str().expect("a text path");
+    build_unchecked_files(&dir, path, &["big", "small"]);
+    let mut bytes = std::fs::read(&image).expect("read");
+    const LENGTH: u32 = 1 << 30;
+    let at = inode_offset(path, &bytes, "/big");
+    bytes[at + 4..at + 8].copy_from_slice(&LENGTH.to_le_bytes());
+    std::fs::write(&image, &bytes).expect("write");
+
+    let listed = String::from_utf8(ok(&["extract", path, "--list"])).expect("text");
+    assert!(
+        listed.contains("1073741824") && listed.contains("/small"),
+        "{listed}"
+    );
+    ok(&["extract", path, "--list", "--json"]);
+    ok(&["extract", path, "--stat", "/big"]);
+
+    for mode in [&["--to-tar", "-"][..], &["--cat", "/big"]] {
+        let mut args = vec!["extract", path];
+        args.extend_from_slice(mode);
+        let out = run(&args);
+        assert_eq!(code(&out), OPERATIONAL, "{mode:?}");
+        assert!(out.stdout.is_empty(), "{mode:?}");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            said.contains("no --max-file-bytes was given"),
+            "{mode:?}: {said}"
+        );
+        args.extend_from_slice(&["--max-file-bytes", "2M"]);
+        let said = run(&args).stderr;
+        assert!(!String::from_utf8_lossy(&said).contains("no --max-file-bytes"));
+    }
+}
+
+#[test]
+fn a_budget_holds_what_a_json_listing_writes_and_is_refused_where_nothing_is_summed() {
+    // One kilobyte of attribute on a file of two names, which a JSON listing writes under
+    // each and an archive once.
+    use ferrosys::ext::{FormatOptions, Metadata, Timestamp, TreeBuilder, format};
+    let dir = scratch();
+    let image = at(&dir, "ext.img");
+    let time = Timestamp::from_secs(1_700_000_000);
+    let meta = Metadata::new(0o644, time);
+    let source = TreeBuilder::new()
+        .file(b"/a".to_vec(), b"", meta)
+        .xattr(b"user.note".to_vec(), vec![b'x'; 1_000])
+        .hardlink(b"/b".to_vec(), b"/a".to_vec(), meta);
+    let options = FormatOptions::new([7; 16], time, [0; 16]);
+    let built = format(source, 16 << 20, options).expect("format");
+    std::fs::write(&image, built.as_bytes()).expect("write");
+    let path = image.to_str().expect("a text path");
+
+    let with = |budget: &str, mode: &[&str]| {
+        let mut args = vec!["extract", path, "--max-total-bytes", budget];
+        args.extend_from_slice(mode);
+        run(&args)
+    };
+    let json = &["--list", "--json"][..];
+    let tar = &["--to-tar", "-"][..];
+    for (mode, sum) in [(json, 2_000), (tar, 1_000)] {
+        let out = with(&sum.to_string(), mode);
+        assert_eq!(code(&out), OK, "{mode:?}");
+        let out = with(&(sum - 1).to_string(), mode);
+        assert_eq!(code(&out), OPERATIONAL, "{mode:?}");
+        assert!(out.stdout.is_empty(), "{mode:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(&format!("declare {sum} bytes")),
+            "{mode:?}"
+        );
+    }
+    for mode in [&["--list"][..], &["--cat", "/a"], &["--stat", "/a"]] {
+        let out = with("1M", mode);
+        assert_eq!(code(&out), USAGE, "{mode:?}");
+    }
+}
+
+#[test]
+fn a_family_named_for_an_image_it_does_not_claim_is_no_verdict_on_the_image() {
+    // A sound ext4 read as each other family. The image is not that filesystem, which is what
+    // every verb says, and none of them calls it a bad one.
+    let dir = scratch();
+    let image = at(&dir, "ext.img");
+    assert_eq!(code(&format(&image, "16M", None)), OK);
+    let path = image.to_str().expect("a text path");
+    for family in ["fat", "exfat", "btrfs", "apfs"] {
+        for verb in [
+            &["detect", "-t", family, path][..],
+            &["inspect", "-t", family, path],
+            &["extract", "-t", family, path, "--list"],
+            &["extract", "-t", family, "--strict", path, "--list"],
+        ] {
+            let out = run(verb);
+            assert_eq!(code(&out), OPERATIONAL, "{verb:?}");
+            let said = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                said.contains(&format!("no {family} filesystem claims this image")),
+                "{verb:?}: {said}"
+            );
+        }
+        let verb = ["identity", "-t", family, "--label", "x", path];
+        assert_eq!(code(&run(&verb)), USAGE, "{verb:?}");
+    }
+    // A code page named beside the family is a question the image does not reach either.
+    let verb = ["inspect", "-t", "fat", "--charset", "cp437", path];
+    let out = run(&verb);
+    assert_eq!(code(&out), OPERATIONAL);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no fat filesystem claims"));
+}
+
+#[test]
+fn a_document_says_whether_a_strict_read_would_have_refused_it() {
+    // The same question a run's status answers, for a consumer that reads the document.
+    let dir = scratch();
+    let image = at(&dir, "ext.img");
+    let path = image.to_str().expect("a text path");
+    build_unchecked_files(&dir, path, &["a"]);
+    for mode in [&["--list", "--json"][..], &["--stat", "/a", "--json"]] {
+        let mut args = vec!["extract", path];
+        args.extend_from_slice(mode);
+        let sound = String::from_utf8(ok(&args)).expect("text");
+        assert!(
+            sound.ends_with("\"lenient\":false,\"deviations\":0,\"more_deviations\":false}\n"),
+            "{sound}"
+        );
+    }
+    // An incompatible feature no revision defines: a strict read refuses the image, and a
+    // lenient one reads it.
+    amend_image(&image, 1024 + 0x60, 4, |word| word[3] |= 0x08);
+    for mode in [&["--list", "--json"][..], &["--stat", "/a", "--json"]] {
+        let mut args = vec!["extract", path];
+        args.extend_from_slice(mode);
+        let out = run(&args);
+        assert_eq!(code(&out), DEVIATED, "{mode:?}");
+        let text = String::from_utf8(out.stdout).expect("text");
+        assert!(text.contains("\"lenient\":true"), "{text}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_archive_whose_destination_refuses_a_write_names_the_destination() {
+    // A filesystem larger than the buffer an archive is written through, so the write fails
+    // while the tree is being read rather than when the last of it is flushed.
+    let dir = scratch();
+    let image = at(&dir, "ext.img");
+    use ferrosys::ext::{FormatOptions, Metadata, Timestamp, TreeBuilder, format};
+    let time = Timestamp::from_secs(1_700_000_000);
+    let source = TreeBuilder::new().file(
+        b"/a".to_vec(),
+        vec![1u8; 4 << 20],
+        Metadata::new(0o644, time),
+    );
+    let options = FormatOptions::new([7; 16], time, [0; 16]);
+    let built = format(source, 16 << 20, options).expect("format");
+    std::fs::write(&image, built.as_bytes()).expect("write");
+    let out = run(&[
+        "extract",
+        image.to_str().expect("a text path"),
+        "--to-tar",
+        "/dev/full",
+    ]);
+    assert_eq!(code(&out), OPERATIONAL);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("/dev/full: No space left"), "{said}");
+    assert!(!said.contains("reading archive"), "{said}");
+}
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 fn an_extraction_whose_files_declare_past_its_budget_writes_nothing() {
@@ -7779,53 +8204,13 @@ fn an_extraction_whose_files_declare_past_its_budget_writes_nothing() {
     // sparse file each, within the cap of sixteen times the image a file is held to, and
     // past the budget the same multiple gives the files together.
     let dir = scratch();
-    let archive = at(&dir, "two.tar");
-    let mut b = tar::Builder::new(Vec::new());
-    for name in ["a", "b"] {
-        let mut h = tar::Header::new_gnu();
-        h.set_entry_type(tar::EntryType::Regular);
-        h.set_size(1);
-        h.set_mode(0o644);
-        h.set_uid(0);
-        h.set_gid(0);
-        h.set_mtime(1_700_000_000);
-        h.set_cksum();
-        b.append_data(&mut h, name, &b"x"[..]).expect("append");
-    }
-    std::fs::write(&archive, b.into_inner().expect("archive")).expect("write");
     let image = at(&dir, "ext.img");
     let path = image.to_str().expect("a text path");
-    ok(&[
-        "format",
-        "--size",
-        "16M",
-        "--uuid",
-        UUID,
-        "--time",
-        TIME,
-        "-O",
-        "^metadata_csum,^metadata_csum_seed",
-        "--from-tar",
-        archive.to_str().expect("a text path"),
-        path,
-    ]);
+    build_unchecked_files(&dir, path, &["a", "b"]);
     let mut bytes = std::fs::read(&image).expect("read");
-    let word = |bytes: &[u8], at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
-    let block = 1024usize << word(&bytes, 1024 + 0x18);
-    let inode_size = usize::from(u16::from_le_bytes([bytes[1024 + 0x58], bytes[1024 + 0x59]]));
-    // One group, so one descriptor, in the block after the superblock's.
-    let table = word(&bytes, block + 8) as usize * block;
     const CLAIM: u32 = 130 << 20;
     for name in ["/a", "/b"] {
-        let stat =
-            String::from_utf8(ok(&["extract", path, "--stat", name, "--json"])).expect("text");
-        let number: usize = stat
-            .split("\"inode\":")
-            .nth(1)
-            .and_then(|rest| rest.split(',').next())
-            .and_then(|n| n.parse().ok())
-            .expect("an inode number");
-        let at = table + (number - 1) * inode_size;
+        let at = inode_offset(path, &bytes, name);
         bytes[at + 4..at + 8].copy_from_slice(&CLAIM.to_le_bytes());
     }
     std::fs::write(&image, &bytes).expect("write");
@@ -7851,7 +8236,8 @@ fn an_extraction_whose_files_declare_past_its_budget_writes_nothing() {
         let said = String::from_utf8_lossy(&out.stderr);
         assert!(
             said.contains(&format!(
-                "declare {declared} bytes between them, past the {budget}"
+                "declare {declared} bytes of content and attributes between them, past the \
+                 {budget}"
             )),
             "{argv:?}: {said}"
         );

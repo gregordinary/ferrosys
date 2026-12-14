@@ -189,7 +189,11 @@ pub(crate) fn planned<P: Plan>(
         Some(Contents::Tar(Stream::Std)) => {
             let stream = bounded(std::io::stdin(), "the standard input");
             Ok((
-                at_size(ArchiveSource::from_reader(stream)?, args, options)?,
+                at_size(
+                    ArchiveSource::from_reader(stream).map_err(Error::SourceArchive)?,
+                    args,
+                    options,
+                )?,
                 Reads::default(),
             ))
         }
@@ -199,13 +203,19 @@ pub(crate) fn planned<P: Plan>(
             let file = File::open(path).map_err(|e| Error::io(path, e))?;
             let stream = bounded(file, "that stream");
             Ok((
-                at_size(ArchiveSource::from_reader(stream)?, args, options)?,
+                at_size(
+                    ArchiveSource::from_reader(stream).map_err(Error::SourceArchive)?,
+                    args,
+                    options,
+                )?,
                 Reads::default(),
             ))
         }
-        Some(Contents::Tar(Stream::File(path))) => {
-            read_as_placed(ArchiveSource::from_path(path)?, args, options)
-        }
+        Some(Contents::Tar(Stream::File(path))) => read_as_placed(
+            ArchiveSource::from_path(path).map_err(Error::SourceArchive)?,
+            args,
+            options,
+        ),
         Some(Contents::Dir(path)) => from_dir(path, args, options),
     }
 }
@@ -429,7 +439,7 @@ pub(crate) fn bounded<R: Read>(stream: R, what: &'static str) -> impl Read {
 /// Shared rather than per-family: the reasoning is about the destination, and every family
 /// writes only what its filesystem occupies.
 fn open_destination(out: &Path, atomic: bool, reads: &Reads) -> Result<Destination, Error> {
-    let not_regular = || Error::NotARegularFile(out.display().to_string());
+    let not_regular = || Error::NotARegularFile(crate::render::path(out));
     match std::fs::metadata(out) {
         Ok(meta) if !meta.file_type().is_file() => return Err(not_regular()),
         // A path that does not exist yet is about to be a regular file.

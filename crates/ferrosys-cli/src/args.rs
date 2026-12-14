@@ -461,9 +461,9 @@ pub struct IdentityArgs {
     /// How many bytes from the offset on are the filesystem's, or `None` for the rest of
     /// the file. Nothing past them is read or written.
     pub length: Option<u64>,
-    /// The family to read the image as, named with `-t`, or `None` for the one detection
-    /// finds.
-    pub family: Option<Family>,
+    /// Whether `-t ext` named ext as the filesystem to rewrite, whatever else claims the
+    /// image.
+    pub named_ext: bool,
     /// The new filesystem UUID, or `None` to leave it.
     pub uuid: Option<[u8; 16]>,
     /// The new volume label, NUL-padded, or `None` to leave it.
@@ -498,8 +498,8 @@ pub struct ExtractArgs {
     /// There is no spelling for "no cap", and none is needed: the cap is a size, so a caller
     /// who means to read a sparse file of a given size names that size.
     pub max_file_bytes: Option<u64>,
-    /// The most file content the extraction writes, summed over its files, or `None` to
-    /// derive it from the image's own length.
+    /// The most the run writes as file content and attribute values, summed over the tree, or
+    /// `None` to derive it from the image's own length.
     pub max_total_bytes: Option<u64>,
     /// Write `--to-tar`'s archive to a sibling temporary file and rename it over the
     /// destination once the walk is complete, so the destination never holds a partial
@@ -734,6 +734,21 @@ pub enum UsageError {
     /// `--json` was given to an extract that produces bytes, which have no JSON form.
     #[error("extract: --json applies to --list and --stat")]
     JsonWithoutReport,
+    /// `--max-total-bytes` was given to an extract that writes neither the files of a tree nor
+    /// their attributes.
+    #[error(
+        "extract: --max-total-bytes bounds what a whole tree is written out as, so it applies \
+         to --to-tar, --to-dir and --list --json"
+    )]
+    TotalBytesWithoutTree,
+    /// `identity -t` named a family whose identity this command does not rewrite.
+    #[error(
+        "identity: rewrites the identity of an ext filesystem, so -t takes ext and not {family}"
+    )]
+    IdentityOfAnother {
+        /// The family that was named.
+        family: &'static str,
+    },
     /// `--atomic` was given to an extract that writes no file it could rename into place.
     #[error("extract: --atomic applies to --to-tar FILE")]
     AtomicWithoutFile,
@@ -2154,6 +2169,15 @@ fn identity(args: &mut Args) -> Result<Command, UsageError> {
         command: CMD,
         what: "image",
     })?;
+    // Ext is the one family this command rewrites, so naming another asks for something it
+    // does not do, whatever the image holds.
+    if let Some(family) = family
+        && family != Family::Ext
+    {
+        return Err(UsageError::IdentityOfAnother {
+            family: family.as_str(),
+        });
+    }
     // A run that would write nothing is a command line that meant to say something and
     // did not, so it is a usage error rather than a silent success.
     if uuid.is_none() && volume_name.is_none() && !set_checksum_seed {
@@ -2166,7 +2190,7 @@ fn identity(args: &mut Args) -> Result<Command, UsageError> {
         image,
         offset,
         length,
-        family,
+        named_ext: family.is_some(),
         uuid,
         volume_name,
         set_checksum_seed,
@@ -2353,6 +2377,17 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
     // tar stream and a file's bytes are not reports and have no JSON form.
     if json && !matches!(mode, ExtractMode::List { .. } | ExtractMode::Stat { .. }) {
         return Err(UsageError::JsonWithoutReport);
+    }
+    // The budget is of what a whole tree is written out as: its files' content and its
+    // attributes' values. A listing a person reads, one path's description and one file's
+    // bytes write neither sum.
+    if max_total_bytes.is_some()
+        && !matches!(
+            mode,
+            ExtractMode::ToTar(_) | ExtractMode::ToDir { .. } | ExtractMode::List { json: true }
+        )
+    {
+        return Err(UsageError::TotalBytesWithoutTree);
     }
     // `--atomic` is about what a destination holds when a run fails part-way, so it needs
     // a destination. Every other mode writes to the standard output, which has no rename

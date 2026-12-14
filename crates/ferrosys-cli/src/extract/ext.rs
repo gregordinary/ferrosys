@@ -6,7 +6,6 @@
 //! are all present, because this is the family they are named after.
 
 use std::fs::File;
-use std::io::Write;
 
 use ferrosys::ext::ondisk::Inode;
 use ferrosys::ext::{Reader, WalkEntry};
@@ -61,20 +60,6 @@ impl Describe<Reader<File>> for Family {
                 Walked::Read(e) => from_read(e),
                 Walked::Visit(e) => e,
             })
-    }
-
-    fn cat(
-        &self,
-        reader: &mut Reader<File>,
-        path: &[u8],
-        out: &mut dyn Write,
-    ) -> Result<(), Error> {
-        let (_, inode) = reader.lookup(path).map_err(from_read)?;
-        if inode.mode & IFMT != IFREG {
-            return Err(Error::NotAFile(path.to_vec()));
-        }
-        reader.read_data_to(&inode, out).map_err(from_read)?;
-        Ok(())
     }
 }
 

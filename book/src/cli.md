@@ -59,6 +59,7 @@ filesystem could be formed at all:
 | Code | Meaning                                                              |
 | ---- | -------------------------------------------------------------------- |
 | `0`  | The command did what it was asked, and any filesystem it read is sound. |
+| `1`  | The command did what it was asked, by reading the filesystem on past what `--strict` refuses. |
 | `4`  | A filesystem was read, and it is bad.                                  |
 | `8`  | The command could not be carried out. The host got in the way, the bytes are no filesystem, a cap stopped a read, or the request is beyond the build or family. |
 | `16` | The command line could not be understood.                              |
@@ -447,7 +448,7 @@ reach, and a set of attributes longer than an inode and one block hold.
 
 ```console
 $ ferrosys format --size 64M --uuid "$(uuidgen)" --time 1 --json fs.img
-{"schema":3,"family":"ext","variant":"ext4","uuid":"f0e17055-...","volume_name":"",
+{"schema":4,"family":"ext","variant":"ext4","uuid":"f0e17055-...","volume_name":"",
  "created":1,"features":[...],...}
 ```
 
@@ -884,8 +885,8 @@ a reader therefore succeeds, and `--fail-on conformance` passes it.
 A btrfs says the same words at one grade higher, as a conformance finding. Its record is a
 log tree, which holds the writes made durable since the last committed transaction. This
 tool reads the committed trees and leaves the log unread. What it reads is therefore sound
-and short of the filesystem's last writes. So `extract` reads such a filesystem leniently
-and says so, `extract --strict` refuses it, and `--fail-on conformance` fails it.
+and short of the filesystem's last writes. So `extract` reads such a filesystem leniently,
+says so and exits 1, `extract --strict` refuses it, and `--fail-on conformance` fails it.
 
 Each body also says how the filesystem was left. FAT and exFAT print a `Volume state` line,
 btrfs a `Filesystem state` line, and APFS a `Container state` line. All four use the same
@@ -1134,6 +1135,10 @@ None counts towards the verdict. The scan did not look at what the failed read h
 run exits 8 whatever `--fail-on` says. `extract` exits 8 on the same failure. A file that
 *ends* early is different: that is the image cut short, and a finding.
 
+A filesystem carrying a feature this build does not follow also exits 8. The scan reads it as
+best it can, and the report is printed. A scan that is not certain how to read a filesystem
+has no verdict on it. The same image is an exit 8 from `e2fsck`.
+
 `--groups` is bounded the same way and for the same reason. A superblock's group count is
 its own claim, and a crafted one reaches four billion. The listing stops at a million
 groups and says how many of the claimed total it showed. It does not grow to a count no
@@ -1152,7 +1157,7 @@ thing whatever the image holds, then a body named for the family:
 
 ```console
 $ ferrosys inspect --json rootfs.img
-{"schema":3,"family":"ext","variant":"ext4","size":67108864,"allocation_unit":4096,
+{"schema":4,"family":"ext","variant":"ext4","size":67108864,"allocation_unit":4096,
  "identifier":"f0e17055-...","offset":0,"findings":{"schema":3,"clean":true,"count":0,
  "truncated":false,"findings":[],"source_failures":[]},"ext":{"superblock":{...},
  "features":{...},"journal_recovery":{...}}}
@@ -1243,10 +1248,9 @@ Zstandard. A file stored that way comes out as the file rather than as a refusal
 
 A btrfs records a checksum for every sector of file data, and reading a file holds each
 sector to it. The checksums cover the bytes the filesystem stored, so a compressed extent is
-held to them before it is expanded. An extraction therefore stops at a sector whose bytes
-have changed, naming its address, where the metadata around it is sound. A read that fell
-back to a lenient one writes such a sector as the volume holds it. It then names the sector
-on the standard error.
+held to them before it is expanded. An extraction writes a sector whose bytes have changed as
+the volume holds it, names it on the standard error, and exits 1. With `--strict` it stops
+there.
 
 An APFS container is read one volume at a time, since each volume is a filesystem of its own
 and none is inside another. `--volume` names it by name, by the identifier a report prints,
@@ -1296,11 +1300,12 @@ Past that the field is filled with eight, as bsdtar writes it and GNU tar reads 
 digits hold a Mac's twenty-four-bit minor numbers. A number past 16777215 fits neither form.
 An image holding one is a typed error rather than an archive naming another device.
 
-That refusal comes part-way through the walk, as an inode that does not read does, and as an
-ACL that does not decode does. A named destination is created and truncated before the walk
-starts. `--atomic` covers that, as it does for `format`. The archive is written to a sibling
-temporary file, and renamed over the destination once the walk is complete. A walk that
-fails therefore leaves whatever was at that path untouched.
+Each entry an archive cannot hold is found before anything is written, and so is an ACL that
+does not decode. A file whose content cannot be read is met while the archive is written. A
+named destination is created and truncated by then. `--atomic` covers that, as it does for
+`format`. The archive is written to a sibling temporary file, and renamed over the
+destination once the walk is complete. A walk that fails therefore leaves whatever was at
+that path untouched.
 
 `--atomic` applies to `--to-tar FILE`, the only mode with a destination to rename into.
 Asking for it anywhere else is refused rather than accepted and ignored.
@@ -1376,6 +1381,12 @@ the extracting user as an owner, which any process can set, and the bits there d
 So a file is written with those two bits by the superuser alone, and only where its recorded
 owner was set. A directory keeps its set-group-ID, which runs nothing.
 
+The superuser here is the process's own view of itself. Root inside a user namespace, as
+`unshare -r` makes it, can set every owner the namespace maps. It therefore keeps both bits,
+as GNU tar does there. Outside the namespace such a program runs as the user its owner is
+mapped to. Extract an image you do not trust without a namespace, or into a directory other
+users cannot reach.
+
 The reserved attributes are what an unprivileged extraction of a real root filesystem meets
 first. A Debian tree carries `security.capability` on the binaries that hold one, and a tree
 built under SELinux carries `security.selinux` on nearly every inode. Each attribute is named
@@ -1450,12 +1461,13 @@ result looks complete without being it.
 So the strict read is tried first, always. `--strict` makes its refusal the answer. Without
 it, the read falls back to a lenient one, which is what makes a damaged or unfamiliar image
 recoverable at all. That read names on the standard error the deviation it decided to
-interpret through:
+interpret through, and the run exits 1:
 
 ```console
 $ ferrosys extract odd.img --to-dir unpacked
 ferrosys: reading odd.img leniently: ext image refused: unsupported incompatible feature bits 0x00001000: the reader cannot be certain it interprets the on-disk format correctly
 ferrosys: what it holds is interpreted best-effort; --strict refuses instead
+ferrosys: odd.img: read in full past what --strict refuses, so what was written may not be what the filesystem was given
 ```
 
 Most of what a filesystem holds is met as it is walked rather than where it is opened. That
@@ -1466,16 +1478,42 @@ a file's length. For one file it is the path.
 
 A deviation met there takes the fallback before anything is written. The mode is then
 carried out leniently from the start, so an archive on the standard output holds one
-reading of the image.
+reading of the image. Where the lenient read is stopped too, the strict refusal is the
+answer, and the image is the same verdict with `--strict` and without it.
 
-A deviation inside a file's content is met where the content is read, and stops the run.
+So a run reads the metadata it needs at least twice, and a file's content once. On a tree of
+many small files that is most of what a listing costs.
+
+A deviation inside a file's content is met where the content is read, which is while it is
+written out. Without `--strict` the run goes on past it. The file is written as the image
+holds it, the files after it are written too, and each file and each deviation is named. Here is
+`extract rotted.img --to-tar rotted.tar`, which exits 1:
+
+```text
+ferrosys: /srv/data.bin: read past damage, so what was written may not be what it held
+ferrosys: read past DataChecksum (integrity) at logical 13631488: the data does not match the checksum recorded for it
+ferrosys: rotted.img: read in full past what --strict refuses, so what was written may not be what the filesystem was given
+```
+
+Content the filesystem cannot give at all is written as zeros, at the file's own length. An
+extent past the end of the image is one such case, and a compressed stream that does not
+decode is another.
+
+A status of 1 means every file was written. A status of 4 means the run stopped, and what it
+wrote is short.
+
+A `--list --json` or `--stat --json` document ends with three fields:
+
+- `lenient` is whether `--strict` would have refused the run.
+- `deviations` is how many deviations the read went on past.
+- `more_deviations` is whether it met more than the hundred a read keeps.
 
 A FAT volume records no code page. A short name with a byte above ASCII is therefore refused by
 a strict read. A lenient one reads it as the bytes it is. `--charset PAGE` names the page
 the volume was written in: `cp437`, `cp850`, `cp852`, `cp865` or `cp866`. A strict read then
 reads the name in that page.
 
-A run that says nothing read an image it could hold to its format entirely.
+A run that says nothing, and exits 0, read an image it could hold to its format entirely.
 
 ### What a filesystem does not record
 
@@ -1656,24 +1694,28 @@ would be the worse outcome, because a pipeline would carry it forward and never 
 the cap that stopped a read was the default rather than one you named, the command says so
 on the standard error. It also says what raises it.
 
-Many files can each declare a length within that cap and store none of it. So an
-extraction is held to a second bound, on what its files declare between them. A file with
-more than one name is counted once. The default is the same sixteen times the filesystem's
-length, and `--max-total-bytes N` names another.
+Many files can each declare a length within that cap and store none of it. An image can also
+store one attribute value for any number of nodes. So an extraction is held to a second bound,
+on what its files and their attributes declare between them. A node with more than one name is
+counted once. `--list --json` writes every attribute's value under every name, and is held to
+the same bound on those. The default is the same sixteen times the filesystem's length, and
+`--max-total-bytes N` names another.
 
-The lengths are summed before anything is written, so an extraction past the bound writes
-nothing. The message names the bound and the flag. Here is `extract bomb.img --to-tar -` on
+The sum is taken before anything is written, so a run past the bound writes nothing. The
+message names the bound and the flag. Here is `extract bomb.img --to-tar -` on
 a 4 MiB image of a thousand such files:
 
 ```text
-ferrosys: the files of this tree declare 2098176000 bytes between them, past the 67108864 bytes an extraction writes
-hint: no --max-total-bytes was given, so the budget is sixteen times the length of the filesystem being read; a tree whose files are sparse or compressed may declare more, and naming a larger --max-total-bytes extracts it
+ferrosys: the entries of this tree declare 2098176000 bytes of content and attributes between them, past the 67108864 bytes this run writes
+hint: no --max-total-bytes was given, so the budget is sixteen times the length of the filesystem being read; a tree whose files are sparse or compressed may declare more, and naming a larger --max-total-bytes carries it out
 ```
 
 `--to-dir` writes a run of zeros as a hole, so a sparse file it extracts occupies what the
 image stores of it.
 
-The cap is the same cap in every mode and on every family. `--cat` streams a file into the
+The cap is the same cap in every mode that reads a file, and on every family. `--list` and
+`--stat` state a file's length and read none of it, so a filesystem holding a large sparse file
+is listed like any other. `--cat` streams a file into the
 standard output and holds nothing, and it answers to the cap all the same. What a stream
 *writes* follows the length the image declares, so a mode that streamed without the cap
 would be the one way past it. A flag that meant something different depending on which
@@ -1709,10 +1751,13 @@ that build has no name for. Something recognized the image, so `unrecognized` wo
 wrong word for it.
 
 Every family is asked, and an image one family claims is that family's. An image two
-families claim is answered `ambiguous`, and exits 8 as an unrecognized one does. A
-filesystem made over another can leave the first one's structures where the second writes
-nothing. An ext superblock in the space a btrfs leaves unused is one. The image alone does not say
-which of the two it holds. Here is `detect reused.img` on one:
+families claim is answered `ambiguous`, and exits 8 as an unrecognized one does.
+
+A filesystem made over another can leave the first one's structures where the second writes
+nothing. An ext superblock in the space a btrfs leaves unused is one. A medium that held a
+btrfs and was formatted as exFAT by `mkfs.exfat` is another, since the btrfs superblock
+outlives the format. The image alone does not say which of the two it holds. Here is
+`detect reused.img` on one:
 
 ```text
 ambiguous
@@ -1723,8 +1768,9 @@ hint: -t FAMILY reads the image as the family named, one of ext, fat, exfat, btr
 `--json` lists every claim under `claims`. `-t FAMILY` asks whether one family claims the
 image, and as which variant: `detect -t btrfs reused.img` answers `btrfs`.
 
-`inspect`, `extract` and `identity` refuse such an image the same way, and each takes the
-same `-t` to read it as the family named.
+`inspect` and `extract` refuse such an image the same way, and each takes the same `-t` to
+read it as the family named. An image that family does not claim exits 8, and says nothing of
+what the image does hold. `identity` refuses it too, and takes `-t ext`.
 
 A FAT volume is never claimed by its boot signature. `0xAA55` at the end of sector 0 appears
 on every bootable sector ever written. That includes the master boot record of a disk whose

@@ -12,7 +12,6 @@
 //! begins.
 
 use std::fs::File;
-use std::io::Write;
 
 use ferrosys::fat::{Node, Reader};
 use ferrosys::{FsTree, NodeKind, Synthesis};
@@ -53,20 +52,6 @@ impl Describe<Reader<File>> for Family {
             }
             visit(describe(reader, entry.path, entry.node, synthesis)?)
         })
-    }
-
-    fn cat(
-        &self,
-        reader: &mut Reader<File>,
-        path: &[u8],
-        out: &mut dyn Write,
-    ) -> Result<(), Error> {
-        let node = reader.lookup(path).map_err(from_fat_read)?;
-        if node.is_dir() || node.is_volume_label() {
-            return Err(Error::NotAFile(path.to_vec()));
-        }
-        reader.read_data_to(&node, out).map_err(from_fat_read)?;
-        Ok(())
     }
 }
 

@@ -100,7 +100,7 @@ impl Usage {
     fn of(path: &Path) -> Result<Self, Error> {
         let file = File::open(path).map_err(|e| Error::io(path, e))?;
         let reader = Reader::open(file).map_err(|source| Error::NotExt {
-            path: path.display().to_string(),
+            path: crate::render::path(path),
             source,
         })?;
         let sb = reader.superblock();

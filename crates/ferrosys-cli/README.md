@@ -124,6 +124,7 @@ opinion about a filesystem could be formed at all:
 | Code | Meaning |
 | ---- | ------- |
 | `0`  | The command did what it was asked, and any filesystem it read is sound. |
+| `1`  | The command did what it was asked, by reading the filesystem on past what `--strict` refuses. |
 | `4`  | A filesystem was read, and it is bad. |
 | `8`  | The command could not be carried out. The host got in the way, the bytes are no filesystem, a cap stopped a read, or the request is beyond the build or family. |
 | `16` | The command line could not be understood. |

@@ -114,7 +114,7 @@ impl Reads {
     pub fn refuse(&self, out: &Path) -> Result<(), Error> {
         match std::fs::metadata(out) {
             Ok(meta) if self.holds(out, &meta) => {
-                Err(Error::DestinationIsSource(out.display().to_string()))
+                Err(Error::DestinationIsSource(crate::render::path(out)))
             }
             _ => Ok(()),
         }
@@ -251,7 +251,7 @@ impl Destination {
         if !atomic {
             let meta = file.metadata().map_err(|e| Error::io(&written, e))?;
             if reads.holds(&written, &meta) {
-                return Err(Error::DestinationIsSource(out.display().to_string()));
+                return Err(Error::DestinationIsSource(crate::render::path(out)));
             }
             // A FIFO or a terminal has no length to cut, and an open would not have cut one.
             if meta.file_type().is_file() {

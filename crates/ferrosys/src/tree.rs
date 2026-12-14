@@ -144,7 +144,7 @@ impl TreeError {
         if kind == std::io::ErrorKind::UnexpectedEof {
             return TreeError::Malformed {
                 family,
-                detail: format!("the source ends before the filesystem does: {message}"),
+                detail: "the source ends before the filesystem does".to_string(),
             };
         }
         TreeError::Io { kind, message }
