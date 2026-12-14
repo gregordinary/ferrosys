@@ -2511,11 +2511,13 @@ fn amend_item(
 /// A subvolume's files are reached by way of the records of the entry it is linked by, a
 /// directory's by way of its inode being a directory, and a file's bytes by way of a record
 /// that says they were written. The gate holds both directions: the strict read refuses, and
-/// the scan of a lenient one is not clean.
+/// the scan of a lenient one is not clean. And it holds a lenient read's account of what it
+/// went on past to the strict read, both ways: each of these leaves something in it, and the
+/// control, which a strict read gets through whole, leaves it empty.
 #[test]
 #[cfg(feature = "btrfs")]
 fn what_the_checker_rejects_and_a_read_would_lose_is_refused_and_named() {
-    use ferrosys::btrfs::ondisk::{ItemType, objectid};
+    use ferrosys::btrfs::ondisk::{Header, ItemType, objectid};
     use ferrosys::btrfs::{OpenOptions, ReadPolicy, Reader, Volume};
 
     if !suite_ready() {
@@ -2540,21 +2542,40 @@ fn what_the_checker_rejects_and_a_read_would_lose_is_refused_and_named() {
         "the subvolume's file is reached: {everything:?}"
     );
 
+    let lenient_read = |image: &Path, what: &str| {
+        let mut lenient = Reader::open_with(
+            File::open(image).expect("open"),
+            &OpenOptions::new().policy(ReadPolicy::Lenient),
+        )
+        .unwrap_or_else(|e| panic!("{what}: {e}"));
+        for entry in lenient.walk().unwrap_or_else(|e| panic!("{what}: {e}")) {
+            lenient
+                .read_data(&entry.node)
+                .unwrap_or_else(|e| panic!("{what}: {e}"));
+        }
+        lenient
+    };
+    let mut control = lenient_read(&healthy, "the control");
+    assert!(control.scan_with_data().is_clean());
+    assert!(
+        ferrosys::FsTree::passed_deviations(&control).is_empty(),
+        "a read of it goes past nothing"
+    );
+
     let mut volume = Volume::open(File::open(&healthy).expect("open")).expect("it opens");
     let root_tree = volume.root_tree().bytenr;
-    let fs_tree = volume
-        .tree_roots()
-        .expect("the root tree")
-        .into_iter()
-        .find(|root| root.objectid == objectid::FS_TREE)
-        .expect("a filesystem tree")
-        .bytenr;
     let sub = everything
         .iter()
         .find(|(path, _)| path == "/dir")
         .expect("the subvolume")
         .1
         .tree;
+    let roots = volume.tree_roots().expect("the root tree");
+    let tree_at = |id: u64| {
+        let found = roots.iter().find(|root| root.objectid == id);
+        found.expect("a tree the filesystem has").bytenr
+    };
+    let (fs_tree, sub_tree) = (tree_at(objectid::FS_TREE), tree_at(sub));
     let inode = |path: &str| {
         let found = everything.iter().find(|(at, _)| at == path);
         found.expect("a path of the source").1.inode
@@ -2563,63 +2584,67 @@ fn what_the_checker_rejects_and_a_read_would_lose_is_refused_and_named() {
     let root_item = (sub, ItemType::ROOT_ITEM, 0);
     let backref = (sub, ItemType::ROOT_BACKREF, objectid::FS_TREE);
     let forward = (objectid::FS_TREE, ItemType::ROOT_REF, sub);
-    type Edit = Box<dyn Fn(&mut [u8])>;
-    type Row = (&'static str, u64, (u64, ItemType, u64), Edit);
-    let rows: [Row; 8] = [
+    type Change = Box<dyn Fn(&Path)>;
+    let rows: [(&str, Change); 9] = [
         (
             "the subvolume's own record names another directory",
-            root_tree,
-            backref,
-            Box::new(|data: &mut [u8]| data[0] ^= 1),
+            Box::new(move |image| amend_item(image, root_tree, backref, |data| data[0] ^= 1)),
         ),
         (
             "the subvolume's own record names another entry",
-            root_tree,
-            backref,
-            Box::new(|data: &mut [u8]| data[18] ^= 1),
+            Box::new(move |image| amend_item(image, root_tree, backref, |data| data[18] ^= 1)),
         ),
         (
             "the subvolume's own record gives the entry another place",
-            root_tree,
-            backref,
-            Box::new(|data: &mut [u8]| data[8] ^= 1),
+            Box::new(move |image| amend_item(image, root_tree, backref, |data| data[8] ^= 1)),
         ),
         (
             "the parent's record names another entry",
-            root_tree,
-            forward,
-            Box::new(|data: &mut [u8]| data[18] ^= 1),
+            Box::new(move |image| amend_item(image, root_tree, forward, |data| data[18] ^= 1)),
         ),
         (
             "the root item counts a record that is not there",
-            root_tree,
-            root_item,
-            Box::new(|data: &mut [u8]| data[216] = 2),
+            Box::new(move |image| amend_item(image, root_tree, root_item, |data| data[216] = 2)),
         ),
         (
             "the root item names a root directory its tree does not hold",
-            root_tree,
-            root_item,
-            Box::new(|data: &mut [u8]| data[168] = 99),
+            Box::new(move |image| amend_item(image, root_tree, root_item, |data| data[168] = 99)),
+        ),
+        (
+            // The one the checker exits zero over: it says that the directory was not found,
+            // and what it says is the verdict.
+            "the subvolume's tree holds nothing",
+            Box::new(move |image| {
+                amend_tree_block(image, sub_tree, |block| {
+                    let mut header = Header::read_from(block).expect("a header");
+                    header.nritems = 0;
+                    block[Header::SIZE..].fill(0);
+                    header.write_to(block);
+                });
+            }),
         ),
         (
             // The file type is the top four bits of the mode's low half: a directory's are
             // 0x4 and a regular file's 0x8.
             "a directory's inode records a file",
-            fs_tree,
-            (empty, ItemType::INODE_ITEM, 0),
-            Box::new(|data: &mut [u8]| data[53] = (data[53] & 0x0f) | 0x80),
+            Box::new(move |image| {
+                amend_item(image, fs_tree, (empty, ItemType::INODE_ITEM, 0), |data| {
+                    data[53] = (data[53] & 0x0f) | 0x80;
+                });
+            }),
         ),
         (
             "a written extent is recorded as never written",
-            fs_tree,
-            (large, ItemType::EXTENT_DATA, 0),
-            Box::new(|data: &mut [u8]| data[20] = 2),
+            Box::new(move |image| {
+                amend_item(image, fs_tree, (large, ItemType::EXTENT_DATA, 0), |data| {
+                    data[20] = 2;
+                });
+            }),
         ),
     ];
-    for (index, (what, tree, key, edit)) in rows.into_iter().enumerate() {
+    for (index, (what, change)) in rows.into_iter().enumerate() {
         let image = copy_of(&lab, &healthy, &format!("lost-{index}.img"));
-        amend_item(&image, tree, key, edit);
+        change(&image);
         assert!(
             btrfs_check_clean(&image, &[]).is_err(),
             "{what}: the checker rejects it, so this is a control"
@@ -2631,17 +2656,8 @@ fn what_the_checker_rejects_and_a_read_would_lose_is_refused_and_named() {
             Ok(())
         });
         assert!(read.is_err(), "{what}: a strict read refuses it");
-        let mut lenient = Reader::open_with(
-            File::open(&image).expect("open"),
-            &OpenOptions::new().policy(ReadPolicy::Lenient),
-        )
-        .unwrap_or_else(|e| panic!("{what}: {e}"));
+        let mut lenient = lenient_read(&image, what);
         assert!(!lenient.scan().is_clean(), "{what}: the scan names it");
-        for entry in lenient.walk().unwrap_or_else(|e| panic!("{what}: {e}")) {
-            lenient
-                .read_data(&entry.node)
-                .unwrap_or_else(|e| panic!("{what}: {e}"));
-        }
         assert!(
             !ferrosys::FsTree::passed_deviations(&lenient).is_empty(),
             "{what}: a lenient read says what it went on past"

@@ -5655,6 +5655,88 @@ mod tests {
     }
 
     #[test]
+    fn a_lenient_read_keeps_a_deviation_exactly_where_a_strict_one_stops() {
+        // The account a lenient read keeps says what a strict read of the same things would
+        // have stopped at, so it is empty where a strict read gets through the filesystem
+        // whole, whatever a scan has to say of it, and it holds something wherever the lenient
+        // read goes on and the strict one does not.
+        let read = |forge: &Forge, policy| {
+            let options = OpenOptions::new().policy(policy);
+            let mut reader = Reader::open_with(forge.source(), &options)?;
+            let root = reader.root()?;
+            FsTree::list(&mut reader, &root).map_err(|e| ReadError::Io {
+                kind: std::io::ErrorKind::Other,
+                message: e.to_string(),
+            })?;
+            for entry in reader.walk()? {
+                reader.xattrs(&entry.node)?;
+                reader.read_data(&entry.node)?;
+                if entry.node.is_symlink() {
+                    reader.link_target(&entry.node)?;
+                }
+                if !entry.path.is_empty() {
+                    reader.lookup_no_follow(&entry.path)?;
+                }
+            }
+            Ok::<_, ReadError>(passed(&reader))
+        };
+        let mut log = Forge::populated();
+        log.amend_superblock(0, |sb| sb.log_root = FS_TREE_AT);
+        let mut long = Forge::populated();
+        long.amend_superblock(0, |sb| {
+            sb.total_bytes += 4096;
+            sb.dev_item.total_bytes += 4096;
+        });
+        let mut filesystems: Vec<(&str, Forge)> = hostile_filesystems()
+            .into_iter()
+            .map(|(what, forge, _)| (what, forge))
+            .collect();
+        filesystems.extend([
+            ("a sound filesystem", Forge::populated()),
+            ("one with a subvolume", a_filesystem_with_a_subvolume()),
+            ("one holding a log tree", log),
+            ("one whose device is longer than its source", long),
+            (
+                "a file whose bytes decayed",
+                a_filesystem_with_checksums(&[1; 4096], &[2; 4096]),
+            ),
+        ]);
+        let (mut whole, mut gone_past, mut scanned_and_whole) = (0, 0, 0);
+        for (what, forge) in filesystems {
+            let strict = read(&forge, ReadPolicy::Strict);
+            let lenient = read(&forge, ReadPolicy::Lenient);
+            match (&strict, &lenient) {
+                (Ok(kept), Ok(passed)) => {
+                    assert!(kept.is_empty(), "{what}: a strict read keeps {kept:?}");
+                    assert!(
+                        passed.is_empty(),
+                        "{what}: a strict read gets through it and a lenient one kept {passed:?}"
+                    );
+                    whole += 1;
+                    scanned_and_whole += u32::from(!open_leniently(&forge).scan().is_clean());
+                }
+                (Err(refused), Ok(passed)) => {
+                    assert!(
+                        !passed.is_empty(),
+                        "{what}: a strict read stops at {refused} and a lenient one kept nothing"
+                    );
+                    gone_past += 1;
+                }
+                (Err(_), Err(_)) => {}
+                (Ok(_), Err(e)) => panic!("{what}: only a lenient read refuses it: {e}"),
+            }
+        }
+        assert!(
+            whole >= 4 && gone_past >= 5,
+            "{whole} whole, {gone_past} gone past"
+        );
+        assert!(
+            scanned_and_whole >= 2,
+            "{scanned_and_whole} of them are ones a scan reports and a strict read gets through"
+        );
+    }
+
+    #[test]
     fn a_name_listed_twice_is_refused_strictly_and_walked_once_leniently() {
         // The root lists `twice` at index 2 and again at index 3. A strict walk refuses the
         // second; a lenient one yields the path once, so no consumer is handed one path for
