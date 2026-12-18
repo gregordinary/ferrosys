@@ -876,7 +876,7 @@ impl<R: Read + Seek> Reader<R> {
     /// inode, or than a directory where it names a subvolume, and [`ReadError::BadInodeType`]
     /// where the inode records none.
     pub fn step(&mut self, dir: &Node, entry: &Entry) -> Result<Node, ReadError> {
-        self.at_location(dir, &entry.name, entry.kind, entry.location)
+        self.at_location(dir, &entry.name, entry.kind, entry.location, &entry.name)
     }
 
     /// Every extended attribute of a node, in the order the tree holds them.
@@ -2419,12 +2419,17 @@ impl<R: Read + Seek> Reader<R> {
     /// no entry is linked to by its own record is crossed into from any entry naming it, since
     /// its files are there and no other path reaches them, and one whose tree holds no root
     /// directory is the empty directory.
+    ///
+    /// `at` names the entry as far as the caller knows it, its path or its name, for a node that
+    /// is no kind of file: no reader above this one can write it, so what a lenient read keeps
+    /// of it says where it was.
     fn at_location(
         &mut self,
         dir: &Node,
         name: &[u8],
         kind: DirEntryType,
         location: DiskKey,
+        at: &[u8],
     ) -> Result<Node, ReadError> {
         let tree = dir.tree;
         match location.kind {
@@ -2432,11 +2437,12 @@ impl<R: Read + Seek> Reader<R> {
                 let node = self.inode(tree, location.objectid)?;
                 let mode = node.item.mode_type();
                 if entry_type_of(mode).is_none() {
-                    self.volume.pass(ReadError::BadInodeType {
+                    let fault = ReadError::BadInodeType {
                         tree,
                         inode: node.inode,
                         file_type: mode,
-                    })?;
+                    };
+                    self.pass_at(fault, at)?;
                 } else if !records_type_of(kind, &node) {
                     self.volume.pass(ReadError::EntryType {
                         tree,
@@ -2497,13 +2503,28 @@ impl<R: Read + Seek> Reader<R> {
         }
     }
 
-    /// Go on past a name that leads nowhere, where the policy does: `err` is what following it
-    /// met. Whatever else a step fails on stops the read it is part of.
-    fn pass_over(&mut self, err: ReadError) -> Result<(), ReadError> {
+    /// Go on past the name `path`, which leads nowhere, where the policy does: `err` is what
+    /// following it met. Whatever else a step fails on stops the read it is part of.
+    fn pass_over(&mut self, err: ReadError, path: &[u8]) -> Result<(), ReadError> {
         match err {
-            ReadError::MissingInode { .. } | ReadError::BadDirEntry { .. } => self.volume.pass(err),
+            ReadError::MissingInode { .. } | ReadError::BadDirEntry { .. } => {
+                self.pass_at(err, path)
+            }
             other => Err(other),
         }
+    }
+
+    /// Keep `err`, which a read goes on past at the name `path`, among the deviations it
+    /// passed, in words naming the path: the name is one no reader above this one can write,
+    /// so nothing else of the read says where it was. An error where the policy refuses it.
+    fn pass_at(&mut self, err: ReadError, path: &[u8]) -> Result<(), ReadError> {
+        let anomaly = Anomaly::of(&err);
+        if self.policy().is_fatal(anomaly.severity) {
+            return Err(err);
+        }
+        let detail = format!("{}: {}", crate::escape::printable(path), anomaly.detail);
+        self.volume.note(&Anomaly { detail, ..anomaly });
+        Ok(())
     }
 
     /// Hold a directory's listing to naming each thing once, as a walk holds it: the first name
@@ -3303,15 +3324,16 @@ impl<R: Read + Seek> crate::walk::Walk for Reader<R> {
         pending: crate::walk::Unjoined<Pending>,
     ) -> Result<Option<WalkEntry>, ReadError> {
         let (dir, kind, location) = *pending.keep();
-        let node = match self.at_location(&dir, pending.name(), kind, location) {
-            Ok(node) => node,
-            Err(e) => {
-                self.pass_over(e)?;
-                return Ok(None);
-            }
-        };
+        let name = pending.name().to_vec();
         let (path, _) = pending.into_joined();
-        Ok(Some(WalkEntry { path, node }))
+        let reached = self.at_location(&dir, &name, kind, location, &path);
+        match reached {
+            Ok(node) => Ok(Some(WalkEntry { path, node })),
+            Err(e) => {
+                self.pass_over(e, &path)?;
+                Ok(None)
+            }
+        }
     }
 
     fn repeated(&mut self, entry: &Option<WalkEntry>) -> Result<(), ReadError> {
@@ -3442,9 +3464,9 @@ impl<R: Read + Seek> FsTree for Reader<R> {
                 Ok(kind) => kind,
                 // The root is the tree itself, so there is nothing to go on to past it.
                 Err(e) if entry.path.is_empty() => return Err(WalkFail::Tree(e.into())),
-                // A name whose inode is no kind of file. The walk held it to the policy as it
-                // reached the inode, so one that arrives here is one a lenient read goes on
-                // past.
+                // A name whose inode is no kind of file, which no sink can write. The walk held
+                // it to the policy as it reached the inode and kept it under its path, so one
+                // that arrives here is one a lenient read goes on past.
                 Err(_) => return Ok(()),
             };
             let mut out = TreeEntry::new(entry.path, kind, node);
@@ -3512,10 +3534,12 @@ impl<R: Read + Seek> FsTree for Reader<R> {
             let node = match self.step(dir, &entry) {
                 Ok(node) => node,
                 Err(e) => {
-                    self.pass_over(e)?;
+                    self.pass_over(e, &name)?;
                     continue;
                 }
             };
+            // A node that is no kind of file was held to the policy, under its name, as the
+            // step reached it.
             if let Ok(kind) = node_kind(&node) {
                 out.push(Child::new(name, kind, node));
             }
@@ -4344,6 +4368,13 @@ mod tests {
             assert_eq!(names, expected, "{what}");
             assert_eq!(passed(&reader).len(), 1, "{what}: {:?}", passed(&reader));
             assert!(passed(&reader)[0].contains(says), "{what}");
+            // A name left out is named by its path, which nothing a sink is handed carries.
+            assert_eq!(
+                passed(&reader)[0].starts_with("/odd: "),
+                !seen,
+                "{what}: {:?}",
+                passed(&reader)
+            );
             let root = reader.root().expect("the root");
             let listed = FsTree::list(&mut reader, &root).expect("a listing");
             assert_eq!(listed.len(), expected.len() - 1, "{what}");
