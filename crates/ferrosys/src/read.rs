@@ -584,18 +584,28 @@ impl InodeUse {
             .collect()
     }
 
-    /// Whether a bitmap the scan read marks `inode` free. An inode of a group whose bitmap
-    /// did not read, or of a group the scan did not reach, is not known to be free.
-    fn marks_free(&self, inode: u32) -> bool {
+    /// What a bitmap the scan read says of `inode`: whether it is in use, or `None` for an
+    /// inode of a group whose bitmap did not read or that the scan did not reach.
+    fn use_of(&self, inode: u32) -> Option<bool> {
         if inode == 0 {
-            return false;
+            return None;
         }
         let i = (inode - 1) % self.per_group;
         match self.groups.get(((inode - 1) / self.per_group) as usize) {
-            None | Some(GroupUse::Unread) => false,
-            Some(GroupUse::Empty) => true,
-            Some(GroupUse::Bits(bits)) => bits[(i / 8) as usize] & (1 << (i % 8)) == 0,
+            None | Some(GroupUse::Unread) => None,
+            Some(GroupUse::Empty) => Some(false),
+            Some(GroupUse::Bits(bits)) => Some(bits[(i / 8) as usize] & (1 << (i % 8)) != 0),
         }
+    }
+
+    /// Whether a bitmap the scan read marks `inode` in use.
+    fn marks_in_use(&self, inode: u32) -> bool {
+        self.use_of(inode) == Some(true)
+    }
+
+    /// Whether a bitmap the scan read marks `inode` free.
+    fn marks_free(&self, inode: u32) -> bool {
+        self.use_of(inode) == Some(false)
     }
 }
 
@@ -644,10 +654,14 @@ impl Structures {
 
 /// How many directory entries name each inode, counted as a scan reads the directories: every
 /// entry, the two a directory opens with among them, as an inode's link count counts them.
+///
+/// Only an inode a bitmap the scan read marks in use is counted, since a count is held to no
+/// other inode's link count. That is what bounds the count by the image: a group is counted in
+/// only where its bitmap is one the source holds, however many groups the entries name.
 struct References {
     /// `s_inodes_per_group`.
     per_group: u32,
-    /// The inodes named, a bit each, for each group an entry named one of.
+    /// The inodes named, a bit each, for each group an entry named one of in use.
     named: HashMap<u32, Box<[u8]>>,
     /// The entries past the first that name an inode, for one more than one does.
     more: HashMap<u32, u32>,
@@ -669,8 +683,12 @@ impl References {
         }
     }
 
-    /// Count an entry naming `inode`, which is one the filesystem has.
-    fn add(&mut self, inode: u32) {
+    /// Count an entry naming `inode`, which is one the filesystem has, where `in_use` marks it
+    /// in use.
+    fn add(&mut self, inode: u32, in_use: &InodeUse) {
+        if !in_use.marks_in_use(inode) {
+            return;
+        }
         let at = inode.saturating_sub(1);
         let bits = self
             .named
@@ -5900,7 +5918,7 @@ impl<R: Read + Seek> Reader<R> {
         if inline.is_some() {
             for named in [ino, inline_parent(inode)] {
                 if self.check_dir_entry_inode(named).is_ok() {
-                    parentage.references.add(named);
+                    parentage.references.add(named, scanned.in_use);
                 }
             }
         }
@@ -6008,7 +6026,7 @@ impl<R: Read + Seek> Reader<R> {
             }
             parentage.references.whole &= counted;
             for inode in references {
-                parentage.references.add(inode);
+                parentage.references.add(inode, scanned.in_use);
             }
             // The inode an entry names says whether the entry is a directory's name, as it does
             // to a walk. An inode that does not read, or that is no kind of file, is the inode
@@ -13614,6 +13632,28 @@ mod tests {
                 assert!(!r.passed_deviations().is_empty(), "{what}");
             }
         }
+    }
+
+    #[test]
+    fn a_reference_count_takes_room_only_for_the_groups_whose_bitmaps_were_read() {
+        // Entries naming the first inode of each of a hundred thousand groups, where the scan
+        // read the bitmap of one. A count is held to a link count only for an inode a bitmap
+        // marks in use, so only that group is counted: what the count holds is bounded by the
+        // bitmaps the source holds, however many groups the entries name.
+        let per_group = 8192;
+        let mut in_use = InodeUse::new(per_group);
+        in_use.push(Some(&[1, 2, 11]));
+        let mut references = References::new(per_group);
+        for group in 0..100_000u32 {
+            references.add(group * per_group + 1, &in_use);
+        }
+        references.add(2, &in_use);
+        references.add(2, &in_use);
+        references.add(5, &in_use);
+        assert_eq!(references.named.len(), 1);
+        assert_eq!(references.count(1), 1);
+        assert_eq!(references.count(2), 2);
+        assert_eq!(references.count(5), 0, "an inode the bitmap marks free");
     }
 
     #[test]
