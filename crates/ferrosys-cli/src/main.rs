@@ -1271,17 +1271,24 @@ geometry (ext):
                        -t is the direct way to that base
   --grow none|max|SIZE reserved descriptor blocks, which are what let the filesystem grow
                        online without relocating its descriptor table. They are empty
-                       blocks held at the front of the filesystem and cost free space 1:1,
-                       and a filesystem that will not grow has no use for them:
+                       blocks held beside the superblock and beside each of its backups,
+                       so they cost free space 1:1 in every copy, and a filesystem that
+                       will not grow has no use for them:
                          none   reserve nothing. The smallest image, and still growable
                                 offline by an unmounted `resize2fs`
                          SIZE   reserve exactly what growing online to SIZE needs — 3
-                                blocks for 32G, 127 for 1T. The precise answer when the
-                                largest device the image will be written to is known
-                         max    (default) as much as the format allows without spending
-                                more than 1/64 of the filesystem on it: the full ~8 TiB
-                                reach from 256M up, and a proportional share below that,
-                                so a 16M image reserves 64 blocks and still grows to 520G
+                                blocks a copy for 32G, 127 for 1T. The precise answer when
+                                the largest device the image will be written to is known
+                         max    (default) as much as the format allows within 1/64 of the
+                                filesystem a copy: the full ~8 TiB reach from 256M up, and a
+                                proportional share below that, so a 16M image reserves 64
+                                blocks and still grows to 520G. At a 4096-byte block that
+                                costs 1.6% of a filesystem of one group (128M or less), 3.1%
+                                of one of two or three, 2.0% at 1G and 0.8% at 4G. A short
+                                last group with no room for a copy besides what it holds is
+                                left off: ext4 stays within 1/32 even so, and ext2 and ext3,
+                                whose groups each hold an inode table, can reach 5.9%, and
+                                14.4% with --inode-size equal to --block-size
                        The format summary reports what was reserved and what is left free
   --journal auto|N     the journal's size in filesystem blocks (default: sized from the
                        filesystem). The journal is a real file and costs its size in free

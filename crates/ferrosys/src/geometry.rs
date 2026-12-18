@@ -371,16 +371,17 @@ pub const MAX_32BIT_BLOCKS: u64 = u32::MAX as u64;
 /// however wide the group descriptors are.
 pub const MAX_EXTENT_BLOCKS: u64 = 1 << 48;
 
-/// The share of a filesystem [`GrowReservation::Max`] will spend on growth headroom: at
-/// most one block in this many.
+/// The share of a filesystem [`GrowReservation::Max`] reserves for each copy of its growth
+/// headroom: at most one block in this many.
 ///
 /// This is policy rather than a property of the format, and it is what makes `Max` a
 /// defensible default at every size. Filling the resize inode's map costs a fixed number
-/// of blocks — 1024 at a 4096-byte block — whatever the filesystem's size, which is
+/// of blocks a copy — 1024 at a 4096-byte block — whatever the filesystem's size, which is
 /// negligible on a large image and a quarter of a 16 MiB one. Sixty-four puts the whole
-/// map within reach from 256 MiB up while holding the cost below 1.6% beneath that, under
-/// the 5% [`ReservedRatio`] reserves by default. An explicit [`GrowReservation::UpTo`]
-/// target is not held to it.
+/// map within reach from 256 MiB up. Every group holding a superblock backup holds a copy of
+/// the reservation too, so what the headroom costs is this share times the copies, which
+/// [`GrowReservation::Max`] states. An explicit [`GrowReservation::UpTo`] target is not held
+/// to it.
 const GROW_MAX_SHARE: u64 = 64;
 
 /// The fewest inodes a block group holds.
@@ -596,8 +597,8 @@ pub enum GrowReservation {
     /// 32-bit map cannot address is rejected with
     /// [`GeometryError::ReservationNeeds32BitBlocks`].
     UpTo(u64),
-    /// Reserve as much online headroom as the format allows without spending more than
-    /// one block in sixty-four of the filesystem on it. The fail-safe default — an image
+    /// Reserve as much online headroom as the format allows, at no more than one block in
+    /// sixty-four of the filesystem for each copy of it. The fail-safe default — an image
     /// built without a known target still grows onto any device the format can address,
     /// as soon as that costs a fraction of the filesystem rather than a quarter of it.
     ///
@@ -606,17 +607,34 @@ pub enum GrowReservation {
     /// The first two are the format's own ceiling — at a 4096-byte block the map holds
     /// 1024 descriptor blocks, each describing about 8 GiB, so the reach is about 8 TiB.
     /// The third is what keeps the ceiling from dominating a small filesystem: reaching
-    /// 8 TiB costs 1024 blocks whatever the image's size, which is a quarter of a 16 MiB
-    /// image and a sixty-fourth of a 256 MiB one. So a filesystem of 256 MiB or more takes
-    /// the whole map, and a smaller one takes the share it can spare — a 16 MiB image
+    /// 8 TiB costs 1024 blocks a copy whatever the image's size, which is a quarter of a
+    /// 16 MiB image and a sixty-fourth of a 256 MiB one. So a filesystem of 256 MiB or more
+    /// takes the whole map, and a smaller one takes the share it can spare — a 16 MiB image
     /// reserves 64 blocks and still grows online to 520 GiB, which is past any device such
-    /// an image is flashed to. Growth headroom therefore never costs more than 1.6% of a
-    /// filesystem, comfortably under the 5% [`ReservedRatio`] holds back by default.
+    /// an image is flashed to.
+    ///
+    /// The reservation is laid out again beside every superblock backup, in group 0, group 1
+    /// and each group numbered by a power of 3, 5 or 7, so what the headroom costs is the
+    /// reservation times the number of copies: at most one block in thirty-two of the
+    /// filesystem. At a 4096-byte block that is 1.6% of a filesystem of one group (128 MiB or
+    /// less) and 3.1% of one of two or three, and it falls from there as the copies come
+    /// further apart than the groups: 2.3% at 512 MiB, 2.0% at 1 GiB, 0.8% at 4 GiB.
+    ///
+    /// A short last group with room for what it holds but not for a copy of the reservation
+    /// besides is left off the filesystem; the image keeps its blocks past the filesystem's
+    /// end, where growing the filesystem reaches them. Under `flex_bg`, as in ext4, such a
+    /// group holds no tables, and measured, the whole cost stays within one block in
+    /// thirty-two. Without it, as in ext2 and ext3, every group holds its own inode table,
+    /// and the inodes a ratio gives the filesystem go into the groups that are left, so
+    /// their tables grow by most of what the dropped group's held. Measured on empty
+    /// filesystems up to 4 GiB at the default inode density, that takes the cost to 5.9% of
+    /// the size asked for at the default 256-byte inode, and to 14.4% where the inode is as
+    /// large as the block.
     ///
     /// It takes only the room the filesystem's own structures leave, so it never fails, and
     /// never refuses a filesystem that formats with no reservation and nothing in it. What it
-    /// does take is room a tree does not have: one that fills a filesystem to within this
-    /// share of its size is one to ask [`None`](Self::None) for. On a filesystem already at
+    /// does take is room a tree does not have: one that fills a filesystem to within that
+    /// cost is one to ask [`None`](Self::None) for. On a filesystem already at
     /// the ceiling, and on one whose blocks the resize
     /// inode's 32-bit map cannot address, it reserves nothing; such a filesystem is grown
     /// offline by `resize2fs` instead. The feature set is still written as it was named, so
@@ -2207,9 +2225,11 @@ mod tests {
     #[test]
     fn max_reserves_the_ceiling_it_can_afford() {
         // Max takes the resize inode's whole map — block_size / 4, so 1024 at a 4 KiB
-        // block, the meta_bg-free ceiling — as soon as that costs no more than a
+        // block, the meta_bg-free ceiling — as soon as a copy of it is no more than a
         // sixty-fourth of the filesystem, and the share it can spare below that. The knee
         // is where the two meet: 1024 blocks is a sixty-fourth of 65536, which is 256 MiB.
+        // What the copies cost together, against `None`, is measured where the blocks are
+        // placed, in the materializer's `headroom` tests.
         let at =
             |mib: u64| plan_geo(mib * MIB, GrowReservation::Max, FeatureSet::default()).unwrap();
 
@@ -2230,7 +2250,7 @@ mod tests {
             assert_eq!(l.reserved_gdt_blocks, expect, "{mib} MiB");
             assert!(
                 u64::from(l.reserved_gdt_blocks) <= l.total_blocks / 64,
-                "{mib} MiB spends more than a sixty-fourth on headroom"
+                "{mib} MiB reserves more than a sixty-fourth a copy"
             );
             assert!(
                 l.max_grow_blocks > 32 * l.total_blocks,
@@ -2251,7 +2271,7 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{mib} MiB must plan under Max: {e}"));
             assert!(
                 u64::from(l.reserved_gdt_blocks) <= l.total_blocks / 64,
-                "{mib} MiB spends more than a sixty-fourth on headroom"
+                "{mib} MiB reserves more than a sixty-fourth a copy"
             );
             assert!(l.max_grow_blocks > l.total_blocks, "{mib} MiB still grows");
         }

@@ -32,19 +32,43 @@ the format's ceiling. The planner rejects a target larger than the reservation c
 represent. It refuses rather than write a filesystem that would need the corrupting
 conversion to grow.
 
-A caller who names no target gets the largest reservation that costs at most one block in
-sixty-four of the filesystem.
+A caller who names no target gets the largest reservation of at most one block in
+sixty-four of the filesystem for each copy of it.
 
-Filling the resize inode's map costs the same 1024 blocks at a 4096-byte block, whatever
-the image's size. That is a sixty-fourth of a 256 MiB filesystem and a quarter of a 16 MiB
-one. From 256 MiB up, the reservation is the whole map, about 8 TiB of reach. Below that
-it is the share the image can spare: a 16 MiB image reserves 64 blocks and grows online to
-520 GiB.
+Filling the resize inode's map costs the same 1024 blocks a copy at a 4096-byte block,
+whatever the image's size. That is a sixty-fourth of a 256 MiB filesystem and a quarter of a
+16 MiB one. From 256 MiB up, the reservation is the whole map, about 8 TiB of reach. Below
+that it is the share the image can spare: a 16 MiB image reserves 64 blocks and grows online
+to 520 GiB.
 
-Growth headroom therefore never costs more than 1.6% of a filesystem. It takes only the room
-the filesystem's own structures leave, so asking for no target never refuses a size that
-formats without any. What it does take is room a tree does not have. A tree that fills an
-image to within that share is one to build with `--grow none`.
+The reservation has a copy beside the superblock and beside each of its backups, so the
+headroom costs the reservation times the number of copies. That is at most one block in
+thirty-two of the filesystem. At a 4096-byte block:
+
+| Filesystem | Groups | Copies | Reserved per copy | Cost |
+| --- | --- | --- | --- | --- |
+| 16 MiB | 1 | 1 | 64 blocks | 1.6% |
+| 128 MiB | 1 | 1 | 512 blocks | 1.6% |
+| 256 MiB | 2 | 2 | 1024 blocks | 3.1% |
+| 512 MiB | 4 | 3 | 1024 blocks | 2.3% |
+| 1 GiB | 8 | 5 | 1024 blocks | 2.0% |
+| 4 GiB | 32 | 8 | 1024 blocks | 0.8% |
+
+A short last group with room for what it holds but not for a copy of the reservation as well
+is left off the filesystem. The image keeps its blocks past the filesystem's end, where
+growing the filesystem reaches them, but the filesystem has that much less room:
+
+- Under `flex_bg`, as in ext4, such a group holds no tables. Measured, the whole cost stays
+  within one block in thirty-two.
+- Without it, as in ext2 and ext3, every group holds its own inode table. The inodes the
+  filesystem's size gives it go into the groups that are left, whose tables grow by most of
+  what the dropped group's held. Measured on empty filesystems up to 4 GiB at the default
+  inode density, the cost reaches 5.9% of the size asked for at a 256-byte inode. It reaches
+  14.4% where the inode is as large as the block.
+
+The headroom takes only the room the filesystem's own structures leave, so asking for no
+target never refuses a size that formats without any. What it does take is room a tree does
+not have. A tree that fills an image to within that cost is one to build with `--grow none`.
 
 ## Superblock and descriptor backups
 

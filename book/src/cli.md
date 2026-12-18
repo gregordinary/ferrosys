@@ -322,8 +322,18 @@ ones past it. A tree that needs that record is refused under a list that clears 
 
 `--grow` sizes the reserved descriptor blocks that let the filesystem grow online without
 relocating its descriptor table. It defaults to `max`, which reserves as much as the format
-allows within 1/64 of the filesystem. `--grow 4G` reserves exactly enough to reach a known
-target, and `--grow none` reserves nothing.
+allows within 1/64 of the filesystem for each copy. `--grow 4G` reserves exactly enough to
+reach a known target, and `--grow none` reserves nothing.
+
+The reservation has a copy beside the superblock and each of its backups, so it costs its
+size times the copies. At a 4096-byte block, `max` costs 1.6% of a filesystem of one group,
+which is 128 MiB or less. It costs 3.1% of one of two or three groups, 2.0% at 1 GiB and 0.8%
+at 4 GiB. [Resize-safe geometry](./design/resize-safe.md) has the table.
+
+A short last group with no room for a copy besides what it holds is left off the filesystem.
+On ext4 the cost stays within 1/32 even so. On ext2 and ext3, whose groups each hold an inode
+table, it can reach 5.9% at the default inode size. With `--inode-size` equal to
+`--block-size`, it can reach 14.4%.
 
 #### `--block-size` and `--inode-size`
 
