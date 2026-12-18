@@ -9,6 +9,7 @@ reads the workflow and the registry a preflight run wrote and fails where they p
   * a mirrored step whose command is not the command its gate runs, token for token;
   * a mirrored step that runs more than one command, which belongs in a script both call;
   * a variable the workflow gives a step that its gate does not run under, or the reverse;
+  * a variable with a pin's name that the workflow gives a job and nothing holds;
   * a step no gate mirrors whose script is not the one read when it was recorded here;
   * a pin the local run asserts that the workflow states differently;
   * an action, or a version of one, that nothing here has acknowledged;
@@ -196,14 +197,19 @@ JOB_KEYS = {"name", "runs-on", "env", "strategy", "steps"}
 RUN_KEYS = {"name", "run", "env"}
 USES_KEYS = {"name", "uses", "with"}
 
-# Variables a gate may be given here that the workflow gives its step another way: the
-# target directory this run keeps to itself, and the channel the book job writes into the
-# job's environment from rust-toolchain.toml.
-LOCAL_ONLY = {"CARGO_TARGET_DIR", "RUSTUP_TOOLCHAIN"}
+# Variables a gate may be given here that the workflow gives its step another way, excused
+# on this side alone: a step the workflow gives one runs under it, and is compared like any
+# other. The target directory is the one this run keeps to itself.
+LOCAL_ONLY = {"CARGO_TARGET_DIR"}
+# And the ones a step writes into its job's environment for the steps after it, excused only
+# in a job one of whose steps writes it: the channel the book job reads from
+# rust-toolchain.toml.
+JOB_WRITTEN = {"RUSTUP_TOOLCHAIN"}
+WRITES = re.compile(r'\becho\s+"?([A-Za-z_][A-Za-z0-9_]*)=[^>]*>>\s*"?\$GITHUB_ENV\b')
 
 # A job's `env:` entry that names what a later step downloads. It is a pin, held through
-# the registry's `env` records and the digest of the step that reads it, and no step runs
-# under it.
+# the registry's `env` records or the digest of a step no gate mirrors that reads it, and no
+# step runs under it. One that neither holds is a variable every step runs under unread.
 PIN = re.compile(r"_(VERSION|SHA256_[A-Z0-9_]+)$")
 
 
@@ -485,6 +491,19 @@ def compare(workflow, registry):
     seen = {step["name"] for _, _, step in steps}
     known = set(MIRRORED) | set(NOT_APPLICABLE)
 
+    pinned = {key for key, _ in pinned_env}
+    for job_name, job in jobs.items():
+        digested = "\n".join(
+            step["run"] for step in job["steps"]
+            if step["run"] and step["name"] in NOT_APPLICABLE
+        )
+        for key in sorted(key for key in job["env"] if PIN.search(key)):
+            if key not in pinned and not re.search(r"\b" + re.escape(key) + r"\b", digested):
+                problems.append(
+                    f"PIN: the job {job_name!r} gives {key}, which no step held by its digest "
+                    f"reads and this run does not pin"
+                )
+
     for action, version, step in actions:
         if action not in ACTIONS:
             problems.append(f"UNKNOWN ACTION: ci.yml runs {action!r}, which nothing here has read")
@@ -545,6 +564,10 @@ def compare(workflow, registry):
         # The environment the step runs under: its own, over the job's.
         step_env = {k: v for k, v in job["env"].items() if not PIN.search(k)}
         step_env.update(step["env"])
+        written = {
+            name for other in job["steps"] for name in WRITES.findall(other["run"] or "")
+        }
+        excused = LOCAL_ONLY | (JOB_WRITTEN & written)
 
         mine = [(l, env, argv) for l, env, argv in gates if l.startswith(label)]
         if not mine:
@@ -567,7 +590,7 @@ def compare(workflow, registry):
             unmatched.remove(match)
             compared += 1
             # Both ways: a variable only one side has is an assertion only one side makes.
-            for key in sorted((set(step_env) | set(effective)) - LOCAL_ONLY):
+            for key in sorted(set(step_env) | (set(effective) - excused)):
                 if step_env.get(key) != effective.get(key):
                     problems.append(
                         f"ENVIRONMENT: {name!r} runs under {key}={step_env.get(key)!r}; the "
@@ -607,6 +630,8 @@ def compare(workflow, registry):
 # None the text is appended.
 CLIPPY = "      - name: Clippy\n"
 JOB = "    name: fmt / clippy / test / doc\n"
+JOB_ENV = '      RUSTFLAGS: "-D warnings"\n'
+TEST_ENV = '          FERROSYS_REQUIRE_HOST_TOOLS: "1"\n'
 EDITS = [
     ("a step that is never reached", CLIPPY, CLIPPY + "        if: false\n"),
     ("a step whose failure is forgiven", CLIPPY, CLIPPY + "        continue-on-error: true\n"),
@@ -624,6 +649,13 @@ EDITS = [
     ("a token that writes", "  contents: read\n", "  contents: write\n"),
     ("a variable under every step", "  CARGO_TERM_COLOR: always\n",
      "  CARGO_TERM_COLOR: always\n  CARGO_ENCODED_RUSTFLAGS: -Awarnings\n"),
+    ("a step on another toolchain", CLIPPY,
+     CLIPPY + "        env:\n          RUSTUP_TOOLCHAIN: 1.88.0\n"),
+    ("a job on another toolchain", JOB_ENV, JOB_ENV + "      RUSTUP_TOOLCHAIN: 1.88.0\n"),
+    ("a step that builds elsewhere", TEST_ENV,
+     TEST_ENV + "          CARGO_TARGET_DIR: /tmp/elsewhere\n"),
+    ("a variable with a pin's name that nothing reads", JOB_ENV,
+     JOB_ENV + '      CARGO_BUILD_JOBS_VERSION: "1"\n'),
     ("a job written at another indent", "", "\n  extra:\n      steps:\n          - run: 'true'\n"),
     ("a job in a flow mapping", "", "\n  extra: {steps: [{run: 'true'}]}\n"),
     ("a step with no name", CLIPPY, "      - run: cargo test\n\n" + CLIPPY),
