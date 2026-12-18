@@ -4562,6 +4562,48 @@ fn a_reservation_no_group_has_room_for_is_answered_with_a_smaller_one() {
     }
 }
 
+#[test]
+fn a_tree_the_growth_headroom_leaves_no_room_for_names_the_option_that_keeps_it() {
+    // A file that fits a 16 MiB ext4 beside no reservation and not beside the default one. The
+    // refusal is the allocator's, met placing the tree, and it names `--grow` as the planner's
+    // refusals do.
+    let dir = scratch();
+    let archive = at(&dir, "big.tar");
+    let mut b = tar::Builder::new(Vec::new());
+    let mut h = tar::Header::new_gnu();
+    h.set_entry_type(tar::EntryType::Regular);
+    h.set_size(2_740 * 4_096 - 100);
+    h.set_mode(0o644);
+    h.set_uid(0);
+    h.set_gid(0);
+    h.set_mtime(1_700_000_000);
+    h.set_cksum();
+    b.append_data(&mut h, "big", &vec![0x5a; 2_740 * 4_096 - 100][..])
+        .expect("append");
+    std::fs::write(&archive, b.into_inner().expect("archive")).expect("write");
+    let image = at(&dir, "out.img");
+    let formatted = |grow: &[&str]| {
+        let mut line = vec!["format", "--size", "16M", "--uuid", UUID, "--time", TIME];
+        line.extend(grow);
+        line.extend([
+            "--from-tar",
+            archive.to_str().expect("a text path"),
+            image.to_str().expect("a text path"),
+        ]);
+        run(&line)
+    };
+    let out = formatted(&[]);
+    assert_eq!(code(&out), OPERATIONAL);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("free"), "{said}");
+    assert!(
+        said.contains("of the filesystem's blocks are growth headroom: `--grow none`"),
+        "{said}"
+    );
+    let out = formatted(&["--grow", "none"]);
+    assert_eq!(code(&out), OK, "{}", String::from_utf8_lossy(&out.stderr));
+}
+
 /// Every family the tool formats, each with what it takes to format a tree losing nothing a
 /// test here is not about: its identity, its time where its format records one, and its size.
 fn every_family() -> [(&'static str, Vec<&'static str>); 5] {

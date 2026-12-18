@@ -28,6 +28,9 @@ pub enum AllocError {
         requested: u64,
         /// Free blocks available.
         available: u64,
+        /// The filesystem's blocks kept as growth headroom, the reserved descriptor blocks of
+        /// every copy, which none of the free ones is.
+        headroom: u64,
     },
     /// The used-block bitmap does not fit in memory on this platform: one bit per block
     /// of the whole filesystem, and the byte count exceeds what a `usize` addresses.
@@ -74,6 +77,8 @@ pub struct Allocator {
     first_data_block: u64,
     /// First block a scan may consider free; advanced as allocation proceeds.
     cursor: u64,
+    /// The reserved descriptor blocks of every copy, which are growth headroom.
+    headroom: u64,
 }
 
 impl Allocator {
@@ -101,6 +106,8 @@ impl Allocator {
             bytes_per_group,
             first_data_block: u64::from(layout.first_data_block),
             cursor: u64::from(layout.first_data_block),
+            headroom: layout.groups.iter().filter(|g| g.has_super).count() as u64
+                * u64::from(layout.reserved_gdt_blocks),
         };
 
         // The padding tail of the final group's bitmap: positions past the last real
@@ -162,6 +169,7 @@ impl Allocator {
                 return Err(AllocError::OutOfSpace {
                     requested: count,
                     available: count - remaining,
+                    headroom: self.headroom,
                 });
             }
             let start = i;

@@ -71,9 +71,11 @@ fn journal_space(e: impl Into<FormatError>) -> FormatError {
         FormatError::Alloc(AllocError::OutOfSpace {
             requested,
             available,
+            headroom,
         }) => FormatError::JournalDoesNotFit {
             requested,
             available,
+            headroom,
         },
         other => other,
     }
@@ -370,6 +372,8 @@ pub enum FormatError {
         requested: u64,
         /// Blocks left free for it.
         available: u64,
+        /// The filesystem's blocks kept as growth headroom, which none of the free ones is.
+        headroom: u64,
     },
     /// The feature set carries a journal, but the filesystem is too small to hold the
     /// smallest one jbd2 accepts.

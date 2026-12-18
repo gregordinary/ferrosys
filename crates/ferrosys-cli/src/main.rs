@@ -92,7 +92,9 @@ use ferrosys::{DetectError, OpenError, TreeError};
 use ferrosys::ArchiveError;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use ferrosys::HostError;
-use ferrosys::ext::{FormatError, GeometryError, IdentityError, ModelError, ReadError, Severity};
+use ferrosys::ext::{
+    AllocError, FormatError, GeometryError, IdentityError, ModelError, ReadError, Severity,
+};
 
 use crate::args::{Command, Topic, UsageError};
 
@@ -454,6 +456,17 @@ pub enum Error {
     NotAFile(Vec<u8>),
 }
 
+/// What the blocks an ext filesystem keeps to grow into are, and the option that decides how
+/// many it keeps.
+const GROWTH_HEADROOM: &str = "growth headroom: `--grow none` reserves none, and `--grow SIZE` \
+                               reserves only what growing to SIZE needs";
+
+/// The hint an ext format that ran out of room gives where `headroom` of the filesystem's blocks
+/// are kept to grow into, and none where none are.
+fn grown(headroom: u64) -> Option<String> {
+    (headroom > 0).then(|| format!("{headroom} of the filesystem's blocks are {GROWTH_HEADROOM}"))
+}
+
 impl Error {
     /// The option that resolves this failure, where one does.
     ///
@@ -498,8 +511,7 @@ impl Error {
                     ..
                 },
             )) if *reserved_gdt_blocks > 0 => Some(format!(
-                "{reserved_gdt_blocks} of those blocks are growth headroom: `--grow none` \
-                 reserves none, and `--grow SIZE` reserves only what growing to SIZE needs"
+                "{reserved_gdt_blocks} of those blocks are {GROWTH_HEADROOM}"
             )),
             // `orphan_file` is part of the default profile and requires a journal, so
             // `-O ^has_journal` on its own is refused at parse time. Both spellings here
@@ -531,11 +543,20 @@ impl Error {
                         .to_string(),
                 )
             }
-            Error::ExtFormat(FormatError::JournalDoesNotFit { .. }) => Some(
+            Error::ExtFormat(FormatError::JournalDoesNotFit { headroom, .. }) => Some(format!(
                 "`--journal N` sets the log's size in filesystem blocks, and `-t ext2` \
-                 builds without one"
-                    .to_string(),
-            ),
+                 builds without one{}",
+                grown(*headroom).map_or_else(String::new, |grown| format!("; {grown}"))
+            )),
+            // The headroom is part of what the filesystem's own structures take, so a tree
+            // that fits beside a smaller reservation is one the default leaves out of room.
+            Error::ExtFormat(FormatError::Alloc(AllocError::OutOfSpace { headroom, .. })) => {
+                grown(*headroom)
+            }
+            Error::ExtFormat(FormatError::EntryNotHeld { source, .. }) => match **source {
+                FormatError::Alloc(AllocError::OutOfSpace { headroom, .. }) => grown(headroom),
+                _ => None,
+            },
             _ => None,
         }
     }
