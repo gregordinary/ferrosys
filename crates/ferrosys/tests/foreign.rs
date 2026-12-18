@@ -2526,7 +2526,9 @@ fn refused_by_e2fsck(image: &Path) -> Option<String> {
         !line.is_empty()
             && !line.starts_with("Pass ")
             && !line.starts_with("e2fsck 1.")
-            && !line.starts_with("ext2fs_open2:")
+            && !line
+                .split_once(": ")
+                .is_some_and(|(by, _)| by.contains('_') && !by.contains(' '))
             && !line.contains("WARNING: Filesystem still has errors")
             && !line.contains(" non-contiguous), ")
     });
