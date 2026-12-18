@@ -8192,21 +8192,77 @@ fn a_budget_holds_what_a_json_listing_writes_and_is_refused_where_nothing_is_sum
     };
     let json = &["--list", "--json"][..];
     let tar = &["--to-tar", "-"][..];
-    for (mode, sum) in [(json, 2_000), (tar, 1_000)] {
+    // What the listing writes for the attribute under each name: the field, and the comma
+    // before it. It counts until it passes the budget, so what it names is a floor.
+    let field = format!(
+        ",\"xattrs\":[{{\"name\":\"user.note\",\"value\":\"{}\"}}]",
+        "x".repeat(1_000)
+    )
+    .len();
+    for (mode, sum, said) in [
+        (
+            json,
+            2 * field,
+            format!("declare at least {} bytes", 2 * field),
+        ),
+        (tar, 1_000, "declare 1000 bytes".to_string()),
+    ] {
         let out = with(&sum.to_string(), mode);
         assert_eq!(code(&out), OK, "{mode:?}");
         let out = with(&(sum - 1).to_string(), mode);
         assert_eq!(code(&out), OPERATIONAL, "{mode:?}");
         assert!(out.stdout.is_empty(), "{mode:?}");
         assert!(
-            String::from_utf8_lossy(&out.stderr).contains(&format!("declare {sum} bytes")),
-            "{mode:?}"
+            String::from_utf8_lossy(&out.stderr).contains(&said),
+            "{mode:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
         );
     }
     for mode in [&["--list"][..], &["--cat", "/a"], &["--stat", "/a"]] {
         let out = with("1M", mode);
         assert_eq!(code(&out), USAGE, "{mode:?}");
     }
+}
+
+#[test]
+fn a_json_listing_is_held_to_the_attribute_names_it_writes_under_every_name() {
+    // Twelve attributes of long names and empty values on a file of fifty names. The values
+    // hold nothing, and the listing writes every name and its framing fifty times over: the
+    // budget holds that.
+    use ferrosys::ext::{FormatOptions, Metadata, Timestamp, TreeBuilder, format};
+    let dir = scratch();
+    let image = at(&dir, "ext.img");
+    let time = Timestamp::from_secs(1_700_000_000);
+    let meta = Metadata::new(0o644, time);
+    let mut source = TreeBuilder::new().file(b"/f".to_vec(), b"", meta);
+    for i in 0..12 {
+        source = source.xattr(format!("user.{i:0>35}").into_bytes(), Vec::new());
+    }
+    for i in 0..49 {
+        source = source.hardlink(format!("/link{i}").into_bytes(), b"/f".to_vec(), meta);
+    }
+    let options = FormatOptions::new([7; 16], time, [0; 16]);
+    let built = format(source, 16 << 20, options).expect("format");
+    std::fs::write(&image, built.as_bytes()).expect("write");
+    let path = image.to_str().expect("a text path");
+
+    let listed = ok(&["extract", path, "--list", "--json"]);
+    assert!(listed.len() > 50 * 12 * 40, "{} bytes", listed.len());
+    let out = run(&[
+        "extract",
+        path,
+        "--max-total-bytes",
+        "10000",
+        "--list",
+        "--json",
+    ]);
+    assert_eq!(code(&out), OPERATIONAL);
+    assert!(out.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("past the 10000 bytes"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 #[test]

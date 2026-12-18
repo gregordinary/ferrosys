@@ -171,13 +171,17 @@ pub enum Error {
     /// The tree being read declares more bytes of content and attributes between its entries
     /// than the run writes. Refused before anything is written.
     #[error(
-        "the entries of this tree declare {declared} bytes of content and attributes between \
-         them, past the {budget} bytes this run writes"
+        "the entries of this tree declare {}{declared} bytes of content and attributes between \
+         them, past the {budget} bytes this run writes",
+        if *floor { "at least " } else { "" }
     )]
     PastBudget {
         /// What the entries declare, a node with more than one name counted as often as the
         /// run would write it.
         declared: u64,
+        /// Whether the count stopped where it passed the budget, so the entries declare at
+        /// least `declared`.
+        floor: bool,
         /// The most the run writes.
         budget: u64,
         /// Whether the budget was named with `--max-total-bytes`, rather than derived from
@@ -1487,7 +1491,8 @@ options:
                        with more than one name counted once. Many files, each within
                        --max-file-bytes and storing none of what it declares, write their
                        sum, and an image may store one attribute value for any number of
-                       nodes. With --list --json, the same of the attributes it writes.
+                       nodes. With --list --json, the same of what it writes for the
+                       attributes, names and values, under every name of a node.
                        Defaults to sixteen times the length of the filesystem being read.
                        The sum is taken before anything is written, so a refused run
                        writes nothing

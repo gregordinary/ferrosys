@@ -71,11 +71,13 @@
 //! `--max-file-bytes` where that is given, and at [`SPARSE_HEADROOM`] times the length of the
 //! filesystem otherwise. What the files declare between them is held the same way, at
 //! `--max-total-bytes` or the same multiple of the filesystem, since many files each within
-//! the first cap write their sum. The values of extended attributes count in that sum, and in
-//! a JSON listing, which writes them out, they are the whole of it: an image may store one
-//! value for any number of nodes. The sum is taken before anything is written, so a run past
-//! it writes nothing. The library defaults to no cap, which is right for a caller that knows
-//! what it opened; this tool is most often pointed at an image someone else produced.
+//! the first cap write their sum. The values of extended attributes count in that sum, since
+//! an image may store one value for any number of nodes. A JSON listing writes each node's
+//! attributes whole, names and values, under every name the node has, and what those take in
+//! the document is the whole of its sum. The sum is taken before anything is written, so a
+//! run past it writes nothing. The library defaults to no cap, which is right for a caller
+//! that knows what it opened; this tool is most often pointed at an image someone else
+//! produced.
 
 mod apfs;
 mod btrfs;
@@ -199,9 +201,22 @@ impl Caps {
     /// Refuse a run that would write `declared` bytes of content and attributes, where that is
     /// past the budget.
     fn hold(&self, declared: u64) -> Result<(), Error> {
+        self.held(declared, false)
+    }
+
+    /// Refuse a run whose entries reached so far would write `declared` bytes of content and
+    /// attributes, where that is past the budget: the run declares at least that.
+    fn hold_reached(&self, declared: u64) -> Result<(), Error> {
+        self.held(declared, true)
+    }
+
+    /// Refuse `declared` bytes past the budget, which the entries declare at least of where
+    /// `floor` says.
+    fn held(&self, declared: u64, floor: bool) -> Result<(), Error> {
         if declared > self.total {
             return Err(Error::PastBudget {
                 declared,
+                floor,
                 budget: self.total,
                 named: self.total_named,
             });
@@ -373,17 +388,26 @@ fn probe_with<R: FsTree, D: Describe<R>>(
             caps.hold(ferrosys::survey(reader, synthesis)?.declared_bytes())
         }
         // The listing itself, with nothing made of it. It reads no file, so no file's length
-        // is held to anything; a JSON one writes every attribute's value, under every name of
-        // the node that has it.
+        // is held to anything. A JSON one writes every attribute, its name and its value and
+        // what frames the two, under every name of the node that has it, and that is what is
+        // held: counted as the listing writes it, and refused where it passes the budget.
         ExtractMode::List { json } => {
-            let mut values = 0u64;
+            let mut written = 0u64;
+            let mut fields = String::new();
             family.each(reader, synthesis, *json, &mut |entry| {
-                for xattr in &entry.attrs.xattrs {
-                    values = values.saturating_add(xattr.value.len() as u64);
+                if entry.attrs.xattrs.is_empty() {
+                    return Ok(());
                 }
-                Ok(())
-            })?;
-            caps.hold(values)
+                fields.clear();
+                let mut o = Object::new(&mut fields);
+                xattr_fields(&mut o, &entry.attrs.xattrs);
+                o.end();
+                // The field as an object of its own. The listing writes it after the entry's
+                // other fields, with a comma before it where these are two braces.
+                let field = fields.len().saturating_sub(1) as u64;
+                written = written.saturating_add(field);
+                caps.hold_reached(written)
+            })
         }
         // The description itself, which is written only once it is whole.
         ExtractMode::Stat { path, .. } => family.one(reader, path, synthesis).map(|_| ()),

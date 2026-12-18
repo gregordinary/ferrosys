@@ -1706,9 +1706,9 @@ on the standard error. It also says what raises it.
 Many files can each declare a length within that cap and store none of it. An image can also
 store one attribute value for any number of nodes. So an extraction is held to a second bound,
 on what its files and their attributes declare between them. A node with more than one name is
-counted once. `--list --json` writes every attribute's value under every name, and is held to
-the same bound on those. The default is the same sixteen times the filesystem's length, and
-`--max-total-bytes N` names another.
+counted once. `--list --json` writes every attribute, its name and its value, under every
+name of the node, and is held to the same bound on what it writes for them. The default is
+the same sixteen times the filesystem's length, and `--max-total-bytes N` names another.
 
 The sum is taken before anything is written, so a run past the bound writes nothing. The
 message names the bound and the flag. Here is `extract bomb.img --to-tar -` on
