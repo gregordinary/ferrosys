@@ -321,8 +321,9 @@ impl<R: Read + Seek> Reader<R> {
     /// Each subvolume is held to being where the filesystem says it is. The record it keeps of
     /// the entry it is linked by leads to an entry naming it, in both of the copies of the entry
     /// its directory keeps, the record its parent keeps says the same, its root item counts the
-    /// one entry, and its root item names the root of its tree, which the tree holds, as the
-    /// directory a path into it continues at. Where the first does not hold, no path reaches
+    /// one entry, its root item names the root of its tree, which the tree holds, as the
+    /// directory a path into it continues at, and the subvolume it is linked from is reached
+    /// from the top-level tree in turn. Where the first or the last does not hold, no path reaches
     /// what the subvolume holds, so a read that went on would hand back the filesystem without
     /// it and say nothing: a strict open refuses, and a lenient one keeps the fault, enters the
     /// subvolume at any entry naming it, and reads one with no root directory as empty. A copy
@@ -496,6 +497,54 @@ impl<R: Read + Seek> Reader<R> {
             if links.parents != [link.clone()] || links.count != 1 {
                 self.keep_fault(ReadError::SubvolumeLinks { tree: id })?;
             }
+        }
+        self.settle_reach()
+    }
+
+    /// Hold every linked subvolume to being reached from the top-level tree, through the
+    /// subvolumes it is linked from.
+    ///
+    /// Each subvolume's link names the subvolume it is in, and a path reaches it through that
+    /// one's. Subvolumes linked from each other, and from nothing else, are each linked by an
+    /// entry naming them, and no path reaches any of them: a read that went on would hand back
+    /// the filesystem without them and say nothing. A strict open refuses, and a lenient one
+    /// keeps a fault for each. A subvolume linked from one whose own link does not hold has
+    /// that one's fault.
+    fn settle_reach(&mut self) -> Result<(), ReadError> {
+        // Whether each subvolume met so far is in a chain of links that ends in a loop.
+        let mut looped: BTreeMap<u64, bool> = BTreeMap::from([(objectid::FS_TREE, false)]);
+        let mut cut_off = Vec::new();
+        for at in 0..self.subvolumes.len() {
+            let mut chain = Vec::new();
+            let mut on_chain = BTreeSet::new();
+            let mut next = Some(self.subvolumes[at].id);
+            let verdict = loop {
+                let Some(id) = next else {
+                    break false;
+                };
+                if let Some(&known) = looped.get(&id) {
+                    break known;
+                }
+                if !on_chain.insert(id) {
+                    break true;
+                }
+                chain.push(id);
+                next = self.subvolume(id).and_then(|sub| sub.parent);
+            };
+            for id in chain {
+                looped.insert(id, verdict);
+                if verdict {
+                    cut_off.push(id);
+                }
+            }
+        }
+        cut_off.sort_unstable();
+        for id in cut_off {
+            if self.policy() == ReadPolicy::Lenient {
+                self.adrift.insert(id);
+            }
+            let fault = "it is linked from subvolumes no path from the top level reaches";
+            self.keep_fault(ReadError::BadSubvolume { tree: id, fault })?;
         }
         Ok(())
     }
@@ -3890,6 +3939,81 @@ mod tests {
         );
         assert!(!passed(&reader).is_empty());
         assert!(!reader.scan().is_clean());
+    }
+
+    #[test]
+    fn subvolumes_linked_only_from_each_other_are_refused_strictly_and_named_leniently() {
+        // Each is linked by an entry in the other's root directory, every record of the two
+        // links agrees, and no entry of the top-level tree names either: nothing a path
+        // reaches holds their files.
+        const OTHER_ID: u64 = SUB_ID + 1;
+        const OTHER_TREE_AT: u64 = FS_TREE_AT + 8 * NODE_SIZE as u64;
+        let mut top = the_top_level_items();
+        top.retain(|(_, record)| !record.ends_with(b"nested"));
+        let mut forge = a_filesystem_with_a_subvolume_under(top);
+        let linking = |name: &[u8], to: u64| {
+            let mut tree = vec![(
+                DiskKey::new(ROOT_DIR, ItemType::INODE_ITEM, 0),
+                inode_item(MODE_DIR | 0o755, 0, 1),
+            )];
+            tree.extend(entry(
+                ROOT_DIR,
+                3,
+                name,
+                DiskKey::new(to, ItemType::ROOT_ITEM, u64::MAX),
+                DirEntryType::Dir,
+            ));
+            tree
+        };
+        forge.block(
+            SUB_TREE_AT,
+            &fs_tree(SUB_TREE_AT, SUB_ID, linking(b"other", OTHER_ID)),
+        );
+        forge.block(
+            OTHER_TREE_AT,
+            &fs_tree(OTHER_TREE_AT, OTHER_ID, linking(b"nested", SUB_ID)),
+        );
+        let mut roots = the_root_tree_of(vec![
+            (
+                DiskKey::new(SUB_ID, ItemType::ROOT_BACKREF, OTHER_ID),
+                link_record(b"nested"),
+            ),
+            (
+                DiskKey::new(OTHER_ID, ItemType::ROOT_REF, SUB_ID),
+                link_record(b"nested"),
+            ),
+            (
+                DiskKey::new(OTHER_ID, ItemType::ROOT_BACKREF, SUB_ID),
+                link_record(b"other"),
+            ),
+            (
+                DiskKey::new(SUB_ID, ItemType::ROOT_REF, OTHER_ID),
+                link_record(b"other"),
+            ),
+            (
+                DiskKey::new(OTHER_ID, ItemType::ROOT_ITEM, 0),
+                root_item(OTHER_TREE_AT, 0, ROOT_DIR),
+            ),
+        ]);
+        roots.sort_by_key(|(key, _)| *key);
+        forge.root_leaf(&roots);
+
+        let says = "no path from the top level reaches";
+        assert!(matches!(
+            Reader::open(forge.source()).err(),
+            Some(ReadError::BadSubvolume { tree: SUB_ID, fault }) if fault.contains(says)
+        ));
+        let mut reader = open_leniently(&forge);
+        assert_eq!(paths_of(&mut reader), ["", "/above"]);
+        assert_eq!(passed(&reader).len(), 2, "{:?}", passed(&reader));
+        let report = reader.scan();
+        let named: Vec<Option<u64>> = report
+            .anomalies()
+            .iter()
+            .filter(|a| a.detail.contains(says))
+            .map(|a| a.tree)
+            .collect();
+        assert_eq!(named, [Some(SUB_ID), Some(OTHER_ID)]);
     }
 
     #[test]
