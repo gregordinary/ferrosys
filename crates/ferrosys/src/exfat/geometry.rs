@@ -697,10 +697,13 @@ pub enum BootDefect {
 
 /// Recover a layout from a volume's Main Boot Sector, checking it against itself.
 ///
-/// This is the crate's single definition of "these bytes are an exFAT volume", and it is
-/// what both the classifier and the reader go through. It asks nothing of the source: whether
-/// the source holds the length the sector records is the reader's question, asked once the
-/// volume is known to be one, since a volume cut short is still an exFAT volume.
+/// Every check detection claims a volume by is made here too — the revision and the two sizes,
+/// beside the signature the sector's parse holds it to — so a sector this accepts is one
+/// detection claims. What this adds is the regions fitting together and fitting the volume,
+/// which detection leaves to the reader: a volume with a damaged region is still an exFAT
+/// volume, and the reader that opens it says what does not fit. It asks nothing of the source:
+/// whether the source holds the length the sector records is the reader's question, asked once
+/// the volume is known to be one, since a volume cut short is still an exFAT volume.
 ///
 /// The three residents are not recovered, because nothing in the boot sector records where
 /// they are: the allocation bitmap and the up-case table are found by reading the root

@@ -2030,12 +2030,14 @@ impl<R: Read + Seek> Reader<R> {
 
     /// Open the exFAT volume `src` holds, under `options`.
     ///
-    /// The boot sector is validated through the same function detection classifies with, so a
-    /// volume it does not claim is one this refuses, and what the reader adds is a reason. A
-    /// volume it claims is one this opens leniently, but for two. A volume whose regions do not
-    /// fit together, or do not fit the volume, has nowhere to read a tree from, and is
-    /// [`ReadError::BadBootSector`]. One recording other than one allocation table is
-    /// [`ReadError::TexFat`] or [`ReadError::FatCount`], a variant this does not read.
+    /// The boot sector is held to everything detection claims a volume by — its signature, its
+    /// revision, and its two sizes — so a volume detection does not claim is one this refuses,
+    /// and what the reader adds is a reason. A volume it claims is one this opens leniently,
+    /// but for three. A volume whose regions do not fit together, or do not fit the volume, has
+    /// nowhere to read a tree from, and is [`ReadError::BadBootSector`]. One recording two
+    /// allocation tables is [`ReadError::TexFat`], a variant this does not read, and one
+    /// recording neither one nor two is [`ReadError::FatCount`], a volume the format does not
+    /// define.
     ///
     /// Opening reads more than the boot sector, and it has to: the allocation bitmap and the
     /// up-case table are found by reading the root directory and nowhere else, and a name
