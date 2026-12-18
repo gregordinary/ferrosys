@@ -693,7 +693,9 @@ pub fn format_to(
 /// same value the write uses.
 ///
 /// [`plan_layout`] plans the *geometry* alone, from a size and a feature set. A plan here is
-/// that plus the model built from a source, and the check that the one fits the other.
+/// that, with its headroom lowered wherever the structures every filesystem holds would not
+/// fit beside it, plus the model built from a source and the check that the one fits the
+/// other.
 ///
 /// Both entry points build one, so a knob added to [`FormatOptions`] reaches them together.
 /// Two paths that derived this separately would be two paths that could disagree, and a
@@ -3853,5 +3855,40 @@ mod headroom {
         // 256 bytes or less, and 14.4% at any larger one a block takes.
         assert_eq!((small + 5) / 10, 59, "{small}");
         assert_eq!((large + 5) / 10, 144, "{large}");
+    }
+
+    #[test]
+    fn a_format_reserves_at_most_what_the_geometry_plans_and_less_where_its_own_structures_need_it()
+    {
+        // Inodes as large as the block, one or nearly one to a block: the tables fill nearly the
+        // whole filesystem, and the most headroom its groups leave room for is more than its
+        // directories and the resize inode's map then fit beside. The format reserves the most
+        // they do fit beside, and writes the layout the geometry plans for that much.
+        for (block_size, inode_size, ratio, size_bytes, planned, written) in [
+            (4096u32, 4096u16, None, 402_640_896u64, 4u32, 2u32),
+            (4096, 4096, Some(4160u64), 16 * MIB, 59, 54),
+            (1024, 1024, Some(1040), 16 * MIB, 123, 114),
+            // And where the filesystem has the room, the two are one layout.
+            (4096, 256, None, 64 * MIB, 256, 256),
+        ] {
+            let mut options =
+                FormatOptions::new([0x11; 16], Timestamp::from_secs(1_700_000_000), [0; 16])
+                    .profile(Profile::Ext2);
+            options.feature = options
+                .feature
+                .with_block_size(block_size)
+                .with_inode_size(inode_size);
+            if let Some(ratio) = ratio {
+                options.inodes = InodeCount::BytesPerInode(ratio.try_into().expect("non-zero"));
+            }
+            let request = options.plan_request(size_bytes);
+            let what = format!("{block_size} {inode_size} {ratio:?} {size_bytes}");
+            let geometry = plan_layout(&request).expect("plans");
+            let format = FormatPlan::new(TreeBuilder::new(), size_bytes, options).expect("formats");
+            assert_eq!(geometry.reserved_gdt_blocks, planned, "{what}");
+            assert_eq!(format.layout().reserved_gdt_blocks, written, "{what}");
+            let lowered = plan_reserving(&request, u64::from(written)).expect("plans");
+            assert_eq!(format.layout(), &lowered, "{what}");
+        }
     }
 }

@@ -825,6 +825,16 @@ impl PlanRequest {
 
 /// Plan the complete layout for a filesystem that may later grow.
 ///
+/// This is the geometry alone. A [`GrowReservation::Max`] reservation here is the most the
+/// groups leave room for beside their own tables and descriptor copies, and so the most a
+/// format reserves. A format also places the structures every filesystem holds — its root and
+/// `lost+found`, its journal, its orphan file and the resize inode's map — and where they do
+/// not fit beside that much headroom it reserves the most they do fit beside, which can move
+/// the fields the reservation decides. That happens only where the filesystem has little room
+/// past its tables: the smallest filesystems, and those whose inode tables fill nearly all of
+/// them. [`FormatPlan::layout`](crate::materialize::FormatPlan::layout) is the layout a format
+/// writes.
+///
 /// # Errors
 ///
 /// - [`GeometryError::Feature`] if the feature set is invalid.
