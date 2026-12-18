@@ -1069,9 +1069,9 @@ impl<R: Read + Seek> Reader<R> {
     /// The bytes of inode `id`'s attribute `name`, whose record holds `flags` and `data`.
     ///
     /// A stream attribute's size is a number its record supplies, so nothing is allocated for
-    /// it until its extents are found to hold every byte of it in blocks of the container, no
-    /// block twice, and then the value grows a window at a time as the blocks are read. So an
-    /// attribute is never larger than its container.
+    /// it until it is found to be no longer than the container and its extents to hold every
+    /// byte of it in blocks of the container, no block twice, and then the value grows a window
+    /// at a time as the blocks are read. So an attribute is never larger than its container.
     fn xattr_bytes(
         &mut self,
         id: u64,
@@ -1105,8 +1105,12 @@ impl<R: Read + Seek> Reader<R> {
     }
 
     /// Refuse the value of inode `id`'s attribute `name`, held in `stream` and `size` bytes long,
-    /// where it is past the read's cap or the container's own size, or its extents do not hold
+    /// where it is longer than the container, past the read's cap, or its extents do not hold
     /// every byte of it.
+    ///
+    /// Every byte of an attribute's stream is in a block of the container, each block at most
+    /// once, so a stream longer than the container is a size its record gets wrong: the image's
+    /// damage, which a lenient read goes on past, and which no cap a caller sets reaches.
     fn check_attribute(
         &mut self,
         id: u64,
@@ -1119,9 +1123,21 @@ impl<R: Read + Seek> Reader<R> {
             .superblock()
             .block_count
             .saturating_mul(u64::from(self.container.block_size()));
-        let limit = self.limits().max_file_bytes.min(held);
+        if size > held {
+            return Err(ReadError::BadRecord {
+                id,
+                kind: record_kind::XATTR,
+                fault: format!(
+                    "the attribute {} records a stream of {size} bytes, and the container holds \
+                     {held}",
+                    crate::escape::printable(name)
+                ),
+            });
+        }
+        let limit = self.limits().max_file_bytes;
         let fits = usize::try_from(size).is_ok_and(|n| isize::try_from(n).is_ok());
         if size > limit || !fits {
+            let limit = limit.min(isize::MAX as u64);
             return Err(ReadError::AttributeTooLarge {
                 inode: id,
                 name: name.to_vec(),
@@ -1251,8 +1267,9 @@ impl<R: Read + Seek> Reader<R> {
     ///
     /// # Errors
     ///
-    /// [`ReadError::BadRecord`] where the node has no compression header or an attribute of its
-    /// does not parse, [`ReadError::BadCompressed`] where the header is longer than one holding
+    /// [`ReadError::BadRecord`] where the node has no compression header, an attribute of its
+    /// does not parse, or the fork is longer than the container, [`ReadError::BadCompressed`]
+    /// where the header is longer than one holding
     /// content is, [`ReadError::AttributeTooLarge`] where the fork is past the read's cap, and
     /// what reading the header or the fork's extents does.
     pub fn compressed_form(&mut self, node: &Node) -> Result<Option<CompressedForm>, ReadError> {
@@ -8813,7 +8830,9 @@ mod tests {
             })
         );
         // A terabyte the record claims is more than the container holds, and is refused before
-        // a byte of it is allocated, at the default limits, which have no cap.
+        // a byte of it is allocated, at the default limits, which have no cap. It is a record
+        // the image gets wrong rather than a cap the caller set, so no larger cap reads it, and
+        // a lenient read leaves the attribute out and goes on.
         let container = forge::BLOCKS * BLOCK as u64;
         let mut forge = Forge::populated();
         attribute_stream(
@@ -8825,15 +8844,25 @@ mod tests {
         );
         let mut reader = open(&forge);
         let hello = reader.lookup(b"/hello").expect("found");
-        assert_eq!(
-            reader.xattrs(&hello).err(),
-            Some(ReadError::AttributeTooLarge {
-                inode: 16,
-                name: b"user.vast".to_vec(),
-                size: 1 << 40,
-                limit: container,
-            })
+        let refused = reader.xattrs(&hello).expect_err("refused");
+        assert!(
+            matches!(
+                &refused,
+                ReadError::BadRecord { id: 16, kind: record_kind::XATTR, fault }
+                    if fault.contains("user.vast")
+                        && fault.contains(&format!("{} bytes", 1u64 << 40))
+                        && fault.ends_with(&format!("holds {container}"))
+            ),
+            "{refused}"
         );
+        assert!(matches!(
+            TreeError::from(refused),
+            TreeError::Malformed { .. }
+        ));
+        let mut reader = lenient(forge.image());
+        let hello = reader.lookup(b"/hello").expect("found");
+        assert_eq!(reader.xattrs(&hello).expect("read on past").len(), 2);
+        assert_eq!(reader.passed_deviations().findings().len(), 1);
         // A size the container could hold and its extents do not reach is refused at the extents.
         let mut forge = Forge::populated();
         attribute_stream(&mut forge, b"user.short", container, 1, DATA_AT + 4);

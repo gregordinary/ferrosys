@@ -2012,9 +2012,10 @@ pub enum ReadError {
         /// The cap.
         limit: u64,
     },
-    /// An attribute is larger than the read is allowed to hand out, or than the container
-    /// holds: every byte of an attribute's stream is in a block of the container, each block
-    /// at most once.
+    /// An attribute is larger than the read is allowed to hand out. One whose stream is longer
+    /// than the container is a record the image gets wrong, and is [`ReadError::BadRecord`]:
+    /// every byte of an attribute's stream is in a block of the container, each block at most
+    /// once.
     #[error(
         "attribute {} of inode {inode} is {size} bytes, more than the {limit}-byte cap this read \
          is held to",
@@ -2028,8 +2029,8 @@ pub enum ReadError {
         name: Vec<u8>,
         /// Its size.
         size: u64,
-        /// The cap: [`Limits::max_file_bytes`](crate::Limits::max_file_bytes), or the
-        /// container's size in bytes where that is smaller.
+        /// The cap: [`Limits::max_file_bytes`](crate::Limits::max_file_bytes), or the most bytes
+        /// this platform addresses in memory where that is smaller.
         limit: u64,
     },
     /// A walk of the volume reached more names than the limit allows.
