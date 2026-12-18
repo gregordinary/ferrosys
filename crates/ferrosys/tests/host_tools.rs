@@ -865,14 +865,16 @@ fn an_inode_table_filling_its_group_to_the_last_blocks_passes_e2fsck() {
     }
     // One inode per 1030 bytes at a 1024-byte block and a 1024-byte inode is a table of most
     // of its group. The largest reservation takes what a group carrying a superblock copy has
-    // left, so the table ends where the group does. One inode per block is a table as long as
-    // the group, which no reservation makes room for. The tables leave room for little else,
-    // so the filesystem is written empty.
+    // left, so the table ends where the group does. Seven whole groups past the first data
+    // block, so no short last group holds the reservation to less. One inode per block is a
+    // table as long as the group, which no reservation makes room for. The tables leave room
+    // for little else, so the filesystem is written empty.
+    let size = (7 * 8192 + 1) * 1024;
     let mut o = block_mapped_options(Profile::Ext2, 1024);
     o.feature.inode_size = 1024;
     o.grow = GrowReservation::Max;
     o.inodes = InodeCount::BytesPerInode(NonZeroU64::new(1030).unwrap());
-    let plan = FormatPlan::new(TreeBuilder::new(), 64 * MIB, o).expect("plan");
+    let plan = FormatPlan::new(TreeBuilder::new(), size, o).expect("plan");
     let layout = plan.layout().clone();
     let table = u64::from(layout.inode_table_blocks);
     let tightest = layout
@@ -887,7 +889,7 @@ fn an_inode_table_filling_its_group_to_the_last_blocks_passes_e2fsck() {
     e2fsck_clean(file.path()).expect("e2fsck accepts the tight table");
 
     o.inodes = InodeCount::BytesPerInode(NonZeroU64::new(1024).unwrap());
-    let refused = FormatPlan::new(TreeBuilder::new(), 64 * MIB, o).err();
+    let refused = FormatPlan::new(TreeBuilder::new(), size, o).err();
     assert!(
         refused
             .as_ref()
@@ -1428,6 +1430,70 @@ fn offline_resize_matrix() {
         );
         e2fsck_clean(work.path())
             .unwrap_or_else(|e| panic!("e2fsck faulted after growth to {target_mib} MiB:\n{e}"));
+    }
+}
+
+#[test]
+fn a_reservation_lowered_to_keep_a_short_group_grows_as_far_as_it_reaches() {
+    if !available("resize2fs") || !available("e2fsck") || !available("dumpe2fs") {
+        return;
+    }
+    // One block past the first size at which a filesystem keeps a short second group with no
+    // reservation, the group holds its own metadata and one block more, so the default
+    // reservation is one block a copy. One descriptor block more is still room for a table of
+    // twice the groups, and the pinned `resize2fs` grows the filesystem into all of them
+    // through it, with no `meta_bg`. Both families, since a block-mapped group holds its own
+    // tables and a `flex_bg` one holds them in its head.
+    for profile in [Profile::Ext2, Profile::Ext4] {
+        let mut o = options().profile(profile);
+        o.feature = o.feature.with_block_size(1024);
+        o.grow = GrowReservation::Max;
+        let per_group = 8 * 1024;
+        let kept = |blocks: u64| {
+            let mut none = o;
+            none.grow = GrowReservation::None;
+            FormatPlan::new(TreeBuilder::new(), blocks * 1024, none)
+                .is_ok_and(|plan| plan.layout().total_blocks == blocks)
+        };
+        let (mut dropped, mut first) = (per_group + 1, 2 * per_group);
+        while first - dropped > 1 {
+            let mid = dropped + (first - dropped) / 2;
+            if kept(mid) {
+                first = mid;
+            } else {
+                dropped = mid;
+            }
+        }
+        let plan = FormatPlan::new(populated(), (first + 1) * 1024, o).expect("plan");
+        let layout = plan.layout().clone();
+        assert_eq!(layout.group_count, 2, "{profile:?}");
+        assert_eq!(layout.reserved_gdt_blocks, 1, "{profile:?}");
+        let work = tempfile::NamedTempFile::new().expect("temp");
+        plan.write_to(work.as_file()).expect("write");
+        e2fsck_clean(work.path()).expect("e2fsck accepts the image as written");
+
+        let reach = layout.max_grow_blocks;
+        work.as_file().set_len(reach * 1024).expect("truncate");
+        let out = tool("resize2fs")
+            .arg(work.path())
+            .output()
+            .expect("spawn resize2fs");
+        assert!(
+            out.status.success(),
+            "resize2fs to {reach} blocks failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let grown = header_field(work.path(), "Block count");
+        assert!(
+            grown <= reach && reach - grown < per_group && grown > 2 * per_group,
+            "{profile:?}: resize2fs left {grown} blocks where it was given {reach}"
+        );
+        assert!(
+            !image_has_meta_bg(work.path()),
+            "{profile:?}: growing to {reach} blocks forced a meta_bg conversion"
+        );
+        e2fsck_clean(work.path())
+            .unwrap_or_else(|e| panic!("{profile:?}: e2fsck faulted after growth:\n{e}"));
     }
 }
 

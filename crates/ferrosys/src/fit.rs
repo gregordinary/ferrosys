@@ -219,6 +219,13 @@ fn first_that(from: u64, to: u64, holds: impl Fn(u64) -> bool) -> u64 {
 /// going on to the size that leaves the room beside that much. Each answer is at or below the
 /// fixed point while the structures of a smaller filesystem take no more than those of a larger
 /// one, so the first size that satisfies itself is the least.
+///
+/// That holds among sizes of as many groups, and the growth headroom is where it does not hold
+/// across them. A [`GrowReservation::Max`] reservation is lowered where a short last group has
+/// no room for a copy of it, so the first sizes of a filesystem with a group more can reserve
+/// less than the sizes below them. Before the search goes on to a size of a later group, it goes
+/// to the first size of the first later group whose structures, less the whole of the
+/// reservation in hand, could leave the room.
 fn least_with_room(
     empty: &FsModel,
     options: &FormatOptions,
@@ -250,9 +257,44 @@ fn least_with_room(
         if next <= blocks {
             return Some(blocks);
         }
-        blocks = next;
+        blocks = later_group(&layout, options, slack, own, used)
+            .filter(|&start| start < next)
+            .unwrap_or(next);
     }
     None
+}
+
+/// The first size of the first group past `layout`'s whose structures could leave the room
+/// `own` and `used` ask for, where `layout` holds a [`GrowReservation::Max`] reservation that a
+/// later group's first sizes may lower; `None` where it holds none.
+///
+/// Every structure but the reservation takes no less at a larger size, so a size whose
+/// structures take less than `own` less every copy of the reservation is none at all.
+fn later_group(
+    layout: &Layout,
+    options: &FormatOptions,
+    slack: Slack,
+    own: u64,
+    used: u64,
+) -> Option<u64> {
+    let copies = layout.groups.iter().filter(|g| g.has_super).count() as u64;
+    let reserved = u64::from(layout.reserved_gdt_blocks).checked_mul(copies)?;
+    if options.grow != GrowReservation::Max || reserved == 0 {
+        return None;
+    }
+    let block_size = u64::from(options.feature.block_size);
+    let per_group = u64::from(layout.blocks_per_group);
+    let first = u64::from(layout.first_data_block);
+    let fewest = slack.least_total(own.saturating_sub(reserved).checked_add(used)?, block_size);
+    // The first size of each group count: one block past the groups before it.
+    let past = first.checked_add(u64::from(layout.group_count).checked_mul(per_group)?)?;
+    let groups = fewest
+        .max(past + 1)
+        .saturating_sub(first)
+        .div_ceil(per_group);
+    first
+        .checked_add((groups - 1).checked_mul(per_group)?)?
+        .checked_add(1)
 }
 
 /// Lower a size the bracket closed on to the least one this search knows how to find.
@@ -513,6 +555,7 @@ mod tests {
         const TOP: u64 = 9_500;
         for (profile, grow) in [
             (Profile::Ext2, GrowReservation::Max),
+            (Profile::Ext4, GrowReservation::Max),
             (Profile::Ext4, GrowReservation::None),
         ] {
             let mut options = opts().profile(profile);

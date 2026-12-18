@@ -331,10 +331,8 @@ size times the copies. At a 4096-byte block, `max` costs 1.6% of a filesystem of
 which is 128 MiB or less. It costs 3.1% of one of two or three groups, 2.0% at 1 GiB and 0.8%
 at 4 GiB. [Resize-safe geometry](./design/resize-safe.md) has the table.
 
-A short last group with no room for a copy besides what it holds is left off the filesystem.
-On ext4 the cost stays within 1/32 even so. On ext2 and ext3, whose groups each hold an inode
-table, it can reach 5.9% at the default inode size. With `--inode-size` equal to
-`--block-size`, it can reach 14.4%.
+The cost is at most 1/32 of the filesystem. `max` keeps every group `none` keeps. It reserves
+only what a short last group has room for beside its own metadata.
 
 #### `--block-size` and `--inode-size`
 

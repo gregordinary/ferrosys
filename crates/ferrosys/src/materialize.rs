@@ -3768,8 +3768,8 @@ mod headroom {
             assert_eq!(paid, cost_blocks, "{mib} MiB");
         }
 
-        // And the rule they follow, wherever both keep the same groups: the reservation once
-        // for every copy, which is never more than one block in thirty-two.
+        // And the rule they follow: `Max` keeps the groups `None` keeps, and costs the
+        // reservation once for every copy, which is never more than one block in thirty-two.
         let mut measured = 0;
         for feature in features() {
             let per_group = 8 * u64::from(feature.block_size);
@@ -3780,10 +3780,8 @@ mod headroom {
                     let Some((paid, most, bare)) = cost(feature, blocks) else {
                         continue;
                     };
-                    if most.total_blocks != bare.total_blocks {
-                        continue;
-                    }
                     let what = format!("{feature:?} at {blocks} blocks");
+                    assert_eq!(most.total_blocks, bare.total_blocks, "{what}");
                     let reserved = u64::from(most.reserved_gdt_blocks);
                     assert_eq!(paid, reserved * copies(&most), "{what}");
                     assert!(paid * 32 <= most.total_blocks, "{what}: {paid}");
@@ -3795,21 +3793,26 @@ mod headroom {
     }
 
     #[test]
-    fn a_short_last_group_with_no_room_for_a_copy_is_left_off_and_counted_in_the_cost() {
-        // Past the last whole group, a group short of room for a copy of the reservation
-        // beside what it holds is left off the filesystem: the blocks `None` keeps and `Max`
-        // does not are part of what `Max` costs. The most it comes to is just short of the
-        // size at which `Max` keeps the group, so that is where this measures it, past each
-        // of the first groups.
-        let (mut small, mut large) = (0u64, 0u64);
-        let mut dropped = 0;
+    fn a_short_last_group_is_kept_and_the_headroom_stays_within_one_block_in_thirty_two() {
+        // Past the last whole group, from the first size at which `None` keeps a short group up
+        // to the size at which a whole copy of the share fits beside what the group holds:
+        // `Max` keeps the group as `None` does, with as much of the reservation as fits beside
+        // it, so there as everywhere the headroom costs the reservation once for every copy.
+        // An ext2 of 1 KiB blocks and 256-byte inodes at 8,592 blocks has 399 in its second
+        // group, which holds its tables and 126 blocks of each copy of the reservation.
+        let ext2 = FeatureSet::EXT2.with_block_size(1024);
+        let (paid, most, bare) = cost(ext2, 8592).expect("formats");
+        assert_eq!((most.group_count, bare.group_count), (2, 2));
+        assert_eq!((most.reserved_gdt_blocks, paid), (126, 252));
+
+        let mut lowered = 0;
         for feature in features() {
             let per_group = 8 * u64::from(feature.block_size);
             let first = u64::from(feature.block_size == 1024);
             for groups in 1..=3 {
                 let whole = groups * per_group + first;
                 let kept = |past: u64| {
-                    empty(feature, whole + past, GrowReservation::Max)
+                    empty(feature, whole + past, GrowReservation::None)
                         .is_some_and(|(layout, _)| layout.total_blocks == whole + past)
                 };
                 if !kept(per_group - 1) {
@@ -3824,37 +3827,35 @@ mod headroom {
                         left_off = mid;
                     }
                 }
-                let blocks = whole + left_off;
-                let Some((paid, most, bare)) = cost(feature, blocks) else {
+                let Some((share, _)) = empty(feature, whole + per_group - 1, GrowReservation::Max)
+                else {
                     continue;
                 };
-                let what = format!("{feature:?} at {blocks} blocks");
-                let reserved = u64::from(most.reserved_gdt_blocks);
-                if most.total_blocks < bare.total_blocks {
-                    dropped += 1;
-                    assert!(paid > reserved * copies(&most), "{what}: {paid}");
-                }
-                // Under `flex_bg` a short group holds no tables, and the whole stays within one
-                // block in thirty-two. Without it, the share of the size asked for, in
-                // ten-thousandths.
-                if feature.has_flex_bg() {
+                let share = u64::from(share.reserved_gdt_blocks);
+                for past in [
+                    held,
+                    held + 1,
+                    held + share / 2,
+                    held + share,
+                    held + share + 1,
+                ] {
+                    let blocks = whole + past.min(per_group - 1);
+                    let Some((paid, most, bare)) = cost(feature, blocks) else {
+                        continue;
+                    };
+                    let what = format!("{feature:?} at {blocks} blocks");
+                    assert_eq!(most.total_blocks, bare.total_blocks, "{what}");
+                    let reserved = u64::from(most.reserved_gdt_blocks);
+                    assert_eq!(paid, reserved * copies(&most), "{what}");
                     assert!(paid * 32 <= blocks, "{what}: {paid}");
-                    continue;
+                    lowered += usize::from(reserved < share);
                 }
-                let share = paid * 10_000 / blocks;
-                let worst = if feature.inode_size <= 256 {
-                    &mut small
-                } else {
-                    &mut large
-                };
-                *worst = (*worst).max(share);
             }
         }
-        assert!(dropped > 20, "{dropped} sizes left a short group off");
-        // The figures the documentation gives, to a tenth of a percent: 5.9% at an inode of
-        // 256 bytes or less, and 14.4% at any larger one a block takes.
-        assert_eq!((small + 5) / 10, 59, "{small}");
-        assert_eq!((large + 5) / 10, 144, "{large}");
+        assert!(
+            lowered > 40,
+            "{lowered} sizes lowered the reservation to keep a group"
+        );
     }
 
     #[test]
@@ -3867,7 +3868,7 @@ mod headroom {
         for (block_size, inode_size, ratio, size_bytes, planned, written) in [
             (4096u32, 4096u16, None, 402_640_896u64, 4u32, 2u32),
             (4096, 4096, Some(4160u64), 16 * MIB, 59, 54),
-            (1024, 1024, Some(1040), 16 * MIB, 123, 114),
+            (1024, 1024, Some(1040), 16 * MIB, 122, 114),
             // And where the filesystem has the room, the two are one layout.
             (4096, 256, None, 64 * MIB, 256, 256),
         ] {

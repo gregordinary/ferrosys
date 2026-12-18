@@ -41,8 +41,8 @@ The contents come from a programmatic builder, from a tar archive and its PAX me
 
 The image carries real superblock and descriptor backups, and reserved descriptor blocks
 sized to a grow target. That target is a maximum the caller names. When the caller names
-none, it is as much headroom as a sixty-fourth of the filesystem buys in each copy of the
-table. [Resize-safe geometry](./design/resize-safe.md) states what that costs.
+none, it is the headroom the groups have room for, up to a sixty-fourth of the filesystem in
+each copy. [Resize-safe geometry](./design/resize-safe.md) states what that costs.
 The filesystem therefore grows in place without relocating its descriptor table.
 
 Every metadata object carries a crc32c (`metadata_csum`), so a checker detects corruption

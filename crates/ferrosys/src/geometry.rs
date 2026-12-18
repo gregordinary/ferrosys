@@ -379,7 +379,7 @@ pub const MAX_EXTENT_BLOCKS: u64 = 1 << 48;
 /// of blocks a copy — 1024 at a 4096-byte block — whatever the filesystem's size, which is
 /// negligible on a large image and a quarter of a 16 MiB one. Sixty-four puts the whole
 /// map within reach from 256 MiB up. Every group holding a superblock backup holds a copy of
-/// the reservation too, so what the headroom costs is this share times the copies, which
+/// the reservation too, so the headroom costs at most this share times the copies, which
 /// [`GrowReservation::Max`] states. An explicit [`GrowReservation::UpTo`] target is not held
 /// to it.
 const GROW_MAX_SHARE: u64 = 64;
@@ -620,26 +620,20 @@ pub enum GrowReservation {
     /// less) and 3.1% of one of two or three, and it falls from there as the copies come
     /// further apart than the groups: 2.3% at 512 MiB, 2.0% at 1 GiB, 0.8% at 4 GiB.
     ///
-    /// A short last group with room for what it holds but not for a copy of the reservation
-    /// besides is left off the filesystem; the image keeps its blocks past the filesystem's
-    /// end, where growing the filesystem reaches them. Under `flex_bg`, as in ext4, such a
-    /// group holds no tables, and measured, the whole cost stays within one block in
-    /// thirty-two. Without it, as in ext2 and ext3, every group holds its own inode table,
-    /// and the inodes a ratio gives the filesystem go into the groups that are left, so
-    /// their tables grow by most of what the dropped group's held. Measured on empty
-    /// filesystems up to 4 GiB at the default inode density, that takes the cost to 5.9% of
-    /// the size asked for at the default 256-byte inode, and to 14.4% where the inode is as
-    /// large as the block.
+    /// It keeps every group [`None`](Self::None) keeps. A short last group holding a copy, with
+    /// room for its other metadata but not for the whole share besides, takes as much of the
+    /// reservation as it has room for, and so do the copies in every other group: none at all
+    /// where the group has room for nothing more.
     ///
-    /// It takes only the room the filesystem's own structures leave, so it never fails, and
-    /// never refuses a filesystem that formats with no reservation and nothing in it. What it
-    /// does take is room a tree does not have: one that fills a filesystem to within that
-    /// cost is one to ask [`None`](Self::None) for. On a filesystem already at
-    /// the ceiling, and on one whose blocks the resize
-    /// inode's 32-bit map cannot address, it reserves nothing; such a filesystem is grown
-    /// offline by `resize2fs` instead. The feature set is still written as it was named, so
-    /// `resize_inode` stays set over an inode that maps nothing — the state a filesystem is
-    /// in once a resize has consumed every block it had reserved.
+    /// It takes only the room the groups and the filesystem's own structures leave, so it never
+    /// fails, and never refuses a filesystem that formats with no reservation and nothing in
+    /// it. What it does take is room a tree does not have: one that fills a filesystem to within
+    /// that cost is one to ask [`None`](Self::None) for. On a filesystem already at the ceiling,
+    /// and on one whose blocks the resize inode's 32-bit map cannot address, it reserves
+    /// nothing; such a filesystem is grown offline by `resize2fs` instead. The feature set is
+    /// still written as it was named, so `resize_inode` stays set over an inode that maps
+    /// nothing — the state a filesystem is in once a resize has consumed every block it had
+    /// reserved.
     /// [`Layout::reserved_gdt_blocks`] reports what was actually reserved, and
     /// [`Layout::max_grow_blocks`] how far it reaches.
     ///
@@ -1015,7 +1009,7 @@ pub(crate) fn plan_reserving(request: &PlanRequest, most: u64) -> Result<Layout,
         // Reserved descriptor blocks past the table the current group count needs,
         // bounded by the resize inode's map.
         let gdt = gdt_blocks_for(group_count, desc_size, block_size);
-        let reserved = match reservation {
+        let mut reserved = match reservation {
             GrowReservation::None => 0,
             GrowReservation::UpTo(_) => {
                 let want = up_to_gdt.unwrap_or(gdt).saturating_sub(gdt);
@@ -1117,12 +1111,20 @@ pub(crate) fn plan_reserving(request: &PlanRequest, most: u64) -> Result<Layout,
         // its own flex block group must hold that flex group's packed tables. The
         // threshold is exactly what the post-placement check below demands, so a group
         // this keeps is a group that check accepts.
+        //
+        // What the group needs is counted without its copy of the reservation first. A group
+        // short of that is dropped whatever is reserved, as `None` drops it. One that holds that
+        // much and not its copy besides keeps a `Max` reservation from taking it: `Max` lowers
+        // the reservation to the most the group still holds beside its other metadata, which
+        // is none at all where it holds no more, so the filesystem keeps every group `None`
+        // keeps. An `UpTo` target is the caller's, and the group is dropped instead.
         let rem = addressable % bpg;
         if group_count >= 2 && rem != 0 {
             let last = (group_count - 1) as u32;
+            let copy = !feature.is_sparse_super() || sparse_super_has_copy(last);
             let mut required = 0u64;
-            if !feature.is_sparse_super() || sparse_super_has_copy(last) {
-                required += 1 + gdt + reserved;
+            if copy {
+                required += 1 + gdt;
             }
             if feature.has_flex_bg() {
                 // Under flex_bg only a group that heads its own flex block group holds
@@ -1141,9 +1143,17 @@ pub(crate) fn plan_reserving(request: &PlanRequest, most: u64) -> Result<Layout,
                 // bitmap, and inode table inside that group, so every group carries them.
                 required += 2 + itb;
             }
+            let copy_of_reserved = if copy { reserved } else { 0 };
             if rem < required + 1 {
                 total_blocks -= rem;
                 continue;
+            }
+            if rem < required + copy_of_reserved + 1 {
+                if reservation != GrowReservation::Max {
+                    total_blocks -= rem;
+                    continue;
+                }
+                reserved = rem - 1 - required;
             }
         }
         break (
@@ -2495,9 +2505,11 @@ mod tests {
     #[test]
     fn a_maximum_reservation_plans_wherever_none_does() {
         // Headroom is what a filesystem has left to set aside, so asking for the most there is
-        // never refuses one that plans without. The room is short in two places: where the
-        // descriptor table has grown to most of a group, on a filesystem of two tebibytes at a
-        // 1 KiB block, and where one inode to a block makes a group's table most of it.
+        // never refuses one that plans without, and keeps every group that one keeps. The room
+        // is short in three places: where the descriptor table has grown to most of a group, on
+        // a filesystem of two tebibytes at a 1 KiB block; where one inode to a block makes a
+        // group's table most of it; and in a short last group that holds its own tables and
+        // little more.
         let ext2 = |block_size: u32, inode_size: u16| FeatureSet {
             block_size,
             inode_size,
@@ -2509,6 +2521,9 @@ mod tests {
             (2_000_000_000_000, ext2(1024, 256), InodeCount::Auto),
             (96 * MIB, ext2(4096, 4096), dense(4136)),
             (64 * MIB, ext2(1024, 1024), dense(1040)),
+            (8_798_208, ext2(1024, 256), InodeCount::Auto),
+            (45_694_976, ext2(2048, 2048), InodeCount::Auto),
+            (140_836_864, ext2(4096, 256), InodeCount::Auto),
         ];
         for mib in [1, 2, 5, 9, 33, 130, 257] {
             for feature in [FeatureSet::EXT2, FeatureSet::EXT3, FeatureSet::default()] {
@@ -2527,10 +2542,11 @@ mod tests {
                 continue;
             };
             let most = plan(GrowReservation::Max).unwrap_or_else(|e| panic!("{what}: {e}"));
-            assert!(most.total_blocks <= bare.total_blocks, "{what}");
+            assert_eq!(most.total_blocks, bare.total_blocks, "{what}");
             let share = (bare.total_blocks / GROW_MAX_SHARE).min(u64::from(feature.block_size) / 4);
             squeezed += usize::from(u64::from(most.reserved_gdt_blocks) < share);
-            // One block more is what does not plan, or is past the share.
+            // One block more is what does not plan, is past the share, or is more than the
+            // last group holds.
             let request = PlanRequest::new(bytes, feature).inodes(inodes);
             let next = u64::from(most.reserved_gdt_blocks) + 1;
             if let Ok(l) = plan_reserving(&request, next) {

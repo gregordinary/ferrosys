@@ -1288,11 +1288,10 @@ geometry (ext):
                                 proportional share below that, so a 16M image reserves 64
                                 blocks and still grows to 520G. At a 4096-byte block that
                                 costs 1.6% of a filesystem of one group (128M or less), 3.1%
-                                of one of two or three, 2.0% at 1G and 0.8% at 4G. A short
-                                last group with no room for a copy besides what it holds is
-                                left off: ext4 stays within 1/32 even so, and ext2 and ext3,
-                                whose groups each hold an inode table, can reach 5.9%, and
-                                14.4% with --inode-size equal to --block-size
+                                of one of two or three, 2.0% at 1G and 0.8% at 4G, and never
+                                more than 1/32. It keeps every group `none` keeps, and
+                                reserves only what a short last group has room for beside
+                                its own metadata
                        The format summary reports what was reserved and what is left free
   --journal auto|N     the journal's size in filesystem blocks (default: sized from the
                        filesystem). The journal is a real file and costs its size in free
