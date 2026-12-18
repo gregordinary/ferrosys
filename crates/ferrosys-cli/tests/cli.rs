@@ -8393,24 +8393,33 @@ fn an_ext_image_cut_short_is_one_verdict_under_every_verb() {
 #[test]
 fn an_image_cut_short_is_the_images_fault_under_every_verb_and_policy() {
     // One tree in each family, its image cut at lengths from inside the first structures to a
-    // byte short of whole. An image still recognized is a filesystem that is not all there:
-    // a verb reads what it needs, or says the filesystem is bad. None of them reports a
-    // failure of its own, which is what a disk returning an error is.
+    // byte short of whole. An image still recognized is a filesystem that is not all there, and
+    // every verb says so: `inspect` and every strict read refuse it, and a lenient read goes on
+    // past what is missing and says it did, or stops and gives the strict read's refusal. None
+    // of them reports a failure of its own, which is what a disk returning an error is.
     let dir = scratch();
     let archive = at(&dir, "tree.tar");
     let mut b = tar::Builder::new(Vec::new());
-    for name in ["a", "b"] {
+    let mut entry = |name: &str, kind: tar::EntryType, body: &[u8]| {
         let mut h = tar::Header::new_gnu();
-        h.set_entry_type(tar::EntryType::Regular);
-        h.set_size(2 << 20);
-        h.set_mode(0o644);
+        h.set_entry_type(kind);
+        h.set_size(body.len() as u64);
+        h.set_mode(if kind == tar::EntryType::Directory {
+            0o755
+        } else {
+            0o644
+        });
         h.set_uid(0);
         h.set_gid(0);
         h.set_mtime(1_700_000_000);
         h.set_cksum();
-        b.append_data(&mut h, name, &vec![b'x'; 2 << 20][..])
-            .expect("append");
+        b.append_data(&mut h, name, body).expect("append");
+    };
+    for name in ["a", "b"] {
+        entry(name, tar::EntryType::Regular, &vec![b'x'; 2 << 20]);
     }
+    entry("sub", tar::EntryType::Directory, b"");
+    entry("sub/f", tar::EntryType::Regular, b"hello");
     std::fs::write(&archive, b.into_inner().expect("archive")).expect("write");
 
     for (family, options) in every_family() {
@@ -8445,25 +8454,67 @@ fn an_image_cut_short_is_the_images_fault_under_every_verb_and_policy() {
             file.set_len(cut).expect("cut the image");
             let held = code(&run(&["detect", path])) == OK;
             recognized += u32::from(held);
-            for verb in [
-                &["inspect", path][..],
-                &["extract", path, "--list"],
-                &["extract", path, "--to-tar", "-"],
-                &["extract", path, "--strict", "--list"],
-                &["extract", path, "--strict", "--to-tar", "-"],
+            let said = |out: &Output| String::from_utf8_lossy(&out.stderr).into_owned();
+            let inspected = run(&["inspect", path]);
+            assert_eq!(
+                code(&inspected) == OPERATIONAL,
+                !held,
+                "{family} cut to {cut}, inspect: {}",
+                said(&inspected)
+            );
+            if held {
+                assert_eq!(code(&inspected), IMAGE_BAD, "{family} cut to {cut}");
+            }
+            for mode in [
+                &["--list"][..],
+                &["--to-tar", "-"],
+                &["--cat", "/sub/f"],
+                &["--stat", "/sub/f"],
             ] {
-                let out = run(verb);
-                let said = String::from_utf8_lossy(&out.stderr);
-                let status = code(&out);
-                assert_eq!(
-                    status == OPERATIONAL,
-                    !held,
-                    "{family} cut to {cut}, {verb:?} exits {status}: {said}"
-                );
-                if verb[0] == "inspect" && held {
-                    assert_eq!(status, IMAGE_BAD, "{family} cut to {cut}: {said}");
+                let verb = |strict: bool| {
+                    let mut args = vec!["extract", path];
+                    if strict {
+                        args.push("--strict");
+                    }
+                    args.extend_from_slice(mode);
+                    run(&args)
+                };
+                let (strict, lenient) = (verb(true), verb(false));
+                for out in [&strict, &lenient] {
+                    assert!(
+                        !said(out).contains("failed to fill"),
+                        "{family} {cut} {mode:?}: {}",
+                        said(out)
+                    );
                 }
-                assert!(!said.contains("failed to fill"), "{family} {cut}: {said}");
+                let (refused, read) = (code(&strict), code(&lenient));
+                if !held {
+                    assert_eq!(
+                        (refused, read),
+                        (OPERATIONAL, OPERATIONAL),
+                        "{family} {cut}"
+                    );
+                    continue;
+                }
+                assert_eq!(
+                    refused,
+                    IMAGE_BAD,
+                    "{family} cut to {cut}, --strict {mode:?}: {}",
+                    said(&strict)
+                );
+                match read {
+                    DEVIATED => {}
+                    // A lenient read that stops gives the strict read's refusal, word for word.
+                    IMAGE_BAD => assert_eq!(
+                        said(&lenient).lines().last(),
+                        said(&strict).lines().last(),
+                        "{family} cut to {cut}, {mode:?}"
+                    ),
+                    other => panic!(
+                        "{family} cut to {cut}, {mode:?} exits {other}: {}",
+                        said(&lenient)
+                    ),
+                }
             }
         }
         assert!(recognized >= 5, "{family}: {recognized} cuts recognized");
