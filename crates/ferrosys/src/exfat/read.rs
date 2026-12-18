@@ -1418,10 +1418,6 @@ impl ReadError {
             | ReadError::ReservedAttributes { index, .. }
             | ReadError::AllocationNotPossible { index }
             | ReadError::NoFatChainWithoutAllocation { index }
-            // The clusters are there and the entry does not claim them, so the volume reads
-            // back whole and the space is spent — a conformance fault rather than a structural
-            // one, which is the call FAT makes for the same shape.
-            | ReadError::AllocationWithoutLength { index, .. }
             | ReadError::MalformedTimestamp { index, .. }
             | ReadError::ReservedCharacter { index, .. }
             | ReadError::DirectoryValidLength { index, .. }
@@ -1430,10 +1426,17 @@ impl ReadError {
                 Category::Directory,
                 Location::at_entry(*index),
             ),
-            // Clusters allocated past what the stream reads: the space is spent and the volume
-            // reads back whole, the call FAT makes for the same shape.
+            // Clusters a stream holds and does not read: the entry and its allocation disagree,
+            // and the pinned `fsck.exfat` truncates the allocation (observed), as `fsck.fat`
+            // does a FAT file's. The volume reads back whole, which puts each a severity below
+            // a length with nothing behind it, and the call is FAT's for the same shapes.
+            ReadError::AllocationWithoutLength { index, .. } => (
+                Severity::Integrity,
+                Category::Directory,
+                Location::at_entry(*index),
+            ),
             ReadError::ChainPastLength { start, .. } => (
-                Severity::Conformance,
+                Severity::Integrity,
                 Category::AllocationTable,
                 Location::at_cluster(*start),
             ),
@@ -6662,7 +6665,7 @@ mod tests {
             matches!(err, ReadError::AllocationWithoutLength { .. }),
             "{err}"
         );
-        assert_eq!(err.anomaly().severity, Severity::Conformance);
+        assert_eq!(err.anomaly().severity, Severity::Integrity);
     }
 
     #[test]
@@ -7939,7 +7942,7 @@ mod tests {
             })
             .collect();
         assert_eq!(past.len(), 1, "{found:#?}");
-        assert_eq!(past[0].severity, Severity::Conformance);
+        assert_eq!(past[0].severity, Severity::Integrity);
         assert!(
             !found
                 .iter()

@@ -1423,6 +1423,69 @@ fn a_bitmap_that_calls_a_files_cluster_free_is_rejected() {
 }
 
 #[test]
+fn a_stream_holding_clusters_it_does_not_read_is_damage_to_the_checker_and_to_a_scan() {
+    // Two shapes of one disagreement between a stream's length and its allocation: a stream
+    // that records no length and a first cluster, and a chain through the table that runs on
+    // past the length. The volume reads back whole either way, and the checker truncates the
+    // allocation, so a scan names each at the severity `inspect` exits on.
+    if !available("mkfs.exfat") || !available("fsck.exfat") {
+        return;
+    }
+    use ferrosys::exfat::Reader;
+    use ferrosys::{OpenOptions, ReadPolicy, Severity};
+
+    for (shape, said) in [
+        ("no length", "size 0, but the first cluster"),
+        ("a chain past the length", "more clusters are allocated"),
+    ] {
+        let (image, boot, placed) = with_a_file(&VOLUMES[0]);
+        fsck_exfat_clean(image.path()).expect("the fixture is clean before the damage");
+        let path = image.path();
+        let mut set = read_at(path, placed.file_entry_at, 96);
+        if shape == "no length" {
+            set[32 + 8..32 + 16].fill(0);
+            set[32 + 24..32 + 32].fill(0);
+        } else {
+            // Chained through the table rather than declared consecutive, through the file's
+            // cluster and the one after it, which the bitmap is made to claim as well.
+            set[32 + 1] &= !0x02;
+            let next = placed.cluster + 1;
+            write_at(path, boot.fat_entry_at(placed.cluster), &next.to_le_bytes());
+            write_at(path, boot.fat_entry_at(next), &u32::MAX.to_le_bytes());
+            let mut byte = read_at(path, placed.bitmap_byte_at, 1);
+            let bit = u32::from(placed.bitmap_bit) + 1;
+            assert!(bit < 8, "the next cluster's bit is in the same byte");
+            byte[0] |= 1 << bit;
+            write_at(path, placed.bitmap_byte_at, &byte);
+        }
+        let sum = set_checksum(&set);
+        set[2..4].copy_from_slice(&sum.to_le_bytes());
+        write_at(path, placed.file_entry_at, &set);
+        let refused = fsck_exfat_clean(path).expect_err("the checker rejects the stream");
+        assert!(
+            refused.contains(said),
+            "{shape}: the checker said\n{refused}"
+        );
+
+        let bytes = std::fs::read(path).expect("read the image");
+        let lenient = OpenOptions::new().policy(ReadPolicy::Lenient);
+        let mut reader =
+            Reader::open_with(Cursor::new(bytes.as_slice()), &lenient).expect("a lenient open");
+        let file = reader
+            .lookup(FIXTURE_NAME.as_bytes())
+            .expect("look the file up");
+        assert!(reader.read_data(&file).is_ok(), "{shape}: the file reads");
+        let report = reader.scan();
+        assert_eq!(
+            report.worst_severity(),
+            Some(Severity::Integrity),
+            "{shape}: {}",
+            report.to_report().to_table()
+        );
+    }
+}
+
+#[test]
 fn the_checker_does_not_reach_the_bitmap_of_an_empty_volume() {
     if !available("mkfs.exfat") || !available("fsck.exfat") {
         return;
