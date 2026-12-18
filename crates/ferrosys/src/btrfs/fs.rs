@@ -1015,7 +1015,13 @@ impl<R: Read + Seek> Reader<R> {
                 cap,
             });
         }
-        let mut out = crate::io::file_buffer(size)?;
+        self.read_whole(node)
+    }
+
+    /// Every byte `node` holds, gathered into a buffer of the length its inode declares, which
+    /// the caller has bounded.
+    fn read_whole(&mut self, node: &Node) -> Result<Vec<u8>, ReadError> {
+        let mut out = crate::io::file_buffer(node.item.size)?;
         let mut at = 0usize;
         while at < out.len() {
             let placed = self.read_into(node, at as u64, &mut out[at..])?;
@@ -1069,7 +1075,9 @@ impl<R: Read + Seek> Reader<R> {
     /// A link's target is its contents, and btrfs stores it as an inline extent — so this is a
     /// whole-file read with the length the inode declares, and nothing here resolves what comes
     /// back. A target longer than any path is refused rather than read: a link's length has a
-    /// ceiling a file's does not, so a crafted one is never an allocation.
+    /// ceiling a file's does not, so a crafted one is never an allocation. That ceiling is the
+    /// bound, and [`Limits::max_file_bytes`](crate::Limits::max_file_bytes), which is a
+    /// caller's for the contents of files, does not reach a target.
     ///
     /// # Errors
     ///
@@ -1090,7 +1098,7 @@ impl<R: Read + Seek> Reader<R> {
                 cap: MAX_PATH as u64,
             });
         }
-        self.read_data(node)
+        self.read_whole(node)
     }
 
     /// Every name in the filesystem, gathered.
@@ -6640,6 +6648,20 @@ mod tests {
                 .len(),
             MAX_PATH
         );
+    }
+
+    #[test]
+    fn a_link_target_is_held_to_a_paths_length_and_not_to_the_cap_on_files() {
+        // The cap a caller sets is on the contents of files. A target is a name, bounded by
+        // the longest path, and a cap below it does not stop a listing that reads one.
+        let forge = Forge::populated();
+        let mut reader = Reader::open_with(
+            forge.source(),
+            &OpenOptions::new().limits(Limits::new().max_file_bytes(4)),
+        )
+        .expect("a forged filesystem");
+        let link = reader.lookup_no_follow(b"/link").expect("the link");
+        assert_eq!(reader.link_target(&link).expect("its target"), b"hello.txt");
     }
 
     #[test]
