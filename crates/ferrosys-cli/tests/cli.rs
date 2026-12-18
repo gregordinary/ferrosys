@@ -3167,6 +3167,41 @@ fn an_ext_listing_passes_over_what_an_extraction_does_and_names_it() {
     assert!(String::from_utf8_lossy(&stat.stdout).contains("unknown"));
 }
 
+#[test]
+fn an_inode_flagged_encrypted_without_the_feature_is_met_before_anything_is_written() {
+    // The flag has no meaning on a filesystem without `encrypt`, so the inode carrying it is
+    // at fault, which the walk meets as it reaches the inode: a strict extraction refuses it
+    // with nothing written, and a lenient one writes the file's bytes as they are and names it.
+    let dir = scratch();
+    let image = at(&dir, "fs.img");
+    let path = image.to_str().expect("a text path");
+    build_unchecked_files(&dir, path, &["a", "b"]);
+    let mut bytes = std::fs::read(&image).expect("read");
+    let flags = inode_offset(path, &bytes, "/b") + 0x20;
+    let word = u32::from_le_bytes(bytes[flags..flags + 4].try_into().expect("four bytes"));
+    bytes[flags..flags + 4].copy_from_slice(&(word | 0x800).to_le_bytes());
+    std::fs::write(&image, &bytes).expect("write");
+
+    assert_eq!(code(&run(&["inspect", path])), IMAGE_BAD);
+    let strict = run(&["extract", "--strict", path, "--to-tar", "-"]);
+    assert_eq!(code(&strict), IMAGE_BAD);
+    assert!(strict.stdout.is_empty(), "nothing is written");
+    let lenient = run(&["extract", path, "--to-tar", "-"]);
+    assert_eq!(code(&lenient), DEVIATED);
+    let mut bodies = std::collections::BTreeMap::new();
+    for member in tar::Archive::new(lenient.stdout.as_slice())
+        .entries()
+        .expect("entries")
+    {
+        let mut member = member.expect("a member");
+        let mut body = Vec::new();
+        std::io::Read::read_to_end(&mut member, &mut body).expect("its body");
+        bodies.insert(member.path_bytes().into_owned(), body);
+    }
+    assert_eq!(bodies[&b"./b"[..]], b"x");
+    assert!(String::from_utf8_lossy(&lenient.stderr).contains("/b"));
+}
+
 /// What an archive cannot hold is met before the destination is touched, atomic or not: a
 /// socket is refused with nothing written.
 #[test]

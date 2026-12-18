@@ -841,23 +841,6 @@ fn inline_parent_fault(inode: &Inode, whose: Whose) -> Option<ReadError> {
     })
 }
 
-/// Refuse to hand back what an encrypted inode holds: a file's data, a directory's names, or
-/// a link's target, whichever `inode` is. Every read of those passes through here first, so
-/// none of them can return ciphertext as though it were the content.
-fn refuse_ciphertext(inode: &Inode) -> Result<(), ReadError> {
-    if !inode.flags.contains(InodeFlags::ENCRYPT) {
-        return Ok(());
-    }
-    let node = if is_dir(inode) {
-        "directory"
-    } else if is_symlink(inode) {
-        "symbolic link"
-    } else {
-        "file"
-    };
-    Err(ReadError::Encrypted { node })
-}
-
 /// What a directory's entry names are: the names themselves, or ciphertext standing for
 /// them.
 ///
@@ -6608,6 +6591,30 @@ impl<R: Read + Seek> Reader<R> {
         Ok(())
     }
 
+    /// Refuse to hand back what an encrypted inode holds: a file's data, a directory's names,
+    /// or a link's target, whichever `inode` is. Every read of those passes through here first,
+    /// so none of them can return ciphertext as though it were the content.
+    ///
+    /// An inode holds ciphertext where it carries the encrypt flag on a filesystem whose
+    /// `encrypt` feature gives the flag its meaning. Without the feature the flag means nothing
+    /// and the bytes are what they are: a walk and a lookup keep the flag as the deviation it
+    /// is ([`hold_entry`](Self::hold_entry)) and read on.
+    fn refuse_ciphertext(&self, inode: &Inode) -> Result<(), ReadError> {
+        if !inode.flags.contains(InodeFlags::ENCRYPT)
+            || self.feature.incompat.bits() & INCOMPAT_ENCRYPT == 0
+        {
+            return Ok(());
+        }
+        let node = if is_dir(inode) {
+            "directory"
+        } else if is_symlink(inode) {
+            "symbolic link"
+        } else {
+            "file"
+        };
+        Err(ReadError::Encrypted { node })
+    }
+
     /// Hold inode `number`, which is `inode`, to what the entry leading to it says of it, where
     /// the entry records `recorded`: that it is some kind of file, and the kind the entry
     /// records. A walk and a lookup each ask it of every entry they follow, so the two give one
@@ -6620,6 +6627,17 @@ impl<R: Read + Seek> Reader<R> {
         inode: &Inode,
         path: Option<&[u8]>,
     ) -> Result<(), ReadError> {
+        // An encrypt flag the filesystem's features give no meaning is a fault in the inode,
+        // met where the inode is reached rather than where its content is first read.
+        if inode.flags.contains(InodeFlags::ENCRYPT)
+            && self.feature.incompat.bits() & INCOMPAT_ENCRYPT == 0
+        {
+            let fault = ReadError::FlagWithoutFeature {
+                inode: number,
+                flag: "encrypt",
+            };
+            self.pass_named(fault, number, path)?;
+        }
         let fault = if !names_a_file_type(inode.mode) {
             ReadError::BadInodeType {
                 inode: number,
@@ -7445,7 +7463,7 @@ impl<R: Read + Seek> Reader<R> {
     /// [`ReadError::Io`] if `out` cannot be written; other [`ReadError`] variants if the
     /// mapping or a data block cannot be read.
     pub fn read_data_to(&mut self, inode: &Inode, mut out: impl Write) -> Result<u64, ReadError> {
-        refuse_ciphertext(inode)?;
+        self.refuse_ciphertext(inode)?;
         // The cap a whole-file read applies, applied first whatever holds the content.
         let want = self.whole_file_len(inode)?;
         self.hold_file_size(inode)?;
@@ -7530,7 +7548,7 @@ impl<R: Read + Seek> Reader<R> {
         offset: u64,
         buf: &mut [u8],
     ) -> Result<usize, ReadError> {
-        refuse_ciphertext(inode)?;
+        self.refuse_ciphertext(inode)?;
         if is_inline(inode) {
             let content = self.inline_stored(inode)?;
             if offset >= inode.size {
@@ -7791,7 +7809,7 @@ impl<R: Read + Seek> Reader<R> {
     /// does not end where the inode's size says; [`ReadError`] variants if a slow symlink's
     /// block cannot be read.
     pub fn read_symlink(&mut self, inode: &Inode) -> Result<Vec<u8>, ReadError> {
-        refuse_ciphertext(inode)?;
+        self.refuse_ciphertext(inode)?;
         let (target, fault) = self.stored_target(inode)?;
         match fault {
             Some(fault) if target.is_empty() => return Err(fault),
@@ -8181,7 +8199,7 @@ impl<R: Read + Seek> Reader<R> {
         if !is_dir(inode) {
             return Err(ReadError::InodeNotADirectory);
         }
-        refuse_ciphertext(inode)?;
+        self.refuse_ciphertext(inode)?;
         Ok(self.directory_map(inode))
     }
 
@@ -8582,7 +8600,7 @@ impl<R: Read + Seek> Reader<R> {
     ) -> Result<Indexed, ReadError> {
         use crate::hash::{dir_hash, unmoved_major};
 
-        refuse_ciphertext(dir)?;
+        self.refuse_ciphertext(dir)?;
         // A case-folded directory's index is hashed over its names folded, which this reader
         // does not compute; its blocks hold every name, as stored, and are read instead.
         if dir.flags.contains(InodeFlags::CASEFOLD) {
@@ -9503,6 +9521,12 @@ impl<R: Read + Seek> FsTree for Reader<R> {
         let outcome = self.walk_with::<WalkFail<E>>(|reader, entry| {
             if !reader.shows(entry.number, &entry.inode, Some(&entry.path))? {
                 return Ok(());
+            }
+            // A file's content is written after its entry, so a file whose content is
+            // ciphertext is refused where the walk reaches it, before anything of it is
+            // written, as a directory whose names are is.
+            if is_regular(&entry.inode) {
+                reader.refuse_ciphertext(&entry.inode)?;
             }
             let node = tree_entry(reader, entry).map_err(WalkFail::Tree)?;
             visit(reader, node).map_err(WalkFail::Visitor)
@@ -14428,6 +14452,66 @@ mod tests {
             crate::ondisk::put_u32(&mut bytes, 1024 + 0x64, ro_compat);
             let walked = Reader::open(std::io::Cursor::new(&bytes)).unwrap().walk();
             assert_eq!(walked.is_ok(), held, "the orphan file naming {named}");
+        }
+    }
+
+    #[test]
+    fn an_encrypted_file_is_known_where_the_walk_reaches_it() {
+        // A file flagged encrypted. On a filesystem without `encrypt` the flag means nothing:
+        // a strict walk refuses the inode carrying it, and a lenient one keeps it and reads the
+        // bytes as they are. On one with the feature the content is ciphertext, and the walk a
+        // tree is written out by refuses the file where it reaches it, before its content is
+        // asked for.
+        let time = Timestamp::from_secs(1_700_000_000);
+        let src = TreeBuilder::new()
+            .file(
+                b"/a".to_vec(),
+                b"plain".to_vec(),
+                Metadata::new(0o644, time),
+            )
+            .file(b"/b".to_vec(), b"x".to_vec(), Metadata::new(0o644, time));
+        let mut image = format(src, 16 * MIB, opts_no_csum()).unwrap().into_bytes();
+        let number = leniently(&image).lookup(b"/a").unwrap().0;
+        let at = inode_offset(&image, number) + 0x20;
+        let flags = get_u32(&image, at) | InodeFlags::ENCRYPT.bits();
+        crate::ondisk::put_u32(&mut image, at, flags);
+
+        let mut r = Reader::open(std::io::Cursor::new(&image)).unwrap();
+        assert!(matches!(
+            r.walk(),
+            Err(ReadError::FlagWithoutFeature {
+                flag: "encrypt",
+                ..
+            })
+        ));
+        assert!(matches!(
+            r.lookup(b"/a"),
+            Err(ReadError::FlagWithoutFeature {
+                flag: "encrypt",
+                ..
+            })
+        ));
+        let mut r = leniently(&image);
+        let (_, a) = r.lookup(b"/a").unwrap();
+        assert_eq!(r.read_data(&a).unwrap(), b"plain");
+        assert!(!r.passed_deviations().is_empty());
+
+        let mut bytes = image.clone();
+        let incompat = get_u32(&bytes, 1024 + 0x60) | INCOMPAT_ENCRYPT;
+        crate::ondisk::put_u32(&mut bytes, 1024 + 0x60, incompat);
+        for policy in [ReadPolicy::Strict, ReadPolicy::Lenient] {
+            let options = OpenOptions::new().policy(policy);
+            let mut r = Reader::open_with(std::io::Cursor::new(&bytes), &options).unwrap();
+            let mut met = Vec::new();
+            let walked = r.walk_tree::<TreeError, _>(|_, entry| {
+                met.push(entry.path);
+                Ok(())
+            });
+            assert!(
+                matches!(walked, Err(TreeError::Unsupported { .. })),
+                "{policy:?}: {walked:?}"
+            );
+            assert!(!met.contains(&b"/a".to_vec()), "{policy:?}");
         }
     }
 
