@@ -1391,13 +1391,33 @@ impl<R: Read + Seek> Reader<R> {
     /// The target is the value of the link's `com.apple.fs.symlink` attribute, without the
     /// terminating NUL the value carries.
     ///
+    /// A path holds no NUL, so a value without its terminator, or holding a NUL before it, is
+    /// no one target: a host refuses it, and an archive reader takes the part before the NUL.
+    /// A strict read refuses it. A lenient one keeps the deviation at the inode and answers the
+    /// bytes before the first NUL, which a link with none before it does not have.
+    ///
     /// # Errors
     ///
     /// [`ReadError::NotASymlink`] where the node is not a symbolic link, and
-    /// [`ReadError::BadRecord`] where it has no target, one without its terminator, one holding
-    /// a NUL before it, or one longer than a path may be, which is refused by its recorded size
-    /// before it is read.
+    /// [`ReadError::BadRecord`] where it has no target, or one longer than a path may be, which
+    /// is refused by its recorded size before it is read, and where a lenient read has no bytes
+    /// before a NUL to answer; under a strict policy, where it has no terminator or holds a NUL
+    /// before it.
     pub fn link_target(&mut self, node: &Node) -> Result<Vec<u8>, ReadError> {
+        let (target, fault) = self.stored_target(node)?;
+        if let Some(fault) = fault {
+            if target.is_empty() {
+                return Err(fault);
+            }
+            self.container
+                .pass(classify(&fault).1, Some(node.inode), fault)?;
+        }
+        Ok(target)
+    }
+
+    /// The target of symbolic link `node`, up to the first NUL in what it stores, and what is
+    /// wrong with it where something is: no terminator, or a NUL before it.
+    fn stored_target(&mut self, node: &Node) -> Result<(Vec<u8>, Option<ReadError>), ReadError> {
         if !node.is_symlink() {
             return Err(ReadError::NotASymlink { inode: node.inode });
         }
@@ -1417,17 +1437,14 @@ impl<R: Read + Seek> Reader<R> {
         }
         // Held to a path's length, a target is held to no cap on a file's.
         let mut target = self.xattr_bytes(node.inode, SYMLINK_XATTR, flags, &data, None)?;
-        if target.pop() != Some(0) {
-            return Err(bad("a symbolic link target without its terminator"));
-        }
-        // A path holds no NUL, so a target holding one before its terminator is no one path: a
-        // host refuses it and an archive reader takes the part before it.
-        if target.contains(&0) {
-            return Err(bad(
-                "a symbolic link target holding a NUL before its terminator",
-            ));
-        }
-        Ok(target)
+        let first = target.iter().position(|b| *b == 0);
+        let fault = match first {
+            Some(at) if at + 1 == target.len() => None,
+            Some(_) => Some("a symbolic link target holding a NUL before its terminator"),
+            None => Some("a symbolic link target without its terminator"),
+        };
+        target.truncate(first.unwrap_or(target.len()));
+        Ok((target, fault.map(bad)))
     }
 
     /// Fill `buf` with the content of file `node` from byte `offset`, and say how many bytes
@@ -2847,8 +2864,11 @@ impl<R: Read + Seek> Reader<R> {
                 self.attribute_runs(stream, 0, ds.size)?;
             }
         }
-        if node.is_symlink() {
-            self.link_target(node)?;
+        // A scan reports what a strict read of the target refuses, under any policy.
+        if node.is_symlink()
+            && let (_, Some(fault)) = self.stored_target(node)?
+        {
+            return Err(fault);
         }
         if let Some(compression) = &node.compression {
             let compression = compression.clone()?;
@@ -4574,15 +4594,38 @@ mod tests {
             .iter_mut()
             .find(|(k, _)| *k == key)
             .expect("the link's target") = target;
-        // A path holds no NUL, so this is no one target, under any policy.
-        for mut reader in [open(&forge), lenient(forge.image())] {
+        // A path holds no NUL, so this is no one target: a strict read refuses it, and a
+        // lenient one answers the bytes before the first NUL and keeps the deviation.
+        let mut reader = open(&forge);
+        let link = reader.lookup_no_follow(b"/link").expect("found");
+        let err = reader.link_target(&link).expect_err("refused");
+        assert!(
+            matches!(&err, ReadError::BadRecord { id: 19, fault, .. } if fault.contains("NUL")),
+            "{err}"
+        );
+        assert!(reader.lookup(b"/link").is_err());
+        let mut reader = lenient(forge.image());
+        let link = reader.lookup_no_follow(b"/link").expect("found");
+        assert_eq!(reader.link_target(&link).expect("read on past"), b"ta");
+        let [passed] = reader.passed_deviations().findings() else {
+            panic!("{:?}", reader.passed_deviations());
+        };
+        assert!(passed.detail.contains("NUL"), "{passed}");
+        // One with nothing before its first NUL has no target to answer under either policy.
+        let mut empty = Forge::populated();
+        let target = forge::xattr(19, b"com.apple.fs.symlink", 0x6, b"\0get\0");
+        let key = target.0.clone();
+        *empty
+            .records
+            .iter_mut()
+            .find(|(k, _)| *k == key)
+            .expect("the link's target") = target;
+        for mut reader in [open(&empty), lenient(empty.image())] {
             let link = reader.lookup_no_follow(b"/link").expect("found");
-            let err = reader.link_target(&link).expect_err("refused");
-            assert!(
-                matches!(&err, ReadError::BadRecord { id: 19, fault, .. } if fault.contains("NUL")),
-                "{err}"
-            );
-            assert!(reader.lookup(b"/link").is_err());
+            assert!(matches!(
+                reader.link_target(&link),
+                Err(ReadError::BadRecord { id: 19, .. })
+            ));
         }
         assert_eq!(
             scanned(&forge),
