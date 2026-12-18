@@ -750,3 +750,72 @@ fn a_compressed_file_passes_through_as_stored_and_reads_as_its_content() {
         );
     }
 }
+
+/// The image's first volume or filesystem, read leniently as a source.
+fn lenient_source_of(image: Vec<u8>) -> ImageSource {
+    let options = ferrosys::OpenOptions::new().policy(ferrosys::ReadPolicy::Lenient);
+    let reader = ferrosys::open_with(Cursor::new(image), &options).expect("the image opens");
+    let synthesis = Synthesis::default();
+    match reader {
+        FsReader::Btrfs(r) => ImageSource::read(r, &synthesis),
+        FsReader::Fat(r) => ImageSource::read(r, &synthesis),
+        _ => unreachable!("a family this test damages"),
+    }
+    .expect("the tree reads as a source")
+}
+
+#[test]
+fn a_source_read_past_a_deviation_names_the_entry_and_is_not_faithful() {
+    // A short name in the root carries a byte above ASCII, and the volume names no code page
+    // to read it in: the walk lists the root by going on past it.
+    let meta = Metadata::new(0o644, TIME);
+    let entries = vec![SourceEntry::new(
+        "/ROOTA.TXT",
+        EntryKind::File(b"one".to_vec().into()),
+        meta,
+    )];
+    let mut image = fat(entries, AcceptedLoss::ALL).expect("FAT formats it");
+    let at = image
+        .windows(11)
+        .position(|w| w == b"ROOTA   TXT")
+        .expect("the entry");
+    image[at + 4] = 0xc9;
+    let source = lenient_source_of(image);
+    assert_eq!(source.fidelity().read_past(), [b"/"]);
+    assert!(!source.fidelity().is_faithful());
+}
+
+#[test]
+fn content_a_reader_gives_only_past_a_deviation_is_no_file_a_format_writes() {
+    // A file's data fails the checksum recorded for it. A lenient btrfs reader hands the bytes
+    // out as they stand, and a format placing them would write them as the file's.
+    let marker = b"content a format places only whole";
+    let mut content = Vec::new();
+    while content.len() < 16 << 10 {
+        content.extend_from_slice(marker);
+    }
+    let meta = Metadata::new(0o644, TIME);
+    let entries = vec![SourceEntry::new(
+        "/data",
+        EntryKind::File(content.clone().into()),
+        meta,
+    )];
+    let mut image = btrfs(entries).expect("btrfs formats it");
+    let at = image
+        .windows(marker.len())
+        .position(|w| w == marker)
+        .expect("the data");
+    image[at] ^= 0x20;
+
+    let source = lenient_source_of(image);
+    assert!(
+        source.fidelity().is_faithful(),
+        "the walk went past nothing"
+    );
+    let err = ext(source).expect_err("the file's content does not read whole");
+    assert!(
+        err.to_string()
+            .contains("by going on past a deviation from the format"),
+        "{err}"
+    );
+}

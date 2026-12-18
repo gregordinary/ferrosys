@@ -19,6 +19,12 @@
 //! [`ImageSource::fidelity`], under the entry's path, so a caller writing the tree elsewhere
 //! knows which values the image never held.
 //!
+//! A reader that goes on past deviations from its format hands the walk what it made of them,
+//! and the report names each entry the walk reached that way, and is not faithful where the
+//! reader went past any, at its open or on the walk. A file's content is read when a format
+//! places it, and a format writes nothing it cannot say it holds whole: content the reader
+//! gives only by going on past a deviation is a read error there.
+//!
 //! # The image must not change while the source is alive
 //!
 //! A file's bytes are read when it is placed, through the reader the source holds. A format
@@ -89,6 +95,18 @@ where
     T: FsTree + Send,
     T::Node: Send,
 {
+    // With no family compiled in, `family()` cannot return, for the reason
+    // [`FsTree::check_file_size`] gives, and that build has no tree to read.
+    #[cfg_attr(
+        not(any(
+            feature = "ext",
+            feature = "fat",
+            feature = "exfat",
+            feature = "btrfs",
+            feature = "apfs"
+        )),
+        allow(unreachable_code)
+    )]
     fn read_node(
         &mut self,
         index: usize,
@@ -96,10 +114,21 @@ where
         offset: u64,
         buf: &mut [u8],
     ) -> Result<usize, TreeError> {
-        match part {
+        let before = self.tree.passed_deviations().met();
+        let filled = match part {
             Part::Content => self.tree.read_bytes(&self.nodes[index], offset, buf),
             Part::Fork => self.tree.read_fork(&self.nodes[index], offset, buf),
+        }?;
+        // What a lenient reader gives by going on past a deviation is not the file's content
+        // as the image holds it, and a format writing it would call it that.
+        if self.tree.passed_deviations().met() != before {
+            return Err(TreeError::Malformed {
+                family: self.tree.family(),
+                detail: "the content reads only by going on past a deviation from the format"
+                    .to_string(),
+            });
         }
+        Ok(filled)
     }
 }
 
@@ -123,8 +152,9 @@ impl ImageFile {
     /// [`std::io::ErrorKind::InvalidInput`] if `at` plus the buffer's length runs past the
     /// file's end; [`std::io::ErrorKind::UnexpectedEof`] if the image yields fewer bytes than
     /// the file's length says it holds; and otherwise the reader's own failure, as
-    /// [`std::io::ErrorKind::InvalidData`] for a malformed image or the kind of the underlying
-    /// i/o error.
+    /// [`std::io::ErrorKind::InvalidData`] for a malformed image, a reader that gives the bytes
+    /// only by going on past a deviation from its format among them, or the kind of the
+    /// underlying i/o error.
     pub fn read_at(&self, at: u64, buf: &mut [u8]) -> std::io::Result<()> {
         let end = at.checked_add(buf.len() as u64);
         if end.is_none_or(|end| end > self.len) {
@@ -212,7 +242,9 @@ impl ImageSource {
     ///
     /// A property the family's format does not record is filled from `synthesis`, as the
     /// reader's [`stat`](FsTree::stat) fills it, and recorded in
-    /// [`fidelity`](Self::fidelity). A regular file's content is an [`ImageFile`] reading from
+    /// [`fidelity`](Self::fidelity). So is each entry a lenient `tree` reached by going on past
+    /// a deviation, as [`FidelityReport::read_past`] names it, and the report is not faithful
+    /// where `tree` went past any. A regular file's content is an [`ImageFile`] reading from
     /// `tree`, which the source keeps, and so is the resource fork of one stored compressed.
     ///
     /// # Errors
@@ -325,7 +357,8 @@ impl ImageSource {
     }
 
     /// What the reader filled from the caller's [`Synthesis`] rather than read from the image,
-    /// by entry: empty for a family whose format records every property.
+    /// and what it reached by going on past a deviation from its format, by entry: empty for a
+    /// family whose format records every property, read through a reader that went past none.
     #[must_use]
     pub const fn fidelity(&self) -> &FidelityReport {
         &self.fidelity
