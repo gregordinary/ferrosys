@@ -5506,24 +5506,34 @@ mod tests {
     #[test]
     fn a_container_longer_than_its_region_is_found_short_and_one_inside_it_is_not() {
         // The forged container a mebibyte into a disk, and a neighbour's bytes after it. Its
-        // structures sit in its first blocks, so a region of half of it opens, and the one
-        // thing that says the region is short is the scan's account of the container's length.
+        // structures sit in its first blocks, so every read of a region of half of it but one
+        // reaching past the region's end would get through: what says the region is short is
+        // the container's length, which a strict open refuses it for, and a lenient open keeps
+        // as the deviation the scan reports.
         const BASE: u64 = 1 << 20;
         let image = Forge::populated().image();
         let len = image.len() as u64;
         let mut disk = vec![0u8; BASE as usize];
         disk.extend_from_slice(&image);
         disk.extend(vec![0xee; 1 << 20]);
-        let scan = |len: Option<u64>| {
+        let open = |len: Option<u64>, policy| {
             let mut options = OpenOptions::new();
-            options.common = crate::OpenOptions::new()
-                .base(BASE)
-                .policy(ReadPolicy::Lenient);
+            options.common = crate::OpenOptions::new().base(BASE).policy(policy);
             options.common.len = len;
             Reader::open_with(Cursor::new(disk.as_slice()), &options)
-                .expect("open")
-                .scan()
         };
+        let scan = |len: Option<u64>| open(len, ReadPolicy::Lenient).expect("open").scan();
+        assert_eq!(
+            open(Some(len / 2), ReadPolicy::Strict).err(),
+            Some(ReadError::SourceEnds {
+                block: len / 2 / BLOCK as u64
+            })
+        );
+        let reader = open(Some(len / 2), ReadPolicy::Lenient).expect("open");
+        let [kept] = reader.passed_deviations().findings() else {
+            panic!("{:?}", reader.passed_deviations());
+        };
+        assert!(kept.detail.contains("and the source holds"), "{kept}");
         let report = scan(Some(len / 2));
         let short: Vec<&crate::apfs::Anomaly> = report
             .anomalies()
@@ -5537,7 +5547,16 @@ mod tests {
             "{}",
             short[0].detail
         );
+        assert_eq!(
+            *kept,
+            crate::finding::Deviation::to_finding(short[0], BLOCK as u32),
+            "the open keeps what the scan reports"
+        );
         for len in [Some(len), None] {
+            for policy in [ReadPolicy::Strict, ReadPolicy::Lenient] {
+                let reader = open(len, policy).expect("a whole container opens");
+                assert!(reader.passed_deviations().is_empty());
+            }
             let report = scan(len);
             assert!(
                 !report
@@ -5553,26 +5572,28 @@ mod tests {
     #[test]
     fn a_source_that_ends_inside_the_container_is_the_images_fault_wherever_it_ends() {
         // The second volume's blocks are the container's last, so a source ending before them
-        // holds every block of the first. That volume reads, and the other is set aside as one
-        // whose superblock cannot be read, under either policy.
+        // holds every block of the first. A strict open refuses the source as short of the
+        // container. A lenient one keeps that, reads the first volume, and sets the other aside
+        // as one whose superblock cannot be read.
         let mut forge = Forge::populated();
         forge.second = Some(forge::second_volume(b"Other", 1));
         forge.container.max_volumes = 1;
         let image = forge.image();
         let cut = forge::SECOND_VOLUME_AT;
         let ends = ReadError::SourceEnds { block: cut };
-        for policy in [ReadPolicy::Strict, ReadPolicy::Lenient] {
-            let mut reader = capped(&image[..cut as usize * BLOCK], policy).expect("opens");
-            read_whole(&mut reader).expect("the first volume reads");
-            assert_eq!(reader.container().unreadable_volumes()[0].error, ends);
-            assert!(
-                reader
-                    .scan()
-                    .anomalies()
-                    .iter()
-                    .any(|a| a.severity == Severity::Structural && a.block == Some(cut))
-            );
-        }
+        let short = &image[..cut as usize * BLOCK];
+        assert_eq!(capped(short, ReadPolicy::Strict).err(), Some(ends.clone()));
+        let mut reader = capped(short, ReadPolicy::Lenient).expect("opens");
+        read_whole(&mut reader).expect("the first volume reads");
+        assert_eq!(reader.container().unreadable_volumes()[0].error, ends);
+        assert_eq!(reader.passed_deviations().findings().len(), 1);
+        assert!(
+            reader
+                .scan()
+                .anomalies()
+                .iter()
+                .any(|a| a.severity == Severity::Structural && a.block == Some(cut))
+        );
         // Ending anywhere before that, what an open or a read needs is missing, and each says
         // so as the image's fault; a source that fails is the source's.
         for blocks in 1..cut {
@@ -7851,12 +7872,18 @@ mod tests {
 
     #[test]
     fn a_container_longer_than_its_source_or_of_no_format_version_is_a_finding() {
-        // Half the image: every block the forge uses is in the first half, so the container
-        // reads, and it says it is twice what the source holds.
+        // Half the image: every block the forge uses is in the first half, so a lenient open
+        // reads the container, and it says it is twice what the source holds. A strict open
+        // refuses it for that.
         let mut image = Forge::populated().image();
         image.truncate(image.len() / 2);
-        let found: Vec<_> = Reader::open(Cursor::new(image))
-            .expect("opens")
+        assert_eq!(
+            Reader::open(Cursor::new(image.clone())).err(),
+            Some(ReadError::SourceEnds {
+                block: (image.len() / BLOCK) as u64
+            })
+        );
+        let found: Vec<_> = lenient(image)
             .scan()
             .anomalies()
             .iter()

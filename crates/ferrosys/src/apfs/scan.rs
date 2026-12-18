@@ -429,26 +429,14 @@ impl<R: Read + Seek> Container<R> {
     /// keeps about itself, and a writer taking it from the image would reuse a transaction or an
     /// identifier, or offer a slot the container does not have.
     pub(super) fn hold_account(&mut self, scan: &mut Scan, largest: Option<u64>) {
-        // A container longer than its source: the blocks past the source's end are blocks it
-        // counts on and does not have, as btrfs reports a device shorter than it describes.
-        let sb = self.superblock().clone();
-        let at = Some(self.checkpoint_address());
-        let bytes = u128::from(sb.block_count) * u128::from(sb.block_size);
-        match self.source_bytes() {
-            Ok(have) if u128::from(have) < bytes => scan.at(
-                Category::Checkpoint,
-                Severity::Structural,
-                at,
-                None,
-                format!(
-                    "the container records {} blocks, {bytes} bytes, and the source holds {have} \
-                     from where the container begins",
-                    sb.block_count
-                ),
-            ),
-            Ok(_) => {}
+        // A container longer than its source, which a lenient open keeps as well.
+        match self.short_source() {
+            Ok(Some((_, short))) => scan.found.push(short),
+            Ok(None) => {}
             Err(e) => scan.failed(None, "the source's length", &e),
         }
+        let sb = self.superblock().clone();
+        let at = Some(self.checkpoint_address());
         if sb.incompatible_features & container_incompat::VERSION2 == 0 {
             scan.at(
                 Category::Checkpoint,

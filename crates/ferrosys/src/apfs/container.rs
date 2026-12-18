@@ -546,8 +546,10 @@ impl<R: Read + Seek> Container<R> {
     /// area described by a tree; [`ReadError::NoCheckpoint`] where no superblock in the
     /// descriptor area verifies with a whole checkpoint, or every one that does is passed over,
     /// as of another container or geometry or as a checkpoint macOS does not load; under [`ReadPolicy::Strict`], [`ReadError::BadChecksum`] where
-    /// block zero does not verify and [`ReadError::BlockZeroDisagrees`] where it and the live
-    /// superblock cannot both be right; and whatever reading the object map fails on, which under
+    /// block zero does not verify, [`ReadError::BlockZeroDisagrees`] where it and the live
+    /// superblock cannot both be right, and [`ReadError::SourceEnds`] where the source holds
+    /// fewer blocks than the container records, which a lenient open keeps among the deviations
+    /// it reads past; and whatever reading the object map fails on, which under
     /// a strict policy is a read of every node of it. A volume superblock that cannot be read is
     /// no error here, short of the source failing: it is one of
     /// [`unreadable_volumes`](Self::unreadable_volumes).
@@ -564,6 +566,15 @@ impl<R: Read + Seek> Container<R> {
         let mut container = Self::unread(src, base, first, options);
         let live = container.find_checkpoint()?;
         container.check_live()?;
+        // A source shorter than the container is what every read of it past the source's end
+        // meets: a strict open refuses it here, whatever the rest of the container holds, and
+        // a lenient one keeps it, as the scan reports it.
+        if let Some((block, short)) = container.short_source()? {
+            if container.policy.is_fatal(short.severity) {
+                return Err(ReadError::SourceEnds { block });
+            }
+            container.keep(&short);
+        }
         if verify(&block_zero) {
             container.block_zero = compare_block_zero(&block_zero, &live);
             if let BlockZero::Newer { xid } = container.block_zero
@@ -680,6 +691,31 @@ impl<R: Read + Seek> Container<R> {
     pub(crate) fn source_bytes(&mut self) -> Result<u64, ReadError> {
         let end = self.src.seek(std::io::SeekFrom::End(0))?;
         Ok(end.saturating_sub(self.base))
+    }
+
+    /// The live superblock recording more blocks than the source holds from where the
+    /// container begins, as the deviation it is, with the first block the source does not hold
+    /// whole; [`None`] where the source holds every block. The blocks past the source's end are
+    /// blocks the container counts on and does not have, as btrfs reports a device shorter than
+    /// it describes.
+    pub(crate) fn short_source(&mut self) -> Result<Option<(u64, Anomaly)>, ReadError> {
+        let (count, size) = (self.superblock.block_count, self.superblock.block_size);
+        let bytes = u128::from(count) * u128::from(size);
+        let have = self.source_bytes()?;
+        if u128::from(have) >= bytes {
+            return Ok(None);
+        }
+        let short = Anomaly {
+            category: Category::Checkpoint,
+            severity: Severity::Structural,
+            block: Some(self.checkpoint_address),
+            inode: None,
+            detail: format!(
+                "the container records {count} blocks, {bytes} bytes, and the source holds \
+                 {have} from where the container begins"
+            ),
+        };
+        Ok(Some((have / u64::from(size), short)))
     }
 
     /// Read from here on under `policy`.
@@ -1676,8 +1712,9 @@ pub enum ReadError {
         message: String,
     },
     /// The source ends before the container does: the blocks a read wanted, the first of them
-    /// `block`, are not all in it. The container counts on blocks the source does not hold, so
-    /// the image is short rather than the source failing.
+    /// `block`, are not all in it, or, where a strict open refuses a source shorter than the
+    /// container, `block` is the first block it does not hold whole. The container counts on
+    /// blocks the source does not hold, so the image is short rather than the source failing.
     #[error("the source ends before the blocks read from block {block} do")]
     #[non_exhaustive]
     SourceEnds {
