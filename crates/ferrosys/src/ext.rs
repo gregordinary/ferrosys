@@ -163,7 +163,7 @@ pub use crate::model::{FsModel, ModelConfig, ModelError, build_model};
 pub use crate::ondisk::ParseError;
 pub use crate::read::{
     Anomaly, Category, Entry, JournalReplay, Location, OpenOptions, ReadError, Reader, ScanReport,
-    WalkEntry, incompat_name, ro_compat_name,
+    WalkEntry, compat_name, incompat_name, ro_compat_name,
 };
 
 // The crate root's family-agnostic vocabulary, reached from here as well — see the note on

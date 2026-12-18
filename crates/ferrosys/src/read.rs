@@ -289,6 +289,45 @@ pub fn ro_compat_name(bit: u32) -> Option<&'static str> {
         })
 }
 
+/// The `compat` bits [`Compat`] does not model, paired with the names `dumpe2fs` prints for
+/// them (observed on the pinned 1.47.0, one bit set at a time).
+///
+/// A `compat` bit asks nothing of a reader or of a writer that does not know it, so naming one
+/// here is diagnosis, as [`UNMODELLED_INCOMPAT`] is. The reader follows `sparse_super2` where it
+/// places the backup groups, not through this table.
+const UNMODELLED_COMPAT: &[(&str, u32)] = &[
+    ("dir_prealloc", 0x0000_0001),
+    ("imagic_inodes", 0x0000_0002),
+    ("lazy_bg", 0x0000_0040),
+    ("snapshot_bitmap", 0x0000_0100),
+    ("sparse_super2", 0x0000_0200),
+    ("fast_commit", 0x0000_0400),
+    ("stable_inodes", 0x0000_0800),
+];
+
+/// The name `dumpe2fs` prints for the `compat` bit `bit`, whether or not [`Compat`] models
+/// it, or `None` when it prints none.
+///
+/// ```
+/// use ferrosys::ext::compat_name;
+///
+/// assert_eq!(compat_name(0x0004), Some("has_journal"));
+/// assert_eq!(compat_name(0x0200), Some("sparse_super2"));
+/// assert_eq!(compat_name(0x8000_0000), None);
+/// ```
+#[must_use]
+pub fn compat_name(bit: u32) -> Option<&'static str> {
+    if bit.count_ones() != 1 {
+        return None;
+    }
+    Compat::from_bits(bit).names().first().copied().or_else(|| {
+        UNMODELLED_COMPAT
+            .iter()
+            .find(|(_, b)| *b == bit)
+            .map(|(name, _)| *name)
+    })
+}
+
 /// Describe the unsupported `incompat` bits for an anomaly's detail: the on-disk name
 /// of each feature, in ascending bit order, and any bit ext4 itself does not define
 /// gathered into one hexadecimal word. All of them are what the reader cannot vouch for

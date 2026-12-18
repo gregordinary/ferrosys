@@ -12,8 +12,8 @@ use ferrosys::ext::ondisk::{
     SuperBlock, unpadded,
 };
 use ferrosys::ext::{
-    FeatureSet, HashSignedness, HashVersion, Incompat, JournalReplay, Reader, incompat_name,
-    ro_compat_name,
+    FeatureSet, HashSignedness, HashVersion, Incompat, JournalReplay, Reader, compat_name,
+    incompat_name, ro_compat_name,
 };
 
 use crate::args::InspectArgs;
@@ -134,47 +134,48 @@ fn state_text(state: u16) -> String {
     }
 }
 
-/// The `incompat` word's names, the bits [`Incompat`] does not model among them, and the
-/// bits ext4 does not define at all.
+/// The names of each feature word, and the bits of it ext does not define at all.
 ///
-/// A bit ext4 defines is named whether or not this crate writes it — `needs_recovery`, which
-/// a filesystem not unmounted cleanly carries, most of all — so that what is reported as
-/// unknown is only what nothing defines.
-fn incompat_names(feature: FeatureSet) -> (Vec<&'static str>, u32) {
-    let mut names = feature.incompat.names();
-    let mut unknown = 0u32;
-    let unmodelled = feature.incompat.unknown_bits();
-    for i in 0..u32::BITS {
-        let bit = 1u32 << i;
-        if unmodelled & bit == 0 {
-            continue;
-        }
-        match incompat_name(bit) {
-            Some(name) => names.push(name),
-            None => unknown |= bit,
-        }
-    }
-    (names, unknown)
-}
-
-/// The `ro_compat` word's names, the bits [`RoCompat`](ferrosys::ext::RoCompat) does not model
-/// among them, and the bits `dumpe2fs` names none for — [`incompat_names`]'s counterpart, so a
-/// bit a driver sets as a state, `orphan_present` most of all, is named rather than unknown.
-fn ro_compat_names(feature: FeatureSet) -> (Vec<&'static str>, u32) {
-    let mut names = feature.ro_compat.names();
-    let mut unknown = 0u32;
-    let unmodelled = feature.ro_compat.unknown_bits();
-    for i in 0..u32::BITS {
-        let bit = 1u32 << i;
-        if unmodelled & bit == 0 {
-            continue;
-        }
-        match ro_compat_name(bit) {
-            Some(name) => names.push(name),
-            None => unknown |= bit,
-        }
-    }
-    (names, unknown)
+/// A bit ext defines is named whether or not this crate writes it — `needs_recovery`, which a
+/// filesystem not unmounted cleanly carries, `orphan_present`, which a driver sets as a state,
+/// and `sparse_super2`, which places the superblock's backups — so that what is reported as
+/// unknown is only what nothing defines. The three words come in the order `dumpe2fs` lists
+/// them.
+fn feature_words(feature: FeatureSet) -> [(&'static str, Vec<&'static str>, u32); 3] {
+    let word =
+        |mut names: Vec<&'static str>, unmodelled: u32, name: fn(u32) -> Option<&'static str>| {
+            let mut unknown = 0u32;
+            for bit in (0..u32::BITS).map(|i| 1u32 << i) {
+                if unmodelled & bit == 0 {
+                    continue;
+                }
+                match name(bit) {
+                    Some(name) => names.push(name),
+                    None => unknown |= bit,
+                }
+            }
+            (names, unknown)
+        };
+    let (compat, unknown_compat) = word(
+        feature.compat.names(),
+        feature.compat.unknown_bits(),
+        compat_name,
+    );
+    let (incompat, unknown_incompat) = word(
+        feature.incompat.names(),
+        feature.incompat.unknown_bits(),
+        incompat_name,
+    );
+    let (ro_compat, unknown_ro_compat) = word(
+        feature.ro_compat.names(),
+        feature.ro_compat.unknown_bits(),
+        ro_compat_name,
+    );
+    [
+        ("compat", compat, unknown_compat),
+        ("incompat", incompat, unknown_incompat),
+        ("ro_compat", ro_compat, unknown_ro_compat),
+    ]
 }
 
 /// The inode-table blocks one group takes: its inodes, rounded up to whole blocks.
@@ -265,24 +266,19 @@ fn table(
     );
     line("Filesystem UUID:", render::uuid(&sb.uuid));
     line("Filesystem magic number:", format!("0x{:X}", sb.magic));
-    let (incompat, unknown_incompat) = incompat_names(feature);
-    let (ro_compat, unknown_ro_compat) = ro_compat_names(feature);
-    let mut names = feature.compat.names();
-    names.extend(incompat);
-    names.extend(ro_compat);
+    let words = feature_words(feature);
+    let names: Vec<&str> = words
+        .iter()
+        .flat_map(|(_, names, _)| names.clone())
+        .collect();
     line("Filesystem features:", names.join(" "));
     // A feature this tool does not know is never passed over in silence: an image
     // carrying one is not an image it understands, whatever the rest of the line says.
-    let unknown = [
-        ("compat", feature.compat.unknown_bits()),
-        ("incompat", unknown_incompat),
-        ("ro_compat", unknown_ro_compat),
-    ];
-    if unknown.iter().any(|(_, bits)| *bits != 0) {
-        let named: Vec<String> = unknown
+    if words.iter().any(|(_, _, bits)| *bits != 0) {
+        let named: Vec<String> = words
             .iter()
-            .filter(|(_, bits)| *bits != 0)
-            .map(|(word, bits)| format!("{word} {bits:#010x}"))
+            .filter(|(_, _, bits)| *bits != 0)
+            .map(|(word, _, bits)| format!("{word} {bits:#010x}"))
             .collect();
         line("Unknown feature bits:", named.join(", "));
     }
@@ -480,19 +476,18 @@ fn json(
     s.i64("last_checked", i64::from(sb.lastcheck));
     s.end();
 
-    let (incompat, unknown_incompat) = incompat_names(feature);
-    let (ro_compat, unknown_ro_compat) = ro_compat_names(feature);
+    let words = feature_words(feature);
     let mut f = ext.obj("features");
-    f.strings("compat", &feature.compat.names());
-    f.strings("incompat", &incompat);
-    f.strings("ro_compat", &ro_compat);
+    for (word, names, _) in &words {
+        f.strings(word, names);
+    }
     // Always reported, zero or not: a consumer that reads this document must be able to
     // tell that a filesystem carries a feature this tool did not understand, and an absent
     // field would read as though there were none.
     let mut u = f.obj("unknown");
-    u.u64("compat", u64::from(feature.compat.unknown_bits()));
-    u.u64("incompat", u64::from(unknown_incompat));
-    u.u64("ro_compat", u64::from(unknown_ro_compat));
+    for (word, _, bits) in &words {
+        u.u64(word, u64::from(*bits));
+    }
     u.end();
     f.end();
 
@@ -540,14 +535,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_ro_compat_bit_dumpe2fs_names_is_named_and_not_unknown() {
+    fn a_bit_dumpe2fs_names_is_named_and_not_unknown() {
         // `orphan_present` is what a driver leaves set on a filesystem it did not unmount
         // cleanly, so a report of one is a report of the commonest unclean filesystem.
+        // `sparse_super2` is what places the backups of a filesystem made with it.
         let mut feature = FeatureSet::EMPTY;
+        feature.compat = ferrosys::ext::Compat::from_bits(0x0200 | 0x0004 | 0x8000_0000);
         feature.ro_compat = ferrosys::ext::RoCompat::from_bits(0x0001_0000 | 0x0400 | 0x8000_0000);
-        let (names, unknown) = ro_compat_names(feature);
-        assert_eq!(names, ["metadata_csum", "orphan_present"]);
-        assert_eq!(unknown, 0x8000_0000, "a bit no tool names stays unknown");
+        let [compat, incompat, ro_compat] = feature_words(feature);
+        assert_eq!(
+            compat,
+            ("compat", vec!["has_journal", "sparse_super2"], 0x8000_0000)
+        );
+        assert_eq!(incompat, ("incompat", vec![], 0));
+        assert_eq!(
+            ro_compat,
+            (
+                "ro_compat",
+                vec!["metadata_csum", "orphan_present"],
+                0x8000_0000
+            ),
+            "a bit no tool names stays unknown"
+        );
     }
 
     #[test]

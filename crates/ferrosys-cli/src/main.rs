@@ -1270,7 +1270,9 @@ geometry (ext):
                        format this tool always writes, so clearing it is refused. Clearing
                        extent drops to the block-mapped ext2/ext3 family, which then carries
                        none of the ext4-layer features (flex_bg, 64bit, metadata_csum, …);
-                       -t is the direct way to that base
+                       -t is the direct way to that base. A feature ext defines and this
+                       tool does not write, such as bigalloc or inline_data, is refused by
+                       name
   --grow none|max|SIZE reserved descriptor blocks, which are what let the filesystem grow
                        online without relocating its descriptor table. They are empty
                        blocks held beside the superblock and beside each of its backups,

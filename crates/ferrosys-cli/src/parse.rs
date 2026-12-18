@@ -25,7 +25,8 @@ use ferrosys::btrfs::{Profile as BtrfsProfile, SubvolumeRequest, VolumeLabel as 
 use ferrosys::exfat::VolumeLabel as ExFatVolumeLabel;
 use ferrosys::ext::{
     Compat, ErrorBehavior, FeatureSet, GrowReservation, HashSignedness, HashVersion, Incompat,
-    InodeCount, JournalSize, Profile, ReservedRatio, RoCompat, Severity,
+    InodeCount, JournalSize, Profile, ReservedRatio, RoCompat, Severity, compat_name,
+    incompat_name, ro_compat_name,
 };
 use ferrosys::fat::VolumeLabel as FatVolumeLabel;
 use ferrosys::fat::{FatType, FatTypeRequest};
@@ -244,6 +245,15 @@ pub enum ValueError {
         /// The word that named no feature.
         name: String,
         /// The family whose vocabulary was consulted.
+        family: &'static str,
+    },
+    /// The value named a feature the family defines and no format here writes.
+    #[error("{name}: a feature the {family} family defines and this tool does not write")]
+    #[non_exhaustive]
+    FeatureNotWritten {
+        /// The feature's name.
+        name: String,
+        /// The family that defines it.
         family: &'static str,
     },
     /// A feature list held an empty element, so it names no feature.
@@ -469,13 +479,18 @@ pub trait Features: Copy {
     #[must_use]
     fn cleared(self) -> Self;
 
-    /// This set with the feature `name` turned on or off, or `None` where no word of this
-    /// family defines a feature by that name.
+    /// This set with the feature `name` turned on or off, or `None` where the name is not one
+    /// of the features a format of this family writes.
     ///
     /// The word a name belongs to is a property of the name rather than a caller's choice,
     /// which is what lets a list be written without saying which word each element is in.
     #[must_use]
     fn with_feature(self, name: &str, on: bool) -> Option<Self>;
+
+    /// Whether the family defines a feature by `name` that [`with_feature`](Self::with_feature)
+    /// does not take, because no format here writes it. Clearing one leaves a set as it is,
+    /// and setting one is refused as a feature this tool does not write.
+    fn defines_unwritten(name: &str) -> bool;
 }
 
 impl Features for FeatureSet {
@@ -493,6 +508,15 @@ impl Features for FeatureSet {
 
     fn with_feature(self, name: &str, on: bool) -> Option<Self> {
         FeatureSet::with_feature(self, name, on)
+    }
+
+    // ext defines more features than this crate writes, `bigalloc` and `inline_data` among
+    // them. The names are the ones `dumpe2fs` prints, which the library holds for each of the
+    // three words.
+    fn defines_unwritten(name: &str) -> bool {
+        (0..u32::BITS).map(|i| 1u32 << i).any(|bit| {
+            [compat_name(bit), incompat_name(bit), ro_compat_name(bit)].contains(&Some(name))
+        })
     }
 }
 
@@ -542,6 +566,12 @@ impl Features for BtrfsFeatures {
             })
         }
     }
+
+    // Every feature btrfs defines has a name the two words resolve, and the planner refuses
+    // the ones it does not write by name.
+    fn defines_unwritten(_name: &str) -> bool {
+        false
+    }
 }
 
 /// One `-O` list applied to `base`, left to right: `extent,^has_journal`.
@@ -558,7 +588,8 @@ impl Features for BtrfsFeatures {
 /// # Errors
 ///
 /// [`ValueError::UnknownFeature`] if an element names no feature of this family;
-/// [`ValueError::EmptyFeature`] if an element is empty.
+/// [`ValueError::FeatureNotWritten`] if one sets a feature the family defines and no format
+/// here writes; [`ValueError::EmptyFeature`] if an element is empty.
 pub fn features<F: Features>(base: F, v: &OsStr) -> Result<F, ValueError> {
     // What the list names, escaped as every value a message repeats is.
     let unknown = |name: String| ValueError::UnknownFeature {
@@ -579,7 +610,19 @@ pub fn features<F: Features>(base: F, v: &OsStr) -> Result<F, ValueError> {
             Some(rest) => (rest, false),
             None => (element, true),
         };
-        set = Features::with_feature(set, name, on).ok_or_else(|| unknown(name.to_string()))?;
+        set = match Features::with_feature(set, name, on) {
+            Some(set) => set,
+            // A feature no format here writes is in no set this tool builds, so clearing one
+            // is the set as it was.
+            None if F::defines_unwritten(name) && !on => set,
+            None if F::defines_unwritten(name) => {
+                return Err(ValueError::FeatureNotWritten {
+                    name: name.to_string(),
+                    family: F::FAMILY,
+                });
+            }
+            None => return Err(unknown(name.to_string())),
+        };
     }
     Ok(set)
 }
@@ -1437,6 +1480,39 @@ mod tests {
         // ...and a name after `none` builds back up from nothing.
         let set = features(base, os("none,extent")).unwrap();
         assert_eq!(set.incompat, Incompat::EXTENTS);
+    }
+
+    #[test]
+    fn a_feature_ext_defines_and_no_format_here_writes_is_refused_as_one() {
+        // Names from all three words, and one a driver sets as a state.
+        for name in [
+            "bigalloc",
+            "inline_data",
+            "quota",
+            "encrypt",
+            "casefold",
+            "sparse_super2",
+            "needs_recovery",
+        ] {
+            let refused = features(FeatureSet::DEFAULT, os(name));
+            assert!(
+                matches!(
+                    &refused,
+                    Err(ValueError::FeatureNotWritten { family: "ext", .. })
+                ),
+                "{name}: {refused:?}"
+            );
+            assert_eq!(
+                refused.unwrap_err().to_string(),
+                format!("{name}: a feature the ext family defines and this tool does not write")
+            );
+            // Clearing it asks for the set this tool builds anyway.
+            assert_eq!(
+                features(FeatureSet::DEFAULT, os(&format!("^{name}"))),
+                Ok(FeatureSet::DEFAULT),
+                "{name}"
+            );
+        }
     }
 
     #[test]
