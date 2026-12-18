@@ -1785,10 +1785,11 @@ pub struct Reader<R> {
     upcase_read: bool,
     /// The deviations the reads of this reader met and went on past.
     passed: PassedDeviations,
-    /// The file whose contents a lenient read last went past a fault in, as its first cluster
-    /// and its length. A file is read a window at a time and each window past the fault meets
-    /// it again, so the file's first is the one recorded.
-    faulted_file: Option<(u32, u64)>,
+    /// The file whose contents a lenient read last went past a fault in, and the first fault
+    /// that read met in it. A file is read a window at a time and each window past the fault
+    /// meets it again, so each is passed as that first fault: the account holds one per file
+    /// and counts every window that met it.
+    faulted_file: Option<(Node, ReadError)>,
 }
 
 /// The clusters of the allocation bitmap, as its chain gives them.
@@ -4039,7 +4040,7 @@ impl<R: Read + Seek> Reader<R> {
                 // Nothing past the allocation's end or a fault in it is reachable, so the rest
                 // of the file is what the volume does not hold.
                 self.pass_contents(
-                    (start, size),
+                    node,
                     fault.unwrap_or(ReadError::ClusterOutOfRange { cluster: start }),
                 )?;
                 buf[done..want].fill(0);
@@ -4055,7 +4056,7 @@ impl<R: Read + Seek> Reader<R> {
             let (bytes, short) =
                 self.read_held(first + within as u64 / bytes_per_sector, sectors)?;
             if let Some(short) = short {
-                self.pass_contents((start, size), short)?;
+                self.pass_contents(node, short)?;
             }
             let held = bytes.len().saturating_sub(skip).min(take);
             let out = &mut buf[done..done + take];
@@ -4066,14 +4067,22 @@ impl<R: Read + Seek> Reader<R> {
         Ok(done)
     }
 
-    /// [`pass`](Self::pass), for a fault in the contents of `file`, its first cluster and its
-    /// length, recorded once for the file.
-    fn pass_contents(&mut self, file: (u32, u64), fault: ReadError) -> Result<(), ReadError> {
-        if !self.policy.is_fatal(fault.anomaly().severity) && self.faulted_file == Some(file) {
-            return Ok(());
-        }
-        self.pass(fault)?;
-        self.faulted_file = Some(file);
+    /// [`pass`](Self::pass), for a fault in the contents of `file`.
+    ///
+    /// Every fault is passed, so each read of a file that meets one counts in the account. A
+    /// later fault in the file the last one was met in is passed as that first one met again,
+    /// which the account holds once: the file's first fault stands for the rest of its read.
+    fn pass_contents(&mut self, file: &Node, fault: ReadError) -> Result<(), ReadError> {
+        let fault = match &self.faulted_file {
+            Some((last, first))
+                if last == file && !self.policy.is_fatal(fault.anomaly().severity) =>
+            {
+                first.clone()
+            }
+            _ => fault,
+        };
+        self.pass(fault.clone())?;
+        self.faulted_file = Some((*file, fault));
         Ok(())
     }
 
@@ -7369,6 +7378,66 @@ mod tests {
             .collect();
         assert_eq!(named.len(), 1, "{named:#?}");
         assert_eq!(named[0].severity, Severity::Conformance);
+    }
+
+    #[test]
+    fn every_file_a_lenient_read_goes_past_a_fault_in_counts_in_the_account() {
+        // Two streams with no first cluster and one length share every field a fault names,
+        // and so do two that share a first cluster and a length. Each is still a file read past
+        // damage, and so is a file read a second time.
+        let mut source = TreeBuilder::new();
+        for i in 0..4 {
+            source = source.file(format!("/N{i}").into_bytes(), b"x", meta(0o644));
+        }
+        let mut bytes = image_of(source);
+        let layout = *reader(&bytes).layout();
+        let root = layout.first_cluster_of_root;
+        let sets: Vec<usize> = (0..4)
+            .map(|i| set_at(&bytes, root, &format!("N{i}")))
+            .collect();
+        for &set in &sets[..2] {
+            let stream = stream_at(set);
+            bytes[stream + 20..stream + 24].copy_from_slice(&0u32.to_le_bytes());
+            refresh_set_checksum(&mut bytes, set);
+        }
+        let shared_stream = stream_at(sets[2]);
+        let shared = u32::from_le_bytes(
+            bytes[shared_stream + 20..shared_stream + 24]
+                .try_into()
+                .unwrap(),
+        );
+        let entry = layout
+            .fat_entry_byte(shared)
+            .expect("an entry for the shared cluster") as usize;
+        bytes[entry..entry + 4].copy_from_slice(&END_OF_CHAIN.to_le_bytes());
+        let past_one_cluster = 3 * u64::from(layout.bytes_per_cluster);
+        for &set in &sets[2..] {
+            let stream = stream_at(set);
+            bytes[stream + 1] &= !SECONDARY_NO_FAT_CHAIN;
+            bytes[stream + 20..stream + 24].copy_from_slice(&shared.to_le_bytes());
+            bytes[stream + 8..stream + 16].copy_from_slice(&past_one_cluster.to_le_bytes());
+            bytes[stream + 24..stream + 32].copy_from_slice(&past_one_cluster.to_le_bytes());
+            refresh_set_checksum(&mut bytes, set);
+        }
+
+        let mut r = lenient(&bytes);
+        for name in ["N0", "N1", "N2", "N3", "N0"] {
+            let node = r.lookup(format!("/{name}").as_bytes()).expect("lookup");
+            assert!(
+                crate::tree::write_content(&mut r, &node, node.data_length, &mut Vec::new())
+                    .expect("a lenient read"),
+                "{name} was read past damage and the account did not move"
+            );
+        }
+        // The contents met two faults, one for the two streams with no first cluster and one
+        // for the two over one chain: the account holds a fault once however many files meet
+        // it.
+        let passed = r.passed_deviations().findings();
+        let contents = passed
+            .iter()
+            .filter(|f| f.detail.contains("its entry records"))
+            .count();
+        assert_eq!(contents, 2, "{passed:#?}");
     }
 
     #[test]

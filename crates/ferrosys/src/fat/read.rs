@@ -1767,10 +1767,11 @@ pub struct Reader<R> {
     held_sectors: u32,
     /// The deviations the reads of this reader met and went on past.
     passed: PassedDeviations,
-    /// The file whose contents a lenient read last went past a fault in, as its first cluster
-    /// and its length. A file is read a window at a time and each window past the fault meets
-    /// it again, so the file's first is the one recorded.
-    faulted_file: Option<(u32, u64)>,
+    /// The file whose contents a lenient read last went past a fault in, and the first fault
+    /// that read met in it. A file is read a window at a time and each window past the fault
+    /// meets it again, so each is passed as that first fault: the account holds one per file
+    /// and counts every window that met it.
+    faulted_file: Option<(Node, ReadError)>,
 }
 
 /// What a directory parse does with a deviation it meets.
@@ -3239,7 +3240,7 @@ impl<R: Read + Seek> Reader<R> {
                 Ok(cluster) => {
                     let (bytes, short) = self.read_cluster(cluster)?;
                     if let Some(short) = short {
-                        self.pass_contents((start, size), short)?;
+                        self.pass_contents(node, short)?;
                     }
                     let held = bytes.len().saturating_sub(within).min(take);
                     let out = &mut buf[done..done + take];
@@ -3260,7 +3261,7 @@ impl<R: Read + Seek> Reader<R> {
                         size,
                         read: at,
                     });
-                    self.pass_contents((start, size), fault)?;
+                    self.pass_contents(node, fault)?;
                     buf[done..want].fill(0);
                     done = want;
                 }
@@ -3269,14 +3270,22 @@ impl<R: Read + Seek> Reader<R> {
         Ok(done)
     }
 
-    /// [`pass`](Self::pass), for a fault in the contents of `file`, its first cluster and its
-    /// length, recorded once for the file.
-    fn pass_contents(&mut self, file: (u32, u64), fault: ReadError) -> Result<(), ReadError> {
-        if !self.policy.is_fatal(fault.anomaly().severity) && self.faulted_file == Some(file) {
-            return Ok(());
-        }
-        self.pass(fault)?;
-        self.faulted_file = Some(file);
+    /// [`pass`](Self::pass), for a fault in the contents of `file`.
+    ///
+    /// Every fault is passed, so each read of a file that meets one counts in the account. A
+    /// later fault in the file the last one was met in is passed as that first one met again,
+    /// which the account holds once: the file's first fault stands for the rest of its read.
+    fn pass_contents(&mut self, file: &Node, fault: ReadError) -> Result<(), ReadError> {
+        let fault = match &self.faulted_file {
+            Some((last, first))
+                if last == file && !self.policy.is_fatal(fault.anomaly().severity) =>
+            {
+                first.clone()
+            }
+            _ => fault,
+        };
+        self.pass(fault.clone())?;
+        self.faulted_file = Some((*file, fault));
         Ok(())
     }
 
@@ -8061,6 +8070,55 @@ mod tests {
                 .iter()
                 .any(|f| f.detail.contains("ends before byte 0"))
         );
+    }
+
+    #[test]
+    fn every_file_a_lenient_read_goes_past_a_fault_in_counts_in_the_account() {
+        // Two files with no chain and one length share every field a fault names, and so do
+        // two that share a first cluster and a length. Each is still a file read past damage,
+        // and so is a file read a second time.
+        let image = ten_names();
+        let layout = *image.layout();
+        let entries: Vec<usize> = (0..4)
+            .map(|i| {
+                entry_of(
+                    &image,
+                    format!("N{i}      TXT").as_bytes().try_into().unwrap(),
+                )
+            })
+            .collect();
+        let mut bytes = image.into_bytes();
+        let shared = u32::from(u16::from_le_bytes([
+            bytes[entries[2] + 26],
+            bytes[entries[2] + 27],
+        ]));
+        point_at(&mut bytes, entries[0], 0);
+        point_at(&mut bytes, entries[1], 0);
+        point_at(&mut bytes, entries[3], shared);
+        let past_one_cluster = 3 * layout.bytes_per_cluster();
+        for &entry in &entries[2..] {
+            bytes[entry + 28..entry + 32].copy_from_slice(&past_one_cluster.to_le_bytes());
+        }
+
+        let mut r = lenient(&bytes);
+        for name in ["N0", "N1", "N2", "N3", "N0"] {
+            let node = r
+                .lookup(format!("/D/{name}.TXT").as_bytes())
+                .expect("lookup");
+            assert!(
+                crate::tree::write_content(&mut r, &node, u64::from(node.size), &mut Vec::new())
+                    .expect("a lenient read"),
+                "{name} was read past damage and the account did not move"
+            );
+        }
+        // The contents met two faults, one for the two files with no chain and one for the two
+        // over one chain: the account holds a fault once however many files meet it.
+        let passed = r.passed_deviations().findings();
+        let contents = passed
+            .iter()
+            .filter(|f| f.detail.contains("ends before byte"))
+            .count();
+        assert_eq!(contents, 2, "{passed:#?}");
     }
 
     #[test]
