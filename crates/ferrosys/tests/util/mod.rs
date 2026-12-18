@@ -222,6 +222,7 @@ const PINNED: &[(&str, Suite, &[&str])] = &[
     ("mcopy", Suite::Mtools, &["--version"]),
     ("mdir", Suite::Mtools, &["--version"]),
     ("mmd", Suite::Mtools, &["--version"]),
+    ("mlabel", Suite::Mtools, &["--version"]),
     ("minfo", Suite::Mtools, &["--version"]),
     ("mtype", Suite::Mtools, &["--version"]),
     ("mkfs.exfat", Suite::Exfatprogs, &["-V"]),

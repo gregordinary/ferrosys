@@ -384,6 +384,18 @@ pub enum ReadError {
         /// The entry's index within the root directory.
         index: u32,
     },
+    /// A run of long-name entries stands in front of a volume label entry.
+    ///
+    /// The format hangs a long name off a file's or a directory's entry alone, and a label is
+    /// not a name in the tree, so the run's slots are storage no name is read from. The label
+    /// reads as it would without them. The pinned `mlabel` writes one in front of an ordinary
+    /// label, and the pinned `fsck.fat` accepts it (observed).
+    #[error("the long-name entries ending at entry {index} stand in front of a volume label")]
+    #[non_exhaustive]
+    LongNameBeforeLabel {
+        /// The label's index within its directory.
+        index: u32,
+    },
     /// The boot sector's copy of the volume label is not the label the root directory holds.
     ///
     /// The root's entry is the label, and a driver renaming the volume writes there alone, so
@@ -1180,6 +1192,12 @@ impl ReadError {
             ),
             ReadError::LongNameChecksum { index, .. } | ReadError::OrphanedLongName { index } => (
                 Severity::Integrity,
+                Category::Directory,
+                at(None, None, Some(*index)),
+            ),
+            // Slots no name is read from, in front of an entry that is no name either.
+            ReadError::LongNameBeforeLabel { index } => (
+                Severity::Cosmetic,
                 Category::Directory,
                 at(None, None, Some(*index)),
             ),
@@ -2926,11 +2944,17 @@ impl<R: Read + Seek> Reader<R> {
                     // above ASCII in it is the same question asked of the same field.
                     deviations.above_ascii(charset, at, index, &entry.name, true)?;
                 }
-                // A run in front of the label belongs to nothing: the format hangs a long
-                // name off an ordinary entry alone, and the label is not a name in the
-                // tree under any circumstances.
+                // A run in front of a label belongs to nothing: the format hangs a long name
+                // off an ordinary entry alone, and a label is not a name in the tree under
+                // any circumstances. In front of the entry that is neither a label nor a
+                // directory, it is a run that decorates nothing.
                 if !matches!(run, LongRun::None) {
-                    deviations.record(at, ReadError::OrphanedLongName { index })?;
+                    let debris = if is_volume_label(entry.attributes) {
+                        ReadError::LongNameBeforeLabel { index }
+                    } else {
+                        ReadError::OrphanedLongName { index }
+                    };
+                    deviations.record(at, debris)?;
                 }
                 return Ok(ControlFlow::Continue(()));
             }
@@ -2938,10 +2962,9 @@ impl<R: Read + Seek> Reader<R> {
             // long-name entries in front of one decorates nothing: what the format says
             // sits in these two slots is a directory's link to itself and to its parent,
             // and a name hung off one of them is not an entry the directory holds. The
-            // *name* is rightly dropped; the slots are the same debris they are in front
-            // of the label one arm above, and are reported the same way. One anywhere but
-            // the first two slots of a subdirectory is passed over all the same, and
-            // reported: the format puts none there.
+            // *name* is rightly dropped, and the run is reported as one that decorates
+            // nothing. One anywhere but the first two slots of a subdirectory is passed over
+            // all the same, and reported: the format puts none there.
             if crate::path::is_dot_entry(&short_name) {
                 if !matches!(run, LongRun::None) {
                     deviations.record(at, ReadError::OrphanedLongName { index })?;
@@ -6994,6 +7017,7 @@ mod tests {
             ReadError::LabelBeginsWithSpace { index: 0 },
             ReadError::LabelForbiddenByte { index: 0, byte: 0 },
             ReadError::LabelWithStorage { index: 0 },
+            ReadError::LongNameBeforeLabel { index: 0 },
             ReadError::LabelCopyDiffers,
             ReadError::ReservedEntryBits {
                 index: 0,
@@ -8482,7 +8506,8 @@ mod tests {
         // start — and each must be a finding: the classic corruption here is a short
         // entry deleted with its long-name slots left behind, and a scan that reported
         // the orphan at one terminal state and not the others would go quiet on exactly
-        // that shape.
+        // that shape. In front of a volume label the run is a remark rather than an orphan,
+        // since a label takes no name and a writer puts one there.
         let image = image(64, FatTypeRequest::Exactly(FatType::Fat16));
         let layout = *image.layout();
         let bytes = image.into_bytes();
@@ -8500,7 +8525,7 @@ mod tests {
             .map(|off| off + DIR_ENTRY_SIZE)
             .expect("the fixture holds a single-entry long-name run");
 
-        let orphans_of = |edit: &dyn Fn(&mut [u8])| -> usize {
+        let findings_of = |edit: &dyn Fn(&mut [u8])| -> Vec<Anomaly> {
             let mut edited = bytes.clone();
             edit(&mut edited[short_off..short_off + DIR_ENTRY_SIZE]);
             let mut r = Reader::open_with(
@@ -8508,8 +8533,10 @@ mod tests {
                 &OpenOptions::new().policy(ReadPolicy::Lenient),
             )
             .expect("open");
-            r.scan()
-                .anomalies()
+            r.scan().anomalies().to_vec()
+        };
+        let orphans_of = |edit: &dyn Fn(&mut [u8])| -> usize {
+            findings_of(edit)
                 .iter()
                 .filter(|a| a.detail.contains("do not form a complete run"))
                 .count()
@@ -8529,11 +8556,20 @@ mod tests {
             1,
             "at a deleted entry"
         );
-        // The run ends at the volume label, which is not a name in the tree.
-        assert_eq!(
-            orphans_of(&|slot| slot[11] = DirAttributes::VOLUME_ID.bits()),
-            1,
-            "at the volume label"
+        // The run ends at the volume label, which is not a name in the tree: its slots are
+        // ones no name is read from.
+        let at_label = findings_of(&|slot| slot[11] = DirAttributes::VOLUME_ID.bits());
+        let runs: Vec<_> = at_label
+            .iter()
+            .filter(|a| a.detail.contains("in front of a volume label"))
+            .collect();
+        assert_eq!(runs.len(), 1, "at the volume label: {at_label:#?}");
+        assert_eq!(runs[0].severity, Severity::Cosmetic);
+        assert!(
+            !at_label
+                .iter()
+                .any(|a| a.detail.contains("do not form a complete run")),
+            "at the volume label: {at_label:#?}"
         );
         // A fresh last-in-sequence entry starts over, wiping the run in flight; whatever
         // ends the second run may be an orphan of its own, so the bound here is at least.
@@ -8546,7 +8582,7 @@ mod tests {
         );
         // The run ends at a dot entry, whose two slots hold a directory's link to itself
         // and to its parent and never carry a long name. The name is dropped there like
-        // the label's is, and the debris is a finding there like the label's is.
+        // the label's is, and the run is an orphan.
         assert_eq!(
             orphans_of(&|slot| {
                 slot[..11].copy_from_slice(b".          ");

@@ -2560,7 +2560,7 @@ mod foreign {
     use super::util::{available, fsck_fat_clean, tool};
     use super::{Bpb, FatKind, read_at};
     use ferrosys::fat::{FatType, OpenOptions, Reader, ShortNameCharset, Storage};
-    use ferrosys::{FsTree, NodeKind, ReadPolicy, TreeEntry, TreeError};
+    use ferrosys::{FsTree, NodeKind, ReadPolicy, Severity, TreeEntry, TreeError};
     use std::fs::File;
     use std::io::Cursor;
     use std::path::Path;
@@ -3268,6 +3268,85 @@ mod foreign {
                 Some(LABEL.as_bytes()),
                 "{}: the label the baseline wrote is not the one that came back",
                 row.what
+            );
+        }
+    }
+
+    #[test]
+    fn a_label_mlabel_writes_is_read_whole_and_its_long_name_is_a_remark() {
+        // `mlabel` writes a long-name entry in front of the label entry it writes, and the
+        // checker accepts the volume. A label is not a name in the tree, so the run is slots no
+        // name is read from: the scan remarks on them, and a strict read reads the volume whole.
+        if !available("mkfs.fat") || !available("mlabel") || !available("fsck.fat") {
+            return;
+        }
+        for row in MATRIX {
+            let image = built(row);
+            let status = tool("mlabel")
+                .arg("-i")
+                .arg(image.path())
+                .arg("::V1.0")
+                .status()
+                .expect("spawn mlabel");
+            assert!(
+                status.success(),
+                "{}: mlabel could not label the volume",
+                row.what
+            );
+
+            // The fixture is what the case needs: the label entry, with a long-name entry in
+            // front of it, in the root's first cluster or region.
+            let bpb = Bpb::parse(&read_at(image.path(), 0, 512));
+            let tables_end = bpb.reserved_sectors + bpb.fats * bpb.fat_sectors;
+            let root_sector = if bpb.root_entries == 0 {
+                let boot = read_at(image.path(), 0, 512);
+                let cluster = u32::from_le_bytes([boot[44], boot[45], boot[46], boot[47]]);
+                tables_end + (cluster - 2) * bpb.sectors_per_cluster
+            } else {
+                tables_end
+            };
+            let root = read_at(
+                image.path(),
+                u64::from(root_sector) * u64::from(bpb.bytes_per_sector),
+                bpb.bytes_per_sector as usize,
+            );
+            let slots: Vec<&[u8]> = root.chunks(32).collect();
+            let label = slots
+                .iter()
+                .position(|slot| slot[0] != 0xe5 && slot[11] == 0x08)
+                .unwrap_or_else(|| panic!("{}: mlabel wrote no label entry", row.what));
+            assert!(
+                label > 0 && slots[label - 1][11] == 0x0f,
+                "{}: mlabel wrote no long-name entry in front of the label",
+                row.what
+            );
+            fsck_fat_clean(image.path())
+                .unwrap_or_else(|e| panic!("{}: the checker rejects the label: {e}", row.what));
+
+            let mut reader = opened(row, image.path());
+            reader
+                .walk()
+                .unwrap_or_else(|e| panic!("{}: a strict walk refused it: {e}", row.what));
+            // The label is the entry's own field: the run in front of it is not read.
+            assert_eq!(
+                reader.volume_label().expect("read the label").as_deref(),
+                Some(&b"V1~0"[..]),
+                "{}",
+                row.what
+            );
+            let report = reader.scan();
+            let run = report
+                .anomalies()
+                .iter()
+                .find(|a| a.detail.contains("in front of a volume label"))
+                .unwrap_or_else(|| panic!("{}: the run is not named", row.what));
+            assert_eq!(run.severity, Severity::Cosmetic, "{}", row.what);
+            assert_eq!(
+                report.worst_severity(),
+                Some(Severity::Cosmetic),
+                "{}:\n{}",
+                row.what,
+                report.to_report().to_table()
             );
         }
     }
