@@ -1004,15 +1004,32 @@ impl<R: Read + Seek> Reader<R> {
     /// is allocated for a value before its extents are found to hold it. Each value is held to
     /// [`Limits::max_file_bytes`](crate::Limits::max_file_bytes), as a file's content is.
     ///
+    /// An attribute that does not read is the image's damage, and a strict read refuses the
+    /// node for it. A lenient read keeps it among the deviations it read past, naming the
+    /// inode, leaves that attribute out, and hands back the others; where the records listing
+    /// the attributes stop reading, it hands back the ones read before.
+    ///
     /// # Errors
     ///
-    /// [`ReadError::BadRecord`] where an attribute does not parse,
     /// [`ReadError::AttributeTooLarge`] where a stream attribute is larger than the read's cap,
-    /// [`ReadError::BadExtent`] where its stream's extents do not hold every byte of it, and
-    /// whatever reading the blocks does.
+    /// and [`ReadError::Io`] where the source fails. Under a strict policy,
+    /// [`ReadError::BadRecord`] where an attribute does not parse, [`ReadError::BadExtent`]
+    /// where its stream's extents do not hold every byte of it, and whatever else reading the
+    /// records or the blocks refuses.
     pub fn xattrs(&mut self, node: &Node) -> Result<Vec<Xattr>, ReadError> {
         let id = node.inode;
-        let records = self.xattr_records(id)?;
+        let (records, fault, stopped) = self.xattr_records_as_read(id);
+        if let Some(stopped) = stopped {
+            self.leave_out(id, None, stopped)?;
+        }
+        if let Some(fault) = fault {
+            let fault = ReadError::BadRecord {
+                id,
+                kind: record_kind::XATTR,
+                fault,
+            };
+            self.leave_out(id, None, fault)?;
+        }
         let mut out = Vec::with_capacity(records.len());
         for (name, flags, data) in records {
             // The symbolic link's target, and a compressed file's content: each is what the
@@ -1023,10 +1040,30 @@ impl<R: Read + Seek> Reader<R> {
             {
                 continue;
             }
-            let value = self.xattr_bytes(id, &name, flags, &data)?;
-            out.push(Xattr { name, value });
+            match self.xattr_bytes(id, &name, flags, &data) {
+                Ok(value) => out.push(Xattr { name, value }),
+                Err(e) => self.leave_out(id, Some(&name), e)?,
+            }
         }
         Ok(out)
+    }
+
+    /// Go on past `err`, which a read of inode `id`'s attribute `name` met, or of its attribute
+    /// records where `name` is [`None`], leaving what does not read out: where the read's policy
+    /// goes on past it, and it is the image's damage rather than the source failing or a cap.
+    fn leave_out(&mut self, id: u64, name: Option<&[u8]>, err: ReadError) -> Result<(), ReadError> {
+        if !matches!(TreeError::from(err.clone()), TreeError::Malformed { .. }) {
+            return Err(err);
+        }
+        let then = match name {
+            Some(name) => format!(
+                "; the attribute {} is left out",
+                crate::escape::printable(name)
+            ),
+            None => "; the attributes that do not read are left out".to_string(),
+        };
+        self.container
+            .pass_then(classify(&err).1, Some(id), err, &then)
     }
 
     /// The bytes of inode `id`'s attribute `name`, whose record holds `flags` and `data`.
@@ -1096,29 +1133,27 @@ impl<R: Read + Seek> Reader<R> {
         Ok(())
     }
 
-    /// Every attribute record of inode `id`: name, flags, and the record's data.
-    fn xattr_records(&mut self, id: u64) -> Result<Vec<XattrRecord>, ReadError> {
-        let (records, fault) = self.parsed_xattr_records(id)?;
-        match fault {
-            Some(fault) => Err(ReadError::BadRecord {
-                id,
-                kind: record_kind::XATTR,
-                fault,
-            }),
-            None => Ok(records),
-        }
-    }
-
     /// Every attribute record of inode `id` whose name and value parse, and what is wrong with
     /// the first that does not.
     fn parsed_xattr_records(
         &mut self,
         id: u64,
     ) -> Result<(Vec<XattrRecord>, Option<String>), ReadError> {
+        let (records, fault, stopped) = self.xattr_records_as_read(id);
+        stopped.map_or(Ok((records, fault)), Err)
+    }
+
+    /// Every attribute record of inode `id` whose name and value parse, as far as the tree
+    /// holding them reads: what is wrong with the first that does not parse, and why the tree
+    /// stopped reading where it did.
+    fn xattr_records_as_read(
+        &mut self,
+        id: u64,
+    ) -> (Vec<XattrRecord>, Option<String>, Option<ReadError>) {
         let mut out = Vec::new();
         let mut fault = None;
         let limit = self.limits().max_walk_entries;
-        btree::for_each_from(
+        let read = btree::for_each_from(
             &mut self.container,
             &self.fs_tree,
             &btree::records_of(id, record_kind::XATTR),
@@ -1142,8 +1177,8 @@ impl<R: Read + Seek> Reader<R> {
                 }
                 Ok(true)
             },
-        )?;
-        Ok((out, fault))
+        );
+        (out, fault, read.err())
     }
 
     /// The record of inode `id`'s attribute `name`, as its flags and data: one descent to
@@ -4471,8 +4506,9 @@ mod tests {
     #[test]
     fn an_attribute_name_empty_or_holding_a_nul_is_refused_and_found() {
         // A C string ends at its first NUL, so a name holding one is another attribute's name
-        // to a host and to an archive reader, and an empty name is none at all: each is refused
-        // under any policy, as a link target holding a NUL is.
+        // to a host and to an archive reader, and an empty name is none at all: a strict read
+        // refuses each, and a lenient one leaves that attribute out, under no name, and keeps
+        // the deviation at its inode.
         for (name, fault) in [
             (&b"user.a\0b"[..], "NUL before its terminator"),
             (&b""[..], "an empty name"),
@@ -4480,14 +4516,33 @@ mod tests {
             let mut forge = Forge::populated();
             forge.add(forge::xattr(16, name, xattr_flags::EMBEDDED, b"value"));
             forge.settle();
-            for mut reader in [open(&forge), lenient(forge.image())] {
-                let hello = reader.lookup(b"/hello").expect("found");
-                let err = reader.xattrs(&hello).expect_err("refused");
-                assert!(
-                    matches!(&err, ReadError::BadRecord { id: 16, fault: f, .. } if f.contains(fault)),
-                    "{err}"
-                );
-            }
+            let mut reader = open(&forge);
+            let hello = reader.lookup(b"/hello").expect("found");
+            let err = reader.xattrs(&hello).expect_err("refused");
+            assert!(
+                matches!(&err, ReadError::BadRecord { id: 16, fault: f, .. } if f.contains(fault)),
+                "{err}"
+            );
+            let mut reader = lenient(forge.image());
+            let hello = reader.lookup(b"/hello").expect("found");
+            let names: Vec<Vec<u8>> = reader
+                .xattrs(&hello)
+                .expect("read on past")
+                .into_iter()
+                .map(|x| x.name)
+                .collect();
+            assert_eq!(names, [b"user.big".to_vec(), b"user.small".to_vec()]);
+            let passed = reader.passed_deviations().findings();
+            assert_eq!(passed.len(), 1, "{passed:?}");
+            assert!(passed[0].detail.contains(fault), "{}", passed[0].detail);
+            assert!(
+                passed[0]
+                    .coordinates
+                    .iter()
+                    .any(|(what, at)| *what == "inode" && *at == 16),
+                "{:?}",
+                passed[0].coordinates
+            );
             assert_eq!(
                 scanned(&forge),
                 [(Category::Record, Severity::Structural, Some(16))],
@@ -8833,6 +8888,66 @@ mod tests {
                 limit: 4096
             })
         );
+    }
+
+    #[test]
+    fn an_attribute_that_does_not_read_is_refused_strictly_and_left_out_leniently() {
+        // A hole in an attribute's stream, which macOS writes to blocks whole, beside the two
+        // attributes of `/hello` that read: a strict read refuses the node, and a lenient one
+        // leaves that attribute out, hands back the others, and keeps the deviation at the
+        // inode, so neither a description of the node nor a walk handing it out stops.
+        let mut forge = Forge::populated();
+        attribute_stream(&mut forge, b"user.hole", 3 * BLOCK as u64, 3, 0);
+        let synthesis = Synthesis::default();
+        let mut reader = open(&forge);
+        let hello = reader.lookup(b"/hello").expect("found");
+        assert!(matches!(
+            reader.xattrs(&hello),
+            Err(ReadError::BadExtent { fault: HOLE, .. })
+        ));
+        assert!(matches!(
+            FsTree::stat(&mut reader, &hello, &synthesis),
+            Err(TreeError::Malformed { .. })
+        ));
+        let mut reader = lenient(forge.image());
+        let hello = reader.lookup(b"/hello").expect("found");
+        let names =
+            |xattrs: Vec<Xattr>| -> Vec<Vec<u8>> { xattrs.into_iter().map(|x| x.name).collect() };
+        let kept = [b"user.big".to_vec(), b"user.small".to_vec()];
+        assert_eq!(names(reader.xattrs(&hello).expect("read on past")), kept);
+        let stat = FsTree::stat(&mut reader, &hello, &synthesis).expect("read on past");
+        assert_eq!(names(stat.xattrs), kept);
+        let passed = reader.passed_deviations();
+        assert_eq!(passed.met(), 2, "each read past is counted");
+        let [finding] = passed.findings() else {
+            panic!("one deviation, kept once: {:?}", passed.findings());
+        };
+        assert!(
+            finding.detail.contains(HOLE)
+                && finding
+                    .detail
+                    .ends_with("the attribute user.hole is left out"),
+            "{}",
+            finding.detail
+        );
+        assert!(
+            finding
+                .coordinates
+                .iter()
+                .any(|(what, at)| *what == "inode" && *at == 16),
+            "{:?}",
+            finding.coordinates
+        );
+        // An archive of the volume is written whole, `/hello` without the attribute, and names
+        // the entry it handed out by going on past it.
+        #[cfg(feature = "tar")]
+        {
+            let mut reader = lenient(forge.image());
+            let fidelity = crate::ArchiveSink::new(std::io::sink())
+                .write_tree(&mut reader)
+                .expect("written whole");
+            assert_eq!(fidelity.read_past(), [b"/hello".to_vec()]);
+        }
     }
 
     #[test]

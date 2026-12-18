@@ -718,6 +718,18 @@ impl<R: Read + Seek> Container<R> {
         inode: Option<u64>,
         err: ReadError,
     ) -> Result<(), ReadError> {
+        self.pass_then(severity, inode, err, "")
+    }
+
+    /// [`pass`](Self::pass), with `then` after the deviation's own sentence: what the read does
+    /// in place of what the deviation keeps from it.
+    pub(crate) fn pass_then(
+        &mut self,
+        severity: Severity,
+        inode: Option<u64>,
+        err: ReadError,
+        then: &str,
+    ) -> Result<(), ReadError> {
         if self.policy.is_fatal(severity) {
             return Err(err);
         }
@@ -727,7 +739,7 @@ impl<R: Read + Seek> Container<R> {
             severity,
             block,
             inode,
-            detail: err.to_string(),
+            detail: format!("{err}{then}"),
         });
         Ok(())
     }
