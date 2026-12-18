@@ -87,6 +87,7 @@
 #[non_exhaustive] pub ferrosys::fat::NameError::ForbiddenCharacter
 #[non_exhaustive] pub ferrosys::fat::NameError::TailsExhausted
 #[non_exhaustive] pub ferrosys::fat::NameError::TooLong
+#[non_exhaustive] pub ferrosys::fat::ReadError::AllocationWithoutSize
 #[non_exhaustive] pub ferrosys::fat::ReadError::AmbiguousClusterCount
 #[non_exhaustive] pub ferrosys::fat::ReadError::BackupBootSectorDiffers
 #[non_exhaustive] pub ferrosys::fat::ReadError::BadBootSector
@@ -117,11 +118,13 @@
 #[non_exhaustive] pub ferrosys::fat::ReadError::LabelWithDirectoryAttribute
 #[non_exhaustive] pub ferrosys::fat::ReadError::LabelWithStorage
 #[non_exhaustive] pub ferrosys::fat::ReadError::LargeCluster
+#[non_exhaustive] pub ferrosys::fat::ReadError::LongNameBeforeLabel
 #[non_exhaustive] pub ferrosys::fat::ReadError::LongNameChecksum
 #[non_exhaustive] pub ferrosys::fat::ReadError::LongNamePadding
 #[non_exhaustive] pub ferrosys::fat::ReadError::LongNameTooLong
 #[non_exhaustive] pub ferrosys::fat::ReadError::LostClusters
 #[non_exhaustive] pub ferrosys::fat::ReadError::MalformedTimestamp
+#[non_exhaustive] pub ferrosys::fat::ReadError::MediaEntryMissing
 #[non_exhaustive] pub ferrosys::fat::ReadError::MisplacedVolumeLabel
 #[non_exhaustive] pub ferrosys::fat::ReadError::NamesReadAlike
 #[non_exhaustive] pub ferrosys::fat::ReadError::NotADirectory
@@ -1031,6 +1034,7 @@ pub ferrosys::fat::Anomaly::location: Location
 pub ferrosys::fat::Anomaly::severity: crate::finding::Severity
 pub ferrosys::fat::Category::AllocationTable
 pub ferrosys::fat::Category::BootSector
+pub ferrosys::fat::Category::DataArea
 pub ferrosys::fat::Category::Directory
 pub ferrosys::fat::Category::InfoSector
 pub ferrosys::fat::Category::Source
@@ -1184,6 +1188,8 @@ pub ferrosys::fat::PlanRequest::reserved_sectors: ReservedSectors
 pub ferrosys::fat::PlanRequest::root_entries: RootEntries
 pub ferrosys::fat::PlanRequest::sectors_per_cluster: ClusterSize
 pub ferrosys::fat::PlanRequest::volume_bytes: u64
+pub ferrosys::fat::ReadError::AllocationWithoutSize::cluster: u32
+pub ferrosys::fat::ReadError::AllocationWithoutSize::index: u32
 pub ferrosys::fat::ReadError::AmbiguousClusterCount::clusters: u32
 pub ferrosys::fat::ReadError::BackupBootSectorDiffers::sector: u32
 pub ferrosys::fat::ReadError::BadBootSector::field: &'static str
@@ -1235,6 +1241,7 @@ pub ferrosys::fat::ReadError::LabelForbiddenByte::index: u32
 pub ferrosys::fat::ReadError::LabelWithDirectoryAttribute::index: u32
 pub ferrosys::fat::ReadError::LabelWithStorage::index: u32
 pub ferrosys::fat::ReadError::LargeCluster::bytes: u32
+pub ferrosys::fat::ReadError::LongNameBeforeLabel::index: u32
 pub ferrosys::fat::ReadError::LongNameChecksum::expected: u8
 pub ferrosys::fat::ReadError::LongNameChecksum::found: u8
 pub ferrosys::fat::ReadError::LongNameChecksum::index: u32
@@ -1245,6 +1252,7 @@ pub ferrosys::fat::ReadError::LostClusters::count: u32
 pub ferrosys::fat::ReadError::LostClusters::first: u32
 pub ferrosys::fat::ReadError::MalformedTimestamp::field: &'static str
 pub ferrosys::fat::ReadError::MalformedTimestamp::index: u32
+pub ferrosys::fat::ReadError::MediaEntryMissing::found: u32
 pub ferrosys::fat::ReadError::MediaFailure
 pub ferrosys::fat::ReadError::MisplacedVolumeLabel::index: u32
 pub ferrosys::fat::ReadError::NamesReadAlike::first: u32
@@ -1406,6 +1414,7 @@ pub fn ferrosys::FsReader::family(&self) -> crate::finding::Family in impl<R> fe
 pub fn ferrosys::FsTree::bsd_flags(&mut self, node: &Self::Node) -> Result<u32, TreeError>
 pub fn ferrosys::FsTree::check_file_size(&self, path: &[u8], size: u64) -> Result<(), TreeError>
 pub fn ferrosys::FsTree::compressed_form(&mut self, node: &Self::Node) -> Result<Option<CompressedForm>, TreeError>
+pub fn ferrosys::FsTree::content_unit(&self) -> u64
 pub fn ferrosys::FsTree::family(&self) -> Family /* required */
 pub fn ferrosys::FsTree::find(&mut self, path: &[u8]) -> Result<Child<Self::Node>, TreeError> /* required */
 pub fn ferrosys::FsTree::link_target(&mut self, node: &Self::Node) -> Result<Vec<u8>, TreeError> /* required */

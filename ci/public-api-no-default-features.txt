@@ -540,6 +540,7 @@ pub fn ferrosys::FindingReport::worst_severity(&self) -> Option<Severity>
 pub fn ferrosys::FsTree::bsd_flags(&mut self, node: &Self::Node) -> Result<u32, TreeError>
 pub fn ferrosys::FsTree::check_file_size(&self, path: &[u8], size: u64) -> Result<(), TreeError>
 pub fn ferrosys::FsTree::compressed_form(&mut self, node: &Self::Node) -> Result<Option<CompressedForm>, TreeError>
+pub fn ferrosys::FsTree::content_unit(&self) -> u64
 pub fn ferrosys::FsTree::family(&self) -> Family /* required */
 pub fn ferrosys::FsTree::find(&mut self, path: &[u8]) -> Result<Child<Self::Node>, TreeError> /* required */
 pub fn ferrosys::FsTree::link_target(&mut self, node: &Self::Node) -> Result<Vec<u8>, TreeError> /* required */

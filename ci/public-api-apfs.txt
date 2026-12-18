@@ -2008,6 +2008,7 @@ pub fn ferrosys::FsReader::family(&self) -> crate::finding::Family in impl<R> fe
 pub fn ferrosys::FsTree::bsd_flags(&mut self, node: &Self::Node) -> Result<u32, TreeError>
 pub fn ferrosys::FsTree::check_file_size(&self, path: &[u8], size: u64) -> Result<(), TreeError>
 pub fn ferrosys::FsTree::compressed_form(&mut self, node: &Self::Node) -> Result<Option<CompressedForm>, TreeError>
+pub fn ferrosys::FsTree::content_unit(&self) -> u64
 pub fn ferrosys::FsTree::family(&self) -> Family /* required */
 pub fn ferrosys::FsTree::find(&mut self, path: &[u8]) -> Result<Child<Self::Node>, TreeError> /* required */
 pub fn ferrosys::FsTree::link_target(&mut self, node: &Self::Node) -> Result<Vec<u8>, TreeError> /* required */
@@ -2113,6 +2114,7 @@ pub fn ferrosys::apfs::Reader::darwin(&mut self, node: &Node) -> Result<Option<D
 pub fn ferrosys::apfs::Reader::find_entry(&mut self, dir: &Node, name: &[u8]) -> Result<Option<Entry>, ReadError> in impl<R: Read + Seek> ferrosys::apfs::Reader<R>
 pub fn ferrosys::apfs::Reader::inode(&mut self, inode: u64) -> Result<Node, ReadError> in impl<R: Read + Seek> ferrosys::apfs::Reader<R>
 pub fn ferrosys::apfs::Reader::into_container(self) -> Container<R> in impl<R: Read + Seek> ferrosys::apfs::Reader<R>
+pub fn ferrosys::apfs::Reader::kind(&mut self, node: &Node) -> Result<NodeKind, ReadError> in impl<R: Read + Seek> ferrosys::apfs::Reader<R>
 pub fn ferrosys::apfs::Reader::limits(&self) -> Limits in impl<R: Read + Seek> ferrosys::apfs::Reader<R>
 pub fn ferrosys::apfs::Reader::link_target(&mut self, node: &Node) -> Result<Vec<u8>, ReadError> in impl<R: Read + Seek> ferrosys::apfs::Reader<R>
 pub fn ferrosys::apfs::Reader::lookup(&mut self, path: &[u8]) -> Result<Node, ReadError> in impl<R: Read + Seek> ferrosys::apfs::Reader<R>

@@ -98,6 +98,7 @@
 #[non_exhaustive] pub ferrosys::btrfs::ReadError::BadGeometry
 #[non_exhaustive] pub ferrosys::btrfs::ReadError::BadInodeType
 #[non_exhaustive] pub ferrosys::btrfs::ReadError::BadItem
+#[non_exhaustive] pub ferrosys::btrfs::ReadError::BadLinkTarget
 #[non_exhaustive] pub ferrosys::btrfs::ReadError::BadRootItem
 #[non_exhaustive] pub ferrosys::btrfs::ReadError::BadSubvolume
 #[non_exhaustive] pub ferrosys::btrfs::ReadError::BadSuperblock
@@ -124,6 +125,7 @@
 #[non_exhaustive] pub ferrosys::btrfs::ReadError::PathTooLong
 #[non_exhaustive] pub ferrosys::btrfs::ReadError::RepeatedDirectory
 #[non_exhaustive] pub ferrosys::btrfs::ReadError::RepeatedName
+#[non_exhaustive] pub ferrosys::btrfs::ReadError::ShortSource
 #[non_exhaustive] pub ferrosys::btrfs::ReadError::SourceEnds
 #[non_exhaustive] pub ferrosys::btrfs::ReadError::SubvolumeLinks
 #[non_exhaustive] pub ferrosys::btrfs::ReadError::SymlinkLoop
@@ -1599,6 +1601,8 @@ pub ferrosys::btrfs::ReadError::BadInodeType::tree: u64
 pub ferrosys::btrfs::ReadError::BadItem::fault: &'static str
 pub ferrosys::btrfs::ReadError::BadItem::index: usize
 pub ferrosys::btrfs::ReadError::BadItem::logical: u64
+pub ferrosys::btrfs::ReadError::BadLinkTarget::inode: u64
+pub ferrosys::btrfs::ReadError::BadLinkTarget::tree: u64
 pub ferrosys::btrfs::ReadError::BadRootItem::objectid: u64
 pub ferrosys::btrfs::ReadError::BadRootItem::source: super::ondisk::ParseError
 pub ferrosys::btrfs::ReadError::BadSubvolume::fault: &'static str
@@ -1648,6 +1652,8 @@ pub ferrosys::btrfs::ReadError::RepeatedDirectory::tree: u64
 pub ferrosys::btrfs::ReadError::RepeatedName::directory: u64
 pub ferrosys::btrfs::ReadError::RepeatedName::name: Vec<u8>
 pub ferrosys::btrfs::ReadError::RepeatedName::tree: u64
+pub ferrosys::btrfs::ReadError::ShortSource::device: u64
+pub ferrosys::btrfs::ReadError::ShortSource::held: u64
 pub ferrosys::btrfs::ReadError::SourceEnds::len: u64
 pub ferrosys::btrfs::ReadError::SourceEnds::logical: u64
 pub ferrosys::btrfs::ReadError::SubvolumeLinks::tree: u64
@@ -1967,6 +1973,7 @@ pub fn ferrosys::FsReader::family(&self) -> crate::finding::Family in impl<R> fe
 pub fn ferrosys::FsTree::bsd_flags(&mut self, node: &Self::Node) -> Result<u32, TreeError>
 pub fn ferrosys::FsTree::check_file_size(&self, path: &[u8], size: u64) -> Result<(), TreeError>
 pub fn ferrosys::FsTree::compressed_form(&mut self, node: &Self::Node) -> Result<Option<CompressedForm>, TreeError>
+pub fn ferrosys::FsTree::content_unit(&self) -> u64
 pub fn ferrosys::FsTree::family(&self) -> Family /* required */
 pub fn ferrosys::FsTree::find(&mut self, path: &[u8]) -> Result<Child<Self::Node>, TreeError> /* required */
 pub fn ferrosys::FsTree::link_target(&mut self, node: &Self::Node) -> Result<Vec<u8>, TreeError> /* required */
