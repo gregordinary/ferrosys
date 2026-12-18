@@ -178,8 +178,8 @@ pub struct Subvolume {
     /// When it was created.
     pub otime: Timestamp,
     /// The subvolume it appears in, or [`None`] for the top-level tree, and for a subvolume
-    /// whose own record of where it is linked leads to no entry naming it, or to a directory
-    /// that does not read.
+    /// whose own record of where it is linked leads to no entry naming it, or to one that does
+    /// not read.
     pub parent: Option<u64>,
     /// The inode of the directory it appears in, within its parent's tree.
     pub parent_dir: u64,
@@ -317,20 +317,23 @@ impl<R: Read + Seek> Reader<R> {
     /// before them, and a strict read answers only for a filesystem it read whole.
     ///
     /// Each subvolume is held to being where the filesystem says it is. The record it keeps of
-    /// the entry it is linked by leads to an entry naming it, the record its parent keeps says
-    /// the same, and its tree holds the directory a path into it continues at. Where the first
-    /// does not hold, no path reaches what the subvolume holds, so a read that went on would
-    /// hand back the filesystem without it and say nothing: a strict open refuses, and a
-    /// lenient one keeps the fault, enters the subvolume at any entry naming it, and reads one
-    /// with no root directory as empty.
+    /// the entry it is linked by leads to an entry naming it, in both of the copies of the entry
+    /// its directory keeps, the record its parent keeps says the same, and its tree holds the
+    /// directory a path into it continues at. Where the first does not hold, no path reaches
+    /// what the subvolume holds, so a read that went on would hand back the filesystem without
+    /// it and say nothing: a strict open refuses, and a lenient one keeps the fault, enters the
+    /// subvolume at any entry naming it, and reads one with no root directory as empty. A copy
+    /// of the entry that does not read is refused by a strict open in the words of what it
+    /// failed on, and kept by a lenient one.
     ///
     /// # Errors
     ///
     /// Whatever [`Volume::open_with`] refuses, and [`ReadError::MissingTree`] where the root
     /// tree holds no record of the top-level filesystem tree. Under [`ReadPolicy::Strict`],
-    /// [`ReadError::LiveLogTree`] where the superblock names a log tree, and
+    /// [`ReadError::LiveLogTree`] where the superblock names a log tree,
     /// [`ReadError::BadSubvolume`] and [`ReadError::SubvolumeLinks`] where a subvolume is
-    /// not where the filesystem says it is.
+    /// not where the filesystem says it is, and whatever a read of the entry it is linked by
+    /// refuses.
     pub fn open_with(src: R, options: &OpenOptions) -> Result<Self, ReadError> {
         let mut volume = Volume::open_with(src, *options)?;
         if has_live_log(&volume) {
@@ -405,14 +408,21 @@ impl<R: Read + Seek> Reader<R> {
                         break;
                     }
                     Ok(false) => {}
-                    Err(_) => unread = true,
+                    // A copy of the entry that does not read. A walk and a lookup each read
+                    // only one of the two, so either may reach the subvolume through the other
+                    // and find it linked nowhere: a strict read refuses here, and a lenient
+                    // one keeps what it met and goes on.
+                    Err(e) => {
+                        self.volume.pass(e)?;
+                        unread = true;
+                    }
                 }
             }
             let Some(link) = held else {
                 if self.policy() == ReadPolicy::Lenient {
                     self.adrift.insert(id);
                 }
-                // As above: a read of the directory the record names stops where this did.
+                // What stopped the record from being followed is kept already.
                 if unread {
                     continue;
                 }
@@ -434,16 +444,26 @@ impl<R: Read + Seek> Reader<R> {
         Ok(())
     }
 
-    /// Whether the entry `link` describes is there and names subvolume `id`.
+    /// Whether the entry `link` describes is there and names subvolume `id`, in both of the
+    /// copies its directory keeps: the one a lookup finds by the name's hash, and the one a walk
+    /// and a listing read at the entry's place in the directory, which is the place the record
+    /// gives.
     fn links_to(&mut self, link: &Link, id: u64) -> Result<bool, ReadError> {
         if self.subvolume(link.parent).is_none() {
             return Ok(false);
         }
-        let location = |entry: &Entry| entry.is_subvolume() && entry.location.objectid == id;
-        Ok(self
+        let names_it = |entry: &Entry| entry.is_subvolume() && entry.location.objectid == id;
+        let found = self
             .entries_named(link.parent, link.dir, &link.name)?
             .iter()
-            .any(location))
+            .any(names_it);
+        if !found {
+            return Ok(false);
+        }
+        Ok(self
+            .entries_at(link.parent, link.dir, link.sequence)?
+            .iter()
+            .any(|entry| entry.name == link.name && names_it(entry)))
     }
 
     /// Keep `fault`, a subvolume's, where the policy goes on past it.
@@ -699,25 +719,43 @@ impl<R: Read + Seek> Reader<R> {
     /// Every entry found by `name` in directory `dir` of `tree`, through the copies keyed by
     /// the name's hash.
     fn entries_named(&mut self, tree: u64, dir: u64, name: &[u8]) -> Result<Vec<Entry>, ReadError> {
-        let root = self.tree_root(tree)?;
         let key = DiskKey::new(dir, ItemType::DIR_ITEM, name_hash(name));
+        // The hashed copy of an entry does not carry its sequence number; the indexed copy is
+        // keyed by it. A caller that needs the order asks `read_dir`, which reads the copy that
+        // has it.
+        let mut entries = self.entries_keyed(tree, key, 0)?;
+        entries.retain(|entry| entry.name == name);
+        Ok(entries)
+    }
+
+    /// Every entry directory `dir` of `tree` lists at place `index`, through the copy keyed by
+    /// it. One, where the directory describes itself consistently.
+    fn entries_at(&mut self, tree: u64, dir: u64, index: u64) -> Result<Vec<Entry>, ReadError> {
+        let key = DiskKey::new(dir, ItemType::DIR_INDEX, index);
+        self.entries_keyed(tree, key, index)
+    }
+
+    /// Every entry the directory item of `tree` keyed `key` holds, each given `index` as its
+    /// place, and none where the tree holds no such item.
+    fn entries_keyed(
+        &mut self,
+        tree: u64,
+        key: DiskKey,
+        index: u64,
+    ) -> Result<Vec<Entry>, ReadError> {
+        let root = self.tree_root(tree)?;
         let Some(found) = self.volume.tree(root).find_exact(key)? else {
             return Ok(Vec::new());
         };
         let mut entries = Vec::new();
         for_each_packed::<DirItem, _>(&found.data, |head, tail| {
-            let (stored, _) = head.split(tail);
-            if stored == name {
-                entries.push(Entry {
-                    name: stored.to_vec(),
-                    kind: head.kind,
-                    location: head.location,
-                    // The hashed copy of an entry does not carry its sequence number; the
-                    // indexed copy is keyed by it. A caller that needs the order asks
-                    // `read_dir`, which reads the copy that has it.
-                    index: 0,
-                });
-            }
+            let (name, _) = head.split(tail);
+            entries.push(Entry {
+                name: name.to_vec(),
+                kind: head.kind,
+                location: head.location,
+                index,
+            });
             true
         })?;
         Ok(entries)
@@ -3370,6 +3408,14 @@ mod tests {
 
     /// The same, with `extra` among the top-level tree's items.
     fn a_filesystem_with_a_subvolume_and(extra: Vec<(DiskKey, Vec<u8>)>) -> Forge {
+        let mut top = the_top_level_items();
+        top.extend(extra);
+        a_filesystem_with_a_subvolume_under(top)
+    }
+
+    /// The top-level tree's items of the filesystem above: a file, and the entry the subvolume
+    /// is linked by.
+    fn the_top_level_items() -> Vec<(DiskKey, Vec<u8>)> {
         let mut top = vec![
             (
                 DiskKey::new(ROOT_DIR, ItemType::INODE_ITEM, 0),
@@ -3399,8 +3445,11 @@ mod tests {
             DiskKey::new(SUB_ID, ItemType::ROOT_ITEM, u64::MAX),
             DirEntryType::Dir,
         ));
-        top.extend(extra);
+        top
+    }
 
+    /// The filesystem above, with `top` as the top-level tree's items.
+    fn a_filesystem_with_a_subvolume_under(top: Vec<(DiskKey, Vec<u8>)>) -> Forge {
         let mut sub = vec![
             (
                 DiskKey::new(ROOT_DIR, ItemType::INODE_ITEM, 0),
@@ -3610,6 +3659,62 @@ mod tests {
         assert_eq!(paths_of(&mut reader), whole);
         assert_eq!(reader.subvolumes()[1].name, b"nested");
         assert!(reader.scan().is_clean());
+    }
+
+    #[test]
+    fn a_subvolume_is_held_to_both_copies_of_the_entry_it_is_linked_by() {
+        // A walk and a listing reach the subvolume through the copy of its entry kept at the
+        // entry's place in the directory, and a lookup through the copy found by the name's
+        // hash. A link held through one of the two says nothing of a read that goes through
+        // the other: where the other names something else, or does not read, the read would
+        // find the subvolume linked nowhere and hand back an empty directory for it.
+        let edited = |kind: ItemType, edit: fn(&mut Vec<u8>)| {
+            let mut top = the_top_level_items();
+            let (_, record) = top
+                .iter_mut()
+                .find(|(key, record)| key.kind == kind && record.ends_with(b"nested"))
+                .expect("the entry the subvolume is linked by");
+            edit(record);
+            a_filesystem_with_a_subvolume_under(top)
+        };
+        // The copy a walk reads names a subvolume the filesystem does not have. The record of
+        // where a location begins is its first eight bytes.
+        let listed_elsewhere = edited(ItemType::DIR_INDEX, |record| {
+            record[..8].copy_from_slice(&(SUB_ID + 1).to_le_bytes());
+        });
+        assert!(matches!(
+            Reader::open(listed_elsewhere.source()).err(),
+            Some(ReadError::BadSubvolume { tree: SUB_ID, fault })
+                if fault.contains("does not name it")
+        ));
+        let mut reader = open_leniently(&listed_elsewhere);
+        assert!(
+            passed(&reader)
+                .iter()
+                .any(|said| said.contains("does not name it")),
+            "{:?}",
+            passed(&reader)
+        );
+        // The lookup's copy still names it, and a lenient read enters it there.
+        let within = reader.lookup(b"/nested/within").expect("the file");
+        assert_eq!(reader.read_data(&within).expect("its bytes"), b"inside");
+        assert!(!reader.scan().is_clean());
+
+        // The copy a lookup reads does not frame: its name runs past the item.
+        let unframed = edited(ItemType::DIR_ITEM, |record| {
+            record[27..29].copy_from_slice(&200u16.to_le_bytes());
+        });
+        assert!(matches!(
+            Reader::open(unframed.source()).err(),
+            Some(ReadError::Parse(_))
+        ));
+        let mut reader = open_leniently(&unframed);
+        assert_eq!(
+            paths_of(&mut reader),
+            ["", "/above", "/nested", "/nested/within"]
+        );
+        assert!(!passed(&reader).is_empty());
+        assert!(!reader.scan().is_clean());
     }
 
     #[test]

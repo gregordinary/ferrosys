@@ -231,12 +231,13 @@ fn label_text(label: &[u8]) -> String {
 ///
 /// The top-level tree is a subvolume like the others and is the one no directory entry names:
 /// it is what a mount reaches with no `subvol=` at all. Any other with no name is one whose
-/// records lead to no entry naming it, which a damaged filesystem read leniently can hold.
+/// records lead to no entry naming it, or to one that does not read, which a damaged
+/// filesystem read leniently can hold. The findings say which.
 fn subvolume_name(id: u64, name: &[u8]) -> String {
     if id == ferrosys::btrfs::ondisk::objectid::FS_TREE {
         "<top-level>".to_string()
     } else if name.is_empty() {
-        "<linked by no entry>".to_string()
+        "<no entry found linking it>".to_string()
     } else {
         render::printable(name)
     }
@@ -399,7 +400,8 @@ mod tests {
         // report says what it is instead of showing an empty cell.
         assert_eq!(subvolume_name(5, b""), "<top-level>");
         assert_eq!(subvolume_name(256, b"@home"), "@home");
-        // And it is the one that is, so a subvolume nothing links to is not a second of them.
-        assert_eq!(subvolume_name(257, b""), "<linked by no entry>");
+        // And it is the one that is, so a subvolume no entry was found linking is not a second
+        // of them.
+        assert_eq!(subvolume_name(257, b""), "<no entry found linking it>");
     }
 }

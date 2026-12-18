@@ -2508,16 +2508,17 @@ fn amend_item(
 /// each of these is one value of one record the baseline wrote, changed so that the checker
 /// rejects the filesystem and a read of it would lose files or bytes with nothing said.
 ///
-/// A subvolume's files are reached by way of the records of the entry it is linked by, a
-/// directory's by way of its inode being a directory, and a file's bytes by way of a record
-/// that says they were written. The gate holds both directions: the strict read refuses, and
-/// the scan of a lenient one is not clean. And it holds a lenient read's account of what it
-/// went on past to the strict read, both ways: each of these leaves something in it, and the
-/// control, which a strict read gets through whole, leaves it empty.
+/// A subvolume's files are reached by way of the records of the entry it is linked by and of
+/// both copies of that entry its directory keeps, a directory's by way of its inode being a
+/// directory, and a file's bytes by way of a record that says they were written. The gate
+/// holds both directions: the strict read refuses, and the scan of a lenient one is not clean.
+/// And it holds a lenient read's account of what it went on past to the strict read, both
+/// ways: each of these leaves something in it, and the control, which a strict read gets
+/// through whole, leaves it empty.
 #[test]
 #[cfg(feature = "btrfs")]
 fn what_the_checker_rejects_and_a_read_would_lose_is_refused_and_named() {
-    use ferrosys::btrfs::ondisk::{Header, ItemType, objectid};
+    use ferrosys::btrfs::ondisk::{Header, ItemType, name_hash, objectid};
     use ferrosys::btrfs::{OpenOptions, ReadPolicy, Reader, Volume};
 
     if !suite_ready() {
@@ -2584,8 +2585,21 @@ fn what_the_checker_rejects_and_a_read_would_lose_is_refused_and_named() {
     let root_item = (sub, ItemType::ROOT_ITEM, 0);
     let backref = (sub, ItemType::ROOT_BACKREF, objectid::FS_TREE);
     let forward = (objectid::FS_TREE, ItemType::ROOT_REF, sub);
+    // The two copies the top-level root directory keeps of the entry the subvolume is linked
+    // by: the one a lookup finds by the name's hash, and the one a walk reads at the entry's
+    // place in the directory.
+    let top_dir = objectid::FIRST_FREE;
+    let place = {
+        let mut reader = Reader::open(File::open(&healthy).expect("open")).expect("it opens");
+        let root = reader.root().expect("the root directory");
+        let listed = reader.read_dir(&root).expect("its entries");
+        let found = listed.iter().find(|entry| entry.name == b"dir");
+        found.expect("the entry the subvolume is linked by").index
+    };
+    let found_by_name = (top_dir, ItemType::DIR_ITEM, name_hash(b"dir"));
+    let listed_at = (top_dir, ItemType::DIR_INDEX, place);
     type Change = Box<dyn Fn(&Path)>;
-    let rows: [(&str, Change); 9] = [
+    let rows: [(&str, Change); 11] = [
         (
             "the subvolume's own record names another directory",
             Box::new(move |image| amend_item(image, root_tree, backref, |data| data[0] ^= 1)),
@@ -2601,6 +2615,25 @@ fn what_the_checker_rejects_and_a_read_would_lose_is_refused_and_named() {
         (
             "the parent's record names another entry",
             Box::new(move |image| amend_item(image, root_tree, forward, |data| data[18] ^= 1)),
+        ),
+        (
+            // A location begins with the id of what it names.
+            "the copy of the entry a walk reads names another subvolume",
+            Box::new(move |image| {
+                amend_item(image, fs_tree, listed_at, |data| {
+                    data[..8].copy_from_slice(&(sub + 1).to_le_bytes());
+                });
+            }),
+        ),
+        (
+            // A directory entry's name length is the two bytes after its location, its
+            // transaction and its data length.
+            "the copy of the entry a lookup reads does not frame",
+            Box::new(move |image| {
+                amend_item(image, fs_tree, found_by_name, |data| {
+                    data[27..29].copy_from_slice(&200u16.to_le_bytes());
+                });
+            }),
         ),
         (
             "the root item counts a record that is not there",
