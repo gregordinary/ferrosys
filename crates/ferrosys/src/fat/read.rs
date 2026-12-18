@@ -90,7 +90,7 @@ use super::table;
 
 /// The subsystem a deviation was found in.
 ///
-/// A FAT volume has four, and they are not ext's: there is no superblock, no group
+/// A FAT volume has five, and they are not ext's: there is no superblock, no group
 /// descriptor, and no extent tree, and a family's own words for its own parts are the whole
 /// reason a category stays with its family rather than hoisting.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -104,6 +104,10 @@ pub enum Category {
     AllocationTable,
     /// A directory, its entries, or the long names they carry.
     Directory,
+    /// The data area, the clusters files and directories are stored in, where a deviation is
+    /// one of the area itself rather than of what a cluster of it holds: the source ending
+    /// inside it.
+    DataArea,
     /// The source the filesystem is read from, rather than the filesystem: a read the
     /// source failed for a reason other than ending. A scan holds these apart from its
     /// findings, as [`source_failures`](crate::ScanReport::source_failures).
@@ -119,6 +123,7 @@ impl Category {
             Category::InfoSector => "information sector",
             Category::AllocationTable => "allocation table",
             Category::Directory => "directory",
+            Category::DataArea => "data area",
             Category::Source => "source",
         }
     }
@@ -1157,8 +1162,9 @@ impl ReadError {
                 Severity::Structural,
                 match *region {
                     RESERVED_REGION => Category::BootSector,
+                    TABLE_REGION => Category::AllocationTable,
                     ROOT_REGION => Category::Directory,
-                    _ => Category::AllocationTable,
+                    _ => Category::DataArea,
                 },
                 at(Some(*sector), None, None),
             ),
@@ -7026,6 +7032,22 @@ mod tests {
             }
         );
         assert_eq!(findings_naming(&bytes, &format!("{bad:#x}")).len(), 1);
+    }
+
+    #[test]
+    fn a_source_ending_is_filed_under_the_part_of_the_volume_it_ends_in() {
+        // Where the source ends is a region of the volume, and the region is the subsystem a
+        // scan files the finding under: the source ending among the clusters is not a fault
+        // of the table that allocates them.
+        for (region, category) in [
+            (RESERVED_REGION, Category::BootSector),
+            (TABLE_REGION, Category::AllocationTable),
+            (ROOT_REGION, Category::Directory),
+            (DATA_REGION, Category::DataArea),
+        ] {
+            let err = ReadError::SourceEnds { sector: 9, region };
+            assert_eq!(err.anomaly().category, category, "{region}");
+        }
     }
 
     #[test]

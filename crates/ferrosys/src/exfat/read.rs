@@ -98,7 +98,7 @@ const MAX_UPCASE_BYTES: u64 = 2 * 0x1_0000;
 
 /// The subsystem a deviation was found in.
 ///
-/// exFAT has five, and they are neither ext's nor FAT's: there is no superblock and no group
+/// exFAT has six, and they are neither ext's nor FAT's: there is no superblock and no group
 /// descriptor, and the two things FAT keeps in one allocation table are two structures here —
 /// the table says what chains where and the bitmap says what is in use, and a volume can be
 /// wrong about either alone.
@@ -115,6 +115,10 @@ pub enum Category {
     UpcaseTable,
     /// A directory, an entry set in it, or a name one carries.
     Directory,
+    /// The cluster heap, the clusters streams and directories are stored in, where a deviation
+    /// is one of the heap itself rather than of what a cluster of it holds: the source ending
+    /// inside it.
+    ClusterHeap,
     /// The source the filesystem is read from, rather than the filesystem: a read the
     /// source failed for a reason other than ending. A scan holds these apart from its
     /// findings, as [`source_failures`](crate::ScanReport::source_failures).
@@ -131,6 +135,7 @@ impl Category {
             Category::AllocationBitmap => "allocation bitmap",
             Category::UpcaseTable => "up-case table",
             Category::Directory => "directory",
+            Category::ClusterHeap => "cluster heap",
             Category::Source => "source",
         }
     }
@@ -1333,7 +1338,8 @@ impl ReadError {
                 Severity::Structural,
                 match *region {
                     BOOT_REGIONS => Category::BootRegion,
-                    _ => Category::AllocationTable,
+                    TABLE_REGION => Category::AllocationTable,
+                    _ => Category::ClusterHeap,
                 },
                 Location::at_sector(*sector),
             ),
@@ -8746,6 +8752,21 @@ mod tests {
             .expect("look up");
         let attrs = r.stat(&node, &Synthesis::new()).expect("stat");
         assert_eq!(attrs.meta.mode & 0o222, 0);
+    }
+
+    #[test]
+    fn a_source_ending_is_filed_under_the_part_of_the_volume_it_ends_in() {
+        // Where the source ends is a region of the volume, and the region is the subsystem a
+        // scan files the finding under: the source ending among the clusters is not a fault
+        // of the table that allocates them.
+        for (region, category) in [
+            (BOOT_REGIONS, Category::BootRegion),
+            (TABLE_REGION, Category::AllocationTable),
+            (HEAP_REGION, Category::ClusterHeap),
+        ] {
+            let err = ReadError::SourceEnds { sector: 9, region };
+            assert_eq!(err.anomaly().category, category, "{region}");
+        }
     }
 
     #[test]
