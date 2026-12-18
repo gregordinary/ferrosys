@@ -3008,9 +3008,64 @@ fn a_file_whose_content_does_not_read_is_written_as_zeros_and_named() {
         let out = run(&args);
         assert_eq!(code(&out), DEVIATED, "{mode:?}");
         let said = String::from_utf8_lossy(&out.stderr);
-        assert!(said.contains("/b: read past damage"), "{mode:?}: {said}");
+        assert!(
+            said.contains("/b: read on past what --strict refuses"),
+            "{mode:?}: {said}"
+        );
     }
     assert_eq!(run(&["extract", path, "--cat", "/b"]).stdout, [0]);
+}
+
+#[test]
+fn a_file_reached_past_a_deviation_is_named_whatever_its_content_holds() {
+    // A short name beside the file's carries a byte above ASCII, and the volume names no code
+    // page: the root is listed past a deviation. The file's own bytes read whole, and it is the
+    // one file the run hands out, so it is named.
+    let dir = scratch();
+    let archive = at(&dir, "tree.tar");
+    let mut b = tar::Builder::new(Vec::new());
+    for name in ["ROOTA.TXT", "ROOTB.TXT"] {
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(tar::EntryType::Regular);
+        h.set_size(5);
+        h.set_mode(0o644);
+        h.set_uid(0);
+        h.set_gid(0);
+        h.set_mtime(1_700_000_000);
+        h.set_cksum();
+        b.append_data(&mut h, name, &b"hello"[..]).expect("append");
+    }
+    std::fs::write(&archive, b.into_inner().expect("archive")).expect("write");
+    let image = at(&dir, "fat.img");
+    let (_, options) = every_family()
+        .into_iter()
+        .find(|(family, _)| *family == "fat32")
+        .expect("FAT");
+    let mut argv = vec!["format", "-t", "fat32"];
+    argv.extend_from_slice(&options);
+    argv.extend_from_slice(&[
+        "--from-tar",
+        archive.to_str().expect("a text path"),
+        image.to_str().expect("a text path"),
+    ]);
+    ok(&argv);
+    let mut bytes = std::fs::read(&image).expect("read");
+    let at = bytes
+        .windows(11)
+        .position(|w| w == b"ROOTA   TXT")
+        .expect("the entry");
+    bytes[at + 4] = 0xc9;
+    std::fs::write(&image, &bytes).expect("write");
+
+    let path = image.to_str().expect("a text path");
+    let out = run(&["extract", path, "--cat", "/ROOTB.TXT"]);
+    assert_eq!(code(&out), DEVIATED);
+    assert_eq!(out.stdout, b"hello");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        said.contains("/ROOTB.TXT: read on past what --strict refuses"),
+        "{said}"
+    );
 }
 
 /// What an archive cannot hold is met before the destination is touched, atomic or not: a

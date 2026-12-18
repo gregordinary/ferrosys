@@ -536,9 +536,13 @@ where
 }
 
 /// Name, on the standard error, an entry that was handed out by reading past a deviation.
+///
+/// What the read went past is named beside it, and what it made of it: zeros where the image
+/// gives nothing, the bytes as they stand where they fail a check, and a copy that holds where
+/// one copy is damaged and another is not. The line says what holds of every one of those.
 fn note_damaged(path: &[u8]) {
     noteln!(
-        "{}: {}: read past damage, so what was written may not be what it held",
+        "{}: {}: read on past what --strict refuses",
         crate::args::TOOL,
         render::printable(path)
     );
@@ -601,12 +605,13 @@ where
     match args.mode {
         ExtractMode::Cat(path) => {
             let (node, size) = file_at(reader, &path)?;
-            let mut past = false;
             to_stdout(|out| {
-                past = ferrosys::write_content(reader, &node, size, out)?;
+                ferrosys::write_content(reader, &node, size, out)?;
                 Ok(())
             })?;
-            if past {
+            // The one file is all the run hands out, so whatever the reader went on past to
+            // reach it, open it, or read it was gone past for this file.
+            if !reader.passed_deviations().is_empty() {
                 note_damaged(&path);
             }
             Ok(())
