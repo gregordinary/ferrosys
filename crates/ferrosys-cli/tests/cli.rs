@@ -2652,8 +2652,8 @@ acls = {x["name"]: x for x in home["xattrs"]}
 acl = acls["system.posix_acl_access"]
 assert "user:1000:rw-" in acl["acl"], acl
 assert acl["value_hex"], acl
-# An entry with no attributes carries no xattrs key rather than an empty one.
-assert "xattrs" not in by_path["/etc"], by_path["/etc"]
+# An entry with no attributes says so: the family records them, so the key is there, empty.
+assert by_path["/etc"]["xattrs"] == [], by_path["/etc"]
 "#;
     let listing = ok(&["extract", path, "--list", "--json"]);
     assert_json(judge, &listing);
@@ -3840,11 +3840,12 @@ fn a_fat_report_omits_what_the_format_has_no_answer_for() {
 
     let json =
         String::from_utf8(ok(&["extract", path, "--stat", "/readme.txt", "--json"])).expect("text");
-    // FAT has no inode numbers and no second name for a node. The fields are absent
-    // rather than null or zero: a zero would be this tool answering a question the format
-    // never asked.
+    // FAT has no inode numbers, no second name for a node and no extended attributes. The
+    // fields are absent rather than null, zero or empty: a zero would be this tool answering a
+    // question the format never asked.
     assert!(!json.contains("\"inode\""), "{json}");
     assert!(!json.contains("\"links\""), "{json}");
+    assert!(!json.contains("\"xattrs\""), "{json}");
     // What the report *did* fill in is named, in the spelling `--accept-loss` reads.
     assert!(json.contains("\"synthesized\":["), "{json}");
     assert!(json.contains("\"ownership\""), "{json}");

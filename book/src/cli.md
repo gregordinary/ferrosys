@@ -1589,13 +1589,14 @@ The listing is written as the walk reaches each name, in text and in JSON alike.
 a tree costs its walk, and not the length of the listing.
 
 A field the family has no notion of is **absent** rather than null or zero. A FAT entry
-carries no `inode` and no `links`, because the format has neither inode numbers nor a
-second name for a node. A one there would be this tool answering a question the format never
-asked. What it does carry is a `synthesized` list naming the properties the report filled in
-rather than read. That list is always present, empty or not, so "the image recorded
-everything" and "this document did not say" stay distinguishable. In the table the
-link-count column reads `-` for such a family, which keeps the columns where a reader
-expects them.
+carries no `inode`, no `links` and no `xattrs`, because the format has neither inode numbers
+nor a second name for a node nor extended attributes. A one there would be this tool
+answering a question the format never asked. What it does carry is a `synthesized` list
+naming the properties the report filled in rather than read. That list is always present,
+empty or not, so "the image recorded everything" and "this document did not say" stay
+distinguishable. `xattrs` is the same on a family that records attributes: present, and empty
+where the node has none. In the table the link-count column reads `-` for a family that counts
+no links, which keeps the columns where a reader expects them.
 
 ### One path's metadata
 

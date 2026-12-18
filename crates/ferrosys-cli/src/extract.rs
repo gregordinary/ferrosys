@@ -93,7 +93,7 @@ use ferrosys::ArchiveSink;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use ferrosys::DirectorySink;
 use ferrosys::{
-    Attributes, Direction, FidelityReport, FsReader, FsTree, Limits, NodeKind, OpenOptions,
+    Attributes, Direction, Family, FidelityReport, FsReader, FsTree, Limits, NodeKind, OpenOptions,
     PassedDeviations, Property, ReadPolicy, Synthesis, Timestamp, Xattr,
 };
 
@@ -614,7 +614,8 @@ where
         ExtractMode::Stat { path, json } => {
             let described = family.one(reader, &path, &args.synthesis)?;
             let text = if json {
-                stat_json(&described, lenient, reader.passed_deviations())
+                let recorded = records_xattrs(reader.family());
+                stat_json(&described, recorded, lenient, reader.passed_deviations())
             } else {
                 stat_table(&described)
             };
@@ -740,9 +741,10 @@ fn list<R: FsTree, D: Describe<R>>(
     if let Some(document) = &document {
         out.write_all(document.head().as_bytes()).map_err(written)?;
     }
+    let recorded = records_xattrs(reader.family());
     family.each(reader, synthesis, json, &mut |e| {
         let text = match &mut document {
-            Some(document) => document.element(|j| list_entry(j, &e)),
+            Some(document) => document.element(|j| list_entry(j, &e, recorded)),
             None => list_row(&e),
         };
         out.write_all(text.as_bytes()).map_err(written)
@@ -966,8 +968,9 @@ fn stat_table(e: &Described) -> String {
     rows.finish()
 }
 
-/// One path's metadata as a machine reads it, attributes included.
-fn stat_json(e: &Described, lenient: bool, passed: &PassedDeviations) -> String {
+/// One path's metadata as a machine reads it, with its attributes where `recorded` says the
+/// family records them.
+fn stat_json(e: &Described, recorded: bool, lenient: bool, passed: &PassedDeviations) -> String {
     crate::json::document(|o| {
         let mut j = o.obj("entry");
         entry_fields(&mut j, e);
@@ -986,7 +989,9 @@ fn stat_json(e: &Described, lenient: bool, passed: &PassedDeviations) -> String 
             d.u64("minor", u64::from(minor));
             d.end();
         }
-        xattr_fields(&mut j, &e.attrs.xattrs);
+        if recorded {
+            xattr_fields(&mut j, &e.attrs.xattrs);
+        }
         j.end();
         how_read(o, lenient, passed);
     })
@@ -1016,11 +1021,23 @@ fn list_row(e: &Described) -> String {
     s
 }
 
-/// One entry of the listing a machine reads.
-fn list_entry(j: &mut Object<'_>, e: &Described) {
+/// One entry of the listing a machine reads: its attributes, empty or not, where `recorded`
+/// says the family records them, and no `xattrs` field where it has no such thing.
+fn list_entry(j: &mut Object<'_>, e: &Described, recorded: bool) {
     entry_fields(j, e);
-    if !e.attrs.xattrs.is_empty() {
+    if recorded {
         xattr_fields(j, &e.attrs.xattrs);
+    }
+}
+
+/// Whether `family` records extended attributes: what decides whether a document's entry says
+/// what a node's are, empty or not, or says nothing of them.
+fn records_xattrs(family: Family) -> bool {
+    match family {
+        Family::Fat | Family::ExFat => false,
+        Family::Ext | Family::Btrfs | Family::Apfs => true,
+        // A family this build of the tool does not know records what its reader says.
+        _ => true,
     }
 }
 
@@ -1167,7 +1184,7 @@ mod tests {
         let mut document = crate::json::Streamed::new("entries");
         let mut out = document.head();
         for e in entries {
-            out.push_str(&document.element(|j| list_entry(j, e)));
+            out.push_str(&document.element(|j| list_entry(j, e, true)));
         }
         out.push_str(&document.tail(|o| how_read(o, false, &PassedDeviations::new())));
         out
@@ -1218,11 +1235,33 @@ mod tests {
     }
 
     #[test]
+    fn attributes_are_stated_where_the_family_records_them_and_absent_where_it_has_none() {
+        // A family that records extended attributes says what a node's are, none included, in
+        // a listing as in a stat. One that has no such thing says nothing of them.
+        let e = described(NodeKind::File { size: 9 });
+        let sound = PassedDeviations::new();
+        let entry = |recorded| {
+            let mut document = crate::json::Streamed::new("entries");
+            document.element(|j| list_entry(j, &e, recorded))
+        };
+        assert!(entry(true).contains("\"xattrs\":[]"), "{}", entry(true));
+        assert!(stat_json(&e, true, false, &sound).contains("\"xattrs\":[]"));
+        assert!(!entry(false).contains("xattrs"), "{}", entry(false));
+        assert!(!stat_json(&e, false, false, &sound).contains("xattrs"));
+        for family in [Family::Fat, Family::ExFat] {
+            assert!(!records_xattrs(family));
+        }
+        for family in [Family::Ext, Family::Btrfs, Family::Apfs] {
+            assert!(records_xattrs(family));
+        }
+    }
+
+    #[test]
     fn a_nodes_bsd_flags_are_reported_where_it_records_any() {
         let mut e = described(NodeKind::Directory);
         assert!(!stat_table(&e).contains("BSD flags:"));
         let sound = PassedDeviations::new();
-        assert!(!stat_json(&e, false, &sound).contains("bsd_flags"));
+        assert!(!stat_json(&e, true, false, &sound).contains("bsd_flags"));
         e.flags = Some(0x8000);
         let table = stat_table(&e);
         assert!(
@@ -1231,7 +1270,7 @@ mod tests {
                 .any(|l| l.starts_with("BSD flags:") && l.ends_with(" 0x00008000")),
             "{table}"
         );
-        assert!(stat_json(&e, false, &sound).contains("\"bsd_flags\":32768"));
+        assert!(stat_json(&e, true, false, &sound).contains("\"bsd_flags\":32768"));
     }
 
     #[test]
