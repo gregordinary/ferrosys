@@ -886,10 +886,14 @@ impl<R: Read + Seek> Reader<R> {
     /// attributes holding the bytes [`Acl::encode`](crate::Acl::encode) produces, like every
     /// other value here.
     ///
+    /// A record that does not frame as a name and a value is refused by a strict read. A
+    /// lenient one keeps the fault and hands back every attribute that frames: those ahead of
+    /// the fault in its record, and those of the node's other records.
+    ///
     /// # Errors
     ///
-    /// Whatever a walk of the tree refuses, and [`ReadError::BadXattr`] where a record does not
-    /// frame as a name and a value.
+    /// Whatever a walk of the tree refuses, and under a strict read [`ReadError::BadXattr`]
+    /// where a record does not frame as a name and a value.
     pub fn xattrs(&mut self, node: &Node) -> Result<Vec<Xattr>, ReadError> {
         if node.stub {
             return Ok(Vec::new());
@@ -912,21 +916,18 @@ impl<R: Read + Seek> Reader<R> {
                     });
                     true
                 });
-                match framed {
-                    Ok(()) => true,
-                    Err(_) => {
-                        failure = Some(ReadError::BadXattr {
-                            tree: node.tree,
-                            inode: node.inode,
-                        });
-                        false
-                    }
+                if framed.is_err() {
+                    failure.get_or_insert(ReadError::BadXattr {
+                        tree: node.tree,
+                        inode: node.inode,
+                    });
                 }
+                true
             })?;
-        match failure {
-            Some(e) => Err(e),
-            None => Ok(out),
+        if let Some(fault) = failure {
+            self.volume.pass(fault)?;
         }
+        Ok(out)
     }
 
     /// Fill `buf` from `offset` in a regular file, returning how many bytes were placed.
@@ -5039,6 +5040,46 @@ mod tests {
         // A node with none has none, rather than the previous node's.
         let root = reader.root().expect("the root");
         assert!(reader.xattrs(&root).expect("no attributes").is_empty());
+    }
+
+    #[test]
+    fn an_attribute_that_does_not_frame_is_refused_strictly_and_read_past_leniently() {
+        // Two records of one file's attributes, the first holding a name that runs past the
+        // record. A strict read refuses the file's attributes; a lenient one keeps the fault and
+        // the attribute that frames, so one damaged attribute stops neither a stat nor a walk.
+        let mut broken = crate::btrfs::forge::xattr_item(b"user.broken", b"lost");
+        broken[27..29].copy_from_slice(&200u16.to_le_bytes());
+        let mut items = vec![
+            (
+                DiskKey::new(257, ItemType::INODE_ITEM, 0),
+                inode_item(MODE_REG | 0o644, 0, 1),
+            ),
+            (DiskKey::new(257, ItemType::XATTR_ITEM, 1), broken),
+            (
+                DiskKey::new(257, ItemType::XATTR_ITEM, 2),
+                crate::btrfs::forge::xattr_item(b"user.kept", b"held"),
+            ),
+        ];
+        items.extend(root_entry(2, b"file", 257, DirEntryType::RegFile));
+        let forge = a_filesystem_holding(items);
+        let mut strict = open(&forge);
+        let file = strict.lookup(b"/file").expect("the file");
+        assert!(matches!(
+            strict.xattrs(&file),
+            Err(ReadError::BadXattr { inode: 257, .. })
+        ));
+        let mut lenient = open_leniently(&forge);
+        let attributes = FsTree::stat(&mut lenient, &file, &Synthesis::default())
+            .expect("a lenient stat")
+            .xattrs;
+        assert_eq!(
+            attributes,
+            vec![Xattr {
+                name: b"user.kept".to_vec(),
+                value: b"held".to_vec(),
+            }]
+        );
+        assert_eq!(passed(&lenient).len(), 1, "{:?}", passed(&lenient));
     }
 
     #[test]
