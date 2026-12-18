@@ -7858,7 +7858,7 @@ impl<R: Read + Seek> Reader<R> {
             }
             for region in inline_dir_regions(inode)? {
                 if self
-                    .read_entries(&region, Place::Later, &mut visit)?
+                    .read_entries(&region, Place::Later, false, &mut visit)?
                     .is_break()
                 {
                     return Ok(());
@@ -7877,6 +7877,7 @@ impl<R: Read + Seek> Reader<R> {
         };
         // The blocks past the size hold entries as the ones it covers do, so a read that goes
         // on past a size that is wrong lists them.
+        let covered = map.blocks.len() as u64;
         for (logical, phys) in (0..).zip(map.blocks.into_iter().chain(map.past)) {
             // A directory block a mapping does not name holds no entries, and one it names
             // twice holds them once.
@@ -7887,7 +7888,12 @@ impl<R: Read + Seek> Reader<R> {
             let count_offset = index_count_offset(logical, root_indexed, &interior);
             self.hold_dir_block(seal, phys, &block, count_offset)?;
             if self
-                .read_entries(&block, Place::of_block(logical, whose), &mut visit)?
+                .read_entries(
+                    &block,
+                    Place::of_block(logical, whose),
+                    logical >= covered,
+                    &mut visit,
+                )?
                 .is_break()
             {
                 return Ok(());
@@ -8056,14 +8062,19 @@ impl<R: Read + Seek> Reader<R> {
 
     /// What a read does with a directory record's fault: refuse it where the policy is fatal
     /// at it, and otherwise keep it in `passed` and go on, with a record whose name or
-    /// reference is the fault left out. A record that does not frame is refused whatever the
-    /// policy, since the directory past it cannot be listed.
+    /// reference is the fault left out.
+    ///
+    /// A record that does not frame is refused whatever the policy in a block the directory's
+    /// size covers, since the directory past it cannot be listed. In a block mapped `past` the
+    /// size, which the size already leaves out, it ends that block, and a read that goes on
+    /// past the size goes on past it too.
     fn read_record_fault(
         policy: ReadPolicy,
+        past: bool,
         passed: &mut Vec<ReadError>,
     ) -> impl FnMut(RecordFault, ReadError) -> Result<(), ReadError> {
         move |kind, e| match kind {
-            RecordFault::Framing => Err(e),
+            RecordFault::Framing if !past => Err(e),
             _ if policy.is_fatal(e.anomaly().severity) => Err(e),
             _ => {
                 passed.push(e);
@@ -8074,11 +8085,12 @@ impl<R: Read + Seek> Reader<R> {
 
     /// Walk the records of one run as a read does: [`for_each_entry_in_block`](
     /// Self::for_each_entry_in_block) with each fault held to the policy, and kept where the
-    /// read goes on past it.
+    /// read goes on past it. `past` says the run is a block mapped past the directory's size.
     fn read_entries<F>(
         &mut self,
         block: &[u8],
         place: Place,
+        past: bool,
         visit: &mut F,
     ) -> Result<std::ops::ControlFlow<()>, ReadError>
     where
@@ -8090,7 +8102,7 @@ impl<R: Read + Seek> Reader<R> {
             place,
             Names::Plain,
             None,
-            &mut Self::read_record_fault(self.policy, &mut passed),
+            &mut Self::read_record_fault(self.policy, past, &mut passed),
             visit,
         );
         for fault in &passed {
@@ -8228,7 +8240,7 @@ impl<R: Read + Seek> Reader<R> {
             own: Some(number),
             parent: None,
         };
-        let _ = self.read_entries(&index.root, Place::First(whose), &mut |_| {
+        let _ = self.read_entries(&index.root, Place::First(whose), false, &mut |_| {
             Ok(std::ops::ControlFlow::Continue(()))
         })?;
         let hash = dir_hash(name, index.version, index.signedness, &self.sb.hash_seed);
@@ -8246,7 +8258,7 @@ impl<R: Read + Seek> Reader<R> {
             };
             let mut found = 0;
             let place = Place::of_block(u64::from(entries[*at].block), whose);
-            let hit = self.read_entries(&leaf, place, &mut |entry: Entry| {
+            let hit = self.read_entries(&leaf, place, false, &mut |entry: Entry| {
                 Ok(if entry.name == name {
                     found = entry.inode;
                     std::ops::ControlFlow::Break(())
@@ -13601,6 +13613,68 @@ mod tests {
                 r.lookup(&path).expect("a lenient lookup");
                 assert!(!r.passed_deviations().is_empty(), "{what}");
             }
+        }
+    }
+
+    #[test]
+    fn a_block_past_a_directorys_size_that_holds_no_records_ends_there() {
+        // A directory of one block whose map names a second, past its size, holding a file's
+        // bytes rather than records. A strict read refuses the directory for its size. A
+        // lenient one lists every name the directory's own block holds, keeps that the block
+        // past the size does not frame, and goes on to the rest of the tree.
+        let m = |mode| Metadata::new(mode, Timestamp::from_secs(1_700_000_000));
+        for mapped_by_extents in [true, false] {
+            let options = if mapped_by_extents {
+                opts_no_csum()
+            } else {
+                opts_ext2()
+            };
+            let src = TreeBuilder::new()
+                .directory(b"/d".to_vec(), m(0o755))
+                .file(b"/d/a".to_vec(), b"a".to_vec(), m(0o644))
+                .file(b"/d/b".to_vec(), b"b".to_vec(), m(0o644))
+                .file(b"/f".to_vec(), vec![0xff; 4096], m(0o644))
+                .file(b"/z".to_vec(), b"z".to_vec(), m(0o644));
+            let mut bytes = format(src, 16 * MIB, options).unwrap().into_bytes();
+            let whole = paths_of(&bytes);
+            let (number, data) = {
+                let mut r = Reader::open(std::io::Cursor::new(&bytes)).unwrap();
+                let (number, dir) = r.lookup(b"/d").unwrap();
+                assert_eq!(dir.size, 4096, "the directory is one block");
+                let (_, file) = r.lookup(b"/f").unwrap();
+                (number, r.data_blocks(&file).unwrap()[0])
+            };
+            let at = inode_offset(&bytes, number) + Inode::BLOCK_OFFSET;
+            if mapped_by_extents {
+                // A second leaf in the root, for logical block 1.
+                put_u16(&mut bytes[at..], 2, 2);
+                crate::ondisk::put_u32(&mut bytes[at..], 24, 1);
+                put_u16(&mut bytes[at..], 28, 1);
+                put_u16(&mut bytes[at..], 30, 0);
+                crate::ondisk::put_u32(&mut bytes[at..], 32, data as u32);
+            } else {
+                crate::ondisk::put_u32(&mut bytes[at..], 4, data as u32);
+            }
+            let what = format!("extents {mapped_by_extents}");
+
+            let mut r = Reader::open(std::io::Cursor::new(&bytes)).unwrap();
+            assert!(
+                matches!(r.walk(), Err(ReadError::SizeDisagreesWithMap { .. })),
+                "{what}"
+            );
+            let mut r = leniently(&bytes);
+            let paths: Vec<_> = r
+                .walk()
+                .expect("a lenient walk")
+                .into_iter()
+                .map(|e| e.path)
+                .collect();
+            assert_eq!(paths, whole, "{what}");
+            let passed = r.passed_deviations().findings();
+            assert!(
+                passed.iter().any(|f| f.detail.contains("DirEntry")),
+                "{what}: {passed:?}"
+            );
         }
     }
 
