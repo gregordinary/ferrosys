@@ -3142,6 +3142,10 @@ impl<R: Read + Seek> FsTree for Reader<R> {
         self.limits().max_file_bytes
     }
 
+    fn content_unit(&self) -> u64 {
+        u64::from(self.volume.superblock().sectorsize)
+    }
+
     fn passed_deviations(&self) -> &PassedDeviations {
         self.volume.passed_deviations()
     }

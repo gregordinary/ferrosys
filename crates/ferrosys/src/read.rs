@@ -8880,6 +8880,10 @@ impl<R: Read + Seek> FsTree for Reader<R> {
         self.limits.max_file_bytes
     }
 
+    fn content_unit(&self) -> u64 {
+        self.block_size as u64
+    }
+
     fn passed_deviations(&self) -> &PassedDeviations {
         &self.passed
     }

@@ -843,6 +843,16 @@ pub trait FsTree {
         Err(error)
     }
 
+    /// The fewest bytes of a file's content one read of this filesystem gives or fails on: its
+    /// block, or the sector it reads a cluster in. 512, the least any format here reads in,
+    /// unless the family says otherwise.
+    ///
+    /// A caller going on past content a read could not give takes the run again in pieces this
+    /// size, so zeros stand for no more than the units the filesystem does not give.
+    fn content_unit(&self) -> u64 {
+        512
+    }
+
     /// Refuse a file whose declared length is past the cap this read is held to — the
     /// caller's [`Limits::max_file_bytes`](crate::Limits::max_file_bytes), which defaults to
     /// no cap at all.
@@ -1025,6 +1035,10 @@ const SALVAGE: usize = 4096;
 /// [`FsTree::read_bytes`], for a caller writing a file's content out at its whole length: where
 /// a lenient reader cannot give some of `buf`, zeros stand for what it cannot and the rest is
 /// read.
+///
+/// What it cannot give is found a piece at a time, and a piece that does not read is taken
+/// again a [unit](FsTree::content_unit) at a time, so zeros stand for the units the image does
+/// not give and for no unit it does.
 pub(crate) fn read_content<T: FsTree>(
     tree: &mut T,
     node: &T::Node,
@@ -1036,17 +1050,45 @@ pub(crate) fn read_content<T: FsTree>(
         Err(error) => tree.read_on_past(error)?,
     }
     // The run failed as one, for any part of it. A piece at a time keeps the parts that read.
+    let unit = usize::try_from(tree.content_unit())
+        .unwrap_or(SALVAGE)
+        .clamp(1, SALVAGE);
     let mut at = offset;
     for piece in buf.chunks_mut(SALVAGE) {
-        let filled = match tree.read_bytes(node, at, piece) {
-            Ok(filled) => filled,
-            Err(TreeError::Malformed { .. }) => 0,
-            Err(error) => return Err(error),
-        };
-        piece[filled..].fill(0);
+        if !salvage(tree, node, at, piece)? {
+            if unit < piece.len() {
+                let mut from = at;
+                for unit in piece.chunks_mut(unit) {
+                    if !salvage(tree, node, from, unit)? {
+                        unit.fill(0);
+                    }
+                    from += unit.len() as u64;
+                }
+            } else {
+                piece.fill(0);
+            }
+        }
         at += piece.len() as u64;
     }
     Ok(buf.len())
+}
+
+/// Fill `buf` from `offset` in `node`, zeros past where the file ends, and say whether it read:
+/// `false` where the filesystem's own damage stopped it, and nothing in `buf` is to be kept.
+fn salvage<T: FsTree>(
+    tree: &mut T,
+    node: &T::Node,
+    offset: u64,
+    buf: &mut [u8],
+) -> Result<bool, TreeError> {
+    match tree.read_bytes(node, offset, buf) {
+        Ok(filled) => {
+            buf[filled..].fill(0);
+            Ok(true)
+        }
+        Err(TreeError::Malformed { .. }) => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 /// Write the content of the regular file `node`, which `size` is the length of, to `out`.
@@ -1312,12 +1354,13 @@ mod tests {
     }
 
     /// A tree of one file, every byte its offset's own, of which the bytes from 5,000 to 9,000
-    /// fail any read that takes one of them.
+    /// fail any read that takes one of them, read in units of `unit` bytes.
     #[cfg(feature = "ext")]
     struct Holed {
         policy: crate::policy::ReadPolicy,
         error: super::TreeError,
         passed: super::PassedDeviations,
+        unit: u64,
     }
 
     #[cfg(feature = "ext")]
@@ -1330,6 +1373,10 @@ mod tests {
 
         fn max_file_bytes(&self) -> u64 {
             u64::MAX
+        }
+
+        fn content_unit(&self) -> u64 {
+            self.unit
         }
 
         fn walk_tree<E, F>(&mut self, _: F) -> Result<(), E>
@@ -1398,28 +1445,37 @@ mod tests {
             family: crate::finding::Family::Ext,
             detail: "a block past the image".to_string(),
         };
-        let written = |policy, error| {
+        let written_in = |unit, policy, error| {
             let mut tree = Holed {
                 policy,
                 error,
                 passed: super::PassedDeviations::new(),
+                unit,
             };
             let mut out = Vec::new();
             let past = super::write_content(&mut tree, &(), 20_000, &mut out);
             (past, out, tree.passed.findings().len())
         };
+        let written = |policy, error| written_in(4096, policy, error);
 
-        let (past, out, kept) = written(ReadPolicy::Lenient, malformed.clone());
-        assert_eq!(
-            (past, kept),
-            (Ok(true), 1),
-            "one run of bytes is one account of it"
-        );
-        assert_eq!(out.len(), 20_000);
-        for (at, &byte) in out.iter().enumerate() {
-            // The pieces the failing bytes lie in, and no more than those.
-            let lost = (4_096..12_288).contains(&at);
-            assert_eq!(byte, if lost { 0 } else { at as u8 | 1 }, "byte {at}");
+        // The units the failing bytes lie in, and no more than those, whatever the unit.
+        for (unit, lost) in [
+            (4096, 4_096..12_288),
+            (1024, 4_096..9_216),
+            (512, 4_608..9_216),
+            (1, 5_000..9_000),
+        ] {
+            let (past, out, kept) = written_in(unit, ReadPolicy::Lenient, malformed.clone());
+            assert_eq!(
+                (past, kept),
+                (Ok(true), 1),
+                "one run of bytes is one account of it"
+            );
+            assert_eq!(out.len(), 20_000);
+            for (at, &byte) in out.iter().enumerate() {
+                let want = if lost.contains(&at) { 0 } else { at as u8 | 1 };
+                assert_eq!(byte, want, "byte {at} in units of {unit}");
+            }
         }
 
         // A strict read stops there, and so does any read where what failed is not the

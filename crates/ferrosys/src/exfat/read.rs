@@ -4855,6 +4855,10 @@ impl<R: Read + Seek> FsTree for Reader<R> {
         self.limits.max_file_bytes
     }
 
+    fn content_unit(&self) -> u64 {
+        u64::from(self.layout.bytes_per_sector)
+    }
+
     fn passed_deviations(&self) -> &PassedDeviations {
         &self.passed
     }
