@@ -48,8 +48,9 @@ use crate::{Limits, OpenOptions, ReadPolicy};
 
 use super::decode;
 use super::ondisk::{
-    CSUM_FIELD_LEN, DirEntryType, DirItem, DiskKey, ExtentKind, FileExtentItem, InodeItem,
-    ItemType, RootFlags, RootItem, RootRef, for_each_packed, name_hash, objectid,
+    CSUM_FIELD_LEN, DirEntryType, DirItem, DiskKey, ExtentKind, FileExtentItem, InodeExtref,
+    InodeItem, InodeRef, ItemType, RootFlags, RootItem, RootRef, for_each_packed, name_hash,
+    objectid,
 };
 use super::scan::{
     Anomaly, Category, Scan, ScanReport, has_live_log, mirror_anomaly, owner_anomaly, tree_name,
@@ -769,7 +770,8 @@ impl<R: Read + Seek> Reader<R> {
     /// [`ReadError::MissingInode`] where it names an inode its tree does not hold, and
     /// [`ReadError::BadDirEntry`] where it names neither an inode nor a subvolume. Under a
     /// strict read, [`ReadError::EntryType`] where the entry records another file type than the
-    /// inode, and [`ReadError::BadInodeType`] where the inode records none.
+    /// inode, or than a directory where it names a subvolume, and [`ReadError::BadInodeType`]
+    /// where the inode records none.
     pub fn step(&mut self, dir: &Node, entry: &Entry) -> Result<Node, ReadError> {
         self.at_location(dir, &entry.name, entry.kind, entry.location)
     }
@@ -1066,7 +1068,9 @@ impl<R: Read + Seek> Reader<R> {
     ///   listing reads in order, frame, name the same thing, and are both there, each name
     ///   once and under the hash that is its own;
     /// - an entry's name is one a directory can hold, and what it names is an inode the tree
-    ///   holds, of the type the entry records, or a subvolume;
+    ///   holds, of the type the entry records, or a subvolume, which it records as a directory;
+    /// - each name an inode records of itself is the name of the entry its directory lists at
+    ///   the place the record gives, and that entry names the inode;
     /// - a directory is named by one entry;
     /// - an extended attribute frames;
     /// - an extent record is of a shape and an encoding the format defines, stays inside the
@@ -1413,6 +1417,22 @@ impl<R: Read + Seek> Reader<R> {
                     self.view_target(view, key.objectid, &name, location, kind, scan);
                 }
             }
+            ItemType::INODE_REF => {
+                let mut names = Vec::new();
+                let framed = for_each_packed::<InodeRef, _>(data, |head, name| {
+                    names.push((key.offset, head.index, name.to_vec()));
+                    true
+                });
+                self.view_names(view, key.objectid, names, framed.is_ok(), scan);
+            }
+            ItemType::INODE_EXTREF => {
+                let mut names = Vec::new();
+                let framed = for_each_packed::<InodeExtref, _>(data, |head, name| {
+                    names.push((head.parent_objectid, head.index, name.to_vec()));
+                    true
+                });
+                self.view_names(view, key.objectid, names, framed.is_ok(), scan);
+            }
             ItemType::XATTR_ITEM => {
                 if for_each_packed::<DirItem, _>(data, |_, _| true).is_err() {
                     view.refused(
@@ -1451,6 +1471,58 @@ impl<R: Read + Seek> Reader<R> {
                 Err(e) => view.refused(scan, &e.into()),
             },
             _ => {}
+        }
+    }
+
+    /// Judge the names inode `inode` records of itself: each `(directory, place, name)` is
+    /// held to the entry that directory lists at that place, which names the inode under the
+    /// name. `framed` says whether the record they were read from framed whole.
+    ///
+    /// A directory's entries name what they name, and an inode's records say the same from the
+    /// other side, so an entry that has come to name something else leaves the inode it named
+    /// recording a name nothing lists: the pinned checker reports it as a reference that does
+    /// not resolve (observed). A root directory records itself as its own parent, and has no
+    /// entry to be held to.
+    fn view_names(
+        &mut self,
+        view: &ViewState,
+        inode: u64,
+        names: Vec<(u64, u64, Vec<u8>)>,
+        framed: bool,
+        scan: &mut Scan,
+    ) {
+        if !framed {
+            view.say(
+                scan,
+                Severity::Structural,
+                format!("the names inode {inode} records of itself do not frame"),
+            );
+        }
+        for (dir, place, name) in names {
+            if dir == inode {
+                continue;
+            }
+            // An item that does not read is the pass over every block's to report, and one that
+            // does not frame the pass over the directory's own items'.
+            let Ok(listed) = self.entries_at(view.tree, dir, place) else {
+                continue;
+            };
+            let names_it = listed.iter().any(|entry| {
+                entry.name == name
+                    && entry.location.kind == ItemType::INODE_ITEM
+                    && entry.location.objectid == inode
+            });
+            if !names_it {
+                view.say(
+                    scan,
+                    Severity::Integrity,
+                    format!(
+                        "inode {inode} records the name {} in directory inode {dir} at position \
+                         {place}, and the entry the directory lists there does not name it",
+                        crate::escape::printable(&name)
+                    ),
+                );
+            }
         }
     }
 
@@ -1493,9 +1565,21 @@ impl<R: Read + Seek> Reader<R> {
                 Err(e) => view.refused(scan, &e),
             },
             // Where a subvolume is linked, or the empty directory an entry naming one is
-            // anywhere else: both are what the entry is, and neither is a fault. An entry
-            // naming a tree that is not a subvolume's is neither.
-            ItemType::ROOT_ITEM if is_subvolume_id(location.objectid) => {}
+            // anywhere else: both are directories, and neither is a fault where the entry
+            // records one. An entry naming a tree that is not a subvolume's is neither.
+            ItemType::ROOT_ITEM if is_subvolume_id(location.objectid) => {
+                if !records_directory(kind) {
+                    view.refused(
+                        scan,
+                        &ReadError::EntryType {
+                            tree,
+                            directory: dir,
+                            name: name.to_vec(),
+                            inode: location.objectid,
+                        },
+                    );
+                }
+            }
             ItemType::ROOT_ITEM => view.refused(
                 scan,
                 &ReadError::BadDirEntry {
@@ -2225,7 +2309,8 @@ impl<R: Read + Seek> Reader<R> {
     /// following them would read the nested subvolumes as the snapshot's content. An entry
     /// naming a subvolume the filesystem holds no tree for is the same stub, since nothing
     /// links that subvolume here either: it is what the snapshot's entry is once the nested
-    /// subvolume has been deleted.
+    /// subvolume has been deleted. Either way what it names is a directory, and an entry
+    /// recording another type is held to the policy as one disagreeing with its inode is.
     ///
     /// A lenient read departs from that in two places the open has already named: a subvolume
     /// no entry is linked to by its own record is crossed into from any entry naming it, since
@@ -2268,7 +2353,19 @@ impl<R: Read + Seek> Reader<R> {
                         fault: NOT_A_SUBVOLUME,
                         kind: location.kind.value(),
                     })?;
-                } else if let Some(sub) = self.subvolume(id) {
+                } else if !records_directory(kind) {
+                    // What the entry names is a directory wherever it leads, and an entry
+                    // recording another type is two kinds of thing.
+                    self.volume.pass(ReadError::EntryType {
+                        tree,
+                        directory: dir.inode,
+                        name: name.to_vec(),
+                        inode: id,
+                    })?;
+                }
+                if is_subvolume_id(id)
+                    && let Some(sub) = self.subvolume(id)
+                {
                     let linked_here =
                         sub.parent == Some(tree) && sub.parent_dir == dir.inode && sub.name == name;
                     let root_dir = sub.root_dir;
@@ -2636,6 +2733,13 @@ const NOT_A_SUBVOLUME: &str = "the entry names a tree that is not a subvolume's"
 fn records_type_of(kind: DirEntryType, node: &Node) -> bool {
     kind == DirEntryType::Unknown
         || entry_type_of(node.item.mode_type()).is_none_or(|is| is == kind)
+}
+
+/// Whether an entry recording `kind` agrees with naming a directory, which is what an entry
+/// naming a subvolume names: the linked subvolume's root, or the empty directory standing for
+/// one linked elsewhere. An entry that records no type says nothing to disagree with.
+fn records_directory(kind: DirEntryType) -> bool {
+    matches!(kind, DirEntryType::Dir | DirEntryType::Unknown)
 }
 
 /// What `err` says of the data of `node`, as a deviation naming the file.
@@ -3373,7 +3477,7 @@ mod tests {
     use crate::btrfs::forge::{
         CSUM_TREE_AT, DATA_AT, DATA_BYTE, FS_TREE_AT, Forge, NODE_SIZE, ROOT_DIR, TIME,
         addressed_extent, compressed_extent, csum_root, csum_tree, entry, fs_tree, inline_extent,
-        inode_item, leaf, root_item,
+        inode_item, inode_ref, leaf, root_item,
     };
     use crate::btrfs::ondisk::{Compression, InodeFlags};
     use crate::btrfs::scan::Anomaly;
@@ -3822,6 +3926,83 @@ mod tests {
         )];
         items.extend(root_entry(2, b"file", 257, DirEntryType::Unknown));
         open(&a_filesystem_holding(items)).walk().expect("it reads");
+    }
+
+    #[test]
+    fn an_entry_naming_a_subvolume_is_held_to_recording_a_directory() {
+        // A file's entry, in both copies, comes to name a subvolume by the file's own number:
+        // what a read reaches there is the empty directory a snapshot keeps, and the file is
+        // gone. The entry still records a regular file, which is what holds it, and the file
+        // still records the name the entry was, which is what a scan holds it by.
+        let mut items = vec![
+            (
+                DiskKey::new(257, ItemType::INODE_ITEM, 0),
+                inode_item(MODE_REG | 0o644, 0, 1),
+            ),
+            (
+                DiskKey::new(257, ItemType::INODE_REF, ROOT_DIR),
+                inode_ref(2, b"file"),
+            ),
+            (
+                DiskKey::new(258, ItemType::INODE_ITEM, 0),
+                inode_item(MODE_REG | 0o644, 0, 1),
+            ),
+            (
+                DiskKey::new(258, ItemType::INODE_REF, ROOT_DIR),
+                inode_ref(3, b"kept"),
+            ),
+        ];
+        items.extend(entry(
+            ROOT_DIR,
+            2,
+            b"file",
+            DiskKey::new(257, ItemType::ROOT_ITEM, u64::MAX),
+            DirEntryType::RegFile,
+        ));
+        items.extend(root_entry(3, b"kept", 258, DirEntryType::RegFile));
+        let forge = a_filesystem_holding(items);
+        let is_the_refusal = |err: &ReadError| match err {
+            ReadError::EntryType { name, inode, .. } => name == b"file" && *inode == 257,
+            _ => false,
+        };
+        let mut strict = open(&forge);
+        assert!(strict.walk().is_err_and(|e| is_the_refusal(&e)));
+        assert!(strict.lookup(b"/file").is_err_and(|e| is_the_refusal(&e)));
+
+        let mut reader = open_leniently(&forge);
+        assert_eq!(paths_of(&mut reader), ["", "/file", "/kept"]);
+        assert_eq!(passed(&reader).len(), 1, "{:?}", passed(&reader));
+        let report = reader.scan();
+        let named: Vec<&str> = report
+            .anomalies()
+            .iter()
+            .map(|a| a.detail.as_str())
+            .collect();
+        assert_eq!(named.len(), 2, "{named:?}");
+        assert!(
+            named
+                .iter()
+                .any(|said| said.contains("records one file type"))
+        );
+        assert!(
+            named
+                .iter()
+                .any(|said| said.contains("inode 257 records the name file"))
+        );
+
+        // An entry naming a subvolume that records a directory, or no type, is what one is.
+        for kind in [DirEntryType::Dir, DirEntryType::Unknown] {
+            let forge = a_filesystem_holding(entry(
+                ROOT_DIR,
+                2,
+                b"gone",
+                DiskKey::new(300, ItemType::ROOT_ITEM, u64::MAX),
+                kind,
+            ));
+            let mut reader = open(&forge);
+            assert_eq!(paths_of(&mut reader), ["", "/gone"], "{kind:?}");
+            assert!(reader.scan().is_clean(), "{kind:?}");
+        }
     }
 
     #[test]

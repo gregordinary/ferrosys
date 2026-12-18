@@ -2589,17 +2589,23 @@ fn what_the_checker_rejects_and_a_read_would_lose_is_refused_and_named() {
     // by: the one a lookup finds by the name's hash, and the one a walk reads at the entry's
     // place in the directory.
     let top_dir = objectid::FIRST_FREE;
-    let place = {
+    let listed = {
         let mut reader = Reader::open(File::open(&healthy).expect("open")).expect("it opens");
         let root = reader.root().expect("the root directory");
-        let listed = reader.read_dir(&root).expect("its entries");
-        let found = listed.iter().find(|entry| entry.name == b"dir");
-        found.expect("the entry the subvolume is linked by").index
+        reader.read_dir(&root).expect("its entries")
     };
-    let found_by_name = (top_dir, ItemType::DIR_ITEM, name_hash(b"dir"));
-    let listed_at = (top_dir, ItemType::DIR_INDEX, place);
+    let copies_of = |name: &[u8]| {
+        let found = listed.iter().find(|entry| entry.name == name);
+        let place = found.expect("an entry of the root directory").index;
+        (
+            (top_dir, ItemType::DIR_ITEM, name_hash(name)),
+            (top_dir, ItemType::DIR_INDEX, place),
+        )
+    };
+    let (found_by_name, listed_at) = copies_of(b"dir");
+    let large_entry = copies_of(b"large.bin");
     type Change = Box<dyn Fn(&Path)>;
-    let rows: [(&str, Change); 11] = [
+    let rows: [(&str, Change); 12] = [
         (
             "the subvolume's own record names another directory",
             Box::new(move |image| amend_item(image, root_tree, backref, |data| data[0] ^= 1)),
@@ -2633,6 +2639,17 @@ fn what_the_checker_rejects_and_a_read_would_lose_is_refused_and_named() {
                 amend_item(image, fs_tree, found_by_name, |data| {
                     data[27..29].copy_from_slice(&200u16.to_le_bytes());
                 });
+            }),
+        ),
+        (
+            // The type of what a location names is the byte after its id.
+            "a file's entry names a subvolume by the file's number, in both copies",
+            Box::new(move |image| {
+                for copy in [large_entry.0, large_entry.1] {
+                    amend_item(image, fs_tree, copy, |data| {
+                        data[8] = ItemType::ROOT_ITEM.value();
+                    });
+                }
             }),
         ),
         (
