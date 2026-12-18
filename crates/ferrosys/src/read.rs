@@ -2861,6 +2861,9 @@ pub struct Reader<R> {
     /// What the size check of each regular file more than one name reaches answered, so that
     /// a tree reaching one file by many names reads its map's tail once.
     tail_verdicts: HashMap<u32, Result<Option<ReadError>, ReadError>>,
+    /// The inodes a mount is still to finish with, once [`orphans`](Self::orphans) has read
+    /// them.
+    orphans: Option<HashSet<u32>>,
 }
 
 /// What became of a journal needing recovery when the filesystem was opened.
@@ -3083,6 +3086,7 @@ impl<R: Read + Seek> Reader<R> {
             whole_pass: false,
             tail_nodes: HashMap::new(),
             tail_verdicts: HashMap::new(),
+            orphans: None,
         };
         // What a lenient open goes on past is kept as what any read does is.
         if unsupported != 0 {
@@ -6784,8 +6788,9 @@ impl<R: Read + Seek> Reader<R> {
     /// uninitialized extent wherever it lies: that is room set aside for data the file does
     /// not hold yet.
     ///
-    /// A filesystem whose last driver left inodes for its next mount to finish with holds
-    /// files whose size has been cut and whose blocks have not, so nothing is asked there.
+    /// An inode the last driver left for the next mount to finish with may have had its size
+    /// cut and its blocks not yet, so nothing is asked of one the filesystem's orphans name
+    /// ([`orphans`](Self::orphans)).
     fn file_size_fault(&mut self, inode: &Inode) -> Result<Option<ReadError>, ReadError> {
         let size = inode.size;
         let tail_of = (inode.number != 0).then_some(inode.number);
@@ -6806,7 +6811,7 @@ impl<R: Read + Seek> Reader<R> {
             };
             return Ok(fault.map(|fault| ReadError::SizeDisagreesWithMap { size, fault }));
         }
-        if self.orphans_pending() {
+        if self.orphans().contains(&inode.number) {
             return Ok(None);
         }
         if size > self.largest_file(inode) {
@@ -6893,6 +6898,62 @@ impl<R: Read + Seek> Reader<R> {
             TreeError::Malformed { .. } => self.pass_as(anomaly, fault),
             // The source failed, or the map is kept in a way this reader does not follow.
             _ => Err(fault),
+        }
+    }
+
+    /// The inodes a mount is still to finish with, read once: the list the superblock heads,
+    /// each inode naming the next in its deletion time, and the entries of the orphan file
+    /// where its feature bit says it holds some (documented). Each is bounded by what the image
+    /// holds: the list by the inodes the source has room for, and a repeat ends it; the file
+    /// by the blocks the image holds. What does not read ends what it was part of.
+    fn orphans(&mut self) -> &HashSet<u32> {
+        if self.orphans.is_none() {
+            let mut found = HashSet::new();
+            if self.orphans_pending() {
+                let most = self.source_len() / u64::from(self.sb.inode_size.max(128));
+                let mut next = get_u32(&self.sb_raw, LAST_ORPHAN_OFFSET);
+                while next != 0 && (found.len() as u64) < most && found.insert(next) {
+                    next = match self.inode_raw(next) {
+                        Ok(raw) => get_u32(&raw, 0x14),
+                        Err(_) => 0,
+                    };
+                }
+                if self.feature.ro_compat.bits() & RO_COMPAT_ORPHAN_PRESENT != 0 {
+                    self.orphan_file_entries(&mut found);
+                }
+            }
+            self.orphans = Some(found);
+        }
+        self.orphans.get_or_insert_with(HashSet::new)
+    }
+
+    /// Add the inodes the orphan file's blocks name to `found`.
+    fn orphan_file_entries(&mut self, found: &mut HashSet<u32>) {
+        let Ok(raw) = self.inode_raw(self.sb.orphan_file_inum) else {
+            return;
+        };
+        let Ok(inode) = self.parse_inode(self.sb.orphan_file_inum, &raw) else {
+            return;
+        };
+        if inode.size.div_ceil(self.block_size as u64) > self.materialized_block_bound() {
+            return;
+        }
+        let Ok(blocks) = self.data_blocks(&inode) else {
+            return;
+        };
+        for phys in blocks.into_iter().filter(|&phys| phys != 0) {
+            let Ok(block) = self.block(phys) else {
+                continue;
+            };
+            let entries = &block[..orphan_entries_len(block.len())];
+            found.extend(
+                entries
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&entry| u32::from_le_bytes(entry))
+                    .filter(|&number| number != 0),
+            );
         }
     }
 
@@ -14305,6 +14366,72 @@ mod tests {
     }
 
     #[test]
+    fn only_the_inodes_the_orphans_name_are_let_keep_blocks_past_their_size() {
+        // A file of five blocks whose size is cut to under one. Only an inode the last driver
+        // left on the orphan list may hold blocks its size has been cut short of: the superblock
+        // heading the list with another inode, or with one that names this one next, says
+        // nothing of any inode the list does not reach.
+        let time = Timestamp::from_secs(1_700_000_000);
+        let src = TreeBuilder::new()
+            .file(b"/a".to_vec(), b"x".to_vec(), Metadata::new(0o644, time))
+            .file(
+                b"/b".to_vec(),
+                vec![b'y'; 5 * 4096],
+                Metadata::new(0o644, time),
+            )
+            .file(b"/c".to_vec(), b"z".to_vec(), Metadata::new(0o644, time));
+        let mut image = format(src, 16 * MIB, opts_no_csum()).unwrap().into_bytes();
+        let number = |image: &[u8], path: &[u8]| leniently(image).lookup(path).unwrap().0;
+        let (a, b, c) = (
+            number(&image, b"/a"),
+            number(&image, b"/b"),
+            number(&image, b"/c"),
+        );
+        set_size(&mut image, b, 1000);
+        let head = 1024 + LAST_ORPHAN_OFFSET;
+        // `/c` names `/b` next on the list, in its deletion time.
+        let next = inode_offset(&image, c) + 0x14;
+        for (heads, names, held) in [
+            (0, 0, false),
+            (a, 0, false),
+            (c, 0, false),
+            (c, b, true),
+            (b, 0, true),
+        ] {
+            let mut bytes = image.clone();
+            crate::ondisk::put_u32(&mut bytes, head, heads);
+            crate::ondisk::put_u32(&mut bytes, next, names);
+            let walked = Reader::open(std::io::Cursor::new(&bytes)).unwrap().walk();
+            assert_eq!(
+                walked.is_ok(),
+                held,
+                "the list headed by {heads}, {c} naming {names}: {walked:?}"
+            );
+        }
+        // The orphan file names its inodes in its blocks, where its feature bit says it holds
+        // some.
+        let (file, first) = {
+            let mut r = leniently(&image);
+            assert!(
+                r.feature().has_orphan_file(),
+                "the image keeps an orphan file"
+            );
+            let file = r.superblock().orphan_file_inum;
+            let inode = r.inode(file).unwrap();
+            (file, r.data_blocks(&inode).unwrap()[0] as usize * 4096)
+        };
+        assert_ne!(file, 0);
+        for (named, held) in [(a, false), (b, true)] {
+            let mut bytes = image.clone();
+            crate::ondisk::put_u32(&mut bytes, first, named);
+            let ro_compat = get_u32(&bytes, 1024 + 0x64) | RO_COMPAT_ORPHAN_PRESENT;
+            crate::ondisk::put_u32(&mut bytes, 1024 + 0x64, ro_compat);
+            let walked = Reader::open(std::io::Cursor::new(&bytes)).unwrap().walk();
+            assert_eq!(walked.is_ok(), held, "the orphan file naming {named}");
+        }
+    }
+
+    #[test]
     fn a_files_size_is_held_to_the_blocks_it_maps() {
         // Ten blocks of a file. Its size may end anywhere in the last block, at its start, or
         // past it, where the rest is a hole. One that leaves a block out altogether is a file
@@ -14349,8 +14476,8 @@ mod tests {
                 leniently(&bytes).walk().expect("a lenient walk");
 
                 // A mount still to finish with an inode may have cut its size and not yet its
-                // blocks, and the superblock says when there is one.
-                bytes[1024 + LAST_ORPHAN_OFFSET] = 12;
+                // blocks, and the orphan list the superblock heads names the inode.
+                crate::ondisk::put_u32(&mut bytes, 1024 + LAST_ORPHAN_OFFSET, number);
                 let mut r = Reader::open(std::io::Cursor::new(&bytes)).unwrap();
                 r.walk().expect("a size a mount is still to finish with");
             }
