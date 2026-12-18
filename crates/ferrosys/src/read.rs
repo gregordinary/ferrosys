@@ -7755,10 +7755,31 @@ impl<R: Read + Seek> Reader<R> {
     ///
     /// [`ReadError`] variants if the attribute block or an entry cannot be read.
     pub fn xattrs(&mut self, inode: &Inode) -> Result<Vec<Xattr>, ReadError> {
+        let number = inode.number;
         if let Some(fault) = self.extra_size_fault(inode) {
-            self.pass(fault)?;
+            self.pass_at(fault, number)?;
         }
-        let stored = self.stored_xattrs(inode)?;
+        // Each region gives the entries that read. One that does not is refused where the
+        // policy is fatal at it, and otherwise kept as a deviation and left out, with the rest.
+        let mut stored = Vec::new();
+        for region in [
+            Ok(crate::ondisk::inline_entries(&inode.inline_xattr)),
+            self.attribute_block(inode).map(|block| {
+                block
+                    .map(|block| crate::ondisk::block_entries(&block))
+                    .unwrap_or_default()
+            }),
+        ] {
+            match region {
+                Ok(region) => {
+                    stored.extend(region.entries);
+                    if let Some(fault) = region.fault {
+                        self.pass_at(ReadError::Parse(fault), number)?;
+                    }
+                }
+                Err(e) => self.read_on_past_attribute(e, number)?,
+            }
+        }
         // The format's own entries are not attributes of the file, and a value kept in an
         // inode of its own is read from there. A value inode two entries name is read once.
         let mut out = Vec::new();
@@ -7770,59 +7791,88 @@ impl<R: Read + Seek> Reader<R> {
             let value = match entry.value {
                 XattrValue::Here(value) => value,
                 XattrValue::InInode { inode, size } => {
-                    if let Some(value) = values_read.get(&inode) {
+                    let value = match values_read.get(&inode) {
                         // The length is the entry's own claim, so a second entry naming the
                         // same inode is held to it as the first was.
-                        if value.len() != size as usize {
-                            return Err(ReadError::BadValueInode {
+                        Some(value) if value.len() != size as usize => {
+                            Err(ReadError::BadValueInode {
                                 inode,
                                 fault: "it holds another length than the attribute declares",
-                            });
+                            })
                         }
-                        value.clone()
-                    } else {
-                        let value = self.value_in_inode(inode, size)?;
-                        values_read.insert(inode, value.clone());
-                        value
+                        Some(value) => Ok(value.clone()),
+                        None => self.value_in_inode(inode, size).inspect(|value| {
+                            values_read.insert(inode, value.clone());
+                        }),
+                    };
+                    match value {
+                        Ok(value) => value,
+                        Err(e) => {
+                            self.read_on_past_attribute(e, number)?;
+                            continue;
+                        }
                     }
                 }
+            };
+            // An ACL leaves in the form every boundary speaks, which is the same widening the
+            // inode's own times get: what is stored is this format's packing of a value, and
+            // what a read reports is the value.
+            let value = if entry.name == Acl::ACCESS_NAME || entry.name == Acl::DEFAULT_NAME {
+                match crate::ondisk::decode_acl(&value) {
+                    Ok(acl) => acl.encode(),
+                    Err(source) => {
+                        let fault = ReadError::MalformedAcl {
+                            name: entry.name.clone(),
+                            source,
+                        };
+                        self.read_on_past_attribute(fault, number)?;
+                        continue;
+                    }
+                }
+            } else {
+                value
             };
             out.push(Xattr {
                 name: entry.name,
                 value,
             });
         }
-        // An ACL leaves in the form every boundary speaks, which is the same widening the
-        // inode's own times get: what is stored is this format's packing of a value, and
-        // what a read reports is the value.
-        for x in &mut out {
-            if x.name != Acl::ACCESS_NAME && x.name != Acl::DEFAULT_NAME {
-                continue;
-            }
-            let acl =
-                crate::ondisk::decode_acl(&x.value).map_err(|source| ReadError::MalformedAcl {
-                    name: x.name.clone(),
-                    source,
-                })?;
-            x.value = acl.encode();
-        }
         Ok(out)
+    }
+
+    /// Go on past an attribute of inode `ino` that does not read, leaving it out, where the
+    /// policy reads on past `err`, which is kept as the attribute's. A source that failed is
+    /// not the attribute's fault and stops the read whatever the policy.
+    fn read_on_past_attribute(&mut self, err: ReadError, ino: u32) -> Result<(), ReadError> {
+        if err.anomaly().category == Category::Source {
+            return Err(err);
+        }
+        self.pass_as(anomaly_in_mapping(&err, ino, Category::Xattr), err)
+    }
+
+    /// The external attribute block of `inode`, where it has one, held to its checksum as it
+    /// is read.
+    fn attribute_block(&mut self, inode: &Inode) -> Result<Option<Vec<u8>>, ReadError> {
+        if inode.file_acl == 0 {
+            return Ok(None);
+        }
+        // The read bounds the pointer by the filesystem's own block count, so a pointer past
+        // the filesystem but inside a larger disk image cannot read whatever sits beyond the
+        // partition back as this inode's attributes.
+        let block = self.block(inode.file_acl)?;
+        if !self.whole_pass
+            && self.feature.has_metadata_csum()
+            && let Some(fault) = self.xattr_block_fault(inode.file_acl, &block)
+        {
+            self.pass_at(fault, inode.number)?;
+        }
+        Ok(Some(block))
     }
 
     /// Every entry of `inode`'s two attribute regions, in-inode first, as stored.
     fn stored_xattrs(&mut self, inode: &Inode) -> Result<Vec<StoredXattr>, ReadError> {
         let mut stored = parse_inline_stored(&inode.inline_xattr)?;
-        if inode.file_acl != 0 {
-            // The read bounds the pointer by the filesystem's own block count, so a
-            // pointer past the filesystem but inside a larger disk image cannot read
-            // whatever sits beyond the partition back as this inode's attributes.
-            let block = self.block(inode.file_acl)?;
-            if !self.whole_pass
-                && self.feature.has_metadata_csum()
-                && let Some(fault) = self.xattr_block_fault(inode.file_acl, &block)
-            {
-                self.pass_at(fault, inode.number)?;
-            }
+        if let Some(block) = self.attribute_block(inode)? {
             stored.extend(parse_block_stored(&block)?);
         }
         Ok(stored)
@@ -11416,12 +11466,11 @@ mod tests {
 
     /// The attribute faults a scan of `bytes` reports against `/f`, and what `xattrs` of
     /// `/f` answers.
+    ///
+    /// The answer is a strict read's. Where it refuses the value, a lenient read leaves the
+    /// attribute out and keeps why.
     fn value_inode_outcome(bytes: &[u8]) -> (Vec<String>, Result<Vec<Xattr>, ReadError>) {
-        let mut r = Reader::open_with(
-            std::io::Cursor::new(bytes),
-            &OpenOptions::new().policy(ReadPolicy::Lenient),
-        )
-        .unwrap();
+        let mut r = leniently(bytes);
         let (_, f) = r.lookup(b"/f").unwrap();
         let found = r
             .scan()
@@ -11430,7 +11479,109 @@ mod tests {
             .map(|a| a.detail.clone())
             .filter(|d| d.contains("keeps its value in"))
             .collect();
-        (found, r.xattrs(&f))
+        let read = Reader::open(std::io::Cursor::new(bytes))
+            .unwrap()
+            .xattrs(&f);
+        if read.is_err() {
+            assert_eq!(r.xattrs(&f).expect("a lenient read"), Vec::new());
+            assert!(!r.passed_deviations().is_empty());
+        }
+        (found, read)
+    }
+
+    #[test]
+    fn an_attribute_that_does_not_read_is_left_out_of_a_lenient_read() {
+        // Three ways an attribute does not read: an entry of an inode's region declaring more
+        // value than the region holds, which ends the list there; an entry whose value lies on
+        // the list of names; and an attribute block that is not one. A strict read refuses the
+        // inode's attributes. A lenient one gives every attribute that reads, keeps what it
+        // left out, and a walk stating every node goes on past it.
+        let time = Timestamp::from_secs(1_700_000_000);
+        let src = TreeBuilder::new()
+            .file(b"/f".to_vec(), b"x".to_vec(), Metadata::new(0o644, time))
+            .xattr(b"user.a".to_vec(), b"one".to_vec())
+            .xattr(b"user.b".to_vec(), b"two".to_vec())
+            .file(b"/g".to_vec(), b"y".to_vec(), Metadata::new(0o644, time))
+            .xattr(b"user.c".to_vec(), b"three".to_vec())
+            .xattr(b"user.big".to_vec(), vec![0xab; 3000]);
+        let image = format(src, 16 * MIB, opts_no_csum()).unwrap().into_bytes();
+        let (f, g, block) = {
+            let mut r = leniently(&image);
+            let (f, _) = r.lookup(b"/f").unwrap();
+            let (g, inode) = r.lookup(b"/g").unwrap();
+            assert_ne!(inode.file_acl, 0, "the large value is in a block");
+            (f, g, inode.file_acl as usize)
+        };
+        let region = |bytes: &[u8], number: u32| {
+            let at = inode_offset(bytes, number);
+            let region = at + 128 + usize::from(get_u16(bytes, at + 0x80));
+            assert_eq!(get_u32(bytes, region), 0xEA02_0000, "an in-inode region");
+            region + 4
+        };
+        let names = |attrs: Vec<Xattr>| attrs.into_iter().map(|x| x.name).collect::<Vec<_>>();
+        // An entry is sixteen bytes and its name; `user.a`'s stored name is one byte.
+        let second = |bytes: &[u8]| region(bytes, f) + (16 + 1usize).next_multiple_of(4);
+        let cases: [(&str, u32, Damage<'_>, &[&[u8]]); 3] = [
+            (
+                "a value past the region",
+                f,
+                &|b| {
+                    let at = second(b) + 8;
+                    b[at..at + 4].copy_from_slice(&4096u32.to_le_bytes());
+                },
+                &[b"user.a"],
+            ),
+            (
+                "a value on the list",
+                f,
+                &|b| {
+                    let at = second(b) + 2;
+                    b[at..at + 2].copy_from_slice(&0u16.to_le_bytes());
+                },
+                &[b"user.a"],
+            ),
+            (
+                "a block that is not one",
+                g,
+                &|b| b[block * 4096] ^= 0xff,
+                &[b"user.c"],
+            ),
+        ];
+        for (what, number, damage, left) in cases {
+            let mut bytes = image.clone();
+            damage(&mut bytes);
+            let mut r = Reader::open(std::io::Cursor::new(&bytes)).unwrap();
+            let inode = r.inode(number).unwrap();
+            assert!(r.xattrs(&inode).is_err(), "{what}");
+            assert!(
+                r.walk_tree::<TreeError, _>(|r, e| r.stat(&e.node, &Synthesis::new()).map(drop))
+                    .is_err(),
+                "{what}"
+            );
+
+            let mut r = leniently(&bytes);
+            let inode = r.inode(number).unwrap();
+            assert_eq!(
+                names(r.xattrs(&inode).expect("a lenient read")),
+                left,
+                "{what}"
+            );
+            let kept = r.passed_deviations().findings();
+            assert!(
+                kept.iter().any(|k| k
+                    .coordinates
+                    .iter()
+                    .any(|(word, at)| word == "inode" && *at == u64::from(number))),
+                "{what}: {kept:?}"
+            );
+            let mut stated = 0;
+            r.walk_tree::<TreeError, _>(|r, e| {
+                stated += 1;
+                r.stat(&e.node, &Synthesis::new()).map(drop)
+            })
+            .expect("a lenient walk");
+            assert_eq!(stated, 4, "{what}");
+        }
     }
 
     #[test]

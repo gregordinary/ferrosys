@@ -477,8 +477,14 @@ pub(crate) fn parse_inline(region: &[u8]) -> Result<Vec<Xattr>, ParseError> {
 ///
 /// [`ParseError`] if an entry or value reference runs outside the region.
 pub(crate) fn parse_inline_stored(region: &[u8]) -> Result<Vec<Stored>, ParseError> {
+    inline_entries(region).whole()
+}
+
+/// The entries of the inline xattr region that read, and the first fault, where one stops the
+/// rest: [`parse_inline_stored`] for a read that goes on past an entry that does not.
+pub(crate) fn inline_entries(region: &[u8]) -> Entries {
     if region.len() < IBODY_HEADER_LEN || get_u32(region, 0) != XATTR_MAGIC {
-        return Ok(Vec::new());
+        return Entries::default();
     }
     parse_entries(region, IBODY_HEADER_LEN, IBODY_HEADER_LEN)
 }
@@ -505,8 +511,14 @@ pub(crate) fn parse_block(block: &[u8]) -> Result<Vec<Xattr>, ParseError> {
 /// [`ParseError`] if the block does not open with the attribute magic, or an entry or value
 /// reference runs outside the block.
 pub(crate) fn parse_block_stored(block: &[u8]) -> Result<Vec<Stored>, ParseError> {
+    block_entries(block).whole()
+}
+
+/// The entries of an external xattr block that read, and the first fault, where one stops the
+/// rest: [`parse_block_stored`] for a read that goes on past an entry that does not.
+pub(crate) fn block_entries(block: &[u8]) -> Entries {
     if block.len() < BLOCK_HEADER_LEN {
-        return Err(ParseError::TooShort {
+        return Entries::faulted(ParseError::TooShort {
             structure: "XattrBlock",
             need: BLOCK_HEADER_LEN,
             got: block.len(),
@@ -514,13 +526,39 @@ pub(crate) fn parse_block_stored(block: &[u8]) -> Result<Vec<Stored>, ParseError
     }
     let found = get_u32(block, 0);
     if found != XATTR_MAGIC {
-        return Err(ParseError::BadMagic {
+        return Entries::faulted(ParseError::BadMagic {
             structure: "XattrBlock",
             found,
             expected: XATTR_MAGIC,
         });
     }
     parse_entries(block, BLOCK_HEADER_LEN, 0)
+}
+
+/// What an attribute region yields: every entry that reads, and the first fault met, where one
+/// was. An entry that does not frame ends the list, since nothing after it is framed, and one
+/// whose value lies where no value may is left out.
+#[derive(Debug, Default)]
+pub(crate) struct Entries {
+    pub(crate) entries: Vec<Stored>,
+    pub(crate) fault: Option<ParseError>,
+}
+
+impl Entries {
+    fn faulted(fault: ParseError) -> Self {
+        Self {
+            entries: Vec::new(),
+            fault: Some(fault),
+        }
+    }
+
+    /// The entries, where the region reads whole, and its first fault otherwise.
+    pub(crate) fn whole(self) -> Result<Vec<Stored>, ParseError> {
+        match self.fault {
+            None => Ok(self.entries),
+            Some(fault) => Err(fault),
+        }
+    }
 }
 
 /// The attributes of `stored`, as a test reads them: the format's own entries left out, and a
@@ -590,12 +628,9 @@ pub(crate) fn is_the_formats_own(name: &[u8]) -> bool {
 /// *not* the end: an attribute whose whole name is its namespace prefix (an ACL,
 /// stored under name index 2 or 3) has an empty stored name and so a zero name
 /// length, while its non-zero name index keeps its header word non-zero.
-fn parse_entries(
-    buf: &[u8],
-    first_entry: usize,
-    value_base: usize,
-) -> Result<Vec<Stored>, ParseError> {
+fn parse_entries(buf: &[u8], first_entry: usize, value_base: usize) -> Entries {
     let mut out = Vec::new();
+    let mut fault = None;
     let mut off = first_entry;
     // The values one region yields, summed. Each entry's own bounds are exact — a value is
     // confined to the region — but nothing bounded their *sum*, and an entry costs sixteen
@@ -608,11 +643,11 @@ fn parse_entries(
     // The values a region really holds cannot exceed the region, so that is the bound. It
     // cannot refuse a well-formed set: every value is stored in the region once.
     let mut value_bytes = 0usize;
-    // Where each value lies. A value's bytes are its own: past the list of entries, and in no
-    // other value's. An entry pointing anywhere else reads back the names of the list, or
-    // another attribute's value, as its own, and the pinned `e2fsck` refuses it (observed), as
-    // it does one that does not begin on a word.
-    let mut placed: Vec<std::ops::Range<usize>> = Vec::new();
+    // Where each value lies, beside the entry it is the value of. A value's bytes are its
+    // own: past the list of entries, and in no other value's. An entry pointing anywhere else
+    // reads back the names of the list, or another attribute's value, as its own, and the
+    // pinned `e2fsck` refuses it (observed), as it does one that does not begin on a word.
+    let mut placed: Vec<(std::ops::Range<usize>, usize)> = Vec::new();
     loop {
         // The list ends at a zero word, which takes four bytes and not a whole header: entries
         // whose values are kept in inodes of their own leave no values in the region, and can
@@ -621,90 +656,125 @@ fn parse_entries(
         if off + 4 <= buf.len() && get_u32(buf, off) == 0 {
             break;
         }
-        if off + ENTRY_HEADER_LEN > buf.len() {
-            return Err(ParseError::TooShort {
-                structure: "XattrEntry",
-                need: off + ENTRY_HEADER_LEN,
-                got: buf.len(),
-            });
+        match entry_at(buf, off, value_base, &mut value_bytes) {
+            Ok((stored, value, next)) => {
+                if let Some(value) = value {
+                    placed.push((value, out.len()));
+                }
+                out.push(stored);
+                off = next;
+            }
+            // An entry that does not frame ends the list: nothing after it is framed.
+            Err(e) => {
+                fault = Some(e);
+                break;
+            }
         }
-        let name_len = get_u8(buf, off) as usize;
-        let name_index = get_u8(buf, off + 1);
-        let value_offs = get_u16(buf, off + 2) as usize;
-        let value_inum = get_u32(buf, off + 4);
-        let value_size = get_u32(buf, off + 8) as usize;
-        let name_end = off + ENTRY_HEADER_LEN + name_len;
-        let stored = buf
-            .get(off + ENTRY_HEADER_LEN..name_end)
-            .ok_or(ParseError::TooShort {
-                structure: "XattrName",
-                need: name_end,
-                got: buf.len(),
-            })?;
-        // An attribute whose value lives in an inode of its own (`e_value_inum != 0`, the
-        // `ea_inode` form) keeps no value in this region, so where it is kept is what comes
-        // back, for the reader to resolve — never the unrelated bytes at
-        // `value_base + e_value_offs`, which a large `e_value_size` could also carry past the
-        // region.
-        let value = if value_inum != 0 {
-            Value::InInode {
-                inode: value_inum,
-                size: u32::try_from(value_size).unwrap_or(u32::MAX),
-            }
-        } else {
-            // `value_size` is the image's own claim and spans the whole `u32` range, so
-            // the end of the value is computed under a checked width: on a target whose
-            // `usize` is 32 bits the sum wraps, and a wrapped end names a range inside the
-            // buffer that `get` would hand back as the attribute's bytes.
-            let vstart = value_base + value_offs;
-            let vend = vstart
-                .checked_add(value_size)
-                .ok_or(ParseError::InvalidField {
-                    structure: "XattrEntry",
-                    field: "e_value_size",
-                    value: value_size as u64,
-                })?;
-            value_bytes = value_bytes.saturating_add(value_size);
-            if value_bytes > buf.len() {
-                return Err(ParseError::InvalidField {
-                    structure: "XattrEntry",
-                    field: "e_value_size",
-                    value: value_bytes as u64,
-                });
-            }
-            if value_size > 0 {
-                placed.push(vstart..vend);
-            }
-            Value::Here(
-                buf.get(vstart..vend)
-                    .ok_or(ParseError::InvalidField {
-                        structure: "XattrEntry",
-                        field: "e_value_offs",
-                        value: value_offs as u64,
-                    })?
-                    .to_vec(),
-            )
-        };
-        out.push(Stored {
-            name: join_name(name_index, stored),
-            index: name_index,
-            value,
-        });
-        off = name_end.next_multiple_of(4);
     }
-    placed.sort_unstable_by_key(|value| value.start);
+    placed.sort_unstable_by_key(|(value, _)| value.start);
     let mut held = off + 4;
-    for value in placed {
+    let mut misplaced = Vec::new();
+    for (value, at) in placed {
         if value.start < held || !(value.start - value_base).is_multiple_of(4) {
-            return Err(ParseError::InvalidField {
+            fault.get_or_insert(ParseError::InvalidField {
                 structure: "XattrEntry",
                 field: "e_value_offs",
                 value: (value.start - value_base) as u64,
             });
+            misplaced.push(at);
+            continue;
         }
         held = value.end;
     }
-    Ok(out)
+    let entries = out
+        .into_iter()
+        .enumerate()
+        .filter(|(at, _)| !misplaced.contains(at))
+        .map(|(_, entry)| entry)
+        .collect();
+    Entries { entries, fault }
+}
+
+/// The entry of `buf` at `off`, with where its value lies in the region where it lies in it,
+/// and where the next entry begins. `value_bytes` is the values the region's entries have
+/// claimed so far, which this one's adds to.
+fn entry_at(
+    buf: &[u8],
+    off: usize,
+    value_base: usize,
+    value_bytes: &mut usize,
+) -> Result<(Stored, Option<std::ops::Range<usize>>, usize), ParseError> {
+    if off + ENTRY_HEADER_LEN > buf.len() {
+        return Err(ParseError::TooShort {
+            structure: "XattrEntry",
+            need: off + ENTRY_HEADER_LEN,
+            got: buf.len(),
+        });
+    }
+    let name_len = get_u8(buf, off) as usize;
+    let name_index = get_u8(buf, off + 1);
+    let value_offs = get_u16(buf, off + 2) as usize;
+    let value_inum = get_u32(buf, off + 4);
+    let value_size = get_u32(buf, off + 8) as usize;
+    let name_end = off + ENTRY_HEADER_LEN + name_len;
+    let stored = buf
+        .get(off + ENTRY_HEADER_LEN..name_end)
+        .ok_or(ParseError::TooShort {
+            structure: "XattrName",
+            need: name_end,
+            got: buf.len(),
+        })?;
+    // An attribute whose value lives in an inode of its own (`e_value_inum != 0`, the
+    // `ea_inode` form) keeps no value in this region, so where it is kept is what comes
+    // back, for the reader to resolve — never the unrelated bytes at
+    // `value_base + e_value_offs`, which a large `e_value_size` could also carry past the
+    // region.
+    let mut placed = None;
+    let value = if value_inum != 0 {
+        Value::InInode {
+            inode: value_inum,
+            size: u32::try_from(value_size).unwrap_or(u32::MAX),
+        }
+    } else {
+        // `value_size` is the image's own claim and spans the whole `u32` range, so
+        // the end of the value is computed under a checked width: on a target whose
+        // `usize` is 32 bits the sum wraps, and a wrapped end names a range inside the
+        // buffer that `get` would hand back as the attribute's bytes.
+        let vstart = value_base + value_offs;
+        let vend = vstart
+            .checked_add(value_size)
+            .ok_or(ParseError::InvalidField {
+                structure: "XattrEntry",
+                field: "e_value_size",
+                value: value_size as u64,
+            })?;
+        *value_bytes = value_bytes.saturating_add(value_size);
+        if *value_bytes > buf.len() {
+            return Err(ParseError::InvalidField {
+                structure: "XattrEntry",
+                field: "e_value_size",
+                value: *value_bytes as u64,
+            });
+        }
+        if value_size > 0 {
+            placed = Some(vstart..vend);
+        }
+        Value::Here(
+            buf.get(vstart..vend)
+                .ok_or(ParseError::InvalidField {
+                    structure: "XattrEntry",
+                    field: "e_value_offs",
+                    value: value_offs as u64,
+                })?
+                .to_vec(),
+        )
+    };
+    let entry = Stored {
+        name: join_name(name_index, stored),
+        index: name_index,
+        value,
+    };
+    Ok((entry, placed, name_end.next_multiple_of(4)))
 }
 
 #[cfg(test)]

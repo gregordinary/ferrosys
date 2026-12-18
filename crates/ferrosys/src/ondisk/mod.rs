@@ -60,9 +60,9 @@ pub use superblock::{
 };
 pub(crate) use xattr::{
     CHECKSUM_OFFSET as XATTR_CHECKSUM_OFFSET, Stored as StoredXattr, Value as XattrValue,
-    block_len as xattr_block_len, encode_block, encode_inline, has_empty_name,
-    has_indexed_namespace, is_the_formats_own, longest_stored_name, parse_block_stored,
-    parse_inline_stored, split_for_storage,
+    block_entries, block_len as xattr_block_len, encode_block, encode_inline, has_empty_name,
+    has_indexed_namespace, inline_entries, is_the_formats_own, longest_stored_name,
+    parse_block_stored, parse_inline_stored, split_for_storage,
 };
 pub use xattr::{decode_acl, encode_acl};
 #[cfg(test)]
