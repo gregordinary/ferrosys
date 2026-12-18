@@ -466,37 +466,7 @@ impl<R: Read + Seek> Reader<R> {
                 names: "a snapshot that is dataless or being merged".to_string(),
             });
         }
-        let object = self.container.read_object(
-            snapshot.superblock,
-            &Expect {
-                kinds: &[kind::VOLUME_SUPERBLOCK],
-                subtype: None,
-                storage: Storage::Physical,
-                oid: snapshot.superblock,
-                xid: Xid::Exactly(snapshot.xid),
-            },
-        )?;
-        let copy = VolumeSuperblock::read_from(&object)?;
-        // Every read of the snapshot takes its tree and its name rules from the copy, so the
-        // copy is the volume's own, by identifier and slot, and is held to what the live
-        // superblock is refused for.
-        let live = &self.volume.superblock;
-        if copy.uuid != live.uuid || copy.index != live.index {
-            return Err(ReadError::WrongObject {
-                block: snapshot.superblock,
-                fault: "a superblock copy recording another volume's identifier or slot",
-            });
-        }
-        let entry = VolumeEntry {
-            slot: self.volume.slot,
-            oid: self.volume.oid,
-            address: snapshot.superblock,
-            superblock: copy,
-        };
-        if let Some(refusal) = entry.refusal() {
-            return Err(refusal);
-        }
-        let copy = entry.superblock;
+        let copy = self.superblock_copy(snapshot.superblock, snapshot.xid)?;
         self.fs_tree = TreeRoot {
             oid: copy.root_tree_oid,
             children: Children::Virtual {
@@ -512,6 +482,41 @@ impl<R: Read + Seek> Reader<R> {
         self.last_table = None;
         self.whole_stream = None;
         Ok(self)
+    }
+
+    /// The copy of the volume superblock a snapshot of transaction `xid` keeps at block `block`,
+    /// as a read of the snapshot takes it: verified, written at that transaction, and since
+    /// every read of the snapshot takes its tree and its name rules from the copy, the volume's
+    /// own by identifier and slot, and held to what the live superblock is refused for.
+    fn superblock_copy(&mut self, block: u64, xid: u64) -> Result<VolumeSuperblock, ReadError> {
+        let object = self.container.read_object(
+            block,
+            &Expect {
+                kinds: &[kind::VOLUME_SUPERBLOCK],
+                subtype: None,
+                storage: Storage::Physical,
+                oid: block,
+                xid: Xid::Exactly(xid),
+            },
+        )?;
+        let copy = VolumeSuperblock::read_from(&object)?;
+        let live = &self.volume.superblock;
+        if copy.uuid != live.uuid || copy.index != live.index {
+            return Err(ReadError::WrongObject {
+                block,
+                fault: "a superblock copy recording another volume's identifier or slot",
+            });
+        }
+        let entry = VolumeEntry {
+            slot: self.volume.slot,
+            oid: self.volume.oid,
+            address: block,
+            superblock: copy,
+        };
+        match entry.refusal() {
+            Some(refusal) => Err(refusal),
+            None => Ok(entry.superblock),
+        }
     }
 
     /// The snapshot being read, or [`None`] for the volume as it is.
@@ -2158,7 +2163,8 @@ impl<R: Read + Seek> Reader<R> {
     /// count, and every extended field to its type's rules. Every stream's extents are held to
     /// its allocation, and every block they use to its reference count in the extent-reference
     /// trees, which are read whole as well. The volume superblock's counts are held to the inode
-    /// records and its words to what the volume holds; each other inode's link count to the
+    /// records and its words to what the volume holds, and each snapshot's copy of it is read as
+    /// a read of the snapshot reads it; each other inode's link count to the
     /// names reaching it, each directory to one name in its parent, and each entry's type to its
     /// inode. Every inode a name reaches is read as far as a read of it reads short of its
     /// content: the extents of each attribute stream, its own extents, a compressed file's chunk
@@ -2180,6 +2186,7 @@ impl<R: Read + Seek> Reader<R> {
             scan.found.push(anomaly);
         }
         let largest = self.scan_object_maps(&mut scan);
+        self.scan_superblock_copies(&mut scan);
         self.container.hold_account(&mut scan, largest);
         super::space::check(&mut self.container, &mut scan);
 
@@ -2226,6 +2233,31 @@ impl<R: Read + Seek> Reader<R> {
         let container = self.container.scan_map(scan, None);
         let volume = self.container.scan_map(scan, Some(self.map_tree));
         Some(container?.max(volume?))
+    }
+
+    /// Read each snapshot's copy of the volume superblock as a read of the snapshot does, and
+    /// report the copies that do not read, each a snapshot no read opens. A snapshot that is
+    /// dataless or being merged is listed and not read, so its copy is not asked for, and a
+    /// copy recording a feature this build does not read is no damage. A snapshot tree that
+    /// does not read is reported where the tree is read whole.
+    fn scan_superblock_copies(&mut self, scan: &mut Scan) {
+        let Ok(metas) = self.snapshot_metas() else {
+            return;
+        };
+        for meta in metas.iter().filter(|meta| meta.flags == 0) {
+            match self.superblock_copy(meta.superblock, meta.xid) {
+                Ok(_) => {}
+                Err(e) if matches!(TreeError::from(e.clone()), TreeError::Unsupported { .. }) => {}
+                Err(e) => scan.failed(
+                    None,
+                    &format!(
+                        "the superblock copy of the snapshot {}",
+                        crate::escape::printable(&meta.name)
+                    ),
+                    &e,
+                ),
+            }
+        }
     }
 
     /// Hold the blocks every extent at a nonzero block uses to the extent-reference trees that
@@ -6191,6 +6223,37 @@ mod tests {
             Some(ReadError::WrongObject { block, .. }) if block == at
         ));
         assert_eq!(opened(&|_| {}), None);
+    }
+
+    #[test]
+    fn a_snapshot_whose_superblock_copy_does_not_read_is_found_by_the_volumes_scan() {
+        // The copy is read only by a read of the snapshot, so the volume as it is reads whatever
+        // the copy holds, and its scan is what names a snapshot no read opens: one byte of the
+        // copy changed and left unsealed, and the copy made another slot's and sealed again.
+        let at = forge::SNAPSHOT_SUPERBLOCK_AT;
+        assert_eq!(at_blocks(&mut open(&Forge::with_snapshot())), []);
+        let options = OpenOptions::new().snapshot(b"before".to_vec());
+        let mut unverified = Forge::with_snapshot().image();
+        unverified[at as usize * BLOCK + 300] ^= 1;
+        let mut another = Forge::with_snapshot().image();
+        put_u32(&mut another[at as usize * BLOCK..], 36, 1);
+        reseal(&mut another, at);
+        for (image, severity) in [
+            (unverified, Severity::Integrity),
+            (another, Severity::Structural),
+        ] {
+            assert!(Reader::open_with(Cursor::new(image.clone()), &options).is_err());
+            let mut reader = Reader::open(Cursor::new(image)).expect("the volume opens");
+            let report = reader.scan();
+            let [found] = report.anomalies() else {
+                panic!("{:#?}", report.anomalies());
+            };
+            assert_eq!(
+                (found.category, found.severity, found.block),
+                (Category::Tree, severity, Some(at))
+            );
+            assert!(found.detail.contains("the snapshot before"), "{found:?}");
+        }
     }
 
     /// A reader of `image` under `policy`, and under caps that keep a claimed size from being

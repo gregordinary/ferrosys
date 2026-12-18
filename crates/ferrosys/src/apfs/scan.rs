@@ -32,6 +32,9 @@
 //!   the flags carry only bits the format names, the identifier is not zero, and the next object
 //!   identifier is past every identifier the tree holds, a snapshot's copy of it past every
 //!   identifier the snapshot's tree holds.
+//! - **Each snapshot's copy of the volume superblock** reads as a read of the snapshot takes
+//!   it: verified, written at the snapshot's transaction, and the volume's own by identifier and
+//!   slot.
 //! - **A directory's child count** is the number of entries it holds, for every directory.
 //! - **A directory has one name, in its parent:** a walk reaches every directory but the root
 //!   and the private directory, by exactly one name, in the directory it records as its
