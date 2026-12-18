@@ -7963,6 +7963,91 @@ fn a_code_page_is_refused_for_a_family_whose_names_are_text() {
 }
 
 #[test]
+fn a_lenient_read_that_cannot_reach_a_path_gives_the_strict_refusal() {
+    // A FAT and an exFAT volume cut where `/sub`'s directory is gone. The lenient read gets past
+    // the cut and finds no `/sub/f`, and the strict read refused the cut: that refusal is the
+    // answer, word for word, and the lenient read's own is said beside it.
+    let dir = scratch();
+    let archive = at(&dir, "tree.tar");
+    let mut b = tar::Builder::new(Vec::new());
+    let mut entry = |name: &str, kind: tar::EntryType, body: &[u8]| {
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(kind);
+        h.set_size(body.len() as u64);
+        h.set_mode(if kind == tar::EntryType::Directory {
+            0o755
+        } else {
+            0o644
+        });
+        h.set_uid(0);
+        h.set_gid(0);
+        h.set_mtime(1_700_000_000);
+        h.set_cksum();
+        b.append_data(&mut h, name, body).expect("append");
+    };
+    entry("big", tar::EntryType::Regular, &vec![b'x'; 2 << 20]);
+    entry("sub", tar::EntryType::Directory, b"");
+    entry("sub/f", tar::EntryType::Regular, b"hello");
+    std::fs::write(&archive, b.into_inner().expect("archive")).expect("write");
+
+    for (family, options) in every_family() {
+        if !matches!(family, "fat32" | "exfat") {
+            continue;
+        }
+        let image = at(&dir, "cut.img");
+        let mut argv = vec!["format", "-t", family];
+        argv.extend_from_slice(&options);
+        argv.extend_from_slice(&[
+            "--from-tar",
+            archive.to_str().expect("a text path"),
+            image.to_str().expect("a text path"),
+        ]);
+        ok(&argv);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&image)
+            .expect("open the image")
+            .set_len(300_000)
+            .expect("cut the image");
+        let path = image.to_str().expect("a text path");
+        for mode in [&["--cat", "/sub/f"][..], &["--stat", "/sub/f"]] {
+            let verb = |strict: bool| {
+                let mut args = vec!["extract", path];
+                if strict {
+                    args.push("--strict");
+                }
+                args.extend_from_slice(mode);
+                run(&args)
+            };
+            let (strict, lenient) = (verb(true), verb(false));
+            let said = |out: &Output| String::from_utf8_lossy(&out.stderr).into_owned();
+            assert_eq!(
+                code(&strict),
+                IMAGE_BAD,
+                "{family} {mode:?}: {}",
+                said(&strict)
+            );
+            assert_eq!(
+                code(&lenient),
+                IMAGE_BAD,
+                "{family} {mode:?}: {}",
+                said(&lenient)
+            );
+            assert_eq!(
+                said(&lenient).lines().last(),
+                said(&strict).lines().last(),
+                "{family} {mode:?}"
+            );
+            assert!(
+                said(&lenient).contains("stops as well: no such path"),
+                "{family} {mode:?}: {}",
+                said(&lenient)
+            );
+        }
+    }
+}
+
+#[test]
 fn an_image_cut_short_is_the_images_fault_under_every_verb_and_policy() {
     // One tree in each family, its image cut at lengths from inside the first structures to a
     // byte short of whole. An image still recognized is a filesystem that is not all there:

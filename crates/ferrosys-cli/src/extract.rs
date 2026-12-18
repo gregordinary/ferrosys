@@ -294,10 +294,14 @@ pub fn run(args: ExtractArgs) -> Result<Outcome, Error> {
                 );
                 (reader, true)
             }
-            // A lenient read stops at what neither policy reads past. The strict read met the
-            // image's first fault, so its refusal is the answer and the image is the same
-            // verdict with `--strict` and without it.
-            Err(stopped) if stopped.is_a_refusal() => {
+            // A bound is the run's, and the same under either policy: the way past it is the
+            // option that raises it.
+            Err(stopped) if is_a_bound(&stopped) => return Err(caps.explain(stopped)),
+            // A lenient read stops at what neither policy reads past, and at what the image's
+            // first fault leads to: a path through a directory it could not list, a volume it
+            // could not find. The strict read met that fault, so its refusal is the answer and
+            // the image is the same verdict with `--strict` and without it.
+            Err(stopped) => {
                 if stopped.reason() != refused.reason() {
                     noteln!(
                         "{}: a lenient read of {} stops as well: {}",
@@ -308,7 +312,6 @@ pub fn run(args: ExtractArgs) -> Result<Outcome, Error> {
                 }
                 return Err(refused);
             }
-            Err(stopped) => return Err(caps.explain(stopped)),
         },
     };
 
@@ -402,6 +405,16 @@ fn file_at<R: FsTree>(reader: &mut R, path: &[u8]) -> Result<(R::Node, u64), Err
     Ok((found.node, size))
 }
 
+/// Whether `error` is a bound the run was held to: one a read reached, whichever bound it was,
+/// or the budget the entries' declared bytes passed.
+fn is_a_bound(error: &Error) -> bool {
+    matches!(error, Error::PastBudget { .. })
+        || matches!(
+            through_the_tree(error),
+            Some(ferrosys::TreeError::LimitExceeded { .. })
+        )
+}
+
 /// Whether `error` is a read `bound` stopped, whichever surface it reached this command
 /// through.
 ///
@@ -410,7 +423,16 @@ fn file_at<R: FsTree>(reader: &mut R, path: &[u8]) -> Result<(R::Node, u64), Err
 /// extraction surface — as itself for `--list`, wrapped once by an archive, wrapped again by
 /// a host tree. What the bound stopped is the same read in all of them.
 fn stopped_by(error: &Error, bound: ferrosys::Bound) -> bool {
-    let through_the_tree = match error {
+    matches!(
+        through_the_tree(error),
+        Some(ferrosys::TreeError::LimitExceeded { bound: stopped, .. }) if *stopped == bound
+    )
+}
+
+/// The read's failure `error` carries, where a read through the shared surface is what stopped
+/// the run.
+fn through_the_tree(error: &Error) -> Option<&ferrosys::TreeError> {
+    match error {
         // Every family's read a bound stopped, `--cat` and `--stat` included, reaches this
         // command through the shared classification, which says which bound it was.
         Error::Limit(source) | Error::Tree(source) => Some(source),
@@ -418,11 +440,7 @@ fn stopped_by(error: &Error, bound: ferrosys::Bound) -> bool {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         Error::Host(ferrosys::HostError::Read { source, .. }) => Some(source),
         _ => None,
-    };
-    matches!(
-        through_the_tree,
-        Some(ferrosys::TreeError::LimitExceeded { bound: stopped, .. }) if *stopped == bound
-    )
+    }
 }
 
 /// What one family answers that the extraction surface does not.

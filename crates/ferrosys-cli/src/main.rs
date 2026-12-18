@@ -694,6 +694,7 @@ impl Error {
             Error::NotAFilesystem { source, .. } => source.to_string(),
             Error::Fat { source, .. } => refusal(&TreeError::from(source.clone())),
             Error::Apfs { source, .. } => refusal(&TreeError::from(source.clone())),
+            Error::NoVolume { .. } => "the container holds no volume at all".to_string(),
             other => other.to_string(),
         }
     }
@@ -1682,6 +1683,13 @@ mod tests {
         };
         assert!(!apfs(io().into()).is_a_refusal());
         assert!(!Error::io("blob", io()).is_a_refusal());
+        // A container with no volume is the same under either policy, and a line naming the
+        // image says so without naming the image again.
+        let none = Error::NoVolume {
+            path: "blob".into(),
+        };
+        assert!(!none.is_a_refusal());
+        assert_eq!(none.reason(), "the container holds no volume at all");
         // A family's own refusal is one, whichever way its error is carried: an ext image
         // naming a feature the format has not defined, and a block that is no container.
         let mut image = ferrosys::ext::format(

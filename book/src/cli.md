@@ -1482,7 +1482,9 @@ a file's length. For one file it is the path.
 A deviation met there takes the fallback before anything is written. The mode is then
 carried out leniently from the start, so an archive on the standard output holds one
 reading of the image. Where the lenient read is stopped too, the strict refusal is the
-answer, and the image is the same verdict with `--strict` and without it.
+answer, and the image is the same verdict with `--strict` and without it. A path the lenient
+read cannot reach is stopped that way, since what hid it is what the strict read refused. A
+bound the run is held to is the one exception: the run names the option that raises it.
 
 So a run reads the metadata it needs at least twice, and a file's content once. On a tree of
 many small files that is most of what a listing costs.
