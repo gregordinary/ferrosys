@@ -320,13 +320,16 @@ impl<R: Read + Seek> Reader<R> {
     ///
     /// Each subvolume is held to being where the filesystem says it is. The record it keeps of
     /// the entry it is linked by leads to an entry naming it, in both of the copies of the entry
-    /// its directory keeps, the record its parent keeps says the same, and its tree holds the
+    /// its directory keeps, the record its parent keeps says the same, its root item counts the
+    /// one entry, and its root item names the root of its tree, which the tree holds, as the
     /// directory a path into it continues at. Where the first does not hold, no path reaches
     /// what the subvolume holds, so a read that went on would hand back the filesystem without
     /// it and say nothing: a strict open refuses, and a lenient one keeps the fault, enters the
     /// subvolume at any entry naming it, and reads one with no root directory as empty. A copy
     /// of the entry that does not read is refused by a strict open in the words of what it
-    /// failed on, and kept by a lenient one.
+    /// failed on, and kept by a lenient one. A subvolume whose root item counts no entry, and
+    /// which no entry links, is being deleted: no subvolume of the filesystem, and its tree is
+    /// not read.
     ///
     /// # Errors
     ///
@@ -346,6 +349,7 @@ impl<R: Read + Seek> Reader<R> {
             subvolumes,
             links,
             being_deleted,
+            unreferenced,
             unidentified,
         } = read_subvolumes(&mut volume)?;
         let top = subvolumes
@@ -369,8 +373,46 @@ impl<R: Read + Seek> Reader<R> {
             unverified: BTreeMap::new(),
             data_said: BTreeMap::new(),
         };
+        reader.settle_unreferenced(&links, &unreferenced)?;
         reader.settle_subvolumes(&links)?;
         Ok(reader)
+    }
+
+    /// Tell each subvolume in `unreferenced`, whose root item counts no reference to it, apart
+    /// as being deleted or as linked.
+    ///
+    /// The count is of the entries linking the subvolume, and a subvolume being deleted is
+    /// linked by none, its tree freed in the background (documented). So one whose own record
+    /// of the entry it is linked by leads to an entry naming it is linked, and counted wrong,
+    /// which [`settle_subvolumes`](Self::settle_subvolumes) holds it to; and the rest are being
+    /// deleted, no subvolume of the filesystem, and their trees are not read. The pinned
+    /// checker reports the first as a count that does not match (observed).
+    fn settle_unreferenced(
+        &mut self,
+        links: &BTreeMap<u64, Links>,
+        unreferenced: &BTreeSet<u64>,
+    ) -> Result<(), ReadError> {
+        for &id in unreferenced {
+            let own = links.get(&id).map_or(&[][..], |links| links.own.as_slice());
+            let mut linked = false;
+            for link in own {
+                match self.links_to(link, id) {
+                    Ok(true) => {
+                        linked = true;
+                        break;
+                    }
+                    Ok(false) => {}
+                    // As where a link is settled: a strict read refuses a copy of the entry
+                    // that does not read, and a lenient one keeps it.
+                    Err(e) => self.volume.pass(e)?,
+                }
+            }
+            if !linked {
+                self.subvolumes.retain(|sub| sub.id != id);
+                self.being_deleted.insert(id);
+            }
+        }
+        Ok(())
     }
 
     /// Hold every subvolume to being where `links` says it is, as
@@ -382,8 +424,20 @@ impl<R: Read + Seek> Reader<R> {
     /// that leads to an entry naming the subvolume.
     fn settle_subvolumes(&mut self, links: &BTreeMap<u64, Links>) -> Result<(), ReadError> {
         for at in 0..self.subvolumes.len() {
-            let (id, root_dir) = (self.subvolumes[at].id, self.subvolumes[at].root_dir);
+            let id = self.subvolumes[at].id;
             // The root directory first, which every subvolume has and the top-level one is.
+            // Every tree numbers its own alike, so a root item naming another directory opens
+            // the subvolume part of the way down itself, and the rest of it is out of reach. A
+            // lenient read enters at the tree's root.
+            let root_dir = objectid::FIRST_FREE;
+            if self.subvolumes[at].root_dir != root_dir {
+                self.subvolumes[at].root_dir = root_dir;
+                if id == objectid::FS_TREE {
+                    self.top.root_dir = root_dir;
+                }
+                let fault = "its root item names another directory as the root of its tree";
+                self.keep_fault(ReadError::BadSubvolume { tree: id, fault })?;
+            }
             let fault = match self.inode(id, root_dir) {
                 Ok(node) if node.is_dir() => None,
                 Ok(_) => Some("its tree records its root directory as another kind of file"),
@@ -2891,11 +2945,14 @@ const STREAM_BUFFER: usize = 1 << 20;
 /// else in the tree is one of the filesystem's own trees rather than a subvolume.
 ///
 /// A subvolume comes back unlinked: which of its records of the entry it is linked by holds is
-/// a question about the entry, which [`Reader::settle_subvolumes`] asks.
+/// a question about the entry, which [`Reader::settle_subvolumes`] asks, and so is whether one
+/// whose root item counts no reference is being deleted, which
+/// [`Reader::settle_unreferenced`] asks.
 fn read_subvolumes<R: Read + Seek>(volume: &mut Volume<R>) -> Result<Gathered, ReadError> {
     let root_tree = volume.root_tree();
     let mut items: BTreeMap<u64, (RootItem, TreeRoot)> = BTreeMap::new();
     let mut being_deleted = BTreeSet::new();
+    let mut unreferenced = BTreeSet::new();
     let mut links: BTreeMap<u64, Links> = BTreeMap::new();
     let mut failure = None;
     volume.tree(root_tree).for_each_item(|key, data| {
@@ -2904,15 +2961,20 @@ fn read_subvolumes<R: Read + Seek>(volume: &mut Volume<R>) -> Result<Gathered, R
         }
         match key.kind {
             ItemType::ROOT_ITEM => match RootItem::read_from(data) {
-                // A subvolume being deleted: no reference holds it, or a drop of its tree has
-                // begun and records how far it got. Documented: a deleted subvolume's tree is
-                // freed in the background, so after an unclean unmount part of it may already
-                // be gone. It is no subvolume of the filesystem, and its blocks are not read.
-                Ok(item) if item.refs == 0 || item.drop_progress.objectid != 0 => {
+                // A subvolume being deleted: a drop of its tree has begun and records how far
+                // it got. Documented: a deleted subvolume's tree is freed in the background, so
+                // after an unclean unmount part of it may already be gone. It is no subvolume
+                // of the filesystem, and its blocks are not read.
+                Ok(item) if item.drop_progress.objectid != 0 => {
                     being_deleted.insert(key.objectid);
                     true
                 }
                 Ok(item) => {
+                    // No reference holds it: being deleted too, unless an entry links it,
+                    // which is a question about the entry.
+                    if item.refs == 0 {
+                        unreferenced.insert(key.objectid);
+                    }
                     links.entry(key.objectid).or_default().count = item.refs;
                     let root = TreeRoot {
                         objectid: key.objectid,
@@ -3006,6 +3068,7 @@ fn read_subvolumes<R: Read + Seek>(volume: &mut Volume<R>) -> Result<Gathered, R
         subvolumes: out,
         links,
         being_deleted,
+        unreferenced,
         unidentified,
     })
 }
@@ -3016,9 +3079,12 @@ struct Gathered {
     subvolumes: Vec<Subvolume>,
     /// What the root tree says of where each is linked, by the subvolume's id.
     links: BTreeMap<u64, Links>,
-    /// The ids whose root item says the subvolume is being deleted, which are no subvolume of
-    /// the filesystem and whose trees are not read.
+    /// The ids whose root item says a drop of the subvolume's tree has begun, which are no
+    /// subvolume of the filesystem and whose trees are not read.
     being_deleted: BTreeSet<u64>,
+    /// The ids, among the subvolumes, whose root item counts no reference to the subvolume:
+    /// being deleted where no entry links it.
+    unreferenced: BTreeSet<u64>,
     /// The ids whose root item is of the form that records no identifier, or records one
     /// from an earlier state.
     unidentified: BTreeSet<u64>,
@@ -3831,6 +3897,84 @@ mod tests {
             ["", "/above", "/nested", "/nested/within"]
         );
         assert!(!passed(&reader).is_empty());
+        assert!(!reader.scan().is_clean());
+    }
+
+    #[test]
+    fn a_root_item_is_held_to_the_entry_linking_it_and_to_the_root_of_its_tree() {
+        // Two of a subvolume's root item's own words, each of which a read goes by: the count
+        // of entries linking it, which at zero says the subvolume is being deleted and its
+        // tree is not to be read, and the directory a path into it continues at.
+        let with_root_item = |edit: fn(&mut [u8])| {
+            let mut forge = a_filesystem_with_a_subvolume();
+            let mut sub = vec![
+                (
+                    DiskKey::new(ROOT_DIR, ItemType::INODE_ITEM, 0),
+                    inode_item(MODE_DIR | 0o755, 0, 1),
+                ),
+                (
+                    DiskKey::new(257, ItemType::INODE_ITEM, 0),
+                    inode_item(MODE_REG | 0o644, 6, 1),
+                ),
+                (
+                    DiskKey::new(257, ItemType::EXTENT_DATA, 0),
+                    inline_extent(b"inside"),
+                ),
+                (
+                    DiskKey::new(258, ItemType::INODE_ITEM, 0),
+                    inode_item(MODE_DIR | 0o755, 0, 1),
+                ),
+            ];
+            sub.extend(entry(
+                ROOT_DIR,
+                2,
+                b"within",
+                DiskKey::new(257, ItemType::INODE_ITEM, 0),
+                DirEntryType::RegFile,
+            ));
+            sub.extend(entry(
+                ROOT_DIR,
+                3,
+                b"d",
+                DiskKey::new(258, ItemType::INODE_ITEM, 0),
+                DirEntryType::Dir,
+            ));
+            forge.block(SUB_TREE_AT, &fs_tree(SUB_TREE_AT, SUB_ID, sub));
+            let mut roots = the_root_tree_of(vec![ref_of(b"nested"), backref_of(b"nested")]);
+            let (_, item) = roots
+                .iter_mut()
+                .find(|(key, _)| key.objectid == SUB_ID && key.kind == ItemType::ROOT_ITEM)
+                .expect("the subvolume's root item");
+            edit(item);
+            forge.root_leaf(&roots);
+            forge
+        };
+        let whole = ["", "/above", "/nested", "/nested/within", "/nested/d"];
+
+        // No reference counted, and the entry its records name is there: linked, and counted
+        // wrong, rather than being deleted.
+        let unreferenced = with_root_item(|item| item[216..220].fill(0));
+        assert!(matches!(
+            Reader::open(unreferenced.source()).err(),
+            Some(ReadError::SubvolumeLinks { tree: SUB_ID })
+        ));
+        let mut reader = open_leniently(&unreferenced);
+        assert_eq!(paths_of(&mut reader), whole);
+        assert_eq!(passed(&reader).len(), 1, "{:?}", passed(&reader));
+        assert_eq!(reader.scan().anomalies()[0].severity, Severity::Integrity);
+
+        // A root directory that is a directory of the tree and not its root.
+        let opened_inside =
+            with_root_item(|item| item[168..176].copy_from_slice(&258u64.to_le_bytes()));
+        let says = "another directory as the root of its tree";
+        assert!(matches!(
+            Reader::open(opened_inside.source()).err(),
+            Some(ReadError::BadSubvolume { tree: SUB_ID, fault }) if fault.contains(says)
+        ));
+        let mut reader = open_leniently(&opened_inside);
+        assert_eq!(paths_of(&mut reader), whole);
+        assert_eq!(reader.subvolumes()[1].root_dir, ROOT_DIR);
+        assert!(passed(&reader).iter().any(|said| said.contains(says)));
         assert!(!reader.scan().is_clean());
     }
 

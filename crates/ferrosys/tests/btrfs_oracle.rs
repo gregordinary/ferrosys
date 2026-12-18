@@ -2581,7 +2581,7 @@ fn what_the_checker_rejects_and_a_read_would_lose_is_refused_and_named() {
         let found = everything.iter().find(|(at, _)| at == path);
         found.expect("a path of the source").1.inode
     };
-    let (empty, large) = (inode("/empty"), inode("/large.bin"));
+    let (empty, large, nested) = (inode("/empty"), inode("/large.bin"), inode("/dir/nested"));
     let root_item = (sub, ItemType::ROOT_ITEM, 0);
     let backref = (sub, ItemType::ROOT_BACKREF, objectid::FS_TREE);
     let forward = (objectid::FS_TREE, ItemType::ROOT_REF, sub);
@@ -2605,7 +2605,7 @@ fn what_the_checker_rejects_and_a_read_would_lose_is_refused_and_named() {
     let (found_by_name, listed_at) = copies_of(b"dir");
     let large_entry = copies_of(b"large.bin");
     type Change = Box<dyn Fn(&Path)>;
-    let rows: [(&str, Change); 12] = [
+    let rows: [(&str, Change); 14] = [
         (
             "the subvolume's own record names another directory",
             Box::new(move |image| amend_item(image, root_tree, backref, |data| data[0] ^= 1)),
@@ -2657,8 +2657,20 @@ fn what_the_checker_rejects_and_a_read_would_lose_is_refused_and_named() {
             Box::new(move |image| amend_item(image, root_tree, root_item, |data| data[216] = 2)),
         ),
         (
+            "the root item counts no entry linking the subvolume, and its records name one",
+            Box::new(move |image| amend_item(image, root_tree, root_item, |data| data[216] = 0)),
+        ),
+        (
             "the root item names a root directory its tree does not hold",
             Box::new(move |image| amend_item(image, root_tree, root_item, |data| data[168] = 99)),
+        ),
+        (
+            "the root item names a directory of its tree that is not the tree's root",
+            Box::new(move |image| {
+                amend_item(image, root_tree, root_item, |data| {
+                    data[168..176].copy_from_slice(&nested.to_le_bytes());
+                });
+            }),
         ),
         (
             // The one the checker exits zero over: it says that the directory was not found,

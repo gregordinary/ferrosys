@@ -1763,9 +1763,10 @@ pub enum ReadError {
         file_type: u32,
     },
     /// A subvolume cannot be reached as the filesystem says it is: its record of where it is
-    /// linked leads to no entry naming it, so no path reaches what it holds, or its tree holds
-    /// no root directory for one to continue in. A strict read refuses the filesystem. A
-    /// lenient one enters the subvolume at any entry naming it, and reads one with no root
+    /// linked leads to no entry naming it, so no path reaches what it holds, its root item
+    /// names another directory than the root of its tree, or its tree holds no root directory
+    /// for one to continue in. A strict read refuses the filesystem. A lenient one enters the
+    /// subvolume at any entry naming it and at the root of its tree, and reads one with no root
     /// directory as empty.
     #[error("subvolume {tree}: {fault}")]
     #[non_exhaustive]
