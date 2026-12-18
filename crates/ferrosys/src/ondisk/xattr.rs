@@ -646,7 +646,10 @@ fn parse_entries(buf: &[u8], first_entry: usize, value_base: usize) -> Entries {
     // Where each value lies, beside the entry it is the value of. A value's bytes are its
     // own: past the list of entries, and in no other value's. An entry pointing anywhere else
     // reads back the names of the list, or another attribute's value, as its own, and the
-    // pinned `e2fsck` refuses it (observed), as it does one that does not begin on a word.
+    // pinned `e2fsck` refuses it (observed). A value also begins on a four-byte boundary, the
+    // padding the format lays values out with (documented, the ext4 Extended Attributes page);
+    // the pinned `e2fsck` refuses one that does not in an attribute block, where the entry's
+    // hash covers where the value is, and passes it in an inode's body (observed).
     let mut placed: Vec<(std::ops::Range<usize>, usize)> = Vec::new();
     loop {
         // The list ends at a zero word, which takes four bytes and not a whole header: entries
