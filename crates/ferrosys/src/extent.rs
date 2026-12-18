@@ -153,23 +153,93 @@ impl ExtentNode {
     /// place says blocks are, so a read of them would find zeros; the pinned `e2fsck` refuses
     /// it (observed).
     pub(crate) fn holds_range(&self, range: &std::ops::Range<u64>) -> bool {
+        let spans = self.spans();
         let mut next_free = range.start;
+        spans.iter().all(|span| {
+            let held = span.start >= next_free && span.end <= range.end && span.start < span.end;
+            next_free = span.end;
+            held
+        })
+    }
+
+    /// The node, with only the most of its entries that lie in ascending order inside `range`
+    /// as [`holds_range`](Self::holds_range) asks of all of them: the entries of a node where
+    /// one is out of place, less that one.
+    ///
+    /// Which to keep is the longest run of entries, in their order in the node, each inside
+    /// the range and after the one before it, the earliest such run where two are as long. A
+    /// node holds a few hundred entries at the most, so asking it of every pair is bounded.
+    pub(crate) fn in_order(self, range: &std::ops::Range<u64>) -> Self {
+        let spans = self.spans();
+        let fits = |at: usize| {
+            let span = &spans[at];
+            span.start >= range.start && span.end <= range.end && span.start < span.end
+        };
+        // For each entry, the longest ordered run ending at it, and the entry before it there.
+        let mut longest: Vec<(usize, Option<usize>)> = Vec::with_capacity(spans.len());
+        for at in 0..spans.len() {
+            let mut best = (usize::from(fits(at)), None);
+            if fits(at) {
+                for before in 0..at {
+                    if longest[before].0 > 0
+                        && spans[before].end <= spans[at].start
+                        && longest[before].0 + 1 > best.0
+                    {
+                        best = (longest[before].0 + 1, Some(before));
+                    }
+                }
+            }
+            longest.push(best);
+        }
+        let mut kept = vec![false; spans.len()];
+        let mut last = longest
+            .iter()
+            .enumerate()
+            .filter(|(_, (len, _))| *len > 0)
+            .max_by(|(a, (x, _)), (b, (y, _))| x.cmp(y).then(b.cmp(a)))
+            .map(|(at, _)| at);
+        while let Some(at) = last {
+            kept[at] = true;
+            last = longest[at].1;
+        }
         match self {
-            Self::Leaves(leaves) => leaves.iter().all(|leaf| {
-                let lo = u64::from(leaf.block);
-                let hi = lo + u64::from(leaf.len);
-                let held = leaf.len > 0 && lo >= next_free && hi <= range.end;
-                next_free = hi;
-                held
-            }),
-            Self::Index { entries, .. } => entries.iter().all(|idx| {
-                let lo = u64::from(idx.block);
-                let held = lo >= next_free && lo < range.end;
-                next_free = lo + 1;
-                held
-            }),
+            Self::Leaves(leaves) => Self::Leaves(kept_of(leaves, &kept)),
+            Self::Index { depth, entries } => Self::Index {
+                depth,
+                entries: kept_of(entries, &kept),
+            },
         }
     }
+
+    /// The logical blocks each entry stands for, in the node's order: a leaf's run, and the one
+    /// block an index entry's subtree is at the least, its first.
+    fn spans(&self) -> Vec<std::ops::Range<u64>> {
+        match self {
+            Self::Leaves(leaves) => leaves
+                .iter()
+                .map(|leaf| {
+                    let lo = u64::from(leaf.block);
+                    lo..lo + u64::from(leaf.len)
+                })
+                .collect(),
+            Self::Index { entries, .. } => entries
+                .iter()
+                .map(|idx| {
+                    let lo = u64::from(idx.block);
+                    lo..lo + 1
+                })
+                .collect(),
+        }
+    }
+}
+
+/// The entries of `entries` that `kept` marks.
+fn kept_of<T>(entries: Vec<T>, kept: &[bool]) -> Vec<T> {
+    entries
+        .into_iter()
+        .zip(kept)
+        .filter_map(|(entry, &kept)| kept.then_some(entry))
+        .collect()
 }
 
 /// An external node and the physical block it occupies.
@@ -543,6 +613,53 @@ mod tests {
                 initialized: true,
             })
             .collect()
+    }
+
+    #[test]
+    fn a_node_out_of_order_keeps_the_most_of_its_entries_that_are_in_order() {
+        let leaf = |block: u32, len: u16| ExtentLeaf {
+            block,
+            len,
+            start: 100 + u64::from(block),
+            initialized: true,
+        };
+        let blocks = |node: ExtentNode| match node {
+            ExtentNode::Leaves(leaves) => leaves.iter().map(|l| l.block).collect::<Vec<_>>(),
+            ExtentNode::Index { .. } => unreachable!(),
+        };
+        // One entry far ahead of its place, one behind it, one overlapping the one before, and
+        // one past the range: each is the one left out.
+        for (entries, kept) in [
+            (
+                vec![leaf(0, 1), leaf(192, 1), leaf(2, 1), leaf(3, 1)],
+                vec![0, 2, 3],
+            ),
+            (
+                vec![leaf(4, 1), leaf(5, 1), leaf(1, 1), leaf(6, 1)],
+                vec![4, 5, 6],
+            ),
+            (vec![leaf(0, 4), leaf(2, 1), leaf(4, 1)], vec![0, 4]),
+            (vec![leaf(0, 1), leaf(1, 1), leaf(9, 4)], vec![0, 1]),
+        ] {
+            let node = ExtentNode::Leaves(entries);
+            assert!(!node.holds_range(&(0..10)));
+            let ordered = node.in_order(&(0..10));
+            assert!(ordered.holds_range(&(0..10)));
+            assert_eq!(blocks(ordered), kept);
+        }
+        // Index entries hold their first block in order, each after the one before.
+        let idx = |block: u32| ExtentIdx { block, leaf: 7 };
+        let node = ExtentNode::Index {
+            depth: 1,
+            entries: vec![idx(0), idx(50), idx(10), idx(20)],
+        };
+        let ExtentNode::Index { entries, .. } = node.in_order(&(0..100)) else {
+            unreachable!();
+        };
+        assert_eq!(
+            entries.iter().map(|e| e.block).collect::<Vec<_>>(),
+            [0, 10, 20]
+        );
     }
 
     #[test]

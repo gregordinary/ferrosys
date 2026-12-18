@@ -979,16 +979,19 @@ struct TreeWalk {
     wanted: u64,
     /// The initialized blocks at or after the window's start it has found.
     found: u64,
+    /// The inode whose tree it is, where the read knows it, and zero where it does not.
+    inode: u32,
 }
 
 impl TreeWalk {
-    fn new(seal: Option<Seal>, tail_of: Option<u32>, wanted: u64) -> Self {
+    fn new(inode: &Inode, seal: Option<Seal>, tail_of: Option<u32>, wanted: u64) -> Self {
         Self {
             seal,
             visited: HashSet::new(),
             tail_of,
             wanted,
             found: 0,
+            inode: inode.number,
         }
     }
 }
@@ -6445,7 +6448,7 @@ impl<R: Read + Seek> Reader<R> {
         window: std::ops::Range<u64>,
     ) -> Result<Vec<crate::ondisk::ExtentLeaf>, ReadError> {
         let mut leaves = Vec::new();
-        let mut walk = TreeWalk::new(self.seal_of(inode), None, u64::MAX);
+        let mut walk = TreeWalk::new(inode, self.seal_of(inode), None, u64::MAX);
         self.walk_extent_node(
             &inode.block,
             None,
@@ -6481,9 +6484,20 @@ impl<R: Read + Seek> Reader<R> {
         walk: &mut TreeWalk,
         out: &mut Vec<crate::ondisk::ExtentLeaf>,
     ) -> Result<(), ReadError> {
-        let parsed = parse_node(node)?;
-        if !parsed.is_at(level) || !parsed.holds_range(range) {
+        let mut parsed = parse_node(node)?;
+        if !parsed.is_at(level) {
             return Err(ReadError::BadExtentTree);
+        }
+        // A node whose entries are out of place is refused where the policy is fatal at it. A
+        // read that goes on past it maps what the entries in order map, so one entry out of
+        // place leaves its own blocks unmapped and no others. A pass over the whole image
+        // names it and follows no further.
+        if !parsed.holds_range(range) {
+            if self.whole_pass {
+                return Err(ReadError::BadExtentTree);
+            }
+            self.pass_at(ReadError::BadExtentTree, walk.inode)?;
+            parsed = parsed.in_order(range);
         }
         let below = parsed.below();
         match parsed {
@@ -6905,7 +6919,7 @@ impl<R: Read + Seek> Reader<R> {
             (Ok(()), 0)
         } else if inode.flags.contains(InodeFlags::EXTENTS) {
             let mut leaves = Vec::new();
-            let mut walk = TreeWalk::new(self.seal_of(inode), tail_of, most as u64);
+            let mut walk = TreeWalk::new(inode, self.seal_of(inode), tail_of, most as u64);
             let read = self.walk_extent_node(
                 &inode.block,
                 None,
@@ -10897,6 +10911,48 @@ mod tests {
             "{:?}",
             report.anomalies()
         );
+    }
+
+    #[test]
+    fn a_lenient_read_maps_the_entries_of_a_node_that_are_in_order() {
+        // Four blocks of a file, each its own leaf in the inode's root, one of them moved far
+        // ahead of its place. A strict read refuses the map. A lenient one maps the three in
+        // order and reads the fourth's place as the hole it leaves, keeping why: what the
+        // image holds of the file is read, and zeros stand only for what the map does not give.
+        let time = Timestamp::from_secs(1_700_000_000);
+        let content: Vec<u8> = (0..4u8).flat_map(|k| vec![b'A' + k; 4096]).collect();
+        let src =
+            TreeBuilder::new().file(b"/f".to_vec(), content.clone(), Metadata::new(0o644, time));
+        let mut bytes = format(src, 16 * MIB, opts_no_csum()).unwrap().into_bytes();
+        let (number, start) = {
+            let mut r = leniently(&bytes);
+            let (number, inode) = r.lookup(b"/f").unwrap();
+            (number, r.data_blocks(&inode).unwrap()[0])
+        };
+        let mut root = [0u8; 60];
+        let leaves: Vec<_> = [0u32, 192, 2, 3]
+            .iter()
+            .zip(0..)
+            .map(|(&block, k)| crate::ondisk::ExtentLeaf {
+                block,
+                len: 1,
+                start: start + k,
+                initialized: true,
+            })
+            .collect();
+        crate::extent::write_node(&ExtentNode::Leaves(leaves), 4, &mut root).unwrap();
+        let at = inode_offset(&bytes, number) + Inode::BLOCK_OFFSET;
+        bytes[at..at + 60].copy_from_slice(&root);
+
+        let mut r = Reader::open(std::io::Cursor::new(&bytes)).unwrap();
+        let inode = r.inode(number).unwrap();
+        assert!(matches!(r.read_data(&inode), Err(ReadError::BadExtentTree)));
+        let mut r = leniently(&bytes);
+        let read = r.read_data(&inode).expect("a lenient read");
+        let mut want = content;
+        want[4096..8192].fill(0);
+        assert_eq!(read, want);
+        assert!(!r.passed_deviations().is_empty());
     }
 
     #[test]
