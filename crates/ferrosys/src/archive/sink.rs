@@ -171,11 +171,11 @@ impl<W: Write> ArchiveSink<W> {
         // own error vocabulary, so a member that cannot be written and a directory that
         // cannot be read both stop it as themselves. The root arrives first, under the empty
         // path, which is what becomes the `./` member.
-        walk_contents(tree, |tree, entry| -> Result<(), ArchiveError> {
+        walk_contents(tree, |tree, entry, reached| -> Result<(), ArchiveError> {
             let before = tree.passed_deviations().met();
             let member = Member::of(tree, entry, &mut named, &synthesis, &mut fidelity)?;
             self.append(tree, &member)?;
-            if tree.passed_deviations().met() != before {
+            if reached || tree.passed_deviations().met() != before {
                 fidelity.note_read_past(match member.path.as_slice() {
                     b"" => b"/",
                     path => path,
@@ -185,6 +185,7 @@ impl<W: Write> ArchiveSink<W> {
         })?;
 
         self.builder.finish().map_err(ArchiveError::Io)?;
+        fidelity.note_reader(tree.passed_deviations());
         Ok(fidelity)
     }
 
@@ -205,7 +206,7 @@ impl<W: Write> ArchiveSink<W> {
         let mut named = FirstNames::new();
         let mut found = Survey::default();
         let mut fidelity = FidelityReport::new();
-        walk_contents(tree, |tree, entry| -> Result<(), ArchiveError> {
+        walk_contents(tree, |tree, entry, _| -> Result<(), ArchiveError> {
             let m = Member::of(tree, entry, &mut named, &self.synthesis, &mut fidelity)?;
             found.entries += 1;
             for xattr in &m.attrs.xattrs {
@@ -939,6 +940,150 @@ mod tests {
             survey(attribute),
             ArchiveError::XattrNameUnrepresentable { .. }
         ));
+    }
+
+    /// A root holding `files` files of ten bytes, read leniently, whose reads of file `i` fail as
+    /// damage of its own where `rotten` says, and whose account holds what an open went past
+    /// where `opened` says.
+    #[cfg(feature = "ext")]
+    struct Rotten {
+        files: u64,
+        rotten: bool,
+        passed: crate::finding::PassedDeviations,
+    }
+
+    #[cfg(feature = "ext")]
+    impl Rotten {
+        fn new(files: u64, rotten: bool, opened: bool) -> Self {
+            let mut passed = crate::finding::PassedDeviations::new();
+            if opened {
+                passed.note(crate::finding::Finding {
+                    severity: crate::Severity::Integrity,
+                    family: crate::Family::Ext,
+                    category: "superblock".into(),
+                    offset: None,
+                    coordinates: Vec::new(),
+                    detail: "a copy differs".to_string(),
+                });
+            }
+            Self {
+                files,
+                rotten,
+                passed,
+            }
+        }
+    }
+
+    #[cfg(feature = "ext")]
+    impl FsTree for Rotten {
+        type Node = u64;
+
+        fn family(&self) -> crate::Family {
+            crate::Family::Ext
+        }
+
+        fn max_file_bytes(&self) -> u64 {
+            u64::MAX
+        }
+
+        fn walk_tree<E, F>(&mut self, mut visit: F) -> Result<(), E>
+        where
+            E: From<TreeError>,
+            F: FnMut(&mut Self, TreeEntry<u64>) -> Result<(), E>,
+        {
+            visit(self, TreeEntry::new(Vec::new(), NodeKind::Directory, 0))?;
+            for i in 0..self.files {
+                self.passed.reach();
+                let path = format!("/f{i}").into_bytes();
+                visit(self, TreeEntry::new(path, NodeKind::File { size: 10 }, i))?;
+            }
+            Ok(())
+        }
+
+        fn stat(&mut self, _: &u64, _: &Synthesis) -> Result<Attributes, TreeError> {
+            let meta = Metadata::new(0o644, Timestamp::from_secs(7));
+            Ok(Attributes::read(meta, Vec::new()))
+        }
+
+        fn read_bytes(
+            &mut self,
+            node: &u64,
+            offset: u64,
+            buf: &mut [u8],
+        ) -> Result<usize, TreeError> {
+            if self.rotten {
+                return Err(TreeError::Malformed {
+                    family: crate::Family::Ext,
+                    detail: format!("block {node} is past the image"),
+                });
+            }
+            let n = usize::try_from(10u64.saturating_sub(offset))
+                .expect("ten at most")
+                .min(buf.len());
+            buf[..n].fill(b'x');
+            Ok(n)
+        }
+
+        fn link_target(&mut self, _: &u64) -> Result<Vec<u8>, TreeError> {
+            unreachable!("the tree holds no link")
+        }
+
+        fn find(&mut self, _: &[u8]) -> Result<crate::tree::Child<u64>, TreeError> {
+            unreachable!("the sink walks")
+        }
+
+        fn list(&mut self, _: &u64) -> Result<Vec<crate::tree::Child<u64>>, TreeError> {
+            unreachable!("the sink walks")
+        }
+
+        fn usage(&mut self) -> Result<crate::tree::Usage, TreeError> {
+            unreachable!("the sink walks")
+        }
+
+        fn passed_deviations(&self) -> &crate::finding::PassedDeviations {
+            &self.passed
+        }
+
+        fn read_on_past(&mut self, error: TreeError) -> Result<(), TreeError> {
+            crate::tree::read_on_past(crate::ReadPolicy::Lenient, &mut self.passed, error)
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "ext")]
+    fn a_tree_read_past_a_deviation_no_entry_carries_is_not_faithful() {
+        // What the open went past is on no entry, and the tree read through it is not the one
+        // a strict read hands back.
+        let fidelity = ArchiveSink::new(std::io::sink())
+            .write_tree(&mut Rotten::new(3, false, true))
+            .expect("a lenient read");
+        assert!(fidelity.read_past().is_empty());
+        assert!(!fidelity.is_faithful());
+
+        let fidelity = ArchiveSink::new(std::io::sink())
+            .write_tree(&mut Rotten::new(3, false, false))
+            .expect("a read");
+        assert!(fidelity.is_faithful());
+    }
+
+    #[test]
+    #[cfg(feature = "ext")]
+    fn every_entry_read_past_is_named_past_what_the_account_holds() {
+        // The account holds a hundred deviations and says it met more; each file read past one
+        // is named whether or not its deviation is among them.
+        let files = crate::finding::PassedDeviations::MAX as u64 + 50;
+        let mut tree = Rotten::new(files, true, false);
+        let fidelity = ArchiveSink::new(std::io::sink())
+            .write_tree(&mut tree)
+            .expect("a lenient read");
+        let named: Vec<Vec<u8>> = (0..files).map(|i| format!("/f{i}").into_bytes()).collect();
+        assert_eq!(fidelity.read_past(), named);
+        assert!(!fidelity.has_more_read_past());
+        assert_eq!(
+            tree.passed.findings().len(),
+            crate::finding::PassedDeviations::MAX
+        );
+        assert!(tree.passed.has_more());
     }
 
     #[test]

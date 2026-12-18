@@ -919,26 +919,73 @@ fn made_by_the_format(path: &[u8], kind: NodeKind, family: Family) -> bool {
 /// anything holds what a repair recovered, or what somebody put there, and is the tree's like
 /// any other directory. Which of the two it is shows at the entry after it: a walk is
 /// depth-first with a directory ahead of what it holds, so the directory waits for that one.
+///
+/// `visit` is handed each entry beside whether the reads that reached it went on past a
+/// deviation: resolving it, listing it where it is a directory, and classifying it. What the
+/// visitor's own reads of it go past, it measures itself. A walk lists the root after it hands
+/// the root out, so the root waits for the entry after it as well, and what reached the root is
+/// everything the walk met before it began to reach that entry.
+// With no family compiled in, `family()` cannot return, for the reason
+// [`FsTree::check_file_size`] gives, and that build has no tree to walk.
+#[cfg_attr(
+    not(any(
+        feature = "ext",
+        feature = "fat",
+        feature = "exfat",
+        feature = "btrfs",
+        feature = "apfs"
+    )),
+    allow(unreachable_code, unused_variables)
+)]
 pub(crate) fn walk_contents<T, E, F>(tree: &mut T, mut visit: F) -> Result<(), E>
 where
     T: FsTree,
     E: From<TreeError>,
-    F: FnMut(&mut T, TreeEntry<T::Node>) -> Result<(), E>,
+    F: FnMut(&mut T, TreeEntry<T::Node>, bool) -> Result<(), E>,
 {
-    let mut waiting: Option<TreeEntry<T::Node>> = None;
-    tree.walk_tree(|tree, entry| {
-        if made_by_the_format(&entry.path, entry.kind, tree.family()) {
-            waiting = Some(entry);
+    let start = tree.passed_deviations().met();
+    let mut root: Option<TreeEntry<T::Node>> = None;
+    let mut waiting: Option<(TreeEntry<T::Node>, bool)> = None;
+    // Where the reads of the entry handed out next began at the earliest: the end of the visit
+    // before it.
+    let mut since = start;
+    tree.walk_tree(|tree, entry| -> Result<(), E> {
+        let account = tree.passed_deviations();
+        let met = account.met();
+        if entry.path.is_empty() {
+            root = Some(entry);
             return Ok(());
         }
-        if let Some(dir) = waiting.take()
-            && entry.path.starts_with(&dir.path)
-            && entry.path.get(dir.path.len()) == Some(&b'/')
-        {
-            visit(tree, dir)?;
+        // A walk marks where it begins to reach each entry. What it met between the visit before
+        // and that mark, it met reaching no entry this is handed: the root's listing, before
+        // the first, and otherwise an entry it passed over.
+        let begun = account.reaching().max(since);
+        let reached = met != begun;
+        if let Some(root) = root.take() {
+            visit(tree, root, begun != start)?;
         }
-        visit(tree, entry)
-    })
+        if made_by_the_format(&entry.path, entry.kind, tree.family()) {
+            waiting = Some((entry, reached));
+        } else {
+            if let Some((dir, dir_reached)) = waiting.take()
+                && entry.path.starts_with(&dir.path)
+                && entry.path.get(dir.path.len()) == Some(&b'/')
+            {
+                visit(tree, dir, dir_reached)?;
+            }
+            visit(tree, entry, reached)?;
+        }
+        since = tree.passed_deviations().met();
+        Ok(())
+    })?;
+    match root {
+        // A tree of the root alone: everything the walk met, it met reaching the root.
+        Some(root) => {
+            let reached = tree.passed_deviations().met() != start;
+            visit(tree, root, reached)
+        }
+        None => Ok(()),
+    }
 }
 
 /// Keep `error` in `passed`, where `policy` reads on past damage and the error is the
@@ -1106,7 +1153,7 @@ pub(crate) fn attribute_bytes(attrs: &Attributes) -> u64 {
 pub fn survey<T: FsTree>(tree: &mut T, synthesis: &Synthesis) -> Result<Survey, TreeError> {
     let mut seen = std::collections::HashSet::new();
     let mut found = Survey::default();
-    walk_contents(tree, |tree, entry| -> Result<(), TreeError> {
+    walk_contents(tree, |tree, entry, _| -> Result<(), TreeError> {
         found.entries += 1;
         // A second name for a node is written as a link to the first, which states the node
         // once, so it is asked about once.
@@ -1392,6 +1439,214 @@ mod tests {
             let (past, _, kept) = written(ReadPolicy::Lenient, other.clone());
             assert_eq!((past, kept), (Err(other), 0));
         }
+    }
+
+    /// One step of a [`Marked`] walk.
+    #[cfg(feature = "ext")]
+    #[derive(Clone, Copy)]
+    enum Step {
+        /// A read the walk makes goes past a deviation.
+        Meet,
+        /// The walk begins to reach an entry.
+        Reach,
+        /// The walk hands an entry out.
+        Hand(&'static [u8], NodeKind),
+    }
+
+    /// A tree whose walk is the steps it is given, and whose account is what they meet.
+    #[cfg(feature = "ext")]
+    struct Marked {
+        steps: Vec<Step>,
+        passed: super::PassedDeviations,
+    }
+
+    #[cfg(feature = "ext")]
+    impl Marked {
+        fn new(steps: &[Step]) -> Self {
+            Self {
+                steps: steps.to_vec(),
+                passed: super::PassedDeviations::new(),
+            }
+        }
+
+        /// Each entry `walk_contents` hands out, beside whether the walk met a deviation
+        /// reaching it.
+        fn handed(&mut self) -> Vec<(Vec<u8>, bool)> {
+            let mut handed = Vec::new();
+            super::walk_contents(self, |_, entry, reached| -> Result<(), super::TreeError> {
+                handed.push((entry.path, reached));
+                Ok(())
+            })
+            .expect("the walk");
+            handed
+        }
+    }
+
+    #[cfg(feature = "ext")]
+    impl super::FsTree for Marked {
+        type Node = ();
+
+        fn family(&self) -> crate::finding::Family {
+            crate::finding::Family::Ext
+        }
+
+        fn max_file_bytes(&self) -> u64 {
+            u64::MAX
+        }
+
+        fn walk_tree<E, F>(&mut self, mut visit: F) -> Result<(), E>
+        where
+            E: From<super::TreeError>,
+            F: FnMut(&mut Self, TreeEntry<()>) -> Result<(), E>,
+        {
+            use crate::finding::{Finding, Severity};
+            for (at, step) in self.steps.clone().into_iter().enumerate() {
+                match step {
+                    Step::Meet => self.passed.note(Finding {
+                        severity: Severity::Integrity,
+                        family: crate::finding::Family::Ext,
+                        category: "directory".into(),
+                        offset: None,
+                        coordinates: Vec::new(),
+                        detail: format!("step {at}"),
+                    }),
+                    Step::Reach => self.passed.reach(),
+                    Step::Hand(path, kind) => visit(self, TreeEntry::new(path.to_vec(), kind, ()))?,
+                }
+            }
+            Ok(())
+        }
+
+        fn stat(
+            &mut self,
+            (): &(),
+            _: &super::Synthesis,
+        ) -> Result<super::Attributes, super::TreeError> {
+            unreachable!("nothing stats it")
+        }
+
+        fn read_bytes(&mut self, (): &(), _: u64, _: &mut [u8]) -> Result<usize, super::TreeError> {
+            unreachable!("nothing reads it")
+        }
+
+        fn link_target(&mut self, (): &()) -> Result<Vec<u8>, super::TreeError> {
+            unreachable!("it holds no link")
+        }
+
+        fn find(&mut self, _: &[u8]) -> Result<super::Child<()>, super::TreeError> {
+            unreachable!("nothing looks a path up")
+        }
+
+        fn list(&mut self, (): &()) -> Result<Vec<super::Child<()>>, super::TreeError> {
+            unreachable!("nothing lists it")
+        }
+
+        fn usage(&mut self) -> Result<super::Usage, super::TreeError> {
+            unreachable!("nothing asks for the room")
+        }
+
+        fn passed_deviations(&self) -> &super::PassedDeviations {
+            &self.passed
+        }
+    }
+
+    #[cfg(feature = "ext")]
+    #[test]
+    fn what_a_walk_meets_reaching_an_entry_is_put_on_that_entry() {
+        use Step::{Hand, Meet, Reach};
+        let dir = NodeKind::Directory;
+        let file = NodeKind::File { size: 0 };
+        // The walk hands the root out before it lists it, so the root's listing is met after
+        // the root and is the root's. A directory's own listing is met before the walk hands the
+        // directory out, and is the directory's. An entry the walk passes over is on no entry,
+        // and the entry after it is not named for it.
+        let mut tree = Marked::new(&[
+            Hand(b"", dir),
+            Meet,
+            Reach,
+            Hand(b"/a", file),
+            Reach,
+            Meet,
+            Hand(b"/b", file),
+            Reach,
+            Meet,
+            Reach,
+            Hand(b"/c", file),
+            Reach,
+            Meet,
+            Hand(b"/d", dir),
+            Reach,
+            Hand(b"/d/e", file),
+        ]);
+        let named = |path: &[u8], reached| (path.to_vec(), reached);
+        assert_eq!(
+            tree.handed(),
+            [
+                named(b"", true),
+                named(b"/a", false),
+                named(b"/b", true),
+                named(b"/c", false),
+                named(b"/d", true),
+                named(b"/d/e", false),
+            ]
+        );
+
+        // A tree of the root alone: what the walk met is the root's.
+        assert_eq!(
+            Marked::new(&[Hand(b"", dir), Meet]).handed(),
+            [named(b"", true)]
+        );
+        assert_eq!(Marked::new(&[Hand(b"", dir)]).handed(), [named(b"", false)]);
+        // What the account met before the walk began is no entry's.
+        let mut opened = Marked::new(&[Hand(b"", dir), Reach, Hand(b"/a", file)]);
+        opened.steps.insert(0, Meet);
+        assert_eq!(opened.handed(), [named(b"", true), named(b"/a", false)]);
+        let mut before = Marked::new(&[Hand(b"", dir), Reach, Hand(b"/a", file)]);
+        let mut met_at_open = Marked::new(&[Meet]);
+        met_at_open.handed();
+        before.passed = met_at_open.passed;
+        assert_eq!(before.handed(), [named(b"", false), named(b"/a", false)]);
+    }
+
+    #[cfg(feature = "ext")]
+    #[test]
+    fn a_format_made_directory_waits_with_what_reached_it() {
+        use Step::{Hand, Meet, Reach};
+        let dir = NodeKind::Directory;
+        let file = NodeKind::File { size: 0 };
+        // `/lost+found` is handed out once the entry after it shows it holds something, with
+        // what reaching it met; an empty one is handed out not at all.
+        let mut tree = Marked::new(&[
+            Hand(b"", dir),
+            Reach,
+            Meet,
+            Hand(b"/lost+found", dir),
+            Reach,
+            Hand(b"/lost+found/17", file),
+            Reach,
+            Hand(b"/z", file),
+        ]);
+        assert_eq!(
+            tree.handed(),
+            [
+                (b"".to_vec(), false),
+                (b"/lost+found".to_vec(), true),
+                (b"/lost+found/17".to_vec(), false),
+                (b"/z".to_vec(), false),
+            ]
+        );
+        let mut empty = Marked::new(&[
+            Hand(b"", dir),
+            Reach,
+            Meet,
+            Hand(b"/lost+found", dir),
+            Reach,
+            Hand(b"/z", file),
+        ]);
+        assert_eq!(
+            empty.handed(),
+            [(b"".to_vec(), false), (b"/z".to_vec(), false)]
+        );
     }
 
     #[cfg(feature = "ext")]

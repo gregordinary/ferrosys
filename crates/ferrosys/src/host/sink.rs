@@ -415,7 +415,7 @@ impl DirectorySink {
         // before its children, which is what lets the open handles be a stack — and it opens
         // with the root, under the empty path, which is what every top-level entry's parent
         // is.
-        walk_contents(tree, |tree, entry| -> Result<(), HostError> {
+        walk_contents(tree, |tree, entry, reached| -> Result<(), HostError> {
             let before = tree.passed_deviations().met();
             if entry.path.is_empty() {
                 // The root has no name of its own, so the destination directory is what
@@ -440,14 +440,15 @@ impl DirectorySink {
                     meta: attrs.meta,
                     xattrs: attrs.xattrs,
                 });
-                state.note_read_past(tree, before, b"/");
+                state.note_read_past(tree, reached, before, b"/");
                 return Ok(());
             }
             let path = entry.path.clone();
             state.write_entry(tree, entry, &synthesis)?;
-            state.note_read_past(tree, before, &path);
+            state.note_read_past(tree, reached, before, &path);
             Ok(())
         })?;
+        state.report.fidelity.note_reader(tree.passed_deviations());
 
         // Everything still open is a directory whose children are all written.
         while let Some(dir) = state.open.pop() {
@@ -643,10 +644,10 @@ impl Extraction<'_> {
         Ok(())
     }
 
-    /// Name `path` as an entry read past a deviation, where a read of `tree` has gone past one
-    /// since it had gone past `before`.
-    fn note_read_past<T: FsTree>(&mut self, tree: &T, before: u64, path: &[u8]) {
-        if tree.passed_deviations().met() != before {
+    /// Name `path` as an entry read past a deviation, where the walk went past one `reached` it
+    /// or a read of `tree` has gone past one since it had gone past `before`.
+    fn note_read_past<T: FsTree>(&mut self, tree: &T, reached: bool, before: u64, path: &[u8]) {
+        if reached || tree.passed_deviations().met() != before {
             self.report.fidelity.note_read_past(path);
         }
     }

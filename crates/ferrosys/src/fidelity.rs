@@ -247,6 +247,9 @@ pub struct FidelityReport {
     /// See [`read_past`](Self::read_past).
     read_past: Vec<Vec<u8>>,
     more_read_past: bool,
+    /// Whether the reader the tree was read through went on past a deviation, whether or not
+    /// an entry carries it.
+    went_past: bool,
 }
 
 impl Default for FidelityReport {
@@ -277,6 +280,7 @@ impl FidelityReport {
             truncated: false,
             read_past: Vec::new(),
             more_read_past: false,
+            went_past: false,
         }
     }
 
@@ -301,11 +305,8 @@ impl FidelityReport {
     }
 
     /// Record that the read of the entry at `path` went on past a deviation.
-    #[cfg(any(
-        feature = "tar",
-        all(feature = "dir", any(target_os = "linux", target_os = "android"))
-    ))]
     pub(crate) fn note_read_past(&mut self, path: &[u8]) {
+        self.went_past = true;
         if self.read_past.len() < Self::MAX_READ_PAST {
             self.read_past.push(path.to_vec());
         } else {
@@ -313,9 +314,17 @@ impl FidelityReport {
         }
     }
 
-    /// The entries whose content or attributes a lenient read handed out by going on past what
-    /// a strict one stops at: what was written for each may not be what the filesystem was
-    /// given. Empty for a strict read.
+    /// Record what `passed` says of the reader the tree was read through: where it went on past
+    /// any deviation, at open or on the way to an entry, the tree is not faithful, whether or
+    /// not an entry was named for it.
+    pub(crate) fn note_reader(&mut self, passed: &crate::finding::PassedDeviations) {
+        self.went_past |= !passed.is_empty();
+    }
+
+    /// The entries a lenient read handed out by going on past what a strict one stops at, in
+    /// reaching the entry, which is resolving it, listing it where it is a directory and
+    /// classifying it, or in reading its attributes or its content: what was written for each
+    /// may not be what the filesystem was given. Empty for a strict read.
     ///
     /// The paths alone. What the read met, and where, is the reader's to say, in
     /// [`FsTree::passed_deviations`](crate::FsTree::passed_deviations), and names the place in
@@ -335,9 +344,13 @@ impl FidelityReport {
     }
 
     /// Whether nothing was lost, nothing was invented, and nothing was read past a deviation.
+    ///
+    /// A tree read through a reader that went on past a deviation is not faithful, whether or
+    /// not an entry carries the deviation: one met opening the image, or reaching a name the
+    /// walk then passed over, is on no entry [`read_past`](Self::read_past) names.
     #[must_use]
     pub fn is_faithful(&self) -> bool {
-        self.counts.is_empty() && self.read_past.is_empty()
+        self.counts.is_empty() && self.read_past.is_empty() && !self.went_past
     }
 
     /// The records held, in the order they were made.

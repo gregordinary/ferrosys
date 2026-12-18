@@ -4838,6 +4838,10 @@ impl<R: Read + Seek> crate::walk::Walk for Reader<R> {
     fn too_large(limit: usize) -> ReadError {
         ReadError::WalkTooLarge { limit }
     }
+
+    fn account(&mut self) -> Option<&mut PassedDeviations> {
+        Some(&mut self.passed)
+    }
 }
 
 impl<R: Read + Seek> FsTree for Reader<R> {

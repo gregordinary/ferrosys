@@ -1500,7 +1500,11 @@ ferrosys: rotted.img: read in full past what --strict refuses, so what was writt
 
 Content the filesystem cannot give at all is written as zeros, at the file's own length. An
 extent past the end of the image is one such case, and a compressed stream that does not
-decode is another.
+decode is another. The zeros stand for the blocks or sectors the image does not give, and for
+none it does.
+
+A deviation met reaching an entry names that entry too: resolving a name names the entry, and
+listing a directory names the directory.
 
 A status of 1 means every file was written. A status of 4 means the run stopped, and what it
 wrote is short.

@@ -579,6 +579,9 @@ pub struct PassedDeviations {
     /// How many times a read went past a deviation, one met again counted again: what tells
     /// whether the reads between two looks at this account met any.
     met: u64,
+    /// What [`met`](Self::met) was when a walk began to reach the entry it reached last:
+    /// where the reads that resolve, list and classify that entry begin.
+    reaching: u64,
 }
 
 impl PassedDeviations {
@@ -592,12 +595,33 @@ impl PassedDeviations {
             findings: Vec::new(),
             more: false,
             met: 0,
+            reaching: 0,
         }
     }
 
     /// How many times a read went past a deviation, whether or not it was one already held.
     pub(crate) fn met(&self) -> u64 {
         self.met
+    }
+
+    /// Mark where a walk begins to reach an entry: what it meets from here until it hands the
+    /// entry out is met resolving, listing and classifying that entry.
+    ///
+    /// Compiled where a family is: with none there is no walk to mark.
+    #[cfg(any(
+        feature = "ext",
+        feature = "fat",
+        feature = "exfat",
+        feature = "btrfs",
+        feature = "apfs"
+    ))]
+    pub(crate) fn reach(&mut self) {
+        self.reaching = self.met;
+    }
+
+    /// What [`met`](Self::met) was when a walk last began to reach an entry.
+    pub(crate) fn reaching(&self) -> u64 {
+        self.reaching
     }
 
     /// The deviations met, in the order the reads met them.

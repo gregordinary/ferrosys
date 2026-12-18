@@ -4081,6 +4081,10 @@ impl<R: Read + Seek> crate::walk::Walk for Reader<R> {
     fn too_large(limit: usize) -> ReadError {
         ReadError::WalkTooLarge { limit }
     }
+
+    fn account(&mut self) -> Option<&mut PassedDeviations> {
+        Some(self.container.passed_deviations_mut())
+    }
 }
 
 /// Everything a walk through the shared surface can fail on, kept apart until it ends.

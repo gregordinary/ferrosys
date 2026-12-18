@@ -46,6 +46,7 @@ use std::collections::HashSet;
 use std::hash::Hash;
 use std::rc::Rc;
 
+use crate::finding::PassedDeviations;
 use crate::policy::MAX_PATH;
 
 /// What a depth-first walk needs of a filesystem's reader.
@@ -98,6 +99,14 @@ pub(crate) trait Walk {
 
     /// The failure this family reports for a walk past `limit` names.
     fn too_large(limit: usize) -> Self::Error;
+
+    /// The account of the deviations this reader's reads go past, where it keeps one.
+    ///
+    /// The walk marks in it where reaching each entry begins, so what the reads that resolve,
+    /// list and classify an entry go past is put on that entry by whoever is handed it.
+    fn account(&mut self) -> Option<&mut PassedDeviations> {
+        None
+    }
 }
 
 /// What a walk starts from: the root's children, and the keys already occupied.
@@ -201,6 +210,11 @@ fn join(prefix: &[u8], name: &[u8]) -> Vec<u8> {
 /// walk's failures convert into it — so a consumer's own failure and the filesystem's each
 /// reach the caller as themselves.
 ///
+/// Where the reader keeps an [account](Walk::account) of the deviations its reads go past, the
+/// walk marks in it where it begins to reach each name, before resolving it. What the reads
+/// after the mark go past, until the visitor is handed the entry, is what resolving, listing
+/// and classifying that entry met.
+///
 /// # Errors
 ///
 /// Whatever `visit` returns, and the family's own errors converted into it.
@@ -234,6 +248,9 @@ where
             return Err(E::from(W::too_large(cap)));
         }
         seen += 1;
+        if let Some(account) = walk.account() {
+            account.reach();
+        }
         let entry = walk.resolve(pending).map_err(E::from)?;
         // Descend into a subdirectory only the first time its identity is reached; a repeat
         // is a cycle or a second name for one directory, so re-descending would not

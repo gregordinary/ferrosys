@@ -231,12 +231,16 @@ impl ImageSource {
         let mut found: Vec<(SourceEntry, Option<Found>)> = Vec::new();
         // For a node of more than one name, where its first name is in `found`.
         let mut first_name: HashMap<u64, usize> = HashMap::new();
-        walk_contents(&mut tree, |tree, entry| -> Result<(), TreeError> {
+        walk_contents(&mut tree, |tree, entry, reached| -> Result<(), TreeError> {
+            let before = tree.passed_deviations().met();
             let path = if entry.path.is_empty() {
                 b"/".to_vec()
             } else {
                 entry.path.clone()
             };
+            if reached {
+                fidelity.note_read_past(&path);
+            }
             let first = entry
                 .shared
                 .map(|id| *first_name.entry(id).or_insert(found.len()))
@@ -286,12 +290,16 @@ impl ImageSource {
                 NodeKind::Fifo => EntryKind::Fifo,
                 NodeKind::Socket => EntryKind::Socket,
             };
+            if !reached && tree.passed_deviations().met() != before {
+                fidelity.note_read_past(&path);
+            }
             let mut source =
                 SourceEntry::new(path, kind, attributes.meta).with_xattrs(attributes.xattrs);
             source.darwin = darwin;
             found.push((source, content));
             Ok(())
         })?;
+        fidelity.note_reader(tree.passed_deviations());
         let reader: Arc<Mutex<dyn ReadNode>> = Arc::new(Mutex::new(Held { tree, nodes }));
         let entries = found
             .into_iter()

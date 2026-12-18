@@ -1158,6 +1158,34 @@ mod fat {
             );
         }
     }
+
+    #[cfg(feature = "tar")]
+    #[test]
+    fn a_directory_whose_listing_a_lenient_read_went_past_is_named() {
+        // A short name in the root and one in `/SUB` carry a byte above ASCII, and the volume
+        // names no code page to read it in. A walk lists the root after handing it out and
+        // `/SUB` before, and each listing's deviation is put on the directory listed.
+        use ferrosys::fat::{FatType, FatTypeRequest, FormatOptions, PlanRequest, format};
+
+        let time = Timestamp::from_secs(1_700_000_000);
+        let meta = Metadata::new(0o644, time);
+        let source = TreeBuilder::new()
+            .file(b"/ROOTA.TXT".to_vec(), b"one".to_vec(), meta)
+            .directory(b"/SUB".to_vec(), Metadata::new(0o755, time))
+            .file(b"/SUB/BELOWA.TXT".to_vec(), b"two".to_vec(), meta)
+            .file(b"/SUB/BELOWB.TXT".to_vec(), b"three".to_vec(), meta);
+        let mut options = FormatOptions::new(0x1234_abcd, time)
+            .plan(PlanRequest::new(0).fat_type(FatTypeRequest::Exactly(FatType::Fat16)));
+        options.accepted_loss = ferrosys::AcceptedLoss::ALL;
+        let mut bytes = format(source, 16 << 20, options)
+            .expect("format")
+            .into_bytes();
+        for name in [&b"ROOTA   TXT"[..], b"BELOWA  TXT"] {
+            let at = super::only(&bytes, name);
+            bytes[at + 4] = 0xc9;
+        }
+        assert_eq!(super::named_read_past(&bytes), [&b"/"[..], b"/SUB"]);
+    }
 }
 
 /// The same claims again, made of the third family.
@@ -1452,6 +1480,36 @@ mod exfat {
         let report = scan_through_a_failing_source(&image());
         assert_source_failures_held_apart(&report, Family::ExFat);
     }
+
+    #[cfg(feature = "tar")]
+    #[test]
+    fn a_directory_whose_listing_a_lenient_read_went_past_is_named() {
+        // A file's entry set in the root and one in `/sub` each carry a checksum one bit off
+        // the set's. A walk lists the root after handing it out and `/sub` before, and each
+        // listing's deviation is put on the directory listed.
+        use ferrosys::exfat::{FormatOptions, format};
+
+        let time = Timestamp::from_secs(1_700_000_000);
+        let meta = Metadata::new(0o644, time);
+        let source = TreeBuilder::new()
+            .file(b"/rootward".to_vec(), b"one".to_vec(), meta)
+            .directory(b"/sub".to_vec(), Metadata::new(0o755, time))
+            .file(b"/sub/belowward".to_vec(), b"two".to_vec(), meta)
+            .file(b"/sub/beside".to_vec(), b"three".to_vec(), meta);
+        let mut bytes = format(source, 16 << 20, FormatOptions::new(0x1234_abcd))
+            .expect("format")
+            .into_bytes();
+        for name in ["rootward", "belowward"] {
+            let utf16: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            // The name is the first entry of its kind after the file entry and the stream
+            // extension, two bytes into it; the set's checksum is the file entry's third and
+            // fourth bytes.
+            let file = super::only(&bytes, &utf16) - 2 - 64;
+            assert_eq!(bytes[file], 0x85, "the set's file entry");
+            bytes[file + 2] ^= 1;
+        }
+        assert_eq!(super::named_read_past(&bytes), [&b"/"[..], b"/sub"]);
+    }
 }
 
 /// The same claims made of the btrfs family, which records nearly everything ext does — owners,
@@ -1708,6 +1766,72 @@ mod btrfs {
         let report = scan_through_a_failing_source(&image());
         assert_source_failures_held_apart(&report, Family::Btrfs);
     }
+
+    #[cfg(feature = "tar")]
+    #[test]
+    fn a_directory_whose_listing_a_lenient_read_went_past_is_named() {
+        // The root and `/d` each list a name twice: the copy of an entry a listing reads in
+        // order is given the name of the entry before it, in every copy of the leaf holding it,
+        // and the leaf sealed again. A walk lists the root after handing it out and `/d` before,
+        // and each listing's deviation is put on the directory listed.
+        use ferrosys::btrfs::{FormatOptions, Volume, format};
+
+        let time = Timestamp::from_secs(1_700_000_000);
+        let meta = Metadata::new(0o644, time);
+        let source = TreeBuilder::new()
+            .file(b"/twice-at-root-1".to_vec(), b"one".to_vec(), meta)
+            .file(b"/twice-at-root-2".to_vec(), b"two".to_vec(), meta)
+            .directory(b"/d".to_vec(), Metadata::new(0o755, time))
+            .file(b"/d/twice-below-1".to_vec(), b"three".to_vec(), meta)
+            .file(b"/d/twice-below-2".to_vec(), b"four".to_vec(), meta);
+        let mut bytes = format(source, 256 << 20, FormatOptions::new([0x5a; 16], time))
+            .expect("format")
+            .into_bytes();
+        let (checksum, node) = {
+            let volume = Volume::open(Cursor::new(bytes.as_slice())).expect("opens");
+            (volume.checksum_type(), volume.node_size() as usize)
+        };
+        // A leaf's header is 101 bytes, its item count the word at 96 and its level the byte at
+        // 100; each item is a 17-byte key, then the offset of its data past the header and the
+        // data's length. The copy a listing reads is an item of type 96, and its name follows
+        // a 30-byte head.
+        const HEADER: usize = 101;
+        const DIR_INDEX: u8 = 96;
+        let mut renamed = 0;
+        let mut at = 0;
+        while at + node <= bytes.len() {
+            let block = &mut bytes[at..at + node];
+            if block.iter().any(|b| *b != 0) && checksum.holds(block) && block[100] == 0 {
+                let count = u32::from_le_bytes(block[96..100].try_into().expect("four bytes"));
+                let mut changed = false;
+                for item in 0..count as usize {
+                    let head = HEADER + item * 25;
+                    if block[head + 8] != DIR_INDEX {
+                        continue;
+                    }
+                    let word = |from: usize| {
+                        u32::from_le_bytes(block[from..from + 4].try_into().expect("four bytes"))
+                            as usize
+                    };
+                    let (offset, size) = (word(head + 17), word(head + 21));
+                    let data = &mut block[HEADER + offset..HEADER + offset + size];
+                    for name in [&b"twice-at-root-2"[..], b"twice-below-2"] {
+                        if data[30..].starts_with(name) {
+                            data[30 + name.len() - 1] = b'1';
+                            changed = true;
+                            renamed += 1;
+                        }
+                    }
+                }
+                if changed {
+                    checksum.seal(block);
+                }
+            }
+            at += 4096;
+        }
+        assert!(renamed >= 2, "both entries are renamed in every copy");
+        assert_eq!(super::named_read_past(&bytes), [&b"/"[..], b"/d"]);
+    }
 }
 
 /// The same claims made of the APFS family, which records what btrfs does and more — a birth
@@ -1953,6 +2077,147 @@ mod apfs {
         let report = scan_through_a_failing_source(&image());
         assert_source_failures_held_apart(&report, Family::Apfs);
     }
+
+    #[cfg(feature = "tar")]
+    #[test]
+    fn an_entry_a_lenient_read_went_past_resolving_is_named() {
+        // `/d/sub` records the root as its parent where `/d` lists it, and the node holding the
+        // record is sealed again. Resolving it goes past that, and the deviation is put on it.
+        use ferrosys::apfs::{FormatOptions, VolumeName, VolumeRequest, format};
+
+        let time = Timestamp::from_secs(1_700_000_000);
+        let source = TreeBuilder::new()
+            .directory(b"/d".to_vec(), Metadata::new(0o755, time))
+            .directory(b"/d/sub".to_vec(), Metadata::new(0o755, time))
+            .file(
+                b"/d/sub/f".to_vec(),
+                b"one".to_vec(),
+                Metadata::new(0o644, time),
+            );
+        let volume = VolumeRequest::new(VolumeName::new("seam").expect("a name"), [0x22; 16]);
+        let mut bytes = format(
+            source,
+            64 << 20,
+            FormatOptions::new([0x11; 16], time, volume),
+        )
+        .expect("format")
+        .into_bytes();
+        let (parent, sub) = {
+            let mut reader = reader(&bytes);
+            let parent = reader.lookup(b"/d").expect("/d").inode;
+            let sub = reader.lookup(b"/d/sub").expect("/d/sub").inode;
+            (parent, sub)
+        };
+        // An inode's value opens with its parent's number and then its own.
+        let record = [parent.to_le_bytes(), sub.to_le_bytes()].concat();
+        let at = super::only(&bytes, &record);
+        bytes[at..at + 8].copy_from_slice(&2u64.to_le_bytes());
+        let block = at / 4096 * 4096;
+        ferrosys::apfs::ondisk::seal(&mut bytes[block..block + 4096]);
+        assert_eq!(super::named_read_past(&bytes), [&b"/d/sub"[..]]);
+    }
+}
+
+/// What an archive of `tree` says it holds.
+#[cfg(feature = "tar")]
+fn archived<T: FsTree>(tree: &mut T) -> Result<FidelityReport, ferrosys::ArchiveError> {
+    ferrosys::ArchiveSink::new(std::io::sink()).write_tree(tree)
+}
+
+/// What a directory written from `tree` says it holds.
+#[cfg(all(feature = "dir", any(target_os = "linux", target_os = "android")))]
+fn extracted<T: FsTree>(tree: &mut T, into: &std::path::Path) -> FidelityReport {
+    ferrosys::DirectorySink::new(into)
+        .expect("an empty destination")
+        .skip_privileged()
+        .skip_unsupported()
+        .write_tree(tree)
+        .expect("a lenient read of the tree")
+        .fidelity
+}
+
+/// `$reader`, an [`FsReader`], as the reader of whichever family it is, bound to `$tree`.
+#[cfg(feature = "tar")]
+macro_rules! as_tree {
+    ($reader:expr, $tree:ident => $body:expr) => {
+        match $reader {
+            FsReader::Ext(mut $tree) => $body,
+            #[cfg(feature = "fat")]
+            FsReader::Fat(mut $tree) => $body,
+            #[cfg(feature = "exfat")]
+            FsReader::ExFat(mut $tree) => $body,
+            #[cfg(feature = "btrfs")]
+            FsReader::Btrfs(mut $tree) => $body,
+            #[cfg(feature = "apfs")]
+            FsReader::Apfs(mut $tree) => $body,
+            _ => panic!("no compiled-in family claimed the image"),
+        }
+    };
+}
+
+/// The entries a lenient extraction of `image` names as read past, once a strict extraction of
+/// it is refused. An archive and a directory name the same entries, and each calls the tree
+/// unfaithful.
+#[cfg(feature = "tar")]
+fn named_read_past(image: &[u8]) -> Vec<Vec<u8>> {
+    let opened = |policy| {
+        open_with(Cursor::new(image), &OpenOptions::new().policy(policy)).map_err(|e| e.to_string())
+    };
+    let strict = opened(ReadPolicy::Strict).and_then(
+        |reader| as_tree!(reader, tree => archived(&mut tree).map_err(|e| e.to_string())),
+    );
+    assert!(strict.is_err(), "a strict read refuses the image");
+
+    let reader = opened(ReadPolicy::Lenient).expect("a lenient open");
+    let fidelity = as_tree!(reader, tree => archived(&mut tree)).expect("a lenient archive");
+    assert!(!fidelity.is_faithful());
+    #[cfg(all(feature = "dir", any(target_os = "linux", target_os = "android")))]
+    {
+        let into = tempfile::tempdir().expect("a directory");
+        let reader = opened(ReadPolicy::Lenient).expect("a lenient open");
+        let written = as_tree!(reader, tree => extracted(&mut tree, into.path()));
+        assert_eq!(written.read_past(), fidelity.read_past());
+        assert!(!written.is_faithful());
+    }
+    fidelity.read_past().to_vec()
+}
+
+/// Where `needle` is in `haystack`, which holds it once.
+#[cfg(feature = "tar")]
+fn only(haystack: &[u8], needle: &[u8]) -> usize {
+    let mut found = haystack
+        .windows(needle.len())
+        .enumerate()
+        .filter(|(_, w)| *w == needle)
+        .map(|(at, _)| at);
+    let at = found.next().expect("the bytes are in the image");
+    assert_eq!(found.next(), None, "the bytes are in the image once");
+    at
+}
+
+#[cfg(feature = "tar")]
+#[test]
+fn a_directory_whose_listing_a_lenient_read_went_past_is_named() {
+    // The root and `/d` each list a name twice. A walk lists the root after handing it out and
+    // `/d` before, and each listing's deviation is put on the directory listed.
+    use ferrosys::ext::{FormatOptions, TreeBuilder, format};
+    let time = Timestamp::from_secs(1_700_000_000);
+    let meta = Metadata::new(0o644, time);
+    let source = TreeBuilder::new()
+        .file(b"/twice-at-root-1".to_vec(), b"one".to_vec(), meta)
+        .file(b"/twice-at-root-2".to_vec(), b"two".to_vec(), meta)
+        .directory(b"/d".to_vec(), Metadata::new(0o755, time))
+        .file(b"/d/twice-below-1".to_vec(), b"three".to_vec(), meta)
+        .file(b"/d/twice-below-2".to_vec(), b"four".to_vec(), meta)
+        .file(b"/later".to_vec(), b"five".to_vec(), meta);
+    let mut bytes = format(source, 8 << 20, FormatOptions::new([1; 16], time, [2; 16]))
+        .expect("format")
+        .into_bytes();
+    for name in [&b"twice-at-root-2"[..], b"twice-below-2"] {
+        let at = only(&bytes, name);
+        bytes[at + name.len() - 1] = b'1';
+    }
+    assert_eq!(named_read_past(&bytes), [&b"/"[..], b"/d"]);
 }
 
 /// A FAT16 volume whose file entry records a size and no cluster: the file declares 100 bytes
@@ -2006,8 +2271,9 @@ fn an_archive_of_a_lenient_read_holds_each_file_at_its_length() {
     let fidelity = ferrosys::ArchiveSink::new(&mut archive)
         .write_tree(&mut reader)
         .expect("a lenient read of the tree");
-    // Named by its path, which is what a caller has of it, and the file after it is not.
-    assert_eq!(fidelity.read_past(), [b"/SHORT"]);
+    // Named by its path, which is what a caller has of it, and the file after it is not. The
+    // root is named too: its listing holds the entry recording a length and no cluster.
+    assert_eq!(fidelity.read_past(), [&b"/"[..], b"/SHORT"]);
     assert!(!fidelity.has_more_read_past() && !fidelity.is_faithful());
     let mut members = std::collections::BTreeMap::new();
     for member in tar::Archive::new(archive.as_slice())
@@ -2044,7 +2310,7 @@ fn a_tree_of_a_lenient_read_names_each_entry_it_went_past() {
         .skip_privileged()
         .write_tree(&mut reader)
         .expect("a lenient read of the tree");
-    assert_eq!(report.fidelity.read_past(), [b"/SHORT"]);
+    assert_eq!(report.fidelity.read_past(), [&b"/"[..], b"/SHORT"]);
     let read = |name| std::fs::read(into.path().join(name)).expect("written");
     assert_eq!(
         (read("SHORT"), read("NEXT")),
