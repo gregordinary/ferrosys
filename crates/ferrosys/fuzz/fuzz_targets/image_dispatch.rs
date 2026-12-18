@@ -2,8 +2,8 @@
 
 //! Drive what a caller reaches before and beside a family's own reader, over arbitrary
 //! bytes: the classification that decides which family is asked, the root's open, the
-//! surface every family answers through, and the one verb that writes into an image it was
-//! handed. Each must return an error for a malformed input and never panic.
+//! surface every family answers through, a sink draining it, and the one verb that writes
+//! into an image it was handed. Each must return an error for a malformed input and never panic.
 //!
 //! The parts are also held to each other. An image classified as one family is opened by
 //! that family's reader, and one a family is named for is refused or opened by that family
@@ -15,8 +15,8 @@ use std::io::Cursor;
 
 use ferrosys::ext::{rewrite_identity_at, IdentityChange, OpenOptions as ExtOptions, Reader};
 use ferrosys::{
-    detect_all, detect_with, open_as, open_with, survey, DetectOptions, Family, FsReader, FsTree,
-    ImageSource, Limits, OpenOptions, ReadPolicy, Source, Synthesis,
+    detect_all, detect_with, open_as, open_with, survey, ArchiveSink, DetectOptions, Family,
+    FsReader, FsTree, ImageSource, Limits, OpenOptions, ReadPolicy, Source, Synthesis,
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -26,6 +26,9 @@ const READ_CAP: u64 = 64 * 1024;
 /// The most names one walk gathers. A source holds a tree whole, so its walk is bounded by
 /// what the fuzzer can afford to repeat.
 const WALK_CAP: usize = 4096;
+
+/// The most file content and attribute values one archive of a tree carries.
+const ARCHIVE_BUDGET: u64 = 1 << 20;
 
 /// What the shared surface answers of one tree, whichever family it is.
 fn drain<T>(mut tree: T)
@@ -43,6 +46,18 @@ where
             path.extend_from_slice(&child.name);
             let _ = tree.find(&path);
         }
+    }
+    // The tree written out as an archive, every file's content read whole, which a lenient
+    // reader salvages where it cannot give it. A tree read past anything is not called
+    // faithful.
+    if let Ok(fidelity) = ArchiveSink::new(std::io::sink())
+        .budget(ARCHIVE_BUDGET)
+        .write_tree(&mut tree)
+    {
+        assert!(
+            tree.passed_deviations().is_empty() || !fidelity.is_faithful(),
+            "a tree read past a deviation is called faithful"
+        );
     }
     let _ = tree.passed_deviations().findings().len();
     // The tree as a source, which is the path from an image into a formatter: every entry is
