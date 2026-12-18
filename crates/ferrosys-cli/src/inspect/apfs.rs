@@ -16,7 +16,9 @@
 //!
 //! Where that volume does not open for what its own objects hold, the container and every other
 //! volume in it are reported on all the same, with why that one is not read, and the scan is of
-//! what the container keeps that no one volume does.
+//! what the container keeps that no one volume does; so is a container that lists no volume.
+//! Where the volume opens and the snapshot of it named does not, the report is of the volume as
+//! it is, and says why the snapshot is not read.
 
 use std::fs::File;
 
@@ -26,6 +28,7 @@ use ferrosys::apfs::{
     BlockZero, Container, NameKind, Reader, Snapshot, UnreadableVolume, VolumeEntry,
 };
 
+use crate::apfs::Unopened;
 use crate::args::InspectArgs;
 use crate::inspect::{Dialect, Head, Report};
 use crate::{Error, render};
@@ -49,25 +52,36 @@ pub fn report(
     Ok(rendered(&Described::of(&mut reader), findings, dialect))
 }
 
-/// Describe `container` without the volume a report of it would read, the one in `slot` where
-/// its superblock was read, which `refused` says did not open.
+/// Describe what `unopened` holds in place of what a report of it would read, which `refused`
+/// says did not open: the container by itself, without the volume in `slot` where its
+/// superblock was read, or the volume as it is, without the snapshot `--snapshot` named.
 pub fn report_without(
-    mut container: Container<File>,
+    unopened: Unopened,
     slot: Option<usize>,
     refused: &Error,
     args: &InspectArgs,
     dialect: Dialect,
 ) -> Result<Report, Error> {
     refuse_options(args)?;
-    let findings = if args.quick {
-        None
-    } else {
-        Some(container.scan().to_report())
+    let why = match refused {
+        Error::Apfs { source, .. } => Some(source.to_string()),
+        Error::Tree(ferrosys::TreeError::Malformed { detail, .. }) => Some(detail.clone()),
+        _ => None,
     };
-    let mut described = Described::of_container(&container);
-    if let Error::Apfs { source, .. } = refused {
-        described.unopened = slot.map(|slot| (slot, source.to_string()));
-    }
+    let (described, findings) = match unopened {
+        Unopened::Container(mut container) => {
+            let findings = (!args.quick).then(|| container.scan().to_report());
+            let mut described = Described::of_container(&container);
+            described.unopened = slot.zip(why);
+            (described, findings)
+        }
+        Unopened::Volume(mut reader) => {
+            let findings = (!args.quick).then(|| reader.scan().to_report());
+            let mut described = Described::of(&mut reader);
+            described.unopened_snapshot = args.choice.snapshot.clone().zip(why);
+            (described, findings)
+        }
+    };
     Ok(rendered(&described, findings, dialect))
 }
 
@@ -130,6 +144,8 @@ struct Described {
     reading: Option<usize>,
     /// The slot of the volume asked for that did not open, and why.
     unopened: Option<(usize, String)>,
+    /// The snapshot asked for that did not open, by name, and why.
+    unopened_snapshot: Option<(Vec<u8>, String)>,
     /// The snapshot it reads, where it reads one.
     snapshot: Option<Snapshot>,
     /// The snapshots of the volume the report reads, or why its snapshot tree could not be
@@ -158,6 +174,7 @@ impl Described {
             unreadable: container.unreadable_volumes().to_vec(),
             reading: None,
             unopened: None,
+            unopened_snapshot: None,
             snapshot: None,
             snapshots: Ok(Vec::new()),
         }
@@ -175,6 +192,14 @@ impl Described {
             snapshots,
             ..Self::of_container(reader.container())
         }
+    }
+
+    /// Why `snapshot` did not open, where it is the one asked for and it did not.
+    fn snapshot_unread(&self, snapshot: &Snapshot) -> Option<&str> {
+        self.unopened_snapshot
+            .as_ref()
+            .filter(|(name, _)| *name == snapshot.name)
+            .map(|(_, why)| why.as_str())
     }
 
     /// Why this tool does not read `volume`, where it does not.
@@ -336,6 +361,9 @@ fn table(described: &Described) -> String {
             {
                 note += ", reported on";
             }
+            if let Some(why) = described.snapshot_unread(snapshot) {
+                note += &format!(", not read: {why}");
+            }
             line(
                 &format!("Snapshot {}:", render::printable(&snapshot.name)),
                 note,
@@ -435,6 +463,9 @@ fn json(described: &Described) -> String {
                 .as_ref()
                 .is_some_and(|r| r.xid == snapshot.xid),
         );
+        if let Some(why) = described.snapshot_unread(snapshot) {
+            o.str("refusal", why);
+        }
         o.end();
     }
     s.end();

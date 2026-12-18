@@ -136,34 +136,58 @@ pub fn open_choosing(
     Ok(FsReader::Apfs(reader))
 }
 
-/// The container in `image` by itself, and the slot of the volume `choice` names in it, where
-/// opening that volume failed as `refused` for what the container's own bytes hold: what a
-/// report falls back to, since a container whose one volume does not open is still one to
-/// report on. [`None`] where the failure says nothing of the sort, or the container does not
-/// open either.
+/// What a report of an APFS image falls back to where what `--volume` and `--snapshot` chose
+/// does not open.
+pub enum Unopened {
+    /// The container by itself: the volume chosen does not open, or the container lists none.
+    Container(Container<File>),
+    /// The volume chosen as it is, which opens where the snapshot of it chosen does not.
+    Volume(Reader<File>),
+}
+
+/// What a report falls back to where opening the image as `choice` chose failed as `refused`
+/// for what the container's own bytes hold, since a container whose volume or snapshot does
+/// not open, or that lists no volume, is still one to report on: the volume as it is where a
+/// snapshot of it is what did not open, and the container by itself otherwise, each with the
+/// slot of the volume chosen where its superblock was read. [`None`] where the failure says
+/// nothing of the sort, or the container does not open either.
 pub fn without_its_volume(
     image: &std::path::Path,
     options: &ferrosys::OpenOptions,
     choice: &VolumeChoice,
     refused: &Error,
-) -> Option<(Container<File>, Option<usize>)> {
-    let Error::Apfs { source, .. } = refused else {
-        return None;
+) -> Option<(Unopened, Option<usize>)> {
+    let malformed =
+        |reason: ferrosys::TreeError| matches!(reason, ferrosys::TreeError::Malformed { .. });
+    let falls_back = match refused {
+        Error::Apfs { source, .. } => malformed(ferrosys::TreeError::from(source.clone())),
+        // A read past opening, which is where a snapshot is read.
+        Error::Tree(reason) => choice.snapshot.is_some() && malformed(reason.clone()),
+        Error::NoVolume { .. } => true,
+        _ => false,
     };
-    if !matches!(
-        ferrosys::TreeError::from(source.clone()),
-        ferrosys::TreeError::Malformed { .. }
-    ) {
+    if !falls_back {
         return None;
     }
-    let container = Container::open_with(File::open(image).ok()?, options).ok()?;
+    let open = || Container::open_with(File::open(image).ok()?, options).ok();
+    let container = open()?;
     let chosen = match choice.volume.as_deref() {
         Some(wanted) => named(&container, wanted),
         // What was passed over on the way was said when the volume was opened.
         None => first_read(&container, &Cell::new(true)),
     };
-    let slot = chosen.ok().map(|volume| volume.slot);
-    Some((container, slot))
+    let Ok(volume) = chosen else {
+        return Some((Unopened::Container(container), None));
+    };
+    let slot = Some(volume.slot);
+    if choice.snapshot.is_none() {
+        return Some((Unopened::Container(container), slot));
+    }
+    // A volume that opens is one whose snapshot is what did not.
+    match Reader::over(container, volume) {
+        Ok(reader) => Some((Unopened::Volume(reader), slot)),
+        Err(_) => Some((Unopened::Container(open()?), slot)),
+    }
 }
 
 /// Why no volume was chosen, before it is told with the image's path.

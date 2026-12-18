@@ -5323,6 +5323,51 @@ fn a_report_says_how_block_zero_stands_and_when_the_snapshots_were_not_listed() 
     assert!(json.contains(r#""snapshots_not_listed":"#), "{json}");
 }
 
+#[test]
+fn a_report_is_of_what_opens_where_the_snapshot_or_every_volume_does_not() {
+    let dir = scratch();
+    // A snapshot whose copy of the superblock does not verify, of a volume that opens: the
+    // report is of the volume as it is, says why the snapshot is not read, and its scan names
+    // the copy. The run ends as the refusal does.
+    let image = apfs_fixture(&dir);
+    let mut bytes = std::fs::read(&image).expect("read the image");
+    bytes[42 * 4096 + 300] ^= 1;
+    std::fs::write(&image, bytes).expect("write the image");
+    let path = image.to_str().expect("a text path");
+    let why = "volume superblock at block 42: the checksum does not cover it";
+    let out = run(&["inspect", path, "--snapshot", "before"]);
+    assert_eq!(code(&out), 4);
+    let report = String::from_utf8_lossy(&out.stdout);
+    assert!(report.contains("yes, and reported on"), "{report}");
+    assert!(report.contains(&format!("not read: {why}")), "{report}");
+    assert!(
+        report.contains("the superblock copy of the snapshot before"),
+        "{report}"
+    );
+    let out = run(&["inspect", "--json", path, "--snapshot", "before"]);
+    assert_eq!(code(&out), 4);
+    let json = String::from_utf8_lossy(&out.stdout);
+    assert!(json.contains(&format!(r#""refusal":"{why}""#)), "{json}");
+    // A container listing no volume, in block zero and in its live checkpoint: the container
+    // is reported on by itself, and the run says it holds no volume.
+    let image = apfs_fixture(&dir);
+    for block in [0, 2] {
+        apfs_resealed(&image, block, 184, &0u64.to_le_bytes());
+    }
+    let path = image.to_str().expect("a text path");
+    for quick in [&[][..], &["--quick"][..]] {
+        let out = run(&[&["inspect", path][..], quick].concat());
+        assert_eq!(code(&out), OPERATIONAL);
+        let report = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            report.contains("Volumes:") && report.contains("0 of 1"),
+            "{report}"
+        );
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("holds no volume at all"), "{err}");
+    }
+}
+
 /// The two-volume fixture, written out as an image in `dir`: `Forged` in slot 0, and in slot 1
 /// `Second`, empty, whose identifier is every byte `0x44`.
 fn apfs_two(dir: &tempfile::TempDir) -> PathBuf {
