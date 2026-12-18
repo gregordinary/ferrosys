@@ -955,6 +955,44 @@ struct Seal {
     seed: u32,
 }
 
+/// How far a read of a classic block map's tail goes: from logical block `from`, for at most
+/// `most` blocks, and for whose size check, where it is one.
+#[derive(Clone, Copy)]
+struct Reach {
+    from: u64,
+    most: usize,
+    tail_of: Option<u32>,
+}
+
+/// What one walk of an extent tree carries down it.
+struct TreeWalk {
+    /// What each node read is held to.
+    seal: Option<Seal>,
+    /// The nodes the walk has reached. A well-formed tree reaches each once, so one reached
+    /// twice is a cycle or a fan-out, and refusing it bounds the walk to the blocks that exist.
+    visited: HashSet<u64>,
+    /// The inode whose size check the walk is, where it is one: each node it reads is one no
+    /// other inode's map holds ([`Reader::claim_tail_node`]).
+    tail_of: Option<u32>,
+    /// The initialized blocks at or after the window's start the walk is after. It descends no
+    /// further subtree once it has found them.
+    wanted: u64,
+    /// The initialized blocks at or after the window's start it has found.
+    found: u64,
+}
+
+impl TreeWalk {
+    fn new(seal: Option<Seal>, tail_of: Option<u32>, wanted: u64) -> Self {
+        Self {
+            seal,
+            visited: HashSet::new(),
+            tail_of,
+            wanted,
+            found: 0,
+        }
+    }
+}
+
 /// Where the directory block at logical block `logical` keeps its entry count, where it is a
 /// hash-tree index block, or `None` for a block of entries: the root, at block zero of a
 /// directory whose index begins there, or one of the `interior` nodes its index leads through.
@@ -2804,6 +2842,12 @@ pub struct Reader<R> {
     /// and accounts for each in its own answer, so the reads it makes along the way leave
     /// them to it.
     whole_pass: bool,
+    /// Each mapping block a size check has read, beside the inode whose map named it
+    /// ([`claim_tail_node`](Self::claim_tail_node)).
+    tail_nodes: HashMap<u64, u32>,
+    /// What the size check of each regular file more than one name reaches answered, so that
+    /// a tree reaching one file by many names reads its map's tail once.
+    tail_verdicts: HashMap<u32, Result<Option<ReadError>, ReadError>>,
 }
 
 /// What became of a journal needing recovery when the filesystem was opened.
@@ -3021,6 +3065,8 @@ impl<R: Read + Seek> Reader<R> {
             walk_dir_blocks: 0,
             passed: PassedDeviations::new(),
             whole_pass: false,
+            tail_nodes: HashMap::new(),
+            tail_verdicts: HashMap::new(),
         };
         // What a lenient open goes on past is kept as what any read does is.
         if unsupported != 0 {
@@ -6343,18 +6389,13 @@ impl<R: Read + Seek> Reader<R> {
         window: std::ops::Range<u64>,
     ) -> Result<Vec<crate::ondisk::ExtentLeaf>, ReadError> {
         let mut leaves = Vec::new();
-        // One visited set per tree: a well-formed extent tree references each external
-        // node once, so a repeated child pointer is a cycle or fan-out and bounds the
-        // walk to the blocks that actually exist rather than looping.
-        let mut visited = HashSet::new();
-        let seal = self.seal_of(inode);
+        let mut walk = TreeWalk::new(self.seal_of(inode), None, u64::MAX);
         self.walk_extent_node(
             &inode.block,
             None,
             &(0..u64::MAX),
             &window,
-            seal,
-            &mut visited,
+            &mut walk,
             &mut leaves,
         )?;
         // Leaves come out in logical order because entries within a node are sorted
@@ -6373,16 +6414,15 @@ impl<R: Read + Seek> Reader<R> {
     /// missed by a read of the part it claims. Holding each node to its range is what keeps
     /// the two from answering differently.
     ///
-    /// Each node read is held to its checksum where `seal` says what to hold it to.
-    #[allow(clippy::too_many_arguments)]
+    /// What `walk` carries says what else each node is held to, and when the walk has what it
+    /// is after.
     fn walk_extent_node(
         &mut self,
         node: &[u8],
         level: Option<u16>,
         range: &std::ops::Range<u64>,
         window: &std::ops::Range<u64>,
-        seal: Option<Seal>,
-        visited: &mut HashSet<u64>,
+        walk: &mut TreeWalk,
         out: &mut Vec<crate::ondisk::ExtentLeaf>,
     ) -> Result<(), ReadError> {
         let parsed = parse_node(node)?;
@@ -6411,14 +6451,23 @@ impl<R: Read + Seek> Reader<R> {
                 // out of range is refused wherever it sits, so which part of a file a
                 // caller read cannot decide whether its map is judged. Only the leaves the
                 // window meets are collected.
-                out.extend(leaves.into_iter().filter(|leaf| {
+                for leaf in leaves {
                     let lo = u64::from(leaf.block);
                     let hi = lo.saturating_add(u64::from(leaf.len));
-                    hi > window.start && lo < window.end
-                }));
+                    if hi > window.start && lo < window.end {
+                        if leaf.initialized {
+                            let held = hi.min(window.end) - lo.max(window.start);
+                            walk.found = walk.found.saturating_add(held);
+                        }
+                        out.push(leaf);
+                    }
+                }
             }
             ExtentNode::Index { entries, .. } => {
                 for (at, idx) in entries.iter().enumerate() {
+                    if walk.found >= walk.wanted {
+                        break;
+                    }
                     // Where this subtree's coverage ends: the next entry's first logical
                     // block, since the entries of a node are sorted and cover the logical
                     // range between them. The last entry runs to the end of the file, which
@@ -6430,19 +6479,22 @@ impl<R: Read + Seek> Reader<R> {
                     // Every subtree is checked against `visited` whether or not it is
                     // descended into: a repeated pointer is a cyclic tree, and a window that
                     // skipped one would make the refusal depend on which part was read.
-                    if !visited.insert(idx.leaf) {
+                    if !walk.visited.insert(idx.leaf) {
                         return Err(ReadError::BadExtentTree);
                     }
                     if hi <= window.start || lo >= window.end {
                         continue;
                     }
+                    if let Some(owner) = walk.tail_of {
+                        self.claim_tail_node(idx.leaf, owner)?;
+                    }
                     let child = self.block(idx.leaf)?;
-                    if let Some(seal) = seal
+                    if let Some(seal) = walk.seal
                         && let Some(fault) = self.extent_node_fault(seal.seed, idx.leaf, &child)
                     {
                         self.pass_at(fault, seal.number)?;
                     }
-                    self.walk_extent_node(&child, below, &(lo..hi), window, seal, visited, out)?;
+                    self.walk_extent_node(&child, below, &(lo..hi), window, walk, out)?;
                 }
             }
         }
@@ -6585,7 +6637,7 @@ impl<R: Read + Seek> Reader<R> {
         // A sound directory maps no more blocks than there are, so this many and one more is
         // as far as a map is worth following.
         let most = usize::try_from(self.materialized_block_bound()).unwrap_or(usize::MAX);
-        let mapped = self.mapped_from(inode, 0, most.saturating_add(1));
+        let mapped = self.mapped_from(inode, 0, most.saturating_add(1), None);
         let mut past = Vec::new();
         for (logical, phys) in mapped.blocks {
             match blocks.get_mut(usize::try_from(logical).unwrap_or(usize::MAX)) {
@@ -6630,12 +6682,13 @@ impl<R: Read + Seek> Reader<R> {
     /// files whose size has been cut and whose blocks have not, so nothing is asked there.
     fn file_size_fault(&mut self, inode: &Inode) -> Result<Option<ReadError>, ReadError> {
         let size = inode.size;
+        let tail_of = (inode.number != 0).then_some(inode.number);
         // A device, a pipe and a socket have no content and no size, and the pinned `e2fsck`
         // sets one that does to none (observed). A link keeps its target in one block where it
         // keeps it in any.
         if !is_regular(inode) {
             let fault = if is_symlink(inode) && maps_data(inode) {
-                let past = self.mapped_from(inode, 1, 1);
+                let past = self.mapped_from(inode, 1, 1, tail_of);
                 if let Some(fault) = past.fault {
                     return Err(fault);
                 }
@@ -6659,16 +6712,48 @@ impl<R: Read + Seek> Reader<R> {
         if is_inline(inode) {
             return Ok(None);
         }
-        let past = self.mapped_from(inode, size / self.block_size as u64 + 1, 1);
-        if let Some(fault) = past.fault {
-            return Err(fault);
+        // A file more than one name reaches is asked once, however many names a tree reaches
+        // it by.
+        let shared = inode.links_count > 1 && inode.number != 0;
+        if shared && let Some(verdict) = self.tail_verdicts.get(&inode.number) {
+            return verdict.clone();
         }
-        Ok(
-            (!past.blocks.is_empty()).then_some(ReadError::SizeDisagreesWithMap {
-                size,
-                fault: "ends before a block the file maps",
-            }),
-        )
+        let past = self.mapped_from(inode, size / self.block_size as u64 + 1, 1, tail_of);
+        let verdict = match past.fault {
+            Some(fault) => Err(fault),
+            None => Ok(
+                (!past.blocks.is_empty()).then_some(ReadError::SizeDisagreesWithMap {
+                    size,
+                    fault: "ends before a block the file maps",
+                }),
+            ),
+        };
+        if shared {
+            self.tail_verdicts.insert(inode.number, verdict.clone());
+        }
+        verdict
+    }
+
+    /// Hold the mapping block `block`, which the size check of inode `owner` is about to read,
+    /// to being one no other inode's map holds.
+    ///
+    /// A size check reads the end of a file's map, and a block belongs to one map. So each
+    /// block one has read is kept beside the inode it was read for, and a map reaching a block
+    /// another inode's did is [`ReadError::MappingBlockShared`] before the block is read. That
+    /// is what bounds the reading of the files' map tails together by the blocks the image
+    /// holds: a tree that every inode of an image roots at is read once, and not once for each
+    /// of them.
+    fn claim_tail_node(&mut self, block: u64, owner: u32) -> Result<(), ReadError> {
+        match self.tail_nodes.entry(block) {
+            std::collections::hash_map::Entry::Occupied(held) if *held.get() != owner => {
+                Err(ReadError::MappingBlockShared { block })
+            }
+            std::collections::hash_map::Entry::Occupied(_) => Ok(()),
+            std::collections::hash_map::Entry::Vacant(place) => {
+                place.insert(owner);
+                Ok(())
+            }
+        }
     }
 
     /// Refuse a node whose size and map disagree, or whose map does not read, where the policy
@@ -6720,25 +6805,32 @@ impl<R: Read + Seek> Reader<R> {
     /// The blocks `inode` maps to data at or after logical block `from`, at most `most` of
     /// them.
     ///
-    /// Only the mapping structures from `from` on are followed, so asking after the end of a
-    /// file costs a read of the end of its map. Each mapping block is followed once: one the
-    /// map names again is [`ReadError::MappingBlockShared`], which is what bounds the reading of
-    /// a map built to have no end.
-    fn mapped_from(&mut self, inode: &Inode, from: u64, most: usize) -> Mapped {
+    /// Only the mapping structures from `from` on are followed, and none once `most` blocks are
+    /// found, so asking after the end of a file costs a read of the end of its map. Each mapping
+    /// block is followed once: one the map names again is [`ReadError::MappingBlockShared`],
+    /// which is what bounds the reading of a map built to have no end. `tail_of` names the
+    /// inode whose size check this is, where it is one, and each mapping block read is then
+    /// held to being no other inode's ([`claim_tail_node`](Self::claim_tail_node)), which is
+    /// what bounds the reading of many maps built to share one end.
+    fn mapped_from(
+        &mut self,
+        inode: &Inode,
+        from: u64,
+        most: usize,
+        tail_of: Option<u32>,
+    ) -> Mapped {
         let mut blocks = Vec::new();
-        let mut nodes = HashSet::new();
-        let read = if !maps_data(inode) {
-            Ok(())
+        let (read, nodes) = if !maps_data(inode) {
+            (Ok(()), 0)
         } else if inode.flags.contains(InodeFlags::EXTENTS) {
             let mut leaves = Vec::new();
-            let seal = self.seal_of(inode);
+            let mut walk = TreeWalk::new(self.seal_of(inode), tail_of, most as u64);
             let read = self.walk_extent_node(
                 &inode.block,
                 None,
                 &(0..u64::MAX),
                 &(from..u64::MAX),
-                seal,
-                &mut nodes,
+                &mut walk,
                 &mut leaves,
             );
             for leaf in leaves.into_iter().filter(|leaf| leaf.initialized) {
@@ -6747,13 +6839,15 @@ impl<R: Read + Seek> Reader<R> {
                     .map(|at| (lo + at, leaf.start + at));
                 blocks.extend(held.take(most - blocks.len()));
             }
-            read
+            (read, walk.visited.len())
         } else {
-            self.block_map_from(inode, from, most, &mut nodes, &mut blocks)
+            let mut nodes = HashSet::new();
+            let read = self.block_map_from(inode, from, most, tail_of, &mut nodes, &mut blocks);
+            (read, nodes.len())
         };
         Mapped {
             blocks,
-            nodes: nodes.len() as u64,
+            nodes: nodes as u64,
             fault: read.err(),
         }
     }
@@ -6764,6 +6858,7 @@ impl<R: Read + Seek> Reader<R> {
         inode: &Inode,
         from: u64,
         most: usize,
+        tail_of: Option<u32>,
         nodes: &mut HashSet<u64>,
         out: &mut Vec<(u64, u64)>,
     ) -> Result<(), ReadError> {
@@ -6778,7 +6873,12 @@ impl<R: Read + Seek> Reader<R> {
         for level in 1..=INDIRECT_LEVELS {
             let slot = DIRECT_BLOCKS + level as usize - 1;
             let root = u64::from(get_u32(&inode.block, slot * 4));
-            self.indirect_from(root, level, base, from, most, nodes, out)?;
+            let reach = Reach {
+                from,
+                most,
+                tail_of,
+            };
+            self.indirect_from(root, level, base, reach, nodes, out)?;
             base = base.saturating_add((self.block_size as u64 / 4).saturating_pow(level));
         }
         Ok(())
@@ -6786,17 +6886,20 @@ impl<R: Read + Seek> Reader<R> {
 
     /// [`mapped_from`](Self::mapped_from), through the indirect block `block`, `level` levels
     /// deep, whose own span begins at logical block `base`.
-    #[allow(clippy::too_many_arguments)]
     fn indirect_from(
         &mut self,
         block: u64,
         level: u32,
         base: u64,
-        from: u64,
-        most: usize,
+        reach: Reach,
         nodes: &mut HashSet<u64>,
         out: &mut Vec<(u64, u64)>,
     ) -> Result<(), ReadError> {
+        let Reach {
+            from,
+            most,
+            tail_of,
+        } = reach;
         let per_block = self.block_size as u64 / 4;
         let end = base.saturating_add(per_block.saturating_pow(level));
         if block == 0 || end <= from || out.len() >= most {
@@ -6804,6 +6907,9 @@ impl<R: Read + Seek> Reader<R> {
         }
         if !nodes.insert(block) {
             return Err(ReadError::MappingBlockShared { block });
+        }
+        if let Some(owner) = tail_of {
+            self.claim_tail_node(block, owner)?;
         }
         let buf = self.block(block)?;
         let span = per_block.saturating_pow(level - 1);
@@ -6816,7 +6922,7 @@ impl<R: Read + Seek> Reader<R> {
             let ptr = u64::from(get_u32(&buf, i as usize * 4));
             let lo = base.saturating_add(i.saturating_mul(span));
             if level > 1 {
-                self.indirect_from(ptr, level - 1, lo, from, most, nodes, out)?;
+                self.indirect_from(ptr, level - 1, lo, reach, nodes, out)?;
             } else if ptr != 0 {
                 self.check_block(ptr)?;
                 out.push((lo, ptr));
@@ -16941,6 +17047,135 @@ mod tests {
             spans.len(),
             entries.len()
         );
+    }
+
+    /// Root each of the inodes `numbers` of `bytes`, a 4 KiB-block image, at one tree of two
+    /// index nodes over 680 leaves, each leaf a run of one-block uninitialized extents at every
+    /// other logical block, and give each a size of none. Answers where the tree is, and how
+    /// many blocks it takes.
+    fn rooted_at_one_tree(bytes: &mut [u8], numbers: &[u32]) -> (std::ops::Range<u64>, u64) {
+        let bs = 4096usize;
+        let per = (bs - 12) / 12;
+        let last = bytes.len() / bs - 1;
+        let header = |node: &mut [u8], entries: usize, max: usize, depth: u16| {
+            put_u16(node, 0, 0xf30a);
+            put_u16(node, 2, entries as u16);
+            put_u16(node, 4, max as u16);
+            put_u16(node, 6, depth);
+        };
+        let first_of = |k: usize| (1 + 2 * per * k) as u32;
+        let leaf_block = |k: usize| last - k;
+        let index_block = |i: usize| last - 2 * per - i;
+        for k in 0..2 * per {
+            let node = &mut bytes[leaf_block(k) * bs..][..bs];
+            node.fill(0);
+            header(node, per, per, 0);
+            for j in 0..per {
+                let at = 12 + 12 * j;
+                crate::ondisk::put_u32(node, at, first_of(k) + 2 * j as u32);
+                put_u16(node, at + 4, 0x8001);
+                crate::ondisk::put_u32(node, at + 8, 100);
+            }
+        }
+        for i in 0..2 {
+            let node = &mut bytes[index_block(i) * bs..][..bs];
+            node.fill(0);
+            header(node, per, per, 1);
+            for j in 0..per {
+                let at = 12 + 12 * j;
+                crate::ondisk::put_u32(node, at, first_of(per * i + j));
+                crate::ondisk::put_u32(node, at + 4, leaf_block(per * i + j) as u32);
+            }
+        }
+        let mut root = [0u8; 60];
+        header(&mut root, 2, 4, 2);
+        for i in 0..2 {
+            crate::ondisk::put_u32(&mut root, 12 + 12 * i, first_of(per * i));
+            crate::ondisk::put_u32(&mut root, 16 + 12 * i, index_block(i) as u32);
+        }
+        for &number in numbers {
+            let at = inode_offset(bytes, number);
+            bytes[at + Inode::BLOCK_OFFSET..][..60].copy_from_slice(&root);
+            set_size(bytes, number, 0);
+        }
+        let tree = (index_block(1) * bs) as u64..((last + 1) * bs) as u64;
+        (tree, (2 * per + 2) as u64)
+    }
+
+    /// How many of the reads a lenient walk of `bytes` asks for fall in `tree`, and how many
+    /// deviations it met.
+    fn walked_reads(bytes: &[u8], tree: &std::ops::Range<u64>) -> (u64, u64) {
+        let (source, reads) = Counting::new(bytes.to_vec());
+        let options = OpenOptions::new().policy(ReadPolicy::Lenient);
+        let mut r = Reader::open_with(source, &options).unwrap();
+        r.walk().expect("a lenient walk");
+        let met = r.passed_deviations().met();
+        let reads = reads
+            .borrow()
+            .iter()
+            .filter(|&&(at, _)| tree.contains(&at))
+            .count() as u64;
+        (reads, met)
+    }
+
+    #[test]
+    fn a_tree_many_files_root_at_is_read_once_by_their_size_checks() {
+        // Each file's size check reads its map's tail to say no block past the size holds
+        // data, and a tail of uninitialized blocks is read whole to say it. A block belongs to
+        // one map, so where thirty files root at one tree, the first check reads it and every
+        // later one stops at the first block another file's map holds: a strict walk refuses
+        // the second file, and a lenient one keeps it for each and reads the tree once.
+        let time = Timestamp::from_secs(1_700_000_000);
+        let files = 30;
+        let mut src = TreeBuilder::new();
+        for i in 0..files {
+            src = src.file(
+                format!("/f{i:02}").into_bytes(),
+                b"x".to_vec(),
+                Metadata::new(0o644, time),
+            );
+        }
+        let mut bytes = format(src, 64 * MIB, opts_no_csum()).unwrap().into_bytes();
+        let numbers: Vec<u32> = {
+            let mut r = leniently(&bytes);
+            (0..files)
+                .map(|i| r.lookup(format!("/f{i:02}").as_bytes()).unwrap().0)
+                .collect()
+        };
+        let (tree, nodes) = rooted_at_one_tree(&mut bytes, &numbers);
+        let mut r = Reader::open(std::io::Cursor::new(&bytes)).unwrap();
+        assert!(
+            matches!(r.walk(), Err(ReadError::MappingBlockShared { .. })),
+            "a strict walk refuses a map another file's holds"
+        );
+        let (reads, met) = walked_reads(&bytes, &tree);
+        assert_eq!(met, files as u64 - 1, "one for each file past the first");
+        assert!(reads <= nodes, "{reads} reads of a tree of {nodes} blocks");
+
+        // One file reached by thirty names is one map, read once and sound.
+        let mut src =
+            TreeBuilder::new().file(b"/h".to_vec(), b"x".to_vec(), Metadata::new(0o644, time));
+        for i in 1..files {
+            src = src.hardlink(
+                format!("/h{i:02}").into_bytes(),
+                b"/h".to_vec(),
+                Metadata::new(0o644, time),
+            );
+        }
+        let mut bytes = format(src, 64 * MIB, opts_no_csum()).unwrap().into_bytes();
+        let number = leniently(&bytes).lookup(b"/h").unwrap().0;
+        let (tree, nodes) = rooted_at_one_tree(&mut bytes, &[number]);
+        assert_eq!(
+            Reader::open(std::io::Cursor::new(&bytes))
+                .unwrap()
+                .walk()
+                .unwrap()
+                .len(),
+            files + 1
+        );
+        let (reads, met) = walked_reads(&bytes, &tree);
+        assert_eq!(met, 0);
+        assert!(reads <= nodes, "{reads} reads of a tree of {nodes} blocks");
     }
 
     #[test]
