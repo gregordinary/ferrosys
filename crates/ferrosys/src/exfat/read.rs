@@ -98,7 +98,7 @@ const MAX_UPCASE_BYTES: u64 = 2 * 0x1_0000;
 
 /// The subsystem a deviation was found in.
 ///
-/// exFAT has six, and they are neither ext's nor FAT's: there is no superblock and no group
+/// exFAT has seven, and they are neither ext's nor FAT's: there is no superblock and no group
 /// descriptor, and the two things FAT keeps in one allocation table are two structures here —
 /// the table says what chains where and the bitmap says what is in use, and a volume can be
 /// wrong about either alone.
@@ -115,14 +115,14 @@ pub enum Category {
     UpcaseTable,
     /// A directory, an entry set in it, or a name one carries.
     Directory,
-    /// The cluster heap, the clusters streams and directories are stored in, where a deviation
-    /// is one of the heap itself rather than of what a cluster of it holds: the source ending
-    /// inside it.
-    ClusterHeap,
     /// The source the filesystem is read from, rather than the filesystem: a read the
     /// source failed for a reason other than ending. A scan holds these apart from its
     /// findings, as [`source_failures`](crate::ScanReport::source_failures).
     Source,
+    /// The cluster heap, the clusters streams and directories are stored in, where a deviation
+    /// is one of the heap itself rather than of what a cluster of it holds: the source ending
+    /// inside it.
+    ClusterHeap,
 }
 
 impl Category {
