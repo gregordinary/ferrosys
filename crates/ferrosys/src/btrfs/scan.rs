@@ -116,6 +116,7 @@ const fn place(err: &ReadError) -> (Option<u64>, Option<u64>) {
         | ReadError::EntryType { tree, .. }
         | ReadError::BadDirEntry { tree, .. }
         | ReadError::BadInodeType { tree, .. }
+        | ReadError::BadLinkTarget { tree, .. }
         | ReadError::MissingInode { tree, .. }
         | ReadError::BadSubvolume { tree, .. }
         | ReadError::SubvolumeLinks { tree } => (Some(tree), None),
@@ -334,6 +335,7 @@ pub(super) fn walk_anomaly(err: &ReadError) -> (Category, Severity) {
         ReadError::BadItem { .. }
         | ReadError::BadRootItem { .. }
         | ReadError::BadDirEntry { .. }
+        | ReadError::BadLinkTarget { .. }
         | ReadError::BadInodeType { .. }
         | ReadError::MissingInode { .. }
         | ReadError::BadSubvolume { .. } => (Category::Item, Severity::Structural),

@@ -1079,10 +1079,15 @@ impl<R: Read + Seek> Reader<R> {
     /// bound, and [`Limits::max_file_bytes`](crate::Limits::max_file_bytes), which is a
     /// caller's for the contents of files, does not reach a target.
     ///
+    /// A target is a path, and no path holds a NUL. A strict read refuses a target holding
+    /// one, and a lenient one answers the bytes ahead of it and keeps the fault. One beginning
+    /// with a NUL leaves no target to answer, and is refused under either policy.
+    ///
     /// # Errors
     ///
     /// [`ReadError::NotASymlink`] where the node is not one, [`ReadError::FileTooLarge`] where
-    /// its target is longer than `PATH_MAX`, and whatever reading its bytes refuses.
+    /// its target is longer than `PATH_MAX`, [`ReadError::BadLinkTarget`] where it holds a NUL,
+    /// and whatever reading its bytes refuses.
     pub fn link_target(&mut self, node: &Node) -> Result<Vec<u8>, ReadError> {
         if !node.is_symlink() {
             return Err(ReadError::NotASymlink {
@@ -1098,7 +1103,28 @@ impl<R: Read + Seek> Reader<R> {
                 cap: MAX_PATH as u64,
             });
         }
-        self.read_whole(node)
+        let (target, fault) = self.stored_target(node)?;
+        match fault {
+            Some(fault) if target.is_empty() => return Err(fault),
+            Some(fault) => self.volume.pass(fault)?,
+            None => {}
+        }
+        Ok(target)
+    }
+
+    /// The target symbolic link `node` stores, up to the first NUL in it, and the fault where
+    /// there is one. The link is one whose length is bounded already.
+    fn stored_target(&mut self, node: &Node) -> Result<(Vec<u8>, Option<ReadError>), ReadError> {
+        let mut target = self.read_whole(node)?;
+        let Some(end) = target.iter().position(|&byte| byte == 0) else {
+            return Ok((target, None));
+        };
+        target.truncate(end);
+        let fault = ReadError::BadLinkTarget {
+            tree: node.tree,
+            inode: node.inode,
+        };
+        Ok((target, Some(fault)))
     }
 
     /// Every name in the filesystem, gathered.
@@ -1174,7 +1200,7 @@ impl<R: Read + Seek> Reader<R> {
     /// held to what a read needs of them and to each other:
     ///
     /// - an inode records one of the seven file types, and a symbolic link a target no longer
-    ///   than a path;
+    ///   than a path, holding no NUL where the target is in its record as stored;
     /// - a directory's two copies of each entry, the one a lookup finds by name and the one a
     ///   listing reads in order, frame, name the same thing, and are both there, each name
     ///   once and under the hash that is its own;
@@ -1563,6 +1589,28 @@ impl<R: Read + Seek> Reader<R> {
                                 fault,
                             },
                         );
+                    }
+                    if let Some(link) = view.item
+                        && link.mode_type() == MODE_LNK
+                        && link.size <= MAX_PATH as u64
+                        && at == 0
+                        && item.kind.is_inline()
+                        && decode::algorithm(item.compression).is_none()
+                        && let Ok(stored) = item.inline_data(data)
+                    {
+                        // A link's target is the bytes of its one record and zeros past them,
+                        // up to its size, which a read holds to holding no NUL.
+                        let covered = item.ram_bytes.min(link.size);
+                        let held = &stored[..stored.len().min(covered as usize)];
+                        if held.contains(&0) || (held.len() as u64) < link.size {
+                            view.refused(
+                                scan,
+                                &ReadError::BadLinkTarget {
+                                    tree: view.tree,
+                                    inode: key.objectid,
+                                },
+                            );
+                        }
                     }
                     let covers = if item.kind.is_inline() {
                         item.ram_bytes
@@ -3469,6 +3517,18 @@ impl<R: Read + Seek> FsTree for Reader<R> {
                 // that arrives here is one a lenient read goes on past.
                 Err(_) => return Ok(()),
             };
+            // A link whose target begins with a NUL has no target a sink can write. A strict
+            // read refuses it where the target is read; a lenient one goes on past the name and
+            // says where. Whatever else reading the target meets is met again where a sink
+            // reads it, as is a target longer than a path.
+            if matches!(kind, NodeKind::Symlink)
+                && reader.policy() == ReadPolicy::Lenient
+                && node.item.size <= MAX_PATH as u64
+                && let Ok((target, Some(fault))) = reader.stored_target(&node)
+                && target.is_empty()
+            {
+                return reader.pass_at(fault, &entry.path).map_err(WalkFail::Read);
+            }
             let mut out = TreeEntry::new(entry.path, kind, node);
             // A directory has one name by construction, so its link count says nothing and it
             // is never a second name for anything. Only a node the image says has more than
@@ -6671,14 +6731,78 @@ mod tests {
                 "{size}"
             );
         }
+        // A target of a path's length is read. Here the bytes past the recorded ones are
+        // zeros, which a strict read refuses as a NUL in the target and a lenient one takes the
+        // target to end at.
         link.item.size = MAX_PATH as u64;
+        assert!(matches!(
+            reader.link_target(&link),
+            Err(ReadError::BadLinkTarget { .. })
+        ));
+        let mut lenient = open_leniently(&Forge::populated());
         assert_eq!(
-            reader
+            lenient
                 .link_target(&link)
-                .expect("a target of any path's length")
-                .len(),
-            MAX_PATH
+                .expect("a target of any path's length"),
+            b"hello.txt"
         );
+    }
+
+    #[test]
+    fn a_link_target_holding_a_nul_is_refused_strictly_and_ends_there_leniently() {
+        // No path holds a NUL, so a target holding one is one no host can make a link of: an
+        // archive would carry it whole, and a directory would refuse it at the first NUL.
+        let mut items = a_link(ROOT_DIR, 257, 2, b"inside", b"a\0b");
+        items.extend(a_link(ROOT_DIR, 258, 3, b"leading", b"\0ab"));
+        items.extend(a_link(ROOT_DIR, 259, 4, b"plain", b"ab"));
+        let forge = a_filesystem_holding(items);
+        let mut strict = open(&forge);
+        let mut lenient = open_leniently(&forge);
+        for (path, strictly, leniently) in [
+            (&b"/inside"[..], None, Some(&b"a"[..])),
+            (b"/leading", None, None),
+            (b"/plain", Some(&b"ab"[..]), Some(&b"ab"[..])),
+        ] {
+            for (reader, wanted) in [(&mut strict, strictly), (&mut lenient, leniently)] {
+                let link = reader.lookup_no_follow(path).expect("the link");
+                match (reader.link_target(&link), wanted) {
+                    (Ok(target), Some(wanted)) => assert_eq!(target, wanted),
+                    (Err(ReadError::BadLinkTarget { inode, .. }), None) => {
+                        assert_eq!(inode, link.inode);
+                    }
+                    (got, _) => panic!("{path:?}: {got:?}"),
+                }
+            }
+        }
+        assert_eq!(passed(&lenient).len(), 1, "{:?}", passed(&lenient));
+
+        // A link with no target before its NUL is one no sink can write: a lenient walk goes
+        // on past it and names it by its path, and hands out the rest.
+        let mut walked = Vec::new();
+        let mut lenient = open_leniently(&forge);
+        FsTree::walk_tree::<TreeError, _>(&mut lenient, |_, entry| {
+            walked.push(entry.path);
+            Ok(())
+        })
+        .expect("a lenient walk");
+        assert_eq!(walked, [&b""[..], b"/inside", b"/plain"]);
+        assert!(
+            passed(&lenient)
+                .iter()
+                .any(|said| said.starts_with("/leading: ") && said.contains("holds a NUL")),
+            "{:?}",
+            passed(&lenient)
+        );
+        let mut strict = open(&forge);
+        assert!(FsTree::walk_tree::<TreeError, _>(&mut strict, |_, _| Ok(())).is_ok());
+        let report = lenient.scan();
+        let named: Vec<Option<u64>> = report
+            .anomalies()
+            .iter()
+            .filter(|a| a.detail.contains("holds a NUL"))
+            .map(|a| a.tree)
+            .collect();
+        assert_eq!(named.len(), 2, "{:?}", report.anomalies());
     }
 
     #[test]

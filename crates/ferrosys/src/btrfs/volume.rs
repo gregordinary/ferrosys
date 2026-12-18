@@ -1829,6 +1829,16 @@ pub enum ReadError {
         /// The item type the entry's location named.
         kind: u8,
     },
+    /// A symbolic link's target holds a NUL, which no path does. A strict read refuses it, and
+    /// a lenient one takes the target to end there.
+    #[error("the target of symbolic link inode {inode} in subvolume {tree} holds a NUL")]
+    #[non_exhaustive]
+    BadLinkTarget {
+        /// Which subvolume.
+        tree: u64,
+        /// Which inode.
+        inode: u64,
+    },
     /// An extended attribute record does not frame as a name and a value.
     #[error("the extended attributes of inode {inode} in subvolume {tree} do not frame")]
     #[non_exhaustive]
