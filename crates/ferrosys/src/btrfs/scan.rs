@@ -323,6 +323,7 @@ pub(super) fn walk_anomaly(err: &ReadError) -> (Category, Severity) {
         // sector of them (observed): what is missing is the record that would say.
         ReadError::MissingDataChecksum { .. } => (Category::Data, Severity::Conformance),
         ReadError::LiveLogTree { .. } => (Category::Superblock, LIVE_LOG_SEVERITY),
+        ReadError::ShortSource { .. } => (Category::Superblock, Severity::Structural),
         ReadError::MirrorDisagreement { .. } => (Category::Superblock, Severity::Integrity),
         ReadError::BootstrapConflict { .. } => (Category::ChunkMap, Severity::Integrity),
         // Every record parses, and the records disagree about the tree of files they make.

@@ -1175,16 +1175,8 @@ impl<R: Read + Seek> Reader<R> {
         let device = self.volume.superblock().dev_item.total_bytes;
         let held = self.volume.source_bytes();
         if device > held {
-            scan.at(
-                Category::Superblock,
-                Severity::Structural,
-                None,
-                None,
-                format!(
-                    "the device records {device} bytes and the source holds {held} from where \
-                     the filesystem begins"
-                ),
-            );
+            scan.found
+                .push(Anomaly::of(&ReadError::ShortSource { device, held }));
         }
 
         if has_live_log(&self.volume) {
@@ -5746,8 +5738,9 @@ mod tests {
     #[test]
     fn a_device_longer_than_its_region_is_found_short_and_one_inside_it_is_not() {
         // The forged device a mebibyte into a disk, and a neighbour's bytes after it. The
-        // device's only copy of the superblock and its one chunk lie in its first 384 KiB,
-        // so a region of 512 KiB opens strictly, and nothing the scan reads is missing.
+        // device's only copy of the superblock and its one chunk lie in its first 384 KiB, so
+        // a region of 512 KiB holds everything a read reaches, and is still short of the
+        // device: a strict read refuses it, and a lenient one reads on and names it.
         const BASE: u64 = 1 << 20;
         let mut device = Vec::new();
         std::io::Read::read_to_end(&mut Forge::populated().source(), &mut device)
@@ -5756,15 +5749,22 @@ mod tests {
         let mut disk = vec![0u8; BASE as usize];
         disk.extend_from_slice(&device);
         disk.extend(vec![0xee; 1 << 20]);
-        let scan = |len: Option<u64>| {
-            let mut options = OpenOptions::new().base(BASE);
+        let open = |len: Option<u64>, policy| {
+            let mut options = OpenOptions::new().base(BASE).policy(policy);
             options.len = len;
             Reader::open_with(std::io::Cursor::new(disk.as_slice()), &options)
-                .expect("open")
-                .scan()
         };
+        let scan = |len: Option<u64>| open(len, ReadPolicy::Lenient).expect("open").scan();
 
-        let report = scan(Some(512 << 10));
+        let held = 512 << 10;
+        assert!(matches!(
+            open(Some(held), ReadPolicy::Strict).err(),
+            Some(ReadError::ShortSource { device, held: 524_288 }) if device == len
+        ));
+        let mut lenient = open(Some(held), ReadPolicy::Lenient).expect("open");
+        assert_eq!(passed(&lenient).len(), 1, "{:?}", passed(&lenient));
+        assert!(lenient.walk().is_ok());
+        let report = scan(Some(held));
         assert_eq!(report.anomalies().len(), 1, "{:?}", report.anomalies());
         let short = &report.anomalies()[0];
         assert_eq!(
@@ -5782,6 +5782,7 @@ mod tests {
         for len in [Some(len), None] {
             let report = scan(len);
             assert!(report.is_clean(), "{len:?}: {:?}", report.anomalies());
+            open(len, ReadPolicy::Strict).expect("a strict read opens the whole device");
         }
     }
 

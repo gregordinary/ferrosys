@@ -300,9 +300,11 @@ impl<R: Read + Seek> Volume<R> {
     ///
     /// Under [`ReadPolicy::Strict`] a copy of the superblock that the device has room for and
     /// that is missing, damaged, misplaced, behind the chosen one, of another filesystem, or at
-    /// its generation without being a copy of it is also a refusal.
+    /// its generation without being a copy of it is also a refusal, and so is a source shorter
+    /// than the device the filesystem records, [`ReadError::ShortSource`].
     /// Under [`ReadPolicy::Lenient`] every one of those is recorded in
-    /// [`mirrors`](Self::mirrors) and the filesystem opens. A lenient open also reads through
+    /// [`mirrors`](Self::mirrors) and among the [deviations passed](Self::passed_deviations),
+    /// and the filesystem opens. A lenient open also reads through
     /// the next newest copy where the newest names a chunk tree or a root tree that cannot be
     /// read, and records the newer one as [`Mirror::Unreadable`].
     pub fn open_with(src: R, options: OpenOptions) -> Result<Self, ReadError> {
@@ -576,6 +578,17 @@ impl<R: Read + Seek> Volume<R> {
             passed: PassedDeviations::new(),
             source_bytes,
         };
+        // A device longer than its source: the bytes past the source's end are bytes the
+        // filesystem counts on and does not have, whether or not a read reaches them.
+        let device = volume.superblock.dev_item.total_bytes;
+        if device > source_bytes
+            && let Err(refusal) = volume.pass(ReadError::ShortSource {
+                device,
+                held: source_bytes,
+            })
+        {
+            return Err((refusal, volume.src));
+        }
         // The chunk tree whole, since nothing else can be found without it, and the top of
         // the root tree, which names every other: a copy that leads to neither leads nowhere.
         let root_tree = volume.root_tree();
@@ -1567,6 +1580,21 @@ pub enum ReadError {
     BootstrapConflict {
         /// The chunk's logical start.
         logical: u64,
+    },
+    /// The device the filesystem records is longer than the source holds from where the
+    /// filesystem begins, so bytes the filesystem counts on are not there. A strict read
+    /// refuses it. A lenient one reads on, and a read of the bytes past the source's end meets
+    /// [`SourceEnds`](Self::SourceEnds).
+    #[error(
+        "the device records {device} bytes and the source holds {held} from where the \
+         filesystem begins"
+    )]
+    #[non_exhaustive]
+    ShortSource {
+        /// How many bytes the device records.
+        device: u64,
+        /// How many the source holds from where the filesystem begins.
+        held: u64,
     },
     /// A tree block was written by another transaction than the one its root item or its
     /// parent's pointer records for it.
@@ -2561,8 +2589,17 @@ mod tests {
         assert_eq!(lenient.mirrors()[1], Mirror::Truncated);
         assert_eq!(lenient.mirrors()[1].generation(), None);
         let passed = lenient.passed_deviations().findings();
-        assert_eq!(passed.len(), 1, "{passed:?}");
-        assert!(passed[0].detail.contains("copy 1 of the superblock"));
+        assert_eq!(passed.len(), 2, "{passed:?}");
+        assert!(
+            passed
+                .iter()
+                .any(|f| f.detail.contains("copy 1 of the superblock"))
+        );
+        assert!(
+            passed
+                .iter()
+                .any(|f| f.detail.contains("and the source holds 2097152"))
+        );
     }
 
     #[test]
