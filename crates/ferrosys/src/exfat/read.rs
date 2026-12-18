@@ -330,7 +330,9 @@ pub enum ReadError {
     /// Refusing by name is the only answer that does not silently misread it.
     #[error("this volume records two allocation tables, which is the transaction-safe variant")]
     TexFat,
-    /// The volume records a count of allocation tables the format does not define.
+    /// The volume records a count of allocation tables the format does not define: one is a
+    /// volume, two the transaction-safe variant, and no other count is either (documented).
+    /// The pinned `fsck.exfat` refuses the volume too (observed).
     #[error("a volume with {count} allocation tables is not one the format defines")]
     #[non_exhaustive]
     FatCount {
@@ -1289,8 +1291,9 @@ impl ReadError {
                 Category::BootRegion,
                 Location::default(),
             ),
-            // Not a deviation from the format at all — a volume the format defines and this
-            // reader does not follow. It is structural because nothing past it can be read.
+            // A volume the format defines and this reader does not follow, and a count the
+            // format defines nothing for. Both are structural because nothing past them can be
+            // read.
             ReadError::TexFat | ReadError::FatCount { .. } => (
                 Severity::Structural,
                 Category::BootRegion,
@@ -1545,8 +1548,9 @@ impl From<ReadError> for TreeError {
             }
             ReadError::WalkTooLarge { .. } => TreeError::limit(Family::ExFat, Bound::Entries, &err),
             // A shape the format defines and this reader does not follow, which is what the
-            // shared frame calls unsupported rather than malformed.
-            ReadError::TexFat | ReadError::FatCount { .. } => TreeError::Unsupported {
+            // shared frame calls unsupported rather than malformed. A count of tables the
+            // format does not define is malformed, as every other deviation is.
+            ReadError::TexFat => TreeError::Unsupported {
                 family: Family::ExFat,
                 detail: err.to_string(),
             },
@@ -6851,13 +6855,23 @@ mod tests {
             assert!(matches!(err, ReadError::TexFat), "{policy:?}: {err}");
         }
 
-        // A count the format does not define at all is refused as that rather than as TexFAT.
+        assert!(matches!(
+            TreeError::from(ReadError::TexFat),
+            TreeError::Unsupported { .. }
+        ));
+
+        // A count the format does not define at all is refused as that rather than as TexFAT,
+        // and it is a malformed volume rather than a variant this reader does not follow.
         for count in [0u8, 3, 255] {
             let mut bytes = image();
             bytes[110] = count;
             refresh_boot_checksum(&mut bytes, 0);
             let err = open_err(&bytes, ReadPolicy::Strict);
             assert!(matches!(err, ReadError::FatCount { .. }), "{count}: {err}");
+            assert!(
+                matches!(TreeError::from(err), TreeError::Malformed { .. }),
+                "{count}"
+            );
         }
     }
 
