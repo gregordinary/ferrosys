@@ -15,7 +15,9 @@ A definition is an item, a field or a parameter, a name a pattern binds, or a ke
 gives a document it emits, which is the first argument of the call that writes the member.
 Any other string literal defines nothing: a name that appears only inside quotes is a name
 the tree prints, and where it is a structure's name it is the format's, accounted for by a
-`format` line and the document that gives it.
+`format` line and the document that gives it. A comment defines nothing either, whatever it
+ends in, and neither does a name a pattern only reads: a call, a path, a field read through a
+dot, or what a match arm's guard tests.
 """
 
 import re
@@ -40,10 +42,17 @@ DEFINITION = re.compile(
 # A field, a parameter, or a field named in a literal or a pattern: a name and a single
 # colon. Read from code only, since prose is full of words followed by colons.
 BINDING = re.compile(r"\b([a-z_][a-z0-9_]*)\s*:(?!:)")
-# The names a pattern binds: whatever stands left of a match arm's `=>`, of a `let`'s `=`,
-# and between a closure's bars.
-PATTERN = re.compile(r"^(.*?)=>|\blet\s+(.*?)=|\|([^|]*)\|")
-IDENTIFIER = re.compile(r"\b[a-z_][a-z0-9_]*\b")
+# Where a pattern stands: left of a match arm's `=>`, left of a `let`'s `=`, and between the
+# bars that open a closure. A closure's first bar follows what an expression begins after; a
+# bar that follows an operand is an `or`, and what it stands beside is an expression.
+PATTERN = re.compile(
+    r"^(.*?)=>|\blet\s+(.*?)=|(?:^|[(,=;:{]|\bmove|\breturn)\s*\|([^|]*)\|"
+)
+# What follows a match arm's pattern and binds nothing: its guard.
+GUARD = re.compile(r"\bif\b")
+# A name a pattern binds, as against one it reads: a call, a macro, a path or a structure's
+# name, and a field or a constant read through a dot.
+BOUND = re.compile(r"(?<![\w.:])[a-z_][a-z0-9_]*\b(?!\s*(?:[(!{]|::))")
 # A member's key in a document this tree emits: a method call whose first argument is one
 # identifier in quotes, with the member's value after it.
 KEY = re.compile(r'\.[a-z_][a-z0-9_]*\(\s*"([a-z_][a-z0-9_]*)"\s*,')
@@ -158,7 +167,10 @@ def code_of(text):
         opener = match.group(0)
         end = match.end()
         literal = False
-        if opener.startswith("/*"):
+        if opener.startswith("//"):
+            # A line comment ends with its line, whatever its last character is.
+            pass
+        elif opener.startswith("/*"):
             # Block comments nest.
             depth = 1
             while depth and (edge := COMMENT_EDGE.search(text, end)):
@@ -192,9 +204,12 @@ def defined_in(text):
             names.update(g for g in match.groups() if g)
         names.update(BINDING.findall(code))
         for match in PATTERN.finditer(code):
-            for group in match.groups():
+            arm, bound, closure = match.groups()
+            if arm:
+                bound = GUARD.split(arm, 1)[0]
+            for group in (bound, closure):
                 if group:
-                    names.update(IDENTIFIER.findall(group))
+                    names.update(BOUND.findall(group))
     return names
 
 
@@ -224,6 +239,14 @@ CASES = [
     ("let q = '\"'; // theirs: one\nlet k = '\"';", {"q", "k"}, {"theirs"}),
     ('/* theirs: /* nested */ theirs: */ fn ours<\'a>(x: &\'a str) {}', {"ours", "x"}, {"theirs"}),
     ('let h = "//"; let k = 1;', {"h", "k"}, set()),
+    ('// a comment that ends "quoted"\nconst H: &str = "theirs: x";', {"H"}, {"theirs"}),
+    ('fn f(a: u8, b: u8) -> u8 { a | theirs(b) | a }', {"f", "a", "b"}, {"theirs"}),
+    ('fn f(a: u8) -> u8 { a | theirs | a }', {"f", "a"}, {"theirs"}),
+    ('match a { x if theirs(x) => 1, _ => 0 }', {"x"}, {"theirs"}),
+    ('match a { x if x == theirs => 1, _ => 0 }', {"x"}, {"theirs"}),
+    ('Some(ours) => theirs(ours),', {"ours"}, {"theirs"}),
+    ('let Ours { field, .. } = x.theirs;', {"field"}, {"theirs"}),
+    ('v.iter().map(|ours| ours + 1); move |(a, b)| a', {"ours", "a", "b"}, set()),
 ]
 
 
