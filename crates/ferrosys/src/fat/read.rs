@@ -613,6 +613,22 @@ pub enum ReadError {
         /// The value the format defines.
         expected: u32,
     },
+    /// No copy of the file allocation table begins with the media entry.
+    ///
+    /// Entry 0 of a table holds the media descriptor in its low eight bits and has every other
+    /// bit set (documented). A copy whose entry 0 has a bit clear above its low four is not a
+    /// table, so where no copy has one the parameter block places the tables where none is:
+    /// the pinned `fsck.fat` gives up on such a volume (observed). Low bits that differ from the
+    /// descriptor are [`BadReservedEntry`](Self::BadReservedEntry), which the checker accepts.
+    #[error(
+        "no copy of the file allocation table begins with the media entry, and the first holds \
+         {found:#x}"
+    )]
+    #[non_exhaustive]
+    MediaEntryMissing {
+        /// Entry 0 of the first copy the source holds.
+        found: u32,
+    },
     /// The volume was not cleanly unmounted: a driver had it mounted and did not put it down.
     ///
     /// A FAT volume records this in either of two places, and either is reported here, once.
@@ -881,6 +897,20 @@ pub enum ReadError {
         index: u32,
         /// The length the directory entry records.
         size: u32,
+    },
+    /// An entry that is not a directory records no length and a first cluster.
+    ///
+    /// A file's chain holds its length, and an empty file holds no cluster, which its entry
+    /// records as a first cluster of zero (documented). An entry making both claims is a file
+    /// whose clusters hold nothing it reads, or a directory that has lost its attribute, whose
+    /// entries no read then reaches. The pinned `fsck.fat` truncates the chain (observed).
+    #[error("the entry at {index} records no length and begins at cluster {cluster}")]
+    #[non_exhaustive]
+    AllocationWithoutSize {
+        /// The entry's index within its directory.
+        index: u32,
+        /// The cluster the entry names.
+        cluster: u32,
     },
     /// An entry carries the directory attribute and no first cluster.
     ///
@@ -1159,6 +1189,12 @@ impl ReadError {
                 Category::AllocationTable,
                 at(None, Some(*index), None),
             ),
+            // What a chain is followed through is not a table.
+            ReadError::MediaEntryMissing { .. } => (
+                Severity::Structural,
+                Category::AllocationTable,
+                at(None, Some(0), None),
+            ),
             // A state a driver left the volume in: the format recording it rather than
             // departing from it, so the volume is well-formed and a strict read carries on.
             // Each is filed where it is recorded — the dirty state where a Linux driver keeps
@@ -1232,6 +1268,13 @@ impl ReadError {
                 Category::Directory,
                 at(None, Some(*cluster), None),
             ),
+            // Every entry parses, and the length and the allocation disagree: the clusters an
+            // entry names hold nothing it reads.
+            ReadError::AllocationWithoutSize { index, .. } => (
+                Severity::Integrity,
+                Category::Directory,
+                at(None, None, Some(*index)),
+            ),
             // Every entry parses, and the lengths they record are more than the volume holds.
             ReadError::FilesPastVolume { .. } => (
                 Severity::Integrity,
@@ -1275,6 +1318,9 @@ impl ReadError {
                 Category::Directory,
                 Location::default(),
             ),
+            // Space spent on nothing a reader finds: the tree reads the same with the clusters
+            // freed, which is what the pinned `fsck.fat` does (observed), and an entry this
+            // reader passes over and that checker reads names clusters that look lost here.
             ReadError::LostClusters { first, .. } => (
                 Severity::Conformance,
                 Category::AllocationTable,
@@ -1953,7 +1999,8 @@ impl<R: Read + Seek> Reader<R> {
     /// [`ReadError::BadBootSector`] when the parameter block does not describe a FAT volume,
     /// [`ReadError::Io`] when the source cannot be read, and — under
     /// [`ReadPolicy::Strict`] — whichever deviation the parameter block carries at a severity
-    /// the policy is fatal at. A volume a driver left dirty is reported, not refused.
+    /// the policy is fatal at, and [`ReadError::MediaEntryMissing`] where no copy of the table
+    /// begins as one. A volume a driver left dirty is reported, not refused.
     pub fn open(src: R) -> Result<Self, ReadError> {
         Self::open_with(src, &OpenOptions::new())
     }
@@ -2039,7 +2086,44 @@ impl<R: Read + Seek> Reader<R> {
             faulted_file: None,
         };
         reader.read_volume_state();
+        reader.hold_media_entry()?;
         Ok(reader)
+    }
+
+    /// Hold the copies of the table to beginning as a table begins, which is what says the
+    /// parameter block places them where they are: entry 0 of some copy has every bit above
+    /// its low four set ([`ReadError::MediaEntryMissing`]). A copy the source does not hold
+    /// says nothing here, and the read that needs it says where the source ends.
+    ///
+    /// # Errors
+    ///
+    /// [`ReadError::MediaEntryMissing`] where no copy begins with the media entry, under a
+    /// policy that refuses it, and [`ReadError::Io`] where the source fails.
+    fn hold_media_entry(&mut self) -> Result<(), ReadError> {
+        let mask = table::entry_mask(self.layout.fat_type);
+        let mut first = None;
+        for copy in 0..self.layout.fats {
+            match self.table_entry_in(copy, 0) {
+                Ok(found) if found | 0xF == mask => return Ok(()),
+                Ok(found) => {
+                    first.get_or_insert(found);
+                }
+                Err(e @ ReadError::Io { .. }) => return Err(e),
+                Err(_) => {}
+            }
+        }
+        let Some(found) = first else {
+            return Ok(());
+        };
+        let err = ReadError::MediaEntryMissing { found };
+        let anomaly = err.anomaly();
+        if self.policy.is_fatal(anomaly.severity) {
+            return Err(err);
+        }
+        self.passed
+            .note(anomaly.to_finding(self.layout.bytes_per_sector));
+        self.open_anomalies.push(anomaly);
+        Ok(())
     }
 
     /// A deviation the read in progress met: an error where the policy refuses it, and
@@ -3115,6 +3199,11 @@ impl<R: Read + Seek> Reader<R> {
                         size: node.size,
                     },
                 )?;
+            } else if let Storage::Chain(cluster) = node.storage
+                && node.size == 0
+                && !node.is_dir()
+            {
+                deviations.record(at, ReadError::AllocationWithoutSize { index, cluster })?;
             }
             if node.is_dir() && matches!(node.storage, Storage::None) {
                 deviations.record(at, ReadError::DirectoryWithoutAllocation { index })?;
@@ -4022,22 +4111,26 @@ impl<R: Read + Seek> Reader<R> {
                         ));
                     }
                 }
-            } else if let Claim::Whole(chain_bytes) = claim {
+            } else if let Claim::Whole(chain_bytes) = claim
+                && node.size != 0
+            {
                 // A file's length is a claim about its clusters, and FAT has no holes, so
                 // the two disagreeing is worth saying even where every cluster reads. This
-                // compares a length against a chain and so needs one: the shape with no chain
-                // at all is `SizeWithoutAllocation`, raised where the entry is parsed.
+                // compares a length against a chain and so needs both: the shape with no chain
+                // is `SizeWithoutAllocation`, and the shape with no length is
+                // `AllocationWithoutSize`, each raised where the entry is parsed.
                 let size = u64::from(node.size);
                 let bpc = u64::from(self.layout.bytes_per_cluster());
                 let need = size.div_ceil(bpc.max(1)) * bpc;
                 if chain_bytes != need {
-                    // A chain past the length is clusters spent on nothing, and the file reads
-                    // whole. One short of it is bytes the file does not have, which is what a
-                    // read of the file refuses and so is graded as that.
+                    // A chain past the length is clusters the file holds and does not read: the
+                    // entry and the table disagree, and the pinned `fsck.fat` truncates the
+                    // chain (observed). One short of it is bytes the file does not have, which
+                    // is what a read of the file refuses and so is graded as that.
                     let severity = if chain_bytes < need {
                         Severity::Structural
                     } else {
-                        Severity::Conformance
+                        Severity::Integrity
                     };
                     let cluster = match node.storage {
                         Storage::Chain(start) => Some(start),
@@ -6185,9 +6278,12 @@ mod tests {
         }
         assert_eq!(r.passed_deviations().findings(), passed);
 
+        // A chain past the length is clusters the file holds and does not read, which the
+        // table and the entry disagree about. The file reads whole, and the scan says so at
+        // the severity a verdict turns on.
         let (strict, report) = walked_and_scanned(&with_length(held - bpc));
         strict.expect("no name departs from the format");
-        assert_eq!(report.worst_severity(), Some(Severity::Conformance));
+        assert_eq!(report.worst_severity(), Some(Severity::Integrity));
     }
 
     #[test]
@@ -7018,6 +7114,11 @@ mod tests {
             ReadError::LabelForbiddenByte { index: 0, byte: 0 },
             ReadError::LabelWithStorage { index: 0 },
             ReadError::LongNameBeforeLabel { index: 0 },
+            ReadError::MediaEntryMissing { found: 0 },
+            ReadError::AllocationWithoutSize {
+                index: 0,
+                cluster: 2,
+            },
             ReadError::LabelCopyDiffers,
             ReadError::ReservedEntryBits {
                 index: 0,
@@ -8034,14 +8135,96 @@ mod tests {
                 bytes[off..off + 2].copy_from_slice(&0xFFFFu16.to_le_bytes());
             }
         });
-        assert!(
-            report
+        let lost: Vec<_> = report
+            .anomalies()
+            .iter()
+            .filter(|a| a.detail.contains("reached by no chain"))
+            .collect();
+        assert_eq!(lost.len(), 1, "{:#?}", report.anomalies());
+        // Freeing them changes nothing a read returns, so no verdict turns on it.
+        assert_eq!(lost[0].severity, Severity::Conformance);
+    }
+
+    #[test]
+    fn an_entry_recording_a_first_cluster_and_no_length_is_named_where_it_is_read() {
+        // A file truncated to nothing with its chain kept, and a directory whose attribute is
+        // lost, which reads as such a file: either way the clusters hold nothing a read
+        // reaches, and for the directory that is every entry under it.
+        let image = image(64, FatTypeRequest::Exactly(FatType::Fat16));
+        for (name, path) in [
+            (b"A-LONG~2TEX", &b"/a-long-file-name.text"[..]),
+            (b"EFI        ", &b"/EFI"[..]),
+        ] {
+            let entry = entry_of(&image, name);
+            let cluster = cluster_of(&image, path);
+            let mut bytes = image.as_bytes().to_vec();
+            bytes[entry + 11] &= !DirAttributes::DIRECTORY.bits();
+            bytes[entry + 28..entry + 32].copy_from_slice(&0u32.to_le_bytes());
+
+            let (strict, report) = walked_and_scanned(&bytes);
+            let err = strict.expect_err("a strict read refuses it");
+            assert!(
+                matches!(err, ReadError::AllocationWithoutSize { cluster: c, .. } if c == cluster),
+                "{err}"
+            );
+            // Named once, where the entry is parsed, and not again as a chain past a length.
+            let named: Vec<_> = report
                 .anomalies()
                 .iter()
-                .any(|a| a.detail.contains("reached by no chain")),
+                .filter(|a| a.location.cluster == Some(cluster) || a.detail == err.to_string())
+                .filter(|a| !a.detail.contains("reached by no chain"))
+                .collect();
+            assert_eq!(named.len(), 1, "{:#?}", report.anomalies());
+            assert_eq!(named[0].severity, Severity::Integrity);
+        }
+    }
+
+    #[test]
+    fn a_volume_whose_tables_do_not_begin_with_the_media_entry_is_named_at_open() {
+        // Entry 0 of a table has every bit above its low four set. With no copy like that, the
+        // parameter block places the tables where none is: a reserved-sector count that is
+        // wrong moves every region, and the root a FAT16 reads is then whatever lies there.
+        let image = image(64, FatTypeRequest::Exactly(FatType::Fat16));
+        let layout = *image.layout();
+        let with_entry0 = |copies: &[u32], value: u16| {
+            let mut bytes = image.as_bytes().to_vec();
+            for &copy in copies {
+                let off = at(&layout, layout.fat_start_sector(copy).expect("a table"));
+                bytes[off..off + 2].copy_from_slice(&value.to_le_bytes());
+            }
+            bytes
+        };
+
+        let none = with_entry0(&[0, 1], 0x00f8);
+        let err = Reader::open(Cursor::new(none.as_slice()))
+            .map(drop)
+            .expect_err("a strict open refuses it");
+        assert_eq!(err, ReadError::MediaEntryMissing { found: 0x00f8 });
+        let mut r = lenient(&none);
+        assert!(
+            r.passed_deviations()
+                .findings()
+                .iter()
+                .any(|f| f.detail == err.to_string()),
             "{:#?}",
-            report.anomalies()
+            r.passed_deviations().findings()
         );
+        let report = r.scan();
+        assert_eq!(report.worst_severity(), Some(Severity::Structural));
+
+        // One copy that begins as a table is enough: the other disagreeing with it is the
+        // mirror's finding. And a media descriptor other than the boot sector's, with the
+        // bits above it set, is a table: the pinned `fsck.fat` accepts it (observed).
+        for bytes in [with_entry0(&[1], 0x00f8), with_entry0(&[0, 1], 0xfff0)] {
+            let mut r = Reader::open(Cursor::new(bytes.as_slice())).expect("a strict open");
+            r.walk().expect("a strict walk");
+            assert!(
+                !r.scan()
+                    .anomalies()
+                    .iter()
+                    .any(|a| a.detail == err.to_string())
+            );
+        }
     }
 
     #[test]

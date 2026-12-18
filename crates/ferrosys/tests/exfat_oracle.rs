@@ -2605,15 +2605,19 @@ fn a_damaged_set_checksum_on_a_volume_this_crate_wrote_is_rejected() {
     );
 }
 
-/// Whether this crate's reader says `bytes` is damaged: a scan that finds anything, or a strict
-/// read of the whole tree, contents included, that is refused.
+/// Whether this crate says `bytes` is damaged, as the command line says it: a scan finding at
+/// integrity or above, which `inspect` exits on, or a strict read of the whole tree, contents
+/// included, that is refused, which `extract --strict` exits on.
 fn called_damaged(bytes: &[u8]) -> bool {
     use ferrosys::exfat::{ReadError, Reader};
-    use ferrosys::{OpenOptions, ReadPolicy};
+    use ferrosys::{OpenOptions, ReadPolicy, Severity};
 
     let lenient = OpenOptions::new().policy(ReadPolicy::Lenient);
-    let named =
-        Reader::open_with(Cursor::new(bytes), &lenient).is_ok_and(|mut r| !r.scan().is_clean());
+    let named = Reader::open_with(Cursor::new(bytes), &lenient).map_or(true, |mut r| {
+        r.scan()
+            .worst_severity()
+            .is_some_and(|worst| worst >= Severity::Integrity)
+    });
     let refused = || {
         Reader::open(Cursor::new(bytes))
             .and_then(|mut r| {

@@ -1956,16 +1956,20 @@ mod populated {
         file
     }
 
-    /// Whether this crate's reader says `bytes` is damaged: a scan that finds anything, or a
-    /// strict read of the whole tree, contents included, that is refused.
+    /// Whether this crate says `bytes` is damaged, as the command line says it: a scan finding
+    /// at integrity or above, which `inspect` exits on, or a strict read of the whole tree,
+    /// contents included, that is refused, which `extract --strict` exits on.
     fn called_damaged(bytes: &[u8]) -> bool {
-        use ferrosys::ReadPolicy;
         use ferrosys::fat::{OpenOptions, ReadError, Reader};
+        use ferrosys::{ReadPolicy, Severity};
         use std::io::Cursor;
 
         let lenient = OpenOptions::new().policy(ReadPolicy::Lenient);
-        let named =
-            Reader::open_with(Cursor::new(bytes), &lenient).is_ok_and(|mut r| !r.scan().is_clean());
+        let named = Reader::open_with(Cursor::new(bytes), &lenient).map_or(true, |mut r| {
+            r.scan()
+                .worst_severity()
+                .is_some_and(|worst| worst >= Severity::Integrity)
+        });
         let refused = || {
             Reader::open(Cursor::new(bytes))
                 .and_then(|mut r| {
@@ -1976,6 +1980,53 @@ mod populated {
                 .is_err()
         };
         named || refused()
+    }
+
+    /// Whether this crate's scan names anything at all in `bytes`.
+    fn named_at_all(bytes: &[u8]) -> bool {
+        use ferrosys::ReadPolicy;
+        use ferrosys::fat::{OpenOptions, Reader};
+        use std::io::Cursor;
+
+        let lenient = OpenOptions::new().policy(ReadPolicy::Lenient);
+        Reader::open_with(Cursor::new(bytes), &lenient).map_or(true, |mut r| !r.scan().is_clean())
+    }
+
+    /// The checker's complaints that are remarks of form rather than damage: a second record
+    /// nothing keeps in step, a field nothing reads, or a state a driver records. The checker
+    /// repairs each (observed), and this crate's scan names each below the severity a verdict
+    /// turns on, so the tree reads the same whether or not the repair is made.
+    const REMARKS: &[&str] = &[
+        // The boot sector's copy of the label, against the root's entry, which is the label.
+        "Volume label '",
+        "Label in boot sector is '",
+        // A long-name entry's reserved fields, and the reserved bits of a short entry's case
+        // byte, which the checker repairs by renaming the entry.
+        "Reserved field in VFAT long filename slot is not 0",
+        "Start cluster field in VFAT long filename slot is not 0",
+        "Is a dot with no 8.3 name flag set",
+        "Bad short file name (",
+        // A directory's length field, which records nothing for a directory.
+        "Directory has non-zero size.",
+        // A driver's record that it had the volume mounted.
+        "Dirty bit is set.",
+        // FAT32's second records: the backup boot sector, and the information sector's hints.
+        "There are differences between boot sector and its backup.",
+        "FSINFO sector has bad magic number(s):",
+        "Free cluster summary wrong",
+        // Clusters allocated and reached by nothing, which the tree reads the same without.
+        "Reclaimed ",
+    ];
+
+    /// Whether `said`, what the checker says of a volume one byte from a clean one beyond what
+    /// it says of the clean one, is a remark of form. One byte changed, so the first thing
+    /// said of the volume, past the path a complaint is filed under, is what the byte is, and
+    /// what follows is the checker's account of its own repair.
+    fn is_remark(said: &[&String]) -> bool {
+        said.iter()
+            .map(|line| line.trim())
+            .find(|line| !line.starts_with('/'))
+            .is_some_and(|first| REMARKS.iter().any(|remark| first.starts_with(remark)))
     }
 
     /// What `fsck.fat -n` says of the volume at `path` beyond what it says of every volume.
@@ -2053,19 +2104,21 @@ mod populated {
 
     #[test]
     fn what_the_checker_rejects_this_reader_calls_damaged() {
-        // A clean scan is this crate's word that a volume is sound, so it is held here to a
+        // A clean verdict is this crate's word that a volume is sound, so it is held here to a
         // second opinion: each byte that decides what a reader makes of a small volume is given
-        // three other values in turn, and wherever that makes the checker complain of something,
-        // a scan finds something or a strict read is refused. What either of them says the
-        // damage is is their own.
+        // three other values in turn, and wherever that makes the checker complain, the
+        // command line calls the volume damaged: a scan finds something at integrity or above,
+        // or a strict read is refused. What either of them says the damage is is their own.
         //
-        // One complaint is left out. A volume may record no backup boot sector, which both this
-        // crate's writer and the checker's own formatter do where the reserved region has no
-        // room for one, and the checker asks for it all the same (observed).
+        // A complaint the checker makes of a remark of form is held to less: the scan names
+        // something. One complaint is left out. A volume may record no backup boot sector,
+        // which both this crate's writer and the checker's own formatter do where the reserved
+        // region has no room for one, and the checker asks for it all the same (observed).
         if !available("fsck.fat") {
             return;
         }
         use std::os::unix::fs::FileExt as _;
+        let mut missed = Vec::new();
         for (kind, request, size) in [
             ("fat12", FatTypeRequest::Exactly(FatType::Fat12), 4),
             ("fat16", FatTypeRequest::Exactly(FatType::Fat16), 1),
@@ -2087,7 +2140,7 @@ mod populated {
             let usual = complaints(image.path());
 
             let mut rejected = 0;
-            let mut missed = Vec::new();
+            let mut remarked = 0;
             for (part, at) in deciding_bytes(&bytes) {
                 let was = bytes[at];
                 let mut values = vec![was ^ 0xff, was.wrapping_add(1), 0];
@@ -2103,26 +2156,37 @@ mod populated {
                     {
                         continue;
                     }
-                    rejected += 1;
-                    if !called_damaged(&bytes) {
+                    // What the checker says of the clean volume and no more is no complaint.
+                    let new: Vec<&String> = said.iter().filter(|s| !usual.contains(s)).collect();
+                    if new.is_empty() {
+                        continue;
+                    }
+                    let held = if is_remark(&new) {
+                        remarked += 1;
+                        named_at_all(&bytes)
+                    } else {
+                        rejected += 1;
+                        called_damaged(&bytes)
+                    };
+                    if !held {
                         missed.push(format!(
-                            "{part} {at:#x} {was:#04x} -> {value:#04x}: {said:?}"
+                            "{kind} {part} {at:#x} {was:#04x} -> {value:#04x}: {said:?}"
                         ));
                     }
                 }
                 bytes[at] = was;
             }
             assert!(
-                missed.is_empty(),
-                "{kind}: {} of {rejected} rejected volumes are called clean:\n{}",
-                missed.len(),
-                missed.join("\n")
-            );
-            assert!(
-                rejected > 500,
-                "{kind}: the checker rejected only {rejected}"
+                rejected > 500 && remarked > 150,
+                "{kind}: the checker rejected only {rejected} and remarked on {remarked}"
             );
         }
+        assert!(
+            missed.is_empty(),
+            "{} volumes the checker complains of are called sound:\n{}",
+            missed.len(),
+            missed.join("\n")
+        );
     }
 
     /// The three volumes, one per type, and what to call each in a failure.
