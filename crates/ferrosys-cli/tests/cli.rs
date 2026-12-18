@@ -8321,6 +8321,41 @@ fn a_lenient_read_that_cannot_reach_a_path_gives_the_strict_refusal() {
 }
 
 #[test]
+fn an_ext_image_cut_short_is_one_verdict_under_every_verb() {
+    // A filesystem whose source ends a byte before its last block is not all there. `inspect`
+    // calls it bad, a strict extraction refuses it as bad, and a lenient one reads what the
+    // source holds and says it went past it.
+    let dir = scratch();
+    let image = at(&dir, "fs.img");
+    let archive = write_archive(&dir);
+    assert_eq!(code(&format(&image, "16M", Some(&archive))), OK);
+    let whole = std::fs::metadata(&image).expect("the image").len();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&image)
+        .and_then(|file| file.set_len(whole - 1))
+        .expect("cut the image");
+    let path = image.to_str().expect("a text path");
+    assert_eq!(code(&run(&["inspect", path])), IMAGE_BAD);
+    for mode in [
+        &["--list"][..],
+        &["--to-tar", "-"],
+        &["--stat", "/etc/hostname"],
+        &["--cat", "/etc/hostname"],
+    ] {
+        let mut strict = vec!["extract", path, "--strict"];
+        strict.extend_from_slice(mode);
+        assert_eq!(code(&run(&strict)), IMAGE_BAD, "{strict:?}");
+        let mut lenient = vec!["extract", path];
+        lenient.extend_from_slice(mode);
+        let out = run(&lenient);
+        assert_eq!(code(&out), DEVIATED, "{lenient:?}");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(said.contains("its source holds"), "{lenient:?}: {said}");
+    }
+}
+
+#[test]
 fn an_image_cut_short_is_the_images_fault_under_every_verb_and_policy() {
     // One tree in each family, its image cut at lengths from inside the first structures to a
     // byte short of whole. An image still recognized is a filesystem that is not all there:

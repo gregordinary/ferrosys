@@ -390,6 +390,14 @@ fn plan_rewrite<F: Read + Write + Seek>(
         Err(ReadError::JournalHoldsTransactions { .. }) => {
             return Err(IdentityError::JournalHoldsTransactions);
         }
+        // A filesystem longer than the image has copies this cannot reach, which is what is
+        // said of it below where the open does not say it first.
+        Err(ReadError::SourceTooShort { blocks, held }) => {
+            return Err(IdentityError::FilesystemPastEnd {
+                filesystem: blocks,
+                blocks: held,
+            });
+        }
         Err(e) => return Err(e.into()),
     };
     let feature = reader.feature();

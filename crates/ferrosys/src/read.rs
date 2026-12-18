@@ -1458,10 +1458,10 @@ pub enum ReadError {
     /// The filesystem records more blocks than its source holds from where it begins: an
     /// image cut short, or a filesystem longer than the region it was opened in.
     ///
-    /// A scan reports it, at [`Severity::Structural`]: the blocks past the source's end are
-    /// blocks the filesystem counts on and does not have. Opening does not refuse it, under
-    /// either policy, since every block the source does hold reads as it is; a read that
-    /// reaches past the end is [`OutOfRange`](Self::OutOfRange) there.
+    /// It is [`Severity::Structural`]: the blocks past the source's end are blocks the
+    /// filesystem counts on and does not have. A scan reports it, a strict open refuses it, and
+    /// a lenient open keeps it as a deviation and reads every block the source does hold as it
+    /// is; a read that reaches past the end is [`OutOfRange`](Self::OutOfRange) there.
     #[error("the filesystem records {blocks} blocks and its source holds {held}")]
     #[non_exhaustive]
     SourceTooShort {
@@ -3014,7 +3014,10 @@ impl<R: Read + Seek> Reader<R> {
     /// feature this reader does not follow and the policy is [`ReadPolicy::Strict`]. A
     /// lenient open accepts such an image so a [`scan`](Self::scan) can report it.
     /// [`ReadError::UnsupportedLayout`] under either policy for a layout this reader does not
-    /// place, `bigalloc` at a 1024-byte block.
+    /// place, `bigalloc` at a 1024-byte block. Under a strict policy, also
+    /// [`ReadError::ChecksumMismatch`] where the image carries checksums and the superblock's
+    /// does not hold, and [`ReadError::SourceTooShort`] where the source ends before the
+    /// filesystem's last block; a lenient open keeps each as a deviation and reads on.
     ///
     /// Where the filesystem needs recovery and the policy is strict, also
     /// [`ReadError::JournalUnsupported`], [`ReadError::JournalMalformed`], or
@@ -3088,6 +3091,11 @@ impl<R: Read + Seek> Reader<R> {
         // The superblock is the first object the read loads, and it is held to its checksum
         // as every later one is.
         if let Some(fault) = reader.superblock_checksum_fault() {
+            reader.pass(fault)?;
+        }
+        // A filesystem whose source ends before its last block is not all there, which every
+        // read of it is held to as a scan is.
+        if let Some(fault) = reader.source_short_fault() {
             reader.pass(fault)?;
         }
         if needs_recovery {
@@ -4775,18 +4783,9 @@ impl<R: Read + Seek> Reader<R> {
         let source_len = self.source_len();
         let block_size = self.block_size as u64;
         let max_blocks = source_len / block_size;
-        // And say so where the filesystem is longer than that. `e2fsck` 1.47.0 calls a block
-        // count past the device's end an inconsistency it cannot repair (observed: `-p` exits
-        // 4), and nothing else here reports it where the blocks past the end hold nothing a
-        // read reaches.
-        if self.sb.blocks_count > max_blocks {
-            anomalies.push(
-                ReadError::SourceTooShort {
-                    blocks: self.sb.blocks_count,
-                    held: max_blocks,
-                }
-                .anomaly(),
-            );
+        // And say so where the filesystem is longer than that.
+        if let Some(fault) = self.source_short_fault() {
+            anomalies.push(fault.anomaly());
         }
 
         // An `incompat` feature the reader does not follow taints the whole image: it may
@@ -5192,6 +5191,18 @@ impl<R: Read + Seek> Reader<R> {
         }
 
         anomalies.into_report(self.block_size as u32)
+    }
+
+    /// Where the source ends before the filesystem's last block. `e2fsck` 1.47.0 calls a block
+    /// count past the device's end an inconsistency it cannot repair (observed: `-p` exits 4),
+    /// whatever the blocks past the end hold, so a read that does not reach them is held to it
+    /// too.
+    fn source_short_fault(&self) -> Option<ReadError> {
+        let held = self.source_len() / self.block_size as u64;
+        (self.sb.blocks_count > held).then_some(ReadError::SourceTooShort {
+            blocks: self.sb.blocks_count,
+            held,
+        })
     }
 
     /// The superblock's fields no read here follows and a driver does, held to the bounds the
@@ -17708,7 +17719,22 @@ mod tests {
         let bs = r.block_size;
         // Cut after the fifth block of the file.
         let cut = usize::try_from(map[5]).unwrap() * bs;
-        let mut short = Reader::open(std::io::Cursor::new(bytes[..cut].to_vec())).unwrap();
+        // A strict open refuses a filesystem its source does not hold all of; a lenient one
+        // reads what it does hold.
+        assert!(matches!(
+            Reader::open(std::io::Cursor::new(&bytes[..cut])),
+            Err(ReadError::SourceTooShort { .. })
+        ));
+        let mut short = Reader::open_with(
+            std::io::Cursor::new(bytes[..cut].to_vec()),
+            &OpenOptions::new().policy(ReadPolicy::Lenient),
+        )
+        .unwrap();
+        let kept = short.passed_deviations().findings();
+        assert!(
+            kept.iter().any(|f| f.detail.contains("its source holds")),
+            "{kept:?}"
+        );
         let mut sink = Vec::new();
         let err = short.read_data_to(&long, &mut sink).unwrap_err();
         assert!(
