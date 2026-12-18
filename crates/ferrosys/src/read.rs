@@ -2802,8 +2802,8 @@ pub struct WalkEntry {
 /// inside a whole-disk image — fixed at open time. Reads seek relative to that offset
 /// and return owned buffers, so nothing is borrowed from the source between calls.
 ///
-/// A reader holds up to 256 KiB of the group descriptor and inode table blocks it has
-/// read, so a walk asks the source for each such block once rather than twice per inode.
+/// A reader holds up to 256 KiB of the group descriptor, inode table and inode bitmap blocks it
+/// has read, so a walk asks the source for each such block once rather than twice per inode.
 /// It reads a file's blocks that sit next to each other on disk in one request, up to
 /// 256 KiB, and so holds at most that much of a file at a time. Neither changes what a read
 /// returns or how one fails: the source is read-only to a reader and is taken not to change
@@ -3490,8 +3490,8 @@ impl<R: Read + Seek> Reader<R> {
             && offset_of(0, end, self.block_size as u64).is_some_and(|end| end <= self.source_len)
     }
 
-    /// `len` bytes at `offset` out of the group descriptor table or an inode table, through
-    /// the [`TableCache`].
+    /// `len` bytes at `offset` out of the group descriptor table, an inode table or an inode
+    /// bitmap, through the [`TableCache`].
     ///
     /// The caller has bounded the bytes by the filesystem, and they lie inside one block: a
     /// descriptor and an inode are each a power of two no larger than a block, at an offset
@@ -6271,11 +6271,41 @@ impl<R: Read + Seek> Reader<R> {
     pub fn inode(&mut self, number: u32) -> Result<Inode, ReadError> {
         let raw = self.inode_raw(number)?;
         if !self.whole_pass
+            && self.feature.has_metadata_csum()
+            && self.held_in_use(number)
             && let Some(fault) = self.inode_checksum_fault(number, &raw)
         {
             self.pass(fault)?;
         }
         self.parse_inode(number, &raw)
+    }
+
+    /// Whether inode `number` is one the filesystem holds to its checksum: one its group's
+    /// bitmap marks in use. Observed: the pinned `e2fsck` passes an inode its bitmap marks free
+    /// whatever its checksum, its mode, its size and its link count hold, and `mke2fs` leaves a
+    /// slot no file was given all zeros, checksum included. A group whose inodes are marked
+    /// uninitialized holds none in use, and a bitmap that does not read leaves the inode held.
+    fn held_in_use(&mut self, number: u32) -> bool {
+        let per_group = self.sb.inodes_per_group.max(1);
+        let index = (number - 1) % per_group;
+        let Ok(desc) = self.group_descriptor((number - 1) / per_group) else {
+            return true;
+        };
+        if self.uninit_flags_apply() && desc.flags & BG_INODE_UNINIT != 0 {
+            return false;
+        }
+        if self.check_block(desc.inode_bitmap).is_err() {
+            return true;
+        }
+        let at = offset_of(
+            u64::from(index / 8),
+            desc.inode_bitmap,
+            self.block_size as u64,
+        );
+        match at.map(|at| self.table_bytes(at, 1)) {
+            Some(Ok(byte)) => byte[0] & (1 << (index % 8)) != 0,
+            _ => true,
+        }
     }
 
     /// Inode `number` out of its bytes on disk, `raw`, as every read of one takes it.
@@ -11800,6 +11830,38 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn an_inode_its_bitmap_marks_free_is_held_to_no_checksum() {
+        // An inode in use is held to its checksum as it is read; one its group's bitmap marks
+        // free is not, whatever its bytes hold, as the pinned `e2fsck` passes it.
+        let time = Timestamp::from_secs(1_700_000_000);
+        let src =
+            TreeBuilder::new().file(b"/f".to_vec(), b"x".to_vec(), Metadata::new(0o644, time));
+        let image = format(src, 16 * MIB, opts()).unwrap().into_bytes();
+        let used = leniently(&image).lookup(b"/f").unwrap().0;
+        let free = used + 10;
+        for (number, held) in [(used, true), (free, false)] {
+            let mut bytes = image.clone();
+            let at = inode_offset(&bytes, number);
+            bytes[at..at + 2].copy_from_slice(&0o100_644u16.to_le_bytes());
+            bytes[at + 0x10] ^= 0x01;
+            let read = Reader::open(std::io::Cursor::new(&bytes))
+                .unwrap()
+                .inode(number);
+            assert_eq!(
+                matches!(
+                    read,
+                    Err(ReadError::ChecksumMismatch {
+                        object: "inode",
+                        ..
+                    })
+                ),
+                held,
+                "inode {number}: {read:?}"
+            );
+        }
     }
 
     #[test]
