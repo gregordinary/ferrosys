@@ -6868,14 +6868,29 @@ impl<R: Read + Seek> Reader<R> {
     /// A map that does not read is a file whose content does not, which a lenient walk has no
     /// reason to stop at: the name, its metadata and every file after it are still there. The
     /// read of the content meets the fault again.
+    ///
+    /// What is kept is the inode's, as a scan names it: a size that disagrees with the map is
+    /// the inode's, and a map that does not read is its extent tree's or, for a classic map,
+    /// its own. Kept the same way wherever the size is held, it is kept once.
     fn hold_file_size(&mut self, inode: &Inode) -> Result<(), ReadError> {
-        let fault = match self.file_size_fault(inode) {
+        let (fault, anomaly) = match self.file_size_fault(inode) {
             Ok(None) => return Ok(()),
-            Ok(Some(fault)) => fault,
-            Err(fault) => fault,
+            Ok(Some(fault)) => {
+                let anomaly = anomaly_at_inode(&fault, inode.number);
+                (fault, anomaly)
+            }
+            Err(fault) => {
+                let owner = if inode.flags.contains(InodeFlags::EXTENTS) {
+                    Category::ExtentTree
+                } else {
+                    Category::Inode
+                };
+                let anomaly = anomaly_in_mapping(&fault, inode.number, owner);
+                (fault, anomaly)
+            }
         };
         match TreeError::from(fault.clone()) {
-            TreeError::Malformed { .. } => self.pass(fault),
+            TreeError::Malformed { .. } => self.pass_as(anomaly, fault),
             // The source failed, or the map is kept in a way this reader does not follow.
             _ => Err(fault),
         }
@@ -14254,6 +14269,39 @@ mod tests {
                 "{what}: {passed:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_map_that_does_not_read_is_kept_once_as_its_inodes() {
+        // A file whose one extent starts at a block the filesystem does not have. Its size is
+        // held to its map by the walk and again by each read of its end, and the map's fault is
+        // kept as the file's extent tree's, under its inode, whichever of them meets it.
+        let time = Timestamp::from_secs(1_700_000_000);
+        let src =
+            TreeBuilder::new().file(b"/f".to_vec(), vec![b'x'; 1500], Metadata::new(0o644, time));
+        let mut bytes = format(src, 16 * MIB, opts_no_csum()).unwrap().into_bytes();
+        let number = leniently(&bytes).lookup(b"/f").unwrap().0;
+        let at = inode_offset(&bytes, number) + Inode::BLOCK_OFFSET + 12 + 8;
+        crate::ondisk::put_u32(&mut bytes[at..], 0, 0x7fff_ffff);
+        let mut r = leniently(&bytes);
+        let entries = r.walk().expect("a lenient walk");
+        let file = entries
+            .iter()
+            .find(|e| e.path == b"/f")
+            .unwrap()
+            .inode
+            .clone();
+        assert!(r.read_data_to(&file, std::io::sink()).is_err());
+        let kept = r.passed_deviations().findings();
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(kept[0].category, "extent tree");
+        assert!(
+            kept[0]
+                .coordinates
+                .iter()
+                .any(|(word, at)| word == "inode" && *at == u64::from(number)),
+            "{kept:?}"
+        );
     }
 
     #[test]
