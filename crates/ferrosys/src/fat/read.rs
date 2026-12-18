@@ -481,10 +481,11 @@ pub enum ReadError {
     /// The volume counts more sectors than its source holds from where it begins: an image
     /// cut short, or a volume longer than the region it was opened in.
     ///
-    /// A scan reports it, at [`Severity::Structural`]: the sectors past the source's end are
-    /// sectors the volume counts on and does not have. Opening does not refuse it, under
-    /// either policy, since every sector the source does hold reads as it is; a read that
-    /// reaches past the end meets [`SourceEnds`](Self::SourceEnds) there.
+    /// It is [`Severity::Structural`]: the sectors past the source's end are sectors the volume
+    /// counts on and does not have. A strict open refuses it. A lenient open goes on past it,
+    /// as one of the [`passed_deviations`](crate::FsTree::passed_deviations), and reads every
+    /// sector the source does hold as it is; a read that reaches past the end meets
+    /// [`SourceEnds`](Self::SourceEnds) there. A scan reports it.
     #[error("the volume counts {sectors} sectors and its source holds {held}")]
     #[non_exhaustive]
     SourceTooShort {
@@ -1999,8 +2000,9 @@ impl<R: Read + Seek> Reader<R> {
     /// [`ReadError::BadBootSector`] when the parameter block does not describe a FAT volume,
     /// [`ReadError::Io`] when the source cannot be read, and — under
     /// [`ReadPolicy::Strict`] — whichever deviation the parameter block carries at a severity
-    /// the policy is fatal at, and [`ReadError::MediaEntryMissing`] where no copy of the table
-    /// begins as one. A volume a driver left dirty is reported, not refused.
+    /// the policy is fatal at, [`ReadError::MediaEntryMissing`] where no copy of the table
+    /// begins as one, and [`ReadError::SourceTooShort`] where the source ends before the
+    /// volume does. A volume a driver left dirty is reported, not refused.
     pub fn open(src: R) -> Result<Self, ReadError> {
         Self::open_with(src, &OpenOptions::new())
     }
@@ -2027,19 +2029,8 @@ impl<R: Read + Seek> Reader<R> {
 
         let mut open_anomalies = Vec::new();
         let mut passed = PassedDeviations::new();
-        // A source ending before the sectors the block counts. Every sector it does hold
-        // reads as it is, so the volume opens and the scan says how far short it is.
         let held =
             u32::try_from(available / u64::from(layout.bytes_per_sector)).unwrap_or(u32::MAX);
-        if held < layout.total_sectors {
-            open_anomalies.push(
-                ReadError::SourceTooShort {
-                    sectors: layout.total_sectors,
-                    held,
-                }
-                .anomaly(),
-            );
-        }
         // The one deviation the geometry itself carries. A count in the disputed band is
         // read the way the specification and Linux read it, and said to be one no formatter
         // should have written — which under a strict policy is where the open stops.
@@ -2087,7 +2078,27 @@ impl<R: Read + Seek> Reader<R> {
         };
         reader.read_volume_state();
         reader.hold_media_entry()?;
+        // A source ending before the sectors the block counts, which is where the volume's
+        // layout ends and so the last thing an open holds it to.
+        let sectors = reader.layout.total_sectors;
+        if held < sectors {
+            reader.hold_at_open(ReadError::SourceTooShort { sectors, held })?;
+        }
         Ok(reader)
+    }
+
+    /// Hold `err`, a deviation an open met, to the policy: an error where the policy refuses
+    /// it, and otherwise one the open goes past, which the scan reports and
+    /// [`passed_deviations`](crate::FsTree::passed_deviations) holds.
+    fn hold_at_open(&mut self, err: ReadError) -> Result<(), ReadError> {
+        let anomaly = err.anomaly();
+        if self.policy.is_fatal(anomaly.severity) {
+            return Err(err);
+        }
+        self.passed
+            .note(anomaly.to_finding(self.layout.bytes_per_sector));
+        self.open_anomalies.push(anomaly);
+        Ok(())
     }
 
     /// Hold the copies of the table to beginning as a table begins, which is what says the
@@ -2112,18 +2123,10 @@ impl<R: Read + Seek> Reader<R> {
                 Err(_) => {}
             }
         }
-        let Some(found) = first else {
-            return Ok(());
-        };
-        let err = ReadError::MediaEntryMissing { found };
-        let anomaly = err.anomaly();
-        if self.policy.is_fatal(anomaly.severity) {
-            return Err(err);
+        match first {
+            Some(found) => self.hold_at_open(ReadError::MediaEntryMissing { found }),
+            None => Ok(()),
         }
-        self.passed
-            .note(anomaly.to_finding(self.layout.bytes_per_sector));
-        self.open_anomalies.push(anomaly);
-        Ok(())
     }
 
     /// A deviation the read in progress met: an error where the policy refuses it, and
@@ -5727,7 +5730,7 @@ mod tests {
     }
 
     #[test]
-    fn a_volume_longer_than_its_region_opens_and_a_scan_says_how_far_short_the_region_is() {
+    fn a_volume_longer_than_its_region_is_refused_strictly_and_read_leniently() {
         // The same volume, with a neighbour's bytes after it on the disk.
         const BASE: u64 = 1 << 20;
         let image = image(64, FatTypeRequest::Exactly(FatType::Fat16));
@@ -5736,32 +5739,40 @@ mod tests {
         disk.extend_from_slice(image.as_bytes());
         disk.extend(vec![0xee; 1 << 20]);
         // A partition a byte short of the volume: the parameter block counts one sector more
-        // than the source holds whole. Every sector it does hold reads as it is, so the
-        // volume opens under either policy, the tree is the tree, and the scan says how far
-        // short the source is. Without the partition's end, the neighbour's bytes would make
-        // up the difference and nothing would be said.
+        // than the source holds whole. A strict open refuses it. A lenient one reads every
+        // sector the source does hold as it is, says it went past the source's end, and the
+        // tree is the tree; the scan says how far short the source is. Without the partition's
+        // end, the neighbour's bytes would make up the difference and nothing would be said.
         let sectors = image.layout().total_sectors;
-        for policy in [ReadPolicy::Strict, ReadPolicy::Lenient] {
-            let mut r = Reader::open_with(
-                Cursor::new(&disk),
-                &OpenOptions::new().base(BASE).len(len - 1).policy(policy),
-            )
-            .expect("a volume cut short opens");
-            assert_eq!(r.walk().expect("walk").len(), 7);
-            let report = r.scan();
-            let short = ReadError::SourceTooShort {
-                sectors,
-                held: sectors - 1,
-            };
-            assert!(
-                report
-                    .anomalies()
-                    .iter()
-                    .any(|a| a.detail == short.to_string() && a.severity == Severity::Structural),
-                "{policy:?}: {}",
-                report.to_report().to_table()
-            );
-        }
+        let short = ReadError::SourceTooShort {
+            sectors,
+            held: sectors - 1,
+        };
+        let cut = OpenOptions::new().base(BASE).len(len - 1);
+        let err = Reader::open_with(Cursor::new(&disk), &cut)
+            .map(drop)
+            .expect_err("a strict open refuses it");
+        assert_eq!(err, short);
+        let mut r = Reader::open_with(Cursor::new(&disk), &cut.policy(ReadPolicy::Lenient))
+            .expect("a lenient open reads on");
+        assert!(
+            r.passed_deviations()
+                .findings()
+                .iter()
+                .any(|f| f.detail == short.to_string()),
+            "{:#?}",
+            r.passed_deviations().findings()
+        );
+        assert_eq!(r.walk().expect("walk").len(), 7);
+        let report = r.scan();
+        assert!(
+            report
+                .anomalies()
+                .iter()
+                .any(|a| a.detail == short.to_string() && a.severity == Severity::Structural),
+            "{}",
+            report.to_report().to_table()
+        );
         // The partition that holds it whole, and the disk with no partition named.
         for options in [
             OpenOptions::new().base(BASE).len(len),
@@ -6288,10 +6299,9 @@ mod tests {
 
     #[test]
     fn a_source_ending_anywhere_is_read_to_its_end_and_never_fails_as_the_source() {
-        // A volume cut at every sector it has anything in, and at a byte inside one. What is
-        // left opens; a strict read stops at the cut or reads what lies before it; a lenient
-        // one hands back every file at its length; and one that hands back anything but the
-        // volume's own tree says where it read past.
+        // A volume cut at every sector it has anything in, and at a byte inside one. A strict
+        // open refuses what is left, naming where the source ends; a lenient one opens it,
+        // hands back every file at its length, and says it read past the source's end.
         for (fat_type, image) in [
             (
                 FatType::Fat12,
@@ -6320,26 +6330,32 @@ mod tests {
             let layout = *image.layout();
             let used = whole.iter().rposition(|&b| b != 0).expect("bytes") + 1;
             let step = layout.bytes_per_sector as usize;
-            let (mut refused, mut differed) = (0, 0);
+            let mut differed = 0;
             for cut in (step..used + step)
                 .step_by(step)
                 .flat_map(|at| [at, at + 7])
             {
                 let bytes = &whole[..cut];
-                let mut r = Reader::open(Cursor::new(bytes)).expect("a strict open");
-                match contents(&mut r) {
-                    Ok(read) => assert_eq!(read, tree, "{fat_type:?} at {cut}"),
-                    Err(ReadError::SourceEnds { sector, .. }) => {
-                        refused += 1;
-                        assert!(sector as usize >= cut / step, "{fat_type:?} at {cut}");
-                    }
-                    Err(e) => panic!("{fat_type:?} at {cut}: {e:?}"),
-                }
+                let short = ReadError::SourceTooShort {
+                    sectors: layout.total_sectors,
+                    held: (cut / step) as u32,
+                };
+                assert_eq!(
+                    Reader::open(Cursor::new(bytes)).map(drop),
+                    Err(short.clone()),
+                    "{fat_type:?} at {cut}"
+                );
                 let mut r = lenient(bytes);
                 let read = contents(&mut r).expect("a lenient read");
+                assert!(
+                    r.passed_deviations()
+                        .findings()
+                        .iter()
+                        .any(|f| f.detail == short.to_string()),
+                    "{fat_type:?} at {cut}"
+                );
                 if read != tree {
                     differed += 1;
-                    assert!(!r.passed_deviations().is_empty(), "{fat_type:?} at {cut}");
                 }
                 let report = lenient(bytes).scan();
                 assert_eq!(report.worst_severity(), Some(Severity::Structural));
@@ -6352,7 +6368,7 @@ mod tests {
                     );
                 }
             }
-            assert!(refused > 10 && differed > 10, "{refused} {differed}");
+            assert!(differed > 10, "{differed}");
         }
     }
 
