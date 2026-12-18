@@ -234,9 +234,10 @@ pub struct Reader<R> {
     rootless: BTreeSet<u64>,
     /// The sectors a lenient read handed out unvouched for, by logical address.
     unverified: BTreeMap<u64, UnverifiedData>,
-    /// The files whose data a lenient read has said something of among the deviations it
-    /// passed, each with what it said, so a file is named once for each thing that is wrong.
-    data_said: BTreeSet<(u64, u64, DataFault)>,
+    /// What a lenient read has said of each file's data among the deviations it passed, for
+    /// each thing that is wrong with it: the words of the first sector it was met at, which
+    /// every later sector of the file it is met at is kept in again.
+    data_said: BTreeMap<(u64, u64, DataFault), Anomaly>,
 }
 
 /// What a lenient read goes on past in a file's data, each of which it says once of a file.
@@ -365,7 +366,7 @@ impl<R: Read + Seek> Reader<R> {
             adrift: BTreeSet::new(),
             rootless: BTreeSet::new(),
             unverified: BTreeMap::new(),
-            data_said: BTreeSet::new(),
+            data_said: BTreeMap::new(),
         };
         reader.settle_subvolumes(&links)?;
         Ok(reader)
@@ -2111,16 +2112,16 @@ impl<R: Read + Seek> Reader<R> {
         });
     }
 
-    /// Keep what `anomaly` says among the deviations this reader passed, once for each file and
-    /// each `what`: the first sector names the file, and the rest are
-    /// [`unverified_data`](Self::unverified_data)'s to name.
+    /// Keep what `anomaly` says among the deviations this reader passed, every time a read of
+    /// `node` goes on past `what`, in the words of the first sector of the file it was met at:
+    /// the account holds one deviation of the kind for the file and counts each meeting, and
+    /// the sectors are [`unverified_data`](Self::unverified_data)'s to name.
     fn say_of_data(&mut self, node: &Node, what: DataFault, anomaly: impl FnOnce() -> Anomaly) {
-        // Past the bound the account keeps nothing more, so neither does this.
-        if !self.volume.passed_deviations().has_more()
-            && self.data_said.insert((node.tree, node.inode, what))
-        {
-            self.volume.note(&anomaly());
-        }
+        let said = self
+            .data_said
+            .entry((node.tree, node.inode, what))
+            .or_insert_with(anomaly);
+        self.volume.note(said);
     }
 
     /// The checksum record covering `logical`: the address it covers from, the address it
@@ -4069,6 +4070,46 @@ mod tests {
     impl Seek for Without {
         fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
             self.bytes.seek(pos)
+        }
+    }
+
+    #[test]
+    fn a_read_past_damaged_data_is_counted_each_time_however_full_the_account_is() {
+        // What says that a read went past something is the count of meetings, and a reader
+        // above this one names an entry by it moving. So it moves for every read that goes on
+        // past damage: one whose account holds all it keeps, and a second read of one file.
+        let covering = vec![DATA_BYTE; 2 * 4096];
+        let mut decayed = covering.clone();
+        decayed[4096 + 7] ^= 1;
+        let items = a_file(
+            b"data",
+            MODE_REG | 0o644,
+            covering.len() as u64,
+            addressed_extent(
+                ExtentKind::Regular,
+                DATA_AT,
+                covering.len() as u64,
+                0,
+                covering.len() as u64,
+            ),
+        );
+        let forge = a_checksummed_filesystem_holding(items, &decayed, &covering);
+        let mut reader = open_leniently(&forge);
+        for at in 0..=PassedDeviations::MAX {
+            reader.volume.note(&Anomaly {
+                category: Category::Item,
+                severity: Severity::Integrity,
+                tree: None,
+                logical: None,
+                detail: format!("deviation {at}"),
+            });
+        }
+        assert!(reader.passed_deviations().has_more());
+        let node = reader.lookup(b"/data").expect("the file");
+        for read in 0..2 {
+            let before = reader.passed_deviations().met();
+            assert_eq!(reader.read_data(&node).expect("a lenient read"), decayed);
+            assert!(reader.passed_deviations().met() > before, "read {read}");
         }
     }
 
