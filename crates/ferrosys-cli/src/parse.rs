@@ -264,9 +264,10 @@ pub enum ValueError {
     },
 }
 
-/// The value's text, rendered lossily — what an error message names it by.
+/// What an error message names the value by: its bytes, escaped as every name this tool prints
+/// is.
 fn shown(v: &OsStr) -> String {
-    v.to_string_lossy().into_owned()
+    crate::args::os::shown(v)
 }
 
 /// The variant of a closed choice that `v` names.
@@ -559,11 +560,12 @@ impl Features for BtrfsFeatures {
 /// [`ValueError::UnknownFeature`] if an element names no feature of this family;
 /// [`ValueError::EmptyFeature`] if an element is empty.
 pub fn features<F: Features>(base: F, v: &OsStr) -> Result<F, ValueError> {
+    // What the list names, escaped as every value a message repeats is.
     let unknown = |name: String| ValueError::UnknownFeature {
-        name,
+        name: crate::render::printable(name.as_bytes()),
         family: F::FAMILY,
     };
-    let s = text(v).ok_or_else(|| unknown(shown(v)))?;
+    let s = text(v).ok_or_else(|| unknown(v.to_string_lossy().into_owned()))?;
     let mut set = base;
     for element in s.split(',') {
         if element.is_empty() {
@@ -835,7 +837,7 @@ pub fn accepted_loss(v: &OsStr) -> Result<AcceptedLoss, ValueError> {
             .map(|(_, property)| *property)
         else {
             return Err(ValueError::NotOneOf {
-                value: element.to_string(),
+                value: crate::render::printable(element.as_bytes()),
                 expected: accepted_loss_names(),
             });
         };

@@ -71,6 +71,12 @@ pub mod os {
     pub fn string(b: &[u8]) -> Option<OsString> {
         std::str::from_utf8(b).ok().map(OsString::from)
     }
+
+    /// What a message names `s` by: its bytes, escaped as every name this tool prints is, so
+    /// a value typed on the command line never moves a terminal's cursor either.
+    pub fn shown(s: &OsStr) -> String {
+        crate::render::printable(bytes(s))
+    }
 }
 
 /// The tool's name in its own messages.
@@ -841,12 +847,12 @@ impl Args {
             };
             let name = flag_name(name).ok_or_else(|| UsageError::UnknownFlag {
                 command: "",
-                flag: token.to_string_lossy().into_owned(),
+                flag: os::shown(&token),
             })?;
             let value = match value {
-                Some(v) => Some(os::string(v).ok_or_else(|| {
-                    UsageError::NotAFilename(token.to_string_lossy().into_owned())
-                })?),
+                Some(v) => {
+                    Some(os::string(v).ok_or_else(|| UsageError::NotAFilename(os::shown(&token)))?)
+                }
                 None => None,
             };
             return Ok(Some(Arg::Long(name, value)));
@@ -857,13 +863,14 @@ impl Args {
             if !letter.is_ascii_alphabetic() {
                 return Err(UsageError::UnknownFlag {
                     command: "",
-                    flag: token.to_string_lossy().into_owned(),
+                    flag: os::shown(&token),
                 });
             }
             let value = if bytes.len() > 2 {
-                Some(os::string(&bytes[2..]).ok_or_else(|| {
-                    UsageError::NotAFilename(token.to_string_lossy().into_owned())
-                })?)
+                Some(
+                    os::string(&bytes[2..])
+                        .ok_or_else(|| UsageError::NotAFilename(os::shown(&token)))?,
+                )
             } else {
                 None
             };
@@ -895,11 +902,11 @@ impl Args {
     }
 }
 
-/// A long option's name: ASCII, as every option this tool defines is. A name that is not
-/// is not one of ours, and is reported as the unknown option it is.
+/// A long option's name: printable ASCII, as every option this tool defines is. A name that is
+/// not is not one of ours, and is reported as the unknown option it is.
 fn flag_name(bytes: &[u8]) -> Option<String> {
     let name = std::str::from_utf8(bytes).ok()?;
-    name.is_ascii().then(|| name.to_string())
+    (name.is_ascii() && !name.bytes().any(|b| b.is_ascii_control())).then(|| name.to_string())
 }
 
 /// Attach an option's name to the reason its value was refused.
@@ -953,9 +960,7 @@ pub fn parse(
             Args::no_value("-V", attached)?;
             Ok(Command::Version)
         }
-        Arg::Positional(name) => Err(UsageError::UnknownCommand(
-            name.to_string_lossy().into_owned(),
-        )),
+        Arg::Positional(name) => Err(UsageError::UnknownCommand(os::shown(&name))),
         Arg::Long(name, _) => Err(UsageError::UnknownFlag {
             command: TOOL,
             flag: format!("--{name}"),
@@ -1030,9 +1035,7 @@ fn help(args: &mut Args) -> Result<Command, UsageError> {
             Some("detect") => Topic::Detect,
             Some("identity") => Topic::Identity,
             _ => {
-                return Err(UsageError::UnknownCommand(
-                    name.to_string_lossy().into_owned(),
-                ));
+                return Err(UsageError::UnknownCommand(os::shown(&name)));
             }
         },
         Some(Arg::Long(name, _)) => {
@@ -1052,7 +1055,7 @@ fn help(args: &mut Args) -> Result<Command, UsageError> {
         None => Ok(Command::Help(topic)),
         Some(Arg::Positional(value)) => Err(UsageError::UnexpectedArgument {
             command: CMD,
-            value: value.to_string_lossy().into_owned(),
+            value: os::shown(&value),
         }),
         Some(Arg::Long(name, _)) => Err(UsageError::UnknownFlag {
             command: CMD,
@@ -1512,7 +1515,7 @@ fn format(args: &mut Args, source_date_epoch: Option<OsString>) -> Result<Comman
                 if out.is_some() {
                     return Err(UsageError::UnexpectedArgument {
                         command: CMD,
-                        value: value.to_string_lossy().into_owned(),
+                        value: os::shown(&value),
                     });
                 }
                 out = Some(PathBuf::from(value));
@@ -1952,7 +1955,7 @@ fn inspect(args: &mut Args) -> Result<Command, UsageError> {
                 if image.is_some() {
                     return Err(UsageError::UnexpectedArgument {
                         command: CMD,
-                        value: value.to_string_lossy().into_owned(),
+                        value: os::shown(&value),
                     });
                 }
                 image = Some(PathBuf::from(value));
@@ -2062,7 +2065,7 @@ fn detect(args: &mut Args) -> Result<Command, UsageError> {
                 if image.is_some() {
                     return Err(UsageError::UnexpectedArgument {
                         command: CMD,
-                        value: value.to_string_lossy().into_owned(),
+                        value: os::shown(&value),
                     });
                 }
                 image = Some(PathBuf::from(value));
@@ -2157,7 +2160,7 @@ fn identity(args: &mut Args) -> Result<Command, UsageError> {
                 if image.is_some() {
                     return Err(UsageError::UnexpectedArgument {
                         command: CMD,
-                        value: value.to_string_lossy().into_owned(),
+                        value: os::shown(&value),
                     });
                 }
                 image = Some(PathBuf::from(value));
@@ -2336,7 +2339,7 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
                 if image.is_some() {
                     return Err(UsageError::UnexpectedArgument {
                         command: CMD,
-                        value: value.to_string_lossy().into_owned(),
+                        value: os::shown(&value),
                     });
                 }
                 image = Some(PathBuf::from(value));
@@ -3048,6 +3051,57 @@ mod tests {
             line("inspect a.img b.img"),
             Err(UsageError::UnexpectedArgument { .. })
         ));
+    }
+
+    #[test]
+    fn a_value_typed_on_the_command_line_is_named_escaped() {
+        // A control character in a token reaches a message as the escape that names it, and a
+        // byte that is not UTF-8 as the character that stands for one: an argument never moves
+        // the terminal the message is read on.
+        let said = |argv: &[&[u8]]| {
+            let argv = argv
+                .iter()
+                .map(|token| os::string(token).expect("bytes"))
+                .collect();
+            parse(argv, None).expect_err("refused").to_string()
+        };
+        let cases: [(&[&[u8]], &str); 7] = [
+            (
+                &[b"extract", b"img", b"x\x1b[2Jy\nz", b"--list"],
+                "extract: unexpected argument x\\x1b[2Jy\\x0az",
+            ),
+            (&[b"fr\x1bob"], "fr\\x1bob: not a command"),
+            (
+                &[b"format", b"--size", b"1\x1b[2J", b"out.img"],
+                "--size: 1\\x1b[2J: expected a byte count",
+            ),
+            (
+                &[b"format", b"--si\x1bze", b"out.img"],
+                "--si\\x1bze: not an option",
+            ),
+            (&[b"format", b"-\xc2\x9b"], "-\\x9b: not an option"),
+            (&[b"help", b"\xff\n"], "\u{fffd}\\x0a: not a command"),
+            (
+                &[
+                    b"format",
+                    b"--size",
+                    b"64M",
+                    b"--uuid",
+                    UUID.as_bytes(),
+                    b"--time",
+                    b"1",
+                    b"-O",
+                    b"ext\x1bx",
+                    b"out.img",
+                ],
+                "ext\\x1bx",
+            ),
+        ];
+        for (argv, want) in cases {
+            let got = said(argv);
+            assert!(got.contains(want), "{got}");
+            assert!(!got.chars().any(char::is_control), "{got:?}");
+        }
     }
 
     #[test]
