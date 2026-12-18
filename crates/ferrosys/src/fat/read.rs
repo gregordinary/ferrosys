@@ -4510,8 +4510,10 @@ fn render_short(name: &[u8; 11], case_flags: u8) -> Vec<u8> {
 /// ([`unpadded`](crate::fat::ondisk::unpadded)), which is why it is its own function rather
 /// than a call to that one. A label has no dot and no extension, so the eleven bytes are one
 /// field rather than a base and a three-byte tail. A NUL is trimmed here as well as a space,
-/// because a formatter that filled the field with either wrote the same label. And the
-/// leading-byte substitution is undone.
+/// so a field padded with either hands back the same label; the root's entry is still held to
+/// the bytes a label may hold, and a NUL in it is
+/// [`LabelForbiddenByte`](ReadError::LabelForbiddenByte), which the pinned `fsck.fat` calls
+/// invalid as well (observed). And the leading-byte substitution is undone.
 fn volume_label(name: &[u8; 11]) -> Vec<u8> {
     let mut end = name.len();
     while end > 0 && (name[end - 1] == b' ' || name[end - 1] == 0) {
