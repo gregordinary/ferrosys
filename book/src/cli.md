@@ -1485,6 +1485,8 @@ interpret through, and the run exits 1:
 $ ferrosys extract odd.img --to-dir unpacked
 ferrosys: reading odd.img leniently: ext image refused: unsupported incompatible feature bits 0x00001000: the reader cannot be certain it interprets the on-disk format correctly
 ferrosys: what it holds is interpreted best-effort; --strict refuses instead
+Names written:          4
+ferrosys: read past superblock (structural): unsupported incompatible feature(s) dirdata: the reader cannot be certain it interprets the on-disk format correctly
 ferrosys: odd.img: read in full past what --strict refuses, so what was written may not be what the filesystem was given
 ```
 
@@ -1510,8 +1512,8 @@ holds it, the files after it are written too, and each file and each deviation i
 `extract rotted.img --to-tar rotted.tar`, which exits 1:
 
 ```text
-ferrosys: /srv/data.bin: read past damage, so what was written may not be what it held
-ferrosys: read past DataChecksum (integrity) at logical 13631488: the data does not match the checksum recorded for it
+ferrosys: /srv/data.bin: read on past what --strict refuses
+ferrosys: read past data (integrity) at tree 5 logical 13631488: FS_TREE: inode 260: the data at 13631488 does not match the checksum recorded for it
 ferrosys: rotted.img: read in full past what --strict refuses, so what was written may not be what the filesystem was given
 ```
 
