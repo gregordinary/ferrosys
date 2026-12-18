@@ -650,6 +650,42 @@ fn a_file_kept_inline_is_held_to_the_read_cap_by_every_read() {
 }
 
 #[test]
+fn a_file_kept_inline_is_held_to_its_size_at_the_end_of_every_read() {
+    // A file kept inline may record a size past what its two regions store, the rest reading
+    // as zeros, up to the most a file's blocks reach. One past that is no file's: a strict read
+    // of the file's end refuses it, whether it is read whole, streamed, or read as a range,
+    // and a lenient one reads it and says so.
+    let image = util::unsparse(INLINE);
+    let (_, mut file) = open(INLINE).lookup(b"/small/len-59").expect("the file");
+    assert!(file.flags.contains(InodeFlags::INLINE_DATA));
+    file.size = 1 << 62;
+    let end = file.size - 16;
+    let mut reader = Reader::open(Cursor::new(image.clone())).expect("it opens");
+    assert!(matches!(
+        reader.read_into(&file, end, &mut [0u8; 16]),
+        Err(ReadError::SizeDisagreesWithMap { .. })
+    ));
+    assert!(matches!(
+        reader.read_data_to(&file, std::io::sink()),
+        Err(ReadError::SizeDisagreesWithMap { .. })
+    ));
+    let mut reader = Reader::open_with(
+        Cursor::new(image),
+        &ferrosys::ext::OpenOptions::new().policy(ferrosys::ext::ReadPolicy::Lenient),
+    )
+    .expect("it opens");
+    let mut tail = [0xffu8; 16];
+    assert_eq!(
+        reader
+            .read_into(&file, end, &mut tail)
+            .expect("a lenient read"),
+        16
+    );
+    assert_eq!(tail, [0u8; 16]);
+    assert!(!reader.passed_deviations().is_empty());
+}
+
+#[test]
 fn an_inline_directory_without_its_system_data_is_one_finding() {
     // The fault is the directory's content, which the walk of its entries reports; the check
     // of the inode's stored values leaves a directory's to that walk rather than naming the

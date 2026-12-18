@@ -7465,6 +7465,10 @@ impl<R: Read + Seek> Reader<R> {
             let fill = usize::try_from(inode.size - offset)
                 .unwrap_or(usize::MAX)
                 .min(buf.len());
+            // The end of the file is where its size is the answer, as it is for one in blocks.
+            if offset.saturating_add(fill as u64) == inode.size {
+                self.hold_file_size(inode)?;
+            }
             let from = usize::try_from(offset)
                 .unwrap_or(usize::MAX)
                 .min(content.len());
