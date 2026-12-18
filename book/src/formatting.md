@@ -1199,10 +1199,10 @@ what reaches them by the name a system actually uses.
 
 It reports what is wrong, and does not refuse the image. `verify_checksums` is the strict
 counterpart for checksums, failing on the first object whose stored checksum does not match
-its recomputed value. An ordinary read holds each object it loads to its checksum as it
-loads it: the superblock at open, and each inode, extent node, directory block and attribute
-block as a walk, a lookup or a read of a file reaches it. A strict read refuses one that does
-not hold, and a lenient one keeps it among the deviations it went on past.
+its recomputed value. An ordinary read holds each object to its checksum as it loads it. The
+superblock is checked at open. Each inode, extent node, directory block and attribute block
+is checked where a walk, a lookup or a read of a file reaches it. A strict read refuses one
+that does not hold, and a lenient one keeps it among the deviations it went on past.
 
 `scan` is the path to point at an image you have no reason to trust. Every allocation it
 makes is bounded by the bytes the source holds, rather than by a count the image claims.

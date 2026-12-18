@@ -1606,14 +1606,15 @@ The listing is written as the walk reaches each name, in text and in JSON alike.
 a tree costs its walk, and not the length of the listing.
 
 A field the family has no notion of is **absent** rather than null or zero. A FAT entry
-carries no `inode`, no `links` and no `xattrs`, because the format has neither inode numbers
-nor a second name for a node nor extended attributes. A one there would be this tool
-answering a question the format never asked. What it does carry is a `synthesized` list
-naming the properties the report filled in rather than read. That list is always present,
-empty or not, so "the image recorded everything" and "this document did not say" stay
-distinguishable. `xattrs` is the same on a family that records attributes: present, and empty
-where the node has none. In the table the link-count column reads `-` for a family that counts
-no links, which keeps the columns where a reader expects them.
+carries no `inode`, no `links` and no `xattrs`. The format records a node under one name,
+with no inode number and no extended attributes. A one there would be this tool answering a
+question the format never asked. In the table the link-count column reads `-` for a family
+that counts no links, which keeps the columns where a reader expects them.
+
+What a FAT entry does carry is a `synthesized` list naming the properties the report filled
+in rather than read. That list is always present, empty or not, so "the image recorded
+everything" and "this document did not say" stay distinguishable. `xattrs` is the same on a
+family that records attributes: present, and empty where the node has none.
 
 ### One path's metadata
 
@@ -1724,8 +1725,8 @@ on the standard error. It also says what raises it.
 Many files can each declare a length within that cap and store none of it. An image can also
 store one attribute value for any number of nodes. So an extraction is held to a second bound,
 on what its files and their attributes declare between them. A node with more than one name is
-counted once. `--list --json` writes every attribute, its name and its value, under every
-name of the node, and is held to the same bound on what it writes for them. The default is
+counted once. `--list --json` writes every attribute's name and value under every name of
+the node, and is held to the same bound on what it writes. The default is
 the same sixteen times the filesystem's length, and `--max-total-bytes N` names another.
 
 The sum is taken before anything is written, so a run past the bound writes nothing. The
