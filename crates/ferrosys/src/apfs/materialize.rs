@@ -3556,7 +3556,7 @@ mod tests {
     #[test]
     fn every_newfs_dump_on_hand_is_written_block_for_block() {
         let Some(manifest) = std::env::var_os("FERROSYS_APFS_NEWFS") else {
-            crate::not_run::not_run("FERROSYS_APFS_NEWFS names no manifest");
+            crate::not_run::not_asked("FERROSYS_APFS_NEWFS names no manifest");
             return;
         };
         let manifest = std::fs::read_to_string(manifest).expect("the manifest");
@@ -7226,7 +7226,7 @@ mod differential {
     #[test]
     fn every_srcfolder_volume_is_written_again_record_for_record() {
         let Some(list) = std::env::var_os("FERROSYS_APFS_SRCFOLDER") else {
-            crate::not_run::not_run("FERROSYS_APFS_SRCFOLDER names no list");
+            crate::not_run::not_asked("FERROSYS_APFS_SRCFOLDER names no list");
             return;
         };
         let list = std::fs::read_to_string(list).expect("the list");
@@ -7881,7 +7881,7 @@ mod differential {
         fn apples_restore_ram_disk_is_written_again_record_for_record() {
             use sha2::{Digest, Sha256};
             if std::env::var_os("FERROSYS_APFS_RAMDISK_LISTING").is_none() {
-                crate::not_run::not_run("FERROSYS_APFS_RAMDISK_LISTING names no listing");
+                crate::not_run::not_asked("FERROSYS_APFS_RAMDISK_LISTING names no listing");
                 return;
             }
             let ask = |flag: &str| {
@@ -7950,7 +7950,7 @@ mod differential {
         #[test]
         fn macos_changes_only_what_a_mount_and_the_probe_add_in_a_container_it_accepted() {
             let Some(list) = std::env::var_os("FERROSYS_APFS_WRITTEN") else {
-                crate::not_run::not_run("FERROSYS_APFS_WRITTEN names no list");
+                crate::not_run::not_asked("FERROSYS_APFS_WRITTEN names no list");
                 return;
             };
             let list = std::fs::read_to_string(list).expect("the list");
@@ -8049,7 +8049,7 @@ mod differential {
         #[test]
         fn every_corpus_volume_is_written_again_record_for_record() {
             if std::env::var_os("FERROSYS_APFS_CORPUS_DIFFERENTIAL").is_none() {
-                crate::not_run::not_run("FERROSYS_APFS_CORPUS_DIFFERENTIAL is not set");
+                crate::not_run::not_asked("FERROSYS_APFS_CORPUS_DIFFERENTIAL is not set");
                 return;
             }
             let corpus = apfs_corpus().expect("the corpus ci/fetch-apfs-corpus.sh unpacks");

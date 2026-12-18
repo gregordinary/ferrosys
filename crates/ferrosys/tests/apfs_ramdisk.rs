@@ -46,7 +46,7 @@ const FILES: usize = 1351;
 /// The container and the listing, where the gate is asked for: `None` where it is not.
 fn inputs() -> Option<(PathBuf, PathBuf)> {
     let Some(listing) = std::env::var_os("FERROSYS_APFS_RAMDISK_LISTING") else {
-        util::not_run("FERROSYS_APFS_RAMDISK_LISTING names no listing");
+        util::not_asked("FERROSYS_APFS_RAMDISK_LISTING names no listing");
         return None;
     };
     let listing = PathBuf::from(listing);

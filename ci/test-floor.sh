@@ -7,8 +7,10 @@
 #
 # The count is of tests that ran. A gate that runs only when asked returns at its first line
 # everywhere else, and a test that returns is reported as one that passed, so each such
-# return adds a line to the file this names in `FERROSYS_NOT_RUN_LOG`, the test's name and
-# the reason, and those tests are taken off the count and listed.
+# return adds a line to the file this names in `FERROSYS_NOT_RUN_LOG`: the target the test is
+# in, its name, whether the run asked for it, and the reason. Those tests are taken off the
+# count and listed, and a line that names no target fails the run, since its test cannot be
+# taken off one.
 #
 # The floor is held from both sides. A tier that runs fewer tests than its floor fails, which
 # is the tier that lost its tests. A floor more than a twentieth under what its tier runs
@@ -18,15 +20,26 @@
 # A tier that runs the integration tests is held target by target as well. Most of those
 # targets hold fewer tests than the twentieth a floor allows, so one could vanish inside it.
 # What a target holds is read from its own file, so there is no number to keep: each
-# `crates/*/tests/*.rs` must have run nineteen twentieths of the tests written in it.
+# `crates/*/tests/*.rs` must have run nineteen twentieths of the tests written in it that the
+# run asked for. A test that returned is not one that ran, and a gate the run did not ask for
+# is not one the target holds. The tiers that run those targets are named in `TARGET_TIERS`,
+# and each must print a line for every target: a log whose lines this does not read holds no
+# target, and fails. Any other tier that prints one fails too, until it is named there.
+#
+# Before it holds a run, the script holds that reading to cases of its own, so a hole in it
+# fails here rather than passing the run that falls through it.
 #
 #   ci/test-floor.sh <key> <command...>    run the command, count its tests, hold the floor
 #   ci/test-floor.sh --count               count the tests in a log on standard input
-#   ci/test-floor.sh --targets             hold each integration target in a log on standard
-#                                          input to the tests its file holds
+#   ci/test-floor.sh --targets [<records>] hold each integration target in a log on standard
+#                                          input to the tests its file holds, less the ones
+#                                          the file <records> lists as returned
 set -uo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+# The tiers that run every integration target, by key.
+TARGET_TIERS=(workspace relatime)
 
 # Every summary line a run printed, counting what passed and what failed and leaving out
 # what a filter left out: the question is how many tests the tier executed.
@@ -42,24 +55,49 @@ targets() {
     '
 }
 
-# Hold the targets a run printed, read from standard input, to the files they come from. A
-# run that printed none is a tier of unit tests, and there is nothing to hold.
+# The tests the records in the file named returned, one a line as `<target>\t<test>\t<asked>`,
+# each once however many reasons it gave: a test probing for three tools that are all absent
+# says so three times. A record that names no target, no test, or no answer to whether the
+# run asked for it fails.
+returned() {
+    awk -F'\t' '
+        NF < 4 || $1 == "" || $2 == "" || ($3 != "asked" && $3 != "not asked") {
+            print "test floor: a returned test this cannot hold to a target: " $0 > "/dev/stderr"
+            bad = 1
+            next
+        }
+        { print $1 "\t" $2 "\t" $3 }
+        END { exit bad }
+    ' "$1" | sort -u
+}
+
+# Hold the targets a run printed, read from standard input, to the files under <tree> they
+# come from, less the tests <returned> lists for each.
 hold_targets() {
-    local ran file name written found least status=0
+    local tree="$1" returned="$2" ran file name crate written found gone unasked held least
+    local status=0
     ran="$(targets)"
-    [ -n "$ran" ] || return 0
-    for file in "$root"/crates/*/tests/*.rs; do
+    for file in "$tree"/crates/*/tests/*.rs; do
         name="tests/${file##*/}"
+        crate="${file##*/}"
+        crate="${crate%.rs}"
+        crate="${crate//-/_}"
         written="$(grep -cE '^[[:space:]]*#\[test\]' "$file")"
         found="$(awk -F'|' -v n="$name" '$1 == n { print $2 }' <<< "$ran")"
-        # Nineteen twentieths of what is written, rounded up: at least one, so a target of
-        # one test is still a target.
-        least=$(( (written * 19 + 19) / 20 ))
+        gone="$(awk -F'\t' -v c="$crate" '$1 == c' <<< "$returned" | grep -c .)"
+        unasked="$(awk -F'\t' -v c="$crate" '$1 == c && $3 == "not asked"' <<< "$returned" |
+            grep -c .)"
+        # What the target holds in this run: the tests written in it that the run asked for.
+        # Nineteen twentieths of it, rounded up: at least one, so a target of one test is
+        # still a target.
+        held=$(( written - unasked ))
+        least=$(( (held * 19 + 19) / 20 ))
         case "$found" in
-            "") echo "test floor: ${file#"$root"/} did not run" >&2; status=1 ;;
+            "") echo "test floor: ${file#"$tree"/} did not run" >&2; status=1 ;;
             *[!0-9]*) echo "test floor: more than one target is named $name" >&2; status=1 ;;
-            *)  if [ "$found" -lt "$least" ]; then
-                    echo "test floor: ${file#"$root"/} ran $found of its $written tests" >&2
+            *)  if [ $(( found - gone )) -lt "$least" ]; then
+                    echo "test floor: ${file#"$tree"/} ran $(( found - gone )) of the" \
+                         "$held tests it holds" >&2
                     status=1
                 fi ;;
         esac
@@ -67,9 +105,61 @@ hold_targets() {
     return "$status"
 }
 
+# The cases the reading above is held to: a tree of two targets, and for each case a log, the
+# records, and whether the targets hold.
+selfcheck() {
+    local tree failures=0
+    tree="$(mktemp -d)" || return 1
+    mkdir -p "$tree/crates/c/tests"
+    printf '#[test]\nfn one() {}\n\n#[test]\nfn two() {}\n' > "$tree/crates/c/tests/pair.rs"
+    printf '#[test]\nfn one() {}\n' > "$tree/crates/c/tests/single.rs"
+
+    log_of() {
+        local target
+        for target in "$@"; do
+            printf '     Running %s (target/x)\n' "${target%%=*}"
+            printf 'test result: ok. %s passed; 0 failed; 0 ignored; 0 measured\n' \
+                "${target#*=}"
+        done
+    }
+    # <what> <holds: yes or no> <records> <log>
+    expect() {
+        local records held=no
+        printf '%b' "$3" > "$tree/records"
+        if records="$(returned "$tree/records" 2>/dev/null)" &&
+            hold_targets "$tree" "$records" <<< "$4" 2>/dev/null; then
+            held=yes
+        fi
+        if [ "$held" != "$2" ]; then
+            echo "test floor: the reading does not hold to its case: $1" >&2
+            failures=$(( failures + 1 ))
+        fi
+    }
+    local whole unit
+    whole="$(log_of tests/pair.rs=2 tests/single.rs=1)"
+    unit="$(printf '     Running unittests src/lib.rs (target/x)\ntest result: ok. 3 passed;')"
+    expect "every target ran every test" yes "" "$whole"
+    expect "a unit test returned" yes 'c\tm::t\tasked\twhy\n' "$whole"
+    expect "a target whose tests all returned" no \
+        'pair\tone\tasked\twhy\npair\ttwo\tasked\twhy\n' "$whole"
+    expect "a target whose gates the run did not ask for" yes \
+        'pair\tone\tnot asked\twhy\npair\ttwo\tnot asked\twhy\n' "$whole"
+    expect "a returned test that names no target" no 'one\twhy\n' "$whole"
+    expect "a target that did not run" no "" "$(log_of tests/pair.rs=2)"
+    expect "target lines this does not read" no "" \
+        "$(log_of crates/c/tests/pair.rs=2 crates/c/tests/single.rs=1)"
+    expect "no target lines at all" no "" "$unit"
+    rm -rf "$tree"
+    [ "$failures" = 0 ]
+}
+
 case "${1:-}" in
     --count) count; exit 0 ;;
-    --targets) hold_targets; exit $? ;;
+    --targets)
+        selfcheck || exit 1
+        records="$(returned "${2:-/dev/null}")" || exit 1
+        hold_targets "$root" "$records"
+        exit $? ;;
 esac
 
 key="${1:?usage: ci/test-floor.sh <key> <command...>}"
@@ -92,6 +182,8 @@ case $? in
     *) echo "no floor recorded for \"$key\" in ci/test-floors.txt" >&2; exit 1 ;;
 esac
 
+selfcheck || exit 1
+
 log="$(mktemp)"
 not_run="$(mktemp)"
 trap 'rm -f "$log" "$not_run"' EXIT
@@ -102,14 +194,13 @@ if [ "$status" != 0 ]; then
     exit "$status"
 fi
 
-# One test, one line off the count, however many reasons it gave: a test probing for three
-# tools that are all absent says so three times.
-returned="$(cut -f1 "$not_run" | sort -u | wc -l)"
-if [ "$returned" != 0 ]; then
-    echo "test floor: $returned tests returned without asserting, and are not counted:"
+records="$(returned "$not_run")" || exit 1
+gone="$(grep -c . <<< "$records")"
+if [ "$gone" != 0 ]; then
+    echo "test floor: $gone tests returned without asserting, and are not counted:"
     sort -u "$not_run" | sed 's/^/    /'
 fi
-ran="$(( $(count < "$log") - returned ))"
+ran="$(( $(count < "$log") - gone ))"
 if [ "$ran" -lt "$floor" ]; then
     echo "test floor: \"$key\" ran $ran tests, and its floor is $floor" >&2
     exit 1
@@ -121,5 +212,11 @@ if [ "$floor" -lt "$least" ]; then
          "raise the floor in ci/test-floors.txt to at least $least" >&2
     exit 1
 fi
-hold_targets < "$log" || exit 1
+if [[ " ${TARGET_TIERS[*]} " == *" $key "* ]]; then
+    hold_targets "$root" "$records" < "$log" || exit 1
+elif [ -n "$(targets < "$log")" ]; then
+    echo "test floor: \"$key\" runs integration targets; name it in TARGET_TIERS," \
+         "in ci/test-floor.sh, so each one is held" >&2
+    exit 1
+fi
 echo "test floor: \"$key\" ran $ran tests, floor $floor"

@@ -19,15 +19,29 @@ pub(crate) fn in_repository() -> bool {
 
 /// Record that the test on this thread is returning without having asserted, and why.
 ///
-/// A line is the test's name and the reason. Where no runner asked, nothing is written.
+/// A line is the target the test is in, its name, whether the run asked for it, and the
+/// reason. Where no runner asked, nothing is written.
 pub(crate) fn not_run(why: &str) {
+    record("asked", why);
+}
+
+/// Record that the test on this thread is a gate that runs only when asked, and returns
+/// without having asserted because the run did not ask for it.
+pub(crate) fn not_asked(why: &str) {
+    record("not asked", why);
+}
+
+fn record(asked: &str, why: &str) {
     if let Some(log) = std::env::var_os("FERROSYS_NOT_RUN_LOG")
         && let Ok(mut file) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(log)
     {
+        let target = env!("CARGO_CRATE_NAME");
         let test = std::thread::current().name().unwrap_or("?").to_owned();
-        let _ = writeln!(file, "{test}\t{why}");
+        // One write a line: tests run on threads of their own, and a line written in pieces
+        // is interleaved with another test's.
+        let _ = file.write_all(format!("{target}\t{test}\t{asked}\t{why}\n").as_bytes());
     }
 }

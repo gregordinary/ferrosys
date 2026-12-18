@@ -358,7 +358,7 @@ fn pinned() -> String {
 /// pinned one.
 fn asked_for() -> bool {
     if std::env::var_os("FERROSYS_CODEC_DIFFERENTIAL").is_none() {
-        crate::not_run::not_run("FERROSYS_CODEC_DIFFERENTIAL is not set");
+        crate::not_run::not_asked("FERROSYS_CODEC_DIFFERENTIAL is not set");
         return false;
     }
     let banner = Command::new("codec-reference")
