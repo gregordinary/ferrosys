@@ -412,6 +412,8 @@ struct DirIndex {
     levels: u8,
     version: crate::hash::HashVersion,
     signedness: crate::hash::HashSignedness,
+    /// What each block the index leads to is held to as it is read.
+    seal: Option<Seal>,
 }
 
 /// A descent through a hash index: each level's entries, and the one followed.
@@ -924,6 +926,30 @@ struct DirectoryMap {
     claimed: u64,
 }
 
+/// What the blocks one inode maps are held to as a read loads them: the inode they belong
+/// to, and the seed their checksums continue from, which is the filesystem seed folded with
+/// that inode's number and generation.
+#[derive(Clone, Copy)]
+struct Seal {
+    /// The inode the blocks belong to, which a deviation in one is named by.
+    number: u32,
+    /// The seed an extent node's or a directory block's checksum continues from.
+    seed: u32,
+}
+
+/// Where the directory block at logical block `logical` keeps its entry count, where it is a
+/// hash-tree index block, or `None` for a block of entries: the root, at block zero of a
+/// directory whose index begins there, or one of the `interior` nodes its index leads through.
+fn index_count_offset(logical: u64, root_indexed: bool, interior: &HashSet<u64>) -> Option<usize> {
+    if logical == 0 && root_indexed {
+        Some(DX_ROOT_COUNT_OFFSET)
+    } else if interior.contains(&logical) {
+        Some(DX_NODE_COUNT_OFFSET)
+    } else {
+        None
+    }
+}
+
 /// What an inode maps from some logical block on, as far as its map reads.
 struct Mapped {
     /// Each logical block holding data, beside the physical block it is, in logical order.
@@ -1244,10 +1270,13 @@ fn check_checksum(
 }
 
 /// Project a [`ReadError`] to an [`Anomaly`] and stamp it with the inode it was found
-/// under, keeping any more specific inode the error already carried.
+/// under, keeping any more specific inode the error already carried. Inode 0 is the null
+/// inode, never a real one, so a fault with no known owner carries no inode stamp.
 fn anomaly_at_inode(err: &ReadError, ino: u32) -> Anomaly {
     let mut a = err.anomaly();
-    a.location = a.location.or(Location::at_inode(ino));
+    if ino != 0 {
+        a.location = a.location.or(Location::at_inode(ino));
+    }
     a
 }
 
@@ -1272,11 +1301,8 @@ fn redirect_block_ref(a: &mut Anomaly, err: &ReadError, category: Category) {
 /// block against `category` and stamping the owning inode. Inode 0 is the null inode,
 /// never a real one, so a fault with no known owner carries no inode stamp.
 fn anomaly_in_mapping(err: &ReadError, ino: u32, category: Category) -> Anomaly {
-    let mut a = err.anomaly();
+    let mut a = anomaly_at_inode(err, ino);
     redirect_block_ref(&mut a, err, category);
-    if ino != 0 {
-        a.location = a.location.or(Location::at_inode(ino));
-    }
     a
 }
 
@@ -1317,13 +1343,11 @@ fn parse_category(structure: &str) -> Category {
 }
 
 /// The read-only state one inode's extent scan threads through its recursion: which
-/// inode it is under, the tree's checksum seed, whether checksums are on, and the
-/// checksummer to recompute them with.
-struct ExtentScanCtx<'a> {
+/// inode it is under, the tree's checksum seed, and whether checksums are on.
+struct ExtentScanCtx {
     ino: u32,
     seed: u32,
     has_csum: bool,
-    csum: &'a Crc32c,
 }
 
 /// Where an external extent node's checksum tail sits, taken from the node's own
@@ -2757,6 +2781,11 @@ pub struct Reader<R> {
     walk_dir_blocks: u64,
     /// The deviations the reads of this reader met and went on past.
     passed: PassedDeviations,
+    /// Whether a pass over the whole image is running ([`scan`](Self::scan) or
+    /// [`verify_checksums`](Self::verify_checksums)). Such a pass holds every checksum itself
+    /// and accounts for each in its own answer, so the reads it makes along the way leave
+    /// them to it.
+    whole_pass: bool,
 }
 
 /// What became of a journal needing recovery when the filesystem was opened.
@@ -2973,10 +3002,16 @@ impl<R: Read + Seek> Reader<R> {
             journal: None,
             walk_dir_blocks: 0,
             passed: PassedDeviations::new(),
+            whole_pass: false,
         };
         // What a lenient open goes on past is kept as what any read does is.
         if unsupported != 0 {
             reader.note(&ReadError::UnsupportedIncompat { bits: unsupported });
+        }
+        // The superblock is the first object the read loads, and it is held to its checksum
+        // as every later one is.
+        if let Some(fault) = reader.superblock_checksum_fault() {
+            reader.pass(fault)?;
         }
         if needs_recovery {
             reader.recover()?;
@@ -3439,10 +3474,21 @@ impl<R: Read + Seek> Reader<R> {
     /// otherwise one the read goes on past, kept for
     /// [`passed_deviations`](crate::FsTree::passed_deviations).
     fn pass(&mut self, err: ReadError) -> Result<(), ReadError> {
-        if self.policy.is_fatal(err.anomaly().severity) {
+        self.pass_as(err.anomaly(), err)
+    }
+
+    /// [`pass`](Self::pass), for a deviation met in inode `ino`'s own structures: what is kept
+    /// names the inode as well as wherever the error itself points.
+    fn pass_at(&mut self, err: ReadError, ino: u32) -> Result<(), ReadError> {
+        self.pass_as(anomaly_at_inode(&err, ino), err)
+    }
+
+    /// [`pass`](Self::pass), with the deviation `err` classified as `anomaly`.
+    fn pass_as(&mut self, anomaly: Anomaly, err: ReadError) -> Result<(), ReadError> {
+        if self.policy.is_fatal(anomaly.severity) {
             return Err(err);
         }
-        self.note(&err);
+        self.passed.note(anomaly.to_finding(self.block_size as u32));
         Ok(())
     }
 
@@ -3516,6 +3562,11 @@ impl<R: Read + Seek> Reader<R> {
         self.sb = sb;
         self.sb_raw = sb_bytes;
         self.feature = feature;
+        // The superblock a replay leaves is the one every read after it rests on, so it is held
+        // to its checksum as the one on disk was.
+        if let Some(fault) = self.superblock_checksum_fault() {
+            self.pass(fault)?;
+        }
         Ok(())
     }
 
@@ -3851,6 +3902,88 @@ impl<R: Read + Seek> Reader<R> {
         (stored, computed)
     }
 
+    /// What is wrong with the checksum of inode `number`, whose bytes on disk are `raw`, where
+    /// the image carries checksums and the one the inode stores does not hold.
+    fn inode_checksum_fault(&self, number: u32, raw: &[u8]) -> Option<ReadError> {
+        if !self.feature.has_metadata_csum() {
+            return None;
+        }
+        let (stored, computed) = self.inode_checksum(number, raw, &self.checksummer());
+        check_checksum("inode", u64::from(number), stored, computed).err()
+    }
+
+    /// What is wrong with the superblock's checksum, where the image carries checksums and the
+    /// one the superblock stores does not hold. It covers the bytes on disk, which
+    /// [`sb_raw`](Self::sb_raw) keeps.
+    fn superblock_checksum_fault(&self) -> Option<ReadError> {
+        if !self.feature.has_metadata_csum() {
+            return None;
+        }
+        let computed = superblock_checksum(&self.sb_raw);
+        check_checksum("superblock", 0, self.sb.checksum, computed).err()
+    }
+
+    /// What is wrong with the checksum of the external extent node `node`, read from block
+    /// `block` of a tree whose checksums continue from `seed`, where the one its tail stores
+    /// does not hold.
+    fn extent_node_fault(&self, seed: u32, block: u64, node: &[u8]) -> Option<ReadError> {
+        let tail = extent_tail_offset(node, self.block_size);
+        let stored = u32::from_le_bytes(
+            node[tail..tail + EXTENT_TAIL_LEN]
+                .try_into()
+                .expect("tail slice is exactly EXTENT_TAIL_LEN bytes"),
+        );
+        let computed = self.checksummer().crc32c(seed, &node[..tail]);
+        check_checksum("extent node", block, stored, computed).err()
+    }
+
+    /// What is wrong with the `h_checksum` of the attribute block `block`, read from block
+    /// `phys`, where the one it stores does not hold: a crc32c over the whole block with its
+    /// own field zeroed, seeded from the filesystem seed folded with the block number as a
+    /// 64-bit value.
+    fn xattr_block_fault(&self, phys: u64, block: &[u8]) -> Option<ReadError> {
+        if block.len() < 20 {
+            return None;
+        }
+        let stored = get_u32(block, XATTR_CHECKSUM_OFFSET);
+        let mut zeroed = block.to_vec();
+        crate::ondisk::put_u32(&mut zeroed, XATTR_CHECKSUM_OFFSET, 0);
+        let computed = recipe::xattr_block(&self.checksummer(), phys, &zeroed);
+        check_checksum("xattr block", phys, stored, computed).err()
+    }
+
+    /// What the blocks `inode` maps are held to as a read loads them: the inode's number and
+    /// the seed their checksums continue from. `None` where the image carries no checksums,
+    /// where no reader loaded the inode and so its number is not known, and while a pass over
+    /// the whole image holds them itself.
+    fn seal_of(&self, inode: &Inode) -> Option<Seal> {
+        (self.feature.has_metadata_csum() && !self.whole_pass && inode.number != 0).then(|| Seal {
+            number: inode.number,
+            seed: recipe::inode_seed(&self.checksummer(), inode.number, inode.generation),
+        })
+    }
+
+    /// Hold a directory block a read loads to its checksum, where `seal` says what it is held
+    /// to: `count_offset` is where a hash-tree index block keeps its entry count, and `None`
+    /// for a block of entries. A strict read refuses one that does not hold, and a lenient one
+    /// keeps the fault and reads the block as it is.
+    fn hold_dir_block(
+        &mut self,
+        seal: Option<Seal>,
+        phys: u64,
+        block: &[u8],
+        count_offset: Option<usize>,
+    ) -> Result<(), ReadError> {
+        let Some(seal) = seal else {
+            return Ok(());
+        };
+        let csum = self.checksummer();
+        match self.verify_one_dir_block(phys, block, seal.seed, count_offset, &csum) {
+            Ok(()) => Ok(()),
+            Err(fault) => self.pass_at(fault, seal.number),
+        }
+    }
+
     /// Verify the metadata checksums the image carries: the primary superblock, every
     /// group descriptor and its block and inode bitmaps, and every in-use inode with its
     /// extent tree, directory-block tails, and external attribute block, then the
@@ -3877,6 +4010,14 @@ impl<R: Read + Seek> Reader<R> {
     /// directories together claim more blocks than the image holds; other [`ReadError`]
     /// variants if an object cannot be read.
     pub fn verify_checksums(&mut self) -> Result<(), ReadError> {
+        let reads = std::mem::replace(&mut self.whole_pass, true);
+        let verified = self.verify_every_checksum();
+        self.whole_pass = reads;
+        verified
+    }
+
+    /// [`verify_checksums`](Self::verify_checksums), while it runs.
+    fn verify_every_checksum(&mut self) -> Result<(), ReadError> {
         if !self.feature.has_metadata_csum() {
             for g in 0..self.group_count() {
                 let raw = self.group_descriptor_raw(g)?;
@@ -3895,8 +4036,9 @@ impl<R: Read + Seek> Reader<R> {
         let csum = self.checksummer();
 
         // Superblock.
-        let computed = superblock_checksum(&self.sb_raw);
-        check_checksum("superblock", 0, self.sb.checksum, computed)?;
+        if let Some(fault) = self.superblock_checksum_fault() {
+            return Err(fault);
+        }
 
         // Every group descriptor, then its two bitmap checksums.
         for g in 0..self.group_count() {
@@ -3930,10 +4072,10 @@ impl<R: Read + Seek> Reader<R> {
                 }
                 examined += 1;
                 let raw = self.inode_raw(n)?;
-                let mut inode = Inode::read_from(&raw, self.sb.inode_size)?;
-                self.mask_ungated_halves(&mut inode, &raw);
-                let (stored, computed) = self.inode_checksum(n, &raw, &csum);
-                check_checksum("inode", u64::from(n), stored, computed)?;
+                let inode = self.parse_inode(n, &raw)?;
+                if let Some(fault) = self.inode_checksum_fault(n, &raw) {
+                    return Err(fault);
+                }
                 self.verify_extent_nodes(n, &inode, &csum)?;
                 if is_dir(&inode) {
                     let map = self.directory_map(&inode);
@@ -3947,7 +4089,7 @@ impl<R: Read + Seek> Reader<R> {
                     }
                     self.verify_directory_checksums(n, &inode, &map.blocks, &csum)?;
                 }
-                self.verify_xattr_block_checksum(&inode, &csum)?;
+                self.verify_xattr_block_checksum(&inode)?;
             }
         }
         // The journal is a structural object, not a checksummed one under the v2 log
@@ -4130,7 +4272,7 @@ impl<R: Read + Seek> Reader<R> {
         // Every node in one inode's tree shares a seed.
         let seed = recipe::inode_seed(csum, ino, inode.generation);
         let mut visited = HashSet::new();
-        self.verify_extent_subtree(&inode.block, None, seed, csum, &mut visited)
+        self.verify_extent_subtree(&inode.block, None, seed, &mut visited)
     }
 
     fn verify_extent_subtree(
@@ -4138,7 +4280,6 @@ impl<R: Read + Seek> Reader<R> {
         node: &[u8],
         level: Option<u16>,
         seed: u32,
-        csum: &Crc32c,
         visited: &mut HashSet<u64>,
     ) -> Result<(), ReadError> {
         let parsed = parse_node(node)?;
@@ -4155,15 +4296,10 @@ impl<R: Read + Seek> Reader<R> {
                 return Err(ReadError::BadExtentTree);
             }
             let child = self.block(idx.leaf)?;
-            let tail = extent_tail_offset(&child, self.block_size);
-            let stored = u32::from_le_bytes(
-                child[tail..tail + EXTENT_TAIL_LEN]
-                    .try_into()
-                    .expect("tail slice is exactly EXTENT_TAIL_LEN bytes"),
-            );
-            let computed = csum.crc32c(seed, &child[..tail]);
-            check_checksum("extent node", idx.leaf, stored, computed)?;
-            self.verify_extent_subtree(&child, below, seed, csum, visited)?;
+            if let Some(fault) = self.extent_node_fault(seed, idx.leaf, &child) {
+                return Err(fault);
+            }
+            self.verify_extent_subtree(&child, below, seed, visited)?;
         }
         Ok(())
     }
@@ -4341,13 +4477,7 @@ impl<R: Read + Seek> Reader<R> {
                     continue;
                 }
             };
-            let count_offset = if logical == 0 && root_indexed {
-                Some(DX_ROOT_COUNT_OFFSET)
-            } else if interior.contains(&logical) {
-                Some(DX_NODE_COUNT_OFFSET)
-            } else {
-                None
-            };
+            let count_offset = index_count_offset(logical, root_indexed, &interior);
             if let Err(e) = self.verify_one_dir_block(phys, &block, base, count_offset, csum) {
                 faults.push(e);
             }
@@ -4496,24 +4626,13 @@ impl<R: Read + Seek> Reader<R> {
     /// from the filesystem seed folded with the block number as a 64-bit value. An inode
     /// with no external attribute block has nothing to check; the inline attribute
     /// region is covered by the inode's own checksum instead.
-    fn verify_xattr_block_checksum(
-        &mut self,
-        inode: &Inode,
-        csum: &Crc32c,
-    ) -> Result<(), ReadError> {
+    fn verify_xattr_block_checksum(&mut self, inode: &Inode) -> Result<(), ReadError> {
         let phys = inode.file_acl;
         if phys == 0 {
             return Ok(());
         }
-        let mut block = self.block(phys)?;
-        if block.len() < 20 {
-            return Ok(());
-        }
-        let stored = get_u32(&block, XATTR_CHECKSUM_OFFSET);
-        crate::ondisk::put_u32(&mut block, XATTR_CHECKSUM_OFFSET, 0);
-        let c = recipe::xattr_block(csum, phys, &block);
-        check_checksum("xattr block", phys, stored, c)?;
-        Ok(())
+        let block = self.block(phys)?;
+        self.xattr_block_fault(phys, &block).map_or(Ok(()), Err)
     }
 
     /// Scan the whole image and collect every deviation as an [`Anomaly`], reporting
@@ -4546,6 +4665,14 @@ impl<R: Read + Seek> Reader<R> {
     /// path to point at an image that may have been built to be hostile.
     #[must_use]
     pub fn scan(&mut self) -> ScanReport {
+        let reads = std::mem::replace(&mut self.whole_pass, true);
+        let report = self.scan_whole();
+        self.whole_pass = reads;
+        report
+    }
+
+    /// [`scan`](Self::scan), while it runs.
+    fn scan_whole(&mut self) -> ScanReport {
         let mut anomalies = Findings::new(self.limits.max_findings);
         let has_csum = self.feature.has_metadata_csum();
         let csum = self.checksummer();
@@ -4603,19 +4730,8 @@ impl<R: Read + Seek> Reader<R> {
         }
 
         // Superblock checksum.
-        if has_csum {
-            let computed = superblock_checksum(&self.sb_raw);
-            if computed != self.sb.checksum {
-                anomalies.push(
-                    ReadError::ChecksumMismatch {
-                        object: "superblock",
-                        index: 0,
-                        stored: self.sb.checksum,
-                        computed,
-                    }
-                    .anomaly(),
-                );
-            }
+        if let Some(fault) = self.superblock_checksum_fault() {
+            anomalies.push(fault.anomaly());
         }
 
         // Every group descriptor: that it reads, and its checksum. The group count is
@@ -4728,7 +4844,6 @@ impl<R: Read + Seek> Reader<R> {
         // The blocks the directories walked so far claim, against the blocks the image holds.
         let mut dir_blocks = 0u64;
         let mut outspent = false;
-        let inode_size = self.sb.inode_size;
         let mut examined = 0u64;
         // The same physical bound the descriptor loop uses. A group past it has no
         // bitmap block inside the source, so every iteration could only record that the
@@ -4804,23 +4919,11 @@ impl<R: Read + Seek> Reader<R> {
                     }
                     Ok(raw) => raw,
                 };
-                match Inode::read_from(&raw, inode_size) {
-                    Err(e) => anomalies.push(anomaly_at_inode(&ReadError::Parse(e), n)),
-                    Ok(mut inode) => {
-                        self.mask_ungated_halves(&mut inode, &raw);
-                        if has_csum {
-                            let (stored, computed) = self.inode_checksum(n, &raw, &csum);
-                            if computed != stored {
-                                anomalies.push(
-                                    ReadError::ChecksumMismatch {
-                                        object: "inode",
-                                        index: u64::from(n),
-                                        stored,
-                                        computed,
-                                    }
-                                    .anomaly(),
-                                );
-                            }
+                match self.parse_inode(n, &raw) {
+                    Err(e) => anomalies.push(anomaly_at_inode(&e, n)),
+                    Ok(inode) => {
+                        if let Some(fault) = self.inode_checksum_fault(n, &raw) {
+                            anomalies.push(fault.anomaly());
                         }
                         // What the inode's own bytes say against what the superblock's
                         // feature words promise. Checked on every image, checksums or not:
@@ -4932,7 +5035,7 @@ impl<R: Read + Seek> Reader<R> {
                                 anomalies.push(anomaly_in_mapping(e, n, Category::Directory));
                             }
                             if !xattr_block_unread
-                                && let Err(e) = self.verify_xattr_block_checksum(&inode, &csum)
+                                && let Err(e) = self.verify_xattr_block_checksum(&inode)
                             {
                                 anomalies.push(anomaly_in_mapping(&e, n, Category::Xattr));
                             }
@@ -5546,7 +5649,6 @@ impl<R: Read + Seek> Reader<R> {
             ino,
             seed: recipe::inode_seed(csum, ino, inode.generation),
             has_csum,
-            csum,
         };
         let mut own = HashSet::new();
         self.scan_extent_node(
@@ -6053,25 +6155,10 @@ impl<R: Read + Seek> Reader<R> {
                             continue;
                         }
                     };
-                    if ctx.has_csum {
-                        let tail = extent_tail_offset(&child, self.block_size);
-                        let stored = u32::from_le_bytes(
-                            child[tail..tail + EXTENT_TAIL_LEN]
-                                .try_into()
-                                .expect("tail slice is exactly EXTENT_TAIL_LEN bytes"),
-                        );
-                        let computed = ctx.csum.crc32c(ctx.seed, &child[..tail]);
-                        if stored != computed {
-                            out.push(anomaly_at_inode(
-                                &ReadError::ChecksumMismatch {
-                                    object: "extent node",
-                                    index: idx.leaf,
-                                    stored,
-                                    computed,
-                                },
-                                ctx.ino,
-                            ));
-                        }
+                    if ctx.has_csum
+                        && let Some(fault) = self.extent_node_fault(ctx.seed, idx.leaf, &child)
+                    {
+                        out.push(anomaly_at_inode(&fault, ctx.ino));
                     }
                     self.scan_extent_node(ctx, &child, below, &(lo..hi), mapped, own, visited, out);
                 }
@@ -6081,14 +6168,31 @@ impl<R: Read + Seek> Reader<R> {
 
     /// Read inode `number`.
     ///
+    /// Where the image carries checksums, the inode is held to its own as it is loaded, and so
+    /// is each block it maps as a read of that block loads it. A lenient read keeps a checksum
+    /// that does not hold in [`passed_deviations`](crate::FsTree::passed_deviations) and hands
+    /// out the inode as its bytes stand.
+    ///
     /// # Errors
     ///
     /// [`ReadError::NoSuchInode`] if the number is zero or past the inode count;
-    /// [`ReadError`] variants if its bytes cannot be located or parsed.
+    /// [`ReadError::ChecksumMismatch`] under a strict policy where the inode's checksum does not
+    /// hold; [`ReadError`] variants if its bytes cannot be located or parsed.
     pub fn inode(&mut self, number: u32) -> Result<Inode, ReadError> {
         let raw = self.inode_raw(number)?;
-        let mut inode = Inode::read_from(&raw, self.sb.inode_size)?;
-        self.mask_ungated_halves(&mut inode, &raw);
+        if !self.whole_pass
+            && let Some(fault) = self.inode_checksum_fault(number, &raw)
+        {
+            self.pass(fault)?;
+        }
+        self.parse_inode(number, &raw)
+    }
+
+    /// Inode `number` out of its bytes on disk, `raw`, as every read of one takes it.
+    fn parse_inode(&self, number: u32, raw: &[u8]) -> Result<Inode, ReadError> {
+        let mut inode = Inode::read_from(raw, self.sb.inode_size)?;
+        self.mask_ungated_halves(&mut inode, raw);
+        inode.number = number;
         Ok(inode)
     }
 
@@ -6225,11 +6329,13 @@ impl<R: Read + Seek> Reader<R> {
         // node once, so a repeated child pointer is a cycle or fan-out and bounds the
         // walk to the blocks that actually exist rather than looping.
         let mut visited = HashSet::new();
+        let seal = self.seal_of(inode);
         self.walk_extent_node(
             &inode.block,
             None,
             &(0..u64::MAX),
             &window,
+            seal,
             &mut visited,
             &mut leaves,
         )?;
@@ -6248,12 +6354,16 @@ impl<R: Read + Seek> Reader<R> {
     /// placed outside its subtree's range would be found by a read of the whole file and
     /// missed by a read of the part it claims. Holding each node to its range is what keeps
     /// the two from answering differently.
+    ///
+    /// Each node read is held to its checksum where `seal` says what to hold it to.
+    #[allow(clippy::too_many_arguments)]
     fn walk_extent_node(
         &mut self,
         node: &[u8],
         level: Option<u16>,
         range: &std::ops::Range<u64>,
         window: &std::ops::Range<u64>,
+        seal: Option<Seal>,
         visited: &mut HashSet<u64>,
         out: &mut Vec<crate::ondisk::ExtentLeaf>,
     ) -> Result<(), ReadError> {
@@ -6309,7 +6419,12 @@ impl<R: Read + Seek> Reader<R> {
                         continue;
                     }
                     let child = self.block(idx.leaf)?;
-                    self.walk_extent_node(&child, below, &(lo..hi), window, visited, out)?;
+                    if let Some(seal) = seal
+                        && let Some(fault) = self.extent_node_fault(seal.seed, idx.leaf, &child)
+                    {
+                        self.pass_at(fault, seal.number)?;
+                    }
+                    self.walk_extent_node(&child, below, &(lo..hi), window, seal, visited, out)?;
                 }
             }
         }
@@ -6598,11 +6713,13 @@ impl<R: Read + Seek> Reader<R> {
             Ok(())
         } else if inode.flags.contains(InodeFlags::EXTENTS) {
             let mut leaves = Vec::new();
+            let seal = self.seal_of(inode);
             let read = self.walk_extent_node(
                 &inode.block,
                 None,
                 &(0..u64::MAX),
                 &(from..u64::MAX),
+                seal,
                 &mut nodes,
                 &mut leaves,
             );
@@ -7492,6 +7609,12 @@ impl<R: Read + Seek> Reader<R> {
             // pointer past the filesystem but inside a larger disk image cannot read
             // whatever sits beyond the partition back as this inode's attributes.
             let block = self.block(inode.file_acl)?;
+            if !self.whole_pass
+                && self.feature.has_metadata_csum()
+                && let Some(fault) = self.xattr_block_fault(inode.file_acl, &block)
+            {
+                self.pass_at(fault, inode.number)?;
+            }
             stored.extend(parse_block_stored(&block)?);
         }
         Ok(stored)
@@ -7548,7 +7671,7 @@ impl<R: Read + Seek> Reader<R> {
         }
         let held = match self.inode(number) {
             Ok(held) => held,
-            Err(e @ ReadError::Io { .. }) => return Err(e),
+            Err(e @ (ReadError::Io { .. } | ReadError::ChecksumMismatch { .. })) => return Err(e),
             Err(_) => return Err(bad("it is not an inode the filesystem has")),
         };
         if !held.flags.contains(InodeFlags::EA_INODE) {
@@ -7573,7 +7696,7 @@ impl<R: Read + Seek> Reader<R> {
         let held = self.value_inode(number, size)?;
         match self.read_data(&held) {
             Ok(value) => Ok(value),
-            Err(e @ ReadError::Io { .. }) => Err(e),
+            Err(e @ (ReadError::Io { .. } | ReadError::ChecksumMismatch { .. })) => Err(e),
             Err(_) => Err(ReadError::BadValueInode {
                 inode: number,
                 fault: "its data does not read",
@@ -7744,6 +7867,14 @@ impl<R: Read + Seek> Reader<R> {
             return Ok(());
         }
         let mut seen_blocks = HashSet::new();
+        // Each block is held to its checksum as it is read, in the role the index gives it.
+        let seal = self.seal_of(inode);
+        let (root_indexed, interior) = match seal {
+            Some(_) => {
+                self.directory_index_layout(&map.blocks, inode.flags.contains(InodeFlags::INDEX))?
+            }
+            None => (false, HashSet::new()),
+        };
         // The blocks past the size hold entries as the ones it covers do, so a read that goes
         // on past a size that is wrong lists them.
         for (logical, phys) in (0..).zip(map.blocks.into_iter().chain(map.past)) {
@@ -7753,6 +7884,8 @@ impl<R: Read + Seek> Reader<R> {
                 continue;
             }
             let block = self.block(phys)?;
+            let count_offset = index_count_offset(logical, root_indexed, &interior);
+            self.hold_dir_block(seal, phys, &block, count_offset)?;
             if self
                 .read_entries(&block, Place::of_block(logical, whose), &mut visit)?
                 .is_break()
@@ -7979,6 +8112,8 @@ impl<R: Read + Seek> Reader<R> {
         let Some(root) = self.dir_block_at(blocks, 0)? else {
             return Ok(None);
         };
+        let seal = self.seal_of(dir);
+        self.hold_dir_block(seal, blocks[0], &root, Some(DX_ROOT_COUNT_OFFSET))?;
         let Ok((code, levels)) = read_dx_root_info(&root) else {
             return Ok(None);
         };
@@ -8007,6 +8142,7 @@ impl<R: Read + Seek> Reader<R> {
             levels,
             version,
             signedness,
+            seal,
         }))
     }
 
@@ -8032,7 +8168,7 @@ impl<R: Read + Seek> Reader<R> {
             let child = entries[at].block;
             path.push((entries, at));
             if level < index.levels {
-                let Some(node) = self.dir_block_at(&index.blocks, child)? else {
+                let Some(node) = self.index_block(index, child, Some(DX_NODE_COUNT_OFFSET))? else {
                     return Ok(None);
                 };
                 block = node;
@@ -8105,7 +8241,7 @@ impl<R: Read + Seek> Reader<R> {
         // is the directory's own length.
         for _ in 0..index.blocks.len() {
             let (entries, at) = path.last().expect("the descent pushed one level at least");
-            let Some(leaf) = self.dir_block_at(&index.blocks, entries[*at].block)? else {
+            let Some(leaf) = self.index_block(&index, entries[*at].block, None)? else {
                 return Ok(Indexed::Unusable);
             };
             let mut found = 0;
@@ -8121,7 +8257,7 @@ impl<R: Read + Seek> Reader<R> {
             if hit.is_break() {
                 return Ok(Indexed::Found(found));
             }
-            let next = match self.next_leaf(&index.blocks, &mut path)? {
+            let next = match self.next_leaf(&index, &mut path)? {
                 Step::Leaf(next) => next,
                 Step::End => return Ok(Indexed::Absent),
                 Step::Unusable => return Ok(Indexed::Unusable),
@@ -8188,7 +8324,7 @@ impl<R: Read + Seek> Reader<R> {
         for _ in 0..index.blocks.len() {
             let (entries, at) = path.last().expect("the descent pushed one level at least");
             leaves.push((entries[*at].block, low));
-            match self.next_leaf(&index.blocks, &mut path) {
+            match self.next_leaf(&index, &mut path) {
                 Ok(Step::Leaf(next)) => low = next,
                 Ok(Step::End) => break,
                 Ok(Step::Unusable) | Err(_) => return,
@@ -8365,7 +8501,7 @@ impl<R: Read + Seek> Reader<R> {
     /// Move `path` to the next leaf in tree order: the next entry at the deepest level that
     /// has one, and the first entry of every level below it. Answers the hash of the entry it
     /// moved to, which is the hash the next leaf's range begins at.
-    fn next_leaf(&mut self, blocks: &[u64], path: &mut IndexPath) -> Result<Step, ReadError> {
+    fn next_leaf(&mut self, index: &DirIndex, path: &mut IndexPath) -> Result<Step, ReadError> {
         let Some(level) = path
             .iter()
             .rposition(|(entries, at)| at + 1 < entries.len())
@@ -8376,7 +8512,9 @@ impl<R: Read + Seek> Reader<R> {
         let hash = path[level].0[path[level].1].hash;
         for below in level + 1..path.len() {
             let (entries, at) = &path[below - 1];
-            let Some(node) = self.dir_block_at(blocks, entries[*at].block)? else {
+            let Some(node) =
+                self.index_block(index, entries[*at].block, Some(DX_NODE_COUNT_OFFSET))?
+            else {
                 return Ok(Step::Unusable);
             };
             let Ok(entries) = read_dx_entries(&node, DX_NODE_COUNT_OFFSET) else {
@@ -8385,6 +8523,23 @@ impl<R: Read + Seek> Reader<R> {
             path[below] = (entries, 0);
         }
         Ok(Step::Leaf(hash))
+    }
+
+    /// The block at logical block `logical` of the directory `index` is over, held to its
+    /// checksum as the role `count_offset` names: where an index node keeps its entry count,
+    /// or `None` for a leaf of entries. `None` where the directory's map has no block there.
+    fn index_block(
+        &mut self,
+        index: &DirIndex,
+        logical: u32,
+        count_offset: Option<usize>,
+    ) -> Result<Option<Vec<u8>>, ReadError> {
+        let Some(block) = self.dir_block_at(&index.blocks, logical)? else {
+            return Ok(None);
+        };
+        let phys = index.blocks[logical as usize];
+        self.hold_dir_block(index.seal, phys, &block, count_offset)?;
+        Ok(Some(block))
     }
 
     /// The directory block at logical block `logical`, or `None` where the directory's map
@@ -9406,10 +9561,41 @@ mod tests {
     /// the accessors to corrupt one field. Group 0's table holds the low inode numbers
     /// every tree here uses.
     fn inode_offset(bytes: &[u8], number: u32) -> usize {
-        let mut r = Reader::open(std::io::Cursor::new(bytes)).unwrap();
+        let mut r = leniently(bytes);
         let inode_size = r.superblock().inode_size as usize;
         let table = r.group_descriptor(0).unwrap().inode_table as usize;
         table * 4096 + (number as usize - 1) * inode_size
+    }
+
+    /// Stamp inode `number` of `bytes` with the checksum of what it holds now, so that what a
+    /// test edits in it is what a read meets, and not the checksum the edit leaves behind.
+    fn reseal_inode(bytes: &mut [u8], number: u32) {
+        let off = inode_offset(bytes, number);
+        let (computed, size) = {
+            let r = leniently(bytes);
+            let size = r.sb.inode_size;
+            let raw = &bytes[off..off + usize::from(size)];
+            (r.inode_checksum(number, raw, &r.checksummer()).1, size)
+        };
+        put_u16(
+            &mut bytes[off..],
+            Inode::CHECKSUM_LO_OFFSET,
+            computed as u16,
+        );
+        if Inode::has_checksum_hi(size, get_u16(&bytes[off..], 0x80)) {
+            put_u16(
+                &mut bytes[off..],
+                Inode::CHECKSUM_HI_OFFSET,
+                (computed >> 16) as u16,
+            );
+        }
+    }
+
+    /// Stamp the superblock of `bytes` with the checksum of what it holds now, as
+    /// [`reseal_inode`] does an inode.
+    fn reseal_superblock(bytes: &mut [u8]) {
+        let sum = superblock_checksum(&bytes[1024..2048]);
+        crate::bytes::put_u32(bytes, 1024 + SuperBlock::CHECKSUM_OFFSET, sum);
     }
 
     #[test]
@@ -9749,6 +9935,7 @@ mod tests {
         // i_size_lo sits at inode offset 0x04. Shortened to a length the inline area
         // could have held, while the target stays in the data block the inode owns.
         crate::ondisk::put_u32(&mut bytes[off..], 0x04, 40);
+        reseal_inode(&mut bytes, ino);
 
         let mut r = Reader::open(std::io::Cursor::new(&bytes)).unwrap();
         let link = r.inode(ino).unwrap();
@@ -9807,6 +9994,7 @@ mod tests {
         };
         let off = inode_offset(&bytes, ino);
         crate::ondisk::put_u32(&mut bytes[off..], 0x04, 100);
+        reseal_inode(&mut bytes, ino);
 
         let mut r = Reader::open(std::io::Cursor::new(&bytes)).unwrap();
         let link = r.inode(ino).unwrap();
@@ -9862,6 +10050,9 @@ mod tests {
             .position(|w| w == stored.as_slice())
             .expect("the stored ACL is in the image");
         bytes[at] = 0x07;
+        // The value is kept in the inode, whose checksum covers it.
+        let ino = leniently(&bytes).lookup(b"/f").expect("lookup /f").0;
+        reseal_inode(&mut bytes, ino);
 
         let mut r = Reader::open(std::io::Cursor::new(&bytes)).unwrap();
         let (ino, _) = r.lookup(b"/f").expect("lookup /f");
@@ -9924,6 +10115,7 @@ mod tests {
             0x68,
             u32::try_from(blocks_count).unwrap(),
         );
+        reseal_inode(&mut bytes, ino);
 
         let mut r = Reader::open(std::io::Cursor::new(&bytes)).unwrap();
         let inode = r.inode(ino).unwrap();
@@ -10761,6 +10953,7 @@ mod tests {
         // s_desc_size sits at superblock offset 0xfe.
         let mut corrupt = bytes.clone();
         put_u16(&mut corrupt[1024..], 0xfe, GroupDescriptor::SIZE_64 as u16);
+        reseal_superblock(&mut corrupt);
 
         let mut r = Reader::open(std::io::Cursor::new(&corrupt)).unwrap();
         assert_eq!(r.desc_size(), GroupDescriptor::SIZE_32);
@@ -11351,9 +11544,15 @@ mod tests {
         let mut corrupt = bytes.clone();
         corrupt[1024 + 0x30] ^= 0xff; // s_wtime
         assert!(matches!(
-            Reader::open(std::io::Cursor::new(&corrupt))
-                .unwrap()
-                .verify_checksums(),
+            leniently(&corrupt).verify_checksums(),
+            Err(ReadError::ChecksumMismatch {
+                object: "superblock",
+                ..
+            })
+        ));
+        // And a strict open is the read that loads it.
+        assert!(matches!(
+            Reader::open(std::io::Cursor::new(&corrupt)),
             Err(ReadError::ChecksumMismatch {
                 object: "superblock",
                 ..
@@ -12009,6 +12208,7 @@ mod tests {
         // malformed, not an empty orphan list: `s_orphan_file_inum` is at 0x280.
         let mut c = bytes.clone();
         c[1024 + 0x280..1024 + 0x284].copy_from_slice(&0u32.to_le_bytes());
+        reseal_superblock(&mut c);
         let mut r = Reader::open(std::io::Cursor::new(&c)).unwrap();
         assert!(
             r.scan()
@@ -12096,6 +12296,7 @@ mod tests {
         let mut corrupt = bytes.clone();
         // s_free_inodes_count is at superblock offset 0x10; set it above s_inodes_count.
         crate::ondisk::put_u32(&mut corrupt[1024 + 0x10..], 0, 0xffff_ffff);
+        reseal_superblock(&mut corrupt);
         let mut r = Reader::open(std::io::Cursor::new(&corrupt)).unwrap();
         // It returns (an error or Ok), never panics.
         let _ = r.verify_checksums();
@@ -14577,7 +14778,15 @@ mod tests {
         corrupt[1024 + 0x30] ^= 0xff; // s_wtime, covered by the superblock checksum
         corrupt[root_off] ^= 0xff; // a byte of the root inode
 
-        let mut r = Reader::open(std::io::Cursor::new(&corrupt)).unwrap();
+        // A strict open stops at the first, which is the superblock's.
+        assert!(matches!(
+            Reader::open(std::io::Cursor::new(&corrupt)),
+            Err(ReadError::ChecksumMismatch {
+                object: "superblock",
+                ..
+            })
+        ));
+        let mut r = leniently(&corrupt);
         let report = r.scan();
 
         // Both corruptions are reported, each an integrity anomaly located to its
@@ -15821,6 +16030,7 @@ mod tests {
         let size: u64 = 1_000_000 * bs as u64;
         crate::bytes::put_u32(&mut bytes, at + 0x04, size as u32);
         crate::bytes::put_u32(&mut bytes, at + 0x6C, (size >> 32) as u32);
+        reseal_inode(&mut bytes, 8);
         let opened = Reader::open(std::io::Cursor::new(bytes.as_slice()));
         assert!(
             matches!(
@@ -16130,16 +16340,15 @@ mod tests {
     #[test]
     fn walk_bounds_a_directory_cycle() {
         // Patch the "b" entry in /a's directory block to point back at the root inode,
-        // making the tree cyclic. read_dir does not verify directory-block checksums,
-        // so the walk follows the patched entry; the visited-inode bound descends each
-        // directory once and returns, where an unbounded walk would recurse to the
-        // depth cap and error.
+        // making the tree cyclic. The image carries no checksums, so the walk follows the
+        // patched entry; the visited-inode bound descends each directory once and returns,
+        // where an unbounded walk would recurse to the depth cap and error.
         let time = Timestamp::from_secs(1_700_000_000);
         let m = |mode| Metadata::new(mode, time);
         let src = TreeBuilder::new()
             .directory(b"/a".to_vec(), m(0o755))
             .directory(b"/a/b".to_vec(), m(0o755));
-        let mut bytes = format(src, 64 * MIB, opts()).unwrap().into_bytes();
+        let mut bytes = format(src, 64 * MIB, opts_no_csum()).unwrap().into_bytes();
 
         // The physical byte offset of /a's single directory block.
         let (block_off, block_size) = {

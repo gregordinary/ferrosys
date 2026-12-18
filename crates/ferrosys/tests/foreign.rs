@@ -2846,3 +2846,190 @@ fn inline_filesystem(dir: &Path) -> Vec<u8> {
     );
     std::fs::read(path).expect("read the image")
 }
+
+/// Read the whole of the filesystem a reader is open over, as an extraction does: its tree,
+/// each file's content and link's target, each node's attributes, and each name looked up
+/// again. The first thing that stops it is the answer.
+fn read_whole(reader: &mut Reader<std::io::Cursor<&[u8]>>) -> Result<(), ReadError> {
+    for entry in reader.walk()? {
+        match entry.inode.mode & 0o170000 {
+            0o100000 => drop(reader.read_data_to(&entry.inode, std::io::sink())?),
+            0o120000 => drop(reader.read_symlink(&entry.inode)?),
+            _ => {}
+        }
+        reader.xattrs(&entry.inode)?;
+        reader.lookup_no_follow(&entry.path)?;
+    }
+    Ok(())
+}
+
+/// Each object a read loads is held to its checksum as the read loads it: the superblock,
+/// an inode, an extent node in a block of its own, a block of directory entries, a hash
+/// index's root, and an attribute block. A strict read refuses one whose checksum does not
+/// hold, naming the object; a lenient one reads the object as its bytes stand and keeps the
+/// checksum among what it went on past.
+///
+/// Each change is to a byte its object's checksum covers and nothing else reads — a field no
+/// read follows, slack between records, a slot past a node's last entry — so what the checker
+/// refuses is the checksum, and what a read meets is the checksum alone.
+#[test]
+fn a_checksum_a_read_loads_is_held_where_it_is_read() {
+    use ferrosys::FsTree as _;
+
+    if !available("mke2fs") || !available("e2fsck") || !available("debugfs") {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("temp dir");
+    let tree = dir.path().join("tree");
+    std::fs::create_dir_all(tree.join("d")).expect("mkdir d");
+    std::fs::write(tree.join("d/f.txt"), b"hello").expect("write f.txt");
+    std::fs::write(tree.join("x"), b"attributed\n").expect("write x");
+    // Six runs of data with holes between them: more extents than an inode's own root holds,
+    // so the root indexes a leaf in a block of its own.
+    {
+        let mut file = std::fs::File::create(tree.join("frag.bin")).expect("create frag.bin");
+        for k in 0..6u8 {
+            file.seek(SeekFrom::Start(u64::from(k) * 65_536))
+                .expect("seek");
+            file.write_all(&[b'A' + k; 4096]).expect("write a run");
+        }
+    }
+    // Names enough for several leaves, which the checker's `-D` indexes.
+    std::fs::create_dir_all(tree.join("bigdir")).expect("mkdir bigdir");
+    for i in 0..40 {
+        let name = String::from_utf8(htree_name(i)).expect("an ASCII name");
+        std::fs::write(tree.join("bigdir").join(name), b"").expect("write a name");
+    }
+
+    let image = dir.path().join("sealed.img");
+    let out = tool("mke2fs")
+        .args(["-q", "-F", "-t", "ext4", "-b", "1024", "-I", "256"])
+        .arg("-d")
+        .arg(&tree)
+        .args(["-U", "f0e17055-0000-4000-8000-000000000000"])
+        .arg(&image)
+        .arg("16M")
+        .output()
+        .expect("spawn mke2fs");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let indexed = tool("e2fsck")
+        .args(["-f", "-y", "-D"])
+        .arg(&image)
+        .output()
+        .expect("spawn e2fsck -D");
+    assert!(matches!(indexed.status.code(), Some(0 | 1)));
+    let value: Vec<u8> = (0..800).map(|i| (i % 251) as u8).collect();
+    let value_path = dir.path().join("value.bin");
+    std::fs::write(&value_path, &value).expect("write the value");
+    run_debugfs(
+        &image,
+        dir.path(),
+        "ea.txt",
+        &format!("ea_set -f {} /x user.big\n", value_path.display()),
+    );
+    e2fsck_clean(&image).expect("the fixture is clean");
+    let pristine = std::fs::read(&image).expect("read the fixture");
+
+    // Where each object is, out of the fixture as a strict read finds it.
+    let block = 1024usize;
+    let (inode_at, extent_node, dir_block, index_root, xattr_block) = {
+        let mut reader = Reader::open(std::io::Cursor::new(pristine.as_slice())).expect("open");
+        assert!(
+            reader.feature().has_metadata_csum(),
+            "the fixture is checksummed"
+        );
+        read_whole(&mut reader).expect("the fixture reads strictly");
+        let inode_size = usize::from(reader.superblock().inode_size);
+        let per_group = reader.superblock().inodes_per_group;
+        let (number, _) = reader.lookup(b"/d/f.txt").expect("lookup /d/f.txt");
+        let table = reader
+            .group_descriptor((number - 1) / per_group)
+            .expect("its group")
+            .inode_table as usize;
+        let inode_at = table * block + ((number - 1) % per_group) as usize * inode_size;
+        let (_, frag) = reader.lookup(b"/frag.bin").expect("lookup /frag.bin");
+        let word =
+            |area: &[u8], at: usize| u32::from_le_bytes(area[at..at + 4].try_into().unwrap());
+        assert!(
+            u16::from_le_bytes([frag.block[6], frag.block[7]]) >= 1,
+            "the file's extents are in a leaf of their own"
+        );
+        let extent_node = u64::from(word(&frag.block, 16));
+        let (_, d) = reader.lookup(b"/d").expect("lookup /d");
+        let (_, bigdir) = reader.lookup(b"/bigdir").expect("lookup /bigdir");
+        assert_ne!(
+            bigdir.flags.bits() & 0x1000,
+            0,
+            "the checker indexed /bigdir"
+        );
+        let (_, x) = reader.lookup(b"/x").expect("lookup /x");
+        assert_ne!(x.file_acl, 0, "the value is in an attribute block");
+        (
+            inode_at,
+            extent_node as usize,
+            first_blocks(&d)[0] as usize,
+            first_blocks(&bigdir)[0] as usize,
+            x.file_acl as usize,
+        )
+    };
+    let extent_room = {
+        let at = extent_node * block;
+        usize::from(u16::from_le_bytes([pristine[at + 4], pristine[at + 5]]))
+    };
+    let cases: [(&str, usize, &str); 6] = [
+        // The time the filesystem was last written.
+        ("superblock", 1024 + 0x30, "superblock"),
+        // The file's modification time.
+        ("inode", inode_at + 0x10, "inode"),
+        // The last slot of the leaf, past its entries.
+        (
+            "extent node",
+            extent_node * block + 12 * extent_room,
+            "extent node",
+        ),
+        // Slack in the last record, before the block's tail.
+        (
+            "directory block",
+            dir_block * block + block - 13,
+            "directory block",
+        ),
+        // The index root's flags word, which no read follows.
+        ("index root", index_root * block + 31, "directory block"),
+        // Between the attribute block's entries and its values.
+        ("attribute block", xattr_block * block + 128, "xattr block"),
+    ];
+    for (what, at, object) in cases {
+        let mut damaged = pristine.clone();
+        damaged[at] ^= 0x02;
+        std::fs::write(&image, &damaged).expect("write the damage");
+        assert!(
+            e2fsck_clean(&image).is_err(),
+            "{what}: the checker refuses it"
+        );
+
+        let strictly = Reader::open(std::io::Cursor::new(damaged.as_slice()))
+            .and_then(|mut reader| read_whole(&mut reader));
+        assert!(
+            matches!(
+                &strictly,
+                Err(ReadError::ChecksumMismatch { object: o, .. }) if *o == object
+            ),
+            "{what}: a strict read refuses it, got {strictly:?}"
+        );
+
+        let options = OpenOptions::new().policy(ReadPolicy::Lenient);
+        let mut reader = Reader::open_with(std::io::Cursor::new(damaged.as_slice()), &options)
+            .unwrap_or_else(|e| panic!("{what}: a lenient open: {e}"));
+        read_whole(&mut reader).unwrap_or_else(|e| panic!("{what}: a lenient read: {e}"));
+        let kept = reader.passed_deviations().findings();
+        assert!(
+            kept.iter()
+                .any(|f| f.detail.starts_with(object) && f.detail.contains("checksum mismatch")),
+            "{what}: a lenient read keeps it, kept {kept:?}"
+        );
+    }
+}

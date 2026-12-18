@@ -1368,7 +1368,13 @@ fn an_attribute_in_no_namespace_this_host_knows_is_refused_or_left_out_by_name()
             b"0083;00000000;Safari;".to_vec(),
         )
         .file(b"/plain".to_vec(), b"plain\n".to_vec(), mine(0o644));
-    let mut image = format(source, 16 * MIB, opts())
+    // Without checksums, so the entry as it is edited is what a read meets.
+    let mut options = opts();
+    options.feature = ferrosys::ext::FeatureSet::DEFAULT
+        .with_feature("metadata_csum", false)
+        .and_then(|f| f.with_feature("metadata_csum_seed", false))
+        .expect("known names");
+    let mut image = format(source, 16 * MIB, options)
         .expect("format the image")
         .into_bytes();
     // An entry is sixteen bytes of header and then its stored name; the name index is the

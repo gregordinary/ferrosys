@@ -267,6 +267,10 @@ pub struct Inode {
     /// carries no inline attributes; otherwise the full region including its magic
     /// header, as produced by the xattr encoder.
     pub inline_xattr: Vec<u8>,
+    /// The number a reader loaded this inode at: what the checksums of the blocks it maps
+    /// are seeded with, and what a deviation met in it is named by. Zero for an inode no
+    /// reader loaded, whose blocks no checksum is asked of.
+    pub(crate) number: u32,
 }
 
 impl Inode {
@@ -351,6 +355,7 @@ impl Inode {
             block: [0u8; Self::BLOCK_BYTES],
             checksum: 0,
             inline_xattr: Vec::new(),
+            number: 0,
         }
     }
 
@@ -566,6 +571,7 @@ impl Inode {
             block,
             checksum,
             inline_xattr,
+            number: 0,
         })
     }
 }
