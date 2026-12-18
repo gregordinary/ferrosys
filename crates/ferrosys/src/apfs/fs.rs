@@ -846,8 +846,8 @@ impl<R: Read + Seek> Reader<R> {
             fault,
         };
         let (mut fault, mut misfiled) = (None, false);
-        // What a lenient read goes past, each with the inode its entry names, up to the most an
-        // account of them holds and one more to say so.
+        // What a lenient read goes past, each with the inode its entry names: every one, kept
+        // in the account once the tree is read, which bounds what it holds and counts each.
         let mut passed: Vec<(Severity, u64, String)> = Vec::new();
         let (under_hash, every);
         let target: btree::Target<'_> = match under {
@@ -883,9 +883,7 @@ impl<R: Read + Seek> Reader<R> {
                                 fault = Some(what);
                                 return Ok(false);
                             }
-                            if passed.len() <= PassedDeviations::MAX {
-                                passed.push((severity, entry.file_id, what));
-                            }
+                            passed.push((severity, entry.file_id, what));
                         }
                         Ok(visit(entry))
                     }
@@ -6412,6 +6410,35 @@ mod tests {
         }
         assert_eq!(reader.lookup(b"/hello").expect("found").inode, 16);
         assert!(!reader.scan().anomalies().is_empty());
+    }
+
+    #[test]
+    fn every_entry_a_lenient_listing_goes_past_is_counted_past_what_the_account_holds() {
+        // More entries filed under another hash than an account holds: the account keeps the
+        // most it holds and says there were more, and counts every one the listing went past.
+        let entries = PassedDeviations::MAX as u64 + 50;
+        let mut forge = Forge::populated();
+        forge.per_leaf = Some(24);
+        let other = forge::name_hash(b"elsewhere");
+        for i in 0..entries {
+            let name = format!("astray-{i}");
+            forge.add(forge::inode(100 + i, 2, 0o100_644, 0, None, &[]));
+            let mut record = forge::entry(2, name.as_bytes(), 100 + i, forge::DT_REG, None);
+            let len = get_u32(&record.0, 8) & 0x3FF;
+            put_u32(&mut record.0, 8, (other << 10) | len);
+            forge.add(record);
+        }
+        forge.settle();
+        let mut sound = open(&Forge::populated());
+        let root = sound.root().expect("a root");
+        let base = sound.read_dir(&root).expect("lists").len() as u64;
+        let mut reader = lenient(forge.image());
+        let listed = reader.read_dir(&root).expect("lists");
+        assert_eq!(listed.len() as u64, base + entries);
+        let passed = reader.passed_deviations();
+        assert_eq!(passed.findings().len(), PassedDeviations::MAX);
+        assert!(passed.has_more());
+        assert_eq!(passed.met(), entries);
     }
 
     #[test]
