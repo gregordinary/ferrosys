@@ -7,9 +7,9 @@
 
 use std::fs::File;
 
+use ferrosys::ext::Reader;
 use ferrosys::ext::ondisk::Inode;
-use ferrosys::ext::{Reader, WalkEntry};
-use ferrosys::{Attributes, NodeKind, Synthesis};
+use ferrosys::{Attributes, FsTree, NodeKind, Synthesis};
 
 use crate::extract::{Describe, Described};
 use crate::{Error, from_read};
@@ -34,9 +34,11 @@ impl Describe<Reader<File>> for Family {
         path: &[u8],
         _synthesis: &Synthesis,
     ) -> Result<Described, Error> {
-        let (number, inode) = reader.lookup_no_follow(path).map_err(from_read)?;
+        // The lookup holds the inode to what its entry says of it, as the walk does, so a path
+        // names what the listing would show there.
+        let (_, inode) = reader.lookup_no_follow(path).map_err(from_read)?;
         let xattrs = reader.xattrs(&inode).map_err(from_read)?;
-        describe(reader, path.to_vec(), number, &inode, xattrs)
+        describe(reader, path.to_vec(), &inode, xattrs)
     }
 
     fn each(
@@ -46,20 +48,21 @@ impl Describe<Reader<File>> for Family {
         xattrs: bool,
         visit: &mut dyn FnMut(Described) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        reader
-            .walk_with(|reader, e: WalkEntry| -> Result<(), Walked> {
-                let attrs = if xattrs {
-                    reader.xattrs(&e.inode)?
-                } else {
-                    Vec::new()
-                };
-                visit(describe(reader, e.path, e.number, &e.inode, attrs).map_err(Walked::Visit)?)
-                    .map_err(Walked::Visit)
-            })
-            .map_err(|walked| match walked {
-                Walked::Read(e) => from_read(e),
-                Walked::Visit(e) => e,
-            })
+        // The walk an extraction takes, so a listing shows what an extraction writes and passes
+        // over what it passes over. It yields the root first under the empty path, which is
+        // what a sink needs and what a listing does not: a listing lists names, and the root
+        // has none.
+        reader.walk_tree::<Error, _>(|reader, entry| {
+            if entry.path.is_empty() {
+                return Ok(());
+            }
+            let attrs = if xattrs {
+                reader.xattrs(&entry.node).map_err(from_read)?
+            } else {
+                Vec::new()
+            };
+            visit(describe(reader, entry.path, &entry.node, attrs)?)
+        })
     }
 }
 
@@ -71,7 +74,6 @@ impl Describe<Reader<File>> for Family {
 fn describe(
     reader: &mut Reader<File>,
     path: Vec<u8>,
-    number: u32,
     inode: &Inode,
     xattrs: Vec<ferrosys::Xattr>,
 ) -> Result<Described, Error> {
@@ -86,7 +88,7 @@ fn describe(
         kind,
         size: inode.size,
         attrs: Attributes::read(reader.metadata(inode), xattrs),
-        number: Some(u64::from(number)),
+        number: inode.number().map(u64::from),
         links: Some(u32::from(inode.links_count)),
         target,
         blocks: Some(inode.blocks),
@@ -120,18 +122,4 @@ fn kind_of(reader: &Reader<File>, inode: &Inode) -> Option<NodeKind> {
         IFSOCK => NodeKind::Socket,
         _ => return None,
     })
-}
-
-/// A walk's failure: the reader's own, or the listing's.
-enum Walked {
-    /// The reader refused what it walked.
-    Read(ferrosys::ext::ReadError),
-    /// Describing or writing an entry failed.
-    Visit(Error),
-}
-
-impl From<ferrosys::ext::ReadError> for Walked {
-    fn from(e: ferrosys::ext::ReadError) -> Self {
-        Walked::Read(e)
-    }
 }

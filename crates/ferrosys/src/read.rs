@@ -434,8 +434,8 @@ type JudgedLeaf = (
 /// What a directory's hash index says about one name.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Indexed {
-    /// A leaf the index leads to holds the name, under this inode.
-    Found(u32),
+    /// A leaf the index leads to holds the name, under this inode, recording this type.
+    Found(u32, FileType),
     /// The leaves the index leads to do not hold the name.
     Absent,
     /// The directory has no index this reader can follow.
@@ -1795,9 +1795,11 @@ pub enum ReadError {
     /// them, and its length as the inode's size. The pinned `e2fsck` calls a link invalid where
     /// the two disagree, in either place, and where the target is empty (observed). No path
     /// holds a NUL, so whoever takes the longer of the two has a target no host creates.
-    #[error("a symbolic link's target {fault}")]
+    #[error("inode {inode} is a symbolic link whose target {fault}")]
     #[non_exhaustive]
     BadLinkTarget {
+        /// The link, where the read knows its number: zero for an inode no reader loaded.
+        inode: u32,
         /// What is wrong with it.
         fault: &'static str,
     },
@@ -2591,9 +2593,17 @@ impl ReadError {
             // An inline inode's content, a link's target and an attribute's value inode are
             // each a structure a read follows and cannot here, in the inode or the attribute
             // that names it.
-            ReadError::BadInlineData { .. } | ReadError::BadLinkTarget { .. } => {
+            ReadError::BadInlineData { .. } => {
                 (Severity::Structural, Category::Inode, Location::default())
             }
+            ReadError::BadLinkTarget { inode, .. } => (
+                Severity::Structural,
+                Category::Inode,
+                Location {
+                    inode: (*inode != 0).then_some(*inode),
+                    ..Location::default()
+                },
+            ),
             ReadError::BadValueInode { inode, .. } => (
                 Severity::Structural,
                 Category::Xattr,
@@ -3544,7 +3554,23 @@ impl<R: Read + Seek> Reader<R> {
     /// [`pass`](Self::pass), for a deviation met in inode `ino`'s own structures: what is kept
     /// names the inode as well as wherever the error itself points.
     fn pass_at(&mut self, err: ReadError, ino: u32) -> Result<(), ReadError> {
-        self.pass_as(anomaly_at_inode(&err, ino), err)
+        self.pass_named(err, ino, None)
+    }
+
+    /// [`pass_at`](Self::pass_at), for a deviation of the entry at `path` where the read knows
+    /// it: what is kept names the path as well, so an entry the read passes over and hands out
+    /// to no one is named all the same.
+    fn pass_named(
+        &mut self,
+        err: ReadError,
+        ino: u32,
+        path: Option<&[u8]>,
+    ) -> Result<(), ReadError> {
+        let mut anomaly = anomaly_at_inode(&err, ino);
+        if let Some(path) = path {
+            anomaly.detail = format!("{}: {}", crate::escape::printable(path), anomaly.detail);
+        }
+        self.pass_as(anomaly, err)
     }
 
     /// [`pass`](Self::pass), with the deviation `err` classified as `anomaly`.
@@ -6523,6 +6549,31 @@ impl<R: Read + Seek> Reader<R> {
         Ok(())
     }
 
+    /// Hold inode `number`, which is `inode`, to what the entry leading to it says of it, where
+    /// the entry records `recorded`: that it is some kind of file, and the kind the entry
+    /// records. A walk and a lookup each ask it of every entry they follow, so the two give one
+    /// account of one entry. `path`, where the read knows it, names the entry in what a
+    /// lenient read keeps.
+    fn hold_entry(
+        &mut self,
+        number: u32,
+        recorded: FileType,
+        inode: &Inode,
+        path: Option<&[u8]>,
+    ) -> Result<(), ReadError> {
+        let fault = if !names_a_file_type(inode.mode) {
+            ReadError::BadInodeType {
+                inode: number,
+                file_type: inode.mode & 0o170000,
+            }
+        } else if let Some(fault) = self.entry_type_fault(number, recorded, inode.mode) {
+            fault
+        } else {
+            return Ok(());
+        };
+        self.pass_named(fault, number, path)
+    }
+
     /// Where the type `recorded` by an entry naming inode `inode` is not the one its `mode`
     /// gives it, on a filesystem whose entries record types. An entry that records none says
     /// nothing to disagree with.
@@ -7660,7 +7711,10 @@ impl<R: Read + Seek> Reader<R> {
         };
         Ok((
             target,
-            fault.map(|fault| ReadError::BadLinkTarget { fault }),
+            fault.map(|fault| ReadError::BadLinkTarget {
+                inode: inode.number,
+                fault,
+            }),
         ))
     }
 
@@ -8158,30 +8212,34 @@ impl<R: Read + Seek> Reader<R> {
 
     /// Whether the shared frame shows the node inode `number` is, or a read goes on past it: a
     /// name leading to no kind of file, or to a link whose target does not read, names nothing
-    /// a tree can be written out as.
+    /// a tree can be written out as. What a lenient read goes on past is kept under the inode,
+    /// and under `path` where the read knows it, since nothing is handed out to name it.
     ///
     /// A strict read refuses the first here, and the second where the target is read, so it is
     /// shown a link whatever its target. A source that failed is not the link's fault, and an
     /// encrypted target is what it should be: each is the error of whatever reads the target.
-    fn shows(&mut self, number: u32, inode: &Inode) -> Result<bool, ReadError> {
-        if !names_a_file_type(inode.mode) {
-            self.pass(ReadError::BadInodeType {
+    fn shows(
+        &mut self,
+        number: u32,
+        inode: &Inode,
+        path: Option<&[u8]>,
+    ) -> Result<bool, ReadError> {
+        let fault = if !names_a_file_type(inode.mode) {
+            ReadError::BadInodeType {
                 inode: number,
                 file_type: inode.mode & 0o170000,
-            })?;
-            return Ok(false);
-        }
-        if self.policy == ReadPolicy::Lenient && is_symlink(inode) {
-            return match self.read_symlink(inode) {
-                Ok(_) | Err(ReadError::Encrypted { .. }) => Ok(true),
-                Err(e) if e.anomaly().category == Category::Source => Err(e),
-                Err(e) => {
-                    self.note(&e);
-                    Ok(false)
-                }
-            };
-        }
-        Ok(true)
+            }
+        } else if self.policy == ReadPolicy::Lenient && is_symlink(inode) {
+            match self.read_symlink(inode) {
+                Ok(_) | Err(ReadError::Encrypted { .. }) => return Ok(true),
+                Err(e) if e.anomaly().category == Category::Source => return Err(e),
+                Err(e) => e,
+            }
+        } else {
+            return Ok(true);
+        };
+        self.pass_named(fault, number, path)?;
+        Ok(false)
     }
 
     /// What a read does with a directory record's fault: refuse it where the policy is fatal
@@ -8380,18 +8438,18 @@ impl<R: Read + Seek> Reader<R> {
             let Some(leaf) = self.index_block(&index, entries[*at].block, None)? else {
                 return Ok(Indexed::Unusable);
             };
-            let mut found = 0;
+            let mut found = (0, FileType::Unknown);
             let place = Place::of_block(u64::from(entries[*at].block), whose);
             let hit = self.read_entries(&leaf, place, false, &mut |entry: Entry| {
                 Ok(if entry.name == name {
-                    found = entry.inode;
+                    found = (entry.inode, entry.file_type);
                     std::ops::ControlFlow::Break(())
                 } else {
                     std::ops::ControlFlow::Continue(())
                 })
             })?;
             if hit.is_break() {
-                return Ok(Indexed::Found(found));
+                return Ok(Indexed::Found(found.0, found.1));
             }
             let next = match self.next_leaf(&index, &mut path)? {
                 Step::Leaf(next) => next,
@@ -8876,33 +8934,18 @@ impl<R: Read + Seek> crate::resolve::Resolve for Reader<R> {
         dir: &Self::Node,
         name: &[u8],
     ) -> Result<Option<Self::Node>, ReadError> {
-        match self.find_indexed(dir.0, &dir.1, name)? {
-            Indexed::Found(ino) => return Ok(Some((ino, self.inode(ino)?))),
+        let found = match self.find_indexed(dir.0, &dir.1, name)? {
+            Indexed::Found(ino, recorded) => Some((ino, recorded)),
             Indexed::Absent => return Ok(None),
-            Indexed::Unusable => {}
-        }
-        // Streamed with an early stop rather than listed and searched: a resolution asks
-        // for one name, and a large directory read whole per component would cost every
-        // entry's allocation to use one of them.
-        let mut found = None;
-        let mut map = self.listed_map(&dir.1)?;
-        self.hold_map(&mut map)?;
-        let whose = Whose {
-            own: Some(dir.0),
-            parent: None,
+            Indexed::Unusable => self.find_listed(dir, name)?,
         };
-        self.for_each_dir_entry(&dir.1, map, whose, |e| {
-            Ok(if e.name == name {
-                found = Some(e.inode);
-                std::ops::ControlFlow::Break(())
-            } else {
-                std::ops::ControlFlow::Continue(())
-            })
-        })?;
-        match found {
-            Some(ino) => Ok(Some((ino, self.inode(ino)?))),
-            None => Ok(None),
-        }
+        let Some((ino, recorded)) = found else {
+            return Ok(None);
+        };
+        // The inode is held to what its entry says of it as a walk holds it.
+        let inode = self.inode(ino)?;
+        self.hold_entry(ino, recorded, &inode, None)?;
+        Ok(Some((ino, inode)))
     }
 
     fn read_link(&mut self, node: &Self::Node, path: &[u8]) -> Result<Option<Vec<u8>>, ReadError> {
@@ -8933,6 +8976,36 @@ impl<R: Read + Seek> crate::resolve::Resolve for Reader<R> {
         ReadError::SymlinkLoop {
             path: path.to_vec(),
         }
+    }
+}
+
+impl<R: Read + Seek> Reader<R> {
+    /// The inode the entry `name` of directory `dir` names, and the type the entry records,
+    /// found by reading the directory's entries in order until it is met.
+    fn find_listed(
+        &mut self,
+        dir: &(u32, Inode),
+        name: &[u8],
+    ) -> Result<Option<(u32, FileType)>, ReadError> {
+        // Streamed with an early stop rather than listed and searched: a resolution asks
+        // for one name, and a large directory read whole per component would cost every
+        // entry's allocation to use one of them.
+        let mut found = None;
+        let mut map = self.listed_map(&dir.1)?;
+        self.hold_map(&mut map)?;
+        let whose = Whose {
+            own: Some(dir.0),
+            parent: None,
+        };
+        self.for_each_dir_entry(&dir.1, map, whose, |e| {
+            Ok(if e.name == name {
+                found = Some((e.inode, e.file_type));
+                std::ops::ControlFlow::Break(())
+            } else {
+                std::ops::ControlFlow::Continue(())
+            })
+        })?;
+        Ok(found)
     }
 }
 
@@ -9002,16 +9075,8 @@ impl<R: Read + Seek> crate::walk::Walk for Reader<R> {
         let inode = self.inode(number)?;
         // A name leading to an inode that is no kind of file is a tree with a hole where
         // the name is. A strict walk refuses it, and a lenient one hands the inode out as
-        // it is recorded, for a caller that reads inodes.
-        if !names_a_file_type(inode.mode) {
-            let err = ReadError::BadInodeType {
-                inode: number,
-                file_type: inode.mode & 0o170000,
-            };
-            self.pass(err)?;
-        } else if let Some(fault) = self.entry_type_fault(number, recorded, inode.mode) {
-            self.pass(fault)?;
-        }
+        // it is recorded, for a caller that reads inodes, and keeps the fault under its path.
+        self.hold_entry(number, recorded, &inode, Some(&path))?;
         self.hold_file_size(&inode)?;
         Ok(Placed {
             entry: WalkEntry {
@@ -9251,7 +9316,7 @@ impl<R: Read + Seek> FsTree for Reader<R> {
         // the length of the walk and unwraps them at the end, so a failure of the
         // filesystem and a failure of the sink each reach the caller as itself.
         let outcome = self.walk_with::<WalkFail<E>>(|reader, entry| {
-            if !reader.shows(entry.number, &entry.inode)? {
+            if !reader.shows(entry.number, &entry.inode, Some(&entry.path))? {
                 return Ok(());
             }
             let node = tree_entry(reader, entry).map_err(WalkFail::Tree)?;
@@ -9312,7 +9377,7 @@ impl<R: Read + Seek> FsTree for Reader<R> {
         let mut out = Vec::new();
         for (name, number) in crate::tree::listed(Family::Ext, self.policy, entries)? {
             let inode = self.inode(number)?;
-            if !self.shows(number, &inode)? {
+            if !self.shows(number, &inode, None)? {
                 continue;
             }
             let kind = node_kind(self, number, &inode)?;
@@ -11882,7 +11947,7 @@ mod tests {
         for entry in listed.iter().filter(|e| e.name != b"." && e.name != b"..") {
             assert_eq!(
                 r.find_in(&dir, &entry.name).unwrap(),
-                Indexed::Found(entry.inode),
+                Indexed::Found(entry.inode, entry.file_type),
                 "{}",
                 String::from_utf8_lossy(&entry.name)
             );
@@ -11901,7 +11966,7 @@ mod tests {
         reads.borrow_mut().clear();
         assert!(matches!(
             r.find_indexed(number, &dir, held).unwrap(),
-            Indexed::Found(_)
+            Indexed::Found(..)
         ));
         let read = reads.borrow().len();
         assert!(
@@ -11971,11 +12036,10 @@ mod tests {
             let want = listed
                 .iter()
                 .find(|e| e.name == name(suffix))
-                .expect("listed")
-                .inode;
+                .expect("listed");
             assert_eq!(
                 r.find_in(&dir, &name(suffix)).unwrap(),
-                Indexed::Found(want),
+                Indexed::Found(want.inode, want.file_type),
                 "{suffix}"
             );
         }
@@ -12044,7 +12108,7 @@ mod tests {
         let (_, dir) = r.lookup(b"/d").unwrap();
         for name in &ends {
             assert!(
-                matches!(r.find_in(&dir, name).unwrap(), Indexed::Found(_)),
+                matches!(r.find_in(&dir, name).unwrap(), Indexed::Found(..)),
                 "{}",
                 String::from_utf8_lossy(name)
             );
@@ -13152,6 +13216,86 @@ mod tests {
         }
     }
 
+    /// Stamp the directory block `phys` of directory `dir` in `bytes`, a block of entries, with
+    /// the checksum of what it holds now, as [`reseal_inode`] does an inode.
+    fn reseal_dir_leaf(bytes: &mut [u8], dir: u32, phys: u64) {
+        let (seed, bs) = {
+            let mut r = leniently(bytes);
+            let generation = r.inode(dir).unwrap().generation;
+            (
+                recipe::inode_seed(&r.checksummer(), dir, generation),
+                r.block_size,
+            )
+        };
+        let at = phys as usize * bs;
+        let sum = crate::crc32c::crc32c(seed, &bytes[at..at + bs - DIR_TAIL_LEN]);
+        crate::ondisk::put_u32(&mut bytes[at..], bs - 4, sum);
+    }
+
+    #[test]
+    fn a_lookup_holds_the_entry_it_follows_as_a_walk_does() {
+        // A walk holds the inode each entry leads to to what the entry records of it, and a
+        // lookup of the same name is held to the same: through a directory read entry by entry,
+        // and through a hash index. A strict lookup refuses the entry, and a lenient one keeps
+        // it and answers the inode.
+        let m = Metadata::new(0o644, Timestamp::from_secs(1_700_000_000));
+        let source = TreeBuilder::new()
+            .file(b"/f".to_vec(), b"y".to_vec(), m)
+            .file(b"/g".to_vec(), b"z".to_vec(), m);
+        let plain = format(source, 16 * MIB, opts_no_csum())
+            .unwrap()
+            .into_bytes();
+        let typed = record_at(&plain, b"/", b"f") + 7;
+        let untyped = {
+            let number = leniently(&plain).lookup(b"/g").unwrap().0;
+            inode_offset(&plain, number)
+        };
+        let cases: [(&str, &[u8], Damage<'_>); 2] = [
+            ("another type", b"/f", &|b| b[typed] = 2),
+            ("no type", b"/g", &|b| b[untyped..untyped + 2].fill(0)),
+        ];
+        for (what, path, damage) in cases {
+            let mut bytes = plain.clone();
+            damage(&mut bytes);
+            let mut r = Reader::open(std::io::Cursor::new(&bytes)).unwrap();
+            let looked = r.lookup(path);
+            assert!(
+                matches!(
+                    looked,
+                    Err(ReadError::DirEntryType { .. } | ReadError::BadInodeType { .. })
+                ),
+                "{what}: {looked:?}"
+            );
+            let mut r = leniently(&bytes);
+            r.lookup(path).expect("a lenient lookup");
+            assert!(!r.passed_deviations().is_empty(), "{what}");
+        }
+
+        // Through an index.
+        let mut bytes = two_level_directory();
+        let name = &big_entry(417)[b"/bigdir/".len()..];
+        let at = bytes
+            .windows(name.len())
+            .position(|w| w == name)
+            .expect("the name is in the image");
+        bytes[at - 1] = 2;
+        let dir = leniently(&bytes).lookup(b"/bigdir").unwrap().0;
+        reseal_dir_leaf(&mut bytes, dir, (at / 1024) as u64);
+        let mut r = Reader::open(std::io::Cursor::new(&bytes)).unwrap();
+        let (_, inode) = r.lookup(b"/bigdir").unwrap();
+        assert!(matches!(
+            r.find_indexed(dir, &inode, name).unwrap(),
+            Indexed::Found(_, FileType::Dir)
+        ));
+        assert!(matches!(
+            r.lookup(&big_entry(417)),
+            Err(ReadError::DirEntryType { recorded: 2, .. })
+        ));
+        let mut r = leniently(&bytes);
+        r.lookup(&big_entry(417)).expect("a lenient lookup");
+        assert!(!r.passed_deviations().is_empty());
+    }
+
     #[test]
     fn a_links_target_ends_where_its_size_says() {
         // A target kept in the inode and one kept in a block. The bytes of a link run to a
@@ -13204,7 +13348,10 @@ mod tests {
                     let mut r = Reader::open(std::io::Cursor::new(&bytes)).unwrap();
                     let inode = r.inode(number).unwrap();
                     assert!(
-                        matches!(r.read_symlink(&inode), Err(ReadError::BadLinkTarget { fault }) if fault == says),
+                        matches!(
+                            r.read_symlink(&inode),
+                            Err(ReadError::BadLinkTarget { inode, fault }) if fault == says && inode == number
+                        ),
                         "{what}"
                     );
                     assert!(scan_says(&bytes, says), "{what}");
@@ -13303,9 +13450,10 @@ mod tests {
             file_type: 0,
         }
         .to_string();
+        // Nothing is handed out under the name, so what is kept names it.
         let passed = r.passed_deviations().findings();
         assert_eq!(passed.len(), 1, "{passed:?}");
-        assert_eq!(passed[0].detail, says);
+        assert_eq!(passed[0].detail, format!("/d/b: {says}"));
         let dir = r.lookup(b"/d").unwrap().1;
         let listed: Vec<Vec<u8>> = r.list(&dir).unwrap().into_iter().map(|c| c.name).collect();
         assert_eq!(listed, [b"a", b"c"]);

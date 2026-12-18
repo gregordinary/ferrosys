@@ -3068,6 +3068,105 @@ fn a_file_reached_past_a_deviation_is_named_whatever_its_content_holds() {
     );
 }
 
+#[test]
+fn an_ext_listing_passes_over_what_an_extraction_does_and_names_it() {
+    // One file whose inode records no type, and one link whose target, kept in a block of its
+    // own, is all zeros: nothing a tree can be written out as. Strictly every read of either
+    // refuses. Leniently the listing and the extraction take the same walk: both pass over the
+    // two, write or list every other name, name the two on the standard error, and exit 1.
+    let dir = scratch();
+    let archive = at(&dir, "tree.tar");
+    let mut b = tar::Builder::new(Vec::new());
+    for name in ["a", "b", "c"] {
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(tar::EntryType::Regular);
+        h.set_size(1);
+        h.set_mode(0o644);
+        h.set_uid(0);
+        h.set_gid(0);
+        h.set_mtime(1_700_000_000);
+        h.set_cksum();
+        b.append_data(&mut h, name, &b"x"[..]).expect("append");
+    }
+    let mut h = tar::Header::new_gnu();
+    h.set_entry_type(tar::EntryType::Symlink);
+    h.set_mode(0o777);
+    h.set_uid(0);
+    h.set_gid(0);
+    h.set_size(0);
+    h.set_mtime(1_700_000_000);
+    h.set_path("link").expect("a name");
+    h.set_link_name("a".repeat(80)).expect("a target");
+    h.set_cksum();
+    b.append(&h, std::io::empty()).expect("append");
+    std::fs::write(&archive, b.into_inner().expect("archive")).expect("write");
+    let image = at(&dir, "fs.img");
+    let path = image.to_str().expect("a text path");
+    ok(&[
+        "format",
+        "--size",
+        "16M",
+        "--uuid",
+        UUID,
+        "--time",
+        TIME,
+        "-O",
+        "^metadata_csum,^metadata_csum_seed",
+        "--from-tar",
+        archive.to_str().expect("a text path"),
+        path,
+    ]);
+    let mut bytes = std::fs::read(&image).expect("read");
+    let typeless = inode_offset(path, &bytes, "/b");
+    // The link's one block, which its extent root's only leaf starts at.
+    let link = inode_offset(path, &bytes, "/link") + 0x28 + 12 + 8;
+    let target = u32::from_le_bytes(bytes[link..link + 4].try_into().expect("four bytes"));
+    bytes[typeless..typeless + 2].fill(0);
+    let at_target = target as usize * 4096;
+    bytes[at_target..at_target + 4096].fill(0);
+    std::fs::write(&image, &bytes).expect("write");
+
+    for args in [
+        &["extract", path, "--strict", "--list"][..],
+        &["extract", path, "--strict", "--to-tar", "-"],
+        &["extract", path, "--strict", "--stat", "/b"],
+        &["extract", path, "--strict", "--stat", "/link"],
+    ] {
+        assert_eq!(code(&run(args)), IMAGE_BAD, "{args:?}");
+    }
+
+    let listed = run(&["extract", path, "--list"]);
+    assert_eq!(code(&listed), DEVIATED);
+    let names: Vec<String> = String::from_utf8(listed.stdout)
+        .expect("text")
+        .lines()
+        .filter_map(|line| line.rsplit(' ').next().map(str::to_string))
+        .collect();
+    assert_eq!(names, ["/a", "/c", "/lost+found"]);
+    let archived = run(&["extract", path, "--to-tar", "-"]);
+    assert_eq!(code(&archived), DEVIATED);
+    let members: Vec<String> = tar::Archive::new(archived.stdout.as_slice())
+        .entries()
+        .expect("entries")
+        .map(|member| {
+            let member = member.expect("a member");
+            String::from_utf8_lossy(&member.path_bytes()).into_owned()
+        })
+        .collect();
+    // An empty `/lost+found` is the format's own, and an archive leaves it out.
+    assert_eq!(members, ["./", "./a", "./c"]);
+    for said in [&listed.stderr, &archived.stderr] {
+        let said = String::from_utf8_lossy(said);
+        assert!(said.contains("/b: inode"), "{said}");
+        assert!(said.contains("/link: inode"), "{said}");
+    }
+    // A path names what a listing would: the inode that records no type is described as
+    // that, and the run says what it went past.
+    let stat = run(&["extract", path, "--stat", "/b"]);
+    assert_eq!(code(&stat), DEVIATED);
+    assert!(String::from_utf8_lossy(&stat.stdout).contains("unknown"));
+}
+
 /// What an archive cannot hold is met before the destination is touched, atomic or not: a
 /// socket is refused with nothing written.
 #[test]

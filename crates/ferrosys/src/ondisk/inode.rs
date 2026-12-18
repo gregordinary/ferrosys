@@ -276,6 +276,17 @@ pub struct Inode {
 impl Inode {
     /// Size of the `i_block` mapping area in bytes.
     pub const BLOCK_BYTES: usize = 60;
+
+    /// The number a reader loaded this inode at, or `None` for an inode no reader loaded.
+    #[must_use]
+    pub const fn number(&self) -> Option<u32> {
+        if self.number == 0 {
+            None
+        } else {
+            Some(self.number)
+        }
+    }
+
     /// Byte offset of the `i_block` area within the inode.
     pub const BLOCK_OFFSET: usize = 0x28;
 
