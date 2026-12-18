@@ -7,7 +7,6 @@
 
 use std::fs::File;
 
-use ferrosys::apfs::ondisk::split_device;
 use ferrosys::apfs::{Node, Reader};
 use ferrosys::{Attributes, FsTree, NodeKind, Synthesis};
 
@@ -27,7 +26,8 @@ impl Describe<Reader<File>> for Family {
         // Not following a link in the last component, so a listing of a path naming a link
         // describes the link, which is what every other family answering this question answers.
         let node = reader.lookup_no_follow(path).map_err(from_apfs_read)?;
-        describe(reader, path.to_vec(), node, true)
+        let kind = reader.kind(&node).map_err(from_apfs_read)?;
+        describe(reader, path.to_vec(), node, kind, true)
     }
 
     fn each(
@@ -42,22 +42,21 @@ impl Describe<Reader<File>> for Family {
             if entry.path.is_empty() {
                 return Ok(());
             }
-            visit(describe(reader, entry.path, entry.node, xattrs)?)
+            visit(describe(
+                reader, entry.path, entry.node, entry.kind, xattrs,
+            )?)
         })
     }
 }
 
-/// One node as the shared description carries it.
+/// One node, which the reader calls `kind`, as the shared description carries it.
 fn describe(
     reader: &mut Reader<File>,
     path: Vec<u8>,
     node: Node,
+    kind: NodeKind,
     xattrs: bool,
 ) -> Result<Described, Error> {
-    // A compressed file whose header could not be read has no size to describe.
-    if let Some(Err(e)) = &node.compression {
-        return Err(from_apfs_read(e.clone()));
-    }
     let attributes = if xattrs {
         reader.xattrs(&node).map_err(from_apfs_read)?
     } else {
@@ -74,43 +73,21 @@ fn describe(
     let links = (!node.is_dir())
         .then(|| u32::try_from(node.links()).ok())
         .flatten();
+    // A file's length is the one the reader hands it out at, which for a node a lenient read
+    // has no kind of its own for is none.
+    let size = match kind {
+        NodeKind::File { size } => size,
+        _ => node.size(),
+    };
     Ok(Described {
         path,
-        kind: kind_of(&node),
-        size: node.size(),
+        kind: Some(kind),
+        size,
         attrs: Attributes::read(node.metadata(), attributes),
         number: Some(node.inode),
         links,
         target,
         blocks: None,
         flags: (node.value.bsd_flags != 0).then_some(node.value.bsd_flags),
-    })
-}
-
-/// The file-type bits of a mode, and the types they name.
-const IFMT: u16 = 0o170000;
-const IFDIR: u16 = 0o040000;
-const IFREG: u16 = 0o100000;
-const IFLNK: u16 = 0o120000;
-const IFCHR: u16 = 0o020000;
-const IFBLK: u16 = 0o060000;
-const IFIFO: u16 = 0o010000;
-const IFSOCK: u16 = 0o140000;
-
-/// What a node is, as the shared vocabulary names it. A device node's numbers come out of the
-/// device field Darwin packs them into.
-///
-/// `None` for a mode naming no file type at all, which an image read leniently can carry.
-fn kind_of(node: &Node) -> Option<NodeKind> {
-    let (major, minor) = split_device(node.device.unwrap_or(0));
-    Some(match node.value.mode & IFMT {
-        IFDIR => NodeKind::Directory,
-        IFREG => NodeKind::File { size: node.size() },
-        IFLNK => NodeKind::Symlink,
-        IFCHR => NodeKind::CharDevice { major, minor },
-        IFBLK => NodeKind::BlockDevice { major, minor },
-        IFIFO => NodeKind::Fifo,
-        IFSOCK => NodeKind::Socket,
-        _ => return None,
     })
 }

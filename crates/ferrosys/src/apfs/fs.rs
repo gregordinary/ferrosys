@@ -991,6 +991,31 @@ impl<R: Read + Seek> Reader<R> {
         crate::resolve::drive(self, path, false)
     }
 
+    /// What the shared frame calls `node`: the kind [`FsTree::walk_tree`], [`FsTree::list`] and
+    /// [`FsTree::find`] hand it out as.
+    ///
+    /// Two nodes have no kind of their own: one whose mode names no file type, and a
+    /// compressed file whose compression header does not read, which leaves it no size. Each
+    /// is the image's damage, and a strict read refuses it. A lenient one keeps the deviation
+    /// at the inode and answers a file of no length, so the name is handed out, and an
+    /// extraction names it, where it would otherwise be passed over.
+    ///
+    /// # Errors
+    ///
+    /// Under a strict policy, [`ReadError::BadRecord`] for a mode naming no file type, and
+    /// why a compressed file's header could not be read.
+    pub fn kind(&mut self, node: &Node) -> Result<NodeKind, ReadError> {
+        match node_kind(node) {
+            Ok(kind) => Ok(kind),
+            Err(err) if matches!(TreeError::from(err.clone()), TreeError::Malformed { .. }) => {
+                self.container
+                    .pass(classify(&err).1, Some(node.inode), err)?;
+                Ok(NodeKind::File { size: 0 })
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     /// Every extended attribute of `node`, in the order the tree holds them, with each
     /// stream attribute's bytes read in.
     ///
@@ -2819,19 +2844,6 @@ impl<R: Read + Seek> Reader<R> {
             .pass(Severity::Integrity, Some(node.inode), err)
     }
 
-    /// What the shared frame calls `node`, or [`None`] where it has no word for it and a lenient
-    /// read passes its name over: a mode naming no file type, and a compressed file whose
-    /// compression header, and so its size, could not be read.
-    fn kind_or_pass(&mut self, node: &Node) -> Result<Option<NodeKind>, ReadError> {
-        match node_kind(node) {
-            Ok(kind) => Ok(Some(kind)),
-            Err(err) => self
-                .container
-                .pass(classify(&err).1, Some(node.inode), err)
-                .map(|()| None),
-        }
-    }
-
     /// The names below `dir`, at `path`, as frontier elements in reverse listing order: each
     /// name, with the inode it names, the directory that names it, and the entry's type.
     fn pending_children(
@@ -4213,12 +4225,9 @@ impl<R: Read + Seek> FsTree for Reader<R> {
         let mut shared: BTreeMap<u64, u64> = BTreeMap::new();
         let outcome = self.walk_with::<WalkFail<E>, _>(|reader, entry| {
             let node = entry.node;
-            let Some(kind) = reader
-                .kind_or_pass(&node)
-                .map_err(|e| WalkFail::Tree(TreeError::from(e)))?
-            else {
-                return Ok(());
-            };
+            let kind = reader
+                .kind(&node)
+                .map_err(|e| WalkFail::Tree(TreeError::from(e)))?;
             let inode = node.inode;
             let links = node.links();
             let mut out = TreeEntry::new(entry.path, kind, node);
@@ -4254,6 +4263,16 @@ impl<R: Read + Seek> FsTree for Reader<R> {
     }
 
     fn compressed_form(&mut self, node: &Node) -> Result<Option<CompressedForm>, TreeError> {
+        // A compressed file whose header does not read is a file of no length to a lenient
+        // read, which `kind` has kept the deviation of, and a file of no length has no
+        // compressed form. A strict read refuses it here as `kind` does.
+        if let Some(Err(err)) = &node.compression {
+            return if self.policy().is_fatal(classify(err).1) {
+                Err(err.clone().into())
+            } else {
+                Ok(None)
+            };
+        }
         Ok(Reader::compressed_form(self, node)?)
     }
 
@@ -4275,7 +4294,7 @@ impl<R: Read + Seek> FsTree for Reader<R> {
             },
             other => TreeError::from(other),
         })?;
-        let kind = node_kind(&node)?;
+        let kind = self.kind(&node)?;
         Ok(Child::new(crate::tree::last_name(path), kind, node))
     }
 
@@ -4290,9 +4309,8 @@ impl<R: Read + Seek> FsTree for Reader<R> {
             // its parent.
             let node = self.inode(file_id)?;
             self.hold_parent(&node, dir.inode)?;
-            if let Some(kind) = self.kind_or_pass(&node)? {
-                out.push(Child::new(name, kind, node));
-            }
+            let kind = self.kind(&node)?;
+            out.push(Child::new(name, kind, node));
         }
         Ok(out)
     }
@@ -4844,9 +4862,70 @@ mod tests {
             Err(ReadError::BadCompressed { .. })
         ));
         assert!(matches!(
-            node_kind(&node),
+            reader.kind(&node),
             Err(ReadError::BadCompressed { .. })
         ));
+        assert!(matches!(
+            FsTree::find(&mut reader, b"/packed"),
+            Err(TreeError::Malformed { .. })
+        ));
+        assert!(matches!(
+            FsTree::compressed_form(&mut reader, &node),
+            Err(TreeError::Malformed { .. })
+        ));
+        assert!(reader.walk_tree::<TreeError, _>(|_, _| Ok(())).is_err());
+        // A lenient read hands it out as a file of no length, whose name a listing, a lookup
+        // and a walk all give, with no compressed form, and keeps the deviation at the file.
+        let mut reader = lenient(forge.image());
+        let node = reader.lookup(b"/packed").expect("found");
+        let none = NodeKind::File { size: 0 };
+        assert_eq!(reader.kind(&node), Ok(none));
+        assert_eq!(
+            FsTree::find(&mut reader, b"/packed").expect("found").kind,
+            none
+        );
+        let root = reader.root().expect("a root");
+        let listed = FsTree::list(&mut reader, &root).expect("lists");
+        assert!(listed.iter().any(|c| c.name == b"packed" && c.kind == none));
+        let mut walked = Vec::new();
+        reader
+            .walk_tree::<TreeError, _>(|_, entry| {
+                walked.push((entry.path, entry.kind));
+                Ok(())
+            })
+            .expect("a lenient walk gets through");
+        assert!(walked.contains(&(b"/packed".to_vec(), none)));
+        assert_eq!(walked.len(), EVERY_PATH.len() + 1);
+        assert_eq!(FsTree::compressed_form(&mut reader, &node), Ok(None));
+        let passed = reader.passed_deviations().findings();
+        assert!(!passed.is_empty());
+        assert!(passed.iter().all(|f| {
+            f.detail.contains("compression header")
+                && f.coordinates
+                    .iter()
+                    .any(|(what, at)| *what == "inode" && *at == 24)
+        }));
+        // An archive of the volume holds it as an empty file.
+        #[cfg(feature = "tar")]
+        {
+            use std::io::Read as _;
+            let mut archive = Vec::new();
+            crate::ArchiveSink::new(&mut archive)
+                .write_tree(&mut lenient(forge.image()))
+                .expect("written whole");
+            let mut tar = tar::Archive::new(archive.as_slice());
+            let packed = tar
+                .entries()
+                .expect("members")
+                .map(|e| e.expect("a member"))
+                .find(|e| e.path_bytes().as_ref() == b"./packed")
+                .map(|mut e| {
+                    let mut body = Vec::new();
+                    e.read_to_end(&mut body).expect("the body");
+                    (e.header().entry_type(), body)
+                });
+            assert_eq!(packed, Some((tar::EntryType::Regular, Vec::new())));
+        }
         // The scan reports it at the file, and the link count as well.
         let found = scanned(&forge);
         assert!(
@@ -7052,16 +7131,39 @@ mod tests {
         assert_eq!(passed, [record(Severity::Integrity, 16)]);
         assert_eq!(handed.len(), every.len());
 
-        // A node of no file type, which the shared surface has no word for: its name is passed
-        // over, and every other is handed out.
+        // A node of no file type, which the shared surface has no word for: a strict read
+        // refuses it, and a lenient one hands its name out as a file of no length, so an
+        // extraction writes and names it, and every other name as it is.
         let mut typeless = Forge::populated();
         put_u16(&mut inode_record(&mut typeless, 21).1, 80, 0o644);
         let (passed, handed) = passed_over(&typeless.image());
         assert_eq!(passed, [record(Severity::Structural, 21)]);
-        let rest: Vec<_> = every.iter().filter(|p| *p != b"/fifo").cloned().collect();
-        assert_eq!(handed, rest);
-        let refused = open(&typeless).walk_tree::<TreeError, _>(|_, _| Ok(()));
+        assert_eq!(handed, every);
+        let mut reader = lenient(typeless.image());
+        let mut kinds = BTreeMap::new();
+        reader
+            .walk_tree::<TreeError, _>(|_, entry| {
+                kinds.insert(entry.path, entry.kind);
+                Ok(())
+            })
+            .expect("a lenient walk gets through");
+        assert_eq!(kinds[&b"/fifo"[..]], NodeKind::File { size: 0 });
+        let fifo = reader.lookup(b"/fifo").expect("found");
+        assert_eq!(reader.kind(&fifo), Ok(NodeKind::File { size: 0 }));
+        let found = FsTree::find(&mut reader, b"/fifo").expect("found");
+        assert_eq!(found.kind, NodeKind::File { size: 0 });
+        let mut strict = open(&typeless);
+        let refused = strict.walk_tree::<TreeError, _>(|_, _| Ok(()));
         assert!(matches!(refused, Err(TreeError::Malformed { .. })));
+        assert!(matches!(
+            FsTree::find(&mut strict, b"/fifo"),
+            Err(TreeError::Malformed { .. })
+        ));
+        let root = strict.root().expect("a root");
+        assert!(matches!(
+            FsTree::list(&mut strict, &root),
+            Err(TreeError::Malformed { .. })
+        ));
         assert!(
             scanned(&typeless).contains(&(Category::Record, Severity::Structural, Some(21))),
             "{:?}",
