@@ -1091,10 +1091,11 @@ impl FormatOptions {
     /// the build promises, surfaced as a diff a person reads rather than as changed image
     /// bytes nobody notices. Comparison is exactly string equality: the rendering is
     /// deterministic, ordered, and stable across releases of this crate under the version
-    /// on its first line.
+    /// on its first line. The version moves whenever the same options render differently, so
+    /// a pin recorded under another version is recorded again rather than compared.
     ///
     /// ```text
-    /// ferrosys-policy-pin 1
+    /// ferrosys-policy-pin 2
     /// compat 0x0000103c has_journal ext_attr resize_inode dir_index orphan_file
     /// incompat 0x000022c2 filetype extent 64bit flex_bg metadata_csum_seed
     /// ro_compat 0x0000046b sparse_super large_file huge_file dir_nlink extra_isize metadata_csum
@@ -1112,8 +1113,9 @@ impl FormatOptions {
     ///
     /// A build that accepts losing a property an ext filesystem may have no place for
     /// ([`accepted_loss`](Self::accepted_loss)) carries one more line after `timestamp_clamp`,
-    /// naming each: `accepted_loss extended_attributes bsd_flags birth_time time_precision`
-    /// where it accepts all four.
+    /// naming each of the four it accepts, whether or not the inode size leaves that property
+    /// anything to lose: `accepted_loss extended_attributes bsd_flags birth_time
+    /// time_precision` where it accepts all four.
     ///
     /// **Nothing here varies with the image.** No UUID, no timestamp, no label, no block
     /// count — those are [`identity_pin`](Self::identity_pin) and
@@ -1139,7 +1141,7 @@ impl FormatOptions {
     /// given a home rather than a silent omission from both.
     #[must_use]
     pub fn policy_pin(&self) -> String {
-        let mut policy = String::from("ferrosys-policy-pin 1\n");
+        let mut policy = String::from("ferrosys-policy-pin 2\n");
         let mut identity = String::new();
         self.push_pins(&mut policy, &mut identity);
         policy
@@ -2821,7 +2823,7 @@ mod tests {
         // reader copies is the one the code emits. Every value here is a decision that
         // moves bytes and none of them varies with the image.
         let expected = "\
-ferrosys-policy-pin 1
+ferrosys-policy-pin 2
 compat 0x0000103c has_journal ext_attr resize_inode dir_index orphan_file
 incompat 0x000022c2 filetype extent 64bit flex_bg metadata_csum_seed
 ro_compat 0x0000046b sparse_super large_file huge_file dir_nlink extra_isize metadata_csum
@@ -2837,6 +2839,38 @@ hash_signedness unsigned
 timestamp_clamp none
 ";
         assert_eq!(pinned_options().policy_pin(), expected);
+    }
+
+    #[test]
+    fn the_policy_pin_names_every_loss_a_build_accepts() {
+        // The line follows what the build accepts, and the same acceptance renders the same
+        // line at every inode size: at 256 bytes a fraction of a second has a field and
+        // nothing is lost, and a pin recorded there still says the build accepts losing it.
+        let mut options = pinned_options();
+        options.accepted_loss = crate::fidelity::AcceptedLoss::ALL;
+        assert!(
+            options
+                .policy_pin()
+                .ends_with("timestamp_clamp none\naccepted_loss extended_attributes bsd_flags birth_time time_precision\n"),
+            "{}",
+            options.policy_pin()
+        );
+        options.accepted_loss =
+            crate::fidelity::AcceptedLoss::NONE.and(crate::fidelity::Property::TimePrecision);
+        let at_256 = options.policy_pin();
+        assert!(
+            at_256.ends_with("accepted_loss time_precision\n"),
+            "{at_256}"
+        );
+        options.feature = options.feature.with_inode_size(128);
+        assert_eq!(
+            options.policy_pin(),
+            at_256.replace("inode_size 256", "inode_size 128")
+        );
+        // And a build that accepts nothing an ext filesystem could lose says nothing of it.
+        options.accepted_loss =
+            crate::fidelity::AcceptedLoss::NONE.and(crate::fidelity::Property::Ownership);
+        assert!(!options.policy_pin().contains("accepted_loss"));
     }
 
     #[test]

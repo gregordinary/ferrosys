@@ -403,7 +403,7 @@ Three documents cover the whole format, split by *why each one changes*:
 
 | Document | What it holds | When it changes |
 | --- | --- | --- |
-| `FormatOptions::policy_pin` | feature set, grow, inodes, reserved, errors, journal, hash choices, whether times are clamped | only when the contract changes |
+| `FormatOptions::policy_pin` | feature set, grow, inodes, reserved, errors, journal, hash choices, whether times are clamped, the losses accepted | only when the contract changes |
 | `FormatOptions::identity_pin` | uuid, time, hash seed, label, the clamped time | every image, by design |
 | `FormatPlan::geometry_pin` | block and inode counts, group table, reserved GDT, journal length | with the filesystem's size |
 
@@ -421,11 +421,11 @@ use ferrosys::ext::Timestamp;
 use ferrosys::ext::FormatOptions;
 
 let options = FormatOptions::new([0x11; 16], Timestamp::from_secs(1_700_000_000), [0; 16]);
-assert!(options.policy_pin().starts_with("ferrosys-policy-pin 1\n"));
+assert!(options.policy_pin().starts_with("ferrosys-policy-pin 2\n"));
 ```
 
 ```text
-ferrosys-policy-pin 1
+ferrosys-policy-pin 2
 compat 0x0000103c has_journal ext_attr resize_inode dir_index orphan_file
 incompat 0x000022c2 filetype extent 64bit flex_bg metadata_csum_seed
 ro_compat 0x0000046b sparse_super large_file huge_file dir_nlink extra_isize metadata_csum
@@ -506,10 +506,11 @@ and a `crc32c` over every field of every group. A filesystem has as many groups 
 room for, and a large one has millions. The document therefore stays a fixed size, while a
 placement that moves still changes it.
 
-Each document's first line carries its version, and that version moves whenever the shape
-of the document moves. Two documents that both say `1` always mean the same thing. A
-recorded pin that stops matching is therefore a change in what was pinned, and never a
-change in how it was rendered.
+Each document's first line carries its version, and that version moves whenever the same
+inputs render differently. Two documents of the same version always mean the same thing. A
+recorded pin that stops matching under the same version therefore records a change in what
+was pinned, never in how it was rendered. A pin recorded under another version is recorded
+again.
 
 ### Deciding everything before the destination is touched
 
