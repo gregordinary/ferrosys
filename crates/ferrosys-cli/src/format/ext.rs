@@ -3,12 +3,19 @@
 //!
 //! # What there is to lose
 //!
-//! ext holds everything a source states except an extended attribute named outside the
-//! format's namespaces, which an archive made on another system can carry, and, at an inode
-//! size of 128, a birth time and the part of any time below a second. A build holding one is
-//! refused until `--accept-loss` names the property, and the fidelity summary counts the
-//! entries that lost it. The summary is printed on every build, as every family's is, so a
-//! caller writing one build step against all of them asks each the same question.
+//! ext holds everything a source states except these:
+//!
+//! - an extended attribute named outside the format's namespaces, which an archive made on
+//!   another system can carry, or named `system.data`, which is where the format keeps a
+//!   small file's content;
+//! - every extended attribute, under `-O ^ext_attr`;
+//! - at an inode size of 128, a birth time and the part of any time below a second;
+//! - the BSD flags a tree read from an APFS volume carries.
+//!
+//! A build holding one is refused until `--accept-loss` names the property, and the fidelity
+//! summary counts the entries that lost it. The summary is printed on every build, as every
+//! family's is, so a caller writing one build step against all of them asks each the same
+//! question.
 
 use std::fs::File;
 use std::path::Path;

@@ -1253,9 +1253,11 @@ geometry (ext):
   --block-size N       1024, 2048, or 4096 (the default). An APFS container takes this too,
                        under `geometry (apfs)` above
   --inode-size N       a power of two from 128 up to the block size (default 256). A
-                       128-byte inode holds times from 1901 to 2038 in whole seconds, so
-                       a tree whose times carry fractions, as a host's do, takes
-                       --fixed-time
+                       128-byte inode holds times from 1901 to 2038 in whole seconds and
+                       no birth time. A tree whose times carry fractions, as a host's do,
+                       takes --accept-loss time-precision, which keeps each time's own
+                       second, or --fixed-time; one stating a birth time takes
+                       --accept-loss birth-time
   --inodes N           the inode count, rounded up to fill each group's tables. Overrides
                        the size-driven default
   --bytes-per-inode N  one inode per N bytes of filesystem — the density the count is

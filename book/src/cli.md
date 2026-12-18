@@ -279,8 +279,9 @@ the line above clears both.
 The same rule covers what the source holds, because a feature word is a promise about the
 structures the filesystem carries. Two examples are refused by name and by path. Dropping
 `ext_attr` from a source whose entries have extended attributes is one. Dropping
-`large_file` from one holding a file of 2 GiB or more is the other. The attribute is
-neither dropped nor written into a filesystem whose words deny it.
+`large_file` from one holding a file of 2 GiB or more is the other. `--accept-loss
+extended-attributes` builds the first anyway: it drops every attribute, and the summary
+counts the entries that lost one. The second is refused whatever is accepted.
 
 `^large_file` at the 4096-byte block size is refused on its own, before any source is read.
 The resize inode a growable filesystem carries is itself a file that large.
@@ -339,12 +340,16 @@ table, it can reach 5.9% at the default inode size. With `--inode-size` equal to
 
 `--block-size` and `--inode-size` set the two sizes every other ext number is derived from.
 A block is 1024, 2048, or 4096 bytes, and 4096 by default. An inode is a power of two from
-128 up to the block size, and 256 bytes by default. A 128-byte inode holds a whole second
-from 1901 to 2038 and no creation time. A time outside that, or a fraction of a second, is
-refused. The inode size is therefore the choice that decides which times an image can carry.
+128 up to the block size, and 256 bytes by default. The inode size is therefore the choice
+that decides which times an image can carry.
 
-A host's times carry fractions, so a `--from-dir` tree takes `--fixed-time` to fit a 128-byte
-inode.
+A 128-byte inode holds a whole second from 1901 to 2038 and no creation time. A time outside
+that is refused. A creation time, or a fraction of a second, is refused until `--accept-loss
+birth-time` or `--accept-loss time-precision` names its loss.
+
+A host's times carry fractions. A `--from-dir` tree fits a 128-byte inode with
+`--accept-loss time-precision`, which keeps each time's own second, or with `--fixed-time`,
+which writes every time as one second.
 
 #### `--journal`
 

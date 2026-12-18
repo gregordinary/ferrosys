@@ -81,7 +81,7 @@ are `user.`, `trusted.`, `security.` and `system.`. A name outside them is refus
 `FormatOptions::accepted_loss` to hold `Property::ExtendedAttributes` and the format drops
 that attribute, keeps the entry's others, and lists the entry in `FormatPlan::fidelity`.
 The name `system.data` is the format's own, for a file's inline content, and is refused and
-dropped the same way.
+dropped the same way. So is every attribute of a feature set without `ext_attr`.
 
 Each entry's access, change, and modification times default to the one timestamp
 passed to `Metadata::new`. `Metadata::with_times` sets them independently. A
@@ -92,8 +92,13 @@ byte-reproducible output regardless of the source.
 field for one, and writes the modification time there for an entry that states none. A host
 directory, an archive and a `TreeBuilder` state none unless the caller sets one. A tree read
 from an image states the one its format records. A family whose field cannot hold the
-instant refuses it, as it refuses any other time. An ext inode of 128 bytes has no creation
-field at all, and APFS refuses one before 1970, which macOS will not read.
+instant refuses it, as it refuses any other time. APFS refuses one before 1970, which macOS
+will not read.
+
+An ext inode of 128 bytes has no creation field, nor one for the part of a time below a
+second. It refuses each until `accepted_loss` holds `Property::BirthTime` or
+`Property::TimePrecision`. The first drops the creation time, and the second keeps each time's
+whole second.
 
 With the `tar` feature enabled, an `ArchiveSource` parses a tar archive into the same
 entries a `TreeBuilder` produces. The rest of the pipeline is therefore identical. It reads
@@ -350,8 +355,10 @@ contradicts itself before any planning happens. Three such sets are these:
 
 A source the set cannot describe is refused the same way, and names the entry. Two such
 sources are extended attributes without `ext_attr`, and a regular file of
-`LARGE_FILE_MIN_SIZE` or more without `large_file`. Nothing is silently dropped and no
-feature is silently added.
+`LARGE_FILE_MIN_SIZE` or more without `large_file`. The attributes are dropped where
+`accepted_loss` holds `Property::ExtendedAttributes`, and `FormatPlan::fidelity` lists each
+entry that lost one. The file is refused whatever is accepted. Every feature the image carries
+is one the set names.
 
 ### Pinning a feature set across versions
 
