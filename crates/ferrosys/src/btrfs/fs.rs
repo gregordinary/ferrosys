@@ -48,8 +48,8 @@ use crate::{Limits, OpenOptions, ReadPolicy};
 
 use super::decode;
 use super::ondisk::{
-    DirEntryType, DirItem, DiskKey, ExtentKind, FileExtentItem, InodeItem, ItemType, RootFlags,
-    RootItem, RootRef, for_each_packed, name_hash, objectid,
+    CSUM_FIELD_LEN, DirEntryType, DirItem, DiskKey, ExtentKind, FileExtentItem, InodeItem,
+    ItemType, RootFlags, RootItem, RootRef, for_each_packed, name_hash, objectid,
 };
 use super::scan::{
     Anomaly, Category, Scan, ScanReport, has_live_log, mirror_anomaly, owner_anomaly, tree_name,
@@ -1926,7 +1926,7 @@ impl<R: Read + Seek> Reader<R> {
             while logical < end {
                 let take = (end - logical).min(buf.len() as u64) as usize;
                 self.volume.read_at(logical, &mut buf[..take])?;
-                if let Some(first) = self.unvouched(node, logical, &buf[..take], 1)?.first() {
+                if let Some((first, _)) = self.unvouched(node, logical, &buf[..take], 1)?.first() {
                     return Err(first.refusal());
                 }
                 logical += take as u64;
@@ -1936,7 +1936,8 @@ impl<R: Read + Seek> Reader<R> {
     }
 
     /// The sectors of `bytes`, read from `logical`, that the checksum tree does not vouch for:
-    /// at most `most` of them, in address order.
+    /// at most `most` of them, in address order, each with the checksum field the tree records
+    /// for it where it records one.
     ///
     /// `bytes` begins on a sector boundary. One descent of the checksum tree serves every
     /// sector the record it finds covers, so a run of data costs a descent per checksum record
@@ -1947,7 +1948,7 @@ impl<R: Read + Seek> Reader<R> {
         logical: u64,
         bytes: &[u8],
         most: usize,
-    ) -> Result<Vec<UnverifiedData>, ReadError> {
+    ) -> Result<Vec<(UnverifiedData, Option<ChecksumField>)>, ReadError> {
         let sector = self.volume.superblock().sectorsize as usize;
         let checksum = self.volume.checksum_type();
         let digest = checksum.digest_len();
@@ -1967,22 +1968,18 @@ impl<R: Read + Seek> Reader<R> {
             }
             let recorded = run.as_ref().and_then(|(from, _, digests)| {
                 let index = ((address - from) / sector as u64) as usize * digest;
-                digests.get(index..index + digest)
+                let mut field: ChecksumField = [0; CSUM_FIELD_LEN];
+                field[..digest].copy_from_slice(digests.get(index..index + digest)?);
+                Some(field)
             });
-            let fault = match recorded {
-                Some(recorded) if checksum.field(&bytes[at..at + take])[..digest] == *recorded => {
-                    None
-                }
-                Some(_) => Some(true),
-                None => Some(false),
-            };
-            if let Some(mismatch) = fault {
-                found.push(UnverifiedData {
+            if recorded.is_none_or(|recorded| checksum.field(&bytes[at..at + take]) != recorded) {
+                let sector = UnverifiedData {
                     tree: node.tree,
                     inode: node.inode,
                     logical: address,
-                    mismatch,
-                });
+                    mismatch: recorded.is_some(),
+                };
+                found.push((sector, recorded));
             }
             at += take;
         }
@@ -1997,6 +1994,8 @@ impl<R: Read + Seek> Reader<R> {
     /// mirrored, a sector whose first copy fails its checksum, or that the source ends before,
     /// is taken from the first later copy that holds, and a sector no copy vouches for is
     /// handed out as the first has it and kept in [`unverified_data`](Self::unverified_data).
+    /// The copies are the chunk's, translated once for the run: at most as many as its profile
+    /// keeps, which is four.
     fn read_held(&mut self, node: &Node, logical: u64, buf: &mut [u8]) -> Result<(), ReadError> {
         let checksummed = !node
             .item
@@ -2009,26 +2008,30 @@ impl<R: Read + Seek> Reader<R> {
             } else {
                 Vec::new()
             };
-            return faults.first().map_or(Ok(()), |fault| Err(fault.refusal()));
+            return faults
+                .first()
+                .map_or(Ok(()), |(fault, _)| Err(fault.refusal()));
         }
 
-        let copies = self
+        let places = self
             .volume
             .chunk_map()
-            .copies_of(logical, buf.len() as u64)?
-            .len();
-        let taken = self.read_first_copy_there(node, logical, copies, buf)?;
+            .copies_of(logical, buf.len() as u64)?;
+        let taken = self.read_first_copy_there(node, logical, &places, buf)?;
         if !checksummed {
             return Ok(());
         }
         let sector = self.volume.superblock().sectorsize as usize;
         let mut other = Vec::new();
-        for fault in self.unvouched(node, logical, buf, usize::MAX)? {
+        for (fault, recorded) in self.unvouched(node, logical, buf, usize::MAX)? {
             let at = (fault.logical - logical) as usize;
             let bytes = at..buf.len().min(at + sector);
-            if fault.mismatch && copies > 1 {
+            if let Some(recorded) = recorded
+                && places.len() > 1
+            {
                 other.resize(bytes.len(), 0);
-                if let Some(copy) = self.vouched_copy(node, &fault, taken, copies, &mut other)? {
+                let copy = self.vouched_copy(&fault, &places, at, taken, &recorded, &mut other)?;
+                if let Some(copy) = copy {
                     buf[bytes].copy_from_slice(&other);
                     self.say_read_through(node, fault.logical, copy, &fault.refusal());
                     continue;
@@ -2047,18 +2050,18 @@ impl<R: Read + Seek> Reader<R> {
         Ok(())
     }
 
-    /// Fill `buf` from the first of the run's `copies` the source reaches the end of, returning
-    /// which that was.
+    /// Fill `buf` from the first of the run's copies, which begin at `places`, that the source
+    /// reaches the end of, returning which that was.
     fn read_first_copy_there(
         &mut self,
         node: &Node,
         logical: u64,
-        copies: usize,
+        places: &[u64],
         buf: &mut [u8],
     ) -> Result<usize, ReadError> {
         let mut first = None;
-        for copy in 0..copies {
-            match self.volume.read_copy_at(logical, copy, buf) {
+        for (copy, &place) in places.iter().enumerate() {
+            match self.volume.read_placed(logical, place, buf) {
                 Ok(()) => {
                     if let Some(fault) = first {
                         self.say_read_through(node, logical, copy, &fault);
@@ -2074,21 +2077,26 @@ impl<R: Read + Seek> Reader<R> {
         Err(first.expect("a chunk has at least one copy, and the source ends before each"))
     }
 
-    /// The first of the run's `copies` but `taken` whose sector at `fault` the checksum tree
-    /// vouches for, with the sector's bytes in `buf`.
+    /// The first of the run's copies but `taken` whose sector `fault`, `at` bytes into the run,
+    /// holds the checksum field `recorded`, with the sector's bytes in `buf`. The run's copies
+    /// begin at `places`.
     fn vouched_copy(
         &mut self,
-        node: &Node,
         fault: &UnverifiedData,
+        places: &[u64],
+        at: usize,
         taken: usize,
-        copies: usize,
+        recorded: &ChecksumField,
         buf: &mut [u8],
     ) -> Result<Option<usize>, ReadError> {
-        for copy in (0..copies).filter(|&copy| copy != taken) {
-            match self.volume.read_copy_at(fault.logical, copy, buf) {
-                Ok(()) if self.unvouched(node, fault.logical, buf, 1)?.is_empty() => {
-                    return Ok(Some(copy));
-                }
+        let checksum = self.volume.checksum_type();
+        for (copy, &place) in places.iter().enumerate().filter(|&(copy, _)| copy != taken) {
+            // Inside the device: the chunk map holds every copy of the run to it.
+            match self
+                .volume
+                .read_placed(fault.logical, place + at as u64, buf)
+            {
+                Ok(()) if checksum.field(buf) == *recorded => return Ok(Some(copy)),
                 Ok(()) | Err(ReadError::SourceEnds { .. }) => {}
                 Err(e) => return Err(e),
             }
@@ -2759,6 +2767,10 @@ const fn entry_type_of(mode_type: u32) -> Option<DirEntryType> {
         _ => return None,
     })
 }
+
+/// The checksum field the checksum tree records for one sector: the digest at its front, and
+/// zeros after it, as [`ChecksumType::field`](super::ondisk::ChecksumType::field) writes one.
+type ChecksumField = [u8; CSUM_FIELD_LEN];
 
 /// How much of an extent [`Reader::verify_data`] reads and holds to its checksums at once.
 const VERIFY_WINDOW: usize = 1 << 20;

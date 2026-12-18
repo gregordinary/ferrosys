@@ -29,7 +29,9 @@
 //! name rather than translated as though the first stripe were the whole of them — a wrong
 //! translation is a successful read of the wrong bytes. A chunk striped across one device is
 //! the case where the first stripe *is* the whole: `mkfs.btrfs` writes one for `raid0` on a
-//! single device (observed), and it maps as a `single` chunk does.
+//! single device (observed), and it maps as a `single` chunk does. A mirrored chunk is held to
+//! recording as many stripes as its profile keeps copies, since a read that falls back from one
+//! copy to the next tries every stripe the chunk records.
 //!
 //! This module is pure: it holds a map and answers questions about it. Reading the chunk tree
 //! that fills it is [`Volume`](super::Volume)'s.
@@ -109,10 +111,11 @@ impl ChunkMap {
     /// # Errors
     ///
     /// [`ReadError::BadChunk`] for a chunk that cannot describe a mapping — no length, no
-    /// stripes, a placement that leaves the device, or a logical run that leaves the 64-bit
-    /// range. [`ReadError::UnsupportedProfile`] for a profile whose stripes are not copies,
-    /// but for one `raid0` stripe, which is the whole chunk. [`ReadError::ChunkOverlap`] where
-    /// the run meets one already in the map, since two mappings for one address is two answers.
+    /// stripes, a mirrored profile over another number of stripes than it keeps copies, a
+    /// placement that leaves the device, or a logical run that leaves the 64-bit range.
+    /// [`ReadError::UnsupportedProfile`] for a profile whose stripes are not copies, but for one
+    /// `raid0` stripe, which is the whole chunk. [`ReadError::ChunkOverlap`] where the run meets
+    /// one already in the map, since two mappings for one address is two answers.
     pub fn insert(
         &mut self,
         key: &DiskKey,
@@ -188,6 +191,19 @@ impl ChunkMap {
             return Err(ReadError::UnsupportedProfile {
                 logical,
                 flags: chunk.ty.bits(),
+            });
+        }
+        // A mirrored profile keeps as many copies as it says, and a read that falls back from
+        // one copy to the next tries each stripe the chunk records: a count the profile does not
+        // give describes no chunk, and would multiply what every read of it costs.
+        if chunk
+            .ty
+            .copies()
+            .is_some_and(|copies| chunk.num_stripes != copies)
+        {
+            return Err(ReadError::BadChunk {
+                logical,
+                fault: "a chunk records another number of stripes than its profile keeps copies",
             });
         }
 
@@ -303,7 +319,7 @@ impl ChunkMap {
     }
 
     /// Where on the device every copy of the `len` bytes at `logical` begins, in the chunk's
-    /// stripe order: one for an unmirrored chunk, two for a mirrored one. Never empty, and the
+    /// stripe order: as many as the chunk's profile keeps on this device. Never empty, and the
     /// first is [`translate`](Self::translate)'s answer.
     ///
     /// # Errors
@@ -409,7 +425,7 @@ mod tests {
             1 << 20,
             8 << 20,
             BlockGroupFlags::SYSTEM | BlockGroupFlags::DUP,
-            &[(DEVID, 1 << 20)],
+            &[(DEVID, 1 << 20), (DEVID, 9 << 20)],
         )]);
         // Below every chunk, and past the only one.
         assert!(matches!(
@@ -513,6 +529,35 @@ mod tests {
             map.insert(&key_at(0), &chunk, &buf, DEVID, DEVICE_BYTES),
             Err(ReadError::UnsupportedProfile { .. })
         ));
+    }
+
+    #[test]
+    fn a_mirrored_chunk_records_as_many_stripes_as_its_profile_keeps_copies() {
+        // A lenient read falls back from one copy to the next for each sector that fails, so
+        // every stripe a chunk records is one more read of each. A count its profile does not
+        // give describes no chunk, and is refused where the chunk enters the map.
+        let places: Vec<(u64, u64)> = (0..6).map(|n| (DEVID, n << 20)).collect();
+        for (profile, copies) in [
+            (BlockGroupFlags::DATA, 1),
+            (BlockGroupFlags::DATA | BlockGroupFlags::DUP, 2),
+            (BlockGroupFlags::METADATA | BlockGroupFlags::RAID1, 2),
+            (BlockGroupFlags::DATA | BlockGroupFlags::RAID1C3, 3),
+            (BlockGroupFlags::SYSTEM | BlockGroupFlags::RAID1C4, 4),
+        ] {
+            for stripes in 1..=places.len() {
+                let (chunk, buf) = record(1 << 20, profile, &places[..stripes]);
+                let inserted =
+                    ChunkMap::new().insert(&key_at(0), &chunk, &buf, DEVID, DEVICE_BYTES);
+                if stripes == copies {
+                    inserted.expect("as many stripes as the profile keeps copies");
+                } else {
+                    assert!(
+                        matches!(inserted, Err(ReadError::BadChunk { .. })),
+                        "{profile:?} over {stripes} stripes: {inserted:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

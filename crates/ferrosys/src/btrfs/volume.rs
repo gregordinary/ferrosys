@@ -934,19 +934,20 @@ impl<R: Read + Seek> Volume<R> {
     /// [`ReadError::SourceEnds`] where the source ends before the run does, and
     /// [`ReadError::Io`] where the source fails.
     pub fn read_at(&mut self, logical: u64, buf: &mut [u8]) -> Result<(), ReadError> {
-        self.read_copy_at(logical, 0, buf)
+        let physical = self.chunks.translate(logical, buf.len() as u64)?;
+        self.read_placed(logical, physical, buf)
     }
 
-    /// [`read_at`](Self::read_at), from copy number `copy` of the run, counted from zero in the
-    /// chunk's stripe order. The run's chunk has that many copies.
-    pub(super) fn read_copy_at(
+    /// Fill `buf` from `physical`, which is where the chunk map places one copy of the
+    /// `buf.len()` bytes at `logical`: [`read_at`](Self::read_at) from a copy a caller has
+    /// translated the run to.
+    pub(super) fn read_placed(
         &mut self,
         logical: u64,
-        copy: usize,
+        physical: u64,
         buf: &mut [u8],
     ) -> Result<(), ReadError> {
         let len = buf.len() as u64;
-        let physical = self.chunks.copies_of(logical, len)?[copy];
         let offset =
             offset_of(self.base, physical, 1).ok_or(ReadError::UnmappedLogical { logical, len })?;
         // Straight into the caller's buffer: this is the per-sector step of a data verify,

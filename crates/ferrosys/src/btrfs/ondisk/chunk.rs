@@ -121,6 +121,26 @@ impl BlockGroupFlags {
         self.0 & Self::PROFILE_MASK.0 == Self::RAID0.0
     }
 
+    /// How many copies a mirrored profile keeps, which is how many stripes its chunk records,
+    /// or [`None`] for a profile that is not [mirrored](Self::is_mirrored).
+    ///
+    /// Documented in `mkfs.btrfs(8)`, whose table of profiles gives `single` one copy, `dup`
+    /// and `raid1` two, `raid1c3` three and `raid1c4` four.
+    pub(in crate::btrfs) const fn copies(self) -> Option<u16> {
+        let profile = self.0 & Self::PROFILE_MASK.0;
+        Some(if profile == 0 {
+            1
+        } else if profile == Self::DUP.0 || profile == Self::RAID1.0 {
+            2
+        } else if profile == Self::RAID1C3.0 {
+            3
+        } else if profile == Self::RAID1C4.0 {
+            4
+        } else {
+            return None;
+        })
+    }
+
     /// The name the profile is known by, or [`None`] where the word carries a combination the
     /// format does not define.
     #[must_use]
