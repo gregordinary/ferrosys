@@ -1497,6 +1497,44 @@ fn a_reservation_lowered_to_keep_a_short_group_grows_as_far_as_it_reaches() {
     }
 }
 
+#[test]
+fn a_short_group_whose_packed_tables_would_run_past_the_end_is_left_off_under_the_reservation() {
+    if !available("e2fsck") {
+        return;
+    }
+    // A 1 KiB-block ext4 of one 1 KiB inode to every 1280 bytes, 9 blocks into its sixth
+    // group: with no reservation the group is kept, and the flex block group's packed tables
+    // then run past the filesystem's end, so the size is refused. The default reservation
+    // leaves the group off instead, with the share's reservation, and the image formats.
+    let size = 41_973_760;
+    let mut o = options();
+    o.feature = o.feature.with_block_size(1024).with_inode_size(1024);
+    o.inodes = InodeCount::BytesPerInode(NonZeroU64::new(1280).unwrap());
+    o.grow = GrowReservation::None;
+    let refused = FormatPlan::new(TreeBuilder::new(), size, o).err();
+    assert!(
+        refused.as_ref().is_some_and(|e| e
+            .to_string()
+            .contains("packed bitmaps and inode tables end")),
+        "{:?}",
+        refused.map(|e| e.to_string())
+    );
+    o.grow = GrowReservation::Max;
+    let plan = FormatPlan::new(TreeBuilder::new(), size, o).expect("plan");
+    let layout = plan.layout();
+    assert_eq!(
+        (
+            layout.group_count,
+            layout.total_blocks,
+            layout.reserved_gdt_blocks
+        ),
+        (5, 5 * 8192 + 1, 256)
+    );
+    let file = tempfile::NamedTempFile::new().expect("temp file");
+    plan.write_to(file.as_file()).expect("write");
+    e2fsck_clean(file.path()).expect("e2fsck accepts the image");
+}
+
 /// The image's feature set, read from `dumpe2fs` and sorted so the two sides are
 /// compared as sets — `dumpe2fs` prints the features in feature-word order, which says
 /// nothing about whether the same features are present.

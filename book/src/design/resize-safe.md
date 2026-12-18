@@ -57,7 +57,8 @@ thirty-two of the filesystem. At a 4096-byte block:
 The filesystem keeps every group it would keep with no reservation. A short last group can
 have room for its own metadata and not for a whole copy of the share as well. The reservation
 is then as much as that group has room for, in every copy, and none where it has room for
-nothing more.
+nothing more. The group is left off only where keeping it leaves its flex block group's packed
+tables no room before the filesystem ends. With no reservation, that size is refused.
 
 The headroom takes only the room the groups and the filesystem's own structures leave. Asking
 for no target therefore never refuses a size that formats without any. What it does take is

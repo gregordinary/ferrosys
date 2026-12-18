@@ -623,7 +623,9 @@ pub enum GrowReservation {
     /// It keeps every group [`None`](Self::None) keeps. A short last group holding a copy, with
     /// room for its other metadata but not for the whole share besides, takes as much of the
     /// reservation as it has room for, and so do the copies in every other group: none at all
-    /// where the group has room for nothing more.
+    /// where the group has room for nothing more. The group is left off, with the share's
+    /// reservation, only where keeping it leaves its flex block group's packed tables no room
+    /// before the filesystem's end, a size `None` refuses.
     ///
     /// It takes only the room the groups and the filesystem's own structures leave, so it never
     /// fails, and never refuses a filesystem that formats with no reservation and nothing in
@@ -878,7 +880,36 @@ pub fn plan_layout(request: &PlanRequest) -> Result<Layout, GeometryError> {
 }
 
 /// [`plan_layout`], with a [`GrowReservation::Max`] held to at most `most` blocks.
+///
+/// A `Max` reservation keeps a short last group by being lowered to the room the group has
+/// beside its other metadata, where the layout that keeps it holds together. Where it does
+/// not, as where the packed tables of the group's flex block group would run past the
+/// filesystem's end, the group is left off with the reservation the share gives, and that plan
+/// is the answer, whatever it is.
 pub(crate) fn plan_reserving(request: &PlanRequest, most: u64) -> Result<Layout, GeometryError> {
+    let kept = plan_groups(request, most, ShortGroup::Kept);
+    if kept.is_ok() || request.grow != GrowReservation::Max {
+        return kept;
+    }
+    plan_groups(request, most, ShortGroup::LeftOff)
+}
+
+/// What a [`GrowReservation::Max`] reservation does about a short last group with room for its
+/// other metadata and not for a whole copy of the reservation besides.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShortGroup {
+    /// The reservation is lowered to what the group has room for, and the group is kept.
+    Kept,
+    /// The group is left off, and the reservation is what the share gives.
+    LeftOff,
+}
+
+/// [`plan_reserving`], deciding a short last group as `short` says.
+fn plan_groups(
+    request: &PlanRequest,
+    most: u64,
+    short: ShortGroup,
+) -> Result<Layout, GeometryError> {
     let &PlanRequest {
         size_bytes,
         feature,
@@ -1117,7 +1148,8 @@ pub(crate) fn plan_reserving(request: &PlanRequest, most: u64) -> Result<Layout,
         // much and not its copy besides keeps a `Max` reservation from taking it: `Max` lowers
         // the reservation to the most the group still holds beside its other metadata, which
         // is none at all where it holds no more, so the filesystem keeps every group `None`
-        // keeps. An `UpTo` target is the caller's, and the group is dropped instead.
+        // keeps, unless `short` leaves it off. An `UpTo` target is the caller's, and the group
+        // is dropped instead.
         let rem = addressable % bpg;
         if group_count >= 2 && rem != 0 {
             let last = (group_count - 1) as u32;
@@ -1149,7 +1181,7 @@ pub(crate) fn plan_reserving(request: &PlanRequest, most: u64) -> Result<Layout,
                 continue;
             }
             if rem < required + copy_of_reserved + 1 {
-                if reservation != GrowReservation::Max {
+                if reservation != GrowReservation::Max || short == ShortGroup::LeftOff {
                     total_blocks -= rem;
                     continue;
                 }
