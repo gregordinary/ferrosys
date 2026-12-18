@@ -1031,8 +1031,11 @@ impl<R: Read + Seek> Reader<R> {
     ///
     /// A stream attribute's bytes are the blocks its extents hold, every byte of them: macOS
     /// writes an attribute's stream to blocks whole, so a hole in one is refused, and nothing
-    /// is allocated for a value before its extents are found to hold it. Each value is held to
-    /// [`Limits::max_file_bytes`](crate::Limits::max_file_bytes), as a file's content is.
+    /// is allocated for a value before its extents are found to hold it. A value is held to the
+    /// container it is in, which holds every byte of it, and a description of a node reads
+    /// each whatever its size. What an extraction writes is held to
+    /// [`Limits::max_file_bytes`](crate::Limits::max_file_bytes) as well, as a file's content
+    /// is: [`FsTree::stat`] holds each value to it.
     ///
     /// An attribute that does not read is the image's damage, and a strict read refuses the
     /// node for it. A lenient read keeps it among the deviations it read past, naming the
@@ -1041,12 +1044,17 @@ impl<R: Read + Seek> Reader<R> {
     ///
     /// # Errors
     ///
-    /// [`ReadError::AttributeTooLarge`] where a stream attribute is larger than the read's cap,
-    /// and [`ReadError::Io`] where the source fails. Under a strict policy,
-    /// [`ReadError::BadRecord`] where an attribute does not parse, [`ReadError::BadExtent`]
-    /// where its stream's extents do not hold every byte of it, and whatever else reading the
-    /// records or the blocks refuses.
+    /// [`ReadError::AttributeTooLarge`] where a stream attribute is larger than this platform
+    /// addresses in memory, and [`ReadError::Io`] where the source fails. Under a strict policy,
+    /// [`ReadError::BadRecord`] where an attribute does not parse or its stream is longer than
+    /// the container, [`ReadError::BadExtent`] where its stream's extents do not hold every
+    /// byte of it, and whatever else reading the records or the blocks refuses.
     pub fn xattrs(&mut self, node: &Node) -> Result<Vec<Xattr>, ReadError> {
+        self.attributes(node, None)
+    }
+
+    /// [`xattrs`](Self::xattrs), each value held to `cap` as well where one is given.
+    fn attributes(&mut self, node: &Node, cap: Option<u64>) -> Result<Vec<Xattr>, ReadError> {
         let id = node.inode;
         let (records, fault, stopped) = self.xattr_records_as_read(id);
         if let Some(stopped) = stopped {
@@ -1070,7 +1078,7 @@ impl<R: Read + Seek> Reader<R> {
             {
                 continue;
             }
-            match self.xattr_bytes(id, &name, flags, &data) {
+            match self.xattr_bytes(id, &name, flags, &data, cap) {
                 Ok(value) => out.push(Xattr { name, value }),
                 Err(e) => self.leave_out(id, Some(&name), e)?,
             }
@@ -1096,7 +1104,8 @@ impl<R: Read + Seek> Reader<R> {
             .pass_then(classify(&err).1, Some(id), err, &then)
     }
 
-    /// The bytes of inode `id`'s attribute `name`, whose record holds `flags` and `data`.
+    /// The bytes of inode `id`'s attribute `name`, whose record holds `flags` and `data`, held to
+    /// `cap` where one is given.
     ///
     /// A stream attribute's size is a number its record supplies, so nothing is allocated for
     /// it until it is found to be no longer than the container and its extents to hold every
@@ -1108,6 +1117,7 @@ impl<R: Read + Seek> Reader<R> {
         name: &[u8],
         flags: u16,
         data: &[u8],
+        cap: Option<u64>,
     ) -> Result<Vec<u8>, ReadError> {
         match Stored::of(id, flags, data)? {
             Stored::Embedded(bytes) => Ok(bytes),
@@ -1115,7 +1125,7 @@ impl<R: Read + Seek> Reader<R> {
                 id: stream,
                 stream: ds,
             } => {
-                self.check_attribute(id, name, stream, ds.size)?;
+                self.check_attribute(id, name, stream, ds.size, cap)?;
                 let mut out = Vec::new();
                 while (out.len() as u64) < ds.size {
                     let at = out.len();
@@ -1135,8 +1145,8 @@ impl<R: Read + Seek> Reader<R> {
     }
 
     /// Refuse the value of inode `id`'s attribute `name`, held in `stream` and `size` bytes long,
-    /// where it is longer than the container, past the read's cap, or its extents do not hold
-    /// every byte of it.
+    /// where it is longer than the container, past `cap` where one is given or what this
+    /// platform addresses in memory, or its extents do not hold every byte of it.
     ///
     /// Every byte of an attribute's stream is in a block of the container, each block at most
     /// once, so a stream longer than the container is a size its record gets wrong: the image's
@@ -1147,6 +1157,7 @@ impl<R: Read + Seek> Reader<R> {
         name: &[u8],
         stream: u64,
         size: u64,
+        cap: Option<u64>,
     ) -> Result<(), ReadError> {
         let held = self
             .container
@@ -1164,7 +1175,7 @@ impl<R: Read + Seek> Reader<R> {
                 ),
             });
         }
-        let limit = self.limits().max_file_bytes;
+        let limit = cap.unwrap_or(u64::MAX);
         let fits = usize::try_from(size).is_ok_and(|n| isize::try_from(n).is_ok());
         if size > limit || !fits {
             let limit = limit.min(isize::MAX as u64);
@@ -1280,9 +1291,13 @@ impl<R: Read + Seek> Reader<R> {
         let mut darwin = Darwin::new(bsd_flags);
         if let Some(form) = self.compressed_form(node)? {
             let fork = match self.xattr_record(node.inode, RESOURCE_FORK_XATTR)? {
-                Some((flags, data)) => {
-                    Some(self.xattr_bytes(node.inode, RESOURCE_FORK_XATTR, flags, &data)?)
-                }
+                Some((flags, data)) => Some(self.xattr_bytes(
+                    node.inode,
+                    RESOURCE_FORK_XATTR,
+                    flags,
+                    &data,
+                    Some(self.limits().max_file_bytes),
+                )?),
                 None => None,
             };
             let fork = fork.map(crate::FileContent::Owned);
@@ -1322,12 +1337,13 @@ impl<R: Read + Seek> Reader<R> {
                 fault: "the compression header is longer than one holding a chunk".into(),
             });
         }
-        let header = self.xattr_bytes(id, DECMPFS_XATTR, flags, &data)?;
+        let cap = Some(self.limits().max_file_bytes);
+        let header = self.xattr_bytes(id, DECMPFS_XATTR, flags, &data, cap)?;
         let fork_len = match self.xattr_record(id, RESOURCE_FORK_XATTR)? {
             Some((flags, data)) => {
                 let fork = Stored::of(id, flags, &data)?;
                 if let Stored::Stream { id: stream, .. } = &fork {
-                    self.check_attribute(id, RESOURCE_FORK_XATTR, *stream, fork.size())?;
+                    self.check_attribute(id, RESOURCE_FORK_XATTR, *stream, fork.size(), cap)?;
                 }
                 Some(fork.size())
             }
@@ -1401,7 +1417,8 @@ impl<R: Read + Seek> Reader<R> {
         if Stored::of(node.inode, flags, &data)?.size() > MAX_PATH as u64 + 1 {
             return Err(bad("a symbolic link target longer than a path may be"));
         }
-        let mut target = self.xattr_bytes(node.inode, SYMLINK_XATTR, flags, &data)?;
+        // Held to a path's length, a target is held to no cap on a file's.
+        let mut target = self.xattr_bytes(node.inode, SYMLINK_XATTR, flags, &data, None)?;
         if target.pop() != Some(0) {
             return Err(bad("a symbolic link target without its terminator"));
         }
@@ -4282,8 +4299,13 @@ impl<R: Read + Seek> FsTree for Reader<R> {
 
     fn stat(&mut self, node: &Node, _synthesis: &Synthesis) -> Result<Attributes, TreeError> {
         // Nothing is synthesized: APFS records an owner, a group, a mode, and four times of
-        // nanosecond resolution, every property the shared frame carries.
-        Ok(Attributes::read(node.metadata(), self.xattrs(node)?))
+        // nanosecond resolution, every property the shared frame carries. Each attribute is
+        // what an extraction writes, so it is held to the cap a file's content is.
+        let cap = Some(self.limits().max_file_bytes);
+        Ok(Attributes::read(
+            node.metadata(),
+            self.attributes(node, cap)?,
+        ))
     }
 
     fn read_bytes(&mut self, node: &Node, offset: u64, buf: &mut [u8]) -> Result<usize, TreeError> {
@@ -8883,8 +8905,9 @@ mod tests {
     #[test]
     fn a_whole_file_read_is_held_to_the_cap_the_caller_set() {
         // A size is a number the image supplies, so a whole read costs what the inode claims;
-        // an attribute kept in a stream of its own is a whole read of that stream, and is
-        // refused as the attribute it is.
+        // an attribute kept in a stream of its own is a whole read of that stream, and what an
+        // extraction writes of it is refused as the attribute it is. A description of the node
+        // reads its attributes whatever their size, each held to the container it is in.
         let mut reader = limited(&Forge::populated(), Limits::new().max_file_bytes(4096));
         let hello = reader.lookup(b"/hello").expect("found");
         assert_eq!(
@@ -8895,12 +8918,15 @@ mod tests {
                 limit: 4096
             })
         );
+        let read = reader.xattrs(&hello).expect("described whole");
+        assert!(
+            read.iter()
+                .any(|x| x.name == b"user.big" && x.value.len() == 6000)
+        );
         assert!(matches!(
-            reader.xattrs(&hello),
-            Err(ReadError::AttributeTooLarge {
-                inode: 16,
-                size: 6000,
-                limit: 4096,
+            FsTree::stat(&mut reader, &hello, &Synthesis::default()),
+            Err(TreeError::LimitExceeded {
+                bound: Bound::FileBytes,
                 ..
             })
         ));
@@ -9100,15 +9126,33 @@ mod tests {
     fn an_attribute_over_the_cap_is_named_as_the_attribute_it_is() {
         let mut reader = limited(&Forge::populated(), Limits::new().max_file_bytes(4096));
         let hello = reader.lookup(b"/hello").expect("found");
+        let named = ReadError::AttributeTooLarge {
+            inode: 16,
+            name: b"user.big".to_vec(),
+            size: 6000,
+            limit: 4096,
+        };
         assert_eq!(
-            reader.xattrs(&hello).err(),
-            Some(ReadError::AttributeTooLarge {
-                inode: 16,
-                name: b"user.big".to_vec(),
-                size: 6000,
-                limit: 4096
-            })
+            reader.attributes(&hello, Some(4096)).err(),
+            Some(named.clone())
         );
+        assert_eq!(
+            FsTree::stat(&mut reader, &hello, &Synthesis::default()).err(),
+            Some(TreeError::from(named))
+        );
+        // A lenient read goes on past damage and not past a cap the caller set.
+        let options = OpenOptions::new().common(
+            crate::OpenOptions::new()
+                .policy(ReadPolicy::Lenient)
+                .limits(Limits::new().max_file_bytes(4096)),
+        );
+        let mut reader = Reader::open_with(Forge::populated().cursor(), &options).expect("opens");
+        let hello = reader.lookup(b"/hello").expect("found");
+        assert!(matches!(
+            FsTree::stat(&mut reader, &hello, &Synthesis::default()),
+            Err(TreeError::LimitExceeded { .. })
+        ));
+        assert!(reader.passed_deviations().is_empty());
     }
 
     #[test]
