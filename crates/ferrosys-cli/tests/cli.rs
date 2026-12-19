@@ -1675,6 +1675,31 @@ fn a_small_filesystem_formats_at_the_defaults() {
     // combination the tool then refuses sends the caller from one error to another.
     // `-O ^has_journal` alone is such a combination — the default profile carries
     // `orphan_file`, which requires a journal — so the hint names the pair.
+    // `-O ^has_journal` alone is refused with the same two spellings as its hint.
+    let image = at(&dir, "no-journal.img");
+    let out = run(&[
+        "format",
+        "--size",
+        "64M",
+        "--uuid",
+        UUID,
+        "--time",
+        TIME,
+        "-O",
+        "^has_journal",
+        image.to_str().unwrap(),
+    ]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("orphan_file requires has_journal"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("hint:")
+            && stderr.contains("-t ext2")
+            && stderr.contains("-O ^has_journal,^orphan_file"),
+        "{stderr}"
+    );
     for way_out in [vec!["-t", "ext2"], vec!["-O", "^has_journal,^orphan_file"]] {
         let image = at(&dir, "way-out.img");
         let mut args = vec!["format", "--size", "4M", "--uuid", UUID, "--time", TIME];

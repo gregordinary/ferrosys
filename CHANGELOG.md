@@ -282,6 +282,8 @@ These are the changes a caller can see:
   zlib alone and refused every such file.
 - **A refusal met after an image opened names the image**, as a refusal at the open does:
   `ferrosys: disk.img: malformed fat filesystem: ...` from `extract` and `inspect`.
+- **`format -O ^has_journal` alone names the two ways to build without a journal** in a hint,
+  `-t ext2` and `-O ^has_journal,^orphan_file`, as a format too small for a journal does.
 - **`extract --list` lists an image holding a file past the per-file cap.** A listing reads no
   file, and was refused for the length of one.
 - **A bound met before anything is written names the option that raises it.**

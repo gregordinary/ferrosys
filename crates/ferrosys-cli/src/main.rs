@@ -93,7 +93,8 @@ use ferrosys::ArchiveError;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use ferrosys::HostError;
 use ferrosys::ext::{
-    AllocError, FormatError, GeometryError, IdentityError, ModelError, ReadError, Severity,
+    AllocError, FeatureError, FormatError, GeometryError, IdentityError, ModelError, ReadError,
+    Severity,
 };
 
 use crate::args::{Command, Topic, UsageError};
@@ -471,6 +472,11 @@ pub enum Error {
 const GROWTH_HEADROOM: &str = "growth headroom: `--grow none` reserves none, and `--grow SIZE` \
                                reserves only what growing to SIZE needs";
 
+/// The two spellings that build an ext filesystem without a journal, for a hint that follows a
+/// sentence naming the journal.
+const WITHOUT_JOURNAL: &str =
+    "`-t ext2` builds a filesystem without one, as does `-O ^has_journal,^orphan_file`";
+
 /// The hint an ext format that ran out of room gives where `headroom` of the filesystem's blocks
 /// are kept to grow into, and none where none are.
 fn grown(headroom: u64) -> Option<String> {
@@ -523,13 +529,15 @@ impl Error {
             )) if *reserved_gdt_blocks > 0 => Some(format!(
                 "{reserved_gdt_blocks} of those blocks are {GROWTH_HEADROOM}"
             )),
-            // `orphan_file` is part of the default profile and requires a journal, so
-            // `-O ^has_journal` on its own is refused at parse time. Both spellings here
-            // are ones the tool accepts.
-            Error::ExtFormat(FormatError::FilesystemTooSmallForJournal { minimum, .. }) => {
+            // Both spellings are ones the tool accepts: `orphan_file` is part of the default
+            // profile and requires a journal, so `-O ^has_journal` on its own is refused.
+            Error::ExtFormat(FormatError::FilesystemTooSmallForJournal { minimum, .. }) => Some(
+                format!("a journal needs {minimum} blocks of its own: {WITHOUT_JOURNAL}"),
+            ),
+            Error::Usage(UsageError::Feature(FeatureError::OrphanFileWithoutJournal)) => {
                 Some(format!(
-                    "a journal needs {minimum} blocks of its own: `-t ext2` builds a \
-                     filesystem without one, as does `-O ^has_journal,^orphan_file`"
+                    "`orphan_file` is part of the default profile, and needs the journal: \
+                     {WITHOUT_JOURNAL}"
                 ))
             }
             // A host tree's times carry fractions, which a 128-byte inode has no words for.
