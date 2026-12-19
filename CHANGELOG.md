@@ -260,6 +260,10 @@ These are the changes a caller can see:
   not read, and a node of no file type, as a file of no length.
 - **A lenient btrfs read goes on past an attribute record that does not frame.** It hands back
   every attribute that frames, and keeps the fault.
+- **The crate README says where an empty volume is the pinned formatter's, byte for byte**:
+  FAT against `mkfs.fat --invariant` from dosfstools 4.2, exFAT against `mkfs.exfat` from
+  exfatprogs 1.4.3, and APFS against `newfs_apfs`. It names the two places FAT differs on
+  purpose, and the test that holds each claim.
 - **The crate README has a Safety section.** It states that every crate a build is made of is
   Rust and that this workspace forbids `unsafe`. Its table gives the crates each feature adds
   and which of them use `unsafe`, and it says what the fuzz targets hold. `ci/readme-facts.sh`

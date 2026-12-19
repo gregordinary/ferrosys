@@ -255,6 +255,14 @@ print!("{}", String::from_utf8_lossy(&reader.read_data(&node)?));
   finds a copy of the allocation table that disagrees with the first, and a long name that
   belongs to no entry. It finds a chain that loops or that two files both claim, and
   clusters allocated and reached by nothing.
+- **An empty volume, as the pinned `mkfs.fat` writes one**. An empty FAT12, FAT16 or FAT32
+  volume is byte for byte what `mkfs.fat --invariant` from dosfstools 4.2 formats. The two
+  are given the same parameters, serial number, time, OEM name and boot code, and differ on
+  purpose in two places. A FAT32 volume records its first free cluster as the hint for where
+  to look for one, where `mkfs.fat` records cluster 2. Where `mkfs.fat` rounds a volume down to
+  whole tracks, this crate describes all of it.
+  `the_writer_is_byte_identical_to_the_baseline_at_every_type` and three tests beside it hold
+  this at every type, table count, cluster size, disk geometry and reserved-sector count.
 - **The code page a short name is written in is an input, never a guess**. No FAT volume
   records one, and it was a property of the machine and the moment each name was created
   rather than of the volume. The default interprets nothing and returns the bytes as they
@@ -265,6 +273,11 @@ print!("{}", String::from_utf8_lossy(&reader.read_data(&node)?));
 - **Byte-reproducible from one input**. An empty exFAT volume records no time anywhere.
   The volume serial number is therefore the whole of what a formatter would otherwise take
   from its environment. Times reach the image only with the files that carry them.
+- **An empty volume, as the pinned `mkfs.exfat` writes one**. An empty exFAT volume is every
+  byte `mkfs.exfat` from exfatprogs 1.4.3 formats. That holds given the same size, sector size,
+  cluster size, label, serial number and boot code.
+  `an_empty_volume_this_crate_writes_is_byte_identical_to_the_baseline` holds this from 4 MiB
+  to 8 GiB, at sectors of 512 and 4096 bytes and clusters of 512 bytes to 128 KiB.
 - **The volume's own up-case table decides what a name matches**. exFAT folds names for
   comparison through a table each volume carries in its cluster heap. A lookup resolves
   what a driver reading the same volume resolves. It does not resolve what this crate's
@@ -363,9 +376,12 @@ This crate reads an APFS container, and writes one from a source tree:
 - **An empty container, as `newfs_apfs` writes one**. `plan_layout` places every object a
   newly formatted container holds, and `format` writes them, in the same two transactions.
   For one volume, every block is the one `newfs_apfs` writes into a file of that size and
-  block size. That holds on macOS 14, 15, 26 and 27. The identifiers and the one instant are
-  inputs, so two formats of the same options are the same bytes. Each volume folds case or
-  keeps it, and a container holds as many volumes as it has slots for.
+  block size. That holds on macOS 14, 15, 26 and 27, and
+  `every_container_newfs_apfs_formatted_is_written_as_it_wrote_it` holds it over 7,390 of
+  them.
+  The identifiers and the one instant are inputs, so two formats of the same options are the
+  same bytes. Each volume folds case or keeps it, and a container holds as many volumes as it
+  has slots for.
 - **A container sized to its contents**. `FormatPlan::fit` finds a container that holds a
   source with the room asked for left free. It plans candidate sizes and places
   every volume's content into each. The size it returns places, and the block below it does
@@ -444,22 +460,6 @@ directory tree and extracts one back, with no ext code compiled:
   prints for it, and a flag word as the on-disk word it wraps. The crate's own `to_json`
   and `to_sarif` emitters are unaffected, and stay the schema-versioned canonical form.
 
-## Command line
-
-[`ferrosys-cli`](https://crates.io/crates/ferrosys-cli) puts this crate on the command
-line as the `ferrosys` binary: `format`, `inspect`, `extract`, `detect`, and `identity`.
-
-## Documentation
-
-The [guide](https://gregordinary.github.io/ferrosys/) is a narrative introduction, and the
-[API reference](https://gregordinary.github.io/ferrosys/api/) documents every public item.
-
-## License
-
-Licensed under either of Apache License, Version 2.0 or the MIT license, at your option.
-The LZBITMAP decoder reads the layout libzbitmap decodes, and carries libzbitmap's notice in
-attribution in `THIRD-PARTY-NOTICES`.
-
 ## Safety
 
 Four claims, each held by a gate.
@@ -499,6 +499,22 @@ The default build adds `adler2`, `miniz_oxide` and `ruzstd`, and of those `ruzst
 bytes to each family's reader and scan, to family detection, and to the tar source. A target fails on a panic, an out-of-range read, or an allocation sized from a number
 the input claims. CI runs every target over its seeds. A length an image declares is held to
 what the image could hold before anything is allocated for it.
+
+## Command line
+
+[`ferrosys-cli`](https://crates.io/crates/ferrosys-cli) puts this crate on the command
+line as the `ferrosys` binary: `format`, `inspect`, `extract`, `detect`, and `identity`.
+
+## Documentation
+
+The [guide](https://gregordinary.github.io/ferrosys/) is a narrative introduction, and the
+[API reference](https://gregordinary.github.io/ferrosys/api/) documents every public item.
+
+## License
+
+Licensed under either of Apache License, Version 2.0 or the MIT license, at your option.
+The LZBITMAP decoder reads the layout libzbitmap decodes, and carries libzbitmap's notice in
+attribution in `THIRD-PARTY-NOTICES`.
 
 The `apfs` feature depends on `ferrosys-ucd`, whose tables are data from the Unicode Character
 Database, distributed under the Unicode License v3. The `lzvn` and `lzfse` features depend on
