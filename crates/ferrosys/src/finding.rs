@@ -909,9 +909,10 @@ impl<A: Deviation> ScanReport<A> {
 /// record means rather than which field held it, so a caller reads the same line whichever
 /// family answered. The record is the format working rather than failing, so a family whose
 /// reader hands back everything the filesystem holds reports it at [`Severity::Cosmetic`],
-/// and a strict read is unaffected by it. btrfs is the one family whose record names writes
-/// its reader leaves unread, the ones in a log tree, so it reports the same sentence at
-/// [`Severity::Conformance`] and a strict read of it is refused.
+/// and a strict read is unaffected by it. A record that names writes the reader leaves
+/// unread is reported in the same sentence at [`Severity::Conformance`], and a strict read of
+/// it is refused: a btrfs log tree, which its reader does not replay, and an ext journal
+/// needing recovery, where the read is opened to leave it as it is.
 #[cfg(any(
     feature = "ext",
     feature = "fat",

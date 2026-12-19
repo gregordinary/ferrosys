@@ -236,6 +236,10 @@ These are the changes a caller can see:
   reports.
 - **`apfs::Reader::kind`**: what the shared frame calls a node, which the walk, the listing, the
   lookup and the command line's descriptions ask, under the read's policy.
+- **`ext::OpenOptions::recovery` and `ext::JournalRecovery`.** Under `JournalRecovery::AsOnDisk`,
+  a filesystem that needs recovery is read with its journal unreplayed, each block as its home
+  holds it. A strict open refuses such a filesystem as `ext::ReadError::NeedsRecovery`. A lenient
+  one reads it, and a scan reports the unclean shutdown once, at conformance.
 
 ### Changed
 

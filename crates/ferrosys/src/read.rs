@@ -1950,9 +1950,24 @@ pub enum ReadError {
     ///
     /// The filesystem is well-formed either way — the record is the format working rather
     /// than failing — so it is [`Severity::Cosmetic`] and a strict read is unaffected by it. A
-    /// journal needing recovery is replayed as the filesystem opens, whatever this says.
+    /// journal needing recovery is replayed as the filesystem opens, whatever this says. A
+    /// read that leaves it unreplayed reports [`NeedsRecovery`](Self::NeedsRecovery) in its
+    /// place.
     #[error("{}", crate::finding::NOT_CLEANLY_UNMOUNTED)]
     NotCleanlyUnmounted,
+    /// The filesystem needs recovery, and the read was opened under
+    /// [`JournalRecovery::AsOnDisk`], so its journal's committed transactions are not applied.
+    ///
+    /// What the read hands back is each block as its home holds it, short of the writes the
+    /// journal holds, and the home blocks may not agree with one another until those are
+    /// applied. A strict open refuses that. A lenient one reads it, and a scan reports it at
+    /// [`Severity::Conformance`], as the one record of the unclean shutdown: the trees are
+    /// what a driver left and no damage, and they are less than the filesystem holds.
+    #[error(
+        "the filesystem needs recovery, and its journal is not replayed: what is read here is \
+         each block as its home holds it, without the committed transactions its journal holds"
+    )]
+    NeedsRecovery,
     /// A driver found errors in the filesystem's structures and recorded that it had, in
     /// the superblock's state. The record stays until a check repairs the filesystem.
     ///
@@ -2526,6 +2541,13 @@ impl ReadError {
                 };
                 (Severity::Integrity, category, location)
             }
+            // A state a driver left behind, read short of the writes it names: what a read
+            // answers for falls short of the filesystem, which is not damage.
+            ReadError::NeedsRecovery => (
+                Severity::Conformance,
+                Category::Superblock,
+                Location::default(),
+            ),
             // A state a driver left behind: the format recording what happened to the
             // filesystem, not a departure from it.
             ReadError::NotCleanlyUnmounted
@@ -2864,6 +2886,42 @@ enum Outcome {
     Replayed(JournalReplay, Vec<ReadError>),
     /// The log could not be replayed, and a lenient read went ahead without it.
     NotReplayed(ReadError),
+    /// The read was opened under [`JournalRecovery::AsOnDisk`], and reads every block as its
+    /// home holds it.
+    AsOnDisk,
+}
+
+/// What a read does with a journal the filesystem asks to have recovered.
+///
+/// A filesystem carrying `needs_recovery` was not unmounted cleanly, and its journal holds
+/// committed transactions whose blocks have not reached their homes. Either way the image is
+/// not written: the choice is which blocks a read hands back.
+///
+/// ```
+/// # use ferrosys::ext::{JournalRecovery, OpenOptions, ReadPolicy};
+/// // The blocks as the image holds them, read leniently so the open goes ahead where the
+/// // filesystem asks for recovery.
+/// let options = OpenOptions::new()
+///     .policy(ReadPolicy::Lenient)
+///     .recovery(JournalRecovery::AsOnDisk);
+/// # let _ = options;
+/// ```
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[non_exhaustive]
+pub enum JournalRecovery {
+    /// Replay the journal into memory as the filesystem opens, so every read returns the
+    /// blocks recovery would leave: what a mount presents. [`Reader::journal_replay`] reports
+    /// what was applied.
+    #[default]
+    Replay,
+    /// Read every block as its home holds it, with the journal's transactions unapplied.
+    ///
+    /// A filesystem that asks for recovery is then read short of the writes its journal
+    /// holds, and its home blocks may not agree with one another until they are applied. A
+    /// strict open refuses it as [`ReadError::NeedsRecovery`]. A lenient open reads it, and a
+    /// [`scan`](Reader::scan) reports it at [`Severity::Conformance`]. A filesystem that asks
+    /// for no recovery reads the same under either choice.
+    AsOnDisk,
 }
 
 /// What recovering a filesystem's journal applied when the filesystem was opened.
@@ -2885,7 +2943,8 @@ pub struct JournalReplay {
 }
 
 /// How a filesystem is opened: where it begins, how strictly it is read, what it may
-/// allocate, and which checksum seed its metadata is verified against.
+/// allocate, which checksum seed its metadata is verified against, and whether a journal
+/// needing recovery is replayed.
 ///
 /// Every input to [`Reader::open_with`] is a field here rather than a parameter, so a
 /// knob the reader grows arrives as a field a caller may ignore.
@@ -2918,16 +2977,20 @@ pub struct OpenOptions {
     /// disagree — a UUID changed after the fact — where the checksums are valid against
     /// a seed the image no longer implies. `None`, the default, uses the image's own.
     pub csum_seed: Option<u32>,
+    /// What a read does with a journal the filesystem asks to have recovered. Defaults to
+    /// [`JournalRecovery::Replay`].
+    pub recovery: JournalRecovery,
 }
 
 impl OpenOptions {
     /// Open at the start of the source, strictly, with the default limits and the
-    /// image's own checksum seed.
+    /// image's own checksum seed, replaying a journal that needs recovery.
     #[must_use]
     pub const fn new() -> Self {
         Self {
             common: crate::OpenOptions::new(),
             csum_seed: None,
+            recovery: JournalRecovery::Replay,
         }
     }
 
@@ -2972,6 +3035,13 @@ impl OpenOptions {
         self.csum_seed = Some(seed);
         self
     }
+
+    /// Treat a journal the filesystem asks to have recovered as `recovery` says.
+    #[must_use]
+    pub const fn recovery(mut self, recovery: JournalRecovery) -> Self {
+        self.recovery = recovery;
+        self
+    }
 }
 
 impl<R: Read + Seek> Reader<R> {
@@ -3008,7 +3078,9 @@ impl<R: Read + Seek> Reader<R> {
     /// Where the filesystem needs recovery and the policy is strict, also
     /// [`ReadError::JournalUnsupported`], [`ReadError::JournalMalformed`], or
     /// [`ReadError::JournalCopyChecksum`] if its journal cannot be replayed whole. A lenient
-    /// open reads what recovery can apply, and a scan reports the rest.
+    /// open reads what recovery can apply, and a scan reports the rest. Under
+    /// [`JournalRecovery::AsOnDisk`] the journal is not replayed, and a strict open refuses
+    /// such a filesystem as [`ReadError::NeedsRecovery`].
     pub fn open_with(src: R, options: &OpenOptions) -> Result<Self, ReadError> {
         let &OpenOptions {
             common:
@@ -3020,6 +3092,7 @@ impl<R: Read + Seek> Reader<R> {
                     ..
                 },
             csum_seed,
+            recovery,
         } = options;
         let mut src = Bounded::new(src, base, len);
         // The primary superblock is 1024 bytes into the filesystem. A `base` a caller
@@ -3086,7 +3159,10 @@ impl<R: Read + Seek> Reader<R> {
             reader.pass(fault)?;
         }
         if needs_recovery {
-            reader.recover()?;
+            match recovery {
+                JournalRecovery::Replay => reader.recover()?,
+                JournalRecovery::AsOnDisk => reader.read_as_on_disk()?,
+            }
         } else if let Some(fault @ ReadError::JournalHoldsTransactions { .. }) =
             reader.journal_at_rest_fault()
         {
@@ -3604,6 +3680,17 @@ impl<R: Read + Seek> Reader<R> {
         self.journal = Some(Box::new(Recovery {
             overlay: BTreeMap::new(),
             outcome: Outcome::NotReplayed(fault),
+        }));
+        Ok(())
+    }
+
+    /// Leave the journal of a filesystem that needs recovery as it is, where the read was asked
+    /// to: refused under a strict policy, and recorded for [`scan`](Self::scan) otherwise.
+    fn read_as_on_disk(&mut self) -> Result<(), ReadError> {
+        self.pass(ReadError::NeedsRecovery)?;
+        self.journal = Some(Box::new(Recovery {
+            overlay: BTreeMap::new(),
+            outcome: Outcome::AsOnDisk,
         }));
         Ok(())
     }
@@ -4796,6 +4883,17 @@ impl<R: Read + Seek> Reader<R> {
                 }
             }
             Some(Outcome::NotReplayed(fault)) => anomalies.push(fault.anomaly()),
+            // The one record of the unclean shutdown, in place of the cosmetic one, since the
+            // read leaves the writes it names unapplied. The message says what is missing
+            // rather than which field held it, as btrfs's for a log tree it leaves unread does.
+            Some(Outcome::AsOnDisk) => anomalies.push(Anomaly {
+                detail: format!(
+                    "{}; what is read here is each block as its home holds it, without the \
+                     committed transactions its journal holds",
+                    crate::finding::NOT_CLEANLY_UNMOUNTED
+                ),
+                ..ReadError::NeedsRecovery.anomaly()
+            }),
         }
         // Which of two hashes a name in an index has, where the superblock says it is both.
         let both = HashSignedness::SIGNED_FLAG | HashSignedness::UNSIGNED_FLAG;
@@ -7691,12 +7789,13 @@ impl<R: Read + Seek> Reader<R> {
     /// A filesystem carrying `needs_recovery` has its journal replayed into memory as it is
     /// opened, and every read after returns the blocks recovery would leave. Under a lenient
     /// policy, a journal that cannot be replayed leaves the blocks as their homes hold them,
-    /// and [`scan`](Self::scan) reports why.
+    /// and [`scan`](Self::scan) reports why. Under [`JournalRecovery::AsOnDisk`] the journal
+    /// is not replayed.
     #[must_use]
     pub fn journal_replay(&self) -> Option<&JournalReplay> {
         match self.journal.as_deref().map(|j| &j.outcome) {
             Some(Outcome::Replayed(report, _)) => Some(report),
-            None | Some(Outcome::NotReplayed(_)) => None,
+            None | Some(Outcome::NotReplayed(_) | Outcome::AsOnDisk) => None,
         }
     }
 
@@ -7725,9 +7824,16 @@ impl<R: Read + Seek> Reader<R> {
     /// it down, as the findings a [`scan`](Self::scan) reports: [`ReadError::NotCleanlyUnmounted`]
     /// for either way a kernel records an unclean shutdown, and [`ReadError::ErrorsDetected`]
     /// where it found errors.
+    ///
+    /// A journal the read leaves unreplayed is reported as [`ReadError::NeedsRecovery`] in
+    /// place of the first, by the scan, so the one shutdown is reported once.
     fn left_state(&self) -> Vec<ReadError> {
         let mut out = Vec::new();
-        if self.needs_recovery || self.state_on_disk & STATE_CLEAN == 0 {
+        let as_on_disk = self
+            .journal
+            .as_deref()
+            .is_some_and(|j| matches!(j.outcome, Outcome::AsOnDisk));
+        if !as_on_disk && (self.needs_recovery || self.state_on_disk & STATE_CLEAN == 0) {
             out.push(ReadError::NotCleanlyUnmounted);
         }
         if self.state_on_disk & STATE_ERRORS != 0 {
@@ -17091,6 +17197,73 @@ mod tests {
             r.scan().anomalies(),
             [ReadError::NotCleanlyUnmounted.anomaly()],
         );
+    }
+
+    #[test]
+    fn a_journal_left_as_it_is_reads_the_homes_and_a_strict_open_refuses_it() {
+        let (bytes, _) = needing_recovery();
+        let as_on_disk = OpenOptions::new().recovery(JournalRecovery::AsOnDisk);
+        // A strict read answers only for a filesystem it reads whole, and this one is short of
+        // the writes its journal holds.
+        let refused = Reader::open_with(std::io::Cursor::new(bytes.as_slice()), &as_on_disk);
+        assert!(
+            matches!(refused, Err(ReadError::NeedsRecovery)),
+            "{:?}",
+            refused.err()
+        );
+
+        let mut r = Reader::open_with(
+            std::io::Cursor::new(bytes.as_slice()),
+            &as_on_disk.policy(ReadPolicy::Lenient),
+        )
+        .expect("a lenient open");
+        assert!(r.needs_recovery());
+        assert!(r.journal_replay().is_none());
+        // Every block the log rewrites reads as its home holds it, and so does a read spanning
+        // them.
+        for block in 3000..3003_usize {
+            assert_eq!(
+                r.read_block(block as u64).unwrap(),
+                bytes[block * 4096..(block + 1) * 4096]
+            );
+        }
+        assert_eq!(
+            r.read_at(3000 * 4096 + 100, 2 * 4096).unwrap(),
+            bytes[3000 * 4096 + 100..3002 * 4096 + 100]
+        );
+        // The unclean shutdown is reported once, at the conformance line, in the words every
+        // family uses for one.
+        let found = r.scan().anomalies().to_vec();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(
+            (found[0].severity, found[0].category),
+            (Severity::Conformance, Category::Superblock)
+        );
+        assert!(
+            found[0]
+                .detail
+                .starts_with(crate::finding::NOT_CLEANLY_UNMOUNTED),
+            "{}",
+            found[0].detail
+        );
+        // And the open kept what it went past.
+        assert_eq!(r.passed.findings().len(), 1);
+    }
+
+    #[test]
+    fn a_filesystem_asking_for_no_recovery_reads_the_same_either_way() {
+        let image = format(TreeBuilder::new(), 16 * MIB, opts())
+            .unwrap()
+            .into_bytes();
+        let mut replayed = Reader::open(std::io::Cursor::new(image.as_slice())).expect("open");
+        let mut as_on_disk = Reader::open_with(
+            std::io::Cursor::new(image.as_slice()),
+            &OpenOptions::new().recovery(JournalRecovery::AsOnDisk),
+        )
+        .expect("a strict open of a clean filesystem");
+        assert!(!as_on_disk.needs_recovery());
+        assert_eq!(replayed.scan().anomalies(), as_on_disk.scan().anomalies());
+        assert!(replayed.scan().anomalies().is_empty());
     }
 
     #[test]

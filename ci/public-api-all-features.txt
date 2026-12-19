@@ -79,6 +79,7 @@
 #[non_exhaustive] pub enum ferrosys::ext::HashVersion
 #[non_exhaustive] pub enum ferrosys::ext::IdentityError
 #[non_exhaustive] pub enum ferrosys::ext::InodeCount
+#[non_exhaustive] pub enum ferrosys::ext::JournalRecovery
 #[non_exhaustive] pub enum ferrosys::ext::JournalSize
 #[non_exhaustive] pub enum ferrosys::ext::ModelError
 #[non_exhaustive] pub enum ferrosys::ext::ParseError
@@ -1121,6 +1122,7 @@ impl Clone for ferrosys::ext::IdentityReport
 impl Clone for ferrosys::ext::Incompat
 impl Clone for ferrosys::ext::InodeCount
 impl Clone for ferrosys::ext::JournalParams
+impl Clone for ferrosys::ext::JournalRecovery
 impl Clone for ferrosys::ext::JournalReplay
 impl Clone for ferrosys::ext::JournalSize
 impl Clone for ferrosys::ext::JournalSuperblock
@@ -1387,6 +1389,7 @@ impl Copy for ferrosys::ext::IdentityReport
 impl Copy for ferrosys::ext::Incompat
 impl Copy for ferrosys::ext::InodeCount
 impl Copy for ferrosys::ext::JournalParams
+impl Copy for ferrosys::ext::JournalRecovery
 impl Copy for ferrosys::ext::JournalReplay
 impl Copy for ferrosys::ext::JournalSize
 impl Copy for ferrosys::ext::JournalSuperblock
@@ -1725,6 +1728,7 @@ impl Debug for ferrosys::ext::IdentityReport
 impl Debug for ferrosys::ext::Incompat
 impl Debug for ferrosys::ext::InodeCount
 impl Debug for ferrosys::ext::JournalParams
+impl Debug for ferrosys::ext::JournalRecovery
 impl Debug for ferrosys::ext::JournalReplay
 impl Debug for ferrosys::ext::JournalSize
 impl Debug for ferrosys::ext::JournalSuperblock
@@ -1871,6 +1875,7 @@ impl Default for ferrosys::ext::HashVersion
 impl Default for ferrosys::ext::IdentityChange
 impl Default for ferrosys::ext::Incompat
 impl Default for ferrosys::ext::InodeCount
+impl Default for ferrosys::ext::JournalRecovery
 impl Default for ferrosys::ext::JournalSize
 impl Default for ferrosys::ext::LayeredSource
 impl Default for ferrosys::ext::Limits
@@ -2229,6 +2234,7 @@ impl Eq for ferrosys::ext::IdentityReport
 impl Eq for ferrosys::ext::Incompat
 impl Eq for ferrosys::ext::InodeCount
 impl Eq for ferrosys::ext::JournalParams
+impl Eq for ferrosys::ext::JournalRecovery
 impl Eq for ferrosys::ext::JournalReplay
 impl Eq for ferrosys::ext::JournalSize
 impl Eq for ferrosys::ext::JournalSuperblock
@@ -2742,6 +2748,7 @@ impl PartialEq for ferrosys::ext::IdentityReport
 impl PartialEq for ferrosys::ext::Incompat
 impl PartialEq for ferrosys::ext::InodeCount
 impl PartialEq for ferrosys::ext::JournalParams
+impl PartialEq for ferrosys::ext::JournalRecovery
 impl PartialEq for ferrosys::ext::JournalReplay
 impl PartialEq for ferrosys::ext::JournalSize
 impl PartialEq for ferrosys::ext::JournalSuperblock
@@ -3932,6 +3939,7 @@ pub const fn ferrosys::ext::OpenOptions::len(self, len: u64) -> Self
 pub const fn ferrosys::ext::OpenOptions::limits(self, limits: Limits) -> Self
 pub const fn ferrosys::ext::OpenOptions::new() -> Self
 pub const fn ferrosys::ext::OpenOptions::policy(self, policy: ReadPolicy) -> Self
+pub const fn ferrosys::ext::OpenOptions::recovery(self, recovery: JournalRecovery) -> Self
 pub const fn ferrosys::ext::PlanRequest::grow(self, grow: GrowReservation) -> Self
 pub const fn ferrosys::ext::PlanRequest::inodes(self, inodes: InodeCount) -> Self
 pub const fn ferrosys::ext::PlanRequest::new(size_bytes: u64, feature: FeatureSet) -> Self
@@ -6061,6 +6069,8 @@ pub ferrosys::ext::InodeCount::Count(u32)
 pub ferrosys::ext::JournalParams::block_size: u32
 pub ferrosys::ext::JournalParams::journal_blocks: u32
 pub ferrosys::ext::JournalParams::uuid: [u8; 16]
+pub ferrosys::ext::JournalRecovery::AsOnDisk
+pub ferrosys::ext::JournalRecovery::Replay
 pub ferrosys::ext::JournalReplay::blocks: u64
 pub ferrosys::ext::JournalReplay::skipped: u32
 pub ferrosys::ext::JournalReplay::transactions: u32
@@ -6170,6 +6180,7 @@ pub ferrosys::ext::ModelError::XattrsTooLarge::path: Vec<u8>
 pub ferrosys::ext::ModelError::XattrsWithoutFeature::path: Vec<u8>
 pub ferrosys::ext::OpenOptions::common: crate::OpenOptions
 pub ferrosys::ext::OpenOptions::csum_seed: Option<u32>
+pub ferrosys::ext::OpenOptions::recovery: JournalRecovery
 pub ferrosys::ext::ParseError::BadMagic::expected: u32
 pub ferrosys::ext::ParseError::BadMagic::found: u32
 pub ferrosys::ext::ParseError::BadMagic::structure: &'static str
@@ -6263,6 +6274,7 @@ pub ferrosys::ext::ReadError::MetadataOutsideGroup::block: u64
 pub ferrosys::ext::ReadError::MetadataOutsideGroup::group: u32
 pub ferrosys::ext::ReadError::MetadataOutsideGroup::what: &'static str
 pub ferrosys::ext::ReadError::MmpInUse::sequence: u32
+pub ferrosys::ext::ReadError::NeedsRecovery
 pub ferrosys::ext::ReadError::NoSuchInode::inode: u32
 pub ferrosys::ext::ReadError::NotADirectory::path: Vec<u8>
 pub ferrosys::ext::ReadError::NotCleanlyUnmounted

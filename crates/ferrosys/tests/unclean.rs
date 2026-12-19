@@ -4,7 +4,9 @@
 //! table, an exFAT volume in its flags, an ext filesystem in its superblock's state or its
 //! journal's recovery flag — and every family says the same thing about it: one finding, at
 //! the cosmetic severity, in the same words. The record is the format working rather than
-//! failing, so a strict open goes ahead and a verdict drawn at the conformance line passes.
+//! failing, so a strict open goes ahead and a verdict drawn at the conformance line passes. An
+//! ext filesystem read with its journal left as it is reports the same words at the
+//! conformance line, since that read hands back less than a mount would.
 //!
 //! The fixtures are images a Linux kernel left behind rather than images with a bit set by
 //! hand, because what a kernel actually records is the thing being tested. Each was formatted
@@ -135,6 +137,57 @@ fn a_journal_left_needing_recovery_is_one_unclean_shutdown_and_not_two() {
     };
     assert_eq!(reader.state_on_disk() & STATE_CLEAN, 0);
     assert!(!reader.needs_recovery());
+}
+
+#[test]
+fn a_journal_left_as_it_is_is_the_one_shutdown_and_at_the_conformance_line() {
+    // Read with its journal unreplayed, the filesystem may be short of the writes its journal
+    // holds. A strict open refuses it; a lenient one reports the one unclean shutdown in the
+    // words every family uses for one, above cosmetic, as btrfs does for a log tree.
+    use ferrosys::ext::{JournalRecovery, OpenOptions, ReadError, Reader};
+    let image = util::unsparse(EXT4_JOURNAL);
+    let as_on_disk = OpenOptions::new().recovery(JournalRecovery::AsOnDisk);
+    let refused = Reader::open_with(Cursor::new(&image), &as_on_disk);
+    assert!(
+        matches!(refused, Err(ReadError::NeedsRecovery)),
+        "{:?}",
+        refused.err()
+    );
+
+    let mut reader =
+        Reader::open_with(Cursor::new(&image), &as_on_disk.policy(ReadPolicy::Lenient))
+            .expect("a lenient open");
+    assert!(reader.needs_recovery());
+    assert!(reader.journal_replay().is_none());
+    // The homes this kernel left agree with one another, so the record of the shutdown is
+    // all a scan finds.
+    let report = reader.scan().to_report();
+    let findings = report.findings();
+    assert_eq!(findings.len(), 1, "{}", report.to_table());
+    assert_eq!(findings[0].severity, Severity::Conformance);
+    assert!(
+        findings[0]
+            .detail
+            .starts_with(&ReadError::NotCleanlyUnmounted.to_string()),
+        "{}",
+        findings[0].detail
+    );
+    assert!(report.has_fatal(ReadPolicy::Strict));
+
+    // The journal this kernel left rewrites blocks whose homes already hold the same bytes
+    // (observed): it had written every copy home before the guest stopped, and recorded the
+    // transactions as needing recovery all the same. So the two reads agree block for block
+    // here, and the scan finds nothing more.
+    let mut replayed = Reader::open(Cursor::new(&image)).expect("a strict open");
+    assert!(replayed.journal_replay().expect("replayed").blocks > 0);
+    let blocks = replayed.superblock().blocks_count;
+    for b in 0..blocks {
+        assert_eq!(
+            replayed.read_block(b).unwrap(),
+            reader.read_block(b).unwrap(),
+            "block {b}"
+        );
+    }
 }
 
 #[test]

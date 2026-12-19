@@ -983,6 +983,20 @@ A scan reports the unclean shutdown itself as one cosmetic finding,
 with a journal. On one without, it clears the clean bit of the superblock's state. The
 finding is the same either way.
 
+To read each block as the image holds it, open with `JournalRecovery::AsOnDisk`. The journal
+is then not replayed, and the read is short of the writes it holds. `ReadPolicy::Strict`
+refuses such a filesystem with `ReadError::NeedsRecovery`. Under `ReadPolicy::Lenient` the open
+goes ahead, and a scan reports the unclean shutdown as that one finding, at conformance.
+
+```rust,ignore
+# extern crate ferrosys;
+let options = OpenOptions::new()
+    .policy(ReadPolicy::Lenient)
+    .recovery(JournalRecovery::AsOnDisk);
+let reader = Reader::open_with(image, &options)?;
+assert!(reader.journal_replay().is_none());
+```
+
 A driver that found errors records that in the state as well. A scan reports it as
 `ReadError::ErrorsDetected`, beside the fault itself where the fault is still there.
 `Reader::state_on_disk` returns the state word as the last driver left it.
