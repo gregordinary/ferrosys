@@ -7,8 +7,9 @@
 //! `com.apple.ResourceFork` attribute. None of this is in Apple File System Reference; every
 //! rule here is observed, on files `ditto`, `afsctool` and libcompression compressed and on
 //! files written with each type's layout, against the content macOS read back from them:
-//! macOS 15, 26 and 27 for the layouts of types 3, 4, 7, 8 and 11 to 14, and macOS 14, 15, 26
-//! and 27 for types 9 and 10, the attribute's limit, the header, and a type 7 chunk kept raw.
+//! macOS 15, 26 and 27 for the layouts of types 3, 4, 7, 8 and 11 to 14 and the chunks of
+//! types 11 to 14 kept raw, and macOS 14, 15, 26 and 27 for types 9 and 10, the attribute's
+//! limit, the header, and a type 7 chunk kept raw.
 //!
 //! - **The header** is 16 bytes: `fpmc` at byte 0, the compression type as a little-endian
 //!   32-bit word at byte 4, and the content's size as a little-endian 64-bit word at byte 8. In
@@ -40,9 +41,14 @@
 //! - The marker of types 9 and 10 is the byte `0xCC`, the one value of the 256 that macOS reads
 //!   such a chunk with, and the rest of the chunk is its share of the content unchanged. macOS
 //!   keeps tens of thousands of its own small files, of 111 bytes or fewer, as type 9.
-//! - A zlib chunk whose first byte is `0xFF` holds its content raw after that byte: `afsctool`
-//!   stores a one-byte last chunk so, and no zlib stream opens with that byte, which would name
-//!   a compression method the encoding reserves.
+//! - A zlib, LZFSE or LZBITMAP chunk whose first byte is `0xFF` holds its content raw after
+//!   that byte. Of the 256 values a chunk of types 11 to 14 can open with, `0xFF` is the one
+//!   macOS 15, 26 and 27 read the content after, a whole chunk's content included. macOS's own
+//!   compressor, `aa extract -afsc` with each algorithm, stores every file of a few thousand
+//!   bytes or fewer that does not shorten so, and the short last chunk of a longer file. No
+//!   stream of the three opens with that byte: a zlib one would name a compression method the
+//!   encoding reserves, and an LZFSE or LZBITMAP one opens with its signature. `afsctool`
+//!   stores a zlib file's one-byte last chunk so too.
 //! - An LZVN chunk whose first byte is `0x06` holds its content raw after that byte: macOS's
 //!   own compressor, `ditto --hfsCompression` on macOS 15 and 26, stores every chunk of type 8
 //!   that does not compress so, a whole chunk and a short last one alike, and an LZVN stream
@@ -156,8 +162,11 @@ pub(crate) const fn layout(method: u32) -> Option<(Layout, Encoding)> {
 /// The byte a chunk of types 9 and 10 opens with, before its share of the content.
 pub(crate) const STORED: u8 = 0xCC;
 
-/// The byte a zlib chunk stored raw opens with.
-const RAW_ZLIB: u8 = 0xFF;
+/// The byte a zlib, LZFSE or LZBITMAP chunk stored raw opens with: the one value of the 256
+/// that macOS 15, 26 and 27 read a chunk of types 11 to 14 with as the content that follows,
+/// and the one their compressor writes before a small file's content and a short last chunk
+/// (observed).
+const RAW: u8 = 0xFF;
 
 /// The byte an LZVN chunk stored raw opens with: the encoding's end-of-stream instruction. A
 /// chunk opening with it is the content that follows, after the header (type 7) and in the
@@ -200,7 +209,10 @@ pub(crate) fn decode_chunk(
     match (encoding, stored.split_first()) {
         (Encoding::Stored, Some((&STORED, content))) => kept(content, out),
         (Encoding::Stored, opening) => Err(ChunkError::Unmarked(opening.map(|(b, _)| *b))),
-        (Encoding::Compressed(Algorithm::Zlib), Some((&RAW_ZLIB, content))) => kept(content, out),
+        (
+            Encoding::Compressed(Algorithm::Zlib | Algorithm::Lzfse | Algorithm::Lzbitmap),
+            Some((&RAW, content)),
+        ) => kept(content, out),
         // Type 7's chunk after the header and type 8's in the resource fork alike.
         (Encoding::Compressed(Algorithm::Lzvn), Some((&RAW_LZVN, content))) => kept(content, out),
         (Encoding::Compressed(algorithm), _) => {
@@ -294,19 +306,29 @@ mod tests {
     const ZLIB: Encoding = Encoding::Compressed(Algorithm::Zlib);
 
     #[test]
-    fn a_zlib_chunk_opening_with_its_marker_is_its_content_raw() {
-        let mut out = [0u8; 4];
-        assert_eq!(decode_chunk(ZLIB, &[0xFF, b'e'], &mut out), Ok(1));
-        assert_eq!(out[0], b'e');
-        assert_eq!(
-            decode_chunk(ZLIB, &[0xFF; 6], &mut out),
-            Err(ChunkError::Overrun {
-                held: 5,
-                expected: 4
-            })
-        );
-        // The marker means nothing to the other encodings, which decode the chunk as it is.
+    fn a_zlib_lzfse_or_lzbitmap_chunk_opening_with_its_marker_is_its_content_raw() {
+        // As macOS's compressor stores a small file that does not shorten, and the short last
+        // chunk of a longer one: the marker, then the content.
+        for algorithm in [Algorithm::Zlib, Algorithm::Lzfse, Algorithm::Lzbitmap] {
+            let encoding = Encoding::Compressed(algorithm);
+            let mut out = [0u8; 4];
+            assert_eq!(decode_chunk(encoding, &[0xFF, b'e'], &mut out), Ok(1));
+            assert_eq!(out[0], b'e');
+            assert_eq!(decode_chunk(encoding, &[0xFF, 1, 2, 3, 4], &mut out), Ok(4));
+            assert_eq!(out, [1, 2, 3, 4]);
+            assert_eq!(
+                decode_chunk(encoding, &[0xFF; 6], &mut out),
+                Err(ChunkError::Overrun {
+                    held: 5,
+                    expected: 4
+                })
+            );
+            // Any other opening byte is the start of a stream, which these do not decode.
+            assert!(decode_chunk(encoding, &[0xFE, b'e'], &mut out).is_err());
+        }
+        // The marker means nothing to LZVN, which decodes the chunk as it is.
         let lzvn = Encoding::Compressed(Algorithm::Lzvn);
+        let mut out = [0u8; 4];
         assert!(decode_chunk(lzvn, &[0xFF, b'e'], &mut out).is_err());
     }
 

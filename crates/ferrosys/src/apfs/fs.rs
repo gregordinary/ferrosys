@@ -5215,6 +5215,44 @@ mod tests {
         assert_eq!(reader.scan().anomalies().len(), 0);
     }
 
+    #[cfg(all(feature = "lzfse", feature = "lzbitmap"))]
+    #[test]
+    fn an_lzfse_or_lzbitmap_chunk_kept_raw_is_read_after_its_marker() {
+        // As macOS's compressor writes them: in the resource fork, a chunk that shortens is a
+        // stream, and one that does not, a whole chunk or the short last one, is `0xFF` and its
+        // content; after the header, a small file that does not shorten is `0xFF` and its
+        // content.
+        let raw = |content: &[u8]| [&[0xFF][..], content].concat();
+        let first = pattern(64 * 1024, 7);
+        let whole = pattern(64 * 1024, 8);
+        let tail = pattern(1, 9);
+        let content = [first.clone(), whole.clone(), tail.clone()].concat();
+        for (fork_type, inline_type) in [(12, 11), (14, 13)] {
+            let encode: fn(&[u8]) -> Vec<u8> = if fork_type == 12 {
+                forge::lzfse_raw
+            } else {
+                forge::lzbitmap_raw
+            };
+            let chunks = vec![encode(&first), raw(&whole), raw(&tail)];
+            let fork = forge::offset_fork(&chunks, chunks.len() + 1);
+            let (mut reader, node) = packed(fork_type, content.len() as u64, &fork);
+            assert_eq!(
+                reader.read_data(&node).ok(),
+                Some(content.clone()),
+                "{fork_type}"
+            );
+            assert_eq!(reader.scan().anomalies().len(), 0, "{fork_type}");
+
+            let small = pattern(13, 10);
+            let mut forge = Forge::populated();
+            forge.inline_compressed_file(b"small", 24, inline_type, 13, &raw(&small), None);
+            let mut reader = open(&forge);
+            let node = reader.lookup(b"/small").expect("found");
+            assert_eq!(reader.read_data(&node).ok(), Some(small), "{inline_type}");
+            assert_eq!(reader.scan().anomalies().len(), 0, "{inline_type}");
+        }
+    }
+
     #[cfg(feature = "lzvn")]
     #[test]
     fn content_kept_after_its_header_reads_as_one_chunk() {

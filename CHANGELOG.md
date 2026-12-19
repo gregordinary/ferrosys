@@ -276,6 +276,10 @@ These are the changes a caller can see:
 
 ### Fixed
 
+- **An APFS file whose LZFSE or LZBITMAP chunk is kept as its content reads.** macOS's
+  compressor stores a small file that does not shorten, and the short last chunk of a longer
+  one, as the byte `0xFF` and the content, as it does for zlib. The reader took that form for
+  zlib alone and refused every such file.
 - **A refusal met after an image opened names the image**, as a refusal at the open does:
   `ferrosys: disk.img: malformed fat filesystem: ...` from `extract` and `inspect`.
 - **`extract --list` lists an image holding a file past the per-file cap.** A listing reads no
