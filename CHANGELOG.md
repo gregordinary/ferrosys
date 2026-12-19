@@ -135,11 +135,19 @@ These are the changes a caller can see:
   `ReadError::BootstrapConflict`, where it was `ReadError::BadChunk`.
 - A btrfs built from a source records zero in its root directories' `nbytes`, as `mkfs.btrfs` does
   of one it fills, so an image differs from the one 0.9.0 wrote from the same inputs.
+- An ext filesystem keeps every group it would keep with no growth reservation. Just past a group
+  boundary, where a short last group has room for its own metadata and not for a whole copy of
+  the default reservation, the reservation is what that group has room for, and the group is
+  kept. Where copies that large would push a flex block group's packed tables past the
+  filesystem's end, it is less. An image of such a size differs from the one 0.9.0 wrote from the
+  same inputs, and holds more free blocks. `max` leaves a short group off only where keeping it
+  leaves those tables no room whatever is reserved, a size `--grow none` refuses, and there the
+  image is the one 0.9.0 wrote.
 - `FormatPlan::fit` on btrfs can settle on a smaller size than 0.9.0 did for the same source.
 - `FormatPlan::fit` on ext can settle on a smaller size than 0.9.0 did for the same source where
   the inode is as large as the block: one where the growth reservation is lowered to fit beside
-  the filesystem's own structures, to none at all where the room runs out. `--grow SIZE` names a
-  reach the fit keeps.
+  the filesystem's own structures, or to keep a short last group, to none at all where the room
+  runs out. `--grow SIZE` names a reach the fit keeps.
 - A lenient read of a FAT or exFAT file hands back the length its entry records, with zeros where
   the volume holds nothing. It was refused partway.
 - A lenient open of an exFAT volume reads one whose root directory's chain breaks, whose root
@@ -291,13 +299,15 @@ These are the changes a caller can see:
   one.** It takes the room the bitmaps, the inode tables and the filesystem's own directories
   leave, so a 1.9 TiB ext2 at a 1 KiB block formats. A tree that fills the image to within what
   the reservation costs is one to build with `--grow none`.
-- **The documentation states what the default growth reservation costs.** It reserves up to a
+- **The default growth reservation costs at most one block in thirty-two.** It reserves up to a
   sixty-fourth of the filesystem for each copy of the descriptor table, and a copy sits beside
-  the superblock and each backup, so it costs that share times the copies: at most one block in
-  thirty-two, 3.1% at 256 MiB and 2.0% at 1 GiB at a 4096-byte block. A short last group with no
-  room for a copy beside what it holds is left off the filesystem, which on ext2 and ext3 takes
-  the cost to 5.9% of the size asked for at the default inode size, and 14.4% with an inode as
-  large as the block. The images are the ones 0.9.0 wrote.
+  the superblock and each backup, so it costs the reservation times the copies: 3.1% at 256 MiB
+  and 2.0% at 1 GiB at a 4096-byte block. A short last group with room for its own metadata and
+  not for a whole copy as well was left off the filesystem, which cost an ext2 or ext3 up to a
+  seventh of its size. The reservation is lowered to what that group has room for instead, in
+  every copy, and further where a flex block group's packed tables need the room, so the
+  filesystem keeps the group, except where keeping it leaves those tables no room whatever is
+  reserved. A named `--grow SIZE` reach is unchanged.
 - **`ext::plan_layout` says its headroom is the most a format reserves.** A format reserves less
   where the structures every filesystem holds need the room, and `FormatPlan::layout` is the
   layout it writes.
