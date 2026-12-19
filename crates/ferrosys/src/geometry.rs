@@ -623,9 +623,10 @@ pub enum GrowReservation {
     /// It keeps every group [`None`](Self::None) keeps. A short last group holding a copy, with
     /// room for its other metadata but not for the whole share besides, takes as much of the
     /// reservation as it has room for, and so do the copies in every other group: none at all
-    /// where the group has room for nothing more. The group is left off, with the share's
-    /// reservation, only where keeping it leaves its flex block group's packed tables no room
-    /// before the filesystem's end, a size `None` refuses.
+    /// where the group has room for nothing more, and less where copies that large would push
+    /// the packed tables of a flex block group past the filesystem's end. The group is left
+    /// off, with the share's reservation, only where keeping it leaves those tables no room
+    /// whatever is reserved, a size `None` refuses.
     ///
     /// It takes only the room the groups and the filesystem's own structures leave, so it never
     /// fails, and never refuses a filesystem that formats with no reservation and nothing in
@@ -882,16 +883,30 @@ pub fn plan_layout(request: &PlanRequest) -> Result<Layout, GeometryError> {
 /// [`plan_layout`], with a [`GrowReservation::Max`] held to at most `most` blocks.
 ///
 /// A `Max` reservation keeps a short last group by being lowered to the room the group has
-/// beside its other metadata, where the layout that keeps it holds together. Where it does
-/// not, as where the packed tables of the group's flex block group would run past the
-/// filesystem's end, the group is left off with the reservation the share gives, and that plan
-/// is the answer, whatever it is.
+/// beside its other metadata, and further where the layout that keeps the group does not hold
+/// together with that much: a copy of the reservation is room the tables beside it step over,
+/// so the most that holds is found. With none at all the layout is the one `None` plans, so
+/// where even that does not hold, as where the packed tables of the group's flex block group
+/// would run past the filesystem's end, `None` refuses the size, and the group is left off with
+/// the reservation the share gives. That plan is then the answer, whatever it is.
 pub(crate) fn plan_reserving(request: &PlanRequest, most: u64) -> Result<Layout, GeometryError> {
     let kept = plan_groups(request, most, ShortGroup::Kept);
     if kept.is_ok() || request.grow != GrowReservation::Max {
         return kept;
     }
-    plan_groups(request, most, ShortGroup::LeftOff)
+    let Ok(mut fits) = plan_groups(request, 0, ShortGroup::Kept) else {
+        return plan_groups(request, most, ShortGroup::LeftOff);
+    };
+    let ceiling = u64::from(request.feature.block_size) / 4 + 1;
+    let (mut held, mut refused) = (0, most.min(ceiling));
+    while refused - held > 1 {
+        let mid = held + (refused - held) / 2;
+        match plan_groups(request, mid, ShortGroup::Kept) {
+            Ok(layout) => (fits, held) = (layout, mid),
+            Err(_) => refused = mid,
+        }
+    }
+    Ok(fits)
 }
 
 /// What a [`GrowReservation::Max`] reservation does about a short last group with room for its
@@ -2556,6 +2571,13 @@ mod tests {
             (8_798_208, ext2(1024, 256), InodeCount::Auto),
             (45_694_976, ext2(2048, 2048), InodeCount::Auto),
             (140_836_864, ext2(4096, 256), InodeCount::Auto),
+            (
+                167_792_640,
+                FeatureSet::DEFAULT
+                    .with_block_size(2048)
+                    .with_inode_size(2048),
+                dense(2560),
+            ),
         ];
         for mib in [1, 2, 5, 9, 33, 130, 257] {
             for feature in [FeatureSet::EXT2, FeatureSet::EXT3, FeatureSet::default()] {

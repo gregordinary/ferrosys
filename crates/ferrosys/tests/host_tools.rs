@@ -1498,7 +1498,7 @@ fn a_reservation_lowered_to_keep_a_short_group_grows_as_far_as_it_reaches() {
 }
 
 #[test]
-fn a_short_group_whose_packed_tables_would_run_past_the_end_is_left_off_under_the_reservation() {
+fn a_short_group_is_left_off_only_where_no_reservation_leaves_its_packed_tables_room() {
     if !available("e2fsck") {
         return;
     }
@@ -1530,6 +1530,24 @@ fn a_short_group_whose_packed_tables_would_run_past_the_end_is_left_off_under_th
         ),
         (5, 5 * 8192 + 1, 256)
     );
+    let file = tempfile::NamedTempFile::new().expect("temp file");
+    plan.write_to(file.as_file()).expect("write");
+    e2fsck_clean(file.path()).expect("e2fsck accepts the image");
+
+    // A 2 KiB-block ext4 of one 2 KiB inode to every 2560 bytes, 2 blocks into its sixth group,
+    // where no reservation keeps the group and the most its room allows pushes the packed
+    // tables past the end: the reservation is lowered further, to the most beside which they
+    // fit, and the group is kept.
+    let size = 167_792_640;
+    o.feature = o.feature.with_block_size(2048).with_inode_size(2048);
+    o.inodes = InodeCount::BytesPerInode(NonZeroU64::new(2560).unwrap());
+    o.grow = GrowReservation::None;
+    let bare = FormatPlan::new(TreeBuilder::new(), size, o).expect("plan with no reservation");
+    o.grow = GrowReservation::Max;
+    let plan = FormatPlan::new(TreeBuilder::new(), size, o).expect("plan");
+    let layout = plan.layout();
+    assert_eq!(layout.total_blocks, bare.layout().total_blocks);
+    assert_eq!(layout.reserved_gdt_blocks, 6);
     let file = tempfile::NamedTempFile::new().expect("temp file");
     plan.write_to(file.as_file()).expect("write");
     e2fsck_clean(file.path()).expect("e2fsck accepts the image");
