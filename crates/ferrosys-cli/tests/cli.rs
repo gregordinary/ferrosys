@@ -5427,7 +5427,11 @@ fn a_choice_of_volume_or_snapshot_is_refused_as_the_same_damage_is_without_one()
     let out = run(&["extract", path, "--snapshot", "before", "--list"]);
     assert_eq!(code(&out), 4);
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("malformed apfs filesystem"), "{err}");
+    // Met after the open, the refusal names the image as a refusal at the open does.
+    assert!(
+        err.contains(&format!("ferrosys: {path}: malformed apfs filesystem")),
+        "{err}"
+    );
     // A snapshot the volume does not keep is named with the ones it does.
     let image = apfs_fixture(&dir);
     let path = image.to_str().expect("a text path");

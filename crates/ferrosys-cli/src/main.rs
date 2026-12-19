@@ -454,6 +454,16 @@ pub enum Error {
     /// `--cat` named something that is not a regular file.
     #[error("{}: not a regular file", render::printable(.0))]
     NotAFile(Vec<u8>),
+    /// A read of the image failed after the image opened, named by the image as a refusal at
+    /// the open is: a structure that does not read, a feature this build does not follow, a
+    /// bound, or the source itself.
+    #[error("{path}: {source}")]
+    InImage {
+        /// The image that was being read.
+        path: String,
+        /// What the read met.
+        source: Box<Error>,
+    },
 }
 
 /// What the blocks an ext filesystem keeps to grow into are, and the option that decides how
@@ -557,6 +567,7 @@ impl Error {
                 FormatError::Alloc(AllocError::OutOfSpace { headroom, .. }) => grown(headroom),
                 _ => None,
             },
+            Error::InImage { source, .. } => source.hint(),
             _ => None,
         }
     }
@@ -667,6 +678,32 @@ impl Error {
             // A source that failed under the scan says nothing about the filesystem, as an
             // i/o failure under an extraction does not.
             Error::SourceFailed { .. } => exit::OPERATIONAL,
+            Error::InImage { source, .. } => source.exit_code(),
+        }
+    }
+
+    /// This failure as a line naming the image at `path`, where it is one a read of the image
+    /// met after the image opened. A refusal at the open names the image, and one met partway
+    /// through the read names it the same way. Every other failure names its own subject.
+    fn in_image(self, path: &str) -> Self {
+        let read = match &self {
+            Error::Image(_)
+            | Error::Tree(_)
+            | Error::Unsupported(_)
+            | Error::Limit(_)
+            | Error::ImageIo(_)
+            | Error::Archive(ArchiveError::Read(_)) => true,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            Error::Host(HostError::Read { .. }) => true,
+            _ => false,
+        };
+        if read {
+            Error::InImage {
+                path: path.to_string(),
+                source: Box::new(self),
+            }
+        } else {
+            self
         }
     }
 
@@ -905,9 +942,15 @@ fn run(argv: Vec<OsString>, source_date_epoch: Option<OsString>) -> Result<Outco
     match args::parse(argv, source_date_epoch)? {
         // The one command that reads on past a deviation and writes out what it read. A scan
         // reports what it read past, and its verdict is the threshold's.
-        Command::Extract(a) => return extract::run(a),
+        Command::Extract(a) => {
+            let image = render::path(&a.image);
+            return extract::run(a).map_err(|e| e.in_image(&image));
+        }
         Command::Format(a) => format::run(*a)?,
-        Command::Inspect(a) => inspect::run(a)?,
+        Command::Inspect(a) => {
+            let image = render::path(&a.image);
+            inspect::run(a).map_err(|e| e.in_image(&image))?;
+        }
         Command::Detect(a) => detect::run(a)?,
         Command::Identity(a) => identity::run(a)?,
         // Help and the version are what the run was asked to produce, so they are the

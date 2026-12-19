@@ -265,6 +265,8 @@ These are the changes a caller can see:
 
 ### Fixed
 
+- **A refusal met after an image opened names the image**, as a refusal at the open does:
+  `ferrosys: disk.img: malformed fat filesystem: ...` from `extract` and `inspect`.
 - **`extract --list` lists an image holding a file past the per-file cap.** A listing reads no
   file, and was refused for the length of one.
 - **A bound met before anything is written names the option that raises it.**
