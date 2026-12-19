@@ -8,8 +8,8 @@ in safe Rust. Each filesystem family is a module behind a feature of its own:
 - `fat` is FAT12, FAT16, and FAT32
 - `exfat` is the interchange format SDXC cards specify
 - `btrfs` is the copy-on-write filesystem Fedora and openSUSE boot from
-- `apfs` is the container format of every Mac and of the disk images macOS makes, which
-  this crate reads and writes
+- `apfs` is the container format of every Mac and of the disk images macOS makes. This crate
+  reads and writes it, the volumes' snapshots and the files macOS compresses included
 
 The default build carries the first four and the decoders they read, and compiles this
 project's code under MIT OR Apache-2.0 alone. APFS is named with the decoders its compressed
