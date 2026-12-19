@@ -3003,7 +3003,7 @@ impl<R: Read + Seek> Reader<R> {
                 )?;
             }
             let run = pending.take();
-            let short_name = render_short(&entry.name, entry.case_flags);
+            let short_name = render_short(&entry.name, entry.case_flags, charset);
 
             // No entry carrying the volume-label attribute is a name in the tree. One that is a
             // label by the one definition is the volume's label in the root, misplaced
@@ -4481,12 +4481,16 @@ const NT_LOWER_EXT: u8 = 0x10;
 /// what somebody else wrote costs nothing, and a volume that used the flags meant the name
 /// the flags describe.
 ///
-/// The folding is over ASCII alone. A byte above ASCII has no case without the code page the
-/// volume does not record, and inventing one would be a name the entry does not carry.
-fn render_short(name: &[u8; 11], case_flags: u8) -> Vec<u8> {
+/// A byte above ASCII folds where `charset` names the page the name was written in and the
+/// page holds the lower case of its character, as [`ShortNameCharset::lower`] gives it. The
+/// volume records no page, so under [`Verbatim`](ShortNameCharset::Verbatim) such a byte has
+/// no character and no case, and stays as it is.
+fn render_short(name: &[u8; 11], case_flags: u8, charset: ShortNameCharset) -> Vec<u8> {
     let fold = |bytes: &mut Vec<u8>, lower: bool| {
         if lower {
-            bytes.make_ascii_lowercase();
+            for byte in bytes {
+                *byte = charset.lower(*byte);
+            }
         }
     };
     let mut base = name[..8].to_vec();
@@ -5283,29 +5287,92 @@ mod tests {
             .expect("raw");
         }
         // And read back, the flags mean what Windows means by them.
-        assert_eq!(render_short(b"README  TXT", 0), b"README.TXT");
-        assert_eq!(render_short(b"README  TXT", NT_LOWER_BASE), b"readme.TXT");
-        assert_eq!(render_short(b"README  TXT", NT_LOWER_EXT), b"README.txt");
+        let verbatim = ShortNameCharset::Verbatim;
+        let render = |name: &[u8; 11], flags| render_short(name, flags, verbatim);
+        assert_eq!(render(b"README  TXT", 0), b"README.TXT");
+        assert_eq!(render(b"README  TXT", NT_LOWER_BASE), b"readme.TXT");
+        assert_eq!(render(b"README  TXT", NT_LOWER_EXT), b"README.txt");
         assert_eq!(
-            render_short(b"README  TXT", NT_LOWER_BASE | NT_LOWER_EXT),
+            render(b"README  TXT", NT_LOWER_BASE | NT_LOWER_EXT),
             b"readme.txt"
         );
         // A byte above ASCII has no case without the code page the volume does not record,
         // so folding leaves it alone.
         assert_eq!(
-            render_short(b"CAF\xE9    TXT", NT_LOWER_BASE),
+            render(b"CAF\xE9    TXT", NT_LOWER_BASE),
             b"caf\xE9.TXT".to_vec(),
             "the flag names the base alone, and the byte above ASCII has no case"
         );
     }
 
     #[test]
+    fn a_short_name_above_ascii_folds_to_its_lower_case_in_the_page_named() {
+        // `\x90` is `É` in code page 437 and `\x82` is `é`; in code page 866 `\x90` is `Р` and
+        // `\xE0` is `р`.
+        let cafe = *b"CAF\x90    \x90XT";
+        let both = NT_LOWER_BASE | NT_LOWER_EXT;
+        assert_eq!(
+            render_short(&cafe, both, ShortNameCharset::Cp437),
+            b"caf\x82.\x82xt".to_vec()
+        );
+        assert_eq!(
+            render_short(&cafe, NT_LOWER_BASE, ShortNameCharset::Cp437),
+            b"caf\x82.\x90XT".to_vec(),
+            "the flag names the base alone"
+        );
+        assert_eq!(
+            render_short(&cafe, both, ShortNameCharset::Cp866),
+            b"caf\xE0.\xE0xt".to_vec()
+        );
+        assert_eq!(
+            render_short(&cafe, both, ShortNameCharset::Verbatim),
+            b"caf\x90.\x90xt".to_vec()
+        );
+        // A character with no lower case in the page stays as it is: a lower-case letter, a
+        // symbol, and a capital whose lower case is not one character that is its partner.
+        let cp437 = ShortNameCharset::Cp437;
+        for byte in [0x82, 0x9C, 0xE1, 0xB0] {
+            assert_eq!(cp437.lower(byte), byte, "{byte:#x}");
+        }
+        static DOTTED: [char; 128] = {
+            let mut table = ['\u{FFFD}'; 128];
+            table[0] = '\u{130}';
+            table[1] = 'i';
+            table[2] = '\u{212A}';
+            table
+        };
+        let dotted = ShortNameCharset::Custom(&DOTTED);
+        assert_eq!(dotted.lower(0x80), 0x80, "the dotted capital I");
+        assert_eq!(dotted.lower(0x82), 0x82, "the Kelvin sign");
+        // And every pair in the built-in pages folds to a byte whose character is its lower
+        // case, and only a capital folds.
+        for charset in [
+            ShortNameCharset::Cp437,
+            ShortNameCharset::Cp850,
+            ShortNameCharset::Cp852,
+            ShortNameCharset::Cp865,
+            ShortNameCharset::Cp866,
+        ] {
+            let table = charset.table().expect("a page");
+            for byte in 0x80..=0xFFu8 {
+                let lower = charset.lower(byte);
+                if lower != byte {
+                    let (from, to) = (table[byte as usize - 0x80], table[lower as usize - 0x80]);
+                    assert!(from.is_uppercase(), "{charset:?} {byte:#x}");
+                    assert_eq!(from.to_lowercase().collect::<String>(), to.to_string());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_name_with_no_extension_keeps_no_dot() {
-        assert_eq!(render_short(b"EMPTY      ", 0), b"EMPTY");
-        assert_eq!(render_short(b"A       B  ", 0), b"A.B");
+        let render = |name: &[u8; 11]| render_short(name, 0, ShortNameCharset::Verbatim);
+        assert_eq!(render(b"EMPTY      "), b"EMPTY");
+        assert_eq!(render(b"A       B  "), b"A.B");
         // The substituted leading byte is put back: a name that genuinely begins 0xE5 is
         // stored as 0x05 so it is not read as a deleted slot.
-        assert_eq!(render_short(b"\x05BC        ", 0), b"\xE5BC".to_vec());
+        assert_eq!(render(b"\x05BC        "), b"\xE5BC".to_vec());
     }
 
     #[test]

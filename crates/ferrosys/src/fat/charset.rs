@@ -123,6 +123,26 @@ impl ShortNameCharset {
         }
     }
 
+    /// The byte holding the lower case of what `byte` holds, where the two are a pair: ASCII
+    /// folded as ASCII folds, and above it the byte whose character is the one lower-case
+    /// character of `byte`'s, where that character's one upper-case character is `byte`'s
+    /// again. Every other byte is its own lower case, and so is every byte above ASCII under
+    /// [`Verbatim`](Self::Verbatim), which gives it no character.
+    pub(crate) fn lower(self, byte: u8) -> u8 {
+        if byte < 0x80 {
+            return byte.to_ascii_lowercase();
+        }
+        let Some(table) = self.table() else {
+            return byte;
+        };
+        let upper = table[byte as usize - 0x80];
+        let paired = one(upper.to_lowercase())
+            .filter(|&lower| lower != upper && one(lower.to_uppercase()) == Some(upper));
+        paired
+            .and_then(|lower| table.iter().position(|&held| held == lower))
+            .map_or(byte, |at| 0x80 + at as u8)
+    }
+
     /// `name` as the bytes a caller receives: ASCII passed through, and everything above it
     /// either passed through unchanged or replaced by the UTF-8 encoding of the character
     /// this charset gives it.
@@ -144,6 +164,12 @@ impl ShortNameCharset {
         }
         out
     }
+}
+
+/// The one character `chars` holds, or [`None`] where it holds none or more than one.
+fn one(mut chars: impl Iterator<Item = char>) -> Option<char> {
+    let first = chars.next()?;
+    chars.next().is_none().then_some(first)
 }
 
 /// Code page 437, as bytes `0x80` through `0xFF`.

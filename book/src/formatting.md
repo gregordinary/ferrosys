@@ -1455,6 +1455,11 @@ assert_eq!(ShortNameCharset::Verbatim.decode(b"CAF\x82.TXT"), b"CAF\x82.TXT");
 // OpenOptions::new().charset(ShortNameCharset::Cp437)
 ```
 
+A short entry can mark its base or its extension as lower case. Under a named page, each
+character the page holds a lower-case partner for reads as that partner. So `CAF\x90.TXT`,
+with its base marked, reads as `café.TXT` in code page 437. Under `Verbatim` a byte above
+ASCII stands for no character, and it reads as the byte it is.
+
 Five single-byte pages are built in:
 
 - `Cp437`, the original IBM PC set, and the OEM default in the United States.

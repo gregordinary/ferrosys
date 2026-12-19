@@ -27,7 +27,7 @@ workspace|2620
 
 # the same command inside a relatime mount namespace, less the namespace artifacts
 # preflight skips there  (2685 today)
-relatime|2610
+relatime|2616
 
 # cargo test -p ferrosys --no-default-features --lib  (82 today)
 base-lib|78
