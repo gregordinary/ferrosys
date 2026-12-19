@@ -21,7 +21,7 @@
 //! free, and writes that.
 
 use ferrosys::exfat::{ExfatLayout, FormatOptions, FormatPlan, VolumeLabel};
-use ferrosys::{FidelityReport, Slack, Source};
+use ferrosys::{FidelityReport, Manifest, Slack, Source};
 
 use crate::args::{ExFatTarget, FormatArgs};
 use std::fs::File;
@@ -55,12 +55,19 @@ impl Written for FormatPlan {
 }
 
 /// Write the exFAT volume the arguments describe.
-pub fn run(args: &FormatArgs, target: &ExFatTarget) -> Result<(), Error> {
+///
+/// Hands back the receipt, which `--json` prints and a manifest records, and lists the source
+/// into `manifest` where one is being made.
+pub fn run(
+    args: &FormatArgs,
+    target: &ExFatTarget,
+    manifest: &mut Option<Manifest>,
+) -> Result<String, Error> {
     // As in the other two families: everything a format can fail at that is not the
     // destination's own I/O happens here, and the destination is not opened until it has
     // succeeded. The fidelity report is readable off the plan, so what a build will cost is a
     // number to read before it is paid.
-    let (plan, reads): (FormatPlan, _) = crate::format::planned(args, options(target))?;
+    let (plan, reads): (FormatPlan, _) = crate::format::planned(args, options(target), manifest)?;
     // Read before the write consumes nothing, so the dry run and the real one report the same
     // number.
     let free = plan.free_clusters();
@@ -91,13 +98,14 @@ fn report(
     free_clusters: u32,
     fidelity: &FidelityReport,
     written: bool,
-) -> Result<(), Error> {
+) -> Result<String, Error> {
+    let receipt = receipt(target, layout, free_clusters, fidelity, written);
     if args.json {
-        emit(receipt(target, layout, free_clusters, fidelity, written).as_bytes())
+        emit(receipt.as_bytes())?;
     } else {
         note!("{}", summary(target, layout, free_clusters, fidelity));
-        Ok(())
     }
+    Ok(receipt)
 }
 
 /// The label as text, or `None` for a volume that carries no name.

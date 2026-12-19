@@ -60,7 +60,7 @@ filesystem could be formed at all:
 | ---- | -------------------------------------------------------------------- |
 | `0`  | The command did what it was asked, and any filesystem it read is sound. |
 | `1`  | The command did what it was asked, by reading the filesystem on past what `--strict` refuses. |
-| `4`  | A filesystem was read, and it is bad.                                  |
+| `4`  | A filesystem was read, and it is bad. Or a format wrote an image that is not the one `--check-manifest` records. |
 | `8`  | The command could not be carried out. The host got in the way, the bytes are no filesystem, a cap stopped a read, or the request is beyond the build or family. |
 | `16` | The command line could not be understood.                              |
 
@@ -474,6 +474,62 @@ The receipt carries what the build lost under `fidelity`, as every family's does
 carries `free_blocks` and `free_inodes`, read back from the filesystem that was just written. A format's overhead is otherwise invisible, and on a small image it
 is most of it. On a `--dry-run`, where no filesystem was written to have them, both are
 `null` and `"written"` is `false`.
+
+#### `--manifest` and `--check-manifest`
+
+The arguments, the source and the tool's version decide the image, byte for byte. `--manifest
+FILE` writes down both ends once the image is written, one JSON object a line:
+
+```console
+ferrosys format -t fat32 --size 64M --volume-id 1A2B-3C4D --time 1700000000 \
+    --from-tar tree.tar --manifest esp.manifest esp.img
+```
+
+`esp.manifest` then reads:
+
+```text
+{"schema":1,"ferrosys":"0.10.0"}
+{"arguments":["-t","fat32","--size","64M","--volume-id","1A2B-3C4D","--time","1700000000",...]}
+{"image":{"bytes":67108864,"sha256":"05037a71..."}}
+{"receipt":{"schema":4,"family":"fat","variant":"fat32",...}}
+{"entry":{"path":"/etc","type":"directory","mode":493,"uid":0,"gid":0,...}}
+{"entry":{"path":"/etc/hostname","type":"file",...,"size":4,"sha256":"9d8f48db...",...}}
+```
+
+The first line names the manifest's shape and the tool's version. `arguments` holds the
+arguments that asked for the image, as given. It leaves out the destination, `--json`,
+`--atomic` and the two manifest options, none of which changes the image. Where
+`SOURCE_DATE_EPOCH` supplied the time, an `environment` line records it. `image` is the image's
+length and SHA-256, and `receipt` is what `--json` prints.
+
+Each entry of the source follows in path order, with its metadata and its content's SHA-256.
+An entry names its fields as `extract --list --json` does. A tree an APFS volume after the
+first holds is listed with its slot under `source`, and a firmlink list by its SHA-256.
+
+`--check-manifest FILE` holds a run to a manifest. It reads FILE before anything else and
+writes the image as the arguments say. Then it compares the manifest this run would write with
+FILE, line by line. So a recipe and its manifest can be kept, and the image made again wherever
+it is needed:
+
+```console
+ferrosys format ... --check-manifest esp.manifest esp.img
+```
+
+Run over a tree whose `/etc/hostname` changed, it says on the standard error:
+
+```text
+ferrosys: esp.manifest: this run's image and what it was made from are not what it records, in 4 lines
+- {"image":{"bytes":67108864,"sha256":"05037a71..."}}
+- {"entry":{"path":"/etc/hostname",...,"sha256":"9d8f48db...",...}}
++ {"image":{"bytes":67108864,"sha256":"76ef8af7..."}}
++ {"entry":{"path":"/etc/hostname",...,"sha256":"175cc6f3...",...}}
+```
+
+A line marked `-` is in FILE and not in this run's manifest, and one marked `+` is the other
+way round. A line that differs is a failing verdict, and the run exits 4. The image is written
+either way. The arguments are compared as given, so a path among them is compared as typed:
+run the recipe from the same directory. A manifest records no checker's verdict and no right
+to redistribute the image. Those are yours to keep beside it.
 
 ### Writing a FAT volume
 

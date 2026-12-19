@@ -1,4 +1,5 @@
-//! The digests btrfs may checksum with besides crc32c: XXH64, SHA-256 and BLAKE2b.
+//! The digests btrfs may checksum with besides crc32c: XXH64, SHA-256 and BLAKE2b. SHA-256 is
+//! also what a [`Manifest`](crate::Manifest) records an image and each file by.
 //!
 //! Here at the crate root beside [`crc32c`](crate::crc32c()) for the reason it is here: a digest
 //! is a property of a run of bytes rather than of the format that stores it. How a format places
@@ -10,15 +11,47 @@
 //!
 //! This module is pure and allocates nothing.
 
+#[cfg(feature = "btrfs")]
 mod blake2b;
 mod sha256;
+#[cfg(feature = "btrfs")]
 mod xxh64;
 
-pub(crate) use blake2b::blake2b;
-pub(crate) use sha256::sha256;
-pub(crate) use xxh64::xxh64;
+pub(crate) use sha256::Sha256;
+#[cfg(feature = "btrfs")]
+pub(crate) use {blake2b::blake2b, sha256::sha256, xxh64::xxh64};
 
 #[cfg(test)]
+mod streamed {
+    use super::Sha256;
+
+    #[test]
+    fn a_sha256_taken_in_pieces_is_the_digest_of_the_whole() {
+        // Every length up to five blocks, each cut at every place, and once into pieces of
+        // every size: a block boundary falls inside a piece, at its edge, and in the pending
+        // bytes, at each of the lengths where the padding spills into a second block.
+        use sha2::Digest as _;
+        let buf: Vec<u8> = (0..320u32).map(|i| ((i * 131 + 17) % 256) as u8).collect();
+        for len in 0..=buf.len() {
+            let want: [u8; 32] = sha2::Sha256::digest(&buf[..len]).into();
+            for cut in 0..=len {
+                let mut digest = Sha256::new();
+                digest.update(&buf[..cut]);
+                digest.update(&buf[cut..len]);
+                assert_eq!(digest.finish(), want, "{len} bytes cut at {cut}");
+            }
+            for piece in 1..=len.max(1) {
+                let mut digest = Sha256::new();
+                for chunk in buf[..len].chunks(piece) {
+                    digest.update(chunk);
+                }
+                assert_eq!(digest.finish(), want, "{len} bytes in pieces of {piece}");
+            }
+        }
+    }
+}
+
+#[cfg(all(test, feature = "btrfs"))]
 mod tests {
     use super::*;
 

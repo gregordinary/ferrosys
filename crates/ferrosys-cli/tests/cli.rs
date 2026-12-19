@@ -8855,3 +8855,287 @@ fn an_extraction_whose_files_declare_past_its_budget_writes_nothing() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// format --manifest and --check-manifest
+// ---------------------------------------------------------------------------
+
+/// An archive of a directory and a file holding `body`, root-owned with one time, which every
+/// family holds without loss under [`every_family`]'s options.
+fn manifest_archive(body: &[u8]) -> Vec<u8> {
+    let mut b = tar::Builder::new(Vec::new());
+    let mut entry = |name: &str, kind: tar::EntryType, mode: u32, body: &[u8]| {
+        let mut h = tar::Header::new_ustar();
+        h.set_entry_type(kind);
+        h.set_size(body.len() as u64);
+        h.set_mode(mode);
+        h.set_uid(0);
+        h.set_gid(0);
+        h.set_mtime(1_700_000_000);
+        h.set_cksum();
+        b.append_data(&mut h, name, body).expect("append");
+    };
+    entry("etc", tar::EntryType::Directory, 0o755, b"");
+    entry("etc/hostname", tar::EntryType::Regular, 0o644, body);
+    b.into_inner().expect("archive")
+}
+
+/// `format -t FAMILY` with `options`, from `archive`, into `image`, with `extra` before the
+/// destination.
+fn format_with(
+    family: &str,
+    options: &[&str],
+    archive: &Path,
+    extra: &[&str],
+    image: &Path,
+) -> Output {
+    let mut argv = vec!["format", "-t", family];
+    argv.extend_from_slice(options);
+    argv.extend_from_slice(&["--from-tar", archive.to_str().expect("a text path")]);
+    argv.extend_from_slice(extra);
+    argv.push(image.to_str().expect("a text path"));
+    run(&argv)
+}
+
+/// The SHA-256 of `bytes`, as lowercase hex.
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+#[test]
+fn every_family_writes_a_manifest_a_second_run_is_held_to() {
+    let dir = scratch();
+    let archive = at(&dir, "tree.tar");
+    std::fs::write(&archive, manifest_archive(b"box\n")).expect("write");
+    for (family, options) in every_family() {
+        let manifest = at(&dir, &format!("{family}.manifest"));
+        let first = at(&dir, &format!("{family}.img"));
+        let m = manifest.to_str().expect("a text path");
+        let out = format_with(family, &options, &archive, &["--manifest", m], &first);
+        assert_eq!(
+            code(&out),
+            OK,
+            "{family}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.stdout.is_empty(),
+            "{family}: the manifest is a file, not output"
+        );
+
+        // One JSON object a line: the shape, the arguments, the image, the receipt `--json`
+        // prints, and the source's two entries.
+        let text = std::fs::read_to_string(&manifest).expect("read the manifest");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines[0],
+            format!(
+                "{{\"schema\":1,\"ferrosys\":\"{}\"}}",
+                env!("CARGO_PKG_VERSION")
+            ),
+            "{family}"
+        );
+        assert!(
+            lines[1].starts_with("{\"arguments\":[\"-t\","),
+            "{family}: {}",
+            lines[1]
+        );
+        let image = std::fs::read(&first).expect("read the image");
+        assert_eq!(
+            lines[2],
+            format!(
+                "{{\"image\":{{\"bytes\":{},\"sha256\":\"{}\"}}}}",
+                image.len(),
+                sha256_hex(&image)
+            ),
+            "{family}"
+        );
+        let receipt = ok(&{
+            let mut argv = vec!["format", "-t", family];
+            argv.extend_from_slice(&options);
+            let archive = archive.to_str().expect("a text path");
+            let again = at(&dir, "receipt.img");
+            let again = again.to_str().expect("a text path").to_string();
+            argv.extend_from_slice(&["--from-tar", archive, "--json"]);
+            argv.push(Box::leak(again.into_boxed_str()));
+            argv
+        });
+        assert_eq!(
+            lines[3],
+            format!(
+                "{{\"receipt\":{}}}",
+                String::from_utf8(receipt).expect("text").trim_end()
+            ),
+            "{family}: the receipt is the one --json prints"
+        );
+        assert_eq!(lines.len(), 6, "{family}:\n{text}");
+        assert!(lines[4].starts_with("{\"entry\":{\"path\":\"/etc\",\"type\":\"directory\""));
+        assert!(
+            lines[5].contains(&format!("\"sha256\":\"{}\"", sha256_hex(b"box\n"))),
+            "{family}: {}",
+            lines[5]
+        );
+
+        // The same arguments and the same source are held to it, into another destination.
+        let second = at(&dir, &format!("{family}-again.img"));
+        let out = format_with(
+            family,
+            &options,
+            &archive,
+            &["--check-manifest", m],
+            &second,
+        );
+        assert_eq!(
+            code(&out),
+            OK,
+            "{family}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("are what it records"),
+            "{family}"
+        );
+        assert_eq!(
+            std::fs::read(&second).expect("read the image"),
+            image,
+            "{family}: the run held to the manifest wrote the image it records"
+        );
+    }
+}
+
+#[test]
+fn a_check_names_each_line_the_run_differs_in() {
+    let dir = scratch();
+    let archive = at(&dir, "tree.tar");
+    std::fs::write(&archive, manifest_archive(b"box\n")).expect("write");
+    let (family, options) = every_family()
+        .into_iter()
+        .find(|(family, _)| *family == "fat32")
+        .expect("the table holds fat32");
+    let manifest = at(&dir, "fat.manifest");
+    let m = manifest.to_str().expect("a text path");
+    let out = format_with(
+        family,
+        &options,
+        &archive,
+        &["--manifest", m],
+        &at(&dir, "a.img"),
+    );
+    assert_eq!(code(&out), OK, "{}", String::from_utf8_lossy(&out.stderr));
+    let recorded = std::fs::read_to_string(&manifest).expect("read the manifest");
+
+    // A file's content, in the archive the arguments name: its entry, the image, and nothing
+    // else. The image is written all the same, and the verdict is the exit status.
+    std::fs::write(&archive, manifest_archive(b"cat\n")).expect("write");
+    let image = at(&dir, "b.img");
+    let out = format_with(family, &options, &archive, &["--check-manifest", m], &image);
+    assert_eq!(code(&out), IMAGE_BAD);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("in 4 lines"), "{said}");
+    assert!(
+        said.contains("\n- {\"entry\":{\"path\":\"/etc/hostname\""),
+        "{said}"
+    );
+    assert!(
+        said.contains("\n+ {\"entry\":{\"path\":\"/etc/hostname\""),
+        "{said}"
+    );
+    assert!(said.contains("\n- {\"image\":"), "{said}");
+    assert!(said.contains("\n+ {\"image\":"), "{said}");
+    assert!(!said.contains("{\"arguments\""), "{said}");
+    assert!(image.exists(), "the image is written either way");
+    std::fs::write(&archive, manifest_archive(b"box\n")).expect("write");
+
+    // An argument: the line recording them, and the image and receipt the change reached.
+    let mut other = options.clone();
+    let at_time = other.iter().position(|a| *a == TIME).expect("a time");
+    other[at_time] = "1700000001";
+    let out = format_with(family, &other, &archive, &["--check-manifest", m], &image);
+    assert_eq!(code(&out), IMAGE_BAD);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("\n- {\"arguments\":"), "{said}");
+    assert!(said.contains("\"1700000001\""), "{said}");
+    assert!(said.contains("\n+ {\"receipt\":"), "{said}");
+    assert!(!said.contains("{\"entry\""), "{said}");
+
+    // The tool's version: the first line, and that alone.
+    let older = recorded.replacen(
+        &format!("\"ferrosys\":\"{}\"", env!("CARGO_PKG_VERSION")),
+        "\"ferrosys\":\"0.0.0\"",
+        1,
+    );
+    let older_path = at(&dir, "older.manifest");
+    std::fs::write(&older_path, older).expect("write");
+    let o = older_path.to_str().expect("a text path");
+    let out = format_with(family, &options, &archive, &["--check-manifest", o], &image);
+    assert_eq!(code(&out), IMAGE_BAD);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("in 2 lines"), "{said}");
+    assert!(
+        said.contains("\n- {\"schema\":1,\"ferrosys\":\"0.0.0\"}"),
+        "{said}"
+    );
+
+    // A manifest whose line endings a checkout converted is held as written.
+    let crlf = at(&dir, "crlf.manifest");
+    std::fs::write(&crlf, recorded.replace('\n', "\r\n")).expect("write");
+    let c = crlf.to_str().expect("a text path");
+    let out = format_with(family, &options, &archive, &["--check-manifest", c], &image);
+    assert_eq!(code(&out), OK, "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+#[test]
+fn a_manifest_is_a_file_of_its_own_beside_the_image() {
+    let dir = scratch();
+    let archive = at(&dir, "tree.tar");
+    std::fs::write(&archive, manifest_archive(b"box\n")).expect("write");
+    let (family, options) = every_family()
+        .into_iter()
+        .find(|(family, _)| *family == "ext4")
+        .expect("the table holds ext4");
+    let image = at(&dir, "fs.img");
+    let i = image.to_str().expect("a text path");
+
+    // Named as the destination, by its own name or another, for either option: refused, and
+    // nothing written.
+    let out = format_with(family, &options, &archive, &["--manifest", i], &image);
+    assert_eq!(code(&out), OPERATIONAL);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("is the destination"));
+    assert!(!image.exists());
+    std::fs::write(&image, b"recorded").expect("write");
+    let other_name = dir.path().join(".").join("fs.img");
+    let o = other_name.to_str().expect("a text path");
+    let out = format_with(family, &options, &archive, &["--check-manifest", o], &image);
+    assert_eq!(code(&out), OPERATIONAL);
+    assert_eq!(std::fs::read(&image).expect("read"), b"recorded");
+
+    // A manifest to be held to that does not read is a run that never starts.
+    let missing = at(&dir, "missing.manifest");
+    let m = missing.to_str().expect("a text path");
+    let fresh = at(&dir, "fresh.img");
+    let out = format_with(family, &options, &archive, &["--check-manifest", m], &fresh);
+    assert_eq!(code(&out), OPERATIONAL);
+    assert!(!fresh.exists());
+
+    // The command line refuses the two together, and either with a dry run.
+    let out = format_with(
+        family,
+        &options,
+        &archive,
+        &["--manifest", "a", "--check-manifest", "b"],
+        &fresh,
+    );
+    assert_eq!(code(&out), USAGE);
+    let out = format_with(
+        family,
+        &options,
+        &archive,
+        &["--manifest", "a", "--dry-run"],
+        &fresh,
+    );
+    assert_eq!(code(&out), USAGE);
+}

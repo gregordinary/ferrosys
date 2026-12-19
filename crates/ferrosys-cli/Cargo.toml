@@ -69,6 +69,8 @@ thiserror = { workspace = true }
 [dev-dependencies]
 # Scratch images and archives for the integration gates; never shipped.
 tempfile = { workspace = true }
+# The SHA-256 a manifest records an image by, computed apart from the tool that recorded it.
+sha2 = { workspace = true }
 # Building the tar archives the round-trip gates feed back in, and reading back the ones
 # `extract --to-tar` writes. The binary itself needs no tar crate: it writes archives
 # through the library's archive sink, which takes a plain writer.

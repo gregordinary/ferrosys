@@ -654,6 +654,47 @@ Three things are held while the bytes stream out, and none of them is the image:
 So peak memory grows with the entry count and the block count. It never grows with the
 image's size in bytes.
 
+## A manifest of an image and its source
+
+The same source and the same options make the same image, so the two together are a recipe
+for it. A `Manifest` records both ends of that recipe: every entry of the source, with its
+content's SHA-256, and the image's length and SHA-256. A later run is held to it without the
+image being kept. List the entries before the format takes them:
+
+```rust
+# extern crate ferrosys;
+use ferrosys::Manifest;
+use ferrosys::ext::{FormatOptions, Metadata, Source, Timestamp, TreeBuilder, format};
+
+let time = Timestamp::from_secs(1_700_000_000);
+let entries = TreeBuilder::new()
+    .directory(b"/etc".to_vec(), Metadata::new(0o755, time))
+    .file(b"/etc/hostname".to_vec(), b"ferrosys\n".to_vec(), Metadata::new(0o644, time))
+    .into_entries();
+
+let mut manifest = Manifest::new();
+manifest.record(|o| o.str("recipe", "rootfs, 64 MiB"));
+manifest.source(&entries)?;
+let image = format(entries, 64 << 20, FormatOptions::new([0x11; 16], time, [0; 16]))?;
+manifest.digest("image", image.as_bytes())?;
+let recorded = manifest.text();
+
+// Another run, from the same entries and options, holds to it line for line.
+assert!(manifest.compare(&recorded).is_empty());
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+The text is one JSON object a line. The first names the manifest's shape,
+`MANIFEST_SCHEMA_VERSION`, and the crate's version. The lines `record` and `digest` add come
+next, and then one line for each entry, in path order. `record` is where the options your code
+formats with belong, so a changed option is a changed line.
+
+`compare` takes a recorded manifest's text and answers the lines that differ. `removed` holds
+the recorded lines this manifest lacks, and `added` the lines it holds that the record does not.
+A changed file is two lines, its entry before and after, beside the image's. A manifest records
+no checker's verdict and no right to redistribute the image. Those are the caller's to keep
+beside it.
+
 ## Formatting a FAT volume
 
 The `fat` module writes FAT12, FAT16, and FAT32. That is the family the EFI System

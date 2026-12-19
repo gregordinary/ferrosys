@@ -62,6 +62,11 @@ Each family's geometry has its own options. ferrosys refuses an option that belo
 another family, and names it. `--dry-run` reports the geometry without opening the
 destination, and `--atomic` publishes the image only once it is whole.
 
+`--manifest FILE` records the arguments, every entry of the source with its content's
+SHA-256, and the image's SHA-256, one JSON object a line. `--check-manifest FILE` writes the
+image again and exits 4 if any line of that record differs, naming each line. A recipe and its
+manifest can then be kept in place of the image.
+
 Walking a tree records Linux inode metadata and Linux extended attributes, so
 `--from-dir` runs on Linux. `--from-tar` reads an archive on any platform the binary
 builds for.
@@ -125,7 +130,7 @@ opinion about a filesystem could be formed at all:
 | ---- | ------- |
 | `0`  | The command did what it was asked, and any filesystem it read is sound. |
 | `1`  | The command did what it was asked, by reading the filesystem on past what `--strict` refuses. |
-| `4`  | A filesystem was read, and it is bad. |
+| `4`  | A filesystem was read, and it is bad. Or a format wrote an image that is not the one `--check-manifest` records. |
 | `8`  | The command could not be carried out. The host got in the way, the bytes are no filesystem, a cap stopped a read, or the request is beyond the build or family. |
 | `16` | The command line could not be understood. |
 

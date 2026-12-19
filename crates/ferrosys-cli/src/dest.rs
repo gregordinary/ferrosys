@@ -126,6 +126,21 @@ impl Reads {
     }
 }
 
+/// Whether `a` and `b` name one file: the same path as written, or two names of one file that
+/// exists.
+pub fn same_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(at_a), Ok(at_b)) => matches!(
+            (identity(a, &at_a), identity(b, &at_b)),
+            (Ok(x), Ok(y)) if x == y
+        ),
+        _ => false,
+    }
+}
+
 /// A writer that keeps the first failure of the one it wraps, so a failure a reader reports
 /// while writing out is told apart from one reading the image.
 pub struct Watched<W> {

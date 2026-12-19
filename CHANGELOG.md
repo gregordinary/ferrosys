@@ -240,6 +240,15 @@ These are the changes a caller can see:
   a filesystem that needs recovery is read with its journal unreplayed, each block as its home
   holds it. A strict open refuses such a filesystem as `ext::ReadError::NeedsRecovery`. A lenient
   one reads it, and a scan reports the unclean shutdown once, at conformance.
+- **`Manifest`, `ManifestDifferences`, `ManifestError` and `MANIFEST_SCHEMA_VERSION`.** A
+  manifest records an image and what it was made from, one JSON object a line. It holds every
+  entry of a source with its content's SHA-256, the image's length and SHA-256, and lines of the
+  caller's own. `Manifest::compare` names each line a recorded manifest differs in.
+- **`ferrosys format --manifest FILE`** writes a manifest once the image is written. It records
+  the arguments as given, every entry of every source, the image, and the receipt `--json`
+  prints.
+- **`ferrosys format --check-manifest FILE`** writes the image and holds the manifest this run
+  would write to FILE. It exits 4 and names each line that differs.
 
 ### Changed
 

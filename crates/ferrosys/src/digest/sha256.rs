@@ -128,33 +128,83 @@ fn compress(h: &mut [u32; 8], block: &[u8; BLOCK]) {
 }
 
 /// The SHA-256 digest of `bytes`.
+#[cfg(feature = "btrfs")]
 #[must_use]
 pub(crate) fn sha256(bytes: &[u8]) -> [u8; 32] {
-    let mut h = INITIAL_HASH;
-    let (blocks, rest) = bytes.as_chunks::<BLOCK>();
-    for block in blocks {
-        compress(&mut h, block);
+    let mut digest = Sha256::new();
+    digest.update(bytes);
+    digest.finish()
+}
+
+/// A SHA-256 digest of bytes handed in a piece at a time, for a run too long to hold whole.
+///
+/// Every piece is taken in order, so the digest of a run is the same however it is cut.
+pub(crate) struct Sha256 {
+    /// The hash value so far, over every whole block taken.
+    h: [u32; 8],
+    /// The bytes after the last whole block, which the next piece completes.
+    pending: [u8; BLOCK],
+    /// How many of `pending` hold bytes.
+    pending_len: usize,
+    /// Every byte handed in, which the last block records.
+    len: u64,
+}
+
+impl Sha256 {
+    /// A digest of no bytes yet.
+    pub(crate) const fn new() -> Self {
+        Self {
+            h: INITIAL_HASH,
+            pending: [0; BLOCK],
+            pending_len: 0,
+            len: 0,
+        }
     }
-    // Section 5.1.1: a one bit, zeros to 56 bytes into the last block, and the message's
-    // length in bits as a big-endian 64-bit word — which spills into a second block where
-    // the remainder leaves fewer than nine bytes.
-    let mut tail = [0u8; BLOCK * 2];
-    tail[..rest.len()].copy_from_slice(rest);
-    tail[rest.len()] = 0x80;
-    let tail_len = if rest.len() < BLOCK - 8 {
-        BLOCK
-    } else {
-        BLOCK * 2
-    };
-    let bits = (bytes.len() as u64).wrapping_mul(8);
-    put_u32_be(&mut tail, tail_len - 8, (bits >> 32) as u32);
-    put_u32_be(&mut tail, tail_len - 4, bits as u32);
-    for block in tail[..tail_len].as_chunks::<BLOCK>().0 {
-        compress(&mut h, block);
+
+    /// Take `bytes` as the next piece of the run.
+    pub(crate) fn update(&mut self, mut bytes: &[u8]) {
+        self.len = self.len.wrapping_add(bytes.len() as u64);
+        if self.pending_len > 0 {
+            let take = (BLOCK - self.pending_len).min(bytes.len());
+            self.pending[self.pending_len..self.pending_len + take].copy_from_slice(&bytes[..take]);
+            self.pending_len += take;
+            bytes = &bytes[take..];
+            if self.pending_len < BLOCK {
+                return;
+            }
+            let block = self.pending;
+            compress(&mut self.h, &block);
+            self.pending_len = 0;
+        }
+        let (blocks, rest) = bytes.as_chunks::<BLOCK>();
+        for block in blocks {
+            compress(&mut self.h, block);
+        }
+        self.pending[..rest.len()].copy_from_slice(rest);
+        self.pending_len = rest.len();
     }
-    let mut out = [0u8; 32];
-    for (i, word) in h.into_iter().enumerate() {
-        put_u32_be(&mut out, i * 4, word);
+
+    /// The digest of every byte taken.
+    #[must_use]
+    pub(crate) fn finish(mut self) -> [u8; 32] {
+        // Section 5.1.1: a one bit, zeros to 56 bytes into the last block, and the message's
+        // length in bits as a big-endian 64-bit word — which spills into a second block where
+        // the remainder leaves fewer than nine bytes.
+        let rest = self.pending_len;
+        let mut tail = [0u8; BLOCK * 2];
+        tail[..rest].copy_from_slice(&self.pending[..rest]);
+        tail[rest] = 0x80;
+        let tail_len = if rest < BLOCK - 8 { BLOCK } else { BLOCK * 2 };
+        let bits = self.len.wrapping_mul(8);
+        put_u32_be(&mut tail, tail_len - 8, (bits >> 32) as u32);
+        put_u32_be(&mut tail, tail_len - 4, bits as u32);
+        for block in tail[..tail_len].as_chunks::<BLOCK>().0 {
+            compress(&mut self.h, block);
+        }
+        let mut out = [0u8; 32];
+        for (i, word) in self.h.into_iter().enumerate() {
+            put_u32_be(&mut out, i * 4, word);
+        }
+        out
     }
-    out
 }

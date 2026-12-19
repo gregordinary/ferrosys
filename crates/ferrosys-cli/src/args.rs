@@ -196,6 +196,24 @@ pub struct FormatArgs {
     pub dry_run: bool,
     /// Which family to write, and the inputs only that family takes.
     pub target: Target,
+    /// Write a manifest of the image and what it was made from, or hold the run to one.
+    pub manifest: Option<ManifestRequest>,
+    /// The arguments that asked for the image, as given and in order: every one but the
+    /// destination, and the four that decide how the run reports, replaces the destination,
+    /// and records the image: `--json`, `--atomic`, `--manifest` and `--check-manifest`. What
+    /// a manifest records of the request.
+    pub arguments: Vec<OsString>,
+    /// `SOURCE_DATE_EPOCH`, as given, where it supplied the time.
+    pub source_date_epoch: Option<OsString>,
+}
+
+/// What a format does with a manifest.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum ManifestRequest {
+    /// Write one to this path once the image is written.
+    Write(PathBuf),
+    /// Hold the image and what it was made from to the one at this path.
+    Check(PathBuf),
 }
 
 impl FormatArgs {
@@ -762,6 +780,16 @@ pub enum UsageError {
     /// opens one.
     #[error("format: --atomic decides how the destination is replaced, and --dry-run writes none")]
     AtomicWithDryRun,
+    /// `format` was given `--manifest` and `--check-manifest`, which do two different things
+    /// with one manifest.
+    #[error(
+        "format: --manifest writes a manifest and --check-manifest holds the run to one; give one"
+    )]
+    TwoManifests,
+    /// `format --manifest` or `--check-manifest` with `--dry-run`, which writes no image for a
+    /// manifest to record.
+    #[error("format: a manifest records the image a run writes, and --dry-run writes none")]
+    ManifestWithDryRun,
     /// `inspect` was given both `--json` and `--sarif`, two different output formats.
     #[error("inspect: --sarif and --json are different output formats; give one")]
     SarifWithJson,
@@ -814,6 +842,9 @@ struct Args {
     rest: std::vec::IntoIter<OsString>,
     /// Set by `--`: every token after it is positional, whatever it looks like.
     ended: bool,
+    /// Every token an option and its value were given in, as given, since a caller last took
+    /// them: what a format records of the arguments that asked for its image.
+    taken: Vec<OsString>,
 }
 
 impl Args {
@@ -821,7 +852,13 @@ impl Args {
         Self {
             rest: argv.into_iter(),
             ended: false,
+            taken: Vec::new(),
         }
+    }
+
+    /// The tokens the options read since this was last asked gave, as given.
+    fn take_given(&mut self) -> Vec<OsString> {
+        std::mem::take(&mut self.taken)
     }
 
     /// The next argument, classified — unless `--` has ended the options, after which
@@ -855,6 +892,7 @@ impl Args {
                 }
                 None => None,
             };
+            self.taken.push(token);
             return Ok(Some(Arg::Long(name, value)));
         }
         // A lone `-` is a value naming the standard stream, not an option.
@@ -874,6 +912,7 @@ impl Args {
             } else {
                 None
             };
+            self.taken.push(token);
             return Ok(Some(Arg::Short(letter, value)));
         }
         Ok(Some(Arg::Positional(token)))
@@ -885,10 +924,14 @@ impl Args {
     fn value(&mut self, flag: &str, attached: Option<OsString>) -> Result<OsString, UsageError> {
         match attached {
             Some(v) => Ok(v),
-            None => self
-                .rest
-                .next()
-                .ok_or_else(|| UsageError::MissingValue(flag.to_string())),
+            None => {
+                let value = self
+                    .rest
+                    .next()
+                    .ok_or_else(|| UsageError::MissingValue(flag.to_string()))?;
+                self.taken.push(value.clone());
+                Ok(value)
+            }
         }
     }
 
@@ -1136,6 +1179,10 @@ fn format(args: &mut Args, source_date_epoch: Option<OsString>) -> Result<Comman
     let mut json = false;
     let mut atomic = false;
     let mut dry_run = false;
+    let mut write_manifest: Option<PathBuf> = None;
+    let mut check_manifest: Option<PathBuf> = None;
+    // The arguments that ask for the image, as given, which a manifest records.
+    let mut arguments: Vec<OsString> = Vec::new();
     // Every option seen that does not belong to every family, with the families it does
     // belong to, so naming one with another family's type is refused by name rather than
     // passed over. Recorded rather than checked on the spot, because `-t` may come after the
@@ -1143,6 +1190,9 @@ fn format(args: &mut Args, source_date_epoch: Option<OsString>) -> Result<Comman
     let mut family_only: Vec<(&'static str, &'static [&'static str])> = Vec::new();
 
     while let Some(arg) = args.next()? {
+        // Whether this argument asks for something of the image, rather than of how the run
+        // reports and what it writes beside it.
+        let mut asks = true;
         match arg {
             Arg::Long(name, attached) => {
                 let flag = format!("--{name}");
@@ -1474,14 +1524,24 @@ fn format(args: &mut Args, source_date_epoch: Option<OsString>) -> Result<Comman
                     "json" => {
                         Args::no_value(&flag, attached)?;
                         json = true;
+                        asks = false;
                     }
                     "atomic" => {
                         Args::no_value(&flag, attached)?;
                         atomic = true;
+                        asks = false;
                     }
                     "dry-run" => {
                         Args::no_value(&flag, attached)?;
                         dry_run = true;
+                    }
+                    "manifest" => {
+                        write_manifest = Some(PathBuf::from(args.value(&flag, attached)?));
+                        asks = false;
+                    }
+                    "check-manifest" => {
+                        check_manifest = Some(PathBuf::from(args.value(&flag, attached)?));
+                        asks = false;
                     }
                     _ => {
                         return Err(UsageError::UnknownFlag { command: CMD, flag });
@@ -1521,6 +1581,11 @@ fn format(args: &mut Args, source_date_epoch: Option<OsString>) -> Result<Comman
                 out = Some(PathBuf::from(value));
             }
         }
+        // The destination is positional, and so is never among what an option gave.
+        let given = args.take_given();
+        if asks {
+            arguments.extend(given);
+        }
     }
 
     // The family, and with it which of the options above apply at all. `-t` names it and
@@ -1533,11 +1598,16 @@ fn format(args: &mut Args, source_date_epoch: Option<OsString>) -> Result<Comman
     // format does not, the flag is refused below with the rest of `family_only`, and the
     // ambient variable is left unread: an input the format has no field for is not an
     // input this command is missing.
+    let mut time_from_environment = None;
     let time = match time {
         Some(t) => Some(t),
         None if !TIMED.contains(&fs_type.family()) => None,
         None => match source_date_epoch {
-            Some(v) => Some(parse::seconds(&v).map_err(value_err("SOURCE_DATE_EPOCH"))?),
+            Some(v) => {
+                let t = parse::seconds(&v).map_err(value_err("SOURCE_DATE_EPOCH"))?;
+                time_from_environment = Some(v);
+                Some(t)
+            }
             None => {
                 return Err(UsageError::MissingRequired {
                     command: CMD,
@@ -1598,6 +1668,17 @@ fn format(args: &mut Args, source_date_epoch: Option<OsString>) -> Result<Comman
     // pairing — an accepted flag that changes nothing reads as one that worked.
     if atomic && dry_run {
         return Err(UsageError::AtomicWithDryRun);
+    }
+    // A manifest records the image a run writes, so a run that writes none has nothing for
+    // one to record or be held to.
+    let manifest = match (write_manifest, check_manifest) {
+        (None, None) => None,
+        (Some(path), None) => Some(ManifestRequest::Write(path)),
+        (None, Some(path)) => Some(ManifestRequest::Check(path)),
+        (Some(_), Some(_)) => return Err(UsageError::TwoManifests),
+    };
+    if manifest.is_some() && dry_run {
+        return Err(UsageError::ManifestWithDryRun);
     }
     // Now that the family is settled, build what only it takes.
     let target = match fs_type {
@@ -1844,6 +1925,9 @@ fn format(args: &mut Args, source_date_epoch: Option<OsString>) -> Result<Comman
         atomic,
         dry_run,
         target,
+        manifest,
+        arguments,
+        source_date_epoch: time_from_environment,
     })))
 }
 
@@ -3437,5 +3521,75 @@ mod tests {
                 other => panic!("expected extract, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn a_manifest_records_the_arguments_that_ask_for_the_image_as_given() {
+        const IDENT: &str = "--uuid f0e17055-0000-4000-8000-000000000000";
+        let a = fmt(&format!(
+            "format --size=16M {IDENT} --time 1700000000 --json --atomic \
+             --manifest m.json -t ext4 out.img"
+        ));
+        assert_eq!(
+            a.manifest,
+            Some(ManifestRequest::Write(PathBuf::from("m.json")))
+        );
+        // An attached value stays attached, a short option keeps its letter, and the
+        // destination and the options that decide nothing of the image are left out.
+        let given: Vec<&str> = a.arguments.iter().map(|t| t.to_str().unwrap()).collect();
+        assert_eq!(
+            given,
+            [
+                "--size=16M",
+                "--uuid",
+                "f0e17055-0000-4000-8000-000000000000",
+                "--time",
+                "1700000000",
+                "-t",
+                "ext4",
+            ]
+        );
+        assert_eq!(a.source_date_epoch, None);
+
+        // The time the environment supplied is recorded as the environment gave it.
+        let argv = format!("format --size 16M {IDENT} --check-manifest m.json out.img");
+        let argv: Vec<OsString> = argv.split(' ').map(OsString::from).collect();
+        match parse(argv, Some(OsString::from("1700000000"))).expect("the line parses") {
+            Command::Format(a) => {
+                assert_eq!(
+                    a.manifest,
+                    Some(ManifestRequest::Check(PathBuf::from("m.json")))
+                );
+                assert_eq!(a.source_date_epoch, Some(OsString::from("1700000000")));
+                assert_eq!(a.time, Some(Timestamp::from_secs(1_700_000_000)));
+            }
+            other => panic!("expected format, got {other:?}"),
+        }
+        // Named on the line, the time is an argument, and the environment is not read.
+        let argv = format!("format --size 16M {IDENT} --time 5 --manifest m.json out.img");
+        let argv: Vec<OsString> = argv.split(' ').map(OsString::from).collect();
+        match parse(argv, Some(OsString::from("1700000000"))).expect("the line parses") {
+            Command::Format(a) => assert_eq!(a.source_date_epoch, None),
+            other => panic!("expected format, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_manifest_is_written_or_checked_and_needs_an_image_to_record() {
+        const LINE: &str = "format --size 16M --uuid f0e17055-0000-4000-8000-000000000000 \
+                            --time 1700000000";
+        assert_eq!(
+            line(&format!("{LINE} --manifest a --check-manifest b out.img")).unwrap_err(),
+            UsageError::TwoManifests
+        );
+        assert_eq!(
+            line(&format!("{LINE} --dry-run --manifest a out.img")).unwrap_err(),
+            UsageError::ManifestWithDryRun
+        );
+        assert_eq!(
+            line(&format!("{LINE} --check-manifest a --dry-run out.img")).unwrap_err(),
+            UsageError::ManifestWithDryRun
+        );
+        assert_eq!(fmt(&format!("{LINE} out.img")).manifest, None);
     }
 }

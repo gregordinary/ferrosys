@@ -34,6 +34,16 @@
 //! not be visible either: the image is written to a sibling temporary file, flushed to
 //! disk, and renamed over the destination once it is complete.
 //!
+//! # A manifest records the image and what it was made from
+//!
+//! A format is reproducible, so the arguments, the source and the tool's version decide the
+//! image. `--manifest` writes down both ends once the image is written: the arguments that
+//! asked for it, every entry of every source with its content's SHA-256, the image's length
+//! and SHA-256, and the receipt `--json` prints. `--check-manifest` reads a manifest before
+//! the run starts, writes the image as the arguments say, and holds the manifest this run
+//! would write to it line by line. The image is written either way; a line that differs is a
+//! failing verdict, and the run names each one.
+//!
 //! # `--from-dir` is Linux's
 //!
 //! Walking a host tree records Linux inode metadata and Linux extended attributes, so the
@@ -54,20 +64,113 @@ use std::path::Path;
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use ferrosys::DirectorySource;
-use ferrosys::{ArchiveSource, Slack, Source, SourceEntry, TreeBuilder};
+use ferrosys::{ArchiveSource, Manifest, Slack, Source, SourceEntry, TreeBuilder};
 
 use crate::Error;
-use crate::args::{Contents, FormatArgs, Size, Stream, Target};
+use crate::args::{Contents, FormatArgs, ManifestRequest, Size, Stream, Target, os};
 use crate::dest::{Destination, Reads, Watched};
 
-/// Write the filesystem the arguments describe.
+/// Write the filesystem the arguments describe, and record it in a manifest or hold it to
+/// one where the arguments ask.
 pub fn run(args: FormatArgs) -> Result<(), Error> {
-    match &args.target {
-        Target::Ext(target) => ext::run(&args, target),
-        Target::Fat(target) => fat::run(&args, target),
-        Target::ExFat(target) => exfat::run(&args, target),
-        Target::Btrfs(target) => btrfs::run(&args, target),
-        Target::Apfs(target) => apfs::run(&args, target),
+    let recorded = recorded(&args)?;
+    let mut manifest = args.manifest.as_ref().map(|_| requested(&args));
+    let receipt = match &args.target {
+        Target::Ext(target) => ext::run(&args, target, &mut manifest),
+        Target::Fat(target) => fat::run(&args, target, &mut manifest),
+        Target::ExFat(target) => exfat::run(&args, target, &mut manifest),
+        Target::Btrfs(target) => btrfs::run(&args, target, &mut manifest),
+        Target::Apfs(target) => apfs::run(&args, target, &mut manifest),
+    }?;
+    match (manifest, &args.manifest) {
+        (Some(manifest), Some(request)) => finish(&args, manifest, &receipt, request, recorded),
+        _ => Ok(()),
+    }
+}
+
+/// The manifest `--check-manifest` names, read before anything is planned or written, or
+/// `None` where the run is held to none.
+///
+/// Read first, so a manifest that does not read is a run that never starts. A manifest path
+/// naming the destination is refused for either option: the image would be written over the
+/// manifest, or the manifest over the image.
+fn recorded(args: &FormatArgs) -> Result<Option<String>, Error> {
+    let (ManifestRequest::Write(path) | ManifestRequest::Check(path)) = match &args.manifest {
+        Some(request) => request,
+        None => return Ok(None),
+    };
+    if crate::dest::same_file(path, &args.out) {
+        return Err(Error::ManifestIsDestination(crate::render::path(path)));
+    }
+    let ManifestRequest::Check(path) = args.manifest.as_ref().expect("asked above") else {
+        return Ok(None);
+    };
+    let bytes = std::fs::read(path).map_err(|e| Error::io(path, e))?;
+    let text = String::from_utf8(bytes).map_err(|_| {
+        Error::io(
+            path,
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "not a manifest: a manifest is UTF-8 text",
+            ),
+        )
+    })?;
+    Ok(Some(text))
+}
+
+/// A manifest holding what the arguments asked for: the arguments themselves, and
+/// `SOURCE_DATE_EPOCH` where it supplied the time.
+///
+/// Each argument is written as text, with what is not printable escaped as this tool prints a
+/// name.
+fn requested(args: &FormatArgs) -> Manifest {
+    let mut manifest = Manifest::new();
+    let given: Vec<String> = args.arguments.iter().map(|a| os::shown(a)).collect();
+    let given: Vec<&str> = given.iter().map(String::as_str).collect();
+    manifest.record(|o| o.strings("arguments", &given));
+    if let Some(epoch) = &args.source_date_epoch {
+        manifest.record(|o| {
+            let mut e = o.obj("environment");
+            e.str("SOURCE_DATE_EPOCH", &os::shown(epoch));
+            e.end();
+        });
+    }
+    manifest
+}
+
+/// Record the image the run wrote and the receipt it printed or would have, and write the
+/// manifest or hold it to the one recorded.
+fn finish(
+    args: &FormatArgs,
+    mut manifest: Manifest,
+    receipt: &str,
+    request: &ManifestRequest,
+    recorded: Option<String>,
+) -> Result<(), Error> {
+    let image = File::open(&args.out).map_err(|e| Error::io(&args.out, e))?;
+    manifest
+        .digest("image", image)
+        .map_err(|e| Error::io(&args.out, e))?;
+    manifest.record(|o| o.raw("receipt", receipt.trim_end()));
+    match request {
+        ManifestRequest::Write(path) => {
+            std::fs::write(path, manifest.text()).map_err(|e| Error::io(path, e))
+        }
+        ManifestRequest::Check(path) => {
+            let differences = manifest.compare(recorded.as_deref().unwrap_or_default());
+            if differences.is_empty() {
+                noteln!(
+                    "{}: the image and what it was made from are what it records",
+                    crate::render::path(path)
+                );
+                Ok(())
+            } else {
+                Err(Error::ManifestDiffers {
+                    path: crate::render::path(path),
+                    differences,
+                })
+            }
+        }
     }
 }
 
@@ -177,13 +280,17 @@ pub(crate) fn realize<P: Written>(
 ///
 /// The files read as they are placed are what the destination must not be, so those two
 /// kinds come back with them named; a source held in memory reads nothing more.
+///
+/// Where a manifest is being made, every entry of the source is listed into it before the
+/// plan takes the source.
 pub(crate) fn planned<P: Plan>(
     args: &FormatArgs,
     options: P::Options,
+    manifest: &mut Option<Manifest>,
 ) -> Result<(P, Reads), Error> {
     match &args.contents {
         None => Ok((
-            at_size(TreeBuilder::new(), args, options)?,
+            at_size(TreeBuilder::new(), args, options, manifest)?,
             Reads::default(),
         )),
         Some(Contents::Tar(Stream::Std)) => {
@@ -193,6 +300,7 @@ pub(crate) fn planned<P: Plan>(
                     ArchiveSource::from_reader(stream).map_err(Error::SourceArchive)?,
                     args,
                     options,
+                    manifest,
                 )?,
                 Reads::default(),
             ))
@@ -207,6 +315,7 @@ pub(crate) fn planned<P: Plan>(
                     ArchiveSource::from_reader(stream).map_err(Error::SourceArchive)?,
                     args,
                     options,
+                    manifest,
                 )?,
                 Reads::default(),
             ))
@@ -215,8 +324,9 @@ pub(crate) fn planned<P: Plan>(
             ArchiveSource::from_path(path).map_err(Error::SourceArchive)?,
             args,
             options,
+            manifest,
         ),
-        Some(Contents::Dir(path)) => from_dir(path, args, options),
+        Some(Contents::Dir(path)) => from_dir(path, args, options, manifest),
     }
 }
 
@@ -229,10 +339,11 @@ fn read_as_placed<P: Plan>(
     source: impl Source,
     args: &FormatArgs,
     options: P::Options,
+    manifest: &mut Option<Manifest>,
 ) -> Result<(P, Reads), Error> {
     let entries = source.into_entries();
     let reads = reads_of(&entries, args)?;
-    Ok((at_size(entries, args, options)?, reads))
+    Ok((at_size(entries, args, options, manifest)?, reads))
 }
 
 /// The host files `entries` read as they are placed, with the destination refused if it is one
@@ -249,7 +360,8 @@ pub(crate) fn reads_of(entries: &[SourceEntry], args: &FormatArgs) -> Result<Rea
     Ok(reads)
 }
 
-/// Plan one source at whichever size the arguments asked for.
+/// Plan one source at whichever size the arguments asked for, listing it into `manifest`
+/// first where one is being made.
 ///
 /// A named size is planned directly. `--size auto` is a search instead: candidate sizes are
 /// planned and the source placed into each until the smallest one that holds it with the
@@ -260,10 +372,15 @@ fn at_size<P: Plan>(
     source: impl Source,
     args: &FormatArgs,
     options: P::Options,
+    manifest: &mut Option<Manifest>,
 ) -> Result<P, Error> {
+    let entries = source.into_entries();
+    if let Some(manifest) = manifest {
+        manifest.source(&entries)?;
+    }
     match args.size {
-        Size::Bytes(bytes) => P::sized(source, bytes, options),
-        Size::Fit(slack) => P::fitted(source, options, slack),
+        Size::Bytes(bytes) => P::sized(entries, bytes, options),
+        Size::Fit(slack) => P::fitted(entries, options, slack),
     }
 }
 
@@ -275,8 +392,9 @@ fn from_dir<P: Plan>(
     path: &Path,
     args: &FormatArgs,
     options: P::Options,
+    manifest: &mut Option<Manifest>,
 ) -> Result<(P, Reads), Error> {
-    read_as_placed(walked(path, args)?, args, options)
+    read_as_placed(walked(path, args)?, args, options, manifest)
 }
 
 /// The entries of the directory tree at `path`, each owned as `--owner` says where it is

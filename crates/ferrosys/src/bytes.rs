@@ -84,7 +84,6 @@ pub(crate) fn get_u64(buf: &[u8], off: usize) -> u64 {
 
 /// Read one big-endian `u32` at `off`.
 #[inline]
-#[cfg(any(feature = "ext", feature = "apfs", feature = "btrfs"))]
 pub(crate) fn get_u32_be(buf: &[u8], off: usize) -> u32 {
     u32::from_be_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
 }
@@ -158,7 +157,6 @@ pub(crate) fn put_u64(buf: &mut [u8], off: usize, v: u64) {
 
 /// Write one big-endian `u32` at `off`.
 #[inline]
-#[cfg(any(feature = "ext", feature = "btrfs", all(feature = "apfs", test)))]
 pub(crate) fn put_u32_be(buf: &mut [u8], off: usize, v: u32) {
     buf[off..off + 4].copy_from_slice(&v.to_be_bytes());
 }

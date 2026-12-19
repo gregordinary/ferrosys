@@ -22,7 +22,7 @@ use std::path::Path;
 
 use ferrosys::ext::ondisk::unpadded;
 use ferrosys::ext::{FormatOptions, FormatPlan, Layout, Profile, Reader};
-use ferrosys::{FidelityReport, Slack, Source};
+use ferrosys::{FidelityReport, Manifest, Slack, Source};
 
 use crate::args::{ExtTarget, FormatArgs};
 use crate::format::Plan;
@@ -41,12 +41,20 @@ impl Plan for FormatPlan {
 }
 
 /// Write the ext filesystem the arguments describe.
-pub fn run(args: &FormatArgs, target: &ExtTarget) -> Result<(), Error> {
+///
+/// Hands back the receipt, which `--json` prints and a manifest records, and lists the source
+/// into `manifest` where one is being made.
+pub fn run(
+    args: &FormatArgs,
+    target: &ExtTarget,
+    manifest: &mut Option<Manifest>,
+) -> Result<String, Error> {
     // Everything a format can fail at that is not the destination's own I/O happens here:
     // the archive is read and parsed, the geometry is planned, and the inode model is built
     // and checked against it. The destination is not opened until this has succeeded, so a
     // failing run cannot destroy the image already at that path.
-    let (plan, reads): (FormatPlan, _) = crate::format::planned(args, options(args, target))?;
+    let (plan, reads): (FormatPlan, _) =
+        crate::format::planned(args, options(args, target), manifest)?;
 
     // A dry run reports the geometry the plan realizes and stops. The layout is the same
     // value the write would use, so what it reports is exact rather than an estimate — and
@@ -79,13 +87,14 @@ fn report(
     layout: &Layout,
     fidelity: &FidelityReport,
     usage: Option<Usage>,
-) -> Result<(), Error> {
+) -> Result<String, Error> {
+    let receipt = receipt(args, target, layout, fidelity, usage);
     if args.json {
-        emit(receipt(args, target, layout, fidelity, usage).as_bytes())
+        emit(receipt.as_bytes())?;
     } else {
         note!("{}", summary(args, target, layout, fidelity, usage));
-        Ok(())
     }
+    Ok(receipt)
 }
 
 /// What a filesystem has left once it is written: its own free counts, as its superblock

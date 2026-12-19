@@ -23,7 +23,7 @@
 //! settles on is a whole number of blocks, and the destination is that many bytes.
 
 use ferrosys::apfs::{ApfsLayout, Firmlinks, FormatOptions, FormatPlan};
-use ferrosys::{Slack, Source};
+use ferrosys::{Manifest, Slack, Source};
 
 use crate::args::{ApfsTarget, FormatArgs};
 use std::fs::File;
@@ -58,17 +58,24 @@ impl Written for FormatPlan {
 }
 
 /// Write the APFS container the arguments describe.
-pub fn run(args: &FormatArgs, target: &ApfsTarget) -> Result<(), Error> {
+///
+/// Hands back the receipt, which `--json` prints and a manifest records, and lists every
+/// volume's source and the firmlink list into `manifest` where one is being made.
+pub fn run(
+    args: &FormatArgs,
+    target: &ApfsTarget,
+    manifest: &mut Option<Manifest>,
+) -> Result<String, Error> {
     // As in every other family: everything a format can fail at that is not the destination's
     // own I/O happens here, and the destination is not opened until it has succeeded.
-    let (options, volume_reads) = options(args, target)?;
+    let (options, volume_reads) = options(args, target, manifest)?;
     let listed = options
         .volumes
         .iter()
         .filter_map(|volume| volume.firmlinks.as_ref())
         .map(Firmlinks::len)
         .sum();
-    let (plan, reads): (FormatPlan, _) = crate::format::planned(args, options)?;
+    let (plan, reads): (FormatPlan, _) = crate::format::planned(args, options, manifest)?;
     let reads = reads.and(volume_reads);
     let (layout, written) = crate::format::realize(args, &plan, &reads)?;
     let outcome = Outcome {
@@ -76,12 +83,13 @@ pub fn run(args: &FormatArgs, target: &ApfsTarget) -> Result<(), Error> {
         plan: &plan,
         listed,
     };
+    let receipt = receipt(args, target, &outcome, written);
     if args.json {
-        emit(receipt(args, target, &outcome, written).as_bytes())
+        emit(receipt.as_bytes())?;
     } else {
         note!("{}", summary(args, target, &outcome));
-        Ok(())
     }
+    Ok(receipt)
 }
 
 /// What a format came to: the geometry it realized, the plan it carried out, and how many
@@ -93,22 +101,36 @@ struct Outcome<'a> {
 }
 
 /// The library options one set of arguments names, and the host files the trees of the
-/// volumes after the first read as they are placed.
+/// volumes after the first read as they are placed. Each of those trees, and the firmlink
+/// list, is recorded into `manifest` where one is being made: a tree as the source of the
+/// volume in its slot, and the list by its length and SHA-256.
 ///
 /// Every identifier travels, the container's and each volume's: a container whose bytes a
 /// caller can reproduce is one that states all of them, and a value this tool invented would
 /// be a value the caller could not state.
-fn options(args: &FormatArgs, target: &ApfsTarget) -> Result<(FormatOptions, Reads), Error> {
+fn options(
+    args: &FormatArgs,
+    target: &ApfsTarget,
+    manifest: &mut Option<Manifest>,
+) -> Result<(FormatOptions, Reads), Error> {
     let mut requests = target.volumes.clone();
     let mut reads = Reads::default();
     for (slot, dir) in &target.volume_dirs {
         let entries = crate::format::walked(dir, args)?;
+        if let Some(manifest) = manifest {
+            manifest.source_named(&format!("volume {slot}"), &entries)?;
+        }
         reads = reads.and(crate::format::reads_of(&entries, args)?);
         let request = &mut requests[*slot as usize];
         *request = request.clone().contents(entries);
     }
     if let (Some(path), Some(group)) = (&target.firmlinks, target.volume_group) {
         let text = std::fs::read(path).map_err(|e| Error::io(path, e))?;
+        if let Some(manifest) = manifest {
+            manifest
+                .digest("firmlinks", text.as_slice())
+                .map_err(|e| Error::io(path, e))?;
+        }
         let links = Firmlinks::parse(&text).map_err(|source| Error::Firmlinks {
             path: crate::render::path(path),
             source,

@@ -16,7 +16,7 @@
 
 use ferrosys::fat::ondisk::unpadded;
 use ferrosys::fat::{FatLayout, FormatOptions, FormatPlan};
-use ferrosys::{FidelityReport, Slack, Source};
+use ferrosys::{FidelityReport, Manifest, Slack, Source};
 
 use crate::args::{FatTarget, FormatArgs};
 use std::fs::File;
@@ -50,13 +50,21 @@ impl Written for FormatPlan {
 }
 
 /// Write the FAT volume the arguments describe.
-pub fn run(args: &FormatArgs, target: &FatTarget) -> Result<(), Error> {
+///
+/// Hands back the receipt, which `--json` prints and a manifest records, and lists the source
+/// into `manifest` where one is being made.
+pub fn run(
+    args: &FormatArgs,
+    target: &FatTarget,
+    manifest: &mut Option<Manifest>,
+) -> Result<String, Error> {
     // As on the ext side: everything a format can fail at that is not the destination's own
     // I/O happens here, and the destination is not opened until it has succeeded. This
     // family adds a second reason to want the plan as a value — the fidelity report is
     // readable before the write, so what a build will cost is a number to read rather than
     // a surprise to discover.
-    let (plan, reads): (FormatPlan, _) = crate::format::planned(args, options(args, target))?;
+    let (plan, reads): (FormatPlan, _) =
+        crate::format::planned(args, options(args, target), manifest)?;
     // Read before the write consumes nothing, so the dry run and the real one report the
     // same number.
     let free = plan.free_clusters();
@@ -82,13 +90,14 @@ fn report(
     free_clusters: u32,
     fidelity: &FidelityReport,
     written: bool,
-) -> Result<(), Error> {
+) -> Result<String, Error> {
+    let receipt = receipt(args, target, layout, free_clusters, fidelity, written);
     if args.json {
-        emit(receipt(args, target, layout, free_clusters, fidelity, written).as_bytes())
+        emit(receipt.as_bytes())?;
     } else {
         note!("{}", summary(args, target, layout, free_clusters, fidelity));
-        Ok(())
     }
+    Ok(receipt)
 }
 
 /// The summary a person reads.

@@ -9,6 +9,7 @@
 #[non_exhaustive] pub enum ferrosys::Filesystem
 #[non_exhaustive] pub enum ferrosys::FsReader<R>
 #[non_exhaustive] pub enum ferrosys::HostError
+#[non_exhaustive] pub enum ferrosys::ManifestError
 #[non_exhaustive] pub enum ferrosys::NodeKind
 #[non_exhaustive] pub enum ferrosys::OpenError
 #[non_exhaustive] pub enum ferrosys::Property
@@ -139,6 +140,7 @@
 #[non_exhaustive] pub ferrosys::HostError::UnstableXattrs
 #[non_exhaustive] pub ferrosys::HostError::Unsupported
 #[non_exhaustive] pub ferrosys::HostError::UnsupportedAttribute
+#[non_exhaustive] pub ferrosys::ManifestError::Content
 #[non_exhaustive] pub ferrosys::OpenError::Refused
 #[non_exhaustive] pub ferrosys::RemovalError::NotHeld
 #[non_exhaustive] pub ferrosys::TreeError::Io
@@ -722,6 +724,7 @@
 #[non_exhaustive] pub struct ferrosys::FidelityRecord
 #[non_exhaustive] pub struct ferrosys::Finding
 #[non_exhaustive] pub struct ferrosys::Limits
+#[non_exhaustive] pub struct ferrosys::ManifestDifferences
 #[non_exhaustive] pub struct ferrosys::Metadata
 #[non_exhaustive] pub struct ferrosys::OpenOptions
 #[non_exhaustive] pub struct ferrosys::SourceEntry
@@ -880,6 +883,9 @@ impl Clone for ferrosys::FindingReport
 impl Clone for ferrosys::ImageFile
 impl Clone for ferrosys::LayeredSource
 impl Clone for ferrosys::Limits
+impl Clone for ferrosys::Manifest
+impl Clone for ferrosys::ManifestDifferences
+impl Clone for ferrosys::ManifestError
 impl Clone for ferrosys::Metadata
 impl Clone for ferrosys::NodeKind
 impl Clone for ferrosys::OpenError
@@ -1478,6 +1484,9 @@ impl Debug for ferrosys::HostError
 impl Debug for ferrosys::ImageFile
 impl Debug for ferrosys::LayeredSource
 impl Debug for ferrosys::Limits
+impl Debug for ferrosys::Manifest
+impl Debug for ferrosys::ManifestDifferences
+impl Debug for ferrosys::ManifestError
 impl Debug for ferrosys::Metadata
 impl Debug for ferrosys::NodeKind
 impl Debug for ferrosys::OpenError
@@ -1820,6 +1829,8 @@ impl Default for ferrosys::FidelityReport
 impl Default for ferrosys::FindingReport
 impl Default for ferrosys::LayeredSource
 impl Default for ferrosys::Limits
+impl Default for ferrosys::Manifest
+impl Default for ferrosys::ManifestDifferences
 impl Default for ferrosys::OpenOptions
 impl Default for ferrosys::PassedDeviations
 impl Default for ferrosys::ReadPolicy
@@ -1915,6 +1926,7 @@ impl Display for ferrosys::Civil
 impl Display for ferrosys::DetectError
 impl Display for ferrosys::Finding
 impl Display for ferrosys::HostError
+impl Display for ferrosys::ManifestError
 impl Display for ferrosys::OpenError
 impl Display for ferrosys::RemovalError
 impl Display for ferrosys::TreeError
@@ -1999,6 +2011,9 @@ impl Eq for ferrosys::Finding
 impl Eq for ferrosys::FindingReport
 impl Eq for ferrosys::ImageFile
 impl Eq for ferrosys::Limits
+impl Eq for ferrosys::Manifest
+impl Eq for ferrosys::ManifestDifferences
+impl Eq for ferrosys::ManifestError
 impl Eq for ferrosys::Metadata
 impl Eq for ferrosys::NodeKind
 impl Eq for ferrosys::OpenError
@@ -2313,6 +2328,7 @@ impl Error for ferrosys::AclError
 impl Error for ferrosys::ArchiveError
 impl Error for ferrosys::DetectError
 impl Error for ferrosys::HostError
+impl Error for ferrosys::ManifestError
 impl Error for ferrosys::OpenError
 impl Error for ferrosys::RemovalError
 impl Error for ferrosys::TreeError
@@ -2513,6 +2529,9 @@ impl PartialEq for ferrosys::Finding
 impl PartialEq for ferrosys::FindingReport
 impl PartialEq for ferrosys::ImageFile
 impl PartialEq for ferrosys::Limits
+impl PartialEq for ferrosys::Manifest
+impl PartialEq for ferrosys::ManifestDifferences
+impl PartialEq for ferrosys::ManifestError
 impl PartialEq for ferrosys::Metadata
 impl PartialEq for ferrosys::NodeKind
 impl PartialEq for ferrosys::OpenError
@@ -2987,6 +3006,7 @@ pub const ferrosys::FINDINGS_SCHEMA_VERSION: u32
 pub const ferrosys::FidelityReport::MAX_READ_PAST: usize
 pub const ferrosys::FidelityReport::MAX_RECORDS: usize
 pub const ferrosys::FindingReport::MAX_FINDINGS: usize
+pub const ferrosys::MANIFEST_SCHEMA_VERSION: u64
 pub const ferrosys::MAX_SYMLINK_HOPS: u32
 pub const ferrosys::NamedChoice::NAMES: &'static [Self]
 pub const ferrosys::PassedDeviations::MAX: usize
@@ -4231,6 +4251,11 @@ pub ferrosys::HostError::UnsupportedAttribute::why: &'static str
 pub ferrosys::Limits::max_file_bytes: u64
 pub ferrosys::Limits::max_findings: usize
 pub ferrosys::Limits::max_walk_entries: usize
+pub ferrosys::ManifestDifferences::added: Vec<String>
+pub ferrosys::ManifestDifferences::removed: Vec<String>
+pub ferrosys::ManifestError::Content::kind: std::io::ErrorKind
+pub ferrosys::ManifestError::Content::message: String
+pub ferrosys::ManifestError::Content::path: Vec<u8>
 pub ferrosys::Metadata::atime: crate::time::Timestamp
 pub ferrosys::Metadata::btime: Option<crate::time::Timestamp>
 pub ferrosys::Metadata::ctime: crate::time::Timestamp
@@ -6893,6 +6918,14 @@ pub fn ferrosys::LayeredSource::layer(self, source: impl Source) -> Self
 pub fn ferrosys::LayeredSource::len(&self) -> usize
 pub fn ferrosys::LayeredSource::new() -> Self
 pub fn ferrosys::LayeredSource::remove(self, path: impl AsRef<[u8]>) -> Result<Self, RemovalError>
+pub fn ferrosys::Manifest::compare(&self, recorded: &str) -> ManifestDifferences
+pub fn ferrosys::Manifest::digest(&mut self, key: &str, content: impl Read) -> std::io::Result<()>
+pub fn ferrosys::Manifest::new() -> Self
+pub fn ferrosys::Manifest::record(&mut self, build: impl FnOnce(&mut Object<'_>))
+pub fn ferrosys::Manifest::source(&mut self, entries: &[SourceEntry]) -> Result<(), ManifestError>
+pub fn ferrosys::Manifest::source_named(&mut self, name: &str, entries: &[SourceEntry]) -> Result<(), ManifestError>
+pub fn ferrosys::Manifest::text(&self) -> String
+pub fn ferrosys::ManifestDifferences::is_empty(&self) -> bool
 pub fn ferrosys::Metadata::new(mode: u16, mtime: Timestamp) -> Self
 pub fn ferrosys::Metadata::owned_by(self, uid: u32, gid: u32) -> Self
 pub fn ferrosys::Metadata::with_birth_time(self, btime: Timestamp) -> Self
@@ -7668,6 +7701,7 @@ pub struct ferrosys::FindingReport { /* private fields */ }
 pub struct ferrosys::ImageFile { /* private fields */ }
 pub struct ferrosys::ImageSource { /* private fields */ }
 pub struct ferrosys::LayeredSource { /* private fields */ }
+pub struct ferrosys::Manifest { /* private fields */ }
 pub struct ferrosys::PassedDeviations { /* private fields */ }
 pub struct ferrosys::ScanReport<A> { /* private fields */ }
 pub struct ferrosys::Timestamp

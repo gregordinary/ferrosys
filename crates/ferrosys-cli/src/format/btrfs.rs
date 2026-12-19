@@ -26,7 +26,7 @@ use ferrosys::btrfs::ondisk::BlockGroupFlags;
 use ferrosys::btrfs::{
     BtrfsLayout, FormatOptions, FormatPlan, NodeSize, PlanRequest, SectorSize, VolumeLabel,
 };
-use ferrosys::{FidelityReport, Slack, Source};
+use ferrosys::{FidelityReport, Manifest, Slack, Source};
 
 use crate::args::{BtrfsTarget, FormatArgs};
 use std::fs::File;
@@ -61,11 +61,19 @@ impl Written for FormatPlan {
 }
 
 /// Write the btrfs filesystem the arguments describe.
-pub fn run(args: &FormatArgs, target: &BtrfsTarget) -> Result<(), Error> {
+///
+/// Hands back the receipt, which `--json` prints and a manifest records, and lists the source
+/// into `manifest` where one is being made.
+pub fn run(
+    args: &FormatArgs,
+    target: &BtrfsTarget,
+    manifest: &mut Option<Manifest>,
+) -> Result<String, Error> {
     // As in the other three families: everything a format can fail at that is not the
     // destination's own I/O happens here, and the destination is not opened until it has
     // succeeded.
-    let (plan, reads): (FormatPlan, _) = crate::format::planned(args, options(args, target))?;
+    let (plan, reads): (FormatPlan, _) =
+        crate::format::planned(args, options(args, target), manifest)?;
     let (layout, written) = crate::format::realize(args, &plan, &reads)?;
     report(args, target, &layout, plan.fidelity(), written)
 }
@@ -110,13 +118,14 @@ fn report(
     layout: &BtrfsLayout,
     fidelity: &FidelityReport,
     written: bool,
-) -> Result<(), Error> {
+) -> Result<String, Error> {
+    let receipt = receipt(args, target, layout, fidelity, written);
     if args.json {
-        emit(receipt(args, target, layout, fidelity, written).as_bytes())
+        emit(receipt.as_bytes())?;
     } else {
         note!("{}", summary(args, target, layout, fidelity));
-        Ok(())
     }
+    Ok(receipt)
 }
 
 /// The label as a person reads it, or that the filesystem carries none.

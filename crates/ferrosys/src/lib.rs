@@ -220,9 +220,9 @@ pub use crc32c::crc32c;
 mod compress;
 
 // The digests a filesystem may checksum with besides crc32c, here beside it and for the same
-// reason: a digest is a property of a run of bytes. Compiled where btrfs, the family that
-// checksums with them, is.
-#[cfg(feature = "btrfs")]
+// reason: a digest is a property of a run of bytes. SHA-256 is compiled in every build, since
+// a manifest records an image by it; the other two where btrfs, the family that checksums
+// with them, is.
 mod digest;
 
 // The little-endian byte accessors every family's on-disk layer serializes through. Two
@@ -360,6 +360,12 @@ pub use source::{
     CompressedFile, Darwin, EntryKind, FileContent, FileRange, LayeredSource, Metadata,
     RemovalError, Source, SourceEntry, TreeBuilder,
 };
+
+// What an image is and what it was made from, recorded so another run can be held to it. Here
+// rather than with a family: a source and an image's bytes are what every family's format
+// takes and makes.
+mod manifest;
+pub use manifest::{MANIFEST_SCHEMA_VERSION, Manifest, ManifestDifferences, ManifestError};
 
 // What a scan found, and what renders it. A family keeps its own typed taxonomy and
 // projects into `Finding`, so there is one document shape and one severity scale however

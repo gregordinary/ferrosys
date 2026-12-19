@@ -85,7 +85,7 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
-use ferrosys::{DetectError, OpenError, TreeError};
+use ferrosys::{DetectError, ManifestDifferences, ManifestError, OpenError, TreeError};
 // The directory source `--from-dir` walks with, and the failures it reports, exist on the
 // platform the library builds it for. Every other command and option is the same
 // everywhere; `format::from_dir` is where the difference is confined.
@@ -106,7 +106,8 @@ pub mod exit {
     /// The command did what it was asked, from a filesystem read on past what a strict read
     /// refuses.
     pub const DEVIATED: u8 = 1;
-    /// A filesystem was read, and it is bad.
+    /// A filesystem was read, and it is bad; or a format wrote an image that is not the one
+    /// `--check-manifest` records.
     pub const IMAGE_BAD: u8 = 4;
     /// The command could not be carried out at all.
     pub const OPERATIONAL: u8 = 8;
@@ -171,6 +172,25 @@ pub enum Error {
          has read it"
     )]
     DestinationIsSource(String),
+    /// A manifest could not list a source: an entry's content did not read.
+    #[error(transparent)]
+    Manifest(#[from] ManifestError),
+    /// `--manifest` or `--check-manifest` names the destination.
+    #[error("{0}: is the destination, and a manifest is a file of its own beside the image")]
+    ManifestIsDestination(String),
+    /// The manifest this run would write is not the one `--check-manifest` names: the image,
+    /// what it was made from, the arguments, or the tool's version differs.
+    #[error(
+        "{path}: this run's image and what it was made from are not what it records, in {}{}",
+        lines(differences.removed.len() + differences.added.len()),
+        differing(differences)
+    )]
+    ManifestDiffers {
+        /// The manifest that was named.
+        path: String,
+        /// The lines that differ.
+        differences: ManifestDifferences,
+    },
     /// The tree being read declares more bytes of content and attributes between its entries
     /// than the run writes. Refused before anything is written.
     #[error(
@@ -658,9 +678,14 @@ impl Error {
             Error::Host(_) => exit::OPERATIONAL,
             #[cfg(not(any(target_os = "linux", target_os = "android")))]
             Error::NoDirectorySource | Error::NoDirectorySink => exit::OPERATIONAL,
+            // A manifest the run would write that is not the one recorded is a verdict on what
+            // the run wrote, as a scan's is on what it read.
+            Error::ManifestDiffers { .. } => exit::IMAGE_BAD,
             Error::Io { .. }
             | Error::NotARegularFile(_)
             | Error::DestinationIsSource(_)
+            | Error::Manifest(_)
+            | Error::ManifestIsDestination(_)
             | Error::NotDetected { .. }
             | Error::PastBudget { .. }
             | Error::NotExt { .. }
@@ -794,6 +819,34 @@ fn read_verdict(error: &TreeError) -> u8 {
         }
         _ => exit::IMAGE_BAD,
     }
+}
+
+/// `n` lines, in the number the count takes.
+fn lines(n: usize) -> String {
+    if n == 1 {
+        "1 line".to_string()
+    } else {
+        format!("{n} lines")
+    }
+}
+
+/// The lines two manifests do not share, one to a line: `- ` before a line the recorded one
+/// holds and this run's does not, and `+ ` before one this run's holds and the recorded one
+/// does not.
+///
+/// A manifest's lines are JSON, whose writer escapes everything a terminal acts on, so a name
+/// in one reaches the standard error as it reads.
+fn differing(differences: &ManifestDifferences) -> String {
+    let mut out = String::new();
+    for line in &differences.removed {
+        out.push_str("\n- ");
+        out.push_str(line);
+    }
+    for line in &differences.added {
+        out.push_str("\n+ ");
+        out.push_str(line);
+    }
+    out
 }
 
 /// A refusal in the family reader's own words, without the classification's, as the root's open
@@ -1032,7 +1085,8 @@ exit codes (as e2fsck's):
   0   the command did what it was asked, and any filesystem it read is sound
   1   the command did what it was asked, by reading the filesystem on past what --strict
       refuses
-  4   a filesystem was read and it is bad
+  4   a filesystem was read and it is bad, or a format wrote an image that is not the one
+      --check-manifest records
   8   the command could not be carried out
   16  the command line could not be understood
 
@@ -1404,6 +1458,15 @@ output:
   --dry-run            report the geometry this command would realize and write nothing.
                        The destination is not opened, created, or truncated — so there is
                        nothing for --atomic to decide, and the two cannot pair
+
+manifest:
+  --manifest FILE      once the image is written, write a manifest of it to FILE: the
+                       arguments that asked for it, every entry of the source with its
+                       content's SHA-256, the image's length and SHA-256, and the receipt
+                       --json prints, one JSON object a line
+  --check-manifest FILE  write the image, and hold the manifest this run would write to
+                       FILE line by line. Exits 4 and names each line that differs. Same
+                       arguments, same source, same version: same manifest
 
 destination:
   --atomic             write the image to a sibling temporary file and rename it over the
