@@ -1080,6 +1080,11 @@ impl TreeBuilder {
     ///
     /// `name` is the fully-qualified attribute name (e.g. `b"security.capability"`).
     /// If no entry has been added yet, the call has no effect.
+    ///
+    /// A value named [`Acl::ACCESS_NAME`](crate::Acl::ACCESS_NAME) or
+    /// [`Acl::DEFAULT_NAME`](crate::Acl::DEFAULT_NAME) is an access control list, which ext and
+    /// btrfs store as [`Acl`](crate::Acl) says: a minimal access list is the mode alone, and a
+    /// value with no entries states no list, so neither is stored as an attribute.
     #[must_use]
     pub fn xattr(mut self, name: impl Into<Vec<u8>>, value: impl Into<Vec<u8>>) -> Self {
         if let Some(entry) = self.entries.last_mut() {

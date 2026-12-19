@@ -16,13 +16,7 @@
 //! This module is pure: it converts between an [`Acl`] value and its bytes, with no I/O.
 //! A caller attaches an ACL by encoding it and adding it as the corresponding extended
 //! attribute (see [`Acl::ACCESS_NAME`] and [`Acl::DEFAULT_NAME`]).
-//!
-//! ext and btrfs, whose lists a Linux kernel reads, write an entry's lists as that kernel
-//! leaves them after the same `setxattr` calls. An access list's bits become the mode's
-//! permission bits, the group bits taken from its mask entry where it has one. A minimal
-//! list — the owner, the owning group and other, and nothing else — is the mode alone, and
-//! is not stored. A value with no entries states no list. A default list is stored minimal
-//! or not, and only a directory carries one.
+//! [`Acl`] says how ext and btrfs store one.
 
 use crate::bytes::{get_u16, get_u32};
 #[cfg(any(feature = "ext", feature = "btrfs"))]
@@ -175,6 +169,13 @@ pub struct AclEntry {
 }
 
 /// A POSIX access control list: a canonically ordered, validated set of entries.
+///
+/// ext and btrfs, whose lists a Linux kernel reads, write an entry's lists as that kernel
+/// leaves them after the same `setxattr` calls. An access list's bits become the mode's
+/// permission bits, the group bits taken from its mask entry where it has one. A minimal
+/// list — the owner, the owning group and other, and nothing else — is the mode alone, and
+/// is not stored. A value with no entries states no list. A default list is stored minimal
+/// or not, and only a directory carries one.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Acl {
     entries: Vec<AclEntry>,

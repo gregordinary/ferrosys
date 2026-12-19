@@ -260,6 +260,9 @@ These are the changes a caller can see:
   not read, and a node of no file type, as a file of no length.
 - **A lenient btrfs read goes on past an attribute record that does not frame.** It hands back
   every attribute that frames, and keeps the fault.
+- **`Acl` states how ext and btrfs store an access control list**, and `TreeBuilder::xattr`
+  points to it: a minimal access list is the mode alone, and a value with no entries states no
+  list, so neither is stored as an attribute.
 - **A lenient walk of an ext or APFS tree goes on past a name whose inode the filesystem does not
   hold.** The name is kept by its path among the deviations the read passed: an ext inode lying
   past the filesystem, and an APFS inode with no record or a record that does not parse. A strict
