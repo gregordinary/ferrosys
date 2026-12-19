@@ -692,10 +692,15 @@ impl<R: Read + Seek> Reader<R> {
     /// readdir of the mounted filesystem yields. btrfs stores no `.` or `..` entry, so what
     /// comes back is the directory's own contents and nothing else.
     ///
+    /// A record that does not frame as an entry is refused by a strict read. A lenient one keeps
+    /// the fault and hands back every entry that frames: those ahead of the fault in its record,
+    /// and those of the directory's other records.
+    ///
     /// # Errors
     ///
     /// [`ReadError::NotADirectory`] where the node is not one, whatever a walk of the tree
-    /// refuses, and [`ReadError::BadDirEntry`] where an entry does not describe a name.
+    /// refuses, and under a strict read [`ReadError::Parse`] where a record does not frame as
+    /// entries.
     pub fn read_dir(&mut self, node: &Node) -> Result<Vec<Entry>, ReadError> {
         if !node.is_dir() {
             return Err(ReadError::NotADirectory { path: Vec::new() });
@@ -727,18 +732,15 @@ impl<R: Read + Seek> Reader<R> {
                     });
                     true
                 });
-                match framed {
-                    Ok(()) => true,
-                    Err(e) => {
-                        failure = Some(e.into());
-                        false
-                    }
+                if let Err(e) = framed {
+                    failure.get_or_insert(e.into());
                 }
+                true
             })?;
-        match failure {
-            Some(e) => Err(e),
-            None => Ok(entries),
+        if let Some(fault) = failure {
+            self.volume.pass(fault)?;
         }
+        Ok(entries)
     }
 
     /// The node at `path`, resolved from the root of the top-level subvolume, expanding every
@@ -5069,6 +5071,37 @@ mod tests {
                 value: b"held".to_vec(),
             }]
         );
+        assert_eq!(passed(&lenient).len(), 1, "{:?}", passed(&lenient));
+    }
+
+    #[test]
+    fn a_listing_record_that_does_not_frame_is_refused_strictly_and_read_past_leniently() {
+        // Two files, the first listed by a record whose name runs past it. A strict walk refuses
+        // the directory; a lenient one keeps the fault and goes on to the entry that frames.
+        let file = |inode: u64| {
+            (
+                DiskKey::new(inode, ItemType::INODE_ITEM, 0),
+                inode_item(MODE_REG | 0o644, 0, 1),
+            )
+        };
+        let mut items = vec![file(257), file(258)];
+        for (key, mut record) in root_entry(2, b"a", 257, DirEntryType::RegFile) {
+            if key.kind == ItemType::DIR_INDEX {
+                record[27..29].copy_from_slice(&200u16.to_le_bytes());
+            }
+            items.push((key, record));
+        }
+        items.extend(root_entry(3, b"b", 258, DirEntryType::RegFile));
+        let forge = a_filesystem_holding(items);
+        assert!(matches!(open(&forge).walk(), Err(ReadError::Parse(_))));
+        let mut lenient = open_leniently(&forge);
+        let paths: Vec<Vec<u8>> = lenient
+            .walk()
+            .expect("a lenient walk")
+            .into_iter()
+            .map(|entry| entry.path)
+            .collect();
+        assert_eq!(paths, vec![Vec::new(), b"/b".to_vec()]);
         assert_eq!(passed(&lenient).len(), 1, "{:?}", passed(&lenient));
     }
 

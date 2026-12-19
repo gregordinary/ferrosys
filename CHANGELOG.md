@@ -264,6 +264,8 @@ These are the changes a caller can see:
   hold.** The name is kept by its path among the deviations the read passed: an ext inode lying
   past the filesystem, and an APFS inode with no record or a record that does not parse. A strict
   walk refuses each, as it did.
+- **A lenient btrfs listing goes on past a directory record that does not frame.** It hands back
+  every entry that frames, and keeps the fault. The walk stopped at it.
 - **A lenient APFS read takes one entry of a name listed twice**, the one a lookup finds. A
   listing handed out the entry listed first, and a lookup the other.
 
