@@ -46,9 +46,12 @@ TARGET_TIERS=(workspace relatime)
 count() { awk '/^test result:/ { n += $4 + $6 } END { print n + 0 }'; }
 
 # Each integration target a run printed, as `<file>|<tests it ran>`. Cargo names the target
-# on the line before its output, and a unit-test or a doctest binary ends it.
+# on the line before its output, and a unit-test or a doctest binary ends it. A run told to
+# color its output (`CARGO_TERM_COLOR=always`, as the workflow sets) wraps the word in
+# terminal escapes, which are taken off before a line is read.
 targets() {
-    awk '
+    awk -v esc="$(printf '\033')" '
+        { gsub(esc "\\[[0-9;]*m", "") }
         $1 == "Running" { target = ($2 ~ /^tests\//) ? $2 : ""; next }
         $1 == "Doc-tests" { target = ""; next }
         target != "" && /^test result:/ { print target "|" $4 + $6; target = "" }
@@ -122,6 +125,15 @@ selfcheck() {
                 "${target#*=}"
         done
     }
+    # The same log as cargo colors it.
+    colored_log_of() {
+        local target
+        for target in "$@"; do
+            printf '\033[1m\033[92m     Running\033[0m %s (target/x)\n' "${target%%=*}"
+            printf 'test result: ok. %s passed; 0 failed; 0 ignored; 0 measured\n' \
+                "${target#*=}"
+        done
+    }
     # <what> <holds: yes or no> <records> <log>
     expect() {
         local records held=no
@@ -139,6 +151,8 @@ selfcheck() {
     whole="$(log_of tests/pair.rs=2 tests/single.rs=1)"
     unit="$(printf '     Running unittests src/lib.rs (target/x)\ntest result: ok. 3 passed;')"
     expect "every target ran every test" yes "" "$whole"
+    expect "a log cargo colored" yes "" "$(colored_log_of tests/pair.rs=2 tests/single.rs=1)"
+    expect "a colored log missing a target" no "" "$(colored_log_of tests/pair.rs=2)"
     expect "a unit test returned" yes 'c\tm::t\tasked\twhy\n' "$whole"
     expect "a target whose tests all returned" no \
         'pair\tone\tasked\twhy\npair\ttwo\tasked\twhy\n' "$whole"
