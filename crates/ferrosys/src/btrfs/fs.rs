@@ -7261,6 +7261,32 @@ mod tests {
     }
 
     #[test]
+    fn every_entry_reached_through_a_block_read_from_its_second_copy_is_reached_past_it() {
+        use crate::{OpenOptions, ReadPolicy};
+
+        // The filesystem tree's root is read to resolve every entry below it, and is held in
+        // the cache after the first.
+        let mut image = read_cost_image();
+        let (_, copies, _) = mirrored_fs_root(&image);
+        image[copies[0] as usize + 200] ^= 0xff;
+        let lenient = OpenOptions::new().policy(ReadPolicy::Lenient);
+        let mut reader =
+            Reader::open_with(std::io::Cursor::new(image), &lenient).expect("it opens");
+        let (mut entries, mut past) = (0usize, Vec::new());
+        crate::tree::walk_contents(&mut reader, |_, entry, reached| -> Result<(), TreeError> {
+            entries += 1;
+            if !reached {
+                past.push(entry.path);
+            }
+            Ok(())
+        })
+        .expect("read through the second copy");
+        assert_eq!(entries, 1 + 20 + 20 * 300);
+        assert!(past.is_empty(), "reached clean: {past:?}");
+        assert_eq!(reader.passed_deviations().findings().len(), 1);
+    }
+
+    #[test]
     fn a_tree_block_whose_first_copy_lies_past_the_sources_end_is_read_through_the_second() {
         use crate::btrfs::Volume;
         use crate::btrfs::ondisk::{Chunk, Header, Item, Stripe};

@@ -810,11 +810,18 @@ impl<R: Read + Seek> Volume<R> {
     /// pointers to one address that expect different transactions are a filesystem that does
     /// not describe itself consistently, and the copies are read again so the one asked for is
     /// judged on its own bytes rather than on whichever pointer reached the address first.
+    ///
+    /// A block held after a lenient read took it from a later copy is that deviation each time
+    /// it answers, so a read the cache serves it to has gone past it as the first read did.
     fn fetch(&mut self, logical: u64, generation: Option<u64>) -> Result<TreeBlock, ReadError> {
         if let Some(block) = self.cache.get(logical)
             && generation.is_none_or(|expected| block.header.generation == expected)
         {
-            return Ok(block.clone());
+            let block = block.clone();
+            if let Some(through) = self.read_through.get(&logical) {
+                self.passed.note(through.anomaly(logical).to_finding(0));
+            }
+            return Ok(block);
         }
         let len = u64::from(self.superblock.nodesize);
         let mut first: Option<ReadError> = None;
