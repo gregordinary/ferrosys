@@ -453,6 +453,76 @@ fn a_command_payload_decodes_without_its_padding_wherever_the_reference_decodes_
     );
 }
 
+/// Plaintexts past one 64 KiB chunk, as a caller decoding a whole file rather than one chunk
+/// of it hands a decoder: a stream of many blocks, with matches reaching across blocks and
+/// further back than a chunk. Each length comes as text and bytes that do not compress, mixed,
+/// and as a run that does not compress written again after a gap of up to 160 KiB, so only the
+/// far copy shortens it.
+fn long_plaintexts(rng: &mut Rng) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    for len in [65_537, 200_000, 1 << 20, 8 << 20] {
+        out.push(plaintext(rng, 4, len));
+        let run: Vec<u8> = (0..96 * 1024).map(|_| rng.next() as u8).collect();
+        let mut far = Vec::with_capacity(len);
+        while far.len() < len {
+            far.extend_from_slice(&run);
+            let gap = rng.below(160 * 1024);
+            far.extend((0..gap).map(|_| rng.next() as u8));
+        }
+        far.truncate(len);
+        out.push(far);
+    }
+    out
+}
+
+#[test]
+fn a_stream_of_many_blocks_decodes_to_its_plaintext() {
+    if !asked_for() {
+        return;
+    }
+    let mut rng = Rng(0x6c6f_6e67);
+    let plains = long_plaintexts(&mut rng);
+    let mut problems = Vec::new();
+    for codec in [Codec::Lzvn, Codec::Lzfse] {
+        let encodes: Vec<Request> = plains
+            .iter()
+            .map(|p| Request {
+                codec,
+                encode: true,
+                room: p.len() * 2 + 4096,
+                input: p.clone(),
+            })
+            .collect();
+        for (plain, (status, stream)) in plains.iter().zip(ask(&encodes)) {
+            assert_eq!(
+                status,
+                Status::Done,
+                "{codec:?}: {} bytes encode",
+                plain.len()
+            );
+            // The longest of them is many blocks, so what crosses a block is what is tested.
+            if codec == Codec::Lzfse && plain.len() == 8 << 20 {
+                let blocks = stream
+                    .windows(4)
+                    .filter(|w| *w == b"bvx2" || *w == b"bvxn" || *w == b"bvx-")
+                    .count();
+                assert!(blocks > 1, "one block for {} bytes", plain.len());
+            }
+            let mut out = vec![0u8; plain.len()];
+            match codec.decode(&stream, &mut out) {
+                Ok(n) if n == plain.len() && out == *plain => {}
+                other => problems.push(format!(
+                    "{codec:?}: the reference's {}-byte stream of {} bytes decodes here as {:?}",
+                    stream.len(),
+                    plain.len(),
+                    other.map(|n| (n, n == plain.len() && out[..n] == plain[..n]))
+                )),
+            }
+        }
+    }
+    assert!(problems.is_empty(), "\n{}", problems.join("\n"));
+}
+
 #[test]
 fn every_decoder_agrees_with_its_reference_wherever_it_decodes() {
     if !asked_for() {
