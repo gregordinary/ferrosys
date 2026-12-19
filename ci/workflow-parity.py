@@ -130,6 +130,7 @@ MIRRORED = {
         "every page that names a family names all of them",
     "The guide asks for the version the crate is":
         "the guide asks for the version the crate is",
+    "The READMEs state what the tree measures": "the READMEs state what the tree measures",
     "Base library builds and passes its tests without the archive source":
         "base lib without the archive source",
     "Library builds and passes its tests under the default features":

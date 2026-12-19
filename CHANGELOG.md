@@ -260,6 +260,11 @@ These are the changes a caller can see:
   not read, and a node of no file type, as a file of no length.
 - **A lenient btrfs read goes on past an attribute record that does not frame.** It hands back
   every attribute that frames, and keeps the fault.
+- **The crate README has a Safety section.** It states that every crate a build is made of is
+  Rust and that this workspace forbids `unsafe`. Its table gives the crates each feature adds
+  and which of them use `unsafe`, and it says what the fuzz targets hold. `ci/readme-facts.sh`
+  measures the table from the tree and fails where it drifts, or where a test a README cites
+  is gone.
 - **The crate README's opening says the APFS reader reads snapshots and compressed files.**
 - **`Acl` states how ext and btrfs store an access control list**, and `TreeBuilder::xattr`
   points to it: a minimal access list is the mode alone, and a value with no entries states no

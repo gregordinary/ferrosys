@@ -1,12 +1,15 @@
 # Safe by construction
 
-`ferrosys` forbids `unsafe` at the crate root:
+`ferrosys` forbids `unsafe` at the crate root, as `ferrosys-ucd`, `ferrosys-lzfse` and
+`ferrosys-cli` do at theirs:
 
 ```rust,ignore
 #![forbid(unsafe_code)]
 ```
 
-`forbid` is the level no item can override, so every line of the crate is safe Rust.
+`forbid` is the level no item can override, so every line of the workspace is safe Rust. The
+crate README's Safety section says which crates each feature adds to a build, and which of them
+use `unsafe`. `ci/readme-facts.sh` measures that table from the tree.
 
 ## On-disk types serialize through explicit byte accessors
 

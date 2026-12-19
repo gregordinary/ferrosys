@@ -79,6 +79,13 @@ jobs:
       - name: The guide asks for the version the crate is
         run: ci/book-version.sh
 
+      # The crate README states what a build is made of, and names the test behind each claim
+      # of byte-for-byte equivalence. A dependency release, a new feature or a renamed test
+      # makes one of those false while the page keeps rendering, so the tree is measured
+      # against it.
+      - name: The READMEs state what the tree measures
+        run: ci/readme-facts.sh
+
       # The packages the runner does not carry that the gates below cannot do without.
       # The archive round-trip gate cross-checks a surviving xattr with `getfattr` and the
       # btrfs tier sets one with `setfattr` (both the `attr` package), which the

@@ -367,6 +367,7 @@ gate "no body written twice" ci/duplicate-bodies.sh
 gate "no file names another implementation's internals" ci/provenance.sh
 gate "every page that names a family names all of them" ci/family-coverage.sh
 gate "the guide asks for the version the crate is" ci/book-version.sh
+gate "the READMEs state what the tree measures" ci/readme-facts.sh
 
 # Every test tier runs through ci/test-floor.sh, here and in the workflow, so a tier that
 # selects nothing fails in both places and a floor left far under its count does too.
