@@ -6674,7 +6674,7 @@ fn an_apfs_container_this_tool_wrote_reads_back_as_it_went_in() {
     // destination is opened, naming both numbers.
     assert_eq!(code(&out), OPERATIONAL);
     let said = String::from_utf8_lossy(&out.stderr);
-    assert!(said.contains("at most 1 volumes, not 2"), "{said}");
+    assert!(said.contains("at most 1 volume, not 2"), "{said}");
     assert!(!image.exists(), "a refused line wrote nothing");
 
     let out = run(&[

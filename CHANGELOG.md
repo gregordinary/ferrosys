@@ -284,6 +284,7 @@ These are the changes a caller can see:
   `ferrosys: disk.img: malformed fat filesystem: ...` from `extract` and `inspect`.
 - **`format -O ^has_journal` alone names the two ways to build without a journal** in a hint,
   `-t ext2` and `-O ^has_journal,^orphan_file`, as a format too small for a journal does.
+- **An APFS container with one volume slot says "at most 1 volume"** in its refusal.
 - **`extract --list` lists an image holding a file past the per-file cap.** A listing reads no
   file, and was refused for the length of one.
 - **A bound met before anything is written names the option that raises it.**

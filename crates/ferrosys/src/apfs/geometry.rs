@@ -255,7 +255,10 @@ pub enum GeometryError {
     /// More volumes were asked for than the container has slots for.
     ///
     /// A container has one slot per 512 MiB, up to 100, fixed when it is formatted.
-    #[error("a container of {bytes} bytes holds at most {max_volumes} volumes, not {volumes}")]
+    #[error(
+        "a container of {bytes} bytes holds at most {max_volumes} volume{}, not {volumes}",
+        if *max_volumes == 1 { "" } else { "s" }
+    )]
     #[non_exhaustive]
     TooManyVolumes {
         /// The bytes the container occupies.
@@ -1773,13 +1776,25 @@ mod tests {
         assert_eq!(two.newest().volumes.len(), 2);
         let full = plan_layout(&PlanRequest::new(1 << 40).volumes(100)).expect("a hundred fit");
         assert_eq!(full.max_volumes, 100);
+        let past = plan_layout(&PlanRequest::new(1 << 40).volumes(101));
         assert!(matches!(
-            plan_layout(&PlanRequest::new(1 << 40).volumes(101)),
+            past,
             Err(GeometryError::TooManyVolumes {
                 max_volumes: 100,
                 ..
             })
         ));
+        // The refusal counts its slots in words that agree with the count.
+        let one = plan_layout(&PlanRequest::new(512 << 20).volumes(2)).expect_err("refused");
+        assert!(
+            one.to_string().ends_with("at most 1 volume, not 2"),
+            "{one}"
+        );
+        let hundred = past.expect_err("refused").to_string();
+        assert!(
+            hundred.ends_with("at most 100 volumes, not 101"),
+            "{hundred}"
+        );
     }
 
     /// Every block a plan places: the area it belongs in, and what it is.
