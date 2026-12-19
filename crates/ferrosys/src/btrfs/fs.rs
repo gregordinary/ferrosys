@@ -1183,10 +1183,7 @@ impl<R: Read + Seek> Reader<R> {
                 node: root,
             },
         )?;
-        crate::walk::drive(self, |reader, entry| match entry {
-            Some(entry) => visit(reader, entry),
-            None => Ok(()),
-        })
+        crate::walk::drive(self, visit)
     }
 
     /// Walk the whole filesystem and report every deviation, rather than stopping at the first.
@@ -3353,8 +3350,7 @@ impl<R: Read + Seek> crate::walk::Walk for Reader<R> {
     /// whether an entry naming a subvolume is the one the subvolume is linked by. The file
     /// type the entry records rides along, to be held to what the inode records.
     type Keep = Pending;
-    /// [`None`] for a name a lenient read passed over, which leads to nothing.
-    type Entry = Option<WalkEntry>;
+    type Entry = WalkEntry;
     type Key = (u64, u64);
     type Error = ReadError;
 
@@ -3385,31 +3381,25 @@ impl<R: Read + Seek> crate::walk::Walk for Reader<R> {
         }
     }
 
-    fn repeated(&mut self, entry: &Option<WalkEntry>) -> Result<(), ReadError> {
-        let Some(entry) = entry else {
-            return Ok(());
-        };
+    fn repeated(&mut self, entry: &WalkEntry) -> Result<(), ReadError> {
         self.volume.pass(ReadError::RepeatedDirectory {
             tree: entry.node.tree,
             inode: entry.node.inode,
         })
     }
 
-    fn descend_key(&self, entry: &Option<WalkEntry>) -> Option<(u64, u64)> {
+    fn descend_key(&self, entry: &WalkEntry) -> Option<(u64, u64)> {
         // A stub holds nothing to descend into, and its pair names a subvolume rather than an
         // inode of its tree.
-        let node = &entry.as_ref()?.node;
+        let node = &entry.node;
         (node.is_dir() && !node.stub).then_some((node.tree, node.inode))
     }
 
     fn children(
         &mut self,
-        entry: &Option<WalkEntry>,
+        entry: &WalkEntry,
     ) -> Result<Vec<crate::walk::Unjoined<Pending>>, ReadError> {
-        match entry {
-            Some(entry) => self.pending_children(&entry.node, &Rc::from(entry.path.as_slice())),
-            None => Ok(Vec::new()),
-        }
+        self.pending_children(&entry.node, &Rc::from(entry.path.as_slice()))
     }
 
     fn repeated_name(&mut self, pending: &crate::walk::Unjoined<Pending>) -> Result<(), ReadError> {

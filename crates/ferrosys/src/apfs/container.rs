@@ -766,6 +766,31 @@ impl<R: Read + Seek> Container<R> {
         err: ReadError,
         then: &str,
     ) -> Result<(), ReadError> {
+        let detail = format!("{err}{then}");
+        self.pass_as(severity, inode, err, detail)
+    }
+
+    /// [`pass`](Self::pass), for a deviation of the entry at `path`: what is kept names the path
+    /// as well, so an entry the read passes over and hands out to no one is named all the same.
+    pub(crate) fn pass_named(
+        &mut self,
+        severity: Severity,
+        inode: Option<u64>,
+        err: ReadError,
+        path: &[u8],
+    ) -> Result<(), ReadError> {
+        let detail = format!("{}: {err}", crate::escape::printable(path));
+        self.pass_as(severity, inode, err, detail)
+    }
+
+    /// [`pass`](Self::pass), keeping `detail` as what the deviation says.
+    fn pass_as(
+        &mut self,
+        severity: Severity,
+        inode: Option<u64>,
+        err: ReadError,
+        detail: String,
+    ) -> Result<(), ReadError> {
         if self.policy.is_fatal(severity) {
             return Err(err);
         }
@@ -775,7 +800,7 @@ impl<R: Read + Seek> Container<R> {
             severity,
             block,
             inode,
-            detail: format!("{err}{then}"),
+            detail,
         });
         Ok(())
     }

@@ -3808,14 +3808,21 @@ impl<R: Read + Seek> crate::walk::Walk for Namespace<'_, R> {
         Ok((children, vec![root.inode]))
     }
 
-    fn resolve(&mut self, pending: Unvisited) -> Result<Named, ReadError> {
-        let (_, named_in, kind) = *pending.keep();
-        let entry = crate::walk::Walk::resolve(self.reader, pending)?;
-        Ok(Named {
-            label: entry.path,
-            node: entry.node,
+    /// A name that leads nowhere is one the record pass reports, whether or not a walk reaches
+    /// it, so the walk goes on past it to every name it has still to reach.
+    fn resolve(&mut self, pending: Unvisited) -> Result<Option<Named>, ReadError> {
+        let (label, (inode, named_in, kind)) = pending.into_joined();
+        let node = match self.reader.inode(inode) {
+            Ok(node) => node,
+            Err(err) if leads_nowhere(&err) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        self.reader.hold_parent(&node, named_in)?;
+        Ok(Some(Named {
+            label,
+            node,
             entry: Some((named_in, kind)),
-        })
+        }))
     }
 
     fn descend_key(&self, entry: &Named) -> Option<u64> {
@@ -3840,6 +3847,19 @@ impl<R: Read + Seek> crate::walk::Walk for Namespace<'_, R> {
     fn too_large(limit: usize) -> ReadError {
         ReadError::WalkTooLarge { limit }
     }
+}
+
+/// Whether `err`, what reading the inode a name names met, is the name leading nowhere: the
+/// volume holds no record of the inode, or one that does not parse.
+fn leads_nowhere(err: &ReadError) -> bool {
+    matches!(
+        err,
+        ReadError::MissingInode { .. }
+            | ReadError::BadRecord {
+                kind: record_kind::INODE,
+                ..
+            }
+    )
 }
 
 /// An attribute record's name, held to what a host and an archive can carry: not empty, and no
@@ -4184,11 +4204,22 @@ impl<R: Read + Seek> crate::walk::Walk for Reader<R> {
         Ok((children, vec![root.inode]))
     }
 
-    fn resolve(&mut self, pending: Unvisited) -> Result<WalkEntry, ReadError> {
+    /// A name that leads nowhere is refused by a strict walk, and kept under its path by a
+    /// lenient one, which goes on without it.
+    fn resolve(&mut self, pending: Unvisited) -> Result<Option<WalkEntry>, ReadError> {
         let (path, (inode, named_in, _)) = pending.into_joined();
-        let node = self.inode(inode)?;
+        let node = match self.inode(inode) {
+            Ok(node) => node,
+            Err(err) if leads_nowhere(&err) => {
+                let severity = classify(&err).1;
+                self.container
+                    .pass_named(severity, Some(inode), err, &path)?;
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        };
         self.hold_parent(&node, named_in)?;
-        Ok(WalkEntry { path, node })
+        Ok(Some(WalkEntry { path, node }))
     }
 
     fn descend_key(&self, entry: &WalkEntry) -> Option<u64> {
@@ -8549,7 +8580,8 @@ mod tests {
     }
 
     #[test]
-    fn an_entry_naming_an_inode_the_volume_does_not_hold_is_refused() {
+    fn an_entry_naming_an_inode_the_volume_does_not_hold_is_refused_strictly_and_passed_leniently()
+    {
         // An inode number is a key, so there is no count to bound it by: the tree holds the
         // record or it does not, and an entry naming one it does not is a name for nothing.
         let mut forge = Forge::populated();
@@ -8559,13 +8591,24 @@ mod tests {
         let missing = Some(ReadError::MissingInode { inode: 99 });
         assert_eq!(reader.lookup(b"/ghost").err(), missing);
         assert_eq!(reader.walk().err(), missing);
-        // The record pass's finding of the entry, and the walk it stopped.
+        // A lenient walk keeps the fault under the name's path and reaches every other name.
+        let lenient =
+            OpenOptions::new().common(crate::OpenOptions::new().policy(ReadPolicy::Lenient));
+        let mut lenient =
+            Reader::open_with(forge.cursor(), &lenient).expect("a lenient read opens it");
+        assert_eq!(paths(&mut lenient), paths(&mut open(&Forge::populated())));
+        let kept: Vec<_> = lenient
+            .passed_deviations()
+            .findings()
+            .iter()
+            .map(|finding| finding.detail.clone())
+            .collect();
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert!(kept[0].starts_with("/ghost: "), "{kept:?}");
+        // The record pass's finding of the entry, and the walk goes on past it.
         assert_eq!(
             scanned(&forge),
-            [
-                (Category::Record, Severity::Structural, Some(99)),
-                (Category::Record, Severity::Structural, None)
-            ]
+            [(Category::Record, Severity::Structural, Some(99))]
         );
     }
 

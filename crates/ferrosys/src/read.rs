@@ -9268,27 +9268,41 @@ impl<R: Read + Seek> crate::walk::Walk for Reader<R> {
         Ok((children, vec![ROOT_INO]))
     }
 
-    fn resolve(&mut self, pending: crate::walk::Unjoined<Pending>) -> Result<Placed, ReadError> {
+    /// A name whose inode lies where the filesystem holds no inode leads nowhere: a strict walk
+    /// refuses the tree for it, and a lenient one keeps the fault under its path and goes on.
+    fn resolve(
+        &mut self,
+        pending: crate::walk::Unjoined<Pending>,
+    ) -> Result<Option<Placed>, ReadError> {
         let (path, pending) = pending.into_joined();
         let Pending {
             number,
             parent,
             recorded,
         } = pending;
-        let inode = self.inode(number)?;
+        let inode = match self.inode(number) {
+            Ok(inode) => inode,
+            Err(
+                err @ (ReadError::NoSuchInode { .. } | ReadError::OutOfRange { what: "inode", .. }),
+            ) => {
+                self.pass_named(err, number, Some(&path))?;
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        };
         // A name leading to an inode that is no kind of file is a tree with a hole where
         // the name is. A strict walk refuses it, and a lenient one hands the inode out as
         // it is recorded, for a caller that reads inodes, and keeps the fault under its path.
         self.hold_entry(number, recorded, &inode, Some(&path))?;
         self.hold_file_size(&inode)?;
-        Ok(Placed {
+        Ok(Some(Placed {
             entry: WalkEntry {
                 path,
                 number,
                 inode,
             },
             parent,
-        })
+        }))
     }
 
     fn descend_key(&self, placed: &Placed) -> Option<u32> {
@@ -10775,6 +10789,81 @@ mod tests {
             "an inode past the filesystem's final block was read: {:?}",
             r.inode(outside)
         );
+    }
+
+    #[test]
+    fn a_name_whose_inode_lies_past_the_filesystem_is_refused_strictly_and_passed_leniently() {
+        // Group 0's table moved to the filesystem's final block, holding a copy of the table's
+        // first block: the inodes of that block read, and every name whose inode lies past it
+        // leads nowhere.
+        let time = crate::Timestamp::from_secs(1_700_000_000);
+        let mut tree = TreeBuilder::new();
+        for f in 0..8u8 {
+            tree = tree.file(
+                format!("/f{f}").into_bytes(),
+                vec![f; 100],
+                crate::source::Metadata::new(0o644, time),
+            );
+        }
+        let mut bytes = format(tree, 64 * MIB, opts_no_csum()).unwrap().into_bytes();
+        let (table, blocks_count, per_block, whole) = {
+            let mut r = Reader::open(std::io::Cursor::new(&bytes)).unwrap();
+            let whole: Vec<(Vec<u8>, u32)> = r
+                .walk()
+                .unwrap()
+                .into_iter()
+                .map(|entry| (entry.path, entry.number))
+                .collect();
+            (
+                r.group_descriptor(0).unwrap().inode_table,
+                r.superblock().blocks_count,
+                4096 / u32::from(r.superblock().inode_size),
+                whole,
+            )
+        };
+        let last = blocks_count - 1;
+        let (at, from) = (last as usize * 4096, table as usize * 4096);
+        bytes.copy_within(from..from + 4096, at);
+        crate::ondisk::put_u32(&mut bytes[4096..], 0x08, u32::try_from(last).unwrap());
+        let gone: Vec<&[u8]> = whole
+            .iter()
+            .filter(|(_, number)| *number > per_block)
+            .map(|(path, _)| path.as_slice())
+            .collect();
+        assert!(
+            !gone.is_empty() && gone.len() < whole.len() - 1,
+            "{whole:?}"
+        );
+
+        let mut strict = Reader::open(std::io::Cursor::new(&bytes)).unwrap();
+        assert!(matches!(
+            strict.walk(),
+            Err(ReadError::OutOfRange { what: "inode", .. })
+        ));
+        let lenient = OpenOptions::new().policy(ReadPolicy::Lenient);
+        let mut lenient = Reader::open_with(std::io::Cursor::new(&bytes), &lenient).unwrap();
+        let walked: Vec<Vec<u8>> = lenient
+            .walk()
+            .expect("a lenient walk goes on past them")
+            .into_iter()
+            .map(|entry| entry.path)
+            .collect();
+        let kept: Vec<Vec<u8>> = whole
+            .iter()
+            .filter(|(_, number)| *number <= per_block)
+            .map(|(path, _)| path.clone())
+            .collect();
+        assert_eq!(walked, kept);
+        let named: Vec<String> = FsTree::passed_deviations(&lenient)
+            .findings()
+            .iter()
+            .map(|finding| finding.detail.clone())
+            .collect();
+        assert_eq!(named.len(), gone.len(), "{named:?}");
+        for (detail, path) in named.iter().zip(&gone) {
+            let path = crate::escape::printable(path);
+            assert!(detail.starts_with(&format!("{path}: ")), "{detail}");
+        }
     }
 
     #[test]

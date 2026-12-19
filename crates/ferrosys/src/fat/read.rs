@@ -1483,15 +1483,16 @@ impl<R: Read + Seek> crate::walk::Walk for Reader<R> {
         ))
     }
 
+    /// A name's node is read with its listing, so it always leads somewhere.
     fn resolve(
         &mut self,
         pending: crate::walk::Unjoined<(Node, u32)>,
-    ) -> Result<Placed, ReadError> {
+    ) -> Result<Option<Placed>, ReadError> {
         let (path, (node, parent)) = pending.into_joined();
-        Ok(Placed {
+        Ok(Some(Placed {
             entry: WalkEntry { path, node },
             parent,
-        })
+        }))
     }
 
     fn descend_key(&self, placed: &Placed) -> Option<u32> {

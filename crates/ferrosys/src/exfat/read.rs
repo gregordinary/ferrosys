@@ -4823,9 +4823,13 @@ impl<R: Read + Seek> crate::walk::Walk for Reader<R> {
         Ok((self.walk_children(&root, &Rc::from(&[][..]))?, occupied))
     }
 
-    fn resolve(&mut self, pending: crate::walk::Unjoined<Node>) -> Result<WalkEntry, ReadError> {
+    /// A name's node is read with its listing, so it always leads somewhere.
+    fn resolve(
+        &mut self,
+        pending: crate::walk::Unjoined<Node>,
+    ) -> Result<Option<WalkEntry>, ReadError> {
         let (path, node) = pending.into_joined();
-        Ok(WalkEntry { path, node })
+        Ok(Some(WalkEntry { path, node }))
     }
 
     fn descend_key(&self, entry: &WalkEntry) -> Option<u32> {

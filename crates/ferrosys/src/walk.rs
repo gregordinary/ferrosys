@@ -41,6 +41,14 @@
 //! below it, is a file written wherever the link points. So the walk yields the entry the
 //! directory lists first and passes over the rest, and the family judges each repeat under
 //! its read policy, as it judges a directory reached twice.
+//!
+//! # A name that leads nowhere
+//!
+//! A directory can list a name whose inode the filesystem does not hold, or holds in a record
+//! that does not read. A strict read refuses the tree for it. A lenient one passes the name
+//! over and goes on, so one name that leads nowhere costs that name and not every name the walk
+//! has still to reach. The family resolving the name judges it, as it judges a repeat, and
+//! tells the walk by resolving it to nothing.
 
 use std::collections::HashSet;
 use std::hash::Hash;
@@ -77,8 +85,13 @@ pub(crate) trait Walk {
     /// The root has no name, so a walk seeds from its children rather than from it.
     fn seed(&mut self) -> Result<Seed<Self>, Self::Error>;
 
-    /// Resolve a name off the frontier into the entry a visitor receives.
-    fn resolve(&mut self, pending: Unjoined<Self::Keep>) -> Result<Self::Entry, Self::Error>;
+    /// Resolve a name off the frontier into the entry a visitor receives, or [`None`] for a
+    /// name the reader's policy passes over because it leads nowhere: the walk yields nothing
+    /// for it and goes on.
+    fn resolve(
+        &mut self,
+        pending: Unjoined<Self::Keep>,
+    ) -> Result<Option<Self::Entry>, Self::Error>;
 
     /// The key to descend under, or `None` for an entry that is not a directory with
     /// storage to descend into.
@@ -251,7 +264,9 @@ where
         if let Some(account) = walk.account() {
             account.reach();
         }
-        let entry = walk.resolve(pending).map_err(E::from)?;
+        let Some(entry) = walk.resolve(pending).map_err(E::from)? else {
+            continue;
+        };
         // Descend into a subdirectory only the first time its identity is reached; a repeat
         // is a cycle or a second name for one directory, so re-descending would not
         // terminate, and the family judges it rather than this passing it over unasked.
@@ -401,7 +416,7 @@ mod tests {
     use crate::policy::MAX_PATH;
 
     /// A tree of named directories by number, with the root as 0, and a refusal to give for
-    /// a repeat or not.
+    /// a repeat, or for a name numbering no directory, or not.
     struct Graph {
         children: Vec<Vec<(&'static str, u32)>>,
         refuse: bool,
@@ -423,8 +438,16 @@ mod tests {
             Ok((self.children(&root)?, vec![0]))
         }
 
-        fn resolve(&mut self, pending: Unjoined<u32>) -> Result<(Vec<u8>, u32), Vec<u8>> {
-            Ok(pending.into_joined())
+        fn resolve(&mut self, pending: Unjoined<u32>) -> Result<Option<(Vec<u8>, u32)>, Vec<u8>> {
+            let (path, number) = pending.into_joined();
+            if number as usize >= self.children.len() {
+                if self.refuse {
+                    return Err(path);
+                }
+                self.repeats.push(path);
+                return Ok(None);
+            }
+            Ok(Some((path, number)))
         }
 
         fn descend_key(&self, entry: &(Vec<u8>, u32)) -> Option<u32> {
@@ -475,23 +498,28 @@ mod tests {
         Ok(seen)
     }
 
-    #[test]
-    fn a_directory_reached_again_is_judged_by_the_family_and_never_descended_twice() {
-        // /a/b names the root: a cycle. A walk that passes it over yields every name once and
-        // reports the repeat; one whose family refuses it stops there.
+    /// Walk the tree `children` make twice: a family passing over what it judges yields
+    /// `paths` and judges `judged`, in order, and a family refusing it stops at the first.
+    fn judged_once(children: &[Vec<(&'static str, u32)>], paths: &[&[u8]], judged: &[u8]) {
         let graph = |refuse| Graph {
-            children: vec![vec![("a", 1)], vec![("b", 0)]],
+            children: children.to_vec(),
             refuse,
             repeats: Vec::new(),
         };
         let mut lenient = graph(false);
-        let seen = walked(&mut lenient).expect("a lenient walk passes the repeat over");
-        let paths: Vec<_> = seen.into_iter().map(|(path, _)| path).collect();
-        assert_eq!(paths, vec![b"/a".to_vec(), b"/a/b".to_vec()]);
-        assert_eq!(lenient.repeats, vec![b"/a/b".to_vec()]);
+        let seen = walked(&mut lenient).expect("a lenient walk goes on past it");
+        let seen: Vec<_> = seen.into_iter().map(|(path, _)| path).collect();
+        assert_eq!(seen, paths);
+        assert_eq!(lenient.repeats, [judged]);
+        assert_eq!(walked(&mut graph(true)), Err(judged.to_vec()));
+    }
 
-        let mut strict = graph(true);
-        assert_eq!(walked(&mut strict), Err(b"/a/b".to_vec()));
+    #[test]
+    fn a_directory_reached_again_is_judged_by_the_family_and_never_descended_twice() {
+        // /a/b names the root: a cycle. A walk that passes it over yields every name once and
+        // reports the repeat; one whose family refuses it stops there.
+        let children = [vec![("a", 1)], vec![("b", 0)]];
+        judged_once(&children, &[b"/a", b"/a/b"], b"/a/b");
     }
 
     #[test]
@@ -527,6 +555,20 @@ mod tests {
 
         let mut strict = graph(true);
         assert_eq!(walked(&mut strict), Err(b"link 2".to_vec()));
+    }
+
+    #[test]
+    fn a_name_that_leads_nowhere_is_judged_by_the_family_and_a_lenient_walk_goes_on() {
+        // The root lists `gone`, which numbers no directory, between two that do. A walk whose
+        // family passes it over yields the rest, below it as well as after it; one whose
+        // family refuses it stops there.
+        let children = [
+            vec![("a", 1), ("gone", 9), ("z", 3)],
+            vec![("b", 2)],
+            vec![],
+            vec![],
+        ];
+        judged_once(&children, &[b"/a", b"/a/b", b"/z"], b"/gone");
     }
 
     #[test]

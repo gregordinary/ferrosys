@@ -36,7 +36,7 @@ base-lib|78
 default-lib|1455
 
 # cargo test -p ferrosys --no-default-features --features ext --lib  (668 today)
-ext-only|650
+ext-only|652
 
 # cargo test -p ferrosys --no-default-features --features fat --lib  (383 today)
 fat-only|372

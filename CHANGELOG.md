@@ -260,6 +260,10 @@ These are the changes a caller can see:
   not read, and a node of no file type, as a file of no length.
 - **A lenient btrfs read goes on past an attribute record that does not frame.** It hands back
   every attribute that frames, and keeps the fault.
+- **A lenient walk of an ext or APFS tree goes on past a name whose inode the filesystem does not
+  hold.** The name is kept by its path among the deviations the read passed: an ext inode lying
+  past the filesystem, and an APFS inode with no record or a record that does not parse. A strict
+  walk refuses each, as it did.
 - **A lenient APFS read takes one entry of a name listed twice**, the one a lookup finds. A
   listing handed out the entry listed first, and a lookup the other.
 
