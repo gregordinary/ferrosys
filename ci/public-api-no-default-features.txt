@@ -320,6 +320,7 @@ pub const ferrosys::FindingReport::MAX_FINDINGS: usize
 pub const ferrosys::MANIFEST_SCHEMA_VERSION: u64
 pub const ferrosys::NamedChoice::NAMES: &'static [Self]
 pub const ferrosys::PassedDeviations::MAX: usize
+pub const ferrosys::Property::ALL: &'static [Property]
 pub const ferrosys::Severity::NAMES: &'static [Self]
 pub const ferrosys::Timestamp::NANOS_PER_SEC: u32
 pub const fn ferrosys::AcceptedLoss::and(self, property: Property) -> Self
@@ -354,6 +355,7 @@ pub const fn ferrosys::OpenOptions::new() -> Self
 pub const fn ferrosys::OpenOptions::policy(self, policy: ReadPolicy) -> Self
 pub const fn ferrosys::PassedDeviations::new() -> Self
 pub const fn ferrosys::Property::as_str(self) -> &'static str
+pub const fn ferrosys::Property::key(self) -> &'static str
 pub const fn ferrosys::Severity::as_str(self) -> &'static str
 pub const fn ferrosys::Survey::declared_bytes(&self) -> u64
 pub const fn ferrosys::Synthesis::modes(self, file_mode: u16, dir_mode: u16) -> Self
@@ -593,6 +595,7 @@ pub fn ferrosys::Manifest::record(&mut self, build: impl FnOnce(&mut Object<'_>)
 pub fn ferrosys::Manifest::source(&mut self, entries: &[SourceEntry]) -> Result<(), ManifestError>
 pub fn ferrosys::Manifest::source_named(&mut self, name: &str, entries: &[SourceEntry]) -> Result<(), ManifestError>
 pub fn ferrosys::Manifest::text(&self) -> String
+pub fn ferrosys::Manifest::tree<T: FsTree>(&mut self, tree: &mut T, synthesis: &Synthesis) -> Result<FidelityReport, TreeError>
 pub fn ferrosys::ManifestDifferences::is_empty(&self) -> bool
 pub fn ferrosys::Metadata::new(mode: u16, mtime: Timestamp) -> Self
 pub fn ferrosys::Metadata::owned_by(self, uid: u32, gid: u32) -> Self

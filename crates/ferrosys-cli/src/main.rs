@@ -77,6 +77,7 @@ mod format;
 mod identity;
 mod inspect;
 mod json;
+mod manifest;
 mod parse;
 mod render;
 
@@ -106,8 +107,8 @@ pub mod exit {
     /// The command did what it was asked, from a filesystem read on past what a strict read
     /// refuses.
     pub const DEVIATED: u8 = 1;
-    /// A filesystem was read, and it is bad; or a format wrote an image that is not the one
-    /// `--check-manifest` records.
+    /// A filesystem was read, and it is bad; or a run wrote or read an image that is not the
+    /// one `--check-manifest` records.
     pub const IMAGE_BAD: u8 = 4;
     /// The command could not be carried out at all.
     pub const OPERATIONAL: u8 = 8;
@@ -178,16 +179,21 @@ pub enum Error {
     /// `--manifest` or `--check-manifest` names the destination.
     #[error("{0}: is the destination, and a manifest is a file of its own beside the image")]
     ManifestIsDestination(String),
-    /// The manifest this run would write is not the one `--check-manifest` names: the image,
-    /// what it was made from, the arguments, or the tool's version differs.
+    /// `extract --manifest` names the image the run reads.
+    #[error("{0}: is the image this run reads, and a manifest is a file of its own beside it")]
+    ManifestIsImage(String),
+    /// The manifest this run would write is not the one `--check-manifest` names: what the
+    /// two record, the arguments, or the tool's version differs.
     #[error(
-        "{path}: this run's image and what it was made from are not what it records, in {}{}",
+        "{path}: {what} are not what it records, in {}{}",
         lines(differences.removed.len() + differences.added.len()),
         differing(differences)
     )]
     ManifestDiffers {
         /// The manifest that was named.
         path: String,
+        /// What the two record, as a sentence names it.
+        what: &'static str,
         /// The lines that differ.
         differences: ManifestDifferences,
     },
@@ -686,6 +692,7 @@ impl Error {
             | Error::DestinationIsSource(_)
             | Error::Manifest(_)
             | Error::ManifestIsDestination(_)
+            | Error::ManifestIsImage(_)
             | Error::NotDetected { .. }
             | Error::PastBudget { .. }
             | Error::NotExt { .. }
@@ -1085,8 +1092,8 @@ exit codes (as e2fsck's):
   0   the command did what it was asked, and any filesystem it read is sound
   1   the command did what it was asked, by reading the filesystem on past what --strict
       refuses
-  4   a filesystem was read and it is bad, or a format wrote an image that is not the one
-      --check-manifest records
+  4   a filesystem was read and it is bad, or a run wrote or read an image that is not the
+      one --check-manifest records
   8   the command could not be carried out
   16  the command line could not be understood
 
@@ -1573,6 +1580,8 @@ usage:
   ferrosys extract [--offset N [--length N]] IMAGE --cat PATH
   ferrosys extract [--offset N [--length N]] IMAGE --stat PATH [--json]
   ferrosys extract [--offset N [--length N]] IMAGE --list [--json]
+  ferrosys extract [--offset N [--length N]] IMAGE --manifest FILE
+  ferrosys extract [--offset N [--length N]] IMAGE --check-manifest FILE
 
 exactly one of:
   --to-tar FILE|-      write the whole tree as a tar archive; `-` writes the standard
@@ -1609,6 +1618,19 @@ exactly one of:
                        its target; --json reports it as JSON
   --list               list the tree; --json lists it as JSON, with each entry's extended
                        attributes and decoded ACLs
+  --manifest FILE      record the image in FILE: the arguments that asked for the read, the
+                       length and SHA-256 of the bytes the filesystem is read from, how it
+                       was read, and every entry of the tree an extraction writes, each
+                       file with the SHA-256 of what --to-tar writes of it. An entry names
+                       each property the read filled in rather than read, in the words
+                       --accept-loss takes, and says where the read went on past a deviation
+                       to reach or read it. FILE is a file of its own beside the image, and
+                       naming the image is refused
+  --check-manifest FILE
+                       read the image as --manifest would and hold it to the manifest FILE
+                       holds: each line that differs is named on the standard error, and the
+                       run exits 4. Read at two snapshots of a volume, or before and after a
+                       change, the lines that differ are the entries that did
 
 options:
   --offset N           where the filesystem begins within the file
@@ -1636,7 +1658,8 @@ options:
                        with more than one name counted once. Many files, each within
                        --max-file-bytes and storing none of what it declares, write their
                        sum, and an image may store one attribute value for any number of
-                       nodes. With --list --json, the same of what it writes for the
+                       nodes. A manifest reads what an extraction writes, and is held the
+                       same. With --list --json, the same of what it writes for the
                        attributes, names and values, under every name of a node.
                        Defaults to sixteen times the length of the filesystem being read.
                        The sum is taken before anything is written, so a refused run

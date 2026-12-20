@@ -34,9 +34,11 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use crate::fidelity::{Direction, FidelityReport, Synthesis};
-use crate::source::{CompressedFile, Darwin, EntryKind, FileContent, Source, SourceEntry};
-use crate::tree::{FsTree, NodeKind, TreeError, walk_contents};
+use crate::fidelity::{Direction, FidelityReport, Property, Synthesis};
+use crate::source::{
+    CompressedFile, Darwin, EntryKind, FileContent, Metadata, Source, SourceEntry,
+};
+use crate::tree::{FsTree, NodeKind, Part, TreeError, walk_contents};
 
 /// A regular file's bytes in an image this crate reads, read when the file is placed: its
 /// content, or the resource fork its content is stored compressed in.
@@ -60,15 +62,6 @@ struct Found {
     len: u64,
     /// The length of the resource fork its content is stored in, where it is stored in one.
     fork: Option<u64>,
-}
-
-/// Which of a file's bytes an [`ImageFile`] reads.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Part {
-    /// Its content.
-    Content,
-    /// The resource fork its content is stored compressed in, as stored.
-    Fork,
 }
 
 /// A reader holding the nodes of the files a source names, reading one by its index.
@@ -115,10 +108,7 @@ where
         buf: &mut [u8],
     ) -> Result<usize, TreeError> {
         let before = self.tree.passed_deviations().met();
-        let filled = match part {
-            Part::Content => self.tree.read_bytes(&self.nodes[index], offset, buf),
-            Part::Fork => self.tree.read_fork(&self.nodes[index], offset, buf),
-        }?;
+        let filled = part.read(&mut self.tree, &self.nodes[index], offset, buf)?;
         // What a lenient reader gives by going on past a deviation is not the file's content
         // as the image holds it, and a format writing it would call it that.
         if self.tree.passed_deviations().met() != before {
@@ -261,76 +251,34 @@ impl ImageSource {
         let mut nodes: Vec<T::Node> = Vec::new();
         // Each entry, and where it is a regular file, where its bytes are.
         let mut found: Vec<(SourceEntry, Option<Found>)> = Vec::new();
-        // For a node of more than one name, where its first name is in `found`.
-        let mut first_name: HashMap<u64, usize> = HashMap::new();
-        walk_contents(&mut tree, |tree, entry, reached| -> Result<(), TreeError> {
-            let before = tree.passed_deviations().met();
-            let path = if entry.path.is_empty() {
-                b"/".to_vec()
-            } else {
-                entry.path.clone()
-            };
-            if reached {
-                fidelity.note_read_past(&path);
-            }
-            let first = entry
-                .shared
-                .map(|id| *first_name.entry(id).or_insert(found.len()))
-                .filter(|&first| first != found.len());
-            if let Some(first) = first {
-                // Attributes and metadata belong to the node, which the first name carries, so
-                // the node is read once however many names it has.
-                let (first, _) = &found[first];
-                let link = EntryKind::HardLink {
-                    target: first.path.clone(),
-                };
-                let link = SourceEntry::new(path, link, first.meta);
-                found.push((link, None));
-                return Ok(());
-            }
-            let attributes = tree.stat(&entry.node, synthesis)?;
-            let mut fork = None;
-            let mut darwin = match tree.bsd_flags(&entry.node)? {
-                0 => None,
-                flags => Some(Darwin::new(flags)),
-            };
-            if let Some(darwin) = &mut darwin
-                && let Some(form) = tree.compressed_form(&entry.node)?
-            {
-                fork = form.fork_len;
-                darwin.compressed = Some(CompressedFile::new(form.header, None));
-            }
-            for property in &attributes.synthesized {
-                fidelity.record(Direction::Synthesized, &path, *property);
-            }
-            let mut content = None;
-            let kind = match entry.kind {
-                NodeKind::Directory => EntryKind::Directory,
-                NodeKind::File { size } => {
-                    tree.check_file_size(&path, size)?;
-                    content = Some(Found {
-                        index: nodes.len(),
-                        len: size,
-                        fork,
-                    });
-                    nodes.push(entry.node);
-                    EntryKind::File(FileContent::Owned(Vec::new()))
+        gather(
+            &mut tree,
+            synthesis,
+            |_, gathered| -> Result<(), TreeError> {
+                let Gathered {
+                    entry,
+                    file,
+                    synthesized,
+                    read_past,
+                } = gathered;
+                if read_past {
+                    fidelity.note_read_past(&entry.path);
                 }
-                NodeKind::Symlink => EntryKind::Symlink(tree.link_target(&entry.node)?),
-                NodeKind::CharDevice { major, minor } => EntryKind::CharDevice { major, minor },
-                NodeKind::BlockDevice { major, minor } => EntryKind::BlockDevice { major, minor },
-                NodeKind::Fifo => EntryKind::Fifo,
-                NodeKind::Socket => EntryKind::Socket,
-            };
-            if !reached && tree.passed_deviations().met() != before {
-                fidelity.note_read_past(&path);
-            }
-            let mut source =
-                SourceEntry::new(path, kind, attributes.meta).with_xattrs(attributes.xattrs);
-            source.darwin = darwin;
-            found.push((source, content));
-            Ok(())
-        })?;
+                for property in synthesized {
+                    fidelity.record(Direction::Synthesized, &entry.path, property);
+                }
+                let content = file.map(|file| {
+                    nodes.push(file.node);
+                    Found {
+                        index: nodes.len() - 1,
+                        len: file.len,
+                        fork: file.fork,
+                    }
+                });
+                found.push((entry, content));
+                Ok(())
+            },
+        )?;
         fidelity.note_reader(tree.passed_deviations());
         let reader: Arc<Mutex<dyn ReadNode>> = Arc::new(Mutex::new(Held { tree, nodes }));
         let entries = found
@@ -375,4 +323,116 @@ impl Source for ImageSource {
     fn into_entries(self) -> Vec<SourceEntry> {
         self.entries
     }
+}
+
+/// One entry of a tree, as a source of the tree gives it: what [`gather`] hands its visitor.
+pub(crate) struct Gathered<N> {
+    /// The entry that would write it again. A regular file's is
+    /// [`EntryKind::File`] holding nothing, and its bytes are where [`file`](Self::file) says.
+    pub(crate) entry: SourceEntry,
+    /// For a regular file, where its bytes are.
+    pub(crate) file: Option<FileAt<N>>,
+    /// The properties the reader filled from the caller's [`Synthesis`] rather than read.
+    pub(crate) synthesized: Vec<Property>,
+    /// Whether the reads that reached the entry, or that read what it records, went on past a
+    /// deviation from the format.
+    pub(crate) read_past: bool,
+}
+
+/// Where a regular file's bytes are in the tree a [`Gathered`] entry came from.
+pub(crate) struct FileAt<N> {
+    /// Its node.
+    pub(crate) node: N,
+    /// The length of its content, held to the reader's cap on one.
+    pub(crate) len: u64,
+    /// The length of the resource fork its content is stored compressed in, where it is.
+    pub(crate) fork: Option<u64>,
+}
+
+/// Walk `tree` as a sink writes it out, handing `visit` each entry as the [`SourceEntry`] that
+/// would write it again: the root first, as `/`, then each entry as the walk meets it.
+///
+/// A second name for a node is a hard link to the first name the walk met, and the node's
+/// metadata is read once, at the first. A property the family's format does not record is
+/// filled from `synthesis` and named in [`Gathered::synthesized`]. What a regular file holds is
+/// left to the visitor, which reads it through [`Gathered::file`].
+///
+/// # Errors
+///
+/// What `visit` returns, and the [`TreeError`] the walk, a stat, a link's target, or the
+/// reader's cap on a file's length reports.
+pub(crate) fn gather<T, E, F>(tree: &mut T, synthesis: &Synthesis, mut visit: F) -> Result<(), E>
+where
+    T: FsTree,
+    E: From<TreeError>,
+    F: FnMut(&mut T, Gathered<T::Node>) -> Result<(), E>,
+{
+    // For a node of more than one name, the path and metadata of the first.
+    let mut first_names: HashMap<u64, (Vec<u8>, Metadata)> = HashMap::new();
+    walk_contents(tree, |tree, entry, reached| -> Result<(), E> {
+        let before = tree.passed_deviations().met();
+        let path = if entry.path.is_empty() {
+            b"/".to_vec()
+        } else {
+            entry.path.clone()
+        };
+        if let Some((first, meta)) = entry.shared.and_then(|id| first_names.get(&id)) {
+            // Attributes and metadata belong to the node, which the first name carries, so the
+            // node is read once however many names it has.
+            let link = EntryKind::HardLink {
+                target: first.clone(),
+            };
+            let gathered = Gathered {
+                entry: SourceEntry::new(path, link, *meta),
+                file: None,
+                synthesized: Vec::new(),
+                read_past: reached,
+            };
+            return visit(tree, gathered);
+        }
+        let attributes = tree.stat(&entry.node, synthesis)?;
+        let mut fork = None;
+        let mut darwin = match tree.bsd_flags(&entry.node)? {
+            0 => None,
+            flags => Some(Darwin::new(flags)),
+        };
+        if let Some(darwin) = &mut darwin
+            && let Some(form) = tree.compressed_form(&entry.node)?
+        {
+            fork = form.fork_len;
+            darwin.compressed = Some(CompressedFile::new(form.header, None));
+        }
+        let mut file = None;
+        let kind = match entry.kind {
+            NodeKind::Directory => EntryKind::Directory,
+            NodeKind::File { size } => {
+                tree.check_file_size(&path, size)?;
+                file = Some(FileAt {
+                    node: entry.node,
+                    len: size,
+                    fork,
+                });
+                EntryKind::File(FileContent::Owned(Vec::new()))
+            }
+            NodeKind::Symlink => EntryKind::Symlink(tree.link_target(&entry.node)?),
+            NodeKind::CharDevice { major, minor } => EntryKind::CharDevice { major, minor },
+            NodeKind::BlockDevice { major, minor } => EntryKind::BlockDevice { major, minor },
+            NodeKind::Fifo => EntryKind::Fifo,
+            NodeKind::Socket => EntryKind::Socket,
+        };
+        if let Some(id) = entry.shared {
+            first_names.insert(id, (path.clone(), attributes.meta));
+        }
+        let read_past = reached || tree.passed_deviations().met() != before;
+        let mut source =
+            SourceEntry::new(path, kind, attributes.meta).with_xattrs(attributes.xattrs);
+        source.darwin = darwin;
+        let gathered = Gathered {
+            entry: source,
+            file,
+            synthesized: attributes.synthesized,
+            read_past,
+        };
+        visit(tree, gathered)
+    })
 }

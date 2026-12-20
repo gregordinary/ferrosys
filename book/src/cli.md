@@ -60,7 +60,7 @@ filesystem could be formed at all:
 | ---- | -------------------------------------------------------------------- |
 | `0`  | The command did what it was asked, and any filesystem it read is sound. |
 | `1`  | The command did what it was asked, by reading the filesystem on past what `--strict` refuses. |
-| `4`  | A filesystem was read, and it is bad. Or a format wrote an image that is not the one `--check-manifest` records. |
+| `4`  | A filesystem was read, and it is bad. Or a run wrote or read an image that is not the one `--check-manifest` records. |
 | `8`  | The command could not be carried out. The host got in the way, the bytes are no filesystem, a cap stopped a read, or the request is beyond the build or family. |
 | `16` | The command line could not be understood.                              |
 
@@ -518,7 +518,7 @@ ferrosys format ... --check-manifest esp.manifest esp.img
 Run over a tree whose `/etc/hostname` changed, it says on the standard error:
 
 ```text
-ferrosys: esp.manifest: this run's image and what it was made from are not what it records, in 4 lines
+ferrosys: esp.manifest: the image and what it was made from are not what it records, in 4 lines
 - {"image":{"bytes":67108864,"sha256":"05037a71..."}}
 - {"entry":{"path":"/etc/hostname",...,"sha256":"9d8f48db...",...}}
 + {"image":{"bytes":67108864,"sha256":"76ef8af7..."}}
@@ -1300,7 +1300,7 @@ $ ferrosys inspect --offset 1M --length 16M disk.img
 
 ## `extract`
 
-Exactly one of five things comes out.
+Exactly one of six things comes out.
 
 Whatever the family, what comes out is the filesystem rather than one of its parts. On a
 btrfs that is worth saying plainly, because the format has parts a path could stop at and
@@ -1749,6 +1749,54 @@ omits them.
 So a field's absence from a listing entry means "a listing does not carry this". A field's
 absence from `--stat` means "this filesystem does not record it". When the question is what
 one path holds, `--stat` is the answer that leaves nothing out.
+
+### A manifest of what an image holds
+
+`--manifest FILE` records an image and the tree it holds, so a later read can be held to it.
+The manifest is one JSON object a line, as `format --manifest` writes one:
+
+```console
+ferrosys extract disk.img --offset 1M --length 512M --manifest disk.manifest
+```
+
+```text
+{"schema":1,"ferrosys":"0.10.0"}
+{"arguments":["--offset","1M","--length","512M"]}
+{"image":{"bytes":536870912,"sha256":"5d41402a..."}}
+{"read":{"lenient":false,"deviations":0,"more_deviations":false}}
+{"entry":{"path":"/","type":"directory","mode":493,"uid":0,"gid":0,...}}
+{"entry":{"path":"/etc/hostname","type":"file",...,"size":4,"sha256":"9d8f48db...",...}}
+```
+
+`arguments` holds the arguments as given, without the image's path and the two manifest
+options. `image` is the length and SHA-256 of the bytes the filesystem is read from: the region
+`--offset` and `--length` name, or the whole file. `read` says how the filesystem was read, as a
+JSON listing ends by saying. Each entry of the tree an extraction writes follows in path order,
+with the fields `format --manifest` gives an entry of its source.
+
+A file's SHA-256 is of what `--to-tar` writes of it. Without `--strict` the read is lenient. Bytes
+that fail a checksum are taken as the image holds them, and zeros stand for what it cannot give. An entry the read went past a deviation to reach or to read carries
+`"read_past":true`, and the run exits 1. An entry of a family that records less names what the
+read filled in, under `synthesized`. Each of the two is absent where it says nothing.
+
+`--check-manifest FILE` reads the image the same way and holds it to FILE, as
+`format --check-manifest` does. Each line that differs is named on the standard error, and the
+run exits 4:
+
+```console
+ferrosys extract disk.img --offset 1M --length 512M --check-manifest disk.manifest
+```
+
+Read at a snapshot and then as the volume stands, the entries that differ are the ones that
+changed since. The `arguments` line differs too, since only the first names the snapshot:
+
+```console
+ferrosys extract mac.img --volume Data --snapshot before-upgrade --manifest before.manifest
+ferrosys extract mac.img --volume Data --check-manifest before.manifest
+```
+
+The manifest is a file of its own beside the image. A FILE that is the image, by any name, is
+refused before anything is read.
 
 ### Reading an image you do not trust
 

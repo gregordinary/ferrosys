@@ -1029,23 +1029,58 @@ pub(crate) fn read_on_past(
     }
 }
 
+/// Which bytes of a regular file a read takes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Part {
+    /// Its content.
+    Content,
+    /// The resource fork a Darwin filesystem stores its content compressed in, as stored.
+    Fork,
+}
+
+impl Part {
+    /// Fill `buf` from `offset` in this part of `node`, as [`FsTree::read_bytes`] does for the
+    /// content and [`FsTree::read_fork`] for the fork.
+    pub(crate) fn read<T: FsTree>(
+        self,
+        tree: &mut T,
+        node: &T::Node,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, TreeError> {
+        match self {
+            Part::Content => tree.read_bytes(node, offset, buf),
+            Part::Fork => tree.read_fork(node, offset, buf),
+        }
+    }
+
+    /// What this part is called in a message.
+    const fn noun(self) -> &'static str {
+        match self {
+            Part::Content => "file",
+            Part::Fork => "resource fork",
+        }
+    }
+}
+
 /// The bytes a read that failed is taken again in, so that what does read of them is kept.
 const SALVAGE: usize = 4096;
 
-/// [`FsTree::read_bytes`], for a caller writing a file's content out at its whole length: where
-/// a lenient reader cannot give some of `buf`, zeros stand for what it cannot and the rest is
+/// [`Part::read`], for a caller writing a part of a file out at its whole length: where a
+/// lenient reader cannot give some of `buf`, zeros stand for what it cannot and the rest is
 /// read.
 ///
 /// What it cannot give is found a piece at a time, and a piece that does not read is taken
 /// again a [unit](FsTree::content_unit) at a time, so zeros stand for the units the image does
 /// not give and for no unit it does.
-pub(crate) fn read_content<T: FsTree>(
+pub(crate) fn read_part<T: FsTree>(
     tree: &mut T,
     node: &T::Node,
+    part: Part,
     offset: u64,
     buf: &mut [u8],
 ) -> Result<usize, TreeError> {
-    match tree.read_bytes(node, offset, buf) {
+    match part.read(tree, node, offset, buf) {
         Ok(filled) => return Ok(filled),
         Err(error) => tree.read_on_past(error)?,
     }
@@ -1055,11 +1090,11 @@ pub(crate) fn read_content<T: FsTree>(
         .clamp(1, SALVAGE);
     let mut at = offset;
     for piece in buf.chunks_mut(SALVAGE) {
-        if !salvage(tree, node, at, piece)? {
+        if !salvage(tree, node, part, at, piece)? {
             if unit < piece.len() {
                 let mut from = at;
                 for unit in piece.chunks_mut(unit) {
-                    if !salvage(tree, node, from, unit)? {
+                    if !salvage(tree, node, part, from, unit)? {
                         unit.fill(0);
                     }
                     from += unit.len() as u64;
@@ -1073,15 +1108,17 @@ pub(crate) fn read_content<T: FsTree>(
     Ok(buf.len())
 }
 
-/// Fill `buf` from `offset` in `node`, zeros past where the file ends, and say whether it read:
-/// `false` where the filesystem's own damage stopped it, and nothing in `buf` is to be kept.
+/// Fill `buf` from `offset` in `part` of `node`, zeros past where it ends, and say whether it
+/// read: `false` where the filesystem's own damage stopped it, and nothing in `buf` is to be
+/// kept.
 fn salvage<T: FsTree>(
     tree: &mut T,
     node: &T::Node,
+    part: Part,
     offset: u64,
     buf: &mut [u8],
 ) -> Result<bool, TreeError> {
-    match tree.read_bytes(node, offset, buf) {
+    match part.read(tree, node, offset, buf) {
         Ok(filled) => {
             buf[filled..].fill(0);
             Ok(true)
@@ -1105,6 +1142,17 @@ fn salvage<T: FsTree>(
 /// A [`TreeError`] where the content does not read and this reader does not go on past it, and
 /// [`TreeError::Io`] where `out` refuses a write. [`TreeError::Malformed`] also where the file
 /// yields fewer bytes than its length.
+pub fn write_content<T: FsTree>(
+    tree: &mut T,
+    node: &T::Node,
+    size: u64,
+    out: &mut (impl std::io::Write + ?Sized),
+) -> Result<bool, TreeError> {
+    write_part(tree, node, Part::Content, size, out)
+}
+
+/// [`write_content`], for either part of a file: its content, or the resource fork it is
+/// stored compressed in, which `size` is then the length of.
 // With no family compiled in, `family()` cannot return, for the reason
 // [`FsTree::check_file_size`] gives.
 #[cfg_attr(
@@ -1117,9 +1165,10 @@ fn salvage<T: FsTree>(
     )),
     allow(unreachable_code, unused_variables)
 )]
-pub fn write_content<T: FsTree>(
+pub(crate) fn write_part<T: FsTree>(
     tree: &mut T,
     node: &T::Node,
+    part: Part,
     size: u64,
     out: &mut (impl std::io::Write + ?Sized),
 ) -> Result<bool, TreeError> {
@@ -1129,11 +1178,14 @@ pub fn write_content<T: FsTree>(
     let mut at = 0u64;
     while at < size {
         let want = usize::try_from(size - at).unwrap_or(usize::MAX).min(window);
-        let filled = read_content(tree, node, at, &mut buf[..want])?;
+        let filled = read_part(tree, node, part, at, &mut buf[..want])?;
         if filled == 0 {
             return Err(TreeError::Malformed {
                 family: tree.family(),
-                detail: format!("the file holds {at} of the {size} bytes it records"),
+                detail: format!(
+                    "the {} holds {at} of the {size} bytes it records",
+                    part.noun()
+                ),
             });
         }
         out.write_all(&buf[..filled]).map_err(|e| {

@@ -244,11 +244,23 @@ These are the changes a caller can see:
   manifest records an image and what it was made from, one JSON object a line. It holds every
   entry of a source with its content's SHA-256, the image's length and SHA-256, and lines of the
   caller's own. `Manifest::compare` names each line a recorded manifest differs in.
+- **`Manifest::tree`** records the tree an image holds, as an extraction writes it. Each file's
+  SHA-256 is of what `write_content` gives. An entry names each property the read filled in, and
+  says where the read went on past a deviation to reach or to read it.
 - **`ferrosys format --manifest FILE`** writes a manifest once the image is written. It records
   the arguments as given, every entry of every source, the image, and the receipt `--json`
   prints.
 - **`ferrosys format --check-manifest FILE`** writes the image and holds the manifest this run
   would write to FILE. It exits 4 and names each line that differs.
+- **`ferrosys extract --manifest FILE`** records an image and how it was read. It holds the
+  arguments, the length and SHA-256 of the bytes the filesystem is read from, and every entry of
+  its tree. Each file's SHA-256 is of what `--to-tar` writes of it. A FILE that is the image is
+  refused.
+- **`ferrosys extract --check-manifest FILE`** reads the image as `--manifest` would and holds it
+  to FILE. It exits 4 and names each line that differs, so two snapshots of a volume read this
+  way name the entries that changed between them.
+- **`Property::key` and `Property::ALL`**: a property's name in a document, which
+  `--accept-loss` reads, and every property there is.
 
 ### Changed
 

@@ -1,5 +1,6 @@
 //! `ferrosys extract`: read a filesystem's contents back out — as a tar archive, as a
-//! directory tree, as one file's bytes, as a listing, or as one path's full metadata.
+//! directory tree, as one file's bytes, as a listing, or as one path's full metadata — or
+//! record what an image holds in a manifest, and hold a later read to one.
 //!
 //! The archive is written by the library's `ArchiveSink` and the tree by its `DirectorySink`,
 //! and both are generic over the four operations any family's reader supplies — so what each
@@ -86,7 +87,7 @@ mod ext;
 mod fat;
 
 use std::fs::File;
-use std::io::{self, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use ferrosys::ArchiveSink;
@@ -99,7 +100,7 @@ use ferrosys::{
 
 use ferrosys::Acl;
 
-use crate::args::{ExtractArgs, ExtractMode, Stream};
+use crate::args::{ExtractArgs, ExtractMode, ManifestRequest, Stream};
 use crate::dest::{Destination, Reads, Watched};
 use crate::json::Object;
 use crate::{Error, Outcome, emit, render};
@@ -225,19 +226,38 @@ impl Caps {
     }
 }
 
-/// Read the filesystem the arguments name.
-pub fn run(args: ExtractArgs) -> Result<Outcome, Error> {
-    let image = crate::render::path(&args.image);
+/// The filesystem's share of the image the arguments name: where the image ends rather than
+/// the length its metadata gives, which for a block device is zero, less the offset, and within
+/// the region `--length` names where it names one.
+fn filesystem_len(args: &ExtractArgs) -> Result<u64, Error> {
     let mut file = File::open(&args.image).map_err(|e| Error::io(&args.image, e))?;
-    // The filesystem's share of the source, which the defaults below are scaled by: where the
-    // source ends rather than the length its metadata gives, which for a block device is zero,
-    // less the offset, and within the region where one is named.
     let len = file
         .seek(SeekFrom::End(0))
         .map_err(|e| Error::io(&args.image, e))?
         .saturating_sub(args.offset);
-    let len = args.length.map_or(len, |length| length.min(len));
-    drop(file);
+    Ok(args.length.map_or(len, |length| length.min(len)))
+}
+
+/// Read the filesystem the arguments name.
+pub fn run(args: ExtractArgs) -> Result<Outcome, Error> {
+    let image = crate::render::path(&args.image);
+    // The manifest `--check-manifest` names is read before anything else, so one that does not
+    // read is a run that never starts, and the one `--manifest` names is refused here where it
+    // is the image, which writing it would destroy.
+    let recorded = match &args.mode {
+        ExtractMode::Manifest(ManifestRequest::Check(path)) => {
+            Some(crate::manifest::recorded(path)?)
+        }
+        ExtractMode::Manifest(ManifestRequest::Write(path)) => {
+            Reads::file(&args.image)?
+                .refuse(path)
+                .map_err(manifest_is_image)?;
+            None
+        }
+        _ => None,
+    };
+    // What the defaults below are scaled by.
+    let len = filesystem_len(&args)?;
     // The defaults are derived rather than absent. The library's own default is no cap, which
     // is right for a caller that knows what it opened; this tool is most often pointed at an
     // image someone else produced, so it starts from what the image could plausibly hold.
@@ -330,13 +350,17 @@ pub fn run(args: ExtractArgs) -> Result<Outcome, Error> {
         },
     };
 
-    let budget = caps.total;
+    let run = Run {
+        budget: caps.total,
+        lenient,
+        recorded,
+    };
     let ended = match reader {
-        FsReader::Ext(reader) => dispatch(reader, ext::Family, args, budget, lenient),
-        FsReader::Fat(reader) => dispatch(reader, fat::Family, args, budget, lenient),
-        FsReader::ExFat(reader) => dispatch(reader, exfat::Family, args, budget, lenient),
-        FsReader::Btrfs(reader) => dispatch(reader, btrfs::Family, args, budget, lenient),
-        FsReader::Apfs(reader) => dispatch(reader, apfs::Family, args, budget, lenient),
+        FsReader::Ext(reader) => dispatch(reader, ext::Family, args, run),
+        FsReader::Fat(reader) => dispatch(reader, fat::Family, args, run),
+        FsReader::ExFat(reader) => dispatch(reader, exfat::Family, args, run),
+        FsReader::Btrfs(reader) => dispatch(reader, btrfs::Family, args, run),
+        FsReader::Apfs(reader) => dispatch(reader, apfs::Family, args, run),
         // A family the library compiled in and this command cannot read back. The binary
         // compiles in every family the library has, so nothing in this workspace reaches it.
         _ => Err(Error::UnsupportedFamily),
@@ -348,8 +372,21 @@ pub fn run(args: ExtractArgs) -> Result<Outcome, Error> {
 fn reads_content(mode: &ExtractMode) -> bool {
     matches!(
         mode,
-        ExtractMode::ToTar(_) | ExtractMode::ToDir { .. } | ExtractMode::Cat(_)
+        ExtractMode::ToTar(_)
+            | ExtractMode::ToDir { .. }
+            | ExtractMode::Cat(_)
+            | ExtractMode::Manifest(_)
     )
+}
+
+/// What a run carries out its mode under, beside the arguments.
+struct Run {
+    /// The most the run writes as file content and attribute values, or reads as content.
+    budget: u64,
+    /// Whether a strict read of the image was refused before this one began.
+    lenient: bool,
+    /// The manifest `--check-manifest` names, read before the image was opened.
+    recorded: Option<String>,
 }
 
 /// Ask of `reader` what `mode` will ask of it, but for a file's content, and write nothing:
@@ -384,7 +421,8 @@ fn probe_with<R: FsTree, D: Describe<R>>(
             let sink = ArchiveSink::new(io::sink()).synthesis(*synthesis);
             caps.hold(sink.survey(reader)?.declared_bytes())
         }
-        ExtractMode::ToDir { .. } => {
+        // A manifest reads every file it records, which is what a tree written out reads.
+        ExtractMode::ToDir { .. } | ExtractMode::Manifest(_) => {
             caps.hold(ferrosys::survey(reader, synthesis)?.declared_bytes())
         }
         // The listing itself, with nothing made of it. It reads no file, so no file's length
@@ -501,23 +539,16 @@ pub trait Describe<R: FsTree> {
 /// member's header and per few kilobytes of each body.
 const OUTPUT_BUFFER: usize = 1 << 20;
 
-/// Carry out the mode the arguments asked for against one family's open reader, writing at
-/// most `budget` bytes of content and attributes, and say what the read went on past.
-///
-/// `lenient` says a strict read of the image was refused before this one began.
-fn dispatch<R, D>(
-    mut reader: R,
-    family: D,
-    args: ExtractArgs,
-    budget: u64,
-    lenient: bool,
-) -> Result<Outcome, Error>
+/// Carry out the mode the arguments asked for against one family's open reader, as `run`
+/// says, and say what the read went on past.
+fn dispatch<R, D>(mut reader: R, family: D, args: ExtractArgs, run: Run) -> Result<Outcome, Error>
 where
     R: FsTree,
     D: Describe<R>,
 {
     let image = args.image.clone();
-    let ended = carry_out(&mut reader, family, args, budget, lenient);
+    let lenient = run.lenient;
+    let ended = carry_out(&mut reader, family, args, run);
     // Said whether or not the run finished: what stopped it and what it had read past are
     // both about the image.
     let passed = reader.passed_deviations();
@@ -591,17 +622,16 @@ fn note_passed(passed: &PassedDeviations) {
 }
 
 /// Carry out the mode, and write what it produces.
-fn carry_out<R, D>(
-    reader: &mut R,
-    family: D,
-    args: ExtractArgs,
-    budget: u64,
-    lenient: bool,
-) -> Result<(), Error>
+fn carry_out<R, D>(reader: &mut R, family: D, args: ExtractArgs, run: Run) -> Result<(), Error>
 where
     R: FsTree,
     D: Describe<R>,
 {
+    let Run {
+        budget,
+        lenient,
+        recorded,
+    } = run;
     match args.mode {
         ExtractMode::Cat(path) => {
             let (node, size) = file_at(reader, &path)?;
@@ -628,6 +658,9 @@ where
         }
         ExtractMode::List { json } => {
             to_stdout(|out| list(&family, reader, &args.synthesis, json, lenient, out))
+        }
+        ExtractMode::Manifest(ref request) => {
+            record(reader, &args, request, recorded.as_deref(), lenient)
         }
         ExtractMode::ToTar(Stream::Std) => {
             // The archive is the artifact, and it is the only thing on the standard
@@ -674,6 +707,66 @@ where
 
 /// What a failure writing the standard output calls it.
 const STANDARD_OUTPUT: &str = "standard output";
+
+/// A manifest's destination refused as a file the run reads, which for `extract` is the image.
+fn manifest_is_image(error: Error) -> Error {
+    match error {
+        Error::DestinationIsSource(path) => Error::ManifestIsImage(path),
+        other => other,
+    }
+}
+
+/// Record the tree `reader` holds in a manifest, and write it or hold the run to `recorded`, the
+/// one `--check-manifest` named.
+///
+/// The lines: the arguments that asked for the read, the bytes the filesystem is read from, how
+/// it was read, and the tree, each file by the SHA-256 of what `--to-tar` writes of it. So a
+/// manifest names a run's result whole, and what the image held is held to it without the
+/// image or its contents being kept.
+fn record<R: FsTree>(
+    reader: &mut R,
+    args: &ExtractArgs,
+    request: &ManifestRequest,
+    recorded: Option<&str>,
+    lenient: bool,
+) -> Result<(), Error> {
+    let mut manifest = crate::manifest::requested(&args.arguments);
+    // The region `--offset` and `--length` name, and the whole image where they name none.
+    let len = filesystem_len(args)?;
+    let mut image = File::open(&args.image).map_err(|e| Error::io(&args.image, e))?;
+    image
+        .seek(SeekFrom::Start(args.offset))
+        .map_err(|e| Error::io(&args.image, e))?;
+    manifest
+        .digest("image", image.take(len))
+        .map_err(|e| Error::io(&args.image, e))?;
+    let fidelity = manifest.tree(reader, &args.synthesis)?;
+    manifest.record(|o| {
+        let mut read = o.obj("read");
+        how_read(&mut read, lenient, reader.passed_deviations());
+        read.end();
+    });
+    note!("{}", not_kept(&fidelity));
+    note_read_past(&fidelity);
+    match request {
+        ManifestRequest::Write(path) => {
+            // Asked again from the handle the manifest is written through, which is the answer
+            // that holds: a manifest written over the image would destroy what it records.
+            let reads = Reads::file(&args.image)?;
+            let mut dest = Destination::open(path, false, &reads).map_err(manifest_is_image)?;
+            dest.file()
+                .write_all(manifest.text().as_bytes())
+                .map_err(|e| Error::io(path, e))?;
+            dest.commit()
+        }
+        ManifestRequest::Check(path) => crate::manifest::hold(
+            &manifest,
+            path,
+            recorded.unwrap_or_default(),
+            "the image and what it holds",
+        ),
+    }
+}
 
 /// Write `reader`'s tree to `out` as an archive, buffered, and flush it. A write `out` refuses
 /// is reported under `name`, as a failure of the destination and none of the image or of the

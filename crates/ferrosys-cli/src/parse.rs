@@ -874,11 +874,7 @@ pub fn accepted_loss(v: &OsStr) -> Result<AcceptedLoss, ValueError> {
             all = true;
             continue;
         }
-        let Some(property) = PROPERTY_NAMES
-            .iter()
-            .find(|(name, _)| *name == element)
-            .map(|(_, property)| *property)
-        else {
+        let Some(property) = Property::ALL.iter().copied().find(|p| p.key() == element) else {
             return Err(ValueError::NotOneOf {
                 value: crate::render::printable(element.as_bytes()),
                 expected: accepted_loss_names(),
@@ -889,40 +885,15 @@ pub fn accepted_loss(v: &OsStr) -> Result<AcceptedLoss, ValueError> {
     Ok(if all { AcceptedLoss::ALL } else { set })
 }
 
-/// The name of a property, as this tool writes it.
+/// The name of a property, as this tool writes it: the library's [`Property::key`].
 ///
-/// The same table [`accepted_loss`] reads, in the other direction — so a property a report
-/// names is a property that can be typed straight back into `--accept-loss`. A tool that
-/// printed one spelling and accepted another would be telling a caller a word it then
-/// refuses.
+/// The names [`accepted_loss`] reads are the same keys, so a property a report names is a
+/// property that can be typed straight back into `--accept-loss`. A tool that printed one
+/// spelling and accepted another would be telling a caller a word it then refuses.
 #[must_use]
-pub fn property_name(property: Property) -> &'static str {
-    PROPERTY_NAMES
-        .iter()
-        .find(|(_, p)| *p == property)
-        .map_or("unknown", |(name, _)| name)
+pub const fn property_name(property: Property) -> &'static str {
+    property.key()
 }
-
-/// This tool's one spelling for each property. Read by `--accept-loss` and written by every
-/// report that names one.
-///
-/// The `unknown` fallback in [`property_name`] covers a property a newer library names and
-/// this build does not; `--accept-loss all` is how such a property is accepted, since it
-/// cannot be spelled.
-const PROPERTY_NAMES: &[(&str, Property)] = &[
-    ("ownership", Property::Ownership),
-    ("permissions", Property::Permissions),
-    ("special-bits", Property::SpecialBits),
-    ("kind", Property::Kind),
-    ("extended-attributes", Property::ExtendedAttributes),
-    ("access-time", Property::AccessTime),
-    ("change-time", Property::ChangeTime),
-    ("modification-time", Property::ModificationTime),
-    ("birth-time", Property::BirthTime),
-    ("time-precision", Property::TimePrecision),
-    ("name", Property::Name),
-    ("bsd-flags", Property::BsdFlags),
-];
 
 /// The value that accepts every property, including one a later version of the library
 /// names — which is why it cannot be spelled as a property.
@@ -930,10 +901,10 @@ const ACCEPT_ALL: &str = "all";
 
 /// The names [`accepted_loss`] takes, for the message a refused one produces.
 ///
-/// Read off [`PROPERTY_NAMES`] rather than transcribed, so an option that grows a property
-/// offers it in the same edit that makes it acceptable.
+/// Read off [`Property::ALL`] rather than transcribed, so a property the library grows is
+/// offered in the same build that makes it acceptable.
 fn accepted_loss_names() -> String {
-    let properties: Vec<&str> = PROPERTY_NAMES.iter().map(|(name, _)| *name).collect();
+    let properties: Vec<&str> = Property::ALL.iter().map(|p| p.key()).collect();
     format!(
         "{ACCEPT_ALL}, or a comma-separated list of {}",
         properties.join(", ")
@@ -1768,9 +1739,9 @@ mod tests {
         assert!(!several.contains(Property::Kind));
 
         // Every name round-trips: what a report prints is what this reads back.
-        for (name, property) in PROPERTY_NAMES {
-            assert_eq!(property_name(*property), *name);
-            assert!(accepted_loss(os(name)).unwrap().contains(*property));
+        for &property in Property::ALL {
+            let name = property_name(property);
+            assert!(accepted_loss(os(name)).unwrap().contains(property));
         }
 
         // `all` is the deliberate exception, and it covers a property a later version of

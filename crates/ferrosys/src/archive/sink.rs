@@ -65,8 +65,8 @@ use crate::fidelity::{Direction, FidelityReport, Property, Synthesis};
 use crate::source::Metadata;
 use crate::time::Timestamp;
 use crate::tree::{
-    Attributes, BODY_WINDOW, Budget, FirstNames, FsTree, NodeKind, Survey, TreeEntry, TreeError,
-    attribute_bytes, flags_not_carried, read_content, walk_contents,
+    Attributes, BODY_WINDOW, Budget, FirstNames, FsTree, NodeKind, Part, Survey, TreeEntry,
+    TreeError, attribute_bytes, flags_not_carried, read_part, walk_contents,
 };
 
 /// Writes a filesystem's contents out as a tar archive with PAX extensions.
@@ -436,7 +436,13 @@ impl<T: FsTree> Read for NodeData<'_, T> {
         // A read failure of the *filesystem* has to leave through `io::Error`, because that
         // is the only failure a `Read` has. The typed error is kept here as well, and the
         // sink hands that back rather than the I/O error it travelled as.
-        let filled = match read_content(self.tree, self.node, self.offset, &mut buf[..want]) {
+        let filled = match read_part(
+            self.tree,
+            self.node,
+            Part::Content,
+            self.offset,
+            &mut buf[..want],
+        ) {
             Ok(filled) => filled,
             Err(e) => {
                 let carried = match &e {

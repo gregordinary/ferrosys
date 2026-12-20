@@ -70,6 +70,52 @@ pub enum Property {
 }
 
 impl Property {
+    /// Every property, in the order a report lists them.
+    pub const ALL: &'static [Property] = &[
+        Property::Ownership,
+        Property::Permissions,
+        Property::SpecialBits,
+        Property::Kind,
+        Property::ExtendedAttributes,
+        Property::AccessTime,
+        Property::ChangeTime,
+        Property::ModificationTime,
+        Property::BirthTime,
+        Property::TimePrecision,
+        Property::Name,
+        Property::BsdFlags,
+    ];
+
+    /// The name of this property in a document: lowercase, with a hyphen between its words.
+    ///
+    /// A [`Manifest`](crate::Manifest) names a property in these words, and so does the
+    /// `ferrosys` tool, in every report it writes and in what its `--accept-loss` reads, so a
+    /// property a document names can be typed back in. [`as_str`](Self::as_str) is the same
+    /// name for a sentence.
+    ///
+    /// ```
+    /// use ferrosys::Property;
+    /// assert_eq!(Property::ChangeTime.key(), "change-time");
+    /// assert_eq!(Property::ChangeTime.as_str(), "change time");
+    /// ```
+    #[must_use]
+    pub const fn key(self) -> &'static str {
+        match self {
+            Property::Ownership => "ownership",
+            Property::Permissions => "permissions",
+            Property::SpecialBits => "special-bits",
+            Property::Kind => "kind",
+            Property::ExtendedAttributes => "extended-attributes",
+            Property::AccessTime => "access-time",
+            Property::ChangeTime => "change-time",
+            Property::ModificationTime => "modification-time",
+            Property::BirthTime => "birth-time",
+            Property::TimePrecision => "time-precision",
+            Property::Name => "name",
+            Property::BsdFlags => "bsd-flags",
+        }
+    }
+
     /// The lowercase name of this property, for a rendered report.
     #[must_use]
     pub const fn as_str(self) -> &'static str {

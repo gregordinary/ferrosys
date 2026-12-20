@@ -1,10 +1,14 @@
-//! A manifest: what an image is and what it was made from.
+//! A manifest: what an image is, and what it was made from or what it holds.
 //!
 //! A format is reproducible: the same source and the same inputs make the same image, byte
 //! for byte. A manifest records both ends of that, so another run can be held to it without
 //! the image being kept: the image's length and SHA-256, and every entry of the source with
 //! its metadata and its content's SHA-256. A caller adds what it asked for beside them, such
 //! as a command line.
+//!
+//! A read is reproducible too: the same image read the same way gives the same tree. So a
+//! manifest records a tree an image holds in the same lines, as an extraction writes the tree
+//! out, and an image can be held to what it held when it was first recorded.
 //!
 //! The text is one JSON object a line. Two runs that made the same image from the same source
 //! and recorded the same requests write the same text, so [`Manifest::compare`] holds a
@@ -16,9 +20,12 @@ use std::io::Read;
 
 use crate::digest::Sha256;
 use crate::escape::{hex, printable};
+use crate::fidelity::{Direction, FidelityReport, Property, Synthesis};
+use crate::image_source::{Gathered, gather};
 use crate::json::Object;
 use crate::source::{EntryKind, FileContent, SourceEntry};
 use crate::time::Timestamp;
+use crate::tree::{FsTree, Part, TreeError, write_part};
 
 /// The version of a manifest's shape, carried as `schema` on its first line.
 ///
@@ -37,8 +44,8 @@ const READ_WINDOW: usize = 1 << 20;
 /// - Each line a caller adds with [`record`](Self::record) or [`digest`](Self::digest), in
 ///   the order added. `{"image":{"bytes":…,"sha256":"…"}}` is the one a format records.
 /// - `{"entry":{…}}` for each entry of each source given to [`source`](Self::source) or
-///   [`source_named`](Self::source_named): the unnamed source's first and then each named
-///   one's by name, each in path order.
+///   [`source_named`](Self::source_named), and of each tree given to [`tree`](Self::tree): the
+///   unnamed ones' first and then each named one's by name, each in path order.
 ///
 /// An entry records its path from the root, with one separator between components and one in
 /// front; its `type`; its `mode`, `uid` and `gid`; each time as whole seconds and
@@ -48,6 +55,13 @@ const READ_WINDOW: usize = 1 << 20;
 /// its `major` and `minor` numbers. An entry carrying what a Darwin filesystem records adds
 /// its `bsd_flags`, and a compressed form's header and the length and SHA-256 of its fork. A
 /// name that is not text is written as text with a `_hex` field beside it holding the bytes.
+///
+/// An entry of a tree an image holds says what of it the image did not: `synthesized` names
+/// each property the reader filled from the caller's [`Synthesis`], in the words
+/// [`Property::key`] gives, and `read_past` is `true` where the reader went on past a deviation
+/// from the format to reach the entry or to read it. Each is absent where it says nothing, so
+/// an entry an image holds whole and records every property of is the line its source would
+/// write.
 ///
 /// ```
 /// # use ferrosys::{EntryKind, FileContent, Manifest, Metadata, SourceEntry, Timestamp};
@@ -152,14 +166,78 @@ impl Manifest {
     /// Both of the above. Entries at one path keep the order they were given in.
     fn list(&mut self, name: Option<&str>, entries: &[SourceEntry]) -> Result<(), ManifestError> {
         for entry in entries {
-            let path = rooted(&entry.path);
-            let line = entry_line(name, &path, entry)?;
-            self.entries
-                .entry((name.map(str::to_string), path))
-                .or_default()
-                .push(line);
+            let recorded = Recorded::of(entry)?;
+            self.add(name, entry, &recorded);
         }
         Ok(())
+    }
+
+    /// Add a line for each entry `tree` holds, as an extraction writes the tree out: the root,
+    /// as `/`, and every entry below it, a second name for a node as a link to the first. An ext
+    /// filesystem's `/lost+found` is not among them where it is an empty directory, which the
+    /// format makes for itself.
+    ///
+    /// Each regular file's SHA-256 is of the bytes [`write_content`](crate::write_content)
+    /// gives, so it is of the file an extraction writes. Through a lenient reader those are the
+    /// bytes that fail a check as the image holds them, and zeros for what the image cannot
+    /// give. A property the family's format does not record is filled from `synthesis`, as
+    /// the reader's [`stat`](FsTree::stat) fills it.
+    ///
+    /// The report names each property filled that way and each entry the reader went on past a
+    /// deviation to reach or to read, as an extraction's does, and is not faithful where the
+    /// reader went past any.
+    ///
+    /// # Errors
+    ///
+    /// The [`TreeError`] the walk, a stat, a link's target, the reader's cap on a file's length,
+    /// or a read of a file reports.
+    pub fn tree<T: FsTree>(
+        &mut self,
+        tree: &mut T,
+        synthesis: &Synthesis,
+    ) -> Result<FidelityReport, TreeError> {
+        let mut fidelity = FidelityReport::new();
+        gather(tree, synthesis, |tree, gathered| -> Result<(), TreeError> {
+            let Gathered {
+                entry,
+                file,
+                synthesized,
+                mut read_past,
+            } = gathered;
+            let mut recorded = Recorded::default();
+            if let Some(file) = file {
+                let mut content = Sha256::new();
+                read_past |= write_part(tree, &file.node, Part::Content, file.len, &mut content)?;
+                recorded.content = Some((file.len, content.finish()));
+                if let Some(len) = file.fork {
+                    let mut fork = Sha256::new();
+                    read_past |= write_part(tree, &file.node, Part::Fork, len, &mut fork)?;
+                    recorded.fork = Some((len, fork.finish()));
+                }
+            }
+            if read_past {
+                fidelity.note_read_past(&entry.path);
+            }
+            for &property in &synthesized {
+                fidelity.record(Direction::Synthesized, &entry.path, property);
+            }
+            recorded.synthesized = synthesized;
+            recorded.read_past = read_past;
+            self.add(None, &entry, &recorded);
+            Ok(())
+        })?;
+        fidelity.note_reader(tree.passed_deviations());
+        Ok(fidelity)
+    }
+
+    /// Add the line recording `entry`, in the source `name` where one is named.
+    fn add(&mut self, name: Option<&str>, entry: &SourceEntry, recorded: &Recorded) {
+        let path = rooted(&entry.path);
+        let line = entry_line(name, &path, entry, recorded);
+        self.entries
+            .entry((name.map(str::to_string), path))
+            .or_default()
+            .push(line);
     }
 
     /// The manifest's text: every line, each ending in a newline.
@@ -265,18 +343,47 @@ fn rooted(path: &[u8]) -> Vec<u8> {
     out
 }
 
+/// What an entry's line records beside the entry itself: what its content and its fork hold,
+/// read by whoever gave the entry, and what of it the image did not hold.
+#[derive(Default)]
+struct Recorded {
+    /// A regular file's length and the SHA-256 of its content.
+    content: Option<(u64, [u8; 32])>,
+    /// The length and SHA-256 of the resource fork a compressed file is stored in.
+    fork: Option<(u64, [u8; 32])>,
+    /// The properties a reader filled in rather than read.
+    synthesized: Vec<Property>,
+    /// Whether a reader went on past a deviation to reach the entry or to read it.
+    read_past: bool,
+}
+
+impl Recorded {
+    /// What a source's `entry` holds, read from the content it gives.
+    fn of(entry: &SourceEntry) -> Result<Self, ManifestError> {
+        let unread = |e: std::io::Error| ManifestError::Content {
+            path: entry.path.clone(),
+            kind: e.kind(),
+            message: e.to_string(),
+        };
+        let mut recorded = Self::default();
+        if let EntryKind::File(content) = &entry.kind {
+            recorded.content = Some((content.len(), content_sha256(content).map_err(unread)?));
+        }
+        if let Some(fork) = entry
+            .darwin
+            .as_ref()
+            .and_then(|darwin| darwin.compressed.as_ref())
+            .and_then(|form| form.fork.as_ref())
+        {
+            recorded.fork = Some((fork.len(), content_sha256(fork).map_err(unread)?));
+        }
+        Ok(recorded)
+    }
+}
+
 /// The line recording `entry`, at `path` from the root, in the source `name` where one is
-/// named.
-fn entry_line(
-    name: Option<&str>,
-    path: &[u8],
-    entry: &SourceEntry,
-) -> Result<String, ManifestError> {
-    let unread = |e: std::io::Error| ManifestError::Content {
-        path: entry.path.clone(),
-        kind: e.kind(),
-        message: e.to_string(),
-    };
+/// named, with what `recorded` holds of it.
+fn entry_line(name: Option<&str>, path: &[u8], entry: &SourceEntry, recorded: &Recorded) -> String {
     let mut line = String::new();
     let mut o = Object::new(&mut line);
     let mut x = o.obj("entry");
@@ -296,9 +403,11 @@ fn entry_line(
         time(&mut x, "btime", btime);
     }
     match &entry.kind {
-        EntryKind::File(content) => {
-            x.u64("size", content.len());
-            x.str("sha256", &hex(&content_sha256(content).map_err(unread)?));
+        EntryKind::File(_) => {
+            if let Some((size, sha256)) = recorded.content {
+                x.u64("size", size);
+                x.str("sha256", &hex(&sha256));
+            }
         }
         EntryKind::Symlink(target) => x.bytes("target", target),
         EntryKind::HardLink { target } => x.bytes("link", &rooted(target)),
@@ -321,16 +430,23 @@ fn entry_line(
         if let Some(form) = &darwin.compressed {
             let mut c = x.obj("compressed");
             c.str("header", &hex(&form.header));
-            if let Some(fork) = &form.fork {
-                c.u64("fork_size", fork.len());
-                c.str("fork_sha256", &hex(&content_sha256(fork).map_err(unread)?));
+            if let Some((size, sha256)) = recorded.fork {
+                c.u64("fork_size", size);
+                c.str("fork_sha256", &hex(&sha256));
             }
             c.end();
         }
     }
+    if !recorded.synthesized.is_empty() {
+        let keys: Vec<&str> = recorded.synthesized.iter().map(|p| p.key()).collect();
+        x.strings("synthesized", &keys);
+    }
+    if recorded.read_past {
+        x.bool("read_past", true);
+    }
     x.end();
     o.end();
-    Ok(line)
+    line
 }
 
 /// What an entry is, by the name `extract --list --json` gives a node of the same kind.

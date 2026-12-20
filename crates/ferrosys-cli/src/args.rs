@@ -207,12 +207,12 @@ pub struct FormatArgs {
     pub source_date_epoch: Option<OsString>,
 }
 
-/// What a format does with a manifest.
+/// What a run does with a manifest.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum ManifestRequest {
-    /// Write one to this path once the image is written.
+    /// Write one to this path once the run has done what it records.
     Write(PathBuf),
-    /// Hold the image and what it was made from to the one at this path.
+    /// Hold what the run did to the one at this path.
     Check(PathBuf),
 }
 
@@ -522,6 +522,9 @@ pub struct ExtractArgs {
     /// There is no spelling for "no cap", and none is needed: the cap is a size, so a caller
     /// who means to read a sparse file of a given size names that size.
     pub max_file_bytes: Option<u64>,
+    /// The arguments as given and in order, but the image's path, `--manifest` and
+    /// `--check-manifest`: what a manifest records of the request.
+    pub arguments: Vec<OsString>,
     /// The most the run writes as file content and attribute values, summed over the tree, or
     /// `None` to derive it from the image's own length.
     pub max_total_bytes: Option<u64>,
@@ -578,6 +581,8 @@ pub enum ExtractMode {
         /// List as JSON rather than as text.
         json: bool,
     },
+    /// Record the tree, and the bytes it is read from, in a manifest, or hold the run to one.
+    Manifest(ManifestRequest),
 }
 
 /// A command line that cannot be understood.
@@ -747,7 +752,10 @@ pub enum UsageError {
         second: String,
     },
     /// `extract` was told to produce nothing, or more than one thing.
-    #[error("extract: give exactly one of --to-tar, --to-dir, --cat, --stat, or --list")]
+    #[error(
+        "extract: give exactly one of --to-tar, --to-dir, --cat, --stat, --list, --manifest, or \
+         --check-manifest"
+    )]
     ExtractMode,
     /// `--skip-privileged` was given to an extract that writes no tree it could apply to.
     #[error("extract: --skip-privileged applies to --to-dir")]
@@ -758,11 +766,11 @@ pub enum UsageError {
     /// `--json` was given to an extract that produces bytes, which have no JSON form.
     #[error("extract: --json applies to --list and --stat")]
     JsonWithoutReport,
-    /// `--max-total-bytes` was given to an extract that writes neither the files of a tree nor
-    /// their attributes.
+    /// `--max-total-bytes` was given to an extract that reads neither the files of a tree nor
+    /// writes their attributes.
     #[error(
-        "extract: --max-total-bytes bounds what a whole tree is written out as, so it applies \
-         to --to-tar, --to-dir and --list --json"
+        "extract: --max-total-bytes bounds what a whole tree is written out or read as, so it \
+         applies to --to-tar, --to-dir, --list --json, --manifest and --check-manifest"
     )]
     TotalBytesWithoutTree,
     /// `identity -t` named a family whose identity this command does not rewrite.
@@ -2301,14 +2309,21 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
     let mut stat: Option<Vec<u8>> = None;
     let mut list = false;
     let mut json = false;
+    let mut write_manifest: Option<PathBuf> = None;
+    let mut check_manifest: Option<PathBuf> = None;
     let mut max_file_bytes: Option<u64> = None;
     let mut max_total_bytes: Option<u64> = None;
     let mut atomic = false;
     let mut strict = false;
     let mut synthesis = Synthesis::new();
     let mut choice = VolumeChoice::default();
+    // The arguments that ask for the read, as given, which a manifest records.
+    let mut arguments: Vec<OsString> = Vec::new();
 
     while let Some(arg) = args.next()? {
+        // Whether this argument asks for something of the read, rather than saying where its
+        // manifest goes.
+        let mut asks = true;
         match arg {
             Arg::Long(name, attached) => {
                 let flag = format!("--{name}");
@@ -2316,6 +2331,14 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
                     "help" => {
                         Args::no_value(&flag, attached)?;
                         return Ok(Command::Help(Topic::Extract));
+                    }
+                    "manifest" => {
+                        write_manifest = Some(PathBuf::from(args.value(&flag, attached)?));
+                        asks = false;
+                    }
+                    "check-manifest" => {
+                        check_manifest = Some(PathBuf::from(args.value(&flag, attached)?));
+                        asks = false;
                     }
                     "charset" => {
                         charset = Some(
@@ -2429,24 +2452,38 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
                 image = Some(PathBuf::from(value));
             }
         }
+        // The image is positional, and so is never among what an option gave.
+        let given = args.take_given();
+        if asks {
+            arguments.extend(given);
+        }
     }
 
     let image = image.ok_or(UsageError::MissingArgument {
         command: CMD,
         what: "image",
     })?;
+    // A manifest is written or held to, and one run does one of those.
+    let manifest = match (write_manifest, check_manifest) {
+        (None, None) => None,
+        (Some(path), None) => Some(ManifestRequest::Write(path)),
+        (None, Some(path)) => Some(ManifestRequest::Check(path)),
+        (Some(_), Some(_)) => return Err(UsageError::ExtractMode),
+    };
     // Exactly one artifact per run: the standard output carries a tar stream, a file's
-    // bytes, one path's metadata, or a listing, and the tool is told which.
-    let mode = match (to_tar, to_dir, cat, stat, list) {
-        (Some(stream), None, None, None, false) => ExtractMode::ToTar(stream),
-        (None, Some(path), None, None, false) => ExtractMode::ToDir {
+    // bytes, one path's metadata, or a listing, or the run writes a manifest or holds the
+    // image to one, and the tool is told which.
+    let mode = match (to_tar, to_dir, cat, stat, list, manifest) {
+        (Some(stream), None, None, None, false, None) => ExtractMode::ToTar(stream),
+        (None, Some(path), None, None, false, None) => ExtractMode::ToDir {
             path,
             skip_privileged,
             skip_unsupported,
         },
-        (None, None, Some(path), None, false) => ExtractMode::Cat(path),
-        (None, None, None, Some(path), false) => ExtractMode::Stat { path, json },
-        (None, None, None, None, true) => ExtractMode::List { json },
+        (None, None, Some(path), None, false, None) => ExtractMode::Cat(path),
+        (None, None, None, Some(path), false, None) => ExtractMode::Stat { path, json },
+        (None, None, None, None, true, None) => ExtractMode::List { json },
+        (None, None, None, None, false, Some(request)) => ExtractMode::Manifest(request),
         _ => return Err(UsageError::ExtractMode),
     };
     // `--skip-privileged` is about the parts of a tree only a privileged process can write,
@@ -2465,13 +2502,16 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
     if json && !matches!(mode, ExtractMode::List { .. } | ExtractMode::Stat { .. }) {
         return Err(UsageError::JsonWithoutReport);
     }
-    // The budget is of what a whole tree is written out as: its files' content and its
-    // attributes' values. A listing a person reads, one path's description and one file's
-    // bytes write neither sum.
+    // The budget is of what a whole tree is written out or read as: its files' content and its
+    // attributes' values. A manifest reads every file and writes every attribute. A listing a
+    // person reads, one path's description and one file's bytes take neither sum.
     if max_total_bytes.is_some()
         && !matches!(
             mode,
-            ExtractMode::ToTar(_) | ExtractMode::ToDir { .. } | ExtractMode::List { json: true }
+            ExtractMode::ToTar(_)
+                | ExtractMode::ToDir { .. }
+                | ExtractMode::List { json: true }
+                | ExtractMode::Manifest(_)
         )
     {
         return Err(UsageError::TotalBytesWithoutTree);
@@ -2493,6 +2533,7 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
         charset,
         mode,
         max_file_bytes,
+        arguments,
         max_total_bytes,
         atomic,
         synthesis,

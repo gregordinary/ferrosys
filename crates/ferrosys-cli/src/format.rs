@@ -105,29 +105,13 @@ fn recorded(args: &FormatArgs) -> Result<Option<String>, Error> {
     let ManifestRequest::Check(path) = args.manifest.as_ref().expect("asked above") else {
         return Ok(None);
     };
-    let bytes = std::fs::read(path).map_err(|e| Error::io(path, e))?;
-    let text = String::from_utf8(bytes).map_err(|_| {
-        Error::io(
-            path,
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "not a manifest: a manifest is UTF-8 text",
-            ),
-        )
-    })?;
-    Ok(Some(text))
+    crate::manifest::recorded(path).map(Some)
 }
 
 /// A manifest holding what the arguments asked for: the arguments themselves, and
 /// `SOURCE_DATE_EPOCH` where it supplied the time.
-///
-/// Each argument is written as text, with what is not printable escaped as this tool prints a
-/// name.
 fn requested(args: &FormatArgs) -> Manifest {
-    let mut manifest = Manifest::new();
-    let given: Vec<String> = args.arguments.iter().map(|a| os::shown(a)).collect();
-    let given: Vec<&str> = given.iter().map(String::as_str).collect();
-    manifest.record(|o| o.strings("arguments", &given));
+    let mut manifest = crate::manifest::requested(&args.arguments);
     if let Some(epoch) = &args.source_date_epoch {
         manifest.record(|o| {
             let mut e = o.obj("environment");
@@ -156,21 +140,12 @@ fn finish(
         ManifestRequest::Write(path) => {
             std::fs::write(path, manifest.text()).map_err(|e| Error::io(path, e))
         }
-        ManifestRequest::Check(path) => {
-            let differences = manifest.compare(recorded.as_deref().unwrap_or_default());
-            if differences.is_empty() {
-                noteln!(
-                    "{}: the image and what it was made from are what it records",
-                    crate::render::path(path)
-                );
-                Ok(())
-            } else {
-                Err(Error::ManifestDiffers {
-                    path: crate::render::path(path),
-                    differences,
-                })
-            }
-        }
+        ManifestRequest::Check(path) => crate::manifest::hold(
+            &manifest,
+            path,
+            recorded.as_deref().unwrap_or_default(),
+            "the image and what it was made from",
+        ),
     }
 }
 

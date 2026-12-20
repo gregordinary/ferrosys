@@ -94,13 +94,14 @@ sets the severity at which the run fails.
 
 ### `extract`
 
-`extract` reads the contents back, in one of five forms:
+`extract` reads the contents back, in one of six forms:
 
 - A tar archive
 - A directory tree on this machine (`--to-dir`, the inverse of `--from-dir`)
 - One file's bytes
 - One path's full metadata (`--stat`, extended attributes and decoded ACLs included)
 - A listing
+- A manifest of what the image holds (`--manifest`), which `--check-manifest` holds a later read to
 
 A btrfs is read the same way, subvolumes included. A path crosses a subvolume boundary the
 way it crosses a directory. An APFS container is read one volume at a time. `--volume`
@@ -130,7 +131,7 @@ opinion about a filesystem could be formed at all:
 | ---- | ------- |
 | `0`  | The command did what it was asked, and any filesystem it read is sound. |
 | `1`  | The command did what it was asked, by reading the filesystem on past what `--strict` refuses. |
-| `4`  | A filesystem was read, and it is bad. Or a format wrote an image that is not the one `--check-manifest` records. |
+| `4`  | A filesystem was read, and it is bad. Or a run wrote or read an image that is not the one `--check-manifest` records. |
 | `8`  | The command could not be carried out. The host got in the way, the bytes are no filesystem, a cap stopped a read, or the request is beyond the build or family. |
 | `16` | The command line could not be understood. |
 

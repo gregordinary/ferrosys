@@ -208,3 +208,16 @@ impl Sha256 {
         out
     }
 }
+
+/// The bytes written are the next pieces of the run, so a reader that writes a file's content
+/// out writes it into the digest.
+impl std::io::Write for Sha256 {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.update(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}

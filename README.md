@@ -158,7 +158,7 @@ ferrosys extract disk.img --volume Data --snapshot before-upgrade --cat /notes.t
 |---|---|
 | `format` | Writes a filesystem of the type `--type` names, from a tar archive, a directory tree, or empty. |
 | `inspect` | Reports on a filesystem and says whether it is sound. |
-| `extract` | Reads the contents back as a tar archive, a directory tree, one file's bytes, one path's metadata, or a listing. |
+| `extract` | Reads the contents back as a tar archive, a directory tree, one file's bytes, one path's metadata, or a listing, or records them in a manifest. |
 | `detect` | Says which filesystem an image holds. |
 | `identity` | Re-stamps an ext filesystem with a new UUID, label, or checksum seed. |
 

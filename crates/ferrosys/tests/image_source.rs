@@ -8,9 +8,9 @@ use std::io::Cursor;
 
 use ferrosys::apfs::{FormatOptions, Reader, VolumeName, VolumeRequest};
 use ferrosys::{
-    AcceptedLoss, CompressedFile, Darwin, EntryKind, FileContent, FsReader, FsTree, ImageSource,
-    LayeredSource, Metadata, NodeKind, Property, RemovalError, Source, SourceEntry, Synthesis,
-    Timestamp, TreeBuilder, TreeError, Xattr, open,
+    AcceptedLoss, CompressedFile, Darwin, EntryKind, FidelityReport, FileContent, FsReader, FsTree,
+    ImageSource, LayeredSource, Manifest, Metadata, NodeKind, OpenOptions, Property, ReadPolicy,
+    RemovalError, Source, SourceEntry, Synthesis, Timestamp, TreeBuilder, TreeError, Xattr, open,
 };
 
 const TIME: Timestamp = Timestamp::from_secs(1_700_000_000);
@@ -818,4 +818,240 @@ fn content_a_reader_gives_only_past_a_deviation_is_no_file_a_format_writes() {
             .contains("by going on past a deviation from the format"),
         "{err}"
     );
+}
+
+/// The manifest of the tree an image holds, read through `options`, and what the read did not
+/// hold of it.
+fn manifest_of(
+    image: Vec<u8>,
+    options: &OpenOptions,
+) -> Result<(Manifest, FidelityReport), TreeError> {
+    let reader = ferrosys::open_with(Cursor::new(image), options).expect("the image opens");
+    let synthesis = Synthesis::default();
+    let mut manifest = Manifest::new();
+    let fidelity = match reader {
+        FsReader::Apfs(mut r) => manifest.tree(&mut r, &synthesis),
+        FsReader::Ext(mut r) => manifest.tree(&mut r, &synthesis),
+        FsReader::Btrfs(mut r) => manifest.tree(&mut r, &synthesis),
+        FsReader::Fat(mut r) => manifest.tree(&mut r, &synthesis),
+        _ => unreachable!("a family this test records"),
+    }?;
+    Ok((manifest, fidelity))
+}
+
+/// The manifest a source of the tree an image holds records, as a format from it would.
+fn manifest_of_source(image: Vec<u8>) -> Manifest {
+    let mut manifest = Manifest::new();
+    manifest
+        .source(source_of(image).entries())
+        .expect("every file reads");
+    manifest
+}
+
+/// The line of `text` recording the entry at `path`.
+fn line_of<'a>(text: &'a str, path: &str) -> &'a str {
+    let key = format!(r#"{{"entry":{{"path":"{path}","#);
+    text.lines()
+        .find(|line| line.starts_with(&key))
+        .unwrap_or_else(|| panic!("no line for {path} in\n{text}"))
+}
+
+/// The string `key` holds in a manifest's `line`.
+fn string_in<'a>(line: &'a str, key: &str) -> &'a str {
+    let open = format!(r#""{key}":""#);
+    let at = line
+        .find(&open)
+        .unwrap_or_else(|| panic!("no {key} in {line}"))
+        + open.len();
+    let len = line[at..].find('"').expect("the string ends");
+    &line[at..at + len]
+}
+
+#[test]
+fn a_tree_an_image_holds_whole_is_recorded_as_its_source_records_it() {
+    let images = [
+        ("APFS", apfs(tree())),
+        ("ext", ext(tree()).expect("ext formats it")),
+        ("btrfs", btrfs(tree()).expect("btrfs formats it")),
+    ];
+    for (family, image) in images {
+        let (manifest, fidelity) =
+            manifest_of(image.clone(), &OpenOptions::new()).expect("the tree reads");
+        assert!(fidelity.is_faithful(), "{family}");
+        let text = manifest.text();
+        // The lines a format would record of a source read from the image, and no field more.
+        assert_eq!(text, manifest_of_source(image.clone()).text(), "{family}");
+        // The root, a file's content, and the second name of one.
+        assert!(
+            line_of(&text, "/").contains(r#""type":"directory""#),
+            "{family}"
+        );
+        let large = line_of(&text, "/etc/large");
+        assert!(large.contains(r#""size":300000"#), "{family}: {large}");
+        let names = [
+            line_of(&text, "/etc/again"),
+            line_of(&text, "/etc/hostname"),
+        ];
+        assert_eq!(
+            names
+                .iter()
+                .filter(|line| line.contains(r#""link":"#))
+                .count(),
+            1,
+            "{family}: {names:?}"
+        );
+        // Read again, it holds what it held.
+        let (again, _) = manifest_of(image, &OpenOptions::new()).expect("the tree reads");
+        assert!(again.compare(&text).is_empty(), "{family}");
+    }
+}
+
+#[test]
+fn a_manifest_of_a_family_recording_less_names_what_was_synthesized() {
+    let meta = Metadata::new(0o755, TIME);
+    let entries = vec![
+        SourceEntry::new("/docs", EntryKind::Directory, meta),
+        SourceEntry::new(
+            "/docs/note.txt",
+            EntryKind::File(b"a note\n".to_vec().into()),
+            meta,
+        ),
+    ];
+    let image = fat(entries, AcceptedLoss::ALL).expect("FAT formats it");
+    let (manifest, fidelity) =
+        manifest_of(image.clone(), &OpenOptions::new()).expect("the tree reads");
+    assert!(!fidelity.is_faithful());
+    let text = manifest.text();
+    let note = line_of(&text, "/docs/note.txt");
+    let named = |line: &str| -> Vec<String> {
+        let at = line
+            .find(r#""synthesized":["#)
+            .expect("a synthesized field")
+            + 16;
+        let end = at + line[at..].find(']').expect("the list ends");
+        line[at..end]
+            .split(',')
+            .map(|key| key.trim_matches('"').to_string())
+            .collect()
+    };
+    // In the words a property is typed in, and the same of each entry the format records the
+    // same of.
+    let keys = named(note);
+    assert!(
+        keys.contains(&Property::Ownership.key().to_string()),
+        "{note}"
+    );
+    assert!(
+        keys.contains(&Property::ChangeTime.key().to_string()),
+        "{note}"
+    );
+    assert_eq!(named(line_of(&text, "/docs")), keys);
+    // Without that field, each line is the one its source records.
+    let without: String = text
+        .lines()
+        .map(|line| match line.find(r#","synthesized":["#) {
+            Some(at) => {
+                let end = at + line[at..].find(']').expect("the list ends") + 1;
+                format!("{}{}\n", &line[..at], &line[end..])
+            }
+            None => format!("{line}\n"),
+        })
+        .collect();
+    assert_eq!(without, manifest_of_source(image).text());
+}
+
+#[test]
+fn a_changed_byte_of_one_file_is_that_files_line_alone() {
+    let marker = b"one byte of this file is changed";
+    let meta = Metadata::new(0o644, TIME);
+    let entries = vec![
+        SourceEntry::new("/changed", EntryKind::File(marker.to_vec().into()), meta),
+        SourceEntry::new("/kept", EntryKind::File(b"as it was".to_vec().into()), meta),
+    ];
+    let image = ext(entries).expect("ext formats it");
+    let (before, _) = manifest_of(image.clone(), &OpenOptions::new()).expect("the tree reads");
+    let mut changed = image;
+    let at = changed
+        .windows(marker.len())
+        .position(|w| w == marker)
+        .expect("the file's data");
+    changed[at] ^= 0x20;
+    let (after, _) = manifest_of(changed, &OpenOptions::new()).expect("the tree reads");
+    let differences = after.compare(&before.text());
+    assert_eq!(differences.removed.len(), 1, "{differences:?}");
+    assert_eq!(differences.added.len(), 1, "{differences:?}");
+    for line in differences.removed.iter().chain(&differences.added) {
+        assert!(
+            line.starts_with(r#"{"entry":{"path":"/changed","#),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn a_file_read_past_a_deviation_is_recorded_as_an_extraction_writes_it() {
+    // A file's data fails the checksum recorded for it. A strict read refuses it, and a lenient
+    // one hands its bytes out as they stand, as an extraction writes them.
+    let marker = b"content a manifest records as read";
+    let mut content = Vec::new();
+    while content.len() < 16 << 10 {
+        content.extend_from_slice(marker);
+    }
+    let meta = Metadata::new(0o644, TIME);
+    let entries = vec![SourceEntry::new(
+        "/data",
+        EntryKind::File(content.clone().into()),
+        meta,
+    )];
+    let mut image = btrfs(entries).expect("btrfs formats it");
+    let at = image
+        .windows(marker.len())
+        .position(|w| w == marker)
+        .expect("the data");
+    image[at] ^= 0x20;
+    let mut stored = content;
+    stored[0] ^= 0x20;
+
+    manifest_of(image.clone(), &OpenOptions::new()).expect_err("a strict read refuses the file");
+    let lenient = OpenOptions::new().policy(ReadPolicy::Lenient);
+    let (manifest, fidelity) = manifest_of(image, &lenient).expect("a lenient read goes on");
+    assert_eq!(fidelity.read_past(), [b"/data"]);
+    assert!(!fidelity.is_faithful());
+    let text = manifest.text();
+    let data = line_of(&text, "/data");
+    assert!(data.ends_with(r#""read_past":true}}"#), "{data}");
+    // The SHA-256 of the bytes as they stand, which a manifest of those bytes records.
+    let mut held = Manifest::new();
+    held.source(&[SourceEntry::new(
+        "/data",
+        EntryKind::File(stored.into()),
+        meta,
+    )])
+    .expect("held in memory");
+    let want = held.text();
+    assert_eq!(
+        string_in(data, "sha256"),
+        string_in(line_of(&want, "/data"), "sha256")
+    );
+    // Nothing else of the line says anything but what the image holds.
+    assert!(!line_of(&text, "/").contains("read_past"), "{text}");
+}
+
+#[test]
+fn a_manifest_of_a_compressed_file_records_the_form_it_is_stored_in() {
+    let forked = vec![b'f'; 5000];
+    let meta = Metadata::new(0o644, TIME);
+    let entries = vec![
+        SourceEntry::new("/forked", EntryKind::File(forked.clone().into()), meta)
+            .with_darwin(Darwin::new(0).compressed(fork_form(&forked))),
+    ];
+    let image = apfs(entries);
+    let (manifest, fidelity) =
+        manifest_of(image.clone(), &OpenOptions::new()).expect("the tree reads");
+    assert!(fidelity.is_faithful());
+    let text = manifest.text();
+    let line = line_of(&text, "/forked");
+    assert!(line.contains(r#""fork_size":"#), "{line}");
+    assert!(line.contains(r#""fork_sha256":"#), "{line}");
+    assert_eq!(text, manifest_of_source(image).text());
 }

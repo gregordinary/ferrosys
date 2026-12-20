@@ -114,8 +114,8 @@ use crate::path::{canonical_parts, is_hostile_component};
 use crate::source::Metadata;
 use crate::time::Timestamp;
 use crate::tree::{
-    Attributes, BODY_WINDOW, Budget, FirstNames, FsTree, NodeKind, TreeEntry, TreeError,
-    attribute_bytes, flags_not_carried, read_content, walk_contents,
+    Attributes, BODY_WINDOW, Budget, FirstNames, FsTree, NodeKind, Part, TreeEntry, TreeError,
+    attribute_bytes, flags_not_carried, read_part, walk_contents,
 };
 use crate::xattr::Xattr;
 
@@ -886,7 +886,7 @@ impl Extraction<'_> {
             let want = usize::try_from(size - offset)
                 .unwrap_or(usize::MAX)
                 .min(window);
-            let filled = read_content(tree, &entry.node, offset, &mut buf[..want])?;
+            let filled = read_part(tree, &entry.node, Part::Content, offset, &mut buf[..want])?;
             if filled == 0 {
                 // Storage ran out with bytes still owed. Stopping quietly here would
                 // leave a host file shorter than the tree records, looking whole —
