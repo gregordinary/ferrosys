@@ -46,12 +46,13 @@ RELAN_EXFAT="$(bash "$root/ci/build-exfat-populate.sh" --print-version)"
 BTRFS_PROGS="$(bash "$root/ci/build-btrfs-progs.sh" --print-version)"
 CODEC_REFERENCE="$(bash "$root/ci/build-codec-reference.sh" --print-version)"
 
-# The four targets the cross job builds, each with the flags that job passes it.
+# The five targets the cross job builds, each with the flags that job passes it.
 CROSS_TARGETS=(
     "x86_64-apple-darwin|--all-targets"
     "x86_64-pc-windows-msvc|"
     "i686-unknown-linux-gnu|--all-targets"
     "riscv64gc-unknown-linux-gnu|--all-targets"
+    "wasm32-unknown-unknown|"
 )
 
 # The gate the host-policy run cannot judge. Mounting a filesystem needs a user namespace,

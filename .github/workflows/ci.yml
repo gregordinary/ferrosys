@@ -547,6 +547,11 @@ jobs:
           # that holds for every dependency too rather than being assumed.
           - target: riscv64gc-unknown-linux-gnu
             flags: --all-targets
+          # WebAssembly, where a reader runs in a sandbox that reaches nothing but the bytes
+          # it is handed. The gates are Unix by construction, as on Windows, so what is
+          # checked is the library and the binary.
+          - target: wasm32-unknown-unknown
+            flags: ""
     steps:
       - uses: actions/checkout@v5
 
