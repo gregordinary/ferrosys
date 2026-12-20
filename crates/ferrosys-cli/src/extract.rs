@@ -82,6 +82,7 @@
 
 mod apfs;
 mod btrfs;
+mod deleted;
 mod exfat;
 mod ext;
 mod fat;
@@ -134,6 +135,9 @@ pub struct Described {
     pub blocks: Option<u64>,
     /// The BSD flags the node records, for a Darwin filesystem's node with any set.
     pub flags: Option<u32>,
+    /// What is said of a deleted entry beyond what is said of a live one, for an entry
+    /// `--deleted` reached.
+    pub gone: Option<deleted::Gone>,
 }
 
 /// How far past the filesystem's own length a file's declared size may reach before the
@@ -298,7 +302,13 @@ pub fn run(args: ExtractArgs) -> Result<Outcome, Error> {
     // is written.
     let asked = |policy| -> Result<FsReader<File>, Error> {
         let mut reader = open(policy)?;
-        probe(&mut reader, &args.mode, &args.synthesis, &caps)?;
+        probe(
+            &mut reader,
+            &args.mode,
+            args.deleted,
+            &args.synthesis,
+            &caps,
+        )?;
         Ok(reader)
     };
     // The strict read is tried first whatever was asked for, and this is the one command
@@ -356,6 +366,20 @@ pub fn run(args: ExtractArgs) -> Result<Outcome, Error> {
         recorded,
     };
     let ended = match reader {
+        FsReader::Fat(mut reader) if args.deleted => {
+            let view = deleted::Recovered::new(&mut reader)?;
+            if reads_content(&args.mode) {
+                view.note_renamed();
+            }
+            dispatch(view, deleted::Family, args, run)
+        }
+        FsReader::ExFat(mut reader) if args.deleted => {
+            let view = deleted::Recovered::new(&mut reader)?;
+            if reads_content(&args.mode) {
+                view.note_renamed();
+            }
+            dispatch(view, deleted::Family, args, run)
+        }
         FsReader::Ext(reader) => dispatch(reader, ext::Family, args, run),
         FsReader::Fat(reader) => dispatch(reader, fat::Family, args, run),
         FsReader::ExFat(reader) => dispatch(reader, exfat::Family, args, run),
@@ -379,6 +403,39 @@ fn reads_content(mode: &ExtractMode) -> bool {
     )
 }
 
+/// `--deleted` asked of a family whose deleted entries this tool does not read: every one but
+/// FAT and exFAT, whose directory entry is a file's whole record and is what a deletion marks.
+fn not_deleted(reader: &FsReader<File>) -> Error {
+    let (family, reason) = match reader {
+        FsReader::Ext(_) => (
+            "ext",
+            "an ext directory entry names an inode, which holds the file's record; deleted \
+             entries are read on FAT and exFAT, whose directory entry is the record itself",
+        ),
+        FsReader::Btrfs(_) => (
+            "btrfs",
+            "a btrfs records a file in its trees, which are copied on write; deleted entries are \
+             read on FAT and exFAT, whose directory entry is a file's whole record",
+        ),
+        FsReader::Apfs(_) => (
+            "apfs",
+            "an APFS volume records a file in its object trees, which are copied on write; \
+             deleted entries are read on FAT and exFAT, whose directory entry is a file's whole \
+             record",
+        ),
+        _ => (
+            "this",
+            "deleted entries are read on FAT and exFAT, whose directory entry is a file's whole \
+             record",
+        ),
+    };
+    Error::NotForFamily {
+        option: "--deleted",
+        family,
+        reason,
+    }
+}
+
 /// What a run carries out its mode under, beside the arguments.
 struct Run {
     /// The most the run writes as file content and attribute values, or reads as content.
@@ -395,9 +452,23 @@ struct Run {
 fn probe(
     reader: &mut FsReader<File>,
     mode: &ExtractMode,
+    deleted: bool,
     synthesis: &Synthesis,
     caps: &Caps,
 ) -> Result<(), Error> {
+    if deleted {
+        return match reader {
+            FsReader::Fat(reader) => {
+                let mut view = deleted::Recovered::new(reader)?;
+                probe_with(&mut view, &deleted::Family, mode, synthesis, caps)
+            }
+            FsReader::ExFat(reader) => {
+                let mut view = deleted::Recovered::new(reader)?;
+                probe_with(&mut view, &deleted::Family, mode, synthesis, caps)
+            }
+            other => Err(not_deleted(other)),
+        };
+    }
     match reader {
         FsReader::Ext(reader) => probe_with(reader, &ext::Family, mode, synthesis, caps),
         FsReader::Fat(reader) => probe_with(reader, &fat::Family, mode, synthesis, caps),
@@ -1109,7 +1180,36 @@ fn list_row(e: &Described) -> String {
         s.push_str(" -> ");
         s.push_str(&render::printable(target));
     }
+    if let Some(gone) = &e.gone {
+        s.push_str(&gone_note(gone));
+    }
     s.push('\n');
+    s
+}
+
+/// What a listing row says of a deleted entry after its path: the slot it sits in, the clusters
+/// it names and how many are free, whether the run is declared or presumed, and what of the
+/// entry is known not to be what was there.
+fn gone_note(gone: &deleted::Gone) -> String {
+    let mut s = format!(" (deleted: slot {}", gone.slot);
+    match gone.run {
+        Some(run) => s.push_str(&format!(
+            "; clusters {}-{}, {}, {} of {} free",
+            run.first,
+            run.first + run.clusters - 1,
+            if run.declared { "declared" } else { "presumed" },
+            run.free,
+            run.clusters
+        )),
+        None => s.push_str("; no clusters"),
+    }
+    if gone.first_byte_lost == Some(true) {
+        s.push_str("; first byte lost");
+    }
+    if gone.intact == Some(false) {
+        s.push_str("; set checksum fails");
+    }
+    s.push(')');
     s
 }
 
@@ -1132,7 +1232,11 @@ fn body_line(e: &Described) -> String {
     };
     let mode = render::mode(meta.mode | file_type_bits(e.kind));
     let kind = mode.chars().next().unwrap_or('?');
-    let name = render::printable(&e.path).replace('|', "\\x7c");
+    let mut name = render::printable(&e.path).replace('|', "\\x7c");
+    // A name that is not allocated, as a timeline marks one: what it held, then ` (deleted)`.
+    if e.gone.is_some() {
+        name.push_str(" (deleted)");
+    }
     format!(
         "0|{name}|{}|{kind}/{mode}|{}|{}|{}|{}|{}|{}|{}\n",
         e.number.unwrap_or(0),
@@ -1153,6 +1257,35 @@ fn list_entry(j: &mut Object<'_>, e: &Described, recorded: bool) {
     if recorded {
         xattr_fields(j, &e.attrs.xattrs);
     }
+    if let Some(gone) = &e.gone {
+        gone_fields(j, gone);
+    }
+}
+
+/// A deleted entry's `deleted` object: the slot it sits in, the deleted directory it was found
+/// in by that directory's first cluster, the run it names, and what of it is known not to be
+/// what was there. A field a family has no answer for is absent.
+fn gone_fields(o: &mut Object<'_>, gone: &deleted::Gone) {
+    let mut d = o.obj("deleted");
+    d.u64("slot", u64::from(gone.slot));
+    if let Some(first) = gone.directory {
+        d.u64("deleted_directory", u64::from(first));
+    }
+    if let Some(run) = gone.run {
+        let mut r = d.obj("run");
+        r.u64("first", u64::from(run.first));
+        r.u64("clusters", u64::from(run.clusters));
+        r.bool("declared", run.declared);
+        r.u64("free", u64::from(run.free));
+        r.end();
+    }
+    if let Some(lost) = gone.first_byte_lost {
+        d.bool("first_byte_lost", lost);
+    }
+    if let Some(intact) = gone.intact {
+        d.bool("intact", intact);
+    }
+    d.end();
 }
 
 /// Whether `family` records extended attributes: what decides whether a document's entry says
@@ -1338,6 +1471,7 @@ mod tests {
             target: None,
             blocks: None,
             flags: None,
+            gone: None,
         }
     }
 

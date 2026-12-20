@@ -551,6 +551,9 @@ pub struct ExtractArgs {
     pub strict: bool,
     /// Which volume of an APFS container to read, and at which snapshot.
     pub choice: VolumeChoice,
+    /// Read the entries a FAT or exFAT volume holds for what was deleted from it, rather than
+    /// the live tree.
+    pub deleted: bool,
 }
 
 /// The one thing an extract produces. Exactly one is asked for.
@@ -777,6 +780,12 @@ pub enum UsageError {
     /// `--json` was given to an extract that produces bytes, which have no JSON form.
     #[error("extract: --json applies to --list and --stat")]
     JsonWithoutReport,
+    /// `--deleted` was given with `--cat` or `--stat`, which name one path.
+    #[error(
+        "extract: --deleted reads every deleted entry, and no path names one, so it applies to \
+         --list, --to-tar, --to-dir, --manifest and --check-manifest"
+    )]
+    DeletedWithPath,
     /// `--bodyfile` was given to an extract that lists nothing.
     #[error("extract: --bodyfile is a form of --list")]
     BodyfileWithoutList,
@@ -2333,6 +2342,7 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
     let mut max_total_bytes: Option<u64> = None;
     let mut atomic = false;
     let mut strict = false;
+    let mut deleted = false;
     let mut synthesis = Synthesis::new();
     let mut choice = VolumeChoice::default();
     // The arguments that ask for the read, as given, which a manifest records.
@@ -2431,6 +2441,10 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
                     "strict" => {
                         Args::no_value(&flag, attached)?;
                         strict = true;
+                    }
+                    "deleted" => {
+                        Args::no_value(&flag, attached)?;
+                        deleted = true;
                     }
                     // What to assume where the filesystem records nothing. Named "assume"
                     // rather than "set", because a value here never overrides what an image
@@ -2559,6 +2573,11 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
     if atomic && !matches!(mode, ExtractMode::ToTar(Stream::File(_))) {
         return Err(UsageError::AtomicWithoutFile);
     }
+    // `--deleted` reads every deleted entry the volume holds, and no path names one: the name
+    // a deleted entry held is not one a path resolves.
+    if deleted && matches!(mode, ExtractMode::Cat(_) | ExtractMode::Stat { .. }) {
+        return Err(UsageError::DeletedWithPath);
+    }
 
     Ok(Command::Extract(ExtractArgs {
         image,
@@ -2574,6 +2593,7 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
         atomic,
         synthesis,
         choice,
+        deleted,
     }))
 }
 

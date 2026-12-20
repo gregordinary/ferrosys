@@ -90,6 +90,7 @@ fn describe(
         // does not allocate in.
         blocks: None,
         flags: None,
+        gone: None,
     })
 }
 

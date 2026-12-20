@@ -93,6 +93,7 @@ fn describe(
         target,
         blocks: Some(inode.blocks),
         flags: None,
+        gone: None,
     })
 }
 

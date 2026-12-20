@@ -1820,6 +1820,57 @@ ferrosys extract mac.img --volume Data --check-manifest before.manifest
 The manifest is a file of its own beside the image. A FILE that is the image, by any name, is
 refused before anything is read.
 
+### What was deleted from a FAT or exFAT volume
+
+`--deleted` reads the entries a FAT or exFAT volume holds for the files and directories deleted
+from it, in place of the live tree. Every listing form takes it, and so do `--to-tar`, `--to-dir`
+and `--manifest`:
+
+```console
+ferrosys extract card.img --list --deleted
+```
+
+```text
+-rw-r--r--   -      0      0      10000 2023-11-14T22:13:20Z /Long Name Report.txt (deleted: slot 2; clusters 2-6, presumed, 5 of 5 free)
+-rw-r--r--   -      0      0        100 2023-11-14T22:13:20Z /?HORT.TXT (deleted: slot 3; clusters 7-7, presumed, 1 of 1 free; first byte lost)
+drwxr-xr-x   -      0      0          0 2023-11-14T22:13:20Z /Photos Folder (deleted: slot 5; clusters 8-8, presumed, 1 of 1 free)
+-rw-r--r--   -      0      0       5000 2023-11-14T22:13:20Z /Photos Folder/inner picture.jpg (deleted: slot 4; clusters 9-11, presumed, 3 of 3 free)
+```
+
+A deletion marks a directory entry and leaves the rest of it as it was. On FAT the mark
+overwrites a short name's first byte. The long-name slots in front of the entry carry a checksum
+over all eleven bytes of the short name. So where they survive, they give that byte back, and
+the long name with it. Where none survive, the byte is lost. The name is then written with `?`
+in its place, a character no short name holds.
+
+On exFAT the mark clears the in-use bit of each entry of the file's set. The set's checksum
+still covers what is left. `intact` says whether it holds with the bits set back.
+
+The clusters an entry names are where its bytes were. A deleted file's chain through the
+allocation table is not followed. So its clusters past the first are presumed to follow the
+first, for as many as its length takes. An exFAT file marked contiguous declares its run, and
+its entry says so. A fragmented file's presumed run is right up to the end of its first
+fragment.
+
+Each entry says how many of its clusters the volume records as free now. A cluster that is not
+free has been allocated since, and holds what was written there. A deleted directory is read
+where its clusters are free. On FAT that is the one cluster its entry names. It is read only
+where that cluster still begins with the directory's own `.` entry.
+
+`--list --json` carries the same in a `deleted` object on each entry. It holds `slot`, and `run`
+with `first`, `clusters`, `declared` and `free`. An entry found in a deleted directory has
+`deleted_directory`. FAT adds `first_byte_lost`, and exFAT adds `intact`. `--list --bodyfile`
+writes ` (deleted)` after each name, as a timeline marks a name that is not allocated.
+
+`--to-tar` and `--to-dir` write each deleted file as its clusters hold it now. They write it in
+the live directories it was found in, which are written too. A directory can hold any number of
+deleted entries of one name, and a tree written out holds one node a path. So where a name is
+taken, the entry is written with `~` and its slot after the name, and the standard error names
+it. `--manifest` records the same tree, each file by the SHA-256 of what was written of it.
+
+The other families refuse `--deleted`. An ext directory entry names an inode, which holds the
+file's record. btrfs and APFS record a file in trees that are copied on write.
+
 ### Reading an image you do not trust
 
 A file's size is the image's own claim about it, and a sparse file legitimately dwarfs the

@@ -9660,3 +9660,215 @@ fn a_bodyfile_lists_each_name_as_a_timeline_reads_it() {
         USAGE
     );
 }
+
+// ---------------------------------------------------------------------------
+// extract --deleted
+// ---------------------------------------------------------------------------
+
+/// The populator's `write` fill: the little-endian 32-bit counter `j + seed` at offset `4 * j`,
+/// a trailing partial word truncated.
+fn populated_bytes(len: usize, seed: u32) -> Vec<u8> {
+    (0..len)
+        .map(|i| ((i as u32 / 4 + seed) >> (8 * (i % 4))) as u8)
+        .collect()
+}
+
+/// Run the exFAT populator over `image` with `script` on its standard input.
+fn populate_exfat(image: &Path, script: &str) {
+    let mut child = tool("exfat-populate")
+        .arg(image)
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn exfat-populate");
+    child
+        .stdin
+        .as_mut()
+        .expect("the populator's standard input")
+        .write_all(script.as_bytes())
+        .expect("write the script");
+    let filled = child.wait_with_output().expect("wait for exfat-populate");
+    assert!(
+        filled.status.success(),
+        "the populator failed: {}",
+        String::from_utf8_lossy(&filled.stderr)
+    );
+}
+
+#[test]
+fn extract_deleted_reads_back_what_an_exfat_volume_deleted() {
+    // Every form `--deleted` takes, over a volume a foreign implementation wrote and deleted
+    // from: a file in the root, and a directory with a file in it.
+    if !available("mkfs.exfat") || !available("exfat-populate") {
+        return;
+    }
+    let dir = scratch();
+    let image = at(&dir, "deleted.img");
+    std::fs::File::create(&image)
+        .and_then(|f| f.set_len(32 << 20))
+        .expect("size the image");
+    let out = tool("mkfs.exfat").arg(&image).output().expect("spawn");
+    assert!(out.status.success(), "mkfs.exfat failed");
+    populate_exfat(
+        &image,
+        "write /keep.txt 100 1\nmkdir /Gone_Dir\nwrite /Gone_Dir/inside.bin 5000 2\n\
+         write /gone.txt 3000 3\nunlink /gone.txt\nunlink /Gone_Dir/inside.bin\n\
+         rmdir /Gone_Dir\n",
+    );
+    let i = image.to_str().expect("a text path");
+
+    let listed = String::from_utf8(ok(&["extract", i, "--list", "--deleted"])).expect("text");
+    for name in ["/gone.txt ", "/Gone_Dir ", "/Gone_Dir/inside.bin "] {
+        let line = listed
+            .lines()
+            .find(|l| l.contains(name))
+            .unwrap_or_else(|| panic!("no {name} in\n{listed}"));
+        assert!(line.contains("(deleted: slot "), "{line}");
+        assert!(line.contains(", declared, "), "{line}");
+    }
+    assert!(
+        !listed.contains("/keep.txt"),
+        "a live file is no deleted one:\n{listed}"
+    );
+    assert_eq!(listed.lines().count(), 3, "{listed}");
+
+    let json =
+        String::from_utf8(ok(&["extract", i, "--list", "--json", "--deleted"])).expect("text");
+    assert_eq!(json.matches("\"deleted\":{\"slot\":").count(), 3, "{json}");
+    assert_eq!(json.matches("\"intact\":true").count(), 3, "{json}");
+    assert_eq!(json.matches("\"deleted_directory\":").count(), 1, "{json}");
+
+    let body =
+        String::from_utf8(ok(&["extract", i, "--list", "--bodyfile", "--deleted"])).expect("text");
+    for line in body.lines() {
+        let fields: Vec<&str> = line.split('|').collect();
+        assert_eq!(fields.len(), 11, "{line}");
+        assert!(fields[1].ends_with(" (deleted)"), "{line}");
+    }
+
+    let archive = ok(&["extract", i, "--to-tar", "-", "--deleted"]);
+    let mut members = std::collections::BTreeMap::new();
+    for entry in tar::Archive::new(&archive[..]).entries().expect("entries") {
+        let mut entry = entry.expect("an entry");
+        let path = entry.path().expect("a path").display().to_string();
+        let mut body = Vec::new();
+        std::io::Read::read_to_end(&mut entry, &mut body).expect("read a member");
+        members.insert(path, body);
+    }
+    assert_eq!(
+        members.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["./", "./Gone_Dir/", "./Gone_Dir/inside.bin", "./gone.txt"],
+        "the archive holds what was deleted and nothing live"
+    );
+    assert!(members["./gone.txt"] == populated_bytes(3000, 3));
+    assert!(members["./Gone_Dir/inside.bin"] == populated_bytes(5000, 2));
+
+    let manifest = at(&dir, "deleted.jsonl");
+    let m = manifest.to_str().expect("a text path");
+    ok(&["extract", i, "--deleted", "--manifest", m]);
+    ok(&["extract", i, "--deleted", "--check-manifest", m]);
+    let recorded = std::fs::read_to_string(&manifest).expect("read the manifest");
+    assert!(
+        recorded.contains("\"arguments\":[\"--deleted\"]"),
+        "{recorded}"
+    );
+}
+
+#[test]
+fn a_fat_name_whose_first_byte_is_lost_is_written_under_one_its_directory_does_not_hold() {
+    // Two 8.3 names that differ only in their first byte are one name once a deletion mark is
+    // over both, and an extraction writes the second under its slot. The mark alone is
+    // written here, as a deleting driver writes it: the chains stay allocated, so each run is
+    // read as it is and reported as not free.
+    let dir = scratch();
+    let archive = at(&dir, "two.tar");
+    let mut b = tar::Builder::new(Vec::new());
+    for (name, body) in [
+        ("AB.TXT", &b"first file\n"[..]),
+        ("XB.TXT", b"second file, longer\n"),
+    ] {
+        let mut h = tar::Header::new_ustar();
+        h.set_mode(0o644);
+        h.set_uid(0);
+        h.set_gid(0);
+        h.set_mtime(1_700_000_000);
+        h.set_size(body.len() as u64);
+        h.set_path(name).expect("a name");
+        h.set_cksum();
+        b.append(&h, body).expect("append");
+    }
+    std::fs::write(&archive, b.into_inner().expect("finish")).expect("write");
+    let image = at(&dir, "fat.img");
+    let (family, options) = every_family()
+        .into_iter()
+        .find(|(family, _)| *family == "fat32")
+        .expect("the table holds fat32");
+    let out = format_with(family, &options, &archive, &[], &image);
+    assert_eq!(code(&out), OK, "{}", String::from_utf8_lossy(&out.stderr));
+    let mut bytes = std::fs::read(&image).expect("read the image");
+    for field in [b"AB      TXT", b"XB      TXT"] {
+        let at = bytes
+            .windows(11)
+            .position(|w| w == field)
+            .expect("the short entry");
+        bytes[at] = 0xE5;
+    }
+    std::fs::write(&image, &bytes).expect("write the image");
+    let i = image.to_str().expect("a text path");
+
+    let listed = String::from_utf8(ok(&["extract", i, "--list", "--deleted"])).expect("text");
+    assert_eq!(
+        listed.matches("/?B.TXT (deleted: slot ").count(),
+        2,
+        "{listed}"
+    );
+    assert_eq!(listed.matches("first byte lost").count(), 2, "{listed}");
+    assert_eq!(listed.matches(", 0 of 1 free").count(), 2, "{listed}");
+
+    let out = run(&["extract", i, "--to-tar", "-", "--deleted"]);
+    assert_eq!(code(&out), OK, "{}", String::from_utf8_lossy(&out.stderr));
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("/?B.TXT is written as /?B.TXT~"), "{said}");
+    let mut members = Vec::new();
+    for entry in tar::Archive::new(&out.stdout[..])
+        .entries()
+        .expect("entries")
+    {
+        let mut entry = entry.expect("an entry");
+        let path = entry.path().expect("a path").display().to_string();
+        let mut body = Vec::new();
+        std::io::Read::read_to_end(&mut entry, &mut body).expect("read a member");
+        members.push((path, body));
+    }
+    assert_eq!(members.len(), 3, "the root and two files: {members:?}");
+    assert_eq!(
+        members[1],
+        ("./?B.TXT".to_string(), b"first file\n".to_vec())
+    );
+    assert!(members[2].0.starts_with("./?B.TXT~"), "{members:?}");
+    assert_eq!(members[2].1, b"second file, longer\n");
+
+    // `--deleted` reads every deleted entry and names no path, and is a question of the two
+    // families whose directory entry is a file's whole record.
+    assert_eq!(
+        code(&run(&["extract", i, "--deleted", "--cat", "/x"])),
+        USAGE
+    );
+    let ext = at(&dir, "ext.img");
+    let out = format(&ext, "16M", None);
+    assert_eq!(code(&out), OK, "{}", String::from_utf8_lossy(&out.stderr));
+    let out = run(&[
+        "extract",
+        ext.to_str().expect("a text path"),
+        "--list",
+        "--deleted",
+    ]);
+    assert_eq!(code(&out), OPERATIONAL);
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("--deleted does not apply to an ext"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

@@ -1583,6 +1583,7 @@ usage:
   ferrosys extract [--offset N [--length N]] IMAGE --cat PATH
   ferrosys extract [--offset N [--length N]] IMAGE --stat PATH [--json]
   ferrosys extract [--offset N [--length N]] IMAGE --list [--json|--bodyfile]
+  ferrosys extract [--offset N [--length N]] IMAGE --deleted --list|--to-tar|--to-dir ...
   ferrosys extract [--offset N [--length N]] IMAGE --manifest FILE
   ferrosys extract [--offset N [--length N]] IMAGE --check-manifest FILE
 
@@ -1708,6 +1709,22 @@ options:
                        Mac's sealed system volume, is passed over, and the standard error
                        says so
   --snapshot NAME      (apfs) read that volume as its snapshot of this name keeps it
+  --deleted            (fat, exfat) read the entries the volume holds for what was deleted
+                       from it, rather than the live tree. --list, --json and --bodyfile
+                       name each by the path it was found at, with each entry's slot and
+                       the clusters it names; a body file writes ` (deleted)` after the
+                       name. --to-tar, --to-dir and --manifest write each deleted file as
+                       those clusters hold it now, in the live directories it was found in.
+                       A deletion marks the entry: on FAT it overwrites the short name's
+                       first byte, written `?` where no long name gives it back, and on
+                       exFAT it clears the set's in-use bits. A deleted file's chain is not
+                       followed, so its clusters past the first are presumed to follow it,
+                       unless an exFAT file is marked contiguous and declares them. Each
+                       entry says which, and how many of its clusters are free now: one
+                       that is not holds what was written since. A deleted directory is read
+                       where its clusters are free. Where a directory holds two deleted
+                       entries of one name, the second is written with `~` and its slot
+                       after the name, and the standard error says so
   --strict             refuse an image the reader cannot hold to its format, rather than
                        interpreting it best-effort. Extraction writes what it read
                        somewhere, so a filesystem carrying a deviation this reader does not

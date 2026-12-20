@@ -77,6 +77,7 @@ fn describe(
         target: None,
         blocks: None,
         flags: None,
+        gone: None,
     })
 }
 

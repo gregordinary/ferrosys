@@ -276,6 +276,11 @@ These are the changes a caller can see:
   directory's first cluster.
 - **`read_deleted_into`, `read_deleted_to` and `deleted_length`** on both readers read a deleted
   file's bytes from its run.
+- **`ferrosys extract --deleted`** reads a FAT or exFAT volume's deleted entries in place of its
+  live tree: `--list` as text, `--json` or `--bodyfile`, with ` (deleted)` after each name in the
+  body file, and `--to-tar`, `--to-dir` and `--manifest` writing each deleted file as its clusters
+  hold it now. Where a directory holds two deleted entries of one name, the second is written with
+  `~` and its slot after the name. Every other family refuses it.
 - **`TreeError::not_found`**: what `FsTree::find` answers for a path that names nothing, for a
   tree implemented outside the crate.
 
