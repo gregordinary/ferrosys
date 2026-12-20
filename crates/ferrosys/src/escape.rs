@@ -25,23 +25,25 @@
 //! themselves, for a document that carries the exact name beside the readable one and for a
 //! contract that has to state a UUID or a label as the bytes it is.
 //!
-//! Every escape [`printable`] emits names exactly one character of the input: a backslash is
-//! doubled first, so a name holding the four characters `\x1b` does not render as the one
-//! holding the escape byte. What that does *not* recover is a byte that is not text at all —
-//! both renderings are lossy over invalid UTF-8, which becomes `U+FFFD` and is thereafter
-//! indistinguishable from any other invalid byte and from a `U+FFFD` the name itself held. A
-//! caller that must recover the exact bytes carries them beside the rendering, as the JSON
+//! Every escape [`printable`] emits names exactly one thing of the input: `\xNN` one byte and
+//! `\u{NNNN}` one character. A backslash is doubled first, so a name holding the four
+//! characters `\x1b` does not render as the one holding the escape byte, and a byte that is
+//! not UTF-8 is a `\x` escape of its own, so two names that differ render differently and the
+//! bytes are recoverable from the text. A JSON string holds text alone, so
+//! [`push_json_string`] takes a name that is not UTF-8 with `U+FFFD` in place of each byte
+//! that is not text, and a document carries the exact bytes beside it, as the JSON
 //! projection's `<key>_hex` field does.
 
 /// Text for `bytes`, with everything a terminal would act on rendered as an escape.
 ///
-/// Invalid UTF-8 becomes `U+FFFD` — the name stays recognizable, which is the point of
-/// naming it — and the two classes a terminal honours are escaped instead: control
-/// characters, and the bidirectional formatting characters that reorder the text around them
-/// without occupying a column.
+/// Text passes through as itself, and three things are escaped: a byte that is not UTF-8, a
+/// control character, and a bidirectional formatting character, which reorders the text
+/// around it without occupying a column. A terminal acts on the last two.
 ///
-/// The backslash is doubled, so every `\x` and `\u{}` in the output stands for exactly one
-/// character of the input.
+/// `\xNN` is one byte of the input: a byte that is not UTF-8, which is `0x80` or above, or
+/// an ASCII control, whose character is that one byte. `\u{NNNN}` is one character: a control
+/// of the C1 block, or a direction control. The backslash is doubled, so the output names the
+/// input's bytes exactly, and two inputs that differ render differently.
 ///
 /// ```
 /// // A crafted name that would otherwise clear the screen and forge a line of its own.
@@ -53,17 +55,25 @@
 #[must_use]
 pub fn printable(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len());
-    for c in String::from_utf8_lossy(bytes).chars() {
-        match c {
-            // First, so the escapes below are unambiguous: an escape a reader cannot invert
-            // is one they cannot trust.
-            '\\' => out.push_str("\\\\"),
-            // A control character is at most `U+009F`, so two hex digits name it. This
-            // covers DEL and the C1 block, which a terminal speaking 8-bit controls treats
-            // as `U+009B` being a CSI.
-            c if c.is_control() => out.push_str(&format!("\\x{:02x}", c as u32)),
-            c if is_direction_control(c) => out.push_str(&format!("\\u{{{:04x}}}", c as u32)),
-            c => out.push(c),
+    for chunk in bytes.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            match c {
+                // First, so the escapes below are unambiguous: an escape a reader cannot
+                // invert is one they cannot trust.
+                '\\' => out.push_str("\\\\"),
+                // An ASCII control is one byte, so the byte's escape names it. This covers
+                // DEL.
+                c if c.is_ascii_control() => out.push_str(&format!("\\x{:02x}", c as u32)),
+                // The C1 block, which a terminal speaking 8-bit controls treats as `U+009B`
+                // being a CSI, is two bytes a character, and named as the character.
+                c if c.is_control() || is_direction_control(c) => {
+                    out.push_str(&format!("\\u{{{:04x}}}", c as u32));
+                }
+                c => out.push(c),
+            }
+        }
+        for byte in chunk.invalid() {
+            out.push_str(&format!("\\x{byte:02x}"));
         }
     }
     out
@@ -226,7 +236,7 @@ mod tests {
         // A carriage return overwrites the line already printed; NUL and DEL are controls
         // too, and so is the C1 block a terminal reads as CSI.
         assert_eq!(printable(b"a\rb\0c\x7fd"), "a\\x0db\\x00c\\x7fd");
-        assert_eq!(printable("\u{9b}[31m".as_bytes()), "\\x9b[31m");
+        assert_eq!(printable("\u{9b}[31m".as_bytes()), "\\u{009b}[31m");
         // A right-to-left override displays the rest of the line reversed.
         assert_eq!(printable("gpj.\u{202e}exe".as_bytes()), "gpj.\\u{202e}exe");
     }
@@ -239,6 +249,24 @@ mod tests {
         assert_eq!(printable(b"a\\x1bb"), "a\\\\x1bb");
         assert_eq!(printable(b"\\"), "\\\\");
         assert_ne!(printable(br"a\x1bb"), printable(b"a\x1bb"));
+    }
+
+    #[test]
+    fn a_byte_that_is_not_text_is_named_as_the_byte() {
+        // Each byte that is not UTF-8 is its own escape, so two names that differ there render
+        // differently, and neither renders as a name holding `U+FFFD`. Refusing to render one
+        // would leave a message that says less than the image does.
+        assert_eq!(printable(b"a\xffb"), "a\\xffb");
+        assert_eq!(printable(b"a\xfe\xffb"), "a\\xfe\\xffb");
+        assert_ne!(printable(b"a\xfeb"), printable(b"a\xffb"));
+        assert_eq!(printable("a\u{fffd}b".as_bytes()), "a\u{fffd}b");
+        // A truncated sequence is the bytes it holds, and the text after it reads on.
+        assert_eq!(printable(b"\xe2\x82z"), "\\xe2\\x82z");
+        assert_eq!(printable(b"caf\xc3"), "caf\\xc3");
+        // A raw `0x9b` byte and the character `U+009B`, which UTF-8 writes as two bytes, are
+        // two inputs and two renderings.
+        assert_eq!(printable(b"\x9b"), "\\x9b");
+        assert_ne!(printable(b"\x9b"), printable("\u{9b}".as_bytes()));
     }
 
     #[test]
@@ -346,13 +374,5 @@ mod tests {
                 "and still names the path: {message:?}"
             );
         }
-    }
-
-    #[test]
-    fn invalid_utf8_still_names_the_entry() {
-        // Refusing to render a name at all would leave a message that says less than the
-        // image does. The replacement character is what a lossy rendering is for.
-        assert_eq!(printable(b"caf\xc3"), "caf\u{fffd}");
-        assert_eq!(printable(b"\xff\xfe"), "\u{fffd}\u{fffd}");
     }
 }

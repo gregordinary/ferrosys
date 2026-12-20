@@ -2904,8 +2904,8 @@ mod tests {
             "path /etc/hostname has no parent directory"
         );
 
-        // A path that is not UTF-8 still names itself, with the bytes it cannot render
-        // replaced rather than the whole path withheld.
+        // A path that is not UTF-8 still names itself, each byte that is not text as its
+        // escape, rather than the whole path withheld.
         let err = build_model(
             TreeBuilder::new().file(b"/\xff\xfe/x".to_vec(), b"x".to_vec(), meta(0o644)),
             config(),
@@ -2913,7 +2913,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(
             err.to_string(),
-            "path /\u{fffd}\u{fffd}/x has no parent directory"
+            "path /\\xff\\xfe/x has no parent directory"
         );
     }
 }

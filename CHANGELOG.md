@@ -252,6 +252,8 @@ These are the changes a caller can see:
 
 ### Changed
 
+- **`printable` names a byte that is not UTF-8 as `\xNN`, and a C1 control as `\u{NNNN}`.** Two
+  names that differ render differently, and every name reads back from its text as its bytes.
 - **The `serde` feature's floor is serde 1.0.230.** The release below it, 1.0.229, is
   yanked from crates.io.
 - **What ext loses is what you accept.** `--accept-loss` reaches every property an ext filesystem

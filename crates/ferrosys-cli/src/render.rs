@@ -140,9 +140,9 @@ pub fn volume_state(dirty: bool, media_failure: bool) -> String {
 /// library — which is also what the caller wanting the *bytes* rather than the rendering
 /// reaches for, so the two never disagree about where a label ends.
 ///
-/// The field is bytes, not guaranteed text, so a non-UTF-8 label renders with the
-/// replacement character rather than failing — the same forensic reading the reader gives
-/// a label it did not write.
+/// The field is bytes, not guaranteed text, so a byte of a label that is not UTF-8 renders as
+/// its escape rather than failing — the same forensic reading the reader gives a label it did
+/// not write.
 #[must_use]
 pub fn label(name: &[u8; 16]) -> Option<String> {
     let name = unpadded(name);
@@ -337,10 +337,10 @@ mod tests {
         );
         // An empty field is no label at all.
         assert_eq!(label(&[0u8; 16]), None);
-        // A non-UTF-8 label renders lossily rather than failing.
+        // A non-UTF-8 label renders its byte as an escape rather than failing.
         assert_eq!(
             label(b"a\xffb\0\0\0\0\0\0\0\0\0\0\0\0\0").as_deref(),
-            Some("a\u{fffd}b")
+            Some("a\\xffb")
         );
         // A control byte in a label is escaped, not sent to the terminal raw.
         assert_eq!(

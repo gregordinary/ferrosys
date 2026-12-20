@@ -3139,9 +3139,9 @@ mod tests {
 
     #[test]
     fn a_value_typed_on_the_command_line_is_named_escaped() {
-        // A control character in a token reaches a message as the escape that names it, and a
-        // byte that is not UTF-8 as the character that stands for one: an argument never moves
-        // the terminal the message is read on.
+        // A control character in a token reaches a message as the escape that names it, and so
+        // does a byte that is not UTF-8: an argument never moves the terminal the message is
+        // read on.
         let said = |argv: &[&[u8]]| {
             let argv = argv
                 .iter()
@@ -3163,8 +3163,8 @@ mod tests {
                 &[b"format", b"--si\x1bze", b"out.img"],
                 "--si\\x1bze: not an option",
             ),
-            (&[b"format", b"-\xc2\x9b"], "-\\x9b: not an option"),
-            (&[b"help", b"\xff\n"], "\u{fffd}\\x0a: not a command"),
+            (&[b"format", b"-\xc2\x9b"], "-\\u{009b}: not an option"),
+            (&[b"help", b"\xff\n"], "\\xff\\x0a: not a command"),
             (
                 &[
                     b"format",
