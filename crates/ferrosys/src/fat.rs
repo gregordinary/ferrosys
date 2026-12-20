@@ -119,8 +119,8 @@ pub use model::{
 };
 pub use name::{MAX_NAME_UNITS, NameError};
 pub use read::{
-    Anomaly, Category, Entry, Location, Node, OpenOptions, ReadError, Reader, ScanReport, Storage,
-    Times, WalkEntry,
+    Anomaly, Category, Deleted, Entry, Location, Node, OpenOptions, ReadError, Reader, ScanReport,
+    Storage, Times, WalkEntry,
 };
 
 pub use geometry::{

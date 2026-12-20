@@ -88,6 +88,9 @@ use super::ondisk::{
 };
 use super::table;
 
+mod deleted;
+pub use deleted::Deleted;
+
 /// The subsystem a deviation was found in.
 ///
 /// A FAT volume has six, and they are not ext's: there is no superblock, no group

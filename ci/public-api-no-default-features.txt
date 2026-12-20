@@ -632,6 +632,7 @@ pub fn ferrosys::TreeBuilder::symlink(self, path: impl Into<Vec<u8>>, target: im
 pub fn ferrosys::TreeBuilder::xattr(self, name: impl Into<Vec<u8>>, value: impl Into<Vec<u8>>) -> Self
 pub fn ferrosys::TreeEntry::new(path: Vec<u8>, kind: NodeKind, node: N) -> Self in impl<N> ferrosys::TreeEntry<N>
 pub fn ferrosys::TreeEntry::shared(self, id: u64) -> Self in impl<N> ferrosys::TreeEntry<N>
+pub fn ferrosys::TreeError::not_found(family: Family, path: &[u8]) -> Self
 pub fn ferrosys::Usage::new(unit: u64, total: u64, free: u64) -> Self
 pub fn ferrosys::crc32c(seed: u32, data: &[u8]) -> u32
 pub fn ferrosys::detect<R: Read + Seek>(src: R) -> Result<Filesystem, DetectError>

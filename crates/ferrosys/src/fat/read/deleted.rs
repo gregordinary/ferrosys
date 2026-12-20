@@ -1,0 +1,528 @@
+//! The entries a FAT directory holds for what was deleted from it, and the bytes a deleted
+//! file's clusters still hold.
+//!
+//! Reads the volume through the [`Reader`] and writes nothing to it.
+//!
+//! # What a deleted entry is
+//!
+//! A short entry whose first byte is the format's deletion mark, `0xE5`, met before the
+//! directory's end marker. Its other fields are read as a live entry's are: its attributes,
+//! times, first cluster and length are what the entry held when it was deleted, as the driver
+//! that deleted it left them.
+//!
+//! The mark overwrites the short name's first byte, and the ordinal byte of each long-name slot
+//! in front of it. Each slot keeps its checksum, which is over all eleven bytes of the short
+//! name, the first included. Each step of that checksum is a rotation and then an addition, so
+//! each value of the first byte gives a different checksum, and a deleted long-name run gives
+//! back the byte the mark overwrote. The checksum is spent doing that and no longer ties the
+//! run to the entry, so what ties it is where it sits: the deleted long-name slots immediately
+//! in front of the entry, carrying one checksum, back to the slot that holds the end of the
+//! name, padded after it as the format pads a name. A run whose checksum gives a byte no short
+//! name begins with is some other entry's, and the entry has no long name.
+//!
+//! Without a long name the first byte is lost, and the short name is written with `?` there:
+//! a character no short name holds, so it cannot be read as one that was there.
+//!
+//! # Deleted directories
+//!
+//! [`Reader::walk_deleted`] reads a deleted directory's entries as well, where the cluster its
+//! entry names is still free and still begins with the directory's own `.` entry naming that
+//! cluster. That cluster is all of the directory read: a FAT directory records no length and its
+//! chain is gone, so its first cluster is as much of it as the volume still names.
+
+use std::io::{Read, Seek, Write};
+use std::ops::ControlFlow;
+
+use super::super::name::{MAX_NAME_UNITS, is_reserved_short_byte_at};
+use super::super::ondisk::{
+    Attributes as DirAttributes, DirEntry, LFN_CHARS_PER_ENTRY, LFN_MAX_ENTRIES, LFN_PADDING,
+    LfnEntry, NAME_DELETED, NAME_END,
+};
+use super::super::table;
+use super::{
+    DOT_NAMES, Node, ReadError, Reader, Storage, decode_utf16, first_cluster, node_of, raw_bytes,
+    render_short,
+};
+use crate::deleted::{DeletedRun, DeletedWalkEntry, Dir};
+use crate::path::is_hostile_component;
+
+/// What a short name's lost first byte is written as: a character the format reserves in a
+/// short name, so it stands for a byte that is not known rather than for one that was there.
+const LOST_BYTE: u8 = b'?';
+
+/// One deleted directory entry: the name it held, what it described, where it sits, and what
+/// its clusters are now.
+#[derive(Clone, PartialEq, Eq, Debug)]
+#[non_exhaustive]
+pub struct Deleted {
+    /// The name the entry held: its long name where a deleted long-name run is its own, and
+    /// otherwise its short name, rendered with its dot and with `?` for its first byte.
+    ///
+    /// Always a name a directory can hold. An entry whose name is `.` or `..`, or carries a
+    /// path separator or a NUL, is not listed, so a path built by joining this onto its
+    /// directory's stays inside the tree, as a live entry's does.
+    pub name: Vec<u8>,
+    /// The short name, rendered with its dot and the padding trimmed. Its first byte is the one
+    /// the long name's checksum gives, or `?` where the entry has no long name to give it.
+    pub short_name: Vec<u8>,
+    /// Whether [`name`](Self::name) came from long-name slots. Where it did not, the short
+    /// name's first byte is lost.
+    pub has_long_name: bool,
+    /// What the entry described, built as a live entry's node is: its attributes, its length,
+    /// its first cluster, and its times.
+    pub node: Node,
+    /// Which slot of its directory the entry is, counting from zero.
+    pub index: u32,
+    /// The clusters the entry names and how many of them are free now, or `None` where it
+    /// names none the cluster heap holds: an empty file, or a first cluster past the heap.
+    pub run: Option<DeletedRun>,
+}
+
+impl<R: Read + Seek> Reader<R> {
+    /// The deleted entries of directory `dir`, in the order they sit in it.
+    ///
+    /// The directory is read up to its end marker. A slot past the marker is not reached by
+    /// any read of the directory, so nothing there is listed.
+    ///
+    /// # Errors
+    ///
+    /// [`ReadError::NotADirectory`] where `dir` is not one, [`ReadError::WalkTooLarge`] where
+    /// it holds more deleted entries than [`Limits::max_walk_entries`](crate::Limits) and the
+    /// volume's directory capacity allow, a [`ReadError`] where its storage or the allocation
+    /// table cannot be read, and, under [`ReadPolicy::Strict`](crate::ReadPolicy::Strict), a
+    /// fault in its chain.
+    pub fn deleted(&mut self, dir: &Node) -> Result<Vec<Deleted>, ReadError> {
+        if !dir.is_dir() {
+            return Err(ReadError::NotADirectory { path: Vec::new() });
+        }
+        let mut out = Vec::new();
+        self.deleted_in(dir, None, self.deleted_cap(), &mut out)?;
+        Ok(out)
+    }
+
+    /// Every deleted entry the volume holds: those of each directory a [`walk`](Self::walk)
+    /// reaches, and those of each deleted directory among them, as far down as deleted
+    /// directories go.
+    ///
+    /// A directory's entries come in the order they sit, and a deleted directory's own come
+    /// after its directory's. A deleted directory is read where the cluster its entry names is
+    /// free and begins with its `.` entry naming that cluster, once whichever entries name it,
+    /// and only where its path is no longer than the 4096 bytes a walk builds.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`walk`](Self::walk) and of [`deleted`](Self::deleted), and
+    /// [`ReadError::WalkTooLarge`] where the volume holds more deleted entries than the bounds
+    /// [`deleted`](Self::deleted) names allow in all.
+    pub fn walk_deleted(&mut self) -> Result<Vec<DeletedWalkEntry<Deleted>>, ReadError> {
+        let mut live = vec![Dir {
+            path: Vec::new(),
+            node: self.root(),
+            deleted: None,
+        }];
+        self.walk_with::<ReadError>(|_, entry| {
+            if entry.node.is_dir() {
+                live.push(Dir {
+                    path: entry.path,
+                    node: entry.node,
+                    deleted: None,
+                });
+            }
+            Ok(())
+        })?;
+        let (clusters, cap) = (self.layout.clusters, self.deleted_cap());
+        crate::deleted::walk(
+            live,
+            clusters,
+            cap,
+            |dir, room| {
+                let mut found = Vec::new();
+                let read = self.deleted_in(&dir.node, dir.deleted, room, &mut found)?;
+                Ok::<_, ReadError>(read.then_some(found))
+            },
+            |entry: &Deleted| &entry.name,
+            |entry| match entry.run {
+                Some(run) if entry.node.is_dir() && run.is_free() => Some((entry.node, run.first)),
+                _ => None,
+            },
+        )
+    }
+
+    /// Fill `buf` from `offset` in a deleted file's bytes as its run holds them, returning how
+    /// many bytes were placed. A short fill means the file ends there.
+    ///
+    /// The file is as long as its entry records, as far as its run reaches: a run the cluster
+    /// heap ends inside holds what is before the end. A directory, and an entry with no run,
+    /// hold no bytes here. The run is read whatever its clusters hold now, so where
+    /// [`DeletedRun::free`] is short of [`DeletedRun::clusters`], part of what this gives is
+    /// whatever was allocated there since.
+    ///
+    /// # Errors
+    ///
+    /// A [`ReadError`] where the source cannot be read, and, under
+    /// [`ReadPolicy::Strict`](crate::ReadPolicy::Strict), where it ends before the run does;
+    /// a lenient read gives zeros for the bytes past its end.
+    pub fn read_deleted_into(
+        &mut self,
+        entry: &Deleted,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, ReadError> {
+        let len = self.deleted_length(entry);
+        let Some(run) = entry.run else {
+            return Ok(0);
+        };
+        if offset >= len || buf.is_empty() {
+            return Ok(0);
+        }
+        let per = u64::from(self.layout.bytes_per_cluster());
+        let want = buf
+            .len()
+            .min(usize::try_from(len - offset).unwrap_or(usize::MAX));
+        let mut done = 0usize;
+        while done < want {
+            let at = offset + done as u64;
+            // Inside the run, which the heap holds whole: `len` is at most the run's bytes.
+            let cluster = run.first + (at / per) as u32;
+            let within = (at % per) as usize;
+            let take = (per as usize - within).min(want - done);
+            let (bytes, short) = self.read_cluster(cluster)?;
+            if let Some(short) = short {
+                self.pass_contents(&entry.node, short)?;
+            }
+            let held = bytes.len().saturating_sub(within).min(take);
+            let out = &mut buf[done..done + take];
+            out[..held].copy_from_slice(&bytes[within..within + held]);
+            out[held..].fill(0);
+            done += take;
+        }
+        Ok(done)
+    }
+
+    /// Stream a deleted file's bytes into `out`, as [`read_deleted_into`](Self::read_deleted_into)
+    /// gives them, returning how many were written.
+    ///
+    /// # Errors
+    ///
+    /// [`ReadError::FileTooLarge`] where what the run gives is longer than
+    /// [`Limits::max_file_bytes`](crate::Limits), the errors of
+    /// [`read_deleted_into`](Self::read_deleted_into), and whatever `out` returns.
+    pub fn read_deleted_to(&mut self, entry: &Deleted, out: impl Write) -> Result<u64, ReadError> {
+        let len = self.deleted_length(entry);
+        if len > self.limits.max_file_bytes {
+            return Err(ReadError::FileTooLarge {
+                size: len,
+                limit: self.limits.max_file_bytes,
+            });
+        }
+        let window = self.layout.bytes_per_cluster() as usize;
+        crate::io::stream(len, window, out, |at, buf| {
+            self.read_deleted_into(entry, at, buf)
+        })
+    }
+
+    /// How many bytes [`read_deleted_into`](Self::read_deleted_into) gives of `entry`: the
+    /// length its entry records, as far as its run holds it, and none for a directory or an
+    /// entry with no run.
+    #[must_use]
+    pub fn deleted_length(&self, entry: &Deleted) -> u64 {
+        match entry.run {
+            Some(run) if !entry.node.is_dir() => u64::from(entry.node.size)
+                .min(u64::from(run.clusters) * u64::from(self.layout.bytes_per_cluster())),
+            _ => 0,
+        }
+    }
+
+    /// The most deleted entries one listing holds: what a caller allowed a walk, and the most
+    /// names the volume's directories could hold.
+    fn deleted_cap(&self) -> usize {
+        self.limits.max_walk_entries.min(self.max_names())
+    }
+
+    /// The deleted entries of `node` onto `out`, at most `cap` of them, answering whether the
+    /// directory was read.
+    ///
+    /// `own` is the cluster a deleted directory's `.` entry must name, and `None` for a live
+    /// directory. A deleted directory whose first slot is not that `.` entry is not read, and a
+    /// fault where its chain would go on is where it ends, since a deleted directory's chain is
+    /// free. A live directory's chain fault answers to the policy, as a listing's does.
+    fn deleted_in(
+        &mut self,
+        node: &Node,
+        own: Option<u32>,
+        cap: usize,
+        out: &mut Vec<Deleted>,
+    ) -> Result<bool, ReadError> {
+        let fat_type = self.layout.fat_type;
+        // The deleted long-name slots immediately in front of the slot being read, nearest last.
+        let mut slots: Vec<LfnEntry> = Vec::new();
+        let mut read = true;
+        let fault = self.for_each_slot::<ReadError>(node, None, |reader, slot| {
+            let entry = slot.entry;
+            if let Some(own) = own
+                && slot.index == 0
+            {
+                read = entry.name == *DOT_NAMES[0]
+                    && entry.attributes.contains(DirAttributes::DIRECTORY)
+                    && first_cluster(&entry, fat_type) == own;
+                return Ok(if read {
+                    ControlFlow::Continue(())
+                } else {
+                    ControlFlow::Break(())
+                });
+            }
+            match entry.name[0] {
+                NAME_END => return Ok(ControlFlow::Break(())),
+                NAME_DELETED if entry.attributes.is_long_name() => {
+                    if slots.len() == LFN_MAX_ENTRIES {
+                        slots.remove(0);
+                    }
+                    slots.push(LfnEntry::read_from(&raw_bytes(&entry))?);
+                }
+                NAME_DELETED => {
+                    let run = std::mem::take(&mut slots);
+                    // A label is the volume's name and not an entry of the tree, deleted or not.
+                    if !entry.attributes.contains(DirAttributes::VOLUME_ID)
+                        && let Some(found) = reader.deleted_entry(&entry, slot.index, &run)?
+                    {
+                        if out.len() >= cap {
+                            return Err(ReadError::WalkTooLarge {
+                                limit: reader.deleted_cap(),
+                            });
+                        }
+                        out.push(found);
+                    }
+                }
+                _ => slots.clear(),
+            }
+            Ok(ControlFlow::Continue(()))
+        })?;
+        if own.is_none()
+            && let Some(fault) = fault
+        {
+            self.pass(fault)?;
+        }
+        Ok(read)
+    }
+
+    /// The deleted entry `entry` is, at slot `index`, with `slots` the deleted long-name slots
+    /// immediately in front of it, or `None` where its name is not one a directory can hold.
+    fn deleted_entry(
+        &mut self,
+        entry: &DirEntry,
+        index: u32,
+        slots: &[LfnEntry],
+    ) -> Result<Option<Deleted>, ReadError> {
+        let charset = self.charset;
+        let long = long_name(&entry.name, slots);
+        let mut field = entry.name;
+        field[0] = long.as_ref().map_or(LOST_BYTE, |(_, first)| *first);
+        let short_name = charset.decode(&render_short(&field, entry.case_flags, charset));
+        let (name, has_long_name) = match long {
+            Some((units, _)) => (decode_utf16(&units).0, true),
+            None => (short_name.clone(), false),
+        };
+        if is_hostile_component(&name) {
+            return Ok(None);
+        }
+        let node = node_of(entry, self.layout.fat_type);
+        let run = self.deleted_run(&node)?;
+        Ok(Some(Deleted {
+            name,
+            short_name,
+            has_long_name,
+            node,
+            index,
+            run,
+        }))
+    }
+
+    /// The clusters a deleted entry's node names, presumed contiguous, and how many of them
+    /// the allocation table records as free.
+    fn deleted_run(&mut self, node: &Node) -> Result<Option<DeletedRun>, ReadError> {
+        let Storage::Chain(first) = node.storage else {
+            return Ok(None);
+        };
+        let heap = self.layout.clusters;
+        if first < 2 || first - 2 >= heap {
+            return Ok(None);
+        }
+        let per = u64::from(self.layout.bytes_per_cluster()).max(1);
+        let length = if node.is_dir() {
+            1
+        } else {
+            u64::from(node.size).div_ceil(per).max(1)
+        };
+        let left = u64::from(heap - (first - 2));
+        // At most `left`, which is a cluster count and so a `u32`.
+        let clusters = length.min(left) as u32;
+        let mut free = 0;
+        for cluster in first..first + clusters {
+            if self.table_entry(cluster)? == table::FREE {
+                free += 1;
+            }
+        }
+        Ok(Some(DeletedRun {
+            first,
+            clusters,
+            declared: false,
+            free,
+        }))
+    }
+}
+
+/// The long name a deleted run of long-name slots holds for the short name field `field`, and
+/// the first byte its checksum gives that field, or `None` where the run is not the entry's.
+///
+/// `slots` are the deleted long-name slots immediately in front of the entry, nearest last.
+/// Nearest is the name's first thirteen units, so they are taken from the back, while their
+/// checksum is the nearest one's, up to and including the slot that holds the end of the name.
+fn long_name(field: &[u8; 11], slots: &[LfnEntry]) -> Option<(Vec<u16>, u8)> {
+    let checksum = slots.last()?.checksum;
+    let mut units = Vec::with_capacity(slots.len() * LFN_CHARS_PER_ENTRY);
+    for slot in slots.iter().rev() {
+        if slot.checksum != checksum {
+            break;
+        }
+        units.extend_from_slice(&slot.name);
+        if slot.name.iter().any(|&u| u == 0 || u == LFN_PADDING) {
+            break;
+        }
+    }
+    // A name ends at a zero unit and is padded after it, or fills its slots exactly. A run
+    // padded otherwise is not a name as the format writes one.
+    if let Some(end) = units.iter().position(|&u| u == 0 || u == LFN_PADDING) {
+        let after = if units[end] == 0 { end + 1 } else { end };
+        if !units[after..].iter().all(|&u| u == LFN_PADDING) {
+            return None;
+        }
+        units.truncate(end);
+    }
+    if units.is_empty() || units.len() > MAX_NAME_UNITS {
+        return None;
+    }
+    let first = first_byte(field, checksum);
+    begins_short_name(first).then_some((units, first))
+}
+
+/// The first byte of the short name field `field` that gives `checksum`, the rest of the
+/// field as it stands.
+///
+/// The checksum folds the field's bytes in order, each step rotating the running value right
+/// by one and adding the next byte, starting from zero, so after the first step the value is
+/// the first byte. Each later step is undone from the checksum back: subtract the byte, rotate
+/// left by one.
+fn first_byte(field: &[u8; 11], checksum: u8) -> u8 {
+    field[1..]
+        .iter()
+        .rev()
+        .fold(checksum, |sum, &byte| sum.wrapping_sub(byte).rotate_left(1))
+}
+
+/// Whether a short name field may begin with `byte`: not either mark a first byte is read as,
+/// not a lower-case letter, which a short name stores in upper case, and not a byte the
+/// format reserves there.
+fn begins_short_name(byte: u8) -> bool {
+    byte != NAME_END
+        && byte != NAME_DELETED
+        && !byte.is_ascii_lowercase()
+        && !is_reserved_short_byte_at(byte, 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fat::ondisk::lfn_checksum;
+
+    #[test]
+    fn the_first_byte_comes_back_from_the_checksum_for_every_value_it_can_take() {
+        let mut field = *b"LONGNA~1TXT";
+        for byte in 0..=u8::MAX {
+            field[0] = byte;
+            assert_eq!(first_byte(&field, lfn_checksum(&field)), byte);
+        }
+    }
+
+    #[test]
+    fn each_first_byte_gives_its_own_checksum() {
+        let mut field = *b"XHORT   TXT";
+        let mut seen = [false; 256];
+        for byte in 0..=u8::MAX {
+            field[0] = byte;
+            let sum = usize::from(lfn_checksum(&field));
+            assert!(!seen[sum], "two first bytes give checksum {sum:#04x}");
+            seen[sum] = true;
+        }
+    }
+
+    fn slot(units: &str, checksum: u8) -> LfnEntry {
+        let mut name = [LFN_PADDING; LFN_CHARS_PER_ENTRY];
+        let text: Vec<u16> = units.encode_utf16().collect();
+        name[..text.len()].copy_from_slice(&text);
+        if text.len() < LFN_CHARS_PER_ENTRY {
+            name[text.len()] = 0;
+        }
+        LfnEntry {
+            order: NAME_DELETED,
+            name,
+            checksum,
+        }
+    }
+
+    #[test]
+    fn a_run_in_front_of_its_entry_gives_the_name_and_the_first_byte() {
+        let field = *b"LONGNA~1TXT";
+        let checksum = lfn_checksum(&field);
+        let mut deleted = field;
+        deleted[0] = NAME_DELETED;
+        // As they sit: the slot with the name's end first, then the one nearest the entry.
+        let slots = [slot("ort.txt", checksum), slot("Long Name Rep", checksum)];
+        let (units, first) = long_name(&deleted, &slots).expect("the run is the entry's");
+        assert_eq!(String::from_utf16(&units).unwrap(), "Long Name Report.txt");
+        assert_eq!(first, b'L');
+    }
+
+    #[test]
+    fn a_slot_with_another_checksum_ends_the_run_before_it() {
+        let field = *b"SHORTN~1TXT";
+        let checksum = lfn_checksum(&field);
+        let slots = [
+            slot("other", checksum.wrapping_add(1)),
+            slot("a.txt", checksum),
+        ];
+        let (units, _) = long_name(&field, &slots).expect("the nearest slot is a whole name");
+        assert_eq!(String::from_utf16(&units).unwrap(), "a.txt");
+    }
+
+    #[test]
+    fn a_run_whose_checksum_gives_a_byte_no_short_name_begins_with_is_not_the_entrys() {
+        let mut field = *b"?ONGNA~1TXT";
+        // A checksum that solves to a lower-case letter in the first byte.
+        field[0] = b'a';
+        let checksum = lfn_checksum(&field);
+        assert!(long_name(&field, &[slot("anything", checksum)]).is_none());
+        // And to a space, which would be the name beginning with its own padding.
+        field[0] = b' ';
+        let checksum = lfn_checksum(&field);
+        assert!(long_name(&field, &[slot("anything", checksum)]).is_none());
+    }
+
+    #[test]
+    fn a_run_padded_otherwise_than_the_format_pads_is_not_a_name() {
+        let field = *b"BADPAD~1TXT";
+        let checksum = lfn_checksum(&field);
+        let mut torn = slot("ab", checksum);
+        torn.name[5] = u16::from(b'x');
+        assert!(long_name(&field, &[torn]).is_none());
+    }
+
+    #[test]
+    fn a_name_that_fills_its_slots_exactly_is_the_whole_run() {
+        let field = *b"THIRTE~1   ";
+        let checksum = lfn_checksum(&field);
+        let full = "thirteen char";
+        assert_eq!(full.len(), LFN_CHARS_PER_ENTRY);
+        let (units, _) = long_name(&field, &[slot(full, checksum)]).expect("a whole name");
+        assert_eq!(String::from_utf16(&units).unwrap(), full);
+    }
+}

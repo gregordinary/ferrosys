@@ -163,8 +163,8 @@ pub use materialize::{
 pub use model::{MAX_DIRECTORY_BYTES, MAX_DIRECTORY_ENTRIES, ModelError, TimeField};
 pub use name::{MAX_NAME_UNITS, NameError};
 pub use read::{
-    Anomaly, Category, Entry, Location, Node, ReadError, Reader, ScanReport, Storage, Times,
-    WalkEntry,
+    Anomaly, Category, Deleted, Entry, Location, Node, ReadError, Reader, ScanReport, Storage,
+    Times, WalkEntry,
 };
 
 // The crate root's family-agnostic vocabulary, reached from here as well, so a caller

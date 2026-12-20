@@ -263,6 +263,21 @@ These are the changes a caller can see:
   a timeline from. A time the image does not record, or that the read filled in, is `0`.
 - **`Property::key` and `Property::ALL`**: a property's name in a document, which
   `--accept-loss` reads, and every property there is.
+- **`fat::Reader::deleted` and `fat::Reader::walk_deleted`, and the same on `exfat::Reader`.**
+  The entries a FAT or exFAT directory holds for what was deleted from it: each one's name, its
+  node as a live entry's is built, its slot, and its `DeletedRun`. A walk reads every live
+  directory's, and each deleted directory's where its clusters are free. On FAT a deleted
+  long-name run gives back the short name's first byte, through its checksum, and without one the
+  byte is written `?`. On exFAT, `exfat::Deleted::intact` says whether the set's checksum holds
+  with its in-use bits set back.
+- **`DeletedRun`**: the clusters a deleted entry names, whether its entry declares them or the
+  reader presumes them contiguous, and how many are free now. **`DeletedWalkEntry`** is what a
+  walk reaches: the path, the family's entry, and the deleted directory it was found in, by that
+  directory's first cluster.
+- **`read_deleted_into`, `read_deleted_to` and `deleted_length`** on both readers read a deleted
+  file's bytes from its run.
+- **`TreeError::not_found`**: what `FsTree::find` answers for a path that names nothing, for a
+  tree implemented outside the crate.
 
 ### Changed
 

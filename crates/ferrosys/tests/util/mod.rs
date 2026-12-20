@@ -222,6 +222,8 @@ const PINNED: &[(&str, Suite, &[&str])] = &[
     ("mcopy", Suite::Mtools, &["--version"]),
     ("mdir", Suite::Mtools, &["--version"]),
     ("mmd", Suite::Mtools, &["--version"]),
+    ("mdel", Suite::Mtools, &["--version"]),
+    ("mdeltree", Suite::Mtools, &["--version"]),
     ("mlabel", Suite::Mtools, &["--version"]),
     ("minfo", Suite::Mtools, &["--version"]),
     ("mtype", Suite::Mtools, &["--version"]),

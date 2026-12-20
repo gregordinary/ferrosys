@@ -78,7 +78,7 @@ impl EntryType {
     pub const VENDOR_ALLOCATION: Self = Self(0xE1);
 
     /// Bit 7: the entry holds something. Cleared marks the slot free for reuse.
-    const IN_USE: u8 = 0x80;
+    pub(crate) const IN_USE: u8 = 0x80;
 
     /// Bit 6: the entry continues the set the entry before it opened.
     const SECONDARY: u8 = 0x40;

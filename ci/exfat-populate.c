@@ -36,6 +36,7 @@
  *   grow PATH SIZE      extend an existing file to SIZE bytes without writing them, so
  *                       its ValidDataLength stays behind its DataLength
  *   unlink PATH         remove a file
+ *   rmdir PATH          remove a directory, which must be empty
  *   label TEXT          set the volume label to the rest of the line
  *
  * `write`'s pattern is a little-endian 32-bit counter: the four bytes at offset 4*j are
@@ -157,7 +158,8 @@ static void cmd_grow(const char *path, uint64_t size)
 	exfat_put_node(&ef, node);
 }
 
-static void cmd_unlink(const char *path)
+/* Remove the node at `path` by `remove`: the library's call for a file, or for a directory. */
+static void cmd_remove(const char *path, int (*remove)(struct exfat *, struct exfat_node *))
 {
 	struct exfat_node *node;
 	int rc;
@@ -165,7 +167,7 @@ static void cmd_unlink(const char *path)
 	rc = exfat_lookup(&ef, &node, path);
 	if (rc != 0)
 		fail(path, rc);
-	rc = exfat_unlink(&ef, node);
+	rc = remove(&ef, node);
 	exfat_put_node(&ef, node);
 	if (rc != 0)
 		fail(path, rc);
@@ -270,7 +272,9 @@ static void run(FILE *script)
 		} else if (strcmp(field[0], "grow") == 0 && fields == 3) {
 			cmd_grow(field[1], number(field[2], "size", lineno));
 		} else if (strcmp(field[0], "unlink") == 0 && fields == 2) {
-			cmd_unlink(field[1]);
+			cmd_remove(field[1], exfat_unlink);
+		} else if (strcmp(field[0], "rmdir") == 0 && fields == 2) {
+			cmd_remove(field[1], exfat_rmdir);
 		} else if (strcmp(field[0], "label") == 0 && fields >= 2) {
 			int rc = exfat_set_label(&ef, rest_of_line(raw));
 			if (rc != 0)

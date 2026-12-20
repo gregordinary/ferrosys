@@ -88,6 +88,9 @@ use super::ondisk::{
     utc_offset_minutes,
 };
 
+mod deleted;
+pub use deleted::Deleted;
+
 /// The most bytes of an up-case table this reader loads.
 ///
 /// A table maps the Basic Multilingual Plane and nothing beyond it, so 65536 units — 131072

@@ -244,6 +244,14 @@ mod cache;
 #[cfg(any(feature = "fat", feature = "exfat"))]
 mod cluster_set;
 
+// What a deleted entry's clusters are now. FAT and exFAT both record a deleted file as an entry
+// naming a first cluster and a length, so one type answers for both; how a family finds its
+// deleted entries, and what it reads the run's state from, stays with the family.
+#[cfg(any(feature = "fat", feature = "exfat"))]
+mod deleted;
+#[cfg(any(feature = "fat", feature = "exfat"))]
+pub use deleted::{DeletedRun, DeletedWalkEntry};
+
 // The byte boundary, in both directions. Deciding what a byte is, and finding the structure
 // that holds it, belong to the family; seeking to an offset and moving exactly that many
 // bytes is the same operation for every one of them, and so is the checked arithmetic that

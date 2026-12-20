@@ -3730,3 +3730,290 @@ mod fitted {
         }
     }
 }
+
+/// What a deleting driver leaves of an entry, and what the reader reads back from it.
+///
+/// mtools fills a volume of each type, the reader records every entry, mtools deletes a long
+/// name, an 8.3 name, a file in a directory that stays, and a directory with a file in it, and
+/// then writes a file over part of what was freed, into a directory of its own so that what it
+/// takes is clusters and not the deleted entries' slots. Each deleted entry is held to the entry the
+/// reader read before the delete: the pinned `mdel` writes its mark and changes nothing else
+/// (observed), so the two describe one node, and the short name the checksum gives back is the
+/// one that was there.
+#[cfg(feature = "fat")]
+mod deleted {
+    use super::util::{available, tool};
+    use ferrosys::fat::{Entry, Node, Reader, Storage};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::fs::File;
+    use std::path::Path;
+
+    /// One volume: its type, its size, and its cluster size in sectors.
+    struct Row {
+        fat: u32,
+        kib: u64,
+        sectors_per_cluster: u32,
+    }
+
+    /// One of each type. The FAT32 row is one sector a cluster, which is what puts that type's
+    /// cluster floor within forty mebibytes.
+    const ROWS: &[Row] = &[
+        Row {
+            fat: 12,
+            kib: 2048,
+            sectors_per_cluster: 4,
+        },
+        Row {
+            fat: 16,
+            kib: 16384,
+            sectors_per_cluster: 4,
+        },
+        Row {
+            fat: 32,
+            kib: 40960,
+            sectors_per_cluster: 1,
+        },
+    ];
+
+    const DIRS: &[&str] = &["Photos Folder", "Docs", "Fresh"];
+
+    /// The files written, and how long each is.
+    const FILES: &[(&str, usize)] = &[
+        ("Long Name Report.txt", 10_000),
+        ("SHORT.TXT", 100),
+        ("keep.txt", 700),
+        ("Photos Folder/inner picture.jpg", 5_000),
+        ("Docs/report draft.doc", 3_000),
+        ("Docs/kept.doc", 1_500),
+        ("Fresh/seed.txt", 10),
+    ];
+
+    /// What `mdel` removes, and the one tree `mdeltree` removes.
+    const DELETE: &[&str] = &["Long Name Report.txt", "SHORT.TXT", "Docs/report draft.doc"];
+    const DELETE_TREE: &str = "Photos Folder";
+
+    /// Each path a deleted walk reaches, the path it had before, and whether it sits in a
+    /// deleted directory. The 8.3 name has no long name to give its first byte back. The file
+    /// in the deleted directory is reached where the directory's cluster is still free.
+    const EXPECT: &[(&str, &str, bool)] = &[
+        ("/Long Name Report.txt", "/Long Name Report.txt", false),
+        ("/?HORT.TXT", "/SHORT.TXT", false),
+        ("/Photos Folder", "/Photos Folder", false),
+        (
+            "/Photos Folder/inner picture.jpg",
+            "/Photos Folder/inner picture.jpg",
+            true,
+        ),
+        ("/Docs/report draft.doc", "/Docs/report draft.doc", false),
+    ];
+
+    /// A file's bytes: a little-endian counter, so a read from the wrong cluster reads a word
+    /// naming where it should have been.
+    fn payload(len: usize, seed: u32) -> Vec<u8> {
+        (0..len.div_ceil(4) as u32)
+            .flat_map(|j| (j + seed).to_le_bytes())
+            .take(len)
+            .collect()
+    }
+
+    fn mtools(image: &Path, command: &str, args: &[String]) {
+        let status = tool(command)
+            .arg("-i")
+            .arg(image)
+            .args(args)
+            .status()
+            .unwrap_or_else(|e| panic!("spawn {command}: {e}"));
+        assert!(status.success(), "{command} {args:?} failed");
+    }
+
+    fn build(row: &Row, work: &Path) -> std::path::PathBuf {
+        let image = work.join(format!("fat{}.img", row.fat));
+        let status = tool("mkfs.fat")
+            .args(["--invariant", "-F", &row.fat.to_string()])
+            .args(["-s", &row.sectors_per_cluster.to_string(), "-C"])
+            .arg(&image)
+            .arg(row.kib.to_string())
+            .output()
+            .expect("spawn mkfs.fat");
+        assert!(status.status.success(), "mkfs.fat -F {} failed", row.fat);
+        let dirs: Vec<String> = DIRS.iter().map(|d| format!("::/{d}")).collect();
+        mtools(&image, "mmd", &dirs);
+        for (seed, (path, len)) in FILES.iter().enumerate() {
+            let local = work.join(format!("payload{seed}"));
+            std::fs::write(&local, payload(*len, seed as u32)).expect("write the payload");
+            mtools(
+                &image,
+                "mcopy",
+                &[local.display().to_string(), format!("::/{path}")],
+            );
+        }
+        image
+    }
+
+    /// Every entry of the fixture's directories, by path.
+    fn entries(reader: &mut Reader<File>) -> BTreeMap<String, Entry> {
+        let mut out = BTreeMap::new();
+        let mut dirs = vec![(String::new(), reader.root())];
+        while let Some((path, dir)) = dirs.pop() {
+            for entry in reader.read_dir(&dir).expect("read a live directory") {
+                let child = format!("{path}/{}", String::from_utf8_lossy(&entry.name));
+                if entry.node.is_dir() {
+                    dirs.push((child.clone(), entry.node));
+                }
+                out.insert(child, entry);
+            }
+        }
+        out
+    }
+
+    /// Every cluster a live chain holds, directories' and the FAT32 root's included.
+    fn live_clusters(reader: &mut Reader<File>) -> BTreeSet<u32> {
+        let mut nodes: Vec<Node> = entries(reader).into_values().map(|e| e.node).collect();
+        nodes.push(reader.root());
+        let mut out = BTreeSet::new();
+        for node in nodes {
+            if let Storage::Chain(start) = node.storage {
+                out.extend(reader.chain(start).expect("a live chain"));
+            }
+        }
+        out
+    }
+
+    fn tools_present() -> bool {
+        ["mkfs.fat", "mcopy", "mmd", "mdel", "mdeltree"]
+            .iter()
+            .all(|t| available(t))
+    }
+
+    #[test]
+    fn a_deleted_entry_is_the_entry_that_was_there_less_its_mark() {
+        if !tools_present() {
+            return;
+        }
+        let mut reused_anywhere = false;
+        let mut descended_anywhere = false;
+        for row in ROWS {
+            let work = tempfile::tempdir().expect("a work directory");
+            let image = build(row, work.path());
+            let what = format!("FAT{}", row.fat);
+
+            let mut before = Reader::open(File::open(&image).expect("open")).expect("strict open");
+            let live = entries(&mut before);
+            // The premise the content check rests on: on a volume written once from empty, each
+            // file is one run. Asserted, so a change in the writer's allocation fails here
+            // rather than as a content mismatch below.
+            for (path, entry) in &live {
+                if let Storage::Chain(start) = entry.node.storage {
+                    let chain = before.chain(start).expect("chain");
+                    assert!(
+                        chain.windows(2).all(|w| w[1] == w[0] + 1),
+                        "{what}: {path} is not one run: {chain:?}"
+                    );
+                }
+            }
+            drop(before);
+
+            let gone: Vec<String> = DELETE.iter().map(|p| format!("::/{p}")).collect();
+            mtools(&image, "mdel", &gone);
+            mtools(&image, "mdeltree", &[format!("::/{DELETE_TREE}")]);
+            let local = work.path().join("over");
+            std::fs::write(&local, payload(6_000, 99)).expect("write");
+            mtools(
+                &image,
+                "mcopy",
+                &[local.display().to_string(), "::/Fresh/over.bin".into()],
+            );
+
+            let mut reader = Reader::open(File::open(&image).expect("open")).expect("strict open");
+            let allocated = live_clusters(&mut reader);
+            let found = reader.walk_deleted().expect("walk the deleted entries");
+            let paths: Vec<String> = found
+                .iter()
+                .map(|f| String::from_utf8_lossy(&f.path).into_owned())
+                .collect();
+            let folder_free = found
+                .iter()
+                .find(|f| f.path == b"/Photos Folder")
+                .and_then(|f| f.entry.run)
+                .is_some_and(|run| run.is_free());
+            descended_anywhere |= folder_free;
+            let want: BTreeSet<&str> = EXPECT
+                .iter()
+                .map(|(p, _, _)| *p)
+                .filter(|p| folder_free || !p.starts_with("/Photos Folder/"))
+                .collect();
+            assert_eq!(
+                paths.iter().map(String::as_str).collect::<BTreeSet<_>>(),
+                want,
+                "{what}: the deleted walk"
+            );
+            assert_eq!(paths.len(), want.len(), "{what}: each deleted entry once");
+
+            for walked in &found {
+                let path = String::from_utf8_lossy(&walked.path).into_owned();
+                let (_, was, inside) = EXPECT.iter().find(|(p, _, _)| *p == path).unwrap();
+                let old = &live[*was];
+                let entry = &walked.entry;
+                assert_eq!(entry.node, old.node, "{what}: {path} describes what it did");
+                assert_eq!(
+                    walked.deleted_directory.is_some(),
+                    *inside,
+                    "{what}: {path}"
+                );
+                assert_eq!(entry.has_long_name, old.has_long_name, "{what}: {path}");
+                if entry.has_long_name {
+                    assert_eq!(
+                        entry.short_name, old.short_name,
+                        "{what}: {path}: short name"
+                    );
+                } else {
+                    assert_eq!(entry.short_name, b"?HORT.TXT", "{what}: {path}: short name");
+                }
+
+                let run = entry
+                    .run
+                    .unwrap_or_else(|| panic!("{what}: {path} has a run"));
+                let Storage::Chain(first) = old.node.storage else {
+                    panic!("{what}: {path} had clusters");
+                };
+                assert_eq!(run.first, first, "{what}: {path}");
+                assert!(!run.declared, "{what}: a FAT run is presumed");
+                let reused = (run.first..run.first + run.clusters)
+                    .filter(|c| allocated.contains(c))
+                    .count() as u32;
+                assert_eq!(
+                    run.clusters - run.free,
+                    reused,
+                    "{what}: {path}: the clusters not free are the ones live chains hold"
+                );
+                reused_anywhere |= reused > 0;
+
+                if !entry.node.is_dir() && run.is_free() {
+                    let (seed, (_, len)) = FILES
+                        .iter()
+                        .enumerate()
+                        .find(|(_, (p, _))| format!("/{p}") == *was)
+                        .unwrap();
+                    let mut bytes = Vec::new();
+                    let n = reader
+                        .read_deleted_to(entry, &mut bytes)
+                        .expect("read the run");
+                    assert_eq!(n as usize, *len, "{what}: {path}: length");
+                    assert!(
+                        bytes == payload(*len, seed as u32),
+                        "{what}: {path}: the run holds the file's bytes"
+                    );
+                }
+            }
+        }
+        assert!(
+            descended_anywhere,
+            "no row left the deleted directory's cluster free, so no deleted directory was read"
+        );
+        assert!(
+            reused_anywhere,
+            "no row allocated a deleted entry's cluster again, so nothing held a run that is \
+             not free to the table"
+        );
+    }
+}

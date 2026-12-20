@@ -166,6 +166,8 @@
 #[non_exhaustive] pub struct ferrosys::CompressedFile
 #[non_exhaustive] pub struct ferrosys::CompressedForm
 #[non_exhaustive] pub struct ferrosys::Darwin
+#[non_exhaustive] pub struct ferrosys::DeletedRun
+#[non_exhaustive] pub struct ferrosys::DeletedWalkEntry<E>
 #[non_exhaustive] pub struct ferrosys::DetectOptions
 #[non_exhaustive] pub struct ferrosys::FidelityRecord
 #[non_exhaustive] pub struct ferrosys::Finding
@@ -179,6 +181,7 @@
 #[non_exhaustive] pub struct ferrosys::TreeEntry<N>
 #[non_exhaustive] pub struct ferrosys::Usage
 #[non_exhaustive] pub struct ferrosys::exfat::Anomaly
+#[non_exhaustive] pub struct ferrosys::exfat::Deleted
 #[non_exhaustive] pub struct ferrosys::exfat::Entry { /* private fields */ }
 #[non_exhaustive] pub struct ferrosys::exfat::ExfatLayout
 #[non_exhaustive] pub struct ferrosys::exfat::FormatOptions
@@ -200,6 +203,7 @@ impl Clone for ferrosys::Civil
 impl Clone for ferrosys::CompressedFile
 impl Clone for ferrosys::CompressedForm
 impl Clone for ferrosys::Darwin
+impl Clone for ferrosys::DeletedRun
 impl Clone for ferrosys::DetectError
 impl Clone for ferrosys::DetectOptions
 impl Clone for ferrosys::Direction
@@ -242,6 +246,7 @@ impl Clone for ferrosys::exfat::BootDefect
 impl Clone for ferrosys::exfat::BoundaryAlign
 impl Clone for ferrosys::exfat::Category
 impl Clone for ferrosys::exfat::ClusterSize
+impl Clone for ferrosys::exfat::Deleted
 impl Clone for ferrosys::exfat::Entry
 impl Clone for ferrosys::exfat::ExfatLayout
 impl Clone for ferrosys::exfat::FormatOptions
@@ -277,6 +282,7 @@ impl Copy for ferrosys::AclEntry
 impl Copy for ferrosys::AclQualifier
 impl Copy for ferrosys::Bound
 impl Copy for ferrosys::Civil
+impl Copy for ferrosys::DeletedRun
 impl Copy for ferrosys::DetectOptions
 impl Copy for ferrosys::Direction
 impl Copy for ferrosys::DosTimestamp
@@ -333,6 +339,7 @@ impl Debug for ferrosys::Civil
 impl Debug for ferrosys::CompressedFile
 impl Debug for ferrosys::CompressedForm
 impl Debug for ferrosys::Darwin
+impl Debug for ferrosys::DeletedRun
 impl Debug for ferrosys::DetectError
 impl Debug for ferrosys::DetectOptions
 impl Debug for ferrosys::Direction
@@ -375,6 +382,7 @@ impl Debug for ferrosys::exfat::BootDefect
 impl Debug for ferrosys::exfat::BoundaryAlign
 impl Debug for ferrosys::exfat::Category
 impl Debug for ferrosys::exfat::ClusterSize
+impl Debug for ferrosys::exfat::Deleted
 impl Debug for ferrosys::exfat::Entry
 impl Debug for ferrosys::exfat::ExfatLayout
 impl Debug for ferrosys::exfat::FormatError
@@ -461,6 +469,7 @@ impl Eq for ferrosys::Civil
 impl Eq for ferrosys::CompressedFile
 impl Eq for ferrosys::CompressedForm
 impl Eq for ferrosys::Darwin
+impl Eq for ferrosys::DeletedRun
 impl Eq for ferrosys::DetectError
 impl Eq for ferrosys::DetectOptions
 impl Eq for ferrosys::Direction
@@ -501,6 +510,7 @@ impl Eq for ferrosys::exfat::BootDefect
 impl Eq for ferrosys::exfat::BoundaryAlign
 impl Eq for ferrosys::exfat::Category
 impl Eq for ferrosys::exfat::ClusterSize
+impl Eq for ferrosys::exfat::Deleted
 impl Eq for ferrosys::exfat::Entry
 impl Eq for ferrosys::exfat::ExfatLayout
 impl Eq for ferrosys::exfat::GeometryError
@@ -586,6 +596,7 @@ impl PartialEq for ferrosys::Civil
 impl PartialEq for ferrosys::CompressedFile
 impl PartialEq for ferrosys::CompressedForm
 impl PartialEq for ferrosys::Darwin
+impl PartialEq for ferrosys::DeletedRun
 impl PartialEq for ferrosys::DetectError
 impl PartialEq for ferrosys::DetectOptions
 impl PartialEq for ferrosys::Direction
@@ -626,6 +637,7 @@ impl PartialEq for ferrosys::exfat::BootDefect
 impl PartialEq for ferrosys::exfat::BoundaryAlign
 impl PartialEq for ferrosys::exfat::Category
 impl PartialEq for ferrosys::exfat::ClusterSize
+impl PartialEq for ferrosys::exfat::Deleted
 impl PartialEq for ferrosys::exfat::Entry
 impl PartialEq for ferrosys::exfat::ExfatLayout
 impl PartialEq for ferrosys::exfat::GeometryError
@@ -673,6 +685,10 @@ impl<A: Debug> Debug for ferrosys::ScanReport<A>
 impl<A: Eq> Eq for ferrosys::ScanReport<A>
 impl<A: PartialEq> PartialEq for ferrosys::ScanReport<A>
 impl<A> Default for ferrosys::ScanReport<A>
+impl<E: Clone> Clone for ferrosys::DeletedWalkEntry<E>
+impl<E: Debug> Debug for ferrosys::DeletedWalkEntry<E>
+impl<E: Eq> Eq for ferrosys::DeletedWalkEntry<E>
+impl<E: PartialEq> PartialEq for ferrosys::DeletedWalkEntry<E>
 impl<N: Clone> Clone for ferrosys::Child<N>
 impl<N: Clone> Clone for ferrosys::TreeEntry<N>
 impl<N: Debug> Debug for ferrosys::Child<N>
@@ -793,6 +809,7 @@ pub const fn ferrosys::CompressedFile::new(header: Vec<u8>, fork: Option<FileCon
 pub const fn ferrosys::CompressedForm::new(header: Vec<u8>, fork_len: Option<u64>) -> Self
 pub const fn ferrosys::Darwin::new(bsd_flags: u32) -> Self
 pub const fn ferrosys::Darwin::stated_flags(&self) -> u32
+pub const fn ferrosys::DeletedRun::is_free(&self) -> bool
 pub const fn ferrosys::DetectOptions::base(self, base: u64) -> Self
 pub const fn ferrosys::DetectOptions::len(self, len: u64) -> Self
 pub const fn ferrosys::DetectOptions::new() -> Self
@@ -926,6 +943,13 @@ pub ferrosys::CompressedForm::fork_len: Option<u64>
 pub ferrosys::CompressedForm::header: Vec<u8>
 pub ferrosys::Darwin::bsd_flags: u32
 pub ferrosys::Darwin::compressed: Option<CompressedFile>
+pub ferrosys::DeletedRun::clusters: u32
+pub ferrosys::DeletedRun::declared: bool
+pub ferrosys::DeletedRun::first: u32
+pub ferrosys::DeletedRun::free: u32
+pub ferrosys::DeletedWalkEntry::deleted_directory: Option<u32>
+pub ferrosys::DeletedWalkEntry::entry: E
+pub ferrosys::DeletedWalkEntry::path: Vec<u8>
 pub ferrosys::DetectError::Ambiguous::families: Vec<Filesystem>
 pub ferrosys::DetectError::Io::kind: std::io::ErrorKind
 pub ferrosys::DetectError::Io::message: String
@@ -1088,6 +1112,11 @@ pub ferrosys::exfat::Category::Source
 pub ferrosys::exfat::Category::UpcaseTable
 pub ferrosys::exfat::ClusterSize::Auto
 pub ferrosys::exfat::ClusterSize::Bytes(u32)
+pub ferrosys::exfat::Deleted::index: u32
+pub ferrosys::exfat::Deleted::intact: bool
+pub ferrosys::exfat::Deleted::name: Vec<u8>
+pub ferrosys::exfat::Deleted::node: super::Node
+pub ferrosys::exfat::Deleted::run: Option<crate::deleted::DeletedRun>
 pub ferrosys::exfat::Entry::name: Vec<u8>
 pub ferrosys::exfat::Entry::node: Node
 pub ferrosys::exfat::ExfatLayout::bitmap_bytes: u64
@@ -1514,6 +1543,7 @@ pub fn ferrosys::TreeBuilder::symlink(self, path: impl Into<Vec<u8>>, target: im
 pub fn ferrosys::TreeBuilder::xattr(self, name: impl Into<Vec<u8>>, value: impl Into<Vec<u8>>) -> Self
 pub fn ferrosys::TreeEntry::new(path: Vec<u8>, kind: NodeKind, node: N) -> Self in impl<N> ferrosys::TreeEntry<N>
 pub fn ferrosys::TreeEntry::shared(self, id: u64) -> Self in impl<N> ferrosys::TreeEntry<N>
+pub fn ferrosys::TreeError::not_found(family: Family, path: &[u8]) -> Self
 pub fn ferrosys::Usage::new(unit: u64, total: u64, free: u64) -> Self
 pub fn ferrosys::crc32c(seed: u32, data: &[u8]) -> u32
 pub fn ferrosys::detect<R: Read + Seek>(src: R) -> Result<Filesystem, DetectError>
@@ -1535,16 +1565,21 @@ pub fn ferrosys::exfat::Piece::is_empty(&self) -> bool
 pub fn ferrosys::exfat::Piece::len(&self) -> u64
 pub fn ferrosys::exfat::ReadError::anomaly(&self) -> Anomaly
 pub fn ferrosys::exfat::Reader::boot_sector(&self) -> &MainBootSector in impl<R: Read + Seek> ferrosys::exfat::Reader<R>
+pub fn ferrosys::exfat::Reader::deleted(&mut self, dir: &Node) -> Result<Vec<Deleted>, ReadError> in impl<R: Read + Seek> ferrosys::exfat::Reader<R>
+pub fn ferrosys::exfat::Reader::deleted_length(&self, entry: &Deleted) -> u64 in impl<R: Read + Seek> ferrosys::exfat::Reader<R>
 pub fn ferrosys::exfat::Reader::lookup(&mut self, path: &[u8]) -> Result<Node, ReadError> in impl<R: Read + Seek> ferrosys::exfat::Reader<R>
 pub fn ferrosys::exfat::Reader::open(src: R) -> Result<Self, ReadError> in impl<R: Read + Seek> ferrosys::exfat::Reader<R>
 pub fn ferrosys::exfat::Reader::open_with(src: R, options: &OpenOptions) -> Result<Self, ReadError> in impl<R: Read + Seek> ferrosys::exfat::Reader<R>
 pub fn ferrosys::exfat::Reader::read_data(&mut self, node: &Node) -> Result<Vec<u8>, ReadError> in impl<R: Read + Seek> ferrosys::exfat::Reader<R>
 pub fn ferrosys::exfat::Reader::read_data_to(&mut self, node: &Node, out: impl Write) -> Result<u64, ReadError> in impl<R: Read + Seek> ferrosys::exfat::Reader<R>
+pub fn ferrosys::exfat::Reader::read_deleted_into(&mut self, entry: &Deleted, offset: u64, buf: &mut [u8]) -> Result<usize, ReadError> in impl<R: Read + Seek> ferrosys::exfat::Reader<R>
+pub fn ferrosys::exfat::Reader::read_deleted_to(&mut self, entry: &Deleted, out: impl Write) -> Result<u64, ReadError> in impl<R: Read + Seek> ferrosys::exfat::Reader<R>
 pub fn ferrosys::exfat::Reader::read_dir(&mut self, node: &Node) -> Result<Vec<Entry>, ReadError> in impl<R: Read + Seek> ferrosys::exfat::Reader<R>
 pub fn ferrosys::exfat::Reader::read_into(&mut self, node: &Node, offset: u64, buf: &mut [u8]) -> Result<usize, ReadError> in impl<R: Read + Seek> ferrosys::exfat::Reader<R>
 pub fn ferrosys::exfat::Reader::scan(&mut self) -> ScanReport in impl<R: Read + Seek> ferrosys::exfat::Reader<R>
 pub fn ferrosys::exfat::Reader::volume_label(&self) -> Option<&[u8]> in impl<R: Read + Seek> ferrosys::exfat::Reader<R>
 pub fn ferrosys::exfat::Reader::walk(&mut self) -> Result<Vec<WalkEntry>, ReadError> in impl<R: Read + Seek> ferrosys::exfat::Reader<R>
+pub fn ferrosys::exfat::Reader::walk_deleted(&mut self) -> Result<Vec<DeletedWalkEntry<Deleted>>, ReadError> in impl<R: Read + Seek> ferrosys::exfat::Reader<R>
 pub fn ferrosys::exfat::Reader::walk_with<E: From<ReadError>>(&mut self, visit: impl FnMut(&mut Self, WalkEntry) -> Result<(), E>) -> Result<(), E> in impl<R: Read + Seek> ferrosys::exfat::Reader<R>
 pub fn ferrosys::exfat::Stage::pieces(&self) -> Pieces<'p> in impl<'p> ferrosys::exfat::Stage<'p>
 pub fn ferrosys::exfat::VolumeLabel::new(name: &str) -> Result<Self, LabelError>

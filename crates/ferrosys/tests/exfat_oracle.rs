@@ -4529,3 +4529,221 @@ fn names_beyond_ascii_are_the_names_the_checker_reads() {
     let options = FormatOptions::new(1).accepted_loss(ferrosys::AcceptedLoss::ALL);
     assert!(FormatPlan::new(twins, 64 << 20, options).is_err());
 }
+
+/// What a deleting driver leaves of an entry set, and what the reader reads back from it.
+///
+/// `libexfat` fills a volume, the reader records every entry, and `libexfat` removes a file
+/// with a long name, a short one, a file in a directory that stays, a directory with a file
+/// in it, and a file chained through the table, then writes a file over part of what was
+/// freed, into a directory of its own. The pinned library clears each removed set's in-use bits
+/// and changes no other byte of it (observed), so each deleted set describes the node it did
+/// and its checksum holds once the bits are set back.
+mod deleted {
+    use super::util::{available, exfat_populate, fsck_exfat_clean, tool};
+    use super::{Boot, foreign_clusters, foreign_contents, foreign_tree, read_at};
+    use ferrosys::exfat::{Entry, Reader, Storage};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::fs::File;
+    use std::path::Path;
+
+    /// The tree before anything is removed, as `exfat-populate` builds it. The fragmented file
+    /// is written into the gap a file removed first leaves, which is what makes it a chain. The
+    /// pinned library allocates the lowest free clusters first (observed), so the long file is
+    /// written first: the file written after the removals takes its clusters, and the deleted
+    /// directory's stay free.
+    const BUILD: &str = "\
+write /Long_Name_Report.txt 10000 1
+mkdir /Photos_Folder
+mkdir /Docs
+mkdir /Fresh
+mkdir /Frag
+write /short.txt 100 2
+write /keep.txt 700 3
+write /Photos_Folder/inner_picture.jpg 5000 4
+write /Docs/report_draft.doc 3000 5
+write /Docs/kept.doc 1500 6
+write /Fresh/seed.txt 10 7
+write /Frag/gap_a.bin 8192 8
+write /Frag/gap_b.bin 4096 9
+unlink /Frag/gap_a.bin
+write /Frag/fragmented.bin 20000 10
+";
+
+    /// What is removed, and the file written after.
+    const REMOVE: &str = "\
+unlink /Long_Name_Report.txt
+unlink /short.txt
+unlink /Docs/report_draft.doc
+unlink /Photos_Folder/inner_picture.jpg
+rmdir /Photos_Folder
+unlink /Frag/fragmented.bin
+write /Fresh/over.bin 6000 99
+";
+
+    /// Each path removed, and the seed its bytes were written with, or `None` for the
+    /// directory. The file in the deleted directory is reached where the directory's run is
+    /// still free.
+    const EXPECT: &[(&str, Option<u32>)] = &[
+        ("/Long_Name_Report.txt", Some(1)),
+        ("/short.txt", Some(2)),
+        ("/Photos_Folder", None),
+        ("/Photos_Folder/inner_picture.jpg", Some(4)),
+        ("/Docs/report_draft.doc", Some(5)),
+        ("/Frag/fragmented.bin", Some(10)),
+    ];
+
+    /// The file removed while the tree was built, which the deleted walk may reach as well:
+    /// what is left of it depends on which of its slots the file written after it took.
+    const REMOVED_FIRST: &str = "/Frag/gap_a.bin";
+
+    /// Every entry of the volume's directories, by path.
+    fn entries(reader: &mut Reader<File>) -> BTreeMap<String, Entry> {
+        let mut out = BTreeMap::new();
+        let mut dirs = vec![(String::new(), reader.root())];
+        while let Some((path, dir)) = dirs.pop() {
+            for entry in reader.read_dir(&dir).expect("read a live directory") {
+                let child = format!("{path}/{}", String::from_utf8_lossy(&entry.name));
+                if entry.node.is_dir() {
+                    dirs.push((child.clone(), entry.node));
+                }
+                out.insert(child, entry);
+            }
+        }
+        out
+    }
+
+    /// Every cluster a live stream holds, the root's included, read out of the image by this
+    /// tier's own walk rather than the reader's.
+    fn live_clusters(image: &Path, boot: &Boot) -> BTreeSet<u32> {
+        let mut out: BTreeSet<u32> = foreign_clusters(image, boot, boot.root_cluster, false, None)
+            .into_iter()
+            .collect();
+        for set in foreign_tree(image, boot) {
+            if set.first_cluster != 0 {
+                out.extend(foreign_clusters(
+                    image,
+                    boot,
+                    set.first_cluster,
+                    set.no_fat_chain,
+                    Some(set.len),
+                ));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_deleted_set_is_the_set_that_was_there_less_its_in_use_bits() {
+        if !available("mkfs.exfat") || !available("exfat-populate") || !available("fsck.exfat") {
+            return;
+        }
+        let work = tempfile::tempdir().expect("a work directory");
+        let image = work.path().join("exfat.img");
+        File::create(&image)
+            .and_then(|f| f.set_len(32 << 20))
+            .expect("size the image");
+        let made = tool("mkfs.exfat")
+            .args(["-c", "4096"])
+            .arg(&image)
+            .output()
+            .expect("spawn mkfs.exfat");
+        assert!(made.status.success(), "mkfs.exfat failed");
+        exfat_populate(&image, BUILD).expect("build the tree");
+
+        let mut before = Reader::open(File::open(&image).expect("open")).expect("strict open");
+        let live = entries(&mut before);
+        drop(before);
+        // The premise of the chained case: the file written into the gap is a chain, and every
+        // other file is declared consecutive.
+        for (path, entry) in &live {
+            let chained = matches!(entry.node.storage, Storage::Chain(_));
+            assert_eq!(
+                chained,
+                path == "/Frag/fragmented.bin",
+                "{path}: {:?}",
+                entry.node.storage
+            );
+        }
+
+        exfat_populate(&image, REMOVE).expect("remove from the tree");
+        fsck_exfat_clean(&image).expect("the volume is sound after the removals");
+        let boot = Boot::parse(&read_at(&image, 0, 512));
+        let allocated = live_clusters(&image, &boot);
+
+        let mut reader = Reader::open(File::open(&image).expect("open")).expect("strict open");
+        let found = reader.walk_deleted().expect("walk the deleted sets");
+        let paths: BTreeSet<String> = found
+            .iter()
+            .map(|f| String::from_utf8_lossy(&f.path).into_owned())
+            .collect();
+        let folder_free = found
+            .iter()
+            .find(|f| f.path == b"/Photos_Folder")
+            .and_then(|f| f.entry.run)
+            .is_some_and(|run| run.is_free());
+        assert!(
+            folder_free,
+            "the directory's cluster is free, so its file is reached"
+        );
+        let mut want: BTreeSet<String> = EXPECT.iter().map(|(p, _)| (*p).to_owned()).collect();
+        if paths.contains(REMOVED_FIRST) {
+            want.insert(REMOVED_FIRST.to_owned());
+        }
+        assert_eq!(paths, want, "the deleted walk");
+        assert_eq!(found.len(), want.len(), "each deleted set once");
+
+        let mut reused_anywhere = false;
+        for walked in &found {
+            let path = String::from_utf8_lossy(&walked.path).into_owned();
+            let entry = &walked.entry;
+            let run = entry.run.unwrap_or_else(|| panic!("{path} has a run"));
+            let reused = (run.first..run.first + run.clusters)
+                .filter(|c| allocated.contains(c))
+                .count() as u32;
+            assert_eq!(
+                run.clusters - run.free,
+                reused,
+                "{path}: the clusters not free are the ones live streams hold"
+            );
+            reused_anywhere |= reused > 0;
+            if path == REMOVED_FIRST {
+                continue;
+            }
+            let old = &live[&path];
+            assert_eq!(entry.node, old.node, "{path} describes what it did");
+            assert!(entry.intact, "{path}: the set's checksum holds");
+            let folder = found
+                .iter()
+                .find(|f| f.path == b"/Photos_Folder")
+                .and_then(|f| f.entry.run)
+                .map(|run| run.first);
+            let inside = path.starts_with("/Photos_Folder/");
+            assert_eq!(
+                walked.deleted_directory,
+                folder.filter(|_| inside),
+                "{path}"
+            );
+            let declared = matches!(old.node.storage, Storage::Contiguous(_));
+            assert_eq!(run.declared, declared, "{path}");
+
+            let seed = EXPECT.iter().find(|(p, _)| *p == path).unwrap().1;
+            if let Some(seed) = seed
+                && declared
+                && run.is_free()
+            {
+                let mut bytes = Vec::new();
+                reader
+                    .read_deleted_to(entry, &mut bytes)
+                    .expect("read the run");
+                assert!(
+                    bytes == foreign_contents(old.node.data_length, seed),
+                    "{path}: the declared run holds the file's bytes"
+                );
+            }
+        }
+        assert!(
+            reused_anywhere,
+            "the file written after the removals took none of a deleted set's clusters"
+        );
+    }
+}

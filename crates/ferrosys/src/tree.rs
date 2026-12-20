@@ -129,6 +129,19 @@ pub enum TreeError {
 }
 
 impl TreeError {
+    /// What [`FsTree::find`] answers for a `path` that names nothing in a tree of `family`:
+    /// [`NotFound`](TreeError::NotFound), with the path as it was given.
+    ///
+    /// A tree implemented outside this crate answers a lookup the way every reader here does,
+    /// so a caller matching on the variant reads one answer whichever tree it asked.
+    #[must_use]
+    pub fn not_found(family: Family, path: &[u8]) -> Self {
+        TreeError::NotFound {
+            family,
+            path: path.to_vec(),
+        }
+    }
+
     /// What a read of `family`'s source that failed with `kind` reports.
     ///
     /// A source that ended is one shorter than the filesystem on it, which is the image's own

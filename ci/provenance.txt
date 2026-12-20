@@ -154,6 +154,7 @@ interface|exfat_mknod|libexfat's interface, called by ci/exfat-populate.c
 interface|exfat_mount|libexfat's interface, called by ci/exfat-populate.c
 interface|exfat_node|libexfat's interface, called by ci/exfat-populate.c
 interface|exfat_put_node|libexfat's interface, called by ci/exfat-populate.c
+interface|exfat_rmdir|libexfat's interface, called by ci/exfat-populate.c
 interface|exfat_set_label|libexfat's interface, called by ci/exfat-populate.c
 interface|exfat_truncate|libexfat's interface, called by ci/exfat-populate.c
 interface|exfat_tzset|libexfat's interface, called by ci/exfat-populate.c
