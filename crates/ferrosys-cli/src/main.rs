@@ -1579,7 +1579,7 @@ usage:
   ferrosys extract [--offset N [--length N]] IMAGE --to-dir DIR
   ferrosys extract [--offset N [--length N]] IMAGE --cat PATH
   ferrosys extract [--offset N [--length N]] IMAGE --stat PATH [--json]
-  ferrosys extract [--offset N [--length N]] IMAGE --list [--json]
+  ferrosys extract [--offset N [--length N]] IMAGE --list [--json|--bodyfile]
   ferrosys extract [--offset N [--length N]] IMAGE --manifest FILE
   ferrosys extract [--offset N [--length N]] IMAGE --check-manifest FILE
 
@@ -1617,7 +1617,15 @@ exactly one of:
                        its extended attributes with any POSIX ACL decoded. A path naming a symlink describes the link, not
                        its target; --json reports it as JSON
   --list               list the tree; --json lists it as JSON, with each entry's extended
-                       attributes and decoded ACLs
+                       attributes and decoded ACLs, and --bodyfile as the body file a
+                       timeline is built from: a line per name of
+                       MD5|name|inode|mode_as_string|UID|GID|size|atime|mtime|ctime|crtime.
+                       No hash is taken, which the format writes as 0, and a family that
+                       numbers no node has 0 for its inode. A time is whole seconds since
+                       the epoch, and 0 where the image records none: a birth time the
+                       family does not keep, and a time the read filled in rather than read,
+                       such as a FAT volume's change time. A name is escaped as every name
+                       this tool prints is, and a `|` in one as \\x7c
   --manifest FILE      record the image in FILE: the arguments that asked for the read, the
                        length and SHA-256 of the bytes the filesystem is read from, how it
                        was read, and every entry of the tree an extraction writes, each

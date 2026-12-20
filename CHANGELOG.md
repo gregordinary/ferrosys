@@ -259,6 +259,8 @@ These are the changes a caller can see:
 - **`ferrosys extract --check-manifest FILE`** reads the image as `--manifest` would and holds it
   to FILE. It exits 4 and names each line that differs, so two snapshots of a volume read this
   way name the entries that changed between them.
+- **`ferrosys extract --list --bodyfile`** lists a tree as the body file `mactime` and plaso build
+  a timeline from. A time the image does not record, or that the read filled in, is `0`.
 - **`Property::key` and `Property::ALL`**: a property's name in a document, which
   `--accept-loss` reads, and every property there is.
 
@@ -266,6 +268,7 @@ These are the changes a caller can see:
 
 - **`printable` names a byte that is not UTF-8 as `\xNN`, and a C1 control as `\u{NNNN}`.** Two
   names that differ render differently, and every name reads back from its text as its bytes.
+- **`extract --list --json` gives an entry's birth time as `crtime`**, as `--stat --json` does.
 - **The `serde` feature's floor is serde 1.0.230.** The release below it, 1.0.229, is
   yanked from crates.io.
 - **What ext loses is what you accept.** `--accept-loss` reaches every property an ext filesystem

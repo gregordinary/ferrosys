@@ -1670,6 +1670,25 @@ in rather than read. That list is always present, empty or not, so "the image re
 everything" and "this document did not say" stay distinguishable. `xattrs` is the same on a
 family that records attributes: present, and empty where the node has none.
 
+`--list --bodyfile` writes the body file a timeline is built from, which `mactime` and plaso
+read. Each name is a line of eleven fields between `|` separators:
+`MD5|name|inode|mode_as_string|UID|GID|size|atime|mtime|ctime|crtime`.
+
+```console
+ferrosys extract rootfs.img --list --bodyfile
+```
+
+```text
+0|/etc|12|d/drwxr-xr-x|0|0|4096|1700000000|1700000000|1700000000|1700000000
+0|/etc/hostname|13|-/-rw-r--r--|1000|1000|9|1700000000|1700000000|1700000000|1700000000
+```
+
+No hash is taken, which the format writes as `0`, and a family that numbers no node writes
+`0` for the inode. A time is whole seconds since the epoch. It is `0` where the image records
+none, such as a FAT volume's change time, and where the read filled it in. A name is escaped as
+every name this tool prints is, and a `|` in one is written `\x7c`. So each line holds eleven
+fields, and its name reads back as the bytes the filesystem holds.
+
 ### One path's metadata
 
 This is the answer to "what is `/usr/bin/ping`, exactly" without listing a hundred thousand

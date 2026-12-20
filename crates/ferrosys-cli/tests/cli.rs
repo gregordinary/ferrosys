@@ -9451,3 +9451,138 @@ fn an_extract_manifest_is_a_file_of_its_own_beside_the_image() {
     );
     assert!(String::from_utf8_lossy(&out.stderr).contains("--max-total-bytes"));
 }
+
+// ---------------------------------------------------------------------------
+// extract --list --bodyfile
+// ---------------------------------------------------------------------------
+
+/// An archive whose names hold the body file's separator, a newline, and a byte that is not
+/// UTF-8, beside a set-user-ID file and a link, each with its own times.
+fn bodyfile_archive() -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let mut b = tar::Builder::new(Vec::new());
+    let mut add = |path: &[u8], kind: tar::EntryType, mode: u32, body: &[u8], link: &str| {
+        let mut records: Vec<(&str, &[u8])> = vec![
+            ("path", path),
+            ("atime", b"1700000001"),
+            ("ctime", b"1700000003"),
+        ];
+        if !path.is_ascii() {
+            records.insert(0, ("hdrcharset", b"BINARY"));
+        }
+        b.append_pax_extensions(records).expect("pax records");
+        let mut h = tar::Header::new_ustar();
+        h.set_entry_type(kind);
+        h.set_mode(mode);
+        h.set_uid(1000);
+        h.set_gid(100);
+        h.set_mtime(1_700_000_002);
+        h.set_size(body.len() as u64);
+        if !link.is_empty() {
+            h.set_link_name(link).expect("a link name");
+        }
+        h.set_path(std::ffi::OsStr::from_bytes(b"placeholder"))
+            .expect("a name");
+        h.set_cksum();
+        b.append(&h, body).expect("append");
+    };
+    add(b"a|b", tar::EntryType::Regular, 0o4755, b"pipe\n", "");
+    add(
+        b"new\nline",
+        tar::EntryType::Regular,
+        0o644,
+        b"newline\n",
+        "",
+    );
+    add(
+        b"bad\xffname",
+        tar::EntryType::Regular,
+        0o600,
+        b"byte\n",
+        "",
+    );
+    add(b"to-a", tar::EntryType::Symlink, 0o777, b"", "a|b");
+    drop(add);
+    b.into_inner().expect("finish the archive")
+}
+
+#[test]
+fn a_bodyfile_lists_each_name_as_a_timeline_reads_it() {
+    let dir = scratch();
+    let archive = at(&dir, "names.tar");
+    std::fs::write(&archive, bodyfile_archive()).expect("write");
+    let image = at(&dir, "fs.img");
+    let out = format_with(
+        "ext4",
+        &["--uuid", UUID, "--time", TIME, "--size", "64M"],
+        &archive,
+        &[],
+        &image,
+    );
+    assert_eq!(code(&out), OK, "{}", String::from_utf8_lossy(&out.stderr));
+    let i = image.to_str().expect("a text path");
+    let listed = String::from_utf8(ok(&["extract", i, "--list", "--bodyfile"])).expect("text");
+    let lines: Vec<&str> = listed.lines().collect();
+    // Every name is one line of eleven fields, its times are the archive's, the change time
+    // among them, and the birth time is the one the format took.
+    for line in &lines {
+        assert_eq!(line.split('|').count(), 11, "{line}");
+        assert!(line.starts_with("0|/"), "{line}");
+    }
+    let named = |name: &str| {
+        lines
+            .iter()
+            .find(|l| l.split('|').nth(1) == Some(name))
+            .unwrap_or_else(|| panic!("no {name} in\n{listed}"))
+    };
+    let pipe = named("/a\\x7cb");
+    let fields: Vec<&str> = pipe.split('|').collect();
+    assert_eq!(fields[3], "-/-rwsr-xr-x");
+    assert_eq!(
+        fields[4..10],
+        ["1000", "100", "5", "1700000001", "1700000002", "1700000003"]
+    );
+    assert_ne!(fields[10], "0", "ext4 keeps a birth time: {pipe}");
+    named("/new\\x0aline");
+    named("/bad\\xffname");
+    assert!(named("/to-a").contains("|l/lrwxrwxrwx|"));
+    // And `/lost+found`, which a listing names as the format made it.
+    named("/lost+found");
+    assert_eq!(lines.len(), 5, "{listed}");
+
+    // A FAT volume records no change time, and its column is the format's zero.
+    let fat_archive = at(&dir, "tree.tar");
+    std::fs::write(&fat_archive, manifest_archive(RECORDED_BODY)).expect("write");
+    let (family, options) = every_family()
+        .into_iter()
+        .find(|(family, _)| *family == "fat32")
+        .expect("the table holds fat32");
+    let fat = at(&dir, "fat.img");
+    let out = format_with(family, &options, &fat_archive, &[], &fat);
+    assert_eq!(code(&out), OK, "{}", String::from_utf8_lossy(&out.stderr));
+    let f = fat.to_str().expect("a text path");
+    let listed = String::from_utf8(ok(&["extract", f, "--list", "--bodyfile"])).expect("text");
+    let file = listed
+        .lines()
+        .find(|l| l.starts_with("0|/etc/hostname|"))
+        .unwrap_or_else(|| panic!("{listed}"));
+    let fields: Vec<&str> = file.split('|').collect();
+    assert_eq!(fields[2], "0", "FAT numbers no node: {file}");
+    assert_eq!(fields[9], "0", "FAT records no change time: {file}");
+    assert_eq!(fields[8], TIME, "{file}");
+
+    // The help names the escape a `|` is written as.
+    let help = String::from_utf8(ok(&["extract", "--help"])).expect("text");
+    assert!(help.contains("a `|` in one as \\x7c"), "{help}");
+
+    // A form of a listing, and one of its forms.
+    assert_eq!(code(&run(&["extract", i, "--bodyfile"])), USAGE);
+    assert_eq!(
+        code(&run(&["extract", i, "--list", "--json", "--bodyfile"])),
+        USAGE
+    );
+    assert_eq!(
+        code(&run(&["extract", i, "--stat", "/a|b", "--bodyfile"])),
+        USAGE
+    );
+}

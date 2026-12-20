@@ -578,11 +578,22 @@ pub enum ExtractMode {
     },
     /// List the tree.
     List {
-        /// List as JSON rather than as text.
-        json: bool,
+        /// How the listing is written.
+        form: Listing,
     },
     /// Record the tree, and the bytes it is read from, in a manifest, or hold the run to one.
     Manifest(ManifestRequest),
+}
+
+/// How `extract --list` writes a listing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Listing {
+    /// A line per name, for a person.
+    Text,
+    /// One JSON document.
+    Json,
+    /// The body file a timeline is built from, a line per name.
+    Bodyfile,
 }
 
 /// A command line that cannot be understood.
@@ -766,6 +777,12 @@ pub enum UsageError {
     /// `--json` was given to an extract that produces bytes, which have no JSON form.
     #[error("extract: --json applies to --list and --stat")]
     JsonWithoutReport,
+    /// `--bodyfile` was given to an extract that lists nothing.
+    #[error("extract: --bodyfile is a form of --list")]
+    BodyfileWithoutList,
+    /// `--list` was given `--json` and `--bodyfile`, two forms of one listing.
+    #[error("extract: --json and --bodyfile are two forms of a listing; give one")]
+    BodyfileWithJson,
     /// `--max-total-bytes` was given to an extract that reads neither the files of a tree nor
     /// writes their attributes.
     #[error(
@@ -2309,6 +2326,7 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
     let mut stat: Option<Vec<u8>> = None;
     let mut list = false;
     let mut json = false;
+    let mut bodyfile = false;
     let mut write_manifest: Option<PathBuf> = None;
     let mut check_manifest: Option<PathBuf> = None;
     let mut max_file_bytes: Option<u64> = None;
@@ -2339,6 +2357,10 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
                     "check-manifest" => {
                         check_manifest = Some(PathBuf::from(args.value(&flag, attached)?));
                         asks = false;
+                    }
+                    "bodyfile" => {
+                        Args::no_value(&flag, attached)?;
+                        bodyfile = true;
                     }
                     "charset" => {
                         charset = Some(
@@ -2470,6 +2492,18 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
         (None, Some(path)) => Some(ManifestRequest::Check(path)),
         (Some(_), Some(_)) => return Err(UsageError::ExtractMode),
     };
+    // A listing is a line per name, a JSON document, or a body file, and one of the three.
+    if bodyfile && !list {
+        return Err(UsageError::BodyfileWithoutList);
+    }
+    if bodyfile && json {
+        return Err(UsageError::BodyfileWithJson);
+    }
+    let form = match (json, bodyfile) {
+        (true, _) => Listing::Json,
+        (false, true) => Listing::Bodyfile,
+        (false, false) => Listing::Text,
+    };
     // Exactly one artifact per run: the standard output carries a tar stream, a file's
     // bytes, one path's metadata, or a listing, or the run writes a manifest or holds the
     // image to one, and the tool is told which.
@@ -2482,7 +2516,7 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
         },
         (None, None, Some(path), None, false, None) => ExtractMode::Cat(path),
         (None, None, None, Some(path), false, None) => ExtractMode::Stat { path, json },
-        (None, None, None, None, true, None) => ExtractMode::List { json },
+        (None, None, None, None, true, None) => ExtractMode::List { form },
         (None, None, None, None, false, Some(request)) => ExtractMode::Manifest(request),
         _ => return Err(UsageError::ExtractMode),
     };
@@ -2504,13 +2538,15 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
     }
     // The budget is of what a whole tree is written out or read as: its files' content and its
     // attributes' values. A manifest reads every file and writes every attribute. A listing a
-    // person reads, one path's description and one file's bytes take neither sum.
+    // person or a timeline reads, one path's description and one file's bytes take neither sum.
     if max_total_bytes.is_some()
         && !matches!(
             mode,
             ExtractMode::ToTar(_)
                 | ExtractMode::ToDir { .. }
-                | ExtractMode::List { json: true }
+                | ExtractMode::List {
+                    form: Listing::Json
+                }
                 | ExtractMode::Manifest(_)
         )
     {
@@ -3344,7 +3380,12 @@ mod tests {
             other => panic!("expected extract, got {other:?}"),
         }
         match line("extract --list --json image.img").expect("parses") {
-            Command::Extract(a) => assert_eq!(a.mode, ExtractMode::List { json: true }),
+            Command::Extract(a) => assert_eq!(
+                a.mode,
+                ExtractMode::List {
+                    form: Listing::Json
+                }
+            ),
             other => panic!("expected extract, got {other:?}"),
         }
         // Nothing, or more than one thing, is a usage error rather than a guess.

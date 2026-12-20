@@ -100,7 +100,7 @@ use ferrosys::{
 
 use ferrosys::Acl;
 
-use crate::args::{ExtractArgs, ExtractMode, ManifestRequest, Stream};
+use crate::args::{ExtractArgs, ExtractMode, Listing, ManifestRequest, Stream};
 use crate::dest::{Destination, Reads, Watched};
 use crate::json::Object;
 use crate::{Error, Outcome, emit, render};
@@ -429,10 +429,11 @@ fn probe_with<R: FsTree, D: Describe<R>>(
         // is held to anything. A JSON one writes every attribute, its name and its value and
         // what frames the two, under every name of the node that has it, and that is what is
         // held: counted as the listing writes it, and refused where it passes the budget.
-        ExtractMode::List { json } => {
+        ExtractMode::List { form } => {
+            let json = *form == Listing::Json;
             let mut written = 0u64;
             let mut fields = String::new();
-            family.each(reader, synthesis, *json, &mut |entry| {
+            family.each(reader, synthesis, json, &mut |entry| {
                 if entry.attrs.xattrs.is_empty() {
                     return Ok(());
                 }
@@ -656,8 +657,8 @@ where
             };
             emit(text.as_bytes())
         }
-        ExtractMode::List { json } => {
-            to_stdout(|out| list(&family, reader, &args.synthesis, json, lenient, out))
+        ExtractMode::List { form } => {
+            to_stdout(|out| list(&family, reader, &args.synthesis, form, lenient, out))
         }
         ExtractMode::Manifest(ref request) => {
             record(reader, &args, request, recorded.as_deref(), lenient)
@@ -822,12 +823,13 @@ fn to_stdout(write: impl FnOnce(&mut dyn Write) -> Result<(), Error>) -> Result<
 }
 
 /// Write the listing to `out`, each name as the walk reaches it: a line per name for a person,
-/// or one JSON document for a machine, written an entry at a time.
+/// one JSON document for a machine, written an entry at a time, or a line per name of the body
+/// file a timeline is built from.
 fn list<R: FsTree, D: Describe<R>>(
     family: &D,
     reader: &mut R,
     synthesis: &Synthesis,
-    json: bool,
+    form: Listing,
     lenient: bool,
     out: &mut dyn Write,
 ) -> Result<(), Error> {
@@ -835,15 +837,17 @@ fn list<R: FsTree, D: Describe<R>>(
         what: STANDARD_OUTPUT.to_string(),
         source: e,
     };
+    let json = form == Listing::Json;
     let mut document = json.then(|| crate::json::Streamed::new("entries"));
     if let Some(document) = &document {
         out.write_all(document.head().as_bytes()).map_err(written)?;
     }
     let recorded = records_xattrs(reader.family());
     family.each(reader, synthesis, json, &mut |e| {
-        let text = match &mut document {
-            Some(document) => document.element(|j| list_entry(j, &e, recorded)),
-            None => list_row(&e),
+        let text = match (&mut document, form) {
+            (Some(document), _) => document.element(|j| list_entry(j, &e, recorded)),
+            (None, Listing::Bodyfile) => body_line(&e),
+            (None, _) => list_row(&e),
         };
         out.write_all(text.as_bytes()).map_err(written)
     })?;
@@ -1078,9 +1082,6 @@ fn stat_json(e: &Described, recorded: bool, lenient: bool, passed: &PassedDeviat
         if let Some(flags) = e.flags {
             j.u64("bsd_flags", u64::from(flags));
         }
-        if let Some(created) = e.attrs.meta.btime {
-            time(&mut j, "crtime", created);
-        }
         if let Some((major, minor)) = device_of(e.kind) {
             let mut d = j.obj("device");
             d.u64("major", u64::from(major));
@@ -1117,6 +1118,39 @@ fn list_row(e: &Described) -> String {
     }
     s.push('\n');
     s
+}
+
+/// One name as a line of the body file a timeline is built from:
+/// `MD5|name|inode|mode_as_string|UID|GID|size|atime|mtime|ctime|crtime`.
+///
+/// No hash is taken, which the format writes as `0`, and a family that numbers no node has `0`
+/// for its inode. The mode is the type letter, a slash, and the mode as `ls` writes it, which
+/// starts with the type letter again: the one type this tool has stands on both sides. A time
+/// is whole seconds since the epoch, and `0` where the image records none: a birth time the
+/// family does not keep, and a time the read filled in rather than read, which a body file has
+/// no other way to say. The name is escaped as every name this tool prints is, with `|` named
+/// as its byte as well, so a line holds the fields it says and a name can be read back from
+/// it.
+fn body_line(e: &Described) -> String {
+    let meta = &e.attrs.meta;
+    let recorded = |property: Property| !e.attrs.synthesized.contains(&property);
+    let secs = |property: Property, t: Option<Timestamp>| {
+        t.filter(|_| recorded(property)).map_or(0, |t| t.secs)
+    };
+    let mode = render::mode(meta.mode | file_type_bits(e.kind));
+    let kind = mode.chars().next().unwrap_or('?');
+    let name = render::printable(&e.path).replace('|', "\\x7c");
+    format!(
+        "0|{name}|{}|{kind}/{mode}|{}|{}|{}|{}|{}|{}|{}\n",
+        e.number.unwrap_or(0),
+        meta.uid,
+        meta.gid,
+        e.size,
+        secs(Property::AccessTime, Some(meta.atime)),
+        secs(Property::ModificationTime, Some(meta.mtime)),
+        secs(Property::ChangeTime, Some(meta.ctime)),
+        secs(Property::BirthTime, meta.btime),
+    )
 }
 
 /// One entry of the listing a machine reads: its attributes, empty or not, where `recorded`
@@ -1163,6 +1197,9 @@ fn entry_fields(o: &mut Object<'_>, e: &Described) {
     time(o, "atime", e.attrs.meta.atime);
     time(o, "ctime", e.attrs.meta.ctime);
     time(o, "mtime", e.attrs.meta.mtime);
+    if let Some(created) = e.attrs.meta.btime {
+        time(o, "crtime", created);
+    }
     if let Some(target) = &e.target {
         o.bytes("target", target);
     }
@@ -1309,6 +1346,47 @@ mod tests {
             blocks: None,
             flags: None,
         }
+    }
+
+    #[test]
+    fn a_body_line_holds_the_fields_a_timeline_reads_and_nothing_the_image_did_not() {
+        let mut e = described(NodeKind::File { size: 9 });
+        e.path = b"/dir/a|b\nc\xffd".to_vec();
+        e.number = Some(12);
+        let meta = &mut e.attrs.meta;
+        meta.mode = 0o4755;
+        meta.uid = 1000;
+        meta.gid = 100;
+        meta.atime = Timestamp::from_secs(1_700_000_001);
+        meta.mtime = Timestamp::from_secs(1_700_000_002);
+        meta.ctime = Timestamp::from_secs(1_700_000_003);
+        meta.btime = Some(Timestamp::from_secs(-86_400));
+        // The name's separator, its newline and its byte that is not text are each one escape,
+        // so the line is eleven fields and the name can be read back out of it.
+        assert_eq!(
+            body_line(&e),
+            "0|/dir/a\\x7cb\\x0ac\\xffd|12|-/-rwsr-xr-x|1000|100|9|1700000001|1700000002|\
+             1700000003|-86400\n"
+        );
+        assert_eq!(body_line(&e).trim_end().split('|').count(), 11);
+
+        // A time the read filled in, a birth time not kept, and a node the family numbers
+        // not: each is the format's zero, and the times the image does hold stand.
+        e.attrs.synthesized = vec![Property::ChangeTime, Property::Ownership];
+        e.attrs.meta.btime = None;
+        e.number = None;
+        e.path = b"/f".to_vec();
+        assert_eq!(
+            body_line(&e),
+            "0|/f|0|-/-rwsr-xr-x|1000|100|9|1700000001|1700000002|0|0\n"
+        );
+
+        // The type letter stands on both sides of the slash.
+        let mut d = described(NodeKind::Directory);
+        d.attrs.meta.mode = 0o755;
+        assert!(body_line(&d).starts_with("0|/etc/hostname|0|d/drwxr-xr-x|"));
+        let l = described(NodeKind::Symlink);
+        assert!(body_line(&l).starts_with("0|/etc/hostname|0|l/lrw-r--r--|"));
     }
 
     #[test]

@@ -100,7 +100,7 @@ sets the severity at which the run fails.
 - A directory tree on this machine (`--to-dir`, the inverse of `--from-dir`)
 - One file's bytes
 - One path's full metadata (`--stat`, extended attributes and decoded ACLs included)
-- A listing
+- A listing, as text, as JSON, or as the body file a timeline is built from (`--bodyfile`)
 - A manifest of what the image holds (`--manifest`), which `--check-manifest` holds a later read to
 
 A btrfs is read the same way, subvolumes included. A path crosses a subvolume boundary the
