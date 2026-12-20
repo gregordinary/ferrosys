@@ -179,9 +179,10 @@ pub enum Error {
     /// `--manifest` or `--check-manifest` names the destination.
     #[error("{0}: is the destination, and a manifest is a file of its own beside the image")]
     ManifestIsDestination(String),
-    /// `extract --manifest` names the image the run reads.
-    #[error("{0}: is the image this run reads, and a manifest is a file of its own beside it")]
-    ManifestIsImage(String),
+    /// `--manifest` names a file the run reads: the image `extract` reads, or a file a format's
+    /// source reads.
+    #[error("{0}: is a file this run reads, and a manifest is a file of its own beside it")]
+    ManifestIsRead(String),
     /// The manifest this run would write is not the one `--check-manifest` names: what the
     /// two record, the arguments, or the tool's version differs.
     #[error(
@@ -692,7 +693,7 @@ impl Error {
             | Error::DestinationIsSource(_)
             | Error::Manifest(_)
             | Error::ManifestIsDestination(_)
-            | Error::ManifestIsImage(_)
+            | Error::ManifestIsRead(_)
             | Error::NotDetected { .. }
             | Error::PastBudget { .. }
             | Error::NotExt { .. }
@@ -1470,7 +1471,9 @@ manifest:
   --manifest FILE      once the image is written, write a manifest of it to FILE: the
                        arguments that asked for it, every entry of the source with its
                        content's SHA-256, the image's length and SHA-256, and the receipt
-                       --json prints, one JSON object a line
+                       --json prints, one JSON object a line. FILE is a file of its own:
+                       the image, an archive the run reads, and a file of a tree it walks
+                       are refused, by any name
   --check-manifest FILE  write the image, and hold the manifest this run would write to
                        FILE line by line. Exits 4 and names each line that differs. Same
                        arguments, same source, same version: same manifest

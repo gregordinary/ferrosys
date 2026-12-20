@@ -249,7 +249,7 @@ These are the changes a caller can see:
   says where the read went on past a deviation to reach or to read it.
 - **`ferrosys format --manifest FILE`** writes a manifest once the image is written. It records
   the arguments as given, every entry of every source, the image, and the receipt `--json`
-  prints.
+  prints. A FILE that is the image, or a file the run reads, is refused by any name.
 - **`ferrosys format --check-manifest FILE`** writes the image and holds the manifest this run
   would write to FILE. It exits 4 and names each line that differs.
 - **`ferrosys extract --manifest FILE`** records an image and how it was read. It holds the

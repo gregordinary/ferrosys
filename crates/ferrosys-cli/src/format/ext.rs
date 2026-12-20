@@ -22,10 +22,10 @@ use std::path::Path;
 
 use ferrosys::ext::ondisk::unpadded;
 use ferrosys::ext::{FormatOptions, FormatPlan, Layout, Profile, Reader};
-use ferrosys::{FidelityReport, Manifest, Slack, Source};
+use ferrosys::{FidelityReport, Slack, Source};
 
 use crate::args::{ExtTarget, FormatArgs};
-use crate::format::Plan;
+use crate::format::{Plan, Recording};
 use crate::{Error, emit, render};
 
 impl Plan for FormatPlan {
@@ -47,7 +47,7 @@ impl Plan for FormatPlan {
 pub fn run(
     args: &FormatArgs,
     target: &ExtTarget,
-    manifest: &mut Option<Manifest>,
+    manifest: &mut Option<Recording>,
 ) -> Result<String, Error> {
     // Everything a format can fail at that is not the destination's own I/O happens here:
     // the archive is read and parsed, the geometry is planned, and the inode model is built

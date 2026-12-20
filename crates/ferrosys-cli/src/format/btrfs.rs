@@ -26,13 +26,13 @@ use ferrosys::btrfs::ondisk::BlockGroupFlags;
 use ferrosys::btrfs::{
     BtrfsLayout, FormatOptions, FormatPlan, NodeSize, PlanRequest, SectorSize, VolumeLabel,
 };
-use ferrosys::{FidelityReport, Manifest, Slack, Source};
+use ferrosys::{FidelityReport, Slack, Source};
 
 use crate::args::{BtrfsTarget, FormatArgs};
 use std::fs::File;
 
 use crate::dest::Watched;
-use crate::format::{Plan, Written};
+use crate::format::{Plan, Recording, Written};
 use crate::{Error, emit, render};
 
 impl Plan for FormatPlan {
@@ -67,7 +67,7 @@ impl Written for FormatPlan {
 pub fn run(
     args: &FormatArgs,
     target: &BtrfsTarget,
-    manifest: &mut Option<Manifest>,
+    manifest: &mut Option<Recording>,
 ) -> Result<String, Error> {
     // As in the other three families: everything a format can fail at that is not the
     // destination's own I/O happens here, and the destination is not opened until it has

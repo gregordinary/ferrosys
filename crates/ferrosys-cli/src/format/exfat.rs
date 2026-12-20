@@ -21,13 +21,13 @@
 //! free, and writes that.
 
 use ferrosys::exfat::{ExfatLayout, FormatOptions, FormatPlan, VolumeLabel};
-use ferrosys::{FidelityReport, Manifest, Slack, Source};
+use ferrosys::{FidelityReport, Slack, Source};
 
 use crate::args::{ExFatTarget, FormatArgs};
 use std::fs::File;
 
 use crate::dest::Watched;
-use crate::format::{Plan, Written};
+use crate::format::{Plan, Recording, Written};
 use crate::{Error, emit, render};
 
 impl Plan for FormatPlan {
@@ -61,7 +61,7 @@ impl Written for FormatPlan {
 pub fn run(
     args: &FormatArgs,
     target: &ExFatTarget,
-    manifest: &mut Option<Manifest>,
+    manifest: &mut Option<Recording>,
 ) -> Result<String, Error> {
     // As in the other two families: everything a format can fail at that is not the
     // destination's own I/O happens here, and the destination is not opened until it has

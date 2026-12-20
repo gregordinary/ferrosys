@@ -9140,6 +9140,80 @@ fn a_manifest_is_a_file_of_its_own_beside_the_image() {
     assert_eq!(code(&out), USAGE);
 }
 
+#[test]
+fn a_format_manifest_is_never_written_over_a_file_the_run_reads() {
+    let dir = scratch();
+    let (family, options) = every_family()
+        .into_iter()
+        .find(|(family, _)| *family == "ext4")
+        .expect("the table holds ext4");
+    let refused = |out: &Output, held: &Path, bytes: &[u8], image: &Path| {
+        assert_eq!(
+            code(out),
+            OPERATIONAL,
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("is a file this run reads"),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            std::fs::read(held).expect("read"),
+            bytes,
+            "the source is as it was"
+        );
+        assert!(!image.exists(), "refused before the image is written");
+    };
+
+    // The archive the run reads, by its own name or another, whether the image is written in
+    // place or published whole.
+    let archive = at(&dir, "tree.tar");
+    let bytes = manifest_archive(b"box\n");
+    std::fs::write(&archive, &bytes).expect("write");
+    let image = at(&dir, "fs.img");
+    let other_name = dir.path().join(".").join("tree.tar");
+    for name in [&archive, &other_name] {
+        let n = name.to_str().expect("a text path");
+        for extra in [&["--manifest", n][..], &["--manifest", n, "--atomic"]] {
+            let out = format_with(family, &options, &archive, extra, &image);
+            refused(&out, &archive, &bytes, &image);
+        }
+    }
+
+    // An archive of directories alone, whose entries read none of its bytes.
+    let directories = at(&dir, "directories.tar");
+    let mut b = tar::Builder::new(Vec::new());
+    let mut h = tar::Header::new_ustar();
+    h.set_entry_type(tar::EntryType::Directory);
+    h.set_mode(0o755);
+    h.set_mtime(1_700_000_000);
+    h.set_size(0);
+    b.append_data(&mut h, "etc", &[][..]).expect("append");
+    let only = b.into_inner().expect("archive");
+    std::fs::write(&directories, &only).expect("write");
+    let d = directories.to_str().expect("a text path");
+    let out = format_with(family, &options, &directories, &["--manifest", d], &image);
+    refused(&out, &directories, &only, &image);
+
+    // A file of a walked tree.
+    let tree = dir.path().join("tree");
+    std::fs::create_dir_all(tree.join("etc")).expect("mkdir");
+    let hostname = tree.join("etc/hostname");
+    std::fs::write(&hostname, b"box\n").expect("write");
+    let mut argv = vec!["format", "-t", family];
+    argv.extend_from_slice(&options);
+    argv.extend_from_slice(&[
+        "--from-dir",
+        tree.to_str().expect("a text path"),
+        "--manifest",
+        hostname.to_str().expect("a text path"),
+        image.to_str().expect("a text path"),
+    ]);
+    refused(&run(&argv), &hostname, b"box\n", &image);
+}
+
 // ---------------------------------------------------------------------------
 // extract --manifest and --check-manifest
 // ---------------------------------------------------------------------------
@@ -9413,7 +9487,7 @@ fn an_extract_manifest_is_a_file_of_its_own_beside_the_image() {
         let out = run(&["extract", i, "--manifest", n]);
         assert_eq!(code(&out), OPERATIONAL, "{n}");
         assert!(
-            String::from_utf8_lossy(&out.stderr).contains("is the image this run reads"),
+            String::from_utf8_lossy(&out.stderr).contains("is a file this run reads"),
             "{n}"
         );
         assert_eq!(std::fs::read(&image).expect("read"), held, "{n}");

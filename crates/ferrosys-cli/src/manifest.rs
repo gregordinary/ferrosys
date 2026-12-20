@@ -26,6 +26,19 @@ pub fn requested(given: &[OsString]) -> Manifest {
     manifest
 }
 
+/// A manifest's destination refused as a file the run reads, as [`Error::ManifestIsRead`].
+///
+/// [`Reads::refuse`](crate::dest::Reads::refuse) and
+/// [`Destination::open`](crate::dest::Destination::open) refuse a destination that is a file the
+/// run reads, and for a manifest the reason is its own: a manifest is a file beside what it
+/// records.
+pub fn refused(error: Error) -> Error {
+    match error {
+        Error::DestinationIsSource(path) => Error::ManifestIsRead(path),
+        other => other,
+    }
+}
+
 /// The manifest at `path`, as text.
 ///
 /// A run reads it before anything else, so a manifest that does not read is a run that never

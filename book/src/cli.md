@@ -506,6 +506,9 @@ Each entry of the source follows in path order, with its metadata and its conten
 An entry names its fields as `extract --list --json` does. A tree an APFS volume after the
 first holds is listed with its slot under `source`, and a firmlink list by its SHA-256.
 
+The manifest is a file of its own, and a FILE the run reads is refused by any name. That is the
+image, an archive the run reads, a file of a tree it walks, and the firmlink list.
+
 `--check-manifest FILE` holds a run to a manifest. It reads FILE before anything else and
 writes the image as the arguments say. Then it compares the manifest this run would write with
 FILE, line by line. So a recipe and its manifest can be kept, and the image made again wherever

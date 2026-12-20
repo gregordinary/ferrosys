@@ -251,7 +251,7 @@ pub fn run(args: ExtractArgs) -> Result<Outcome, Error> {
         ExtractMode::Manifest(ManifestRequest::Write(path)) => {
             Reads::file(&args.image)?
                 .refuse(path)
-                .map_err(manifest_is_image)?;
+                .map_err(crate::manifest::refused)?;
             None
         }
         _ => None,
@@ -709,14 +709,6 @@ where
 /// What a failure writing the standard output calls it.
 const STANDARD_OUTPUT: &str = "standard output";
 
-/// A manifest's destination refused as a file the run reads, which for `extract` is the image.
-fn manifest_is_image(error: Error) -> Error {
-    match error {
-        Error::DestinationIsSource(path) => Error::ManifestIsImage(path),
-        other => other,
-    }
-}
-
 /// Record the tree `reader` holds in a manifest, and write it or hold the run to `recorded`, the
 /// one `--check-manifest` named.
 ///
@@ -754,7 +746,8 @@ fn record<R: FsTree>(
             // Asked again from the handle the manifest is written through, which is the answer
             // that holds: a manifest written over the image would destroy what it records.
             let reads = Reads::file(&args.image)?;
-            let mut dest = Destination::open(path, false, &reads).map_err(manifest_is_image)?;
+            let mut dest =
+                Destination::open(path, false, &reads).map_err(crate::manifest::refused)?;
             dest.file()
                 .write_all(manifest.text().as_bytes())
                 .map_err(|e| Error::io(path, e))?;

@@ -23,13 +23,13 @@
 //! settles on is a whole number of blocks, and the destination is that many bytes.
 
 use ferrosys::apfs::{ApfsLayout, Firmlinks, FormatOptions, FormatPlan};
-use ferrosys::{Manifest, Slack, Source};
+use ferrosys::{Slack, Source};
 
 use crate::args::{ApfsTarget, FormatArgs};
 use std::fs::File;
 
 use crate::dest::{Reads, Watched};
-use crate::format::{Plan, Written};
+use crate::format::{Plan, Recording, Written};
 use crate::{Error, emit, render};
 
 impl Plan for FormatPlan {
@@ -64,7 +64,7 @@ impl Written for FormatPlan {
 pub fn run(
     args: &FormatArgs,
     target: &ApfsTarget,
-    manifest: &mut Option<Manifest>,
+    manifest: &mut Option<Recording>,
 ) -> Result<String, Error> {
     // As in every other family: everything a format can fail at that is not the destination's
     // own I/O happens here, and the destination is not opened until it has succeeded.
@@ -111,14 +111,14 @@ struct Outcome<'a> {
 fn options(
     args: &FormatArgs,
     target: &ApfsTarget,
-    manifest: &mut Option<Manifest>,
+    manifest: &mut Option<Recording>,
 ) -> Result<(FormatOptions, Reads), Error> {
     let mut requests = target.volumes.clone();
     let mut reads = Reads::default();
     for (slot, dir) in &target.volume_dirs {
         let entries = crate::format::walked(dir, args)?;
-        if let Some(manifest) = manifest {
-            manifest.source_named(&format!("volume {slot}"), &entries)?;
+        if let Some(recording) = manifest {
+            recording.source_named(&format!("volume {slot}"), &entries)?;
         }
         reads = reads.and(crate::format::reads_of(&entries, args)?);
         let request = &mut requests[*slot as usize];
@@ -126,8 +126,10 @@ fn options(
     }
     if let (Some(path), Some(group)) = (&target.firmlinks, target.volume_group) {
         let text = std::fs::read(path).map_err(|e| Error::io(path, e))?;
-        if let Some(manifest) = manifest {
-            manifest
+        if let Some(recording) = manifest {
+            recording.reads_file(path)?;
+            recording
+                .manifest()
                 .digest("firmlinks", text.as_slice())
                 .map_err(|e| Error::io(path, e))?;
         }

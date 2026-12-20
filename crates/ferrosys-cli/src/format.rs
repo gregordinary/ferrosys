@@ -59,8 +59,8 @@ mod ext;
 mod fat;
 
 use std::fs::File;
-use std::io::Read;
-use std::path::Path;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use ferrosys::DirectorySource;
@@ -74,7 +74,14 @@ use crate::dest::{Destination, Reads, Watched};
 /// one where the arguments ask.
 pub fn run(args: FormatArgs) -> Result<(), Error> {
     let recorded = recorded(&args)?;
-    let mut manifest = args.manifest.as_ref().map(|_| requested(&args));
+    let mut manifest = args.manifest.as_ref().map(|request| Recording {
+        manifest: requested(&args),
+        reads: Reads::default(),
+        out: match request {
+            ManifestRequest::Write(path) => Some(path.clone()),
+            ManifestRequest::Check(_) => None,
+        },
+    });
     let receipt = match &args.target {
         Target::Ext(target) => ext::run(&args, target, &mut manifest),
         Target::Fat(target) => fat::run(&args, target, &mut manifest),
@@ -108,6 +115,60 @@ fn recorded(args: &FormatArgs) -> Result<Option<String>, Error> {
     crate::manifest::recorded(path).map(Some)
 }
 
+/// A manifest being made, and the host files the run reads, which it is never written over.
+///
+/// Each source is listed into the manifest through this, and each file the run reads beside a
+/// source is named to it: an archive, a firmlink list. A manifest `--manifest` names that is
+/// one of them is refused where it is found, before the image is written, and again from the
+/// handle the manifest is written through.
+pub(crate) struct Recording {
+    /// The manifest.
+    manifest: Manifest,
+    /// The host files the run reads.
+    reads: Reads,
+    /// Where `--manifest` writes the manifest, and `None` where `--check-manifest` holds the run
+    /// to one, which writes nothing.
+    out: Option<PathBuf>,
+}
+
+impl Recording {
+    /// List `entries`, the run's source, into the manifest, and note the files they read.
+    pub(crate) fn source(&mut self, entries: &[SourceEntry]) -> Result<(), Error> {
+        self.manifest.source(entries)?;
+        self.reading(Reads::of(entries))
+    }
+
+    /// List `entries`, the source of one tree of several, under `name`, and note the files
+    /// they read.
+    pub(crate) fn source_named(
+        &mut self,
+        name: &str,
+        entries: &[SourceEntry],
+    ) -> Result<(), Error> {
+        self.manifest.source_named(name, entries)?;
+        self.reading(Reads::of(entries))
+    }
+
+    /// Note the file at `path`, which the run reads beside its source.
+    pub(crate) fn reads_file(&mut self, path: &Path) -> Result<(), Error> {
+        self.reading(Reads::file(path)?)
+    }
+
+    /// The manifest, for a line of the caller's own.
+    pub(crate) fn manifest(&mut self) -> &mut Manifest {
+        &mut self.manifest
+    }
+
+    /// Note `reads`, refusing the manifest's destination where it is one of them.
+    fn reading(&mut self, reads: Reads) -> Result<(), Error> {
+        if let Some(out) = &self.out {
+            reads.refuse(out).map_err(crate::manifest::refused)?;
+        }
+        self.reads = std::mem::take(&mut self.reads).and(reads);
+        Ok(())
+    }
+}
+
 /// A manifest holding what the arguments asked for: the arguments themselves, and
 /// `SOURCE_DATE_EPOCH` where it supplied the time.
 fn requested(args: &FormatArgs) -> Manifest {
@@ -124,13 +185,21 @@ fn requested(args: &FormatArgs) -> Manifest {
 
 /// Record the image the run wrote and the receipt it printed or would have, and write the
 /// manifest or hold it to the one recorded.
+///
+/// The manifest is written through a destination that refuses every file the run read, the
+/// image among them, from the handle it is written through.
 fn finish(
     args: &FormatArgs,
-    mut manifest: Manifest,
+    recording: Recording,
     receipt: &str,
     request: &ManifestRequest,
     recorded: Option<String>,
 ) -> Result<(), Error> {
+    let Recording {
+        mut manifest,
+        reads,
+        ..
+    } = recording;
     let image = File::open(&args.out).map_err(|e| Error::io(&args.out, e))?;
     manifest
         .digest("image", image)
@@ -138,7 +207,13 @@ fn finish(
     manifest.record(|o| o.raw("receipt", receipt.trim_end()));
     match request {
         ManifestRequest::Write(path) => {
-            std::fs::write(path, manifest.text()).map_err(|e| Error::io(path, e))
+            let reads = reads.and(Reads::file(&args.out)?);
+            let mut dest =
+                Destination::open(path, false, &reads).map_err(crate::manifest::refused)?;
+            dest.file()
+                .write_all(manifest.text().as_bytes())
+                .map_err(|e| Error::io(path, e))?;
+            dest.commit()
         }
         ManifestRequest::Check(path) => crate::manifest::hold(
             &manifest,
@@ -261,7 +336,7 @@ pub(crate) fn realize<P: Written>(
 pub(crate) fn planned<P: Plan>(
     args: &FormatArgs,
     options: P::Options,
-    manifest: &mut Option<Manifest>,
+    manifest: &mut Option<Recording>,
 ) -> Result<(P, Reads), Error> {
     match &args.contents {
         None => Ok((
@@ -283,6 +358,9 @@ pub(crate) fn planned<P: Plan>(
         // A named pipe, or the descriptor a shell names for a command's output: a file that
         // cannot be sought back over, read whole as the standard input is.
         Some(Contents::Tar(Stream::File(path))) if is_a_stream(path) => {
+            if let Some(recording) = manifest {
+                recording.reads_file(path)?;
+            }
             let file = File::open(path).map_err(|e| Error::io(path, e))?;
             let stream = bounded(file, "that stream");
             Ok((
@@ -295,12 +373,19 @@ pub(crate) fn planned<P: Plan>(
                 Reads::default(),
             ))
         }
-        Some(Contents::Tar(Stream::File(path))) => read_as_placed(
-            ArchiveSource::from_path(path).map_err(Error::SourceArchive)?,
-            args,
-            options,
-            manifest,
-        ),
+        Some(Contents::Tar(Stream::File(path))) => {
+            // The archive itself, which a source of directories alone reads none of the
+            // members of.
+            if let Some(recording) = manifest {
+                recording.reads_file(path)?;
+            }
+            read_as_placed(
+                ArchiveSource::from_path(path).map_err(Error::SourceArchive)?,
+                args,
+                options,
+                manifest,
+            )
+        }
         Some(Contents::Dir(path)) => from_dir(path, args, options, manifest),
     }
 }
@@ -314,7 +399,7 @@ fn read_as_placed<P: Plan>(
     source: impl Source,
     args: &FormatArgs,
     options: P::Options,
-    manifest: &mut Option<Manifest>,
+    manifest: &mut Option<Recording>,
 ) -> Result<(P, Reads), Error> {
     let entries = source.into_entries();
     let reads = reads_of(&entries, args)?;
@@ -347,11 +432,11 @@ fn at_size<P: Plan>(
     source: impl Source,
     args: &FormatArgs,
     options: P::Options,
-    manifest: &mut Option<Manifest>,
+    manifest: &mut Option<Recording>,
 ) -> Result<P, Error> {
     let entries = source.into_entries();
-    if let Some(manifest) = manifest {
-        manifest.source(&entries)?;
+    if let Some(recording) = manifest {
+        recording.source(&entries)?;
     }
     match args.size {
         Size::Bytes(bytes) => P::sized(entries, bytes, options),
@@ -367,7 +452,7 @@ fn from_dir<P: Plan>(
     path: &Path,
     args: &FormatArgs,
     options: P::Options,
-    manifest: &mut Option<Manifest>,
+    manifest: &mut Option<Recording>,
 ) -> Result<(P, Reads), Error> {
     read_as_placed(walked(path, args)?, args, options, manifest)
 }
