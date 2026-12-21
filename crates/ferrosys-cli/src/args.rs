@@ -190,9 +190,8 @@ pub struct FormatArgs {
     pub owner: Option<(u32, u32)>,
     /// Print the geometry the format realized as JSON.
     pub json: bool,
-    /// Write the image to a sibling temporary file and rename it over the destination once
-    /// it is complete, so the destination never holds a partial image.
-    pub atomic: bool,
+    /// Replace a file already at the destination, which is refused otherwise.
+    pub force: bool,
     /// Report the geometry the format would realize and write nothing.
     pub dry_run: bool,
     /// Which family to write, and the inputs only that family takes.
@@ -200,8 +199,9 @@ pub struct FormatArgs {
     /// Write a manifest of the image and what it was made from, or hold the run to one.
     pub manifest: Option<ManifestRequest>,
     /// The arguments that asked for the image, as given and in order: every one but the
-    /// destination, and the four that decide how the run reports, replaces the destination,
-    /// and records the image: `--json`, `--atomic`, `--manifest` and `--check-manifest`. What
+    /// destination, and the four that decide how the run reports, whether it replaces the
+    /// destination, and how it records the image: `--json`, `--force`, `--manifest` and
+    /// `--check-manifest`. What
     /// a manifest records of the request.
     pub arguments: Vec<OsString>,
     /// `SOURCE_DATE_EPOCH`, as given, where it supplied the time.
@@ -886,10 +886,10 @@ pub enum UsageError {
     /// `--atomic` was given to an extract that writes no file it could rename into place.
     #[error("extract: --atomic applies to --to-tar FILE")]
     AtomicWithoutFile,
-    /// `format --atomic` decides how the destination is replaced, and `--dry-run` never
-    /// opens one.
-    #[error("format: --atomic decides how the destination is replaced, and --dry-run writes none")]
-    AtomicWithDryRun,
+    /// `format --force` decides whether the destination is replaced, and `--dry-run` never
+    /// writes one.
+    #[error("format: --force replaces the destination, and --dry-run writes none")]
+    ForceWithDryRun,
     /// `format` was given `--manifest` and `--check-manifest`, which do two different things
     /// with one manifest.
     #[error(
@@ -1293,7 +1293,7 @@ fn format(args: &mut Args, source_date_epoch: Option<OsString>) -> Result<Comman
     let mut accepted_loss = AcceptedLoss::NONE;
     let mut synthesis = Synthesis::new();
     let mut json = false;
-    let mut atomic = false;
+    let mut force = false;
     let mut dry_run = false;
     let mut write_manifest: Option<PathBuf> = None;
     let mut check_manifest: Option<PathBuf> = None;
@@ -1642,9 +1642,9 @@ fn format(args: &mut Args, source_date_epoch: Option<OsString>) -> Result<Comman
                         json = true;
                         asks = false;
                     }
-                    "atomic" => {
+                    "force" => {
                         Args::no_value(&flag, attached)?;
-                        atomic = true;
+                        force = true;
                         asks = false;
                     }
                     "dry-run" => {
@@ -1778,12 +1778,12 @@ fn format(args: &mut Args, source_date_epoch: Option<OsString>) -> Result<Comman
     if owner.is_some() && !matches!(contents, Some(Contents::Dir(_))) && volume_dirs.is_empty() {
         return Err(UsageError::OwnerWithoutDir);
     }
-    // `--atomic` is about how the destination is replaced, and `--dry-run` never opens one:
+    // `--force` is about whether the destination is replaced, and `--dry-run` never writes one:
     // the run reports the plan and returns before the destination is touched. Together they
     // are a flag that decides nothing, refused for the same reason as every other inert
     // pairing — an accepted flag that changes nothing reads as one that worked.
-    if atomic && dry_run {
-        return Err(UsageError::AtomicWithDryRun);
+    if force && dry_run {
+        return Err(UsageError::ForceWithDryRun);
     }
     // A manifest records the image a run writes, so a run that writes none has nothing for
     // one to record or be held to.
@@ -2038,7 +2038,7 @@ fn format(args: &mut Args, source_date_epoch: Option<OsString>) -> Result<Comman
         contents,
         owner,
         json,
-        atomic,
+        force,
         dry_run,
         target,
         manifest,
@@ -3568,15 +3568,15 @@ mod tests {
             line("extract --to-dir d --atomic image.img").unwrap_err(),
             UsageError::AtomicWithoutFile
         );
-        // `--atomic` decides how a destination is replaced, and `--dry-run` opens none. The
+        // `--force` decides whether a destination is replaced, and `--dry-run` writes none. The
         // pair is the same inert-flag mistake, refused rather than passed over.
         assert_eq!(
             line(
                 "format --size 16M --uuid f0e17055-0000-4000-8000-000000000000 \
-                  --time 1700000000 --dry-run --atomic out.img"
+                  --time 1700000000 --dry-run --force out.img"
             )
             .unwrap_err(),
-            UsageError::AtomicWithDryRun
+            UsageError::ForceWithDryRun
         );
         // And the one inert pairing with a consequence: a verdict on a scan that was
         // skipped is a CI gate that looks armed and exits zero on a destroyed filesystem.
@@ -3721,7 +3721,7 @@ mod tests {
     fn a_manifest_records_the_arguments_that_ask_for_the_image_as_given() {
         const IDENT: &str = "--uuid f0e17055-0000-4000-8000-000000000000";
         let a = fmt(&format!(
-            "format --size=16M {IDENT} --time 1700000000 --json --atomic \
+            "format --size=16M {IDENT} --time 1700000000 --json --force \
              --manifest m.json -t ext4 out.img"
         ));
         assert_eq!(

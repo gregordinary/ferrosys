@@ -72,9 +72,8 @@ pub fn run(
     // As in the other three families: everything a format can fail at that is not the
     // destination's own I/O happens here, and the destination is not opened until it has
     // succeeded.
-    let (plan, reads): (FormatPlan, _) =
-        crate::format::planned(args, options(args, target), manifest)?;
-    let (layout, written) = crate::format::realize(args, &plan, &reads)?;
+    let plan: FormatPlan = crate::format::planned(args, options(args, target), manifest)?;
+    let (layout, written) = crate::format::realize(args, &plan)?;
     report(args, target, &layout, plan.fidelity(), written)
 }
 

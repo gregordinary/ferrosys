@@ -165,6 +165,12 @@ pub enum Error {
          so every other byte of the destination must already read as zero"
     )]
     NotARegularFile(String),
+    /// Something is already at a format's destination, and `--force` was not given.
+    #[error(
+        "{0}: already exists, and a format replaces a file only where it is asked to — name \
+         another destination, or pass --force to replace it"
+    )]
+    DestinationExists(String),
     /// The destination, written in place, is a file the run reads.
     ///
     /// Writing it would truncate what is still to be read, and the artifact would hold
@@ -774,6 +780,7 @@ impl Error {
             Error::ManifestDiffers { .. } => exit::IMAGE_BAD,
             Error::Io { .. }
             | Error::NotARegularFile(_)
+            | Error::DestinationExists(_)
             | Error::DestinationIsSource(_)
             | Error::Manifest(_)
             | Error::ManifestIsDestination(_)
@@ -1576,8 +1583,8 @@ output:
   --json               print the geometry the format realized, as JSON, on the standard
                        output. Without it, a summary goes to the standard error
   --dry-run            report the geometry this command would realize and write nothing.
-                       The destination is not opened, created, or truncated — so there is
-                       nothing for --atomic to decide, and the two cannot pair
+                       Nothing is written at the destination, whatever is there, so
+                       there is nothing for --force to decide and the two cannot pair
 
 manifest:
   --manifest FILE      once the image is written, write a manifest of it to FILE: the
@@ -1591,20 +1598,17 @@ manifest:
                        arguments, same source, same version: same manifest
 
 destination:
-  --atomic             write the image to a sibling temporary file and rename it over the
-                       destination once it is complete, so the destination holds either the
-                       image that was there before or the whole new one — never a partial
-                       one. Note that it becomes a new file: its mode comes from this
+  --force              replace a file already at the destination, which is refused
+                       otherwise. The image becomes a new file: its mode comes from this
                        process's umask, and any ownership, ACLs, or extra hard links the
-                       old file had do not survive. Without it the image is written in
-                       place, and a failure part-way through leaves a partial image
+                       old file had do not survive. A symbolic link is replaced itself,
+                       and the file it leads to is left as it is
 
-The destination must be a regular file. A format writes only the blocks the filesystem
-uses, so every byte it does not write must already read as zero — which a block device
-does not guarantee, and which is why the file is created or truncated as part of
-formatting. That happens only once the archive has parsed and the geometry has planned, so
-a run refused before then leaves the file that was there untouched. One that fails while it
-writes leaves a partial image, unless --atomic is given.
+The destination must be a regular file, or a name nothing holds yet. A format writes only
+the blocks the filesystem uses, so every byte it does not write must already read as zero,
+which a block device does not guarantee and a new file does. The image is written to a
+temporary file beside the destination, and takes its name once the whole image is on the
+disk. A run that fails leaves the destination as it was, and nothing beside it.
 ";
 
 const INSPECT_HELP: &str = "\

@@ -12,7 +12,7 @@
 //! does not read, an ACL that does not decode — and a named destination is created and
 //! truncated before the walk starts. `--to-tar FILE --atomic` is for the case where that
 //! must not be visible: the archive is written to a sibling temporary file and renamed
-//! over the destination once the walk is complete, exactly as `format --atomic` does.
+//! over the destination once the walk is complete, as `format` writes every image.
 //! `--to-dir` has no such option, because there is no rename that publishes a whole tree at
 //! once; what it offers instead is a destination that must start empty, so a failure leaves a
 //! partial tree in a directory that held nothing rather than mixed into one that did.

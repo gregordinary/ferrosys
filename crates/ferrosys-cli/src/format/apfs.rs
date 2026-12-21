@@ -28,7 +28,7 @@ use ferrosys::{Slack, Source};
 use crate::args::{ApfsTarget, FormatArgs};
 use std::fs::File;
 
-use crate::dest::{Reads, Watched};
+use crate::dest::Watched;
 use crate::format::{Plan, Recording, Written};
 use crate::{Error, emit, render};
 
@@ -68,16 +68,15 @@ pub fn run(
 ) -> Result<String, Error> {
     // As in every other family: everything a format can fail at that is not the destination's
     // own I/O happens here, and the destination is not opened until it has succeeded.
-    let (options, volume_reads) = options(args, target, manifest)?;
+    let options = options(args, target, manifest)?;
     let listed = options
         .volumes
         .iter()
         .filter_map(|volume| volume.firmlinks.as_ref())
         .map(Firmlinks::len)
         .sum();
-    let (plan, reads): (FormatPlan, _) = crate::format::planned(args, options, manifest)?;
-    let reads = reads.and(volume_reads);
-    let (layout, written) = crate::format::realize(args, &plan, &reads)?;
+    let plan: FormatPlan = crate::format::planned(args, options, manifest)?;
+    let (layout, written) = crate::format::realize(args, &plan)?;
     let outcome = Outcome {
         layout: &layout,
         plan: &plan,
@@ -100,9 +99,8 @@ struct Outcome<'a> {
     listed: usize,
 }
 
-/// The library options one set of arguments names, and the host files the trees of the
-/// volumes after the first read as they are placed. Each of those trees, and the firmlink
-/// list, is recorded into `manifest` where one is being made: a tree as the source of the
+/// The library options one set of arguments names. Each tree of a volume after the first, and
+/// the firmlink list, is recorded into `manifest` where one is being made: a tree as the source of the
 /// volume in its slot, and the list by its length and SHA-256.
 ///
 /// Every identifier travels, the container's and each volume's: a container whose bytes a
@@ -112,15 +110,13 @@ fn options(
     args: &FormatArgs,
     target: &ApfsTarget,
     manifest: &mut Option<Recording>,
-) -> Result<(FormatOptions, Reads), Error> {
+) -> Result<FormatOptions, Error> {
     let mut requests = target.volumes.clone();
-    let mut reads = Reads::default();
     for (slot, dir) in &target.volume_dirs {
         let entries = crate::format::walked(dir, args)?;
         if let Some(recording) = manifest {
             recording.source_named(&format!("volume {slot}"), &entries)?;
         }
-        reads = reads.and(crate::format::reads_of(&entries, args)?);
         let request = &mut requests[*slot as usize];
         *request = request.clone().contents(entries);
     }
@@ -157,7 +153,7 @@ fn options(
     if let Some(group) = target.volume_group {
         options = options.volume_group(group);
     }
-    Ok((options, reads))
+    Ok(options)
 }
 
 /// The summary a person reads.

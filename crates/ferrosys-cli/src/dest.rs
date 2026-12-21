@@ -1,20 +1,25 @@
-//! Writing a file the caller named, with `--atomic` deciding what a failure leaves behind.
+//! Writing a file the caller named, with what a failure leaves behind decided first.
 //!
 //! Two commands write a whole artifact to a path: `format` writes an image, `extract
 //! --to-tar` writes an archive. Both open the destination only once everything that could
-//! fail without touching it has succeeded, and both take the same `--atomic`, so the
-//! mechanism lives here once rather than in each of them.
+//! fail without touching it has succeeded, so the mechanism lives here once rather than in
+//! each of them.
 //!
-//! # A destination is never a file the run reads
+//! An image is always written beside its destination and named once it is whole. It takes a
+//! name nothing holds, and replaces a file already there only where `--force` asks
+//! ([`Destination::beside`]). An archive and a manifest are written in place, and an archive
+//! beside its destination under `--atomic` ([`Destination::open`]).
 //!
-//! Both commands read host files while they write: `format` reads a named archive's members
-//! and a walked tree's files as each is placed, and `extract` reads the image it was given.
-//! A destination written in place is truncated, and truncating a file the run is still
-//! reading destroys the source and fills the artifact with what the truncation left —
-//! zeros, or the bytes just written — with every step succeeding. So each command names
-//! the files it reads as [`Reads`], and a destination written in place that is one of them,
-//! by any name, is refused before a byte of it changes. Under `--atomic` the destination is
-//! a new file renamed into place once everything has been read, so nothing is refused.
+//! # A destination written in place is never a file the run reads
+//!
+//! `extract` reads the image it was given while it writes, and a manifest is written by a run
+//! that has read an image, an archive or a tree. A destination written in place is truncated,
+//! and truncating a file the run reads destroys the source and fills the artifact with what
+//! the truncation left — zeros, or the bytes just written — with every step succeeding. So
+//! each command names the files it reads as [`Reads`], and a destination written in place that
+//! is one of them, by any name, is refused before a byte of it changes. One written beside its
+//! destination is a new file renamed into place once everything has been read, so nothing is
+//! refused.
 
 use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions};
@@ -72,8 +77,15 @@ impl Reads {
     /// one lookup between them. A path that cannot be looked up names no file a destination
     /// could be, and the placement that reads it reports why.
     pub fn of(entries: &[SourceEntry]) -> Self {
+        let paths: BTreeSet<&Path> = entries
+            .iter()
+            .filter_map(|entry| match &entry.kind {
+                EntryKind::File(FileContent::Range(range)) => Some(range.path()),
+                _ => None,
+            })
+            .collect();
         Self(
-            read_paths(entries)
+            paths
                 .into_iter()
                 .filter_map(|path| {
                     let meta = std::fs::metadata(path).ok()?;
@@ -81,23 +93,6 @@ impl Reads {
                 })
                 .collect(),
         )
-    }
-
-    /// Open for reading every host file `entries` read their contents from as they are
-    /// placed, and close it again.
-    ///
-    /// A destination written in place is truncated before the first of them is read, so a
-    /// file this run may not read is found here, while what the destination holds is still
-    /// what it held.
-    ///
-    /// # Errors
-    ///
-    /// The first file that does not open, by its path.
-    pub fn readable(entries: &[SourceEntry]) -> Result<(), Error> {
-        for path in read_paths(entries) {
-            File::open(path).map_err(|e| Error::io(path, e))?;
-        }
-        Ok(())
     }
 
     /// These files and `other`'s.
@@ -183,38 +178,62 @@ impl<W: Seek> Seek for Watched<W> {
     }
 }
 
-/// The host paths `entries` read their contents from as they are placed, each once however
-/// many ranges name it.
-fn read_paths(entries: &[SourceEntry]) -> BTreeSet<&Path> {
-    entries
-        .iter()
-        .filter_map(|entry| match &entry.kind {
-            EntryKind::File(FileContent::Range(range)) => Some(range.path()),
-            _ => None,
-        })
-        .collect()
-}
-
 /// Where a command's bytes go, and what makes them the destination's.
 ///
 /// Written in place, this is the destination itself: it is created, or truncated if it
-/// exists, and whatever the run manages to write is what the path then holds. Under
-/// `--atomic` it is a sibling temporary file that becomes the destination at
-/// [`commit`](Self::commit): the rename is atomic, so a reader of the path sees either
-/// what was there before or the complete new artifact, and a run that fails part-way
-/// through — or dies — leaves the old one untouched.
+/// exists, and whatever the run manages to write is what the path then holds. Written beside
+/// it, this is a sibling temporary file that becomes the destination at
+/// [`commit`](Self::commit) in one step, so a reader of the path sees either what was there
+/// before or the complete new artifact, and a run that fails part-way through — or dies —
+/// leaves the path as it was.
 pub struct Destination {
     /// The path a caller asked for.
     out: PathBuf,
     /// The file being written: `out` itself, or the temporary sibling.
     written: PathBuf,
     file: File,
-    /// Whether `written` still has to be renamed over `out`.
-    atomic: bool,
+    /// How `written` becomes `out`.
+    placing: Placing,
+}
+
+/// How the bytes written become the destination's.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Placing {
+    /// They are written to the destination itself.
+    InPlace,
+    /// The temporary file takes the destination's name, whatever holds it.
+    Replacing,
+    /// The temporary file takes the destination's name, which nothing may hold.
+    New,
 }
 
 impl Destination {
-    /// Open the destination for `out`.
+    /// Refuse `out` where something is already at it, as [`Error::DestinationExists`].
+    ///
+    /// Asked of the name itself rather than of what it leads to, so a symbolic link is
+    /// something at the path whether or not its target is there. This is the early answer,
+    /// given before anything is planned; [`commit`](Self::commit) asks again as it takes the
+    /// name, which is the answer that holds.
+    pub fn vacant(out: &Path) -> Result<(), Error> {
+        match std::fs::symlink_metadata(out) {
+            Ok(_) => Err(Error::DestinationExists(crate::render::path(out))),
+            Err(_) => Ok(()),
+        }
+    }
+
+    /// Open a sibling temporary file that becomes `out` at [`commit`](Self::commit), taking a
+    /// name something already holds only where `replace` says so.
+    pub fn beside(out: &Path, replace: bool) -> Result<Self, Error> {
+        let placing = if replace {
+            Placing::Replacing
+        } else {
+            Self::vacant(out)?;
+            Placing::New
+        };
+        Self::opened(out, placing, &Reads::default())
+    }
+
+    /// Open the destination for `out`, written in place, or beside it where `atomic` says so.
     ///
     /// The handle is returned rather than the path's metadata, so a caller with a
     /// requirement about what kind of file it wrote to — as `format` has — checks it from
@@ -224,11 +243,22 @@ impl Destination {
     /// run reads. It is judged from the handle the run writes through, before that handle
     /// truncates it, so no name reaches a file the run reads without the refusal seeing it.
     pub fn open(out: &Path, atomic: bool, reads: &Reads) -> Result<Self, Error> {
+        let placing = if atomic {
+            Placing::Replacing
+        } else {
+            Placing::InPlace
+        };
+        Self::opened(out, placing, reads)
+    }
+
+    /// Every way of opening one, for [`open`](Self::open) and [`beside`](Self::beside).
+    fn opened(out: &Path, placing: Placing, reads: &Reads) -> Result<Self, Error> {
+        let beside = placing != Placing::InPlace;
         // The temporary file is a sibling, because a rename cannot cross filesystems: one
         // in a scratch directory could not become this destination. The process id keeps
         // two runs writing the same destination from writing the same temporary file; it
         // reaches no written byte, so it costs the output's reproducibility nothing.
-        let written = if atomic {
+        let written = if beside {
             let name = out.file_name().unwrap_or_default();
             let mut temp = name.to_os_string();
             temp.push(format!(".ferrosys-{}.tmp", std::process::id()));
@@ -246,7 +276,7 @@ impl Destination {
         // handle shows it is not a file the run reads, rather than by the open itself.
         let mut options = OpenOptions::new();
         options.write(true);
-        if atomic {
+        if beside {
             options.create_new(true);
         } else {
             options.create(true);
@@ -256,14 +286,14 @@ impl Destination {
             // has. A file already there is what an earlier process of that number left when
             // it was stopped before it could remove it, and nothing else's: it is removed,
             // by its name and following no link, and the name is created again.
-            Err(e) if atomic && e.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(e) if beside && e.kind() == std::io::ErrorKind::AlreadyExists => {
                 std::fs::remove_file(&written).map_err(|e| Error::io(&written, e))?;
                 options.open(&written)
             }
             opened => opened,
         }
         .map_err(|e| Error::io(&written, e))?;
-        if !atomic {
+        if !beside {
             let meta = file.metadata().map_err(|e| Error::io(&written, e))?;
             if reads.holds(&written, &meta) {
                 return Err(Error::DestinationIsSource(crate::render::path(out)));
@@ -277,7 +307,7 @@ impl Destination {
             out: out.to_path_buf(),
             written,
             file,
-            atomic,
+            placing,
         })
     }
 
@@ -295,10 +325,15 @@ impl Destination {
     ///
     /// A regular file's bytes are flushed to disk either way, which is also where a write
     /// the system accepted and could not carry out is reported: a close reports nothing a
-    /// run can act on. Under `--atomic` that comes before the rename and the directory
-    /// entry's flush after it, since a rename that reached the disk before the bytes it
-    /// names would leave the destination holding an artifact that was never finished —
-    /// which is the one outcome the option exists to prevent.
+    /// run can act on. For a file written beside its destination that comes before the
+    /// name moves and the directory entry's flush after it, since a name that reached the
+    /// disk before the bytes it names would leave the destination holding an artifact that
+    /// was never finished, which is the one outcome writing beside it exists to prevent.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::DestinationExists`] where the destination was to be new and something has
+    /// taken its name since the run began. What took it is left as it is.
     pub fn commit(self) -> Result<(), Error> {
         // A pipe or a terminal has nothing to flush to, and says so with an error that is
         // not a failed write.
@@ -308,10 +343,13 @@ impl Destination {
                 .sync_all()
                 .map_err(|e| Error::io(&self.written, e))?;
         }
-        if !self.atomic {
-            return Ok(());
+        match self.placing {
+            Placing::InPlace => return Ok(()),
+            Placing::Replacing => {
+                std::fs::rename(&self.written, &self.out).map_err(|e| Error::io(&self.out, e))?;
+            }
+            Placing::New => self.take_name()?,
         }
-        std::fs::rename(&self.written, &self.out).map_err(|e| Error::io(&self.out, e))?;
         // The directory entry the rename created. A parent that cannot be opened is not a
         // failure of the run — the artifact is written and in place — so the durability of
         // the entry is best-effort where the bytes' is not.
@@ -322,15 +360,35 @@ impl Destination {
         }
         Ok(())
     }
+
+    /// Give the bytes written the destination's name, which nothing may hold.
+    ///
+    /// A rename takes a name whatever holds it, so the name is taken as a second one for the
+    /// file, which the system refuses where the name exists, and the temporary name is removed
+    /// after it. A filesystem with no second names, as FAT and exFAT have none, refuses the
+    /// link for that instead: the name is looked at once more there, and the file renamed.
+    fn take_name(&self) -> Result<(), Error> {
+        match std::fs::hard_link(&self.written, &self.out) {
+            Ok(()) => {
+                // The artifact is in place under its own name either way.
+                let _ = std::fs::remove_file(&self.written);
+                Ok(())
+            }
+            Err(_) => {
+                Self::vacant(&self.out)?;
+                std::fs::rename(&self.written, &self.out).map_err(|e| Error::io(&self.out, e))
+            }
+        }
+    }
 }
 
 impl Drop for Destination {
-    /// Remove the temporary file if it never became the destination, so a failed
-    /// `--atomic` run leaves nothing behind. A successful `commit` renamed it away, and the
+    /// Remove the temporary file if it never became the destination, so a failed run
+    /// leaves nothing beside it. A successful `commit` renamed it away, and the
     /// remove then finds nothing to do. A run stopped by a signal does not reach this, and
     /// the file it leaves is removed by the next run to take its name.
     fn drop(&mut self) {
-        if self.atomic {
+        if self.placing != Placing::InPlace {
             let _ = std::fs::remove_file(&self.written);
         }
     }
@@ -372,6 +430,57 @@ mod tests {
                 b"another file",
                 "a link at the temporary name was written through"
             );
+        }
+    }
+
+    #[test]
+    fn a_new_destination_takes_no_name_something_holds() {
+        // Asked when the run begins, and again as the name is taken: a file that appears at
+        // the path while the run writes is left as it is, and so is a link leading nowhere.
+        let dir = tempfile::tempdir().expect("a scratch directory");
+        let names = || -> Vec<_> {
+            let mut names: Vec<_> = std::fs::read_dir(dir.path())
+                .expect("list")
+                .map(|e| e.expect("entry").file_name())
+                .collect();
+            names.sort();
+            names
+        };
+        let out = dir.path().join("image.img");
+        let mut dest = Destination::beside(&out, false).expect("nothing holds the name");
+        dest.file().write_all(b"new").expect("write");
+        std::fs::write(&out, b"someone else's").expect("write");
+        assert!(matches!(dest.commit(), Err(Error::DestinationExists(_))));
+        assert_eq!(std::fs::read(&out).expect("read"), b"someone else's");
+        assert_eq!(names(), ["image.img"], "the temporary file is gone");
+        assert!(matches!(
+            Destination::beside(&out, false),
+            Err(Error::DestinationExists(_))
+        ));
+
+        // Asked to replace it, the run does.
+        let mut dest = Destination::beside(&out, true).expect("open");
+        dest.file().write_all(b"newer").expect("write");
+        dest.commit().expect("commit");
+        assert_eq!(std::fs::read(&out).expect("read"), b"newer");
+        assert_eq!(names(), ["image.img"]);
+
+        // A name nothing holds is taken, and the file has that one name.
+        let fresh = dir.path().join("fresh.img");
+        let mut dest = Destination::beside(&fresh, false).expect("open");
+        dest.file().write_all(b"first").expect("write");
+        dest.commit().expect("commit");
+        assert_eq!(std::fs::read(&fresh).expect("read"), b"first");
+        assert_eq!(names(), ["fresh.img", "image.img"]);
+
+        #[cfg(unix)]
+        {
+            let dangling = dir.path().join("dangling.img");
+            std::os::unix::fs::symlink(dir.path().join("nowhere"), &dangling).expect("link");
+            assert!(matches!(
+                Destination::beside(&dangling, false),
+                Err(Error::DestinationExists(_))
+            ));
         }
     }
 

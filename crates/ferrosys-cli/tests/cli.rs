@@ -1073,11 +1073,9 @@ fn format_refuses_a_destination_that_is_not_a_regular_file() {
 
 #[test]
 fn a_failed_format_leaves_the_destination_exactly_as_it_was() {
-    // The destination must read as zero where the filesystem does not write, so creating or
-    // truncating it is part of formatting. That makes the *order* load-bearing: a run that
-    // truncated first and then failed on its source would destroy an image while writing no
-    // filesystem — and re-running a format line with one option edited, over the image you
-    // already have, is exactly how that happens.
+    // Re-running a format line with one option edited, over the image you already have, is
+    // what `--force` is for, and a run that fails must not cost that image: it is replaced
+    // only by a whole one.
     let dir = scratch();
     let image = at(&dir, "keep.img");
     assert_eq!(code(&format(&image, "16M", None)), OK);
@@ -1095,7 +1093,8 @@ fn a_failed_format_leaves_the_destination_exactly_as_it_was() {
         vec!["--size", "4M"],
     ];
     for extra in failures {
-        let mut args = vec!["format", "--size", "16M", "--uuid", UUID, "--time", TIME];
+        let mut args = vec!["format", "--force", "--size", "16M", "--uuid", UUID];
+        args.extend_from_slice(&["--time", TIME]);
         args.extend_from_slice(&extra);
         let path = image.to_str().unwrap().to_string();
         args.push(&path);
@@ -1106,15 +1105,19 @@ fn a_failed_format_leaves_the_destination_exactly_as_it_was() {
             sound,
             "{extra:?} changed the destination of a format that wrote no filesystem"
         );
+        assert!(
+            temp_siblings(dir.path()).is_empty(),
+            "{extra:?} left a file"
+        );
     }
 }
 
 #[test]
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn a_source_file_that_cannot_be_read_is_refused_before_the_destination_is_truncated() {
-    // A walked tree's files are read as they are placed, which is after a destination
-    // written in place has been cut to nothing. So each is opened once before that, and a
-    // file this run may not read stops it while the image already there is whole.
+fn a_source_file_that_cannot_be_read_leaves_the_destination_as_it_was() {
+    // A walked tree's files are read as they are placed, which is while the image is being
+    // written. A file this run may not read stops it there, and the image already at the
+    // destination is whole, with nothing left beside it.
     use std::os::unix::fs::PermissionsExt;
     let dir = scratch();
     let tree = at(&dir, "tree");
@@ -1139,11 +1142,16 @@ fn a_source_file_that_cannot_be_read_is_refused_before_the_destination_is_trunca
         UUID,
         "--time",
         TIME,
+        "--force",
         "--from-dir",
         tree.to_str().unwrap(),
         image.to_str().unwrap(),
     ]);
     assert_ne!(code(&out), OK);
+    assert!(
+        temp_siblings(dir.path()).is_empty(),
+        "nothing is left beside it"
+    );
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(said.contains("closed"), "the file is named: {said}");
     assert_eq!(
@@ -1250,71 +1258,74 @@ fn help_for_a_subcommand_is_that_subcommands_help() {
 }
 
 #[test]
-fn atomic_publishes_the_image_only_once_it_is_whole() {
-    // The opt-in guarantee is that the destination holds either the image that was there
-    // before or the whole new one. What can be tested without killing the process
-    // mid-write is the two halves that make it true: a successful run leaves the new image
-    // in place and no temporary file beside it, and a failing one leaves neither a changed
-    // destination nor a stray temporary.
+fn a_file_already_at_the_destination_is_replaced_only_where_the_run_is_told_to() {
+    // A mistyped path names an image worth keeping as readily as a name nothing holds. So a
+    // format takes a new name, refuses one something holds, in every family and whatever it
+    // is, and `--force` is what replaces it, with a whole image and nothing left beside it.
     let dir = scratch();
-    let image = at(&dir, "atomic.img");
-    let out = run(&[
-        "format",
-        "--size",
-        "16M",
-        "--uuid",
-        UUID,
-        "--time",
-        TIME,
-        "--atomic",
-        image.to_str().unwrap(),
-    ]);
-    assert_eq!(code(&out), OK, "{}", String::from_utf8_lossy(&out.stderr));
-    assert_eq!(
-        std::fs::metadata(&image)
-            .expect("the image is in place")
-            .len(),
-        16 << 20
-    );
-    // Byte-identical to the in-place write: how the bytes reach the destination is not
-    // allowed to change what they are.
-    let in_place = at(&dir, "in-place.img");
-    assert_eq!(code(&format(&in_place, "16M", None)), OK);
-    assert_eq!(
-        std::fs::read(&image).expect("read"),
-        std::fs::read(&in_place).expect("read")
-    );
-    assert!(
-        temp_siblings(dir.path()).is_empty(),
-        "no temporary left behind"
-    );
+    for (family, options) in every_family() {
+        let image = at(&dir, &format!("{family}.img"));
+        let path = image.to_str().expect("a text path");
+        let line = |extra: &[&str]| {
+            let mut argv = vec!["format", "-t", family];
+            argv.extend_from_slice(&options);
+            argv.extend_from_slice(extra);
+            argv.push(path);
+            run(&argv)
+        };
+        let said = |out: &Output| String::from_utf8_lossy(&out.stderr).into_owned();
+        let out = line(&[]);
+        assert_eq!(code(&out), OK, "{family}: {}", said(&out));
+        let fresh = std::fs::read(&image).expect("read");
 
-    // A failing atomic run cleans up after itself, and the destination is untouched.
-    let bad_archive = at(&dir, "bad.tar");
-    std::fs::write(&bad_archive, b"not a tar").expect("write");
-    let out = run(&[
-        "format",
-        "--size",
-        "16M",
-        "--uuid",
-        UUID,
-        "--time",
-        TIME,
-        "--atomic",
-        "--from-tar",
-        bad_archive.to_str().unwrap(),
-        image.to_str().unwrap(),
-    ]);
-    assert_ne!(code(&out), OK);
-    assert_eq!(
-        std::fs::read(&image).expect("read"),
-        std::fs::read(&in_place).expect("read"),
-        "a failed atomic run changed the destination"
-    );
-    assert!(
-        temp_siblings(dir.path()).is_empty(),
-        "no temporary left behind"
-    );
+        std::fs::write(&image, b"not to be lost").expect("write");
+        let out = line(&[]);
+        assert_eq!(code(&out), OPERATIONAL, "{family}");
+        assert!(
+            said(&out).contains("already exists") && said(&out).contains("--force"),
+            "{family}: {}",
+            said(&out)
+        );
+        assert_eq!(std::fs::read(&image).expect("read"), b"not to be lost");
+        // A dry run writes nothing, so what is at the path is nothing to it.
+        assert_eq!(code(&line(&["--dry-run"])), OK, "{family}");
+        assert_eq!(std::fs::read(&image).expect("read"), b"not to be lost");
+
+        let out = line(&["--force"]);
+        assert_eq!(code(&out), OK, "{family}: {}", said(&out));
+        assert!(
+            std::fs::read(&image).expect("read") == fresh,
+            "{family}: the image is the one written to a new name"
+        );
+        assert!(temp_siblings(dir.path()).is_empty(), "{family}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_at_the_destination_is_something_there_and_is_replaced_itself() {
+    // A link is refused as a file is, whether or not what it leads to is there. Replaced, it
+    // is the link that goes, and the file it led to is as it was.
+    let dir = scratch();
+    let target = at(&dir, "kept");
+    std::fs::write(&target, b"kept").expect("write");
+    let image = at(&dir, "link.img");
+    for leads_to in [&target, &at(&dir, "nowhere")] {
+        std::os::unix::fs::symlink(leads_to, &image).expect("link");
+        let out = format(&image, "16M", None);
+        assert_eq!(code(&out), OPERATIONAL);
+        assert!(String::from_utf8_lossy(&out.stderr).contains("already exists"));
+        let path = image.to_str().expect("a text path");
+        ok(&[
+            "format", "--force", "--size", "16M", "--uuid", UUID, "--time", TIME, path,
+        ]);
+        let meta = std::fs::symlink_metadata(&image).expect("the image");
+        assert!(meta.file_type().is_file());
+        assert_eq!(meta.len(), 16 << 20);
+        std::fs::remove_file(&image).expect("remove");
+    }
+    assert_eq!(std::fs::read(&target).expect("read"), b"kept");
+    assert!(!at(&dir, "nowhere").exists());
 }
 
 /// A USTAR archive holding `/payload`, six bytes, and nothing else.
@@ -1333,7 +1344,7 @@ fn payload_archive() -> Vec<u8> {
     b.into_inner().expect("finish the archive")
 }
 
-/// A format of `args` written to `dest`, which must be refused as a file the run reads and
+/// A run of `args` written to `dest`, which must be refused as a file the run reads and
 /// left exactly as it was.
 fn refused_as_its_own_source(args: &[&str], dest: &Path) {
     let before = std::fs::read(dest).expect("read the destination");
@@ -1359,79 +1370,63 @@ fn refused_as_its_own_source(args: &[&str], dest: &Path) {
 }
 
 #[test]
-fn a_format_written_over_its_own_archive_is_refused_by_any_name() {
-    // The members are read as each is placed, so an archive truncated by the destination's
-    // open is read back as zeros or as the image's own bytes — and every step of that
-    // succeeds. A name is not what decides it: the same path, a hard link, and a symbolic
-    // link all name the one file.
+fn a_format_that_replaces_its_own_source_reads_it_first() {
+    // An archive's members and a tree's files are read as each is placed, while the image is
+    // written beside the destination. So a destination that is one of them, by its own name or
+    // another, is replaced once it has been read, and the image holds what it held.
     let dir = scratch();
     let archive = at(&dir, "aliased-input.tar");
-    std::fs::write(&archive, payload_archive()).expect("write the archive");
-    let tar = archive.to_str().expect("a text path");
-    let base = [
-        "format",
-        "-t",
-        "ext2",
-        "--size",
-        "16M",
-        "--uuid",
-        UUID,
-        "--time",
-        TIME,
-        "--from-tar",
-        tar,
-    ];
-
-    refused_as_its_own_source(&base, &archive);
+    let bytes = payload_archive();
+    let tar = archive.to_str().expect("a text path").to_string();
     let hard = at(&dir, "hard-link.tar");
-    std::fs::hard_link(&archive, &hard).expect("hard link");
-    refused_as_its_own_source(&base, &hard);
-    #[cfg(unix)]
-    {
-        let soft = at(&dir, "soft-link.tar");
-        std::os::unix::fs::symlink(&archive, &soft).expect("symlink");
-        refused_as_its_own_source(&base, &soft);
+    for dest in [&archive, &hard] {
+        std::fs::write(&archive, &bytes).expect("write the archive");
+        if dest == &hard {
+            std::fs::hard_link(&archive, &hard).expect("hard link");
+        }
+        let dest = dest.to_str().expect("a text path");
+        let line = |extra: &[&str]| {
+            let mut argv = vec!["format", "-t", "ext2", "--size", "16M", "--uuid", UUID];
+            argv.extend_from_slice(&["--time", TIME, "--from-tar", &tar]);
+            argv.extend_from_slice(extra);
+            argv.push(dest);
+            run(&argv)
+        };
+        assert_eq!(code(&line(&[])), OPERATIONAL);
+        assert_eq!(std::fs::read(&archive).expect("read"), bytes);
+        let out = line(&["--force"]);
+        assert_eq!(code(&out), OK, "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(ok(&["extract", "--cat", "/payload", dest]), b"ORIGIN");
     }
 
-    // `--atomic` reads everything before the rename replaces the archive, so the same
-    // command is carried out, and carries the archive's bytes.
-    let mut atomic = base.to_vec();
-    atomic.push("--atomic");
-    atomic.push(tar);
-    let out = run(&atomic);
-    assert_eq!(code(&out), OK, "{}", String::from_utf8_lossy(&out.stderr));
-    assert_eq!(ok(&["extract", "--cat", "/payload", tar]), b"ORIGIN");
-}
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-#[test]
-fn a_format_written_over_a_file_in_its_own_tree_is_refused() {
-    // A destination inside the tree being walked is one of the files the format reads, when
-    // it is already there to be walked.
-    let dir = scratch();
-    let tree = at(&dir, "staging");
-    std::fs::create_dir(&tree).expect("staging");
-    std::fs::write(tree.join("data"), b"tree contents").expect("data");
-    let inside = tree.join("previous.img");
-    std::fs::write(&inside, b"an image already in the tree").expect("previous image");
-    let staged = tree.to_str().expect("a text path");
-    let base = [
-        "format",
-        "-t",
-        "ext2",
-        "--size",
-        "16M",
-        "--uuid",
-        UUID,
-        "--time",
-        TIME,
-        "--from-dir",
-        staged,
-    ];
-    refused_as_its_own_source(&base, &inside);
-    let outside = at(&dir, "hard-link.img");
-    std::fs::hard_link(tree.join("data"), &outside).expect("hard link");
-    refused_as_its_own_source(&base, &outside);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let tree = at(&dir, "staging");
+        std::fs::create_dir(&tree).expect("staging");
+        let inside = tree.join("previous.img");
+        std::fs::write(&inside, b"an image already in the tree").expect("write");
+        let dest = inside.to_str().expect("a text path");
+        let staged = tree.to_str().expect("a text path");
+        ok(&[
+            "format",
+            "--force",
+            "-t",
+            "ext2",
+            "--size",
+            "16M",
+            "--uuid",
+            UUID,
+            "--time",
+            TIME,
+            "--from-dir",
+            staged,
+            dest,
+        ]);
+        assert_eq!(
+            ok(&["extract", "--cat", "/previous.img", dest]),
+            b"an image already in the tree"
+        );
+    }
 }
 
 #[test]
@@ -1448,7 +1443,7 @@ fn an_archive_extracted_over_its_own_image_is_refused() {
     refused_as_its_own_source(&["extract", path, "--to-tar"], &hard);
 }
 
-/// The temporary files `--atomic` writes through, by name, so a gate can assert there are
+/// The temporary files a run writes beside its destination, by name, so a gate can assert there are
 /// none.
 fn temp_siblings(dir: &Path) -> Vec<String> {
     std::fs::read_dir(dir)
@@ -1702,7 +1697,8 @@ fn a_small_filesystem_formats_at_the_defaults() {
     );
     for way_out in [vec!["-t", "ext2"], vec!["-O", "^has_journal,^orphan_file"]] {
         let image = at(&dir, "way-out.img");
-        let mut args = vec!["format", "--size", "4M", "--uuid", UUID, "--time", TIME];
+        let mut args = vec!["format", "--force", "--size", "4M", "--uuid", UUID];
+        args.extend_from_slice(&["--time", TIME]);
         args.extend_from_slice(&way_out);
         args.push(image.to_str().unwrap());
         let out = run(&args);
@@ -4717,8 +4713,8 @@ fn an_ext_format_loses_the_part_of_a_time_a_small_inode_has_no_field_for_where_i
     let image = at(&dir, "out.img");
     let (archive, path) = (archive.to_str().unwrap(), image.to_str().unwrap());
     let run_line = |extra: &[&str]| {
-        let mut line = vec!["format", "--size", "16M", "--uuid", UUID, "--time", TIME];
-        line.extend(["--inode-size", "128", "--from-tar", archive]);
+        let mut line = vec!["format", "--force", "--size", "16M", "--uuid", UUID];
+        line.extend(["--time", TIME, "--inode-size", "128", "--from-tar", archive]);
         line.extend(extra);
         line.push(path);
         run(&line)
@@ -4753,8 +4749,10 @@ fn a_reservation_no_group_has_room_for_is_answered_with_a_smaller_one() {
     let image = at(&dir, "out.img");
     let path = image.to_str().unwrap();
     let run_line = |grow: &[&str]| {
-        let mut line = vec!["format", "-t", "ext2", "--size", "96M", "--uuid", UUID];
+        let mut line = vec!["format", "--force", "-t", "ext2", "--size", "96M"];
         line.extend([
+            "--uuid",
+            UUID,
             "--time",
             TIME,
             "--block-size",
@@ -8966,7 +8964,7 @@ fn a_lenient_read_that_cannot_reach_a_path_gives_the_strict_refusal() {
         if !matches!(family, "fat32" | "exfat") {
             continue;
         }
-        let image = at(&dir, "cut.img");
+        let image = at(&dir, &format!("{family}-cut.img"));
         let mut argv = vec!["format", "-t", family];
         argv.extend_from_slice(&options);
         argv.extend_from_slice(&[
@@ -9087,7 +9085,7 @@ fn an_image_cut_short_is_the_images_fault_under_every_verb_and_policy() {
     std::fs::write(&archive, b.into_inner().expect("archive")).expect("write");
 
     for (family, options) in every_family() {
-        let image = at(&dir, "whole.img");
+        let image = at(&dir, &format!("{family}-whole.img"));
         let mut argv = vec!["format", "-t", family];
         argv.extend_from_slice(&options);
         argv.extend_from_slice(&[
@@ -9593,7 +9591,7 @@ fn every_family_writes_a_manifest_a_second_run_is_held_to() {
             let mut argv = vec!["format", "-t", family];
             argv.extend_from_slice(&options);
             let archive = archive.to_str().expect("a text path");
-            let again = at(&dir, "receipt.img");
+            let again = at(&dir, &format!("{family}-receipt.img"));
             let again = again.to_str().expect("a text path").to_string();
             argv.extend_from_slice(&["--from-tar", archive, "--json"]);
             argv.push(Box::leak(again.into_boxed_str()));
@@ -9689,7 +9687,8 @@ fn a_check_names_each_line_the_run_differs_in() {
     let mut other = options.clone();
     let at_time = other.iter().position(|a| *a == TIME).expect("a time");
     other[at_time] = "1700000001";
-    let out = format_with(family, &other, &archive, &["--check-manifest", m], &image);
+    let again = ["--check-manifest", m, "--force"];
+    let out = format_with(family, &other, &archive, &again, &image);
     assert_eq!(code(&out), IMAGE_BAD);
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(said.contains("\n- {\"arguments\":"), "{said}");
@@ -9706,7 +9705,8 @@ fn a_check_names_each_line_the_run_differs_in() {
     let older_path = at(&dir, "older.manifest");
     std::fs::write(&older_path, older).expect("write");
     let o = older_path.to_str().expect("a text path");
-    let out = format_with(family, &options, &archive, &["--check-manifest", o], &image);
+    let again = ["--check-manifest", o, "--force"];
+    let out = format_with(family, &options, &archive, &again, &image);
     assert_eq!(code(&out), IMAGE_BAD);
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(said.contains("in 2 lines"), "{said}");
@@ -9719,7 +9719,13 @@ fn a_check_names_each_line_the_run_differs_in() {
     let crlf = at(&dir, "crlf.manifest");
     std::fs::write(&crlf, recorded.replace('\n', "\r\n")).expect("write");
     let c = crlf.to_str().expect("a text path");
-    let out = format_with(family, &options, &archive, &["--check-manifest", c], &image);
+    let out = format_with(
+        family,
+        &options,
+        &archive,
+        &["--check-manifest", c, "--force"],
+        &image,
+    );
     assert_eq!(code(&out), OK, "{}", String::from_utf8_lossy(&out.stderr));
 }
 
@@ -9744,7 +9750,8 @@ fn a_manifest_is_a_file_of_its_own_beside_the_image() {
     std::fs::write(&image, b"recorded").expect("write");
     let other_name = dir.path().join(".").join("fs.img");
     let o = other_name.to_str().expect("a text path");
-    let out = format_with(family, &options, &archive, &["--check-manifest", o], &image);
+    let again = ["--check-manifest", o, "--force"];
+    let out = format_with(family, &options, &archive, &again, &image);
     assert_eq!(code(&out), OPERATIONAL);
     assert_eq!(std::fs::read(&image).expect("read"), b"recorded");
 
@@ -9802,8 +9809,8 @@ fn a_format_manifest_is_never_written_over_a_file_the_run_reads() {
         assert!(!image.exists(), "refused before the image is written");
     };
 
-    // The archive the run reads, by its own name or another, whether the image is written in
-    // place or published whole.
+    // The archive the run reads, by its own name or another, whether or not the image may
+    // replace one.
     let archive = at(&dir, "tree.tar");
     let bytes = manifest_archive(b"box\n");
     std::fs::write(&archive, &bytes).expect("write");
@@ -9811,7 +9818,7 @@ fn a_format_manifest_is_never_written_over_a_file_the_run_reads() {
     let other_name = dir.path().join(".").join("tree.tar");
     for name in [&archive, &other_name] {
         let n = name.to_str().expect("a text path");
-        for extra in [&["--manifest", n][..], &["--manifest", n, "--atomic"]] {
+        for extra in [&["--manifest", n][..], &["--manifest", n, "--force"]] {
             let out = format_with(family, &options, &archive, extra, &image);
             refused(&out, &archive, &bytes, &image);
         }

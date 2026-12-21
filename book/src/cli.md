@@ -170,43 +170,35 @@ boot partition to what it holds.
 
 A format writes only the blocks the filesystem uses, and extends the file to its full size
 with a single byte at the end. Every byte it does not write must already read as zero,
-which creating or truncating a regular file guarantees and a block device does not.
-Formatting a device would leave whatever it held interleaved with the new filesystem, so
-the tool refuses.
+which a new regular file guarantees and a block device does not. Formatting a device would
+leave whatever it held interleaved with the new filesystem, so the tool refuses.
+
+### A file already at the destination is kept
+
+A mistyped path can name another image. So `format` refuses a path something already holds,
+before it plans anything. `--force` is how a run says the file there is to be
+replaced:
+
+```console
+ferrosys format --force --size 512M --uuid "$(uuidgen)" --time 1700000000 rootfs.img
+```
+
+The replacement is a *new* file. Its mode comes from this process's umask. Any ownership,
+ACLs, or extra hard links the old file carried do not survive. A symbolic link at the path is
+replaced itself, and the file it leads to stays as it is.
 
 ### A failing run leaves the destination alone
 
-The source is parsed, the geometry planned, and the inode model built and checked *before*
-the destination is opened. Every source file the run will read is opened once by then as
-well. Whatever those steps refuse is refused with the image already at that path untouched.
-A failure met later, while the image is being written, leaves a partial image at the path.
-A source file that changes under the run is one such failure, and a destination that fills
-is another. `--atomic` writes beside the destination and renames over it at the end, so the
-image already there stays whole through that as well.
+The source is parsed, the geometry planned, and the inode model built and checked first. The
+image is then written to a temporary file beside the destination. It takes the destination's
+name once the whole of it is on the disk. A run that fails at any point leaves the path as it
+was, and removes the temporary file. While `--force` replaces an image, the disk holds both.
 
-`--dry-run` goes one step further. It reports the geometry the command would realize,
-without opening the destination at all.
+An archive named by path and a walked tree are read while the image is written. A destination
+that is one of those files is therefore replaced only once it has been read.
 
-`--atomic` covers the other end. It writes to a sibling temporary file, and renames it over
-the destination once the image is whole. A failure part-way through the write is therefore
-not visible either. Note what `--atomic` costs: the destination becomes a *new* file. Its
-mode comes from this process's umask, and any ownership, ACLs, or extra hard links the old
-file carried do not survive the rename. Without `--atomic` the image is written in place.
-
-The two do not combine. `--dry-run` opens no destination, so there is nothing left for
-`--atomic` to decide, and a flag that decides nothing reads as one that worked.
-
-### A destination is never a file the run reads
-
-An archive named by path is read a member at a time, as each file is placed. So is a walked
-tree. Both reads happen after the destination is opened. A destination written in place that
-is one of those files is truncated before it is read. The image would then carry zeros, or
-its own bytes, where the source's belong.
-
-So the tool refuses such a destination and leaves it as it was. It judges by the file rather
-than by the name. The archive itself is refused, and so is a hard or symbolic link to it, or
-a file already inside the walked tree. `--atomic` writes a new file and renames it into place
-once everything has been read, so it carries out the same command.
+`--dry-run` reports the geometry the command would realize and writes nothing. What is
+already at the path is nothing to it, so `--dry-run` and `--force` do not combine.
 
 ### Geometry the command line names, and geometry it does not
 
@@ -498,7 +490,7 @@ ferrosys format -t fat32 --size 64M --volume-id 1A2B-3C4D --time 1700000000 \
 
 The first line names the manifest's shape and the tool's version. `arguments` holds the
 arguments that asked for the image, as given. It leaves out the destination, `--json`,
-`--atomic` and the two manifest options, none of which changes the image. Where
+`--force` and the two manifest options, none of which changes the image. Where
 `SOURCE_DATE_EPOCH` supplied the time, an `environment` line records it. `image` is the image's
 length and SHA-256, and `receipt` is what `--json` prints.
 
@@ -517,6 +509,8 @@ it is needed:
 ```console
 ferrosys format ... --check-manifest esp.manifest esp.img
 ```
+
+Where `esp.img` is there from an earlier run, `--force` replaces it.
 
 Run over a tree whose `/etc/hostname` changed, it says on the standard error:
 
@@ -1399,16 +1393,15 @@ An image holding one is a typed error rather than an archive naming another devi
 
 Each entry an archive cannot hold is found before anything is written, and so is an ACL that
 does not decode. A file whose content cannot be read is met while the archive is written. A
-named destination is created and truncated by then. `--atomic` covers that, as it does for
-`format`. The archive is written to a sibling temporary file, and renamed over the
-destination once the walk is complete. A walk that fails therefore leaves whatever was at
-that path untouched.
+named destination is created and truncated by then. `--atomic` covers that. The archive is
+written to a sibling temporary file, and renamed over the destination once the walk is
+complete. A walk that fails therefore leaves whatever was at that path untouched.
 
 `--atomic` applies to `--to-tar FILE`, the only mode with a destination to rename into.
 Asking for it anywhere else is refused rather than accepted and ignored.
 
 The image is read while the archive is written. So an archive written in place over the
-image is refused, by any name, as `format` refuses a destination it reads.
+image is refused, by any name.
 
 ```console
 $ ferrosys extract rootfs.img --to-tar rootfs.tar --atomic

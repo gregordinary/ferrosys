@@ -21,18 +21,14 @@
 //! # The destination is touched last
 //!
 //! A format writes only the blocks the filesystem uses, so every byte of the destination
-//! it does not write must already read as zero — which means creating the file, or
-//! truncating one that exists, is part of formatting rather than something done to it
-//! afterwards. So the order matters: the archive is parsed, the geometry planned, and the
-//! inode model built and checked against it *before* the destination is opened. A run that
-//! cannot succeed leaves the file that was there exactly as it was. `--size auto` searches
-//! for the size in that same window, placing the contents into candidate geometries without
-//! writing any of them, so a size that cannot be found is a run that never opened the file
-//! either.
+//! it does not write must already read as zero, which a new file's bytes do. So the image is
+//! written to a sibling temporary file, flushed to disk, and given the destination's name
+//! once it is complete. A run that fails, at its source, its geometry or part-way through the
+//! writing, leaves the path exactly as it was.
 //!
-//! `--atomic` goes further, for the case where a failure part-way through the writing must
-//! not be visible either: the image is written to a sibling temporary file, flushed to
-//! disk, and renamed over the destination once it is complete.
+//! A file already at the destination is refused before anything is planned, and replaced only
+//! where `--force` says so: a mistyped path is as likely to name an image worth keeping as a
+//! name nothing holds.
 //!
 //! # A manifest records the image and what it was made from
 //!
@@ -74,6 +70,10 @@ use crate::dest::{Destination, Reads, Watched};
 /// one where the arguments ask.
 pub fn run(args: FormatArgs) -> Result<(), Error> {
     let recorded = recorded(&args)?;
+    // A dry run writes no destination, so what is there is nothing to it.
+    if !args.dry_run {
+        writable(&args.out, args.force)?;
+    }
     let mut manifest = args.manifest.as_ref().map(|request| Recording {
         manifest: requested(&args),
         reads: Reads::default(),
@@ -301,22 +301,17 @@ pub(crate) fn written_to<T>(
 ///
 /// The second half of the answer says which of the two happened, because a report has to: a
 /// receipt claiming an image was written when none was is worse than one that says nothing.
-pub(crate) fn realize<P: Written>(
-    args: &FormatArgs,
-    plan: &P,
-    reads: &Reads,
-) -> Result<(P::Layout, bool), Error> {
+pub(crate) fn realize<P: Written>(args: &FormatArgs, plan: &P) -> Result<(P::Layout, bool), Error> {
     if args.dry_run {
         return Ok((plan.planned_layout(), false));
     }
-    let mut dest = open_destination(&args.out, args.atomic, reads)?;
+    let mut dest = Destination::beside(&args.out, args.force)?;
     let layout = written_to(&mut dest, &args.out, |out| plan.write_to(out))?;
     dest.commit()?;
     Ok((layout, true))
 }
 
-/// Plan the format the arguments describe, without opening the destination, and name the
-/// host files the write will read.
+/// Plan the format the arguments describe, without opening the destination.
 ///
 /// The source is consumed by value and each kind is a distinct type, so the plan is built
 /// once per kind rather than behind a trait object the library would have to accept — which
@@ -328,32 +323,23 @@ pub(crate) fn realize<P: Written>(
 /// nothing to seek back to — so it is read whole, under [`MAX_STDIN_ARCHIVE`]. A walked tree
 /// names each file rather than reading it, so peak memory there is one window too.
 ///
-/// The files read as they are placed are what the destination must not be, so those two
-/// kinds come back with them named; a source held in memory reads nothing more.
-///
 /// Where a manifest is being made, every entry of the source is listed into it before the
 /// plan takes the source.
 pub(crate) fn planned<P: Plan>(
     args: &FormatArgs,
     options: P::Options,
     manifest: &mut Option<Recording>,
-) -> Result<(P, Reads), Error> {
+) -> Result<P, Error> {
     match &args.contents {
-        None => Ok((
-            at_size(TreeBuilder::new(), args, options, manifest)?,
-            Reads::default(),
-        )),
+        None => at_size(TreeBuilder::new(), args, options, manifest),
         Some(Contents::Tar(Stream::Std)) => {
             let stream = bounded(std::io::stdin(), "the standard input");
-            Ok((
-                at_size(
-                    ArchiveSource::from_reader(stream).map_err(Error::SourceArchive)?,
-                    args,
-                    options,
-                    manifest,
-                )?,
-                Reads::default(),
-            ))
+            at_size(
+                ArchiveSource::from_reader(stream).map_err(Error::SourceArchive)?,
+                args,
+                options,
+                manifest,
+            )
         }
         // A named pipe, or the descriptor a shell names for a command's output: a file that
         // cannot be sought back over, read whole as the standard input is.
@@ -363,15 +349,12 @@ pub(crate) fn planned<P: Plan>(
             }
             let file = File::open(path).map_err(|e| Error::io(path, e))?;
             let stream = bounded(file, "that stream");
-            Ok((
-                at_size(
-                    ArchiveSource::from_reader(stream).map_err(Error::SourceArchive)?,
-                    args,
-                    options,
-                    manifest,
-                )?,
-                Reads::default(),
-            ))
+            at_size(
+                ArchiveSource::from_reader(stream).map_err(Error::SourceArchive)?,
+                args,
+                options,
+                manifest,
+            )
         }
         Some(Contents::Tar(Stream::File(path))) => {
             // The archive itself, which a source of directories alone reads none of the
@@ -379,45 +362,15 @@ pub(crate) fn planned<P: Plan>(
             if let Some(recording) = manifest {
                 recording.reads_file(path)?;
             }
-            read_as_placed(
+            at_size(
                 ArchiveSource::from_path(path).map_err(Error::SourceArchive)?,
                 args,
                 options,
                 manifest,
             )
         }
-        Some(Contents::Dir(path)) => from_dir(path, args, options, manifest),
+        Some(Contents::Dir(path)) => at_size(walked(path, args)?, args, options, manifest),
     }
-}
-
-/// Plan a source whose files are read from the host as they are placed, and name them.
-///
-/// A destination written in place that is one of them is refused here, before the planning,
-/// so a mistyped command costs nothing; the destination's own open asks again from the handle
-/// it truncates. Under `--atomic`, or in a dry run, nothing is truncated, and nothing is asked.
-fn read_as_placed<P: Plan>(
-    source: impl Source,
-    args: &FormatArgs,
-    options: P::Options,
-    manifest: &mut Option<Recording>,
-) -> Result<(P, Reads), Error> {
-    let entries = source.into_entries();
-    let reads = reads_of(&entries, args)?;
-    Ok((at_size(entries, args, options, manifest)?, reads))
-}
-
-/// The host files `entries` read as they are placed, with the destination refused if it is one
-/// of them, or none where the destination is not written in place.
-pub(crate) fn reads_of(entries: &[SourceEntry], args: &FormatArgs) -> Result<Reads, Error> {
-    if args.atomic || args.dry_run {
-        return Ok(Reads::default());
-    }
-    let reads = Reads::of(entries);
-    reads.refuse(&args.out)?;
-    // The destination is about to be truncated, so a source file this run may not read is
-    // refused while the image already there is whole.
-    Reads::readable(entries)?;
-    Ok(reads)
 }
 
 /// Plan one source at whichever size the arguments asked for, listing it into `manifest`
@@ -444,21 +397,8 @@ fn at_size<P: Plan>(
     }
 }
 
-/// Plan a format from a walked directory tree.
-///
-/// The ownership override is applied to the walk, since it is what records the host's ids in
-/// the first place.
-fn from_dir<P: Plan>(
-    path: &Path,
-    args: &FormatArgs,
-    options: P::Options,
-    manifest: &mut Option<Recording>,
-) -> Result<(P, Reads), Error> {
-    read_as_placed(walked(path, args)?, args, options, manifest)
-}
-
 /// The entries of the directory tree at `path`, each owned as `--owner` says where it is
-/// given.
+/// given: the walk is what records the host's ids, so the override is applied to it.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) fn walked(path: &Path, args: &FormatArgs) -> Result<Vec<SourceEntry>, Error> {
     let mut source = DirectorySource::from_path(path)?;
@@ -602,34 +542,24 @@ pub(crate) fn bounded<R: Read>(stream: R, what: &'static str) -> impl Read {
     }
 }
 
-/// Open the destination for the image, refusing anything but a regular file.
+/// Refuse a destination a format cannot write: anything but a regular file, and a file
+/// already there where `--force` does not say to replace it.
 ///
 /// A format writes only the blocks the filesystem uses and extends the file to its full
 /// size with a single byte at the end, so every byte it does not write must already read
-/// as zero. Creating the file, or truncating one that exists, is what makes that true. A
-/// block device cannot be made true that way: formatting one would leave whatever it held
-/// interleaved with the new filesystem, and the result would pass no checker.
-///
-/// The kind is checked before the file is opened, so a device is never opened for writing
-/// at all, and again after, from the handle itself, so a path that changed underneath the
-/// first check cannot slip past.
+/// as zero. A new file makes that true. A block device cannot be made true that way:
+/// formatting one would leave whatever it held interleaved with the new filesystem, and the
+/// result would pass no checker. So what is there is looked at before anything is planned,
+/// and a device is never opened at all.
 ///
 /// Shared rather than per-family: the reasoning is about the destination, and every family
 /// writes only what its filesystem occupies.
-fn open_destination(out: &Path, atomic: bool, reads: &Reads) -> Result<Destination, Error> {
-    let not_regular = || Error::NotARegularFile(crate::render::path(out));
+fn writable(out: &Path, force: bool) -> Result<(), Error> {
     match std::fs::metadata(out) {
-        Ok(meta) if !meta.file_type().is_file() => return Err(not_regular()),
-        // A path that does not exist yet is about to be a regular file.
-        Ok(_) | Err(_) => {}
+        Ok(meta) if !meta.file_type().is_file() => {
+            Err(Error::NotARegularFile(crate::render::path(out)))
+        }
+        _ if force => Ok(()),
+        _ => Destination::vacant(out),
     }
-    let mut dest = Destination::open(out, atomic, reads)?;
-    let meta = dest
-        .file()
-        .metadata()
-        .map_err(|e| Error::io(dest.written(), e))?;
-    if !meta.file_type().is_file() {
-        return Err(not_regular());
-    }
-    Ok(dest)
 }

@@ -21,7 +21,7 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
 for seed in crates/ferrosys/fuzz/seeds/archive_parse/*.tar; do
-    "$tool" format --size 32M --from-tar "$seed" \
+    "$tool" format --force --size 32M --from-tar "$seed" \
         --uuid f0e17055-0000-4000-8000-000000000000 --time 1700000000 \
         "$work/archive-seed.img" >/dev/null \
         || { echo "${mark}seed $seed does not parse" >&2; exit 1; }

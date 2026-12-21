@@ -25,6 +25,7 @@ use ferrosys::ext::{FormatOptions, FormatPlan, Layout, Profile, Reader};
 use ferrosys::{FidelityReport, Slack, Source};
 
 use crate::args::{ExtTarget, FormatArgs};
+use crate::dest::Destination;
 use crate::format::{Plan, Recording};
 use crate::{Error, emit, render};
 
@@ -53,8 +54,7 @@ pub fn run(
     // the archive is read and parsed, the geometry is planned, and the inode model is built
     // and checked against it. The destination is not opened until this has succeeded, so a
     // failing run cannot destroy the image already at that path.
-    let (plan, reads): (FormatPlan, _) =
-        crate::format::planned(args, options(args, target), manifest)?;
+    let plan: FormatPlan = crate::format::planned(args, options(args, target), manifest)?;
 
     // A dry run reports the geometry the plan realizes and stops. The layout is the same
     // value the write would use, so what it reports is exact rather than an estimate — and
@@ -63,7 +63,7 @@ pub fn run(
         return report(args, target, plan.layout(), plan.fidelity(), None);
     }
 
-    let mut dest = crate::format::open_destination(&args.out, args.atomic, &reads)?;
+    let mut dest = Destination::beside(&args.out, args.force)?;
     // The write takes the plan, so what it lost is kept for the report.
     let fidelity = plan.fidelity().clone();
     let layout = crate::format::written_to(&mut dest, &args.out, |out| Ok(plan.write_to(out)?))?;

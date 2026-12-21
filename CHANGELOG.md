@@ -220,6 +220,10 @@ These are the changes a caller can see:
   extended attributes, empty where a node has none, and no `xattrs` for a FAT or exFAT entry.
 - A usage error names what the command line gave it escaped, as every name the tool prints is. An
   option name holding a control character is not an option.
+- `ferrosys format` refuses a destination something already holds, and exits 8. `--force`
+  replaces it. Every image is written beside its destination and takes its name once it is
+  whole, so a run that fails leaves the path as it was. `format --atomic` is gone: every format
+  does what it asked for. A command that writes one image over another adds `--force`.
 - `ferrosys-lzfse` 0.10.0: `decompress_lzvn` and `decompress_lzfse` return a `Decoded`, which
   holds the bytes of the input the stream took, `consumed`, beside the bytes it produced,
   `produced`. A caller reading the count alone reads `produced`. An LZFSE block whose tables are
