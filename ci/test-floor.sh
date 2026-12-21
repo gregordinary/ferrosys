@@ -26,6 +26,11 @@
 # and each must print a line for every target: a log whose lines this does not read holds no
 # target, and fails. Any other tier that prints one fails too, until it is named there.
 #
+# A target whose file holds no `#[test]` is a program of its own (`harness = false` in its
+# crate's manifest): it prints no summary, and the tier's exit status is its verdict. It is
+# held to having run, which cargo's line naming it says. A target whose file holds tests and
+# that printed no summary ran none of them, and fails.
+#
 # Before it holds a run, the script holds that reading to cases of its own, so a hole in it
 # fails here rather than passing the run that falls through it.
 #
@@ -45,16 +50,19 @@ TARGET_TIERS=(workspace relatime)
 # what a filter left out: the question is how many tests the tier executed.
 count() { awk '/^test result:/ { n += $4 + $6 } END { print n + 0 }'; }
 
-# Each integration target a run printed, as `<file>|<tests it ran>`. Cargo names the target
-# on the line before its output, and a unit-test or a doctest binary ends it. A run told to
-# color its output (`CARGO_TERM_COLOR=always`, as the workflow sets) wraps the word in
+# Each integration target a run printed, as `<file>|<tests it ran>`, or as `<file>|-` where its
+# output ended without a summary. Cargo names the target on the line before its output, and
+# the next target, a unit-test or a doctest binary, or the end of the log ends it. A run told
+# to color its output (`CARGO_TERM_COLOR=always`, as the workflow sets) wraps the word in
 # terminal escapes, which are taken off before a line is read.
 targets() {
     awk -v esc="$(printf '\033')" '
+        function end_target() { if (target != "") print target "|-"; target = "" }
         { gsub(esc "\\[[0-9;]*m", "") }
-        $1 == "Running" { target = ($2 ~ /^tests\//) ? $2 : ""; next }
-        $1 == "Doc-tests" { target = ""; next }
+        $1 == "Running" { end_target(); target = ($2 ~ /^tests\//) ? $2 : ""; next }
+        $1 == "Doc-tests" { end_target(); next }
         target != "" && /^test result:/ { print target "|" $4 + $6; target = "" }
+        END { end_target() }
     '
 }
 
@@ -97,6 +105,11 @@ hold_targets() {
         least=$(( (held * 19 + 19) / 20 ))
         case "$found" in
             "") echo "test floor: ${file#"$tree"/} did not run" >&2; status=1 ;;
+            -)  if [ "$written" -gt 0 ]; then
+                    echo "test floor: ${file#"$tree"/} holds $written tests and printed no" \
+                         "summary of them" >&2
+                    status=1
+                fi ;;
             *[!0-9]*) echo "test floor: more than one target is named $name" >&2; status=1 ;;
             *)  if [ $(( found - gone )) -lt "$least" ]; then
                     echo "test floor: ${file#"$tree"/} ran $(( found - gone )) of the" \
@@ -116,13 +129,20 @@ selfcheck() {
     mkdir -p "$tree/crates/c/tests"
     printf '#[test]\nfn one() {}\n\n#[test]\nfn two() {}\n' > "$tree/crates/c/tests/pair.rs"
     printf '#[test]\nfn one() {}\n' > "$tree/crates/c/tests/single.rs"
+    printf 'fn main() {\n    println!("ok");\n}\n' > "$tree/crates/c/tests/program.rs"
 
+    # A log of the targets named, each `<file>=<tests it ran>`, or `<file>` alone for one that
+    # prints no summary.
     log_of() {
         local target
         for target in "$@"; do
             printf '     Running %s (target/x)\n' "${target%%=*}"
-            printf 'test result: ok. %s passed; 0 failed; 0 ignored; 0 measured\n' \
-                "${target#*=}"
+            if [[ "$target" == *=* ]]; then
+                printf 'test result: ok. %s passed; 0 failed; 0 ignored; 0 measured\n' \
+                    "${target#*=}"
+            else
+                printf 'ok\n'
+            fi
         done
     }
     # The same log as cargo colors it.
@@ -130,8 +150,12 @@ selfcheck() {
         local target
         for target in "$@"; do
             printf '\033[1m\033[92m     Running\033[0m %s (target/x)\n' "${target%%=*}"
-            printf 'test result: ok. %s passed; 0 failed; 0 ignored; 0 measured\n' \
-                "${target#*=}"
+            if [[ "$target" == *=* ]]; then
+                printf 'test result: ok. %s passed; 0 failed; 0 ignored; 0 measured\n' \
+                    "${target#*=}"
+            else
+                printf 'ok\n'
+            fi
         done
     }
     # <what> <holds: yes or no> <records> <log>
@@ -148,11 +172,21 @@ selfcheck() {
         fi
     }
     local whole unit
-    whole="$(log_of tests/pair.rs=2 tests/single.rs=1)"
+    whole="$(log_of tests/pair.rs=2 tests/program.rs tests/single.rs=1)"
     unit="$(printf '     Running unittests src/lib.rs (target/x)\ntest result: ok. 3 passed;')"
     expect "every target ran every test" yes "" "$whole"
-    expect "a log cargo colored" yes "" "$(colored_log_of tests/pair.rs=2 tests/single.rs=1)"
+    expect "a log cargo colored" yes "" \
+        "$(colored_log_of tests/pair.rs=2 tests/program.rs tests/single.rs=1)"
     expect "a colored log missing a target" no "" "$(colored_log_of tests/pair.rs=2)"
+    expect "a program target that ends the log" yes "" \
+        "$(log_of tests/pair.rs=2 tests/single.rs=1 tests/program.rs)"
+    expect "a program target a doctest binary ends" yes "" \
+        "$(log_of tests/pair.rs=2 tests/single.rs=1 tests/program.rs;
+           printf '   Doc-tests c\ntest result: ok. 1 passed;\n')"
+    expect "a program target that did not run" no "" \
+        "$(log_of tests/pair.rs=2 tests/single.rs=1)"
+    expect "a target of tests that printed no summary" no "" \
+        "$(log_of tests/pair.rs tests/program.rs tests/single.rs=1)"
     expect "a unit test returned" yes 'c\tm::t\tasked\twhy\n' "$whole"
     expect "a target whose tests all returned" no \
         'pair\tone\tasked\twhy\npair\ttwo\tasked\twhy\n' "$whole"
@@ -161,7 +195,8 @@ selfcheck() {
     expect "a returned test that names no target" no 'one\twhy\n' "$whole"
     expect "a target that did not run" no "" "$(log_of tests/pair.rs=2)"
     expect "target lines this does not read" no "" \
-        "$(log_of crates/c/tests/pair.rs=2 crates/c/tests/single.rs=1)"
+        "$(log_of crates/c/tests/pair.rs=2 crates/c/tests/program.rs \
+            crates/c/tests/single.rs=1)"
     expect "no target lines at all" no "" "$unit"
     rm -rf "$tree"
     [ "$failures" = 0 ]

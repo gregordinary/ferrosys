@@ -102,9 +102,13 @@ sha2 = { version = "0.11.1", default-features = false }
 # version bump.
 ferrosys = { path = "crates/ferrosys", version = "0.9" }
 # The two crates holding code under licenses of their own, each reached through a feature of
-# `ferrosys`. Each is released with the workspace's version and required at exactly that
-# version: a table row decides which hash an APFS name is stored under, and a decoder decides a
-# file's bytes, so a `ferrosys` release reads with the tables and decoders it was checked
-# against. The requirement moves with every version bump, as the one above does.
+# `ferrosys` and required at exactly one version: a table row decides which hash an APFS name is
+# stored under, and a decoder decides a file's bytes, so a `ferrosys` release reads with the
+# tables and decoders it was checked against.
+#
+# Each states a version of its own in its manifest, which callers outside this workspace depend
+# on alone, so a release that leaves a crate as it was publishes no new version of it. The
+# version moves in the first change to the crate after a release, which `ci/semver.sh` holds it
+# to, and the requirement here moves with it.
 ferrosys-ucd = { path = "crates/ferrosys-ucd", version = "=0.9.0" }
 ferrosys-lzfse = { path = "crates/ferrosys-lzfse", version = "=0.9.0" }

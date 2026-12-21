@@ -368,6 +368,9 @@ These are the changes a caller can see:
   above ASCII that the page holds a lower-case partner for. Its ASCII letters alone folded.
 - **A lenient APFS read takes one entry of a name listed twice**, the one a lookup finds. A
   listing handed out the entry listed first, and a lookup the other.
+- **`ferrosys-lzfse` and `ferrosys-ucd` state versions of their own**, which move with a change
+  to the crate and with nothing else. Each states 0.9.0, the release that holds it as it is, and
+  `ferrosys` requires each at exactly its version.
 
 ### Fixed
 
@@ -535,6 +538,16 @@ These are the changes a caller can see:
 - **A read of an ext filesystem is held to each checksum where it loads the object.** A test
   damages each of six objects in an image the pinned `mke2fs` wrote, holds the pinned `e2fsck` to
   refusing each, and a strict read to refusing it where it reads it.
+- **A crate with a version of its own moves it with its first change after its last release.**
+  Each publication of such a crate is tagged `<crate>-vX.Y.Z`, and its last release is whichever
+  of its newest such tag and the newest `vX.Y.Z` holds it at the higher version. `ci/semver.sh`
+  fails where a file of the crate differs from that release and its version is not past the one
+  it stated there, and where a crate's tag names a tree stating another version. The manifest's
+  version line is not such a difference. The crate's API is compared with the same release.
+- **An integration target that runs as a program of its own is held to having run.** A target
+  declared `harness = false` prints no summary, and its exit status is its verdict.
+  `ci/test-floor.sh` holds it to cargo's line naming it, and fails a file that holds tests and
+  printed no summary of them.
 
 ## [0.9.0] - 2026-12-03
 
