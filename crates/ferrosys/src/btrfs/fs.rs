@@ -178,6 +178,15 @@ pub struct Subvolume {
     pub parent_uuid: [u8; 16],
     /// When it was created.
     pub otime: Timestamp,
+    /// When an inode of it last changed. This and each time and identifier here is zero where
+    /// the filesystem records none.
+    pub ctime: Timestamp,
+    /// The identity it had where it was sent from, for a subvolume received from elsewhere.
+    pub received_uuid: [u8; 16],
+    /// When it was sent, for one received from elsewhere.
+    pub stime: Timestamp,
+    /// When it was received.
+    pub rtime: Timestamp,
     /// The subvolume it appears in, or [`None`] for the top-level tree, and for a subvolume
     /// whose own record of where it is linked leads to no entry naming it, or to one that does
     /// not read.
@@ -3159,22 +3168,26 @@ fn read_subvolumes<R: Read + Seek>(volume: &mut Volume<R>) -> Result<Gathered, R
     let mut out: Vec<Subvolume> = items
         .into_iter()
         .map(|(id, (item, root))| {
-            // The identifiers and the creation time are in the half of the item that may be
-            // from an earlier state, or absent from an item of the format's first form. Where
-            // it does not hold they are the values that record none was set.
-            let (uuid, parent_uuid, otime) = if item.second_half_holds() {
-                (item.uuid, item.parent_uuid, item.otime)
-            } else {
-                ([0; 16], [0; 16], Timestamp::from_secs(0))
+            // The identifiers and the times are in the half of the item that may be from an
+            // earlier state, or absent from an item of the format's first form. Where it does
+            // not hold they are the values that record none was set.
+            let holds = item.second_half_holds();
+            let identity = |uuid| if holds { uuid } else { [0; 16] };
+            let time = |time| {
+                if holds { time } else { Timestamp::from_secs(0) }
             };
             Subvolume {
                 id,
                 root,
                 root_dir: item.root_dirid,
                 read_only: item.flags.contains(RootFlags::SUBVOL_RDONLY),
-                uuid,
-                parent_uuid,
-                otime,
+                uuid: identity(item.uuid),
+                parent_uuid: identity(item.parent_uuid),
+                otime: time(item.otime),
+                ctime: time(item.ctime),
+                received_uuid: identity(item.received_uuid),
+                stime: time(item.stime),
+                rtime: time(item.rtime),
                 parent: None,
                 parent_dir: 0,
                 name: Vec::new(),
@@ -5262,7 +5275,9 @@ mod tests {
         assert_eq!(reader.subvolumes().len(), 2);
         let nested = &reader.subvolumes()[1];
         assert_eq!(nested.uuid, [0; 16], "the first form records no identifier");
-        assert_eq!(nested.otime, Timestamp::from_secs(0));
+        for time in [nested.otime, nested.ctime, nested.stime, nested.rtime] {
+            assert_eq!(time, Timestamp::from_secs(0), "nor a time");
+        }
         let paths: Vec<Vec<u8>> = reader
             .walk()
             .expect("a strict walk")

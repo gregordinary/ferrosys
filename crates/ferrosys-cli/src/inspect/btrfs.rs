@@ -305,6 +305,16 @@ fn table(described: &Described) -> String {
         if subvolume.id == described.default_subvolume {
             note += ", default";
         }
+        for (what, time) in [
+            ("created", subvolume.otime),
+            ("changed", subvolume.ctime),
+            ("sent", subvolume.stime),
+            ("received", subvolume.rtime),
+        ] {
+            if time.secs != 0 {
+                note += &format!(", {what} {}", render::iso8601(time.secs));
+            }
+        }
         line(
             &format!(
                 "Subvolume {}:",
@@ -373,6 +383,13 @@ fn json(described: &Described) -> String {
         o.bool("read_only", subvolume.read_only);
         o.bool("default", subvolume.id == described.default_subvolume);
         o.str("uuid", &render::uuid(&subvolume.uuid));
+        o.str("parent_uuid", &render::uuid(&subvolume.parent_uuid));
+        o.str("received_uuid", &render::uuid(&subvolume.received_uuid));
+        // Seconds since the epoch, and zero for one the filesystem does not record.
+        o.i64("created", subvolume.otime.secs);
+        o.i64("changed", subvolume.ctime.secs);
+        o.i64("sent", subvolume.stime.secs);
+        o.i64("received", subvolume.rtime.secs);
         o.end();
     }
     v.end();

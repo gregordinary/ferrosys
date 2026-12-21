@@ -224,6 +224,8 @@ These are the changes a caller can see:
   replaces it. Every image is written beside its destination and takes its name once it is
   whole, so a run that fails leaves the path as it was. `format --atomic` is gone: every format
   does what it asked for. A command that writes one image over another adds `--force`.
+- `ext::ondisk::SuperBlock` reads `mtime`, `wtime`, `lastcheck` and `mkfs_time` whole, as the
+  forty bits the format gives each, so they are `u64`.
 - `ferrosys-lzfse` 0.10.0: `decompress_lzvn` and `decompress_lzfse` return a `Decoded`, which
   holds the bytes of the input the stream took, `consumed`, beside the bytes it produced,
   `produced`. A caller reading the count alone reads `produced`. An LZFSE block whose tables are
@@ -288,6 +290,13 @@ These are the changes a caller can see:
   btrfs numbers its inodes in each subvolume apart: `SUBVOLUME:N` names one, and `--stat` and
   `--list --json` report the `subvolume` beside the `inode`. An entry naming a subvolume the
   filesystem links elsewhere reports neither, since it has no inode of its own.
+- **`ferrosys inspect` reports what a volume records of its own use.** For ext: the last mount's
+  time and path, the mount count, the last check, the KiB written over its life, and the count of
+  errors a driver recorded with the first and the last. For btrfs: when each subvolume was
+  created, changed, sent and received. For APFS: the programs that modified each volume, and when
+  it was last modified and unmounted.
+- **`ext::ondisk::ErrorRecord`**, and `SuperBlock::error_count`, `first_error` and `last_error`.
+  **`btrfs::Subvolume` has `ctime`, `stime`, `rtime` and `received_uuid`.**
 - **`Manifest`, `ManifestDifferences`, `ManifestError` and `MANIFEST_SCHEMA_VERSION`.** A
   manifest records an image and what it was made from, one JSON object a line. It holds every
   entry of a source with its content's SHA-256, the image's length and SHA-256, and lines of the

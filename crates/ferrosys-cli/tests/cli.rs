@@ -9022,6 +9022,132 @@ fn an_inode_is_read_by_the_number_its_path_reports() {
 }
 
 #[test]
+fn a_report_gives_what_an_ext_filesystem_records_of_its_own_use() {
+    // A filesystem a kernel mounted once, wrote to, and met a damaged extent tree in.
+    let dir = scratch();
+    let image = kernel_left(&dir, "ext4-kernel-errors");
+    let path = image.to_str().expect("a text path");
+    let report = String::from_utf8(ok(&["inspect", "--quick", path])).expect("text");
+    let row = |label: &str| {
+        report
+            .lines()
+            .find_map(|line| line.strip_prefix(label))
+            .unwrap_or_else(|| panic!("no {label} in\n{report}"))
+            .trim()
+            .to_string()
+    };
+    assert_eq!(row("Mount count:"), "1");
+    assert_eq!(row("Last mount time:"), "1970-01-01T00:00:02Z");
+    assert_eq!(row("Lifetime writes:"), "53 KiB");
+    assert_eq!(row("Errors recorded:"), "1");
+    // The function the kernel named is read out of the superblock, and `dumpe2fs` is asked for
+    // it below.
+    let bytes = std::fs::read(&image).expect("read the image");
+    let superblock = ferrosys::ext::ondisk::SuperBlock::read_from(&bytes[1024..2048]);
+    let record = superblock.expect("a superblock").first_error;
+    let function = std::str::from_utf8(record.function_name()).expect("text");
+    assert!(!function.is_empty());
+    let error = format!("1970-01-01T00:00:02Z, EFSCORRUPTED, inode 12, from {function}:521");
+    assert_eq!(row("First error:"), error);
+    assert_eq!(row("Last error:"), error);
+    // The guest mounted it from its own initial filesystem and recorded no path.
+    assert!(!report.contains("Last mounted on:"), "{report}");
+    let json = String::from_utf8(ok(&["inspect", "--quick", "--json", path])).expect("text");
+    for field in [
+        r#""last_mounted_on":"","last_mounted":2,"mount_count":1,"kib_written":53,"error_count":1"#
+            .to_string(),
+        format!(
+            "\"last_error\":{{\"time\":2,\"function\":\"{function}\",\"line\":521,\
+             \"inode\":12,\"block\":0,\"code\":5,\"code_name\":\"EFSCORRUPTED\"}}"
+        ),
+    ] {
+        assert!(json.contains(&field), "no {field} in\n{json}");
+    }
+
+    // `dumpe2fs` reads the same of the same bytes.
+    if available("dumpe2fs") {
+        let out = tool("dumpe2fs")
+            .args(["-h", path])
+            .output()
+            .expect("spawn dumpe2fs");
+        let dumped = String::from_utf8(out.stdout).expect("text");
+        for (theirs, value) in [
+            ("Mount count:", "1"),
+            ("Lifetime writes:", "53 kB"),
+            ("FS Error count:", "1"),
+            ("First error function:", function),
+            ("First error line #:", "521"),
+            ("First error inode #:", "12"),
+            ("First error err:", "EFSCORRUPTED"),
+        ] {
+            let said = dumped.lines().find_map(|line| line.strip_prefix(theirs));
+            assert_eq!(said.map(str::trim), Some(value), "{theirs}");
+        }
+    }
+
+    // `debugfs` records a path, and a filesystem no driver has met an error in has no row for
+    // one, where the document has every field for both.
+    let image = at(&dir, "fs.img");
+    assert_eq!(code(&format(&image, "16M", None)), OK);
+    let path = image.to_str().expect("a text path");
+    let report = String::from_utf8(ok(&["inspect", "--quick", path])).expect("text");
+    for label in ["Last mount", "Lifetime", "Errors recorded", "error:"] {
+        assert!(!report.contains(label), "{label} in\n{report}");
+    }
+    let json = String::from_utf8(ok(&["inspect", "--quick", "--json", path])).expect("text");
+    assert!(json.contains(r#""first_error":{"time":0,"#), "{json}");
+    if !available("debugfs") {
+        return;
+    }
+    let out = tool("debugfs")
+        .args(["-w", "-R", "ssv last_mounted /srv/data", path])
+        .output()
+        .expect("spawn debugfs");
+    assert!(out.status.success(), "debugfs did not run");
+    let report = String::from_utf8(ok(&["inspect", "--quick", path])).expect("text");
+    let said = report
+        .lines()
+        .find_map(|line| line.strip_prefix("Last mounted on:"));
+    assert_eq!(said.map(str::trim), Some("/srv/data"), "{report}");
+}
+
+#[test]
+fn a_report_gives_when_a_volume_and_a_subvolume_were_made_and_changed() {
+    let dir = scratch();
+    for (family, options) in every_family() {
+        let rows: &[&str] = match family {
+            "btrfs" => &["created 2023-11-14T22:13:20Z, changed 2023-11-14T22:13:20Z"],
+            "apfs" => &[
+                ", 2023-11-14T22:13:20Z, transaction 2\n",
+                "  Last modified:            2023-11-14T22:13:20Z\n",
+            ],
+            _ => continue,
+        };
+        let fields: &[&str] = match family {
+            "btrfs" => &[
+                r#""created":1700000000,"changed":1700000000,"sent":0,"received":0"#,
+                r#""received_uuid":"00000000-0000-0000-0000-000000000000""#,
+            ],
+            _ => &[
+                r#""formatted":1700000000,"modified_by":[],"last_modified":1700000000"#,
+                r#""last_unmounted":"#,
+            ],
+        };
+        let image = at(&dir, &format!("{family}.img"));
+        let path = image.to_str().expect("a text path");
+        ok(&[&["format", "-t", family], &options[..], &[path]].concat());
+        let report = String::from_utf8(ok(&["inspect", "--quick", path])).expect("text");
+        for row in rows {
+            assert!(report.contains(row), "{family}: no {row} in\n{report}");
+        }
+        let json = String::from_utf8(ok(&["inspect", "--quick", "--json", path])).expect("text");
+        for field in fields {
+            assert!(json.contains(field), "{family}: no {field} in\n{json}");
+        }
+    }
+}
+
+#[test]
 fn an_inode_number_is_one_of_the_subvolume_named_with_it() {
     let dir = scratch();
     let tree = at(&dir, "tree");

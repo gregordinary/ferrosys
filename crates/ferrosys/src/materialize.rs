@@ -2556,11 +2556,11 @@ impl<'a, S: Sink> Writer<'a, S> {
         sb.blocks_per_group = l.blocks_per_group;
         sb.clusters_per_group = l.blocks_per_group;
         sb.inodes_per_group = l.inodes_per_group;
-        sb.wtime = self.options.time.secs as u32;
+        sb.wtime = self.options.time.secs as u64;
         sb.max_mnt_count = 0xffff;
         sb.state = crate::ondisk::STATE_CLEAN;
         sb.errors = self.options.errors.to_s_errors();
-        sb.lastcheck = self.options.time.secs as u32;
+        sb.lastcheck = self.options.time.secs as u64;
         sb.rev_level = 1; // dynamic
         sb.first_ino = 11;
         sb.inode_size = self.feature.inode_size;
@@ -2596,7 +2596,7 @@ impl<'a, S: Sink> Writer<'a, S> {
             0
         };
         sb.default_mount_opts = 0x0c; // user_xattr | acl
-        sb.mkfs_time = self.options.time.secs as u32;
+        sb.mkfs_time = self.options.time.secs as u64;
         // The extra area every inode declares. A 128-byte inode has none, and
         // advertising one the inodes do not carry would misdescribe the filesystem.
         sb.min_extra_isize = extra_isize_for(self.feature.inode_size);

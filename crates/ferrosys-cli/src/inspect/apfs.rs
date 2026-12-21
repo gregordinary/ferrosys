@@ -23,7 +23,7 @@
 use std::fs::File;
 
 use ferrosys::FindingReport;
-use ferrosys::apfs::ondisk::role_name;
+use ferrosys::apfs::ondisk::{ModifiedBy, role_name};
 use ferrosys::apfs::{
     BlockZero, Container, NameKind, Reader, Snapshot, UnreadableVolume, VolumeEntry,
 };
@@ -241,6 +241,30 @@ fn volume_name(volume: &VolumeEntry) -> String {
     }
 }
 
+/// Whole seconds since 1970 of a time the format keeps in nanoseconds.
+fn seconds(nanos: u64) -> i64 {
+    (nanos / 1_000_000_000) as i64
+}
+
+/// The programs the volume records as having modified it, newest first. An entry never written
+/// is all zeros.
+fn modified_by(volume: &VolumeEntry) -> impl Iterator<Item = &ModifiedBy> {
+    let entries = volume.superblock.modified_by.iter();
+    entries.filter(|e| !e.name().is_empty() || e.timestamp != 0 || e.last_xid != 0)
+}
+
+/// A program the volume records, when it wrote, and the last transaction it wrote.
+fn program(entry: &ModifiedBy) -> String {
+    let mut text = render::printable(entry.name());
+    if entry.timestamp != 0 {
+        text += &format!(", {}", render::iso8601(seconds(entry.timestamp)));
+    }
+    if entry.last_xid != 0 {
+        text += &format!(", transaction {}", entry.last_xid);
+    }
+    text
+}
+
 /// The description a person reads.
 fn table(described: &Described) -> String {
     let mut rows = render::Rows::report();
@@ -327,7 +351,23 @@ fn table(described: &Described) -> String {
             );
         }
         line("  Blocks allocated:", sb.allocated_blocks.to_string());
-        line("  Formatted by:", render::printable(sb.formatted_by.name()));
+        line("  Formatted by:", program(&sb.formatted_by));
+        // Newest first, as the volume keeps them.
+        for entry in modified_by(volume) {
+            line("  Modified by:", program(entry));
+        }
+        if sb.last_modified != 0 {
+            line(
+                "  Last modified:",
+                render::iso8601(seconds(sb.last_modified)),
+            );
+        }
+        if sb.unmount_time != 0 {
+            line(
+                "  Last unmounted:",
+                render::iso8601(seconds(sb.unmount_time)),
+            );
+        }
         line(
             "  Read here:",
             match described.unread(volume) {
@@ -422,6 +462,19 @@ fn json(described: &Described) -> String {
         }
         o.u64("blocks_allocated", sb.allocated_blocks);
         o.bytes("formatted_by", sb.formatted_by.name());
+        // Seconds since the epoch, and zero for one the volume does not record.
+        o.i64("formatted", seconds(sb.formatted_by.timestamp));
+        let mut m = o.arr("modified_by");
+        for entry in modified_by(volume) {
+            let mut e = m.obj();
+            e.bytes("program", entry.name());
+            e.i64("time", seconds(entry.timestamp));
+            e.u64("transaction", entry.last_xid);
+            e.end();
+        }
+        m.end();
+        o.i64("last_modified", seconds(sb.last_modified));
+        o.i64("last_unmounted", seconds(sb.unmount_time));
         match described.unread(volume) {
             None => o.bool("readable", true),
             Some(why) => {
@@ -472,4 +525,27 @@ fn json(described: &Described) -> String {
 
     apfs.end();
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_program_is_given_with_when_it_wrote_and_what_it_wrote_last() {
+        let mut id = [0; 32];
+        id[..12].copy_from_slice(b"a driver (1)");
+        let mut entry = ModifiedBy {
+            id,
+            timestamp: 1_700_000_000_999_999_999,
+            last_xid: 11,
+        };
+        assert_eq!(
+            program(&entry),
+            "a driver (1), 2023-11-14T22:13:20Z, transaction 11"
+        );
+        // What an entry leaves zero is left out.
+        (entry.timestamp, entry.last_xid) = (0, 0);
+        assert_eq!(program(&entry), "a driver (1)");
+    }
 }

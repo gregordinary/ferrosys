@@ -983,6 +983,20 @@ an ext filesystem with a journal as `needs_recovery` in its features, and leaves
 `clean`. On a filesystem with an orphan file it also leaves `orphan_present`, which the
 features list.
 
+A body gives what the volume records of its own use as well, which differs by family:
+
+- ext gives the times it was created, last mounted, last written and last checked. It gives the
+  path it was last mounted on, its mount count, and the KiB written over its life. Where a
+  driver recorded errors, it gives their count, with the first and the last. Each of those has a
+  time, an error name, an inode or block, and the line of the driver that reported it.
+- btrfs gives the times each subvolume was created and last changed, and the times it was sent
+  and received where it came from elsewhere.
+- APFS gives, for each volume, the program that formatted it and up to eight that modified it,
+  newest first. Each has its version, a time, and the last transaction it wrote. The times the
+  volume was last modified and last unmounted follow.
+
+A time the volume does not record has no row in the table, and is `0` in the JSON report.
+
 So a tool that only wants to know what an image is, and whether it is sound, reads the head
 and stops:
 
@@ -1087,9 +1101,9 @@ CHUNK_TREE at:              22036480 (level 0)
 EXTENT_TREE at:             30507008 (level 1)
 ...
 
-Subvolume <top-level>:      id 5
-Subvolume root:             id 256, default
-Subvolume home:             id 257
+Subvolume <top-level>:      id 5, changed 2023-11-14T22:13:20Z
+Subvolume root:             id 256, default, created 2023-11-14T22:13:20Z, changed ...
+Subvolume home:             id 257, created 2023-11-14T22:13:20Z, changed ...
 
 no findings
 ```
@@ -1151,7 +1165,10 @@ Volume 1:                   Data
   Holds:                    2583 files, 39 directories, 7 symbolic links, 6 other
   Snapshots:                1
   Blocks allocated:         1636
-  Formatted by:             newfs_apfs (2332.140.13)
+  Formatted by:             newfs_apfs (2332.140.13), 2026-10-09T20:24:58Z, transaction 2
+  ...
+  Last modified:            2026-10-09T20:25:31Z
+  Last unmounted:           2026-10-09T20:25:31Z
   Read here:                yes, and reported on
 
 Snapshot before-upgrade:    transaction 8, taken 2026-10-09T20:25:20Z

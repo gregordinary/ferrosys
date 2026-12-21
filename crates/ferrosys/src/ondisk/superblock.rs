@@ -130,10 +130,11 @@ pub struct SuperBlock {
     pub clusters_per_group: u32,
     /// Inodes per group (`s_inodes_per_group`).
     pub inodes_per_group: u32,
-    /// Last mount time (`s_mtime`); zero for a never-mounted image.
-    pub mtime: u32,
-    /// Last write time (`s_wtime`).
-    pub wtime: u32,
+    /// Last mount time (`s_mtime` + `s_mtime_hi`), forty bits of seconds since 1970 as each of
+    /// the superblock's times is; zero for a never-mounted image.
+    pub mtime: u64,
+    /// Last write time (`s_wtime` + `s_wtime_hi`).
+    pub wtime: u64,
     /// Mounts since the last check (`s_mnt_count`).
     pub mnt_count: u16,
     /// Mounts permitted before a forced check (`s_max_mnt_count`); `0xFFFF` (−1)
@@ -148,8 +149,8 @@ pub struct SuperBlock {
     pub errors: u16,
     /// Minor revision (`s_minor_rev_level`).
     pub minor_rev_level: u16,
-    /// Last check time (`s_lastcheck`).
-    pub lastcheck: u32,
+    /// Last check time (`s_lastcheck` + `s_lastcheck_hi`).
+    pub lastcheck: u64,
     /// Seconds between forced checks (`s_checkinterval`); zero disables them.
     pub checkinterval: u32,
     /// Creating OS (`s_creator_os`): 0 for Linux.
@@ -179,7 +180,7 @@ pub struct SuperBlock {
     /// Volume label (`s_volume_name`), NUL-padded to sixteen bytes; all zero when the
     /// filesystem is unlabelled.
     pub volume_name: [u8; 16],
-    /// Path last mounted on (`s_last_mounted`); empty here.
+    /// Path last mounted on (`s_last_mounted`), NUL-padded; empty for a never-mounted image.
     pub last_mounted: [u8; 64],
     /// Reserved GDT blocks kept for growth (`s_reserved_gdt_blocks`).
     pub reserved_gdt_blocks: u16,
@@ -208,8 +209,8 @@ pub struct SuperBlock {
     /// for one formatted without it, which is everything this crate writes; nonzero for one
     /// a kernel converted as it grew it.
     pub first_meta_bg: u32,
-    /// Filesystem creation time (`s_mkfs_time`).
-    pub mkfs_time: u32,
+    /// Filesystem creation time (`s_mkfs_time` + `s_mkfs_time_hi`).
+    pub mkfs_time: u64,
     /// Minimum extra-inode bytes (`s_min_extra_isize`): 32.
     pub min_extra_isize: u16,
     /// Desired extra-inode bytes (`s_want_extra_isize`): 32.
@@ -232,6 +233,13 @@ pub struct SuperBlock {
     pub checksum_type: u8,
     /// Lifetime kibibytes written (`s_kbytes_written`); a statistic, not geometry.
     pub kbytes_written: u64,
+    /// Errors a driver found in the filesystem and recorded (`s_error_count`), since the
+    /// filesystem was made or a check cleared the record.
+    pub error_count: u32,
+    /// The first of them (`s_first_error_*`), all zeros for none.
+    pub first_error: ErrorRecord,
+    /// The most recent of them (`s_last_error_*`), all zeros for none.
+    pub last_error: ErrorRecord,
     /// Blocks the filesystem's own metadata occupies (`s_overhead_clusters`); a
     /// checker recomputes it, so it is a hint rather than an authority.
     pub overhead_clusters: u32,
@@ -334,6 +342,9 @@ impl SuperBlock {
             log_groups_per_flex: 0,
             checksum_type: 0,
             kbytes_written: 0,
+            error_count: 0,
+            first_error: ErrorRecord::default(),
+            last_error: ErrorRecord::default(),
             overhead_clusters: 0,
             backup_bgs: [0; 2],
             checksum_seed: 0,
@@ -361,15 +372,15 @@ impl SuperBlock {
         put_u32(&mut b, 0x20, self.blocks_per_group);
         put_u32(&mut b, 0x24, self.clusters_per_group);
         put_u32(&mut b, 0x28, self.inodes_per_group);
-        put_u32(&mut b, 0x2c, self.mtime);
-        put_u32(&mut b, 0x30, self.wtime);
+        put_time(&mut b, 0x2c, 0x275, self.mtime);
+        put_time(&mut b, 0x30, 0x274, self.wtime);
         put_u16(&mut b, 0x34, self.mnt_count);
         put_u16(&mut b, 0x36, self.max_mnt_count);
         put_u16(&mut b, Self::MAGIC_OFFSET, self.magic);
         put_u16(&mut b, 0x3a, self.state);
         put_u16(&mut b, 0x3c, self.errors);
         put_u16(&mut b, 0x3e, self.minor_rev_level);
-        put_u32(&mut b, 0x40, self.lastcheck);
+        put_time(&mut b, 0x40, 0x277, self.lastcheck);
         put_u32(&mut b, 0x44, self.checkinterval);
         put_u32(&mut b, 0x48, self.creator_os);
         put_u32(&mut b, 0x4c, self.rev_level);
@@ -392,7 +403,7 @@ impl SuperBlock {
         put_u16(&mut b, 0xfe, self.desc_size);
         put_u32(&mut b, 0x100, self.default_mount_opts);
         put_u32(&mut b, 0x104, self.first_meta_bg);
-        put_u32(&mut b, 0x108, self.mkfs_time);
+        put_time(&mut b, 0x108, 0x276, self.mkfs_time);
         for (i, &w) in self.jnl_blocks.iter().enumerate() {
             put_u32(&mut b, 0x10c + i * 4, w);
         }
@@ -409,6 +420,21 @@ impl SuperBlock {
         let (kb_lo, kb_hi) = split64(self.kbytes_written);
         put_u32(&mut b, 0x178, kb_lo);
         put_u32(&mut b, 0x17c, kb_hi);
+        put_u32(&mut b, 0x194, self.error_count);
+        let first = &self.first_error;
+        put_time(&mut b, 0x198, 0x278, first.time);
+        put_u32(&mut b, 0x19c, first.inode);
+        put_u64(&mut b, 0x1a0, first.block);
+        put_arr(&mut b, 0x1a8, &first.function);
+        put_u32(&mut b, 0x1c8, first.line);
+        put_u8(&mut b, 0x27a, first.code);
+        let last = &self.last_error;
+        put_time(&mut b, 0x1cc, 0x279, last.time);
+        put_u32(&mut b, 0x1d0, last.inode);
+        put_u32(&mut b, 0x1d4, last.line);
+        put_u64(&mut b, 0x1d8, last.block);
+        put_arr(&mut b, 0x1e0, &last.function);
+        put_u8(&mut b, 0x27b, last.code);
         put_u32(&mut b, 0x248, self.overhead_clusters);
         put_u32(&mut b, 0x24c, self.backup_bgs[0]);
         put_u32(&mut b, 0x250, self.backup_bgs[1]);
@@ -464,15 +490,15 @@ impl SuperBlock {
             blocks_per_group: get_u32(buf, 0x20),
             clusters_per_group: get_u32(buf, 0x24),
             inodes_per_group: get_u32(buf, 0x28),
-            mtime: get_u32(buf, 0x2c),
-            wtime: get_u32(buf, 0x30),
+            mtime: get_time(buf, 0x2c, 0x275),
+            wtime: get_time(buf, 0x30, 0x274),
             mnt_count: get_u16(buf, 0x34),
             max_mnt_count: get_u16(buf, 0x36),
             magic,
             state: get_u16(buf, 0x3a),
             errors: get_u16(buf, 0x3c),
             minor_rev_level: get_u16(buf, 0x3e),
-            lastcheck: get_u32(buf, 0x40),
+            lastcheck: get_time(buf, 0x40, 0x277),
             checkinterval: get_u32(buf, 0x44),
             creator_os: get_u32(buf, 0x48),
             rev_level: get_u32(buf, 0x4c),
@@ -502,7 +528,7 @@ impl SuperBlock {
             desc_size: get_u16(buf, 0xfe),
             default_mount_opts: get_u32(buf, 0x100),
             first_meta_bg: get_u32(buf, 0x104),
-            mkfs_time: get_u32(buf, 0x108),
+            mkfs_time: get_time(buf, 0x108, 0x276),
             min_extra_isize: get_u16(buf, 0x15c),
             want_extra_isize: get_u16(buf, 0x15e),
             flags: get_u32(buf, 0x160),
@@ -511,6 +537,23 @@ impl SuperBlock {
             log_groups_per_flex: get_u8(buf, 0x174),
             checksum_type: get_u8(buf, 0x175),
             kbytes_written: join64(get_u32(buf, 0x178), get_u32(buf, 0x17c)),
+            error_count: get_u32(buf, 0x194),
+            first_error: ErrorRecord {
+                time: get_time(buf, 0x198, 0x278),
+                inode: get_u32(buf, 0x19c),
+                block: get_u64(buf, 0x1a0),
+                function: get_arr(buf, 0x1a8),
+                line: get_u32(buf, 0x1c8),
+                code: get_u8(buf, 0x27a),
+            },
+            last_error: ErrorRecord {
+                time: get_time(buf, 0x1cc, 0x279),
+                inode: get_u32(buf, 0x1d0),
+                line: get_u32(buf, 0x1d4),
+                block: get_u64(buf, 0x1d8),
+                function: get_arr(buf, 0x1e0),
+                code: get_u8(buf, 0x27b),
+            },
             overhead_clusters: get_u32(buf, 0x248),
             backup_bgs: [get_u32(buf, 0x24c), get_u32(buf, 0x250)],
             checksum_seed: get_u32(buf, Self::CHECKSUM_SEED_OFFSET),
@@ -518,6 +561,74 @@ impl SuperBlock {
             checksum: get_u32(buf, Self::CHECKSUM_OFFSET),
         })
     }
+}
+
+/// One error a driver found in the filesystem, as the superblock records it.
+///
+/// The superblock holds two, the first and the most recent. A record whose
+/// [`time`](Self::time) is zero is one no driver has written.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[non_exhaustive]
+pub struct ErrorRecord {
+    /// When it was found, in seconds since 1970.
+    pub time: u64,
+    /// The inode it was found in, or zero where the driver names none.
+    pub inode: u32,
+    /// The block it was found in, or zero where the driver names none.
+    pub block: u64,
+    /// The driver's function that reported it, NUL-padded.
+    pub function: [u8; 32],
+    /// The line of the driver's source that reported it.
+    pub line: u32,
+    /// What went wrong, as the format numbers it: [`code_name`](Self::code_name) names it.
+    pub code: u8,
+}
+
+impl ErrorRecord {
+    /// The function's name up to its first NUL, as the bytes are stored.
+    #[must_use]
+    pub fn function_name(&self) -> &[u8] {
+        let end = self.function.iter().position(|b| *b == 0);
+        &self.function[..end.unwrap_or(self.function.len())]
+    }
+
+    /// The name of [`code`](Self::code), or [`None`] for zero and for a number with no name.
+    ///
+    /// Observed: these are the numbers `dumpe2fs` gives a name to, and the names it gives.
+    #[must_use]
+    pub const fn code_name(&self) -> Option<&'static str> {
+        Some(match self.code {
+            2 => "EIO",
+            3 => "ENOMEM",
+            4 => "EFSBADCRC",
+            5 => "EFSCORRUPTED",
+            6 => "ENOSPC",
+            7 => "ENOKEY",
+            8 => "EROFS",
+            9 => "EFBIG",
+            10 => "EEXIST",
+            11 => "ERANGE",
+            12 => "EOVERFLOW",
+            13 => "EBUSY",
+            14 => "ENOTDIR",
+            15 => "ENOTEMPTY",
+            16 => "ESHUTDOWN",
+            17 => "EFAULT",
+            _ => return None,
+        })
+    }
+}
+
+/// A superblock time: its low four bytes at `low`, and its fifth at `high`.
+fn get_time(buf: &[u8], low: usize, high: usize) -> u64 {
+    join64(get_u32(buf, low), u32::from(get_u8(buf, high)))
+}
+
+/// Write a superblock time as [`get_time`] reads it.
+fn put_time(buf: &mut [u8], low: usize, high: usize, time: u64) {
+    let (lo, hi) = split64(time);
+    put_u32(buf, low, lo);
+    put_u8(buf, high, hi as u8);
 }
 
 impl Default for SuperBlock {
@@ -576,6 +687,51 @@ mod tests {
     fn round_trips() {
         let s = baseline();
         assert_eq!(SuperBlock::read_from(&s.to_bytes()).unwrap(), s);
+    }
+
+    #[test]
+    fn a_volumes_history_sits_where_the_format_puts_it() {
+        // Each field a value of its own, so a field read from another's place does not pass.
+        let mut b = baseline().to_bytes();
+        for (high, value) in (0x274..0x27c).zip(1u8..) {
+            b[high] = value;
+        }
+        for (at, value) in [
+            (0x2c, 0x10),
+            (0x30, 0x11),
+            (0x40, 0x12),
+            (0x108, 0x13),
+            (0x194, 0x14),
+            (0x198, 0x15),
+            (0x19c, 0x16),
+            (0x1a0, 0x17),
+            (0x1c8, 0x18),
+            (0x1cc, 0x19),
+            (0x1d0, 0x1a),
+            (0x1d4, 0x1b),
+            (0x1d8, 0x1c),
+        ] {
+            put_u32(&mut b, at, value);
+        }
+        b[0x1a8..0x1ad].copy_from_slice(b"first");
+        b[0x1e0..0x200].copy_from_slice(&[b'l'; 32]);
+        let sb = SuperBlock::read_from(&b).unwrap();
+        assert_eq!(sb.wtime, (1 << 32) + 0x11);
+        assert_eq!(sb.mtime, (2 << 32) + 0x10);
+        assert_eq!(sb.mkfs_time, (3 << 32) + 0x13);
+        assert_eq!(sb.lastcheck, (4 << 32) + 0x12);
+        assert_eq!(sb.error_count, 0x14);
+        let first = sb.first_error;
+        assert_eq!(first.time, (5 << 32) + 0x15);
+        assert_eq!((first.inode, first.block, first.line), (0x16, 0x17, 0x18));
+        assert_eq!((first.code, first.code_name()), (7, Some("ENOKEY")));
+        assert_eq!(first.function_name(), b"first");
+        let last = sb.last_error;
+        assert_eq!(last.time, (6 << 32) + 0x19);
+        assert_eq!((last.inode, last.block, last.line), (0x1a, 0x1c, 0x1b));
+        assert_eq!((last.code, last.code_name()), (8, Some("EROFS")));
+        assert_eq!(last.function_name(), [b'l'; 32]);
+        assert_eq!(sb.to_bytes(), b);
     }
 
     #[test]

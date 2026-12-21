@@ -1813,6 +1813,7 @@ pub ferrosys::btrfs::SectorSize::Auto
 pub ferrosys::btrfs::SectorSize::Bytes(u32)
 pub ferrosys::btrfs::Slack::metadata_blocks: u64
 pub ferrosys::btrfs::Slack::system_blocks: u64
+pub ferrosys::btrfs::Subvolume::ctime: crate::time::Timestamp
 pub ferrosys::btrfs::Subvolume::id: u64
 pub ferrosys::btrfs::Subvolume::name: Vec<u8>
 pub ferrosys::btrfs::Subvolume::otime: crate::time::Timestamp
@@ -1820,8 +1821,11 @@ pub ferrosys::btrfs::Subvolume::parent: Option<u64>
 pub ferrosys::btrfs::Subvolume::parent_dir: u64
 pub ferrosys::btrfs::Subvolume::parent_uuid: [u8; 16]
 pub ferrosys::btrfs::Subvolume::read_only: bool
+pub ferrosys::btrfs::Subvolume::received_uuid: [u8; 16]
 pub ferrosys::btrfs::Subvolume::root: super::volume::TreeRoot
 pub ferrosys::btrfs::Subvolume::root_dir: u64
+pub ferrosys::btrfs::Subvolume::rtime: crate::time::Timestamp
+pub ferrosys::btrfs::Subvolume::stime: crate::time::Timestamp
 pub ferrosys::btrfs::Subvolume::uuid: [u8; 16]
 pub ferrosys::btrfs::SubvolumeRequest::path: Vec<u8>
 pub ferrosys::btrfs::SubvolumeRequest::read_only: bool

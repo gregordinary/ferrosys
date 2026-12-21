@@ -653,6 +653,7 @@
 #[non_exhaustive] pub struct ferrosys::ext::extent::TreeShape
 #[non_exhaustive] pub struct ferrosys::ext::model::DirChild
 #[non_exhaustive] pub struct ferrosys::ext::model::ModelInode
+#[non_exhaustive] pub struct ferrosys::ext::ondisk::ErrorRecord
 #[non_exhaustive] pub struct ferrosys::ext::ondisk::GroupDescriptor
 #[non_exhaustive] pub struct ferrosys::ext::ondisk::Inode { /* private fields */ }
 #[non_exhaustive] pub struct ferrosys::ext::ondisk::SuperBlock
@@ -933,6 +934,7 @@ impl Clone for ferrosys::ext::model::DirChild
 impl Clone for ferrosys::ext::model::ModelInode
 impl Clone for ferrosys::ext::ondisk::DirEntry
 impl Clone for ferrosys::ext::ondisk::DxEntry
+impl Clone for ferrosys::ext::ondisk::ErrorRecord
 impl Clone for ferrosys::ext::ondisk::ExtentHeader
 impl Clone for ferrosys::ext::ondisk::ExtentIdx
 impl Clone for ferrosys::ext::ondisk::ExtentLeaf
@@ -1146,6 +1148,7 @@ impl Copy for ferrosys::ext::RoCompat
 impl Copy for ferrosys::ext::Severity
 impl Copy for ferrosys::ext::Timestamp
 impl Copy for ferrosys::ext::ondisk::DxEntry
+impl Copy for ferrosys::ext::ondisk::ErrorRecord
 impl Copy for ferrosys::ext::ondisk::ExtentHeader
 impl Copy for ferrosys::ext::ondisk::ExtentIdx
 impl Copy for ferrosys::ext::ondisk::ExtentLeaf
@@ -1429,6 +1432,7 @@ impl Debug for ferrosys::ext::model::DirChild
 impl Debug for ferrosys::ext::model::ModelInode
 impl Debug for ferrosys::ext::ondisk::DirEntry
 impl Debug for ferrosys::ext::ondisk::DxEntry
+impl Debug for ferrosys::ext::ondisk::ErrorRecord
 impl Debug for ferrosys::ext::ondisk::ExtentHeader
 impl Debug for ferrosys::ext::ondisk::ExtentIdx
 impl Debug for ferrosys::ext::ondisk::ExtentLeaf
@@ -1548,6 +1552,7 @@ impl Default for ferrosys::ext::ReservedRatio
 impl Default for ferrosys::ext::RoCompat
 impl Default for ferrosys::ext::Timestamp
 impl Default for ferrosys::ext::TreeBuilder
+impl Default for ferrosys::ext::ondisk::ErrorRecord
 impl Default for ferrosys::ext::ondisk::GroupDescriptor
 impl Default for ferrosys::ext::ondisk::InodeFlags
 impl Default for ferrosys::ext::ondisk::SuperBlock
@@ -1840,6 +1845,7 @@ impl Eq for ferrosys::ext::model::DirChild
 impl Eq for ferrosys::ext::model::ModelInode
 impl Eq for ferrosys::ext::ondisk::DirEntry
 impl Eq for ferrosys::ext::ondisk::DxEntry
+impl Eq for ferrosys::ext::ondisk::ErrorRecord
 impl Eq for ferrosys::ext::ondisk::ExtentHeader
 impl Eq for ferrosys::ext::ondisk::ExtentIdx
 impl Eq for ferrosys::ext::ondisk::ExtentLeaf
@@ -2272,6 +2278,7 @@ impl PartialEq for ferrosys::ext::model::DirChild
 impl PartialEq for ferrosys::ext::model::ModelInode
 impl PartialEq for ferrosys::ext::ondisk::DirEntry
 impl PartialEq for ferrosys::ext::ondisk::DxEntry
+impl PartialEq for ferrosys::ext::ondisk::ErrorRecord
 impl PartialEq for ferrosys::ext::ondisk::ExtentHeader
 impl PartialEq for ferrosys::ext::ondisk::ExtentIdx
 impl PartialEq for ferrosys::ext::ondisk::ExtentLeaf
@@ -3161,6 +3168,7 @@ pub const fn ferrosys::ext::Timestamp::civil(self) -> Civil
 pub const fn ferrosys::ext::Timestamp::from_secs(secs: i64) -> Self
 pub const fn ferrosys::ext::extent::node_capacity(node_bytes: usize) -> usize
 pub const fn ferrosys::ext::extent::tail_offset(node_bytes: usize) -> usize
+pub const fn ferrosys::ext::ondisk::ErrorRecord::code_name(&self) -> Option<&'static str>
 pub const fn ferrosys::ext::ondisk::FileType::from_mode(mode: u16) -> Self
 pub const fn ferrosys::ext::ondisk::FileType::from_u8(v: u8) -> Self
 pub const fn ferrosys::ext::ondisk::FileType::to_u8(self) -> u8
@@ -3755,6 +3763,7 @@ pub ferrosys::btrfs::SectorSize::Auto
 pub ferrosys::btrfs::SectorSize::Bytes(u32)
 pub ferrosys::btrfs::Slack::metadata_blocks: u64
 pub ferrosys::btrfs::Slack::system_blocks: u64
+pub ferrosys::btrfs::Subvolume::ctime: crate::time::Timestamp
 pub ferrosys::btrfs::Subvolume::id: u64
 pub ferrosys::btrfs::Subvolume::name: Vec<u8>
 pub ferrosys::btrfs::Subvolume::otime: crate::time::Timestamp
@@ -3762,8 +3771,11 @@ pub ferrosys::btrfs::Subvolume::parent: Option<u64>
 pub ferrosys::btrfs::Subvolume::parent_dir: u64
 pub ferrosys::btrfs::Subvolume::parent_uuid: [u8; 16]
 pub ferrosys::btrfs::Subvolume::read_only: bool
+pub ferrosys::btrfs::Subvolume::received_uuid: [u8; 16]
 pub ferrosys::btrfs::Subvolume::root: super::volume::TreeRoot
 pub ferrosys::btrfs::Subvolume::root_dir: u64
+pub ferrosys::btrfs::Subvolume::rtime: crate::time::Timestamp
+pub ferrosys::btrfs::Subvolume::stime: crate::time::Timestamp
 pub ferrosys::btrfs::Subvolume::uuid: [u8; 16]
 pub ferrosys::btrfs::SubvolumeRequest::path: Vec<u8>
 pub ferrosys::btrfs::SubvolumeRequest::read_only: bool
@@ -4886,6 +4898,12 @@ pub ferrosys::ext::ondisk::DirEntry::inode: u32
 pub ferrosys::ext::ondisk::DirEntry::name: Vec<u8>
 pub ferrosys::ext::ondisk::DxEntry::block: u32
 pub ferrosys::ext::ondisk::DxEntry::hash: u32
+pub ferrosys::ext::ondisk::ErrorRecord::block: u64
+pub ferrosys::ext::ondisk::ErrorRecord::code: u8
+pub ferrosys::ext::ondisk::ErrorRecord::function: [u8; 32]
+pub ferrosys::ext::ondisk::ErrorRecord::inode: u32
+pub ferrosys::ext::ondisk::ErrorRecord::line: u32
+pub ferrosys::ext::ondisk::ErrorRecord::time: u64
 pub ferrosys::ext::ondisk::ExtentHeader::depth: u16
 pub ferrosys::ext::ondisk::ExtentHeader::entries: u16
 pub ferrosys::ext::ondisk::ExtentHeader::generation: u32
@@ -4948,11 +4966,13 @@ pub ferrosys::ext::ondisk::SuperBlock::def_resgid: u16
 pub ferrosys::ext::ondisk::SuperBlock::def_resuid: u16
 pub ferrosys::ext::ondisk::SuperBlock::default_mount_opts: u32
 pub ferrosys::ext::ondisk::SuperBlock::desc_size: u16
+pub ferrosys::ext::ondisk::SuperBlock::error_count: u32
 pub ferrosys::ext::ondisk::SuperBlock::errors: u16
 pub ferrosys::ext::ondisk::SuperBlock::feature_compat: u32
 pub ferrosys::ext::ondisk::SuperBlock::feature_incompat: u32
 pub ferrosys::ext::ondisk::SuperBlock::feature_ro_compat: u32
 pub ferrosys::ext::ondisk::SuperBlock::first_data_block: u32
+pub ferrosys::ext::ondisk::SuperBlock::first_error: ErrorRecord
 pub ferrosys::ext::ondisk::SuperBlock::first_ino: u32
 pub ferrosys::ext::ondisk::SuperBlock::first_meta_bg: u32
 pub ferrosys::ext::ondisk::SuperBlock::flags: u32
@@ -4966,8 +4986,9 @@ pub ferrosys::ext::ondisk::SuperBlock::jnl_backup_type: u8
 pub ferrosys::ext::ondisk::SuperBlock::jnl_blocks: [u32; 17]
 pub ferrosys::ext::ondisk::SuperBlock::journal_inum: u32
 pub ferrosys::ext::ondisk::SuperBlock::kbytes_written: u64
+pub ferrosys::ext::ondisk::SuperBlock::last_error: ErrorRecord
 pub ferrosys::ext::ondisk::SuperBlock::last_mounted: [u8; 64]
-pub ferrosys::ext::ondisk::SuperBlock::lastcheck: u32
+pub ferrosys::ext::ondisk::SuperBlock::lastcheck: u64
 pub ferrosys::ext::ondisk::SuperBlock::log_block_size: u32
 pub ferrosys::ext::ondisk::SuperBlock::log_cluster_size: u32
 pub ferrosys::ext::ondisk::SuperBlock::log_groups_per_flex: u8
@@ -4975,11 +4996,11 @@ pub ferrosys::ext::ondisk::SuperBlock::magic: u16
 pub ferrosys::ext::ondisk::SuperBlock::max_mnt_count: u16
 pub ferrosys::ext::ondisk::SuperBlock::min_extra_isize: u16
 pub ferrosys::ext::ondisk::SuperBlock::minor_rev_level: u16
-pub ferrosys::ext::ondisk::SuperBlock::mkfs_time: u32
+pub ferrosys::ext::ondisk::SuperBlock::mkfs_time: u64
 pub ferrosys::ext::ondisk::SuperBlock::mmp_block: u64
 pub ferrosys::ext::ondisk::SuperBlock::mmp_update_interval: u16
 pub ferrosys::ext::ondisk::SuperBlock::mnt_count: u16
-pub ferrosys::ext::ondisk::SuperBlock::mtime: u32
+pub ferrosys::ext::ondisk::SuperBlock::mtime: u64
 pub ferrosys::ext::ondisk::SuperBlock::orphan_file_inum: u32
 pub ferrosys::ext::ondisk::SuperBlock::overhead_clusters: u32
 pub ferrosys::ext::ondisk::SuperBlock::r_blocks_count: u64
@@ -4989,7 +5010,7 @@ pub ferrosys::ext::ondisk::SuperBlock::state: u16
 pub ferrosys::ext::ondisk::SuperBlock::uuid: [u8; 16]
 pub ferrosys::ext::ondisk::SuperBlock::volume_name: [u8; 16]
 pub ferrosys::ext::ondisk::SuperBlock::want_extra_isize: u16
-pub ferrosys::ext::ondisk::SuperBlock::wtime: u32
+pub ferrosys::ext::ondisk::SuperBlock::wtime: u64
 pub ferrosys::fat::Anomaly::category: Category
 pub ferrosys::fat::Anomaly::detail: String
 pub ferrosys::fat::Anomaly::location: Location
@@ -5936,6 +5957,7 @@ pub fn ferrosys::ext::journal::default_journal_blocks(num_blocks: u64) -> Option
 pub fn ferrosys::ext::model::ModelInode::is_dir(&self) -> bool
 pub fn ferrosys::ext::ondisk::DirEntry::read_from(buf: &[u8], block_size: usize) -> Result<(Self, usize), ParseError>
 pub fn ferrosys::ext::ondisk::DirEntry::write_to(&self, buf: &mut [u8], rec_len: usize, block_size: usize) -> Result<(), ParseError>
+pub fn ferrosys::ext::ondisk::ErrorRecord::function_name(&self) -> &[u8]
 pub fn ferrosys::ext::ondisk::ExtentHeader::from_bytes(b: &[u8; 12]) -> Result<Self, ParseError>
 pub fn ferrosys::ext::ondisk::ExtentHeader::to_bytes(&self) -> [u8; 12]
 pub fn ferrosys::ext::ondisk::ExtentIdx::from_bytes(b: &[u8; 12]) -> Self

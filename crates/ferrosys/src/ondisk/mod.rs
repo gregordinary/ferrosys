@@ -56,7 +56,8 @@ pub use orphan::{
     ORPHAN_BLOCK_MAGIC, ORPHAN_TAIL_LEN, orphan_entries_len, orphan_tail_bytes, read_orphan_tail,
 };
 pub use superblock::{
-    STATE_CLEAN, STATE_ERRORS, SUPERBLOCK_MAGIC, SuperBlock, superblock_checksum, unpadded,
+    ErrorRecord, STATE_CLEAN, STATE_ERRORS, SUPERBLOCK_MAGIC, SuperBlock, superblock_checksum,
+    unpadded,
 };
 pub(crate) use xattr::{
     CHECKSUM_OFFSET as XATTR_CHECKSUM_OFFSET, Stored as StoredXattr, Value as XattrValue,
