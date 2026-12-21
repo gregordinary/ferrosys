@@ -489,8 +489,6 @@ pub struct InspectArgs {
     /// The family to read the image as, named with `-t`, or `None` for the one detection
     /// finds.
     pub family: Option<Family>,
-    /// The code page a FAT volume's short names are read in, where one is named.
-    pub charset: Option<ShortNameCharset>,
     /// Report as JSON rather than as text.
     pub json: bool,
     /// Report the scan's findings as a SARIF log, and nothing else.
@@ -505,27 +503,33 @@ pub struct InspectArgs {
     /// The severity at which the scan's findings make the filesystem bad, or `None` when
     /// nothing does.
     pub fail_on: Option<Severity>,
-    /// Which volume of an APFS container to report on, and at which snapshot.
-    pub choice: VolumeChoice,
+    /// What is asked of the read that one family alone answers.
+    pub choice: FamilyChoice,
 }
 
-/// Which volume of an APFS container a read reads, and at which of its snapshots.
+/// What a read is asked for that one family alone answers, each refused by name for an image of
+/// any other family once it has been classified.
 ///
 /// An APFS container holds several volumes, each a filesystem of its own, and none of the other
-/// families holds more than one, so both selections are refused for an image of any other
-/// family once it has been classified.
+/// families holds more than one. A FAT volume's short names are bytes of a code page it does
+/// not record. An ext filesystem's journal holds writes a read can apply or leave.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
-pub struct VolumeChoice {
+pub struct FamilyChoice {
     /// A volume by name, or by slot number where no volume has that name. `None` reads the
     /// first volume this tool reads, passing over one before it that this tool refuses.
     pub volume: Option<Vec<u8>>,
     /// A snapshot of that volume, by name. `None` reads the volume as it is.
     pub snapshot: Option<Vec<u8>>,
+    /// The code page a FAT volume's short names are read in, where one is named.
+    pub charset: Option<ShortNameCharset>,
+    /// Read an ext filesystem's blocks as the image holds them, with a journal that needs
+    /// recovery left unapplied.
+    pub no_replay: bool,
 }
 
-impl VolumeChoice {
-    /// The option that asked for a selection, where one did.
-    pub fn named_option(&self) -> Option<&'static str> {
+impl FamilyChoice {
+    /// The option that chose a volume or a snapshot of one, where either did.
+    pub fn volume_option(&self) -> Option<&'static str> {
         if self.volume.is_some() {
             Some("--volume")
         } else if self.snapshot.is_some() {
@@ -533,6 +537,28 @@ impl VolumeChoice {
         } else {
             None
         }
+    }
+
+    /// Read `--volume`, `--snapshot`, `--charset` or `--no-replay`, which `name` is.
+    fn take(
+        &mut self,
+        args: &mut Args,
+        name: &str,
+        flag: &str,
+        attached: Option<OsString>,
+    ) -> Result<(), UsageError> {
+        if name == "no-replay" {
+            Args::no_value(flag, attached)?;
+            self.no_replay = true;
+            return Ok(());
+        }
+        let value = args.value(flag, attached)?;
+        match name {
+            "volume" => self.volume = Some(os::bytes(&value).to_vec()),
+            "snapshot" => self.snapshot = Some(os::bytes(&value).to_vec()),
+            _ => self.charset = Some(parse::charset(&value).map_err(value_err(flag))?),
+        }
+        Ok(())
     }
 }
 
@@ -588,8 +614,6 @@ pub struct ExtractArgs {
     /// The family to read the image as, named with `-t`, or `None` for the one detection
     /// finds.
     pub family: Option<Family>,
-    /// The code page a FAT volume's short names are read in, where one is named.
-    pub charset: Option<ShortNameCharset>,
     /// What to produce.
     pub mode: ExtractMode,
     /// The largest file a read will return, or `None` to derive it from the image's own
@@ -625,8 +649,8 @@ pub struct ExtractArgs {
     /// recoverable, and says on the standard error which deviation it decided to interpret
     /// through.
     pub strict: bool,
-    /// Which volume of an APFS container to read, and at which snapshot.
-    pub choice: VolumeChoice,
+    /// What is asked of the read that one family alone answers.
+    pub choice: FamilyChoice,
     /// Read the entries a FAT or exFAT volume holds for what was deleted from it, rather than
     /// the live tree.
     pub deleted: bool,
@@ -2053,7 +2077,6 @@ fn inspect(args: &mut Args) -> Result<Command, UsageError> {
     let mut image: Option<PathBuf> = None;
     let mut region = RegionOptions::default();
     let mut family: Option<Family> = None;
-    let mut charset: Option<ShortNameCharset> = None;
     let mut json = false;
     let mut sarif = false;
     let mut groups = false;
@@ -2074,7 +2097,7 @@ fn inspect(args: &mut Args) -> Result<Command, UsageError> {
     // pairing check below needs to tell them apart, because refusing the default would refuse
     // every `--quick` run there is.
     let mut fail_on_given = false;
-    let mut choice = VolumeChoice::default();
+    let mut choice = FamilyChoice::default();
 
     while let Some(arg) = args.next()? {
         match arg {
@@ -2085,17 +2108,8 @@ fn inspect(args: &mut Args) -> Result<Command, UsageError> {
                         Args::no_value(&flag, attached)?;
                         return Ok(Command::Help(Topic::Inspect));
                     }
-                    "volume" => {
-                        choice.volume = Some(os::bytes(&args.value(&flag, attached)?).to_vec());
-                    }
-                    "snapshot" => {
-                        choice.snapshot = Some(os::bytes(&args.value(&flag, attached)?).to_vec());
-                    }
-                    "charset" => {
-                        charset = Some(
-                            parse::charset(&args.value(&flag, attached)?)
-                                .map_err(value_err(&flag))?,
-                        );
+                    "volume" | "snapshot" | "charset" | "no-replay" => {
+                        choice.take(args, &name, &flag, attached)?;
                     }
                     "offset" | "length" | "partition" | "block-size" => {
                         region.take(args, &name, &flag, attached)?;
@@ -2193,7 +2207,6 @@ fn inspect(args: &mut Args) -> Result<Command, UsageError> {
         region: region.region(CMD)?,
         block_size: region.block_size,
         family,
-        charset,
         json,
         sarif,
         groups,
@@ -2386,7 +2399,6 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
     let mut image: Option<PathBuf> = None;
     let mut region = RegionOptions::default();
     let mut family: Option<Family> = None;
-    let mut charset: Option<ShortNameCharset> = None;
     let mut to_tar: Option<Stream> = None;
     let mut to_dir: Option<PathBuf> = None;
     let mut skip_privileged = false;
@@ -2404,7 +2416,7 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
     let mut strict = false;
     let mut deleted = false;
     let mut synthesis = Synthesis::new();
-    let mut choice = VolumeChoice::default();
+    let mut choice = FamilyChoice::default();
     // The arguments that ask for the read, as given, which a manifest records.
     let mut arguments: Vec<OsString> = Vec::new();
 
@@ -2432,20 +2444,11 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
                         Args::no_value(&flag, attached)?;
                         bodyfile = true;
                     }
-                    "charset" => {
-                        charset = Some(
-                            parse::charset(&args.value(&flag, attached)?)
-                                .map_err(value_err(&flag))?,
-                        );
-                    }
                     "offset" | "length" | "partition" | "block-size" => {
                         region.take(args, &name, &flag, attached)?;
                     }
-                    "volume" => {
-                        choice.volume = Some(os::bytes(&args.value(&flag, attached)?).to_vec());
-                    }
-                    "snapshot" => {
-                        choice.snapshot = Some(os::bytes(&args.value(&flag, attached)?).to_vec());
+                    "volume" | "snapshot" | "charset" | "no-replay" => {
+                        choice.take(args, &name, &flag, attached)?;
                     }
                     "to-tar" => to_tar = Some(Stream::from_value(args.value(&flag, attached)?)),
                     "to-dir" => to_dir = Some(PathBuf::from(args.value(&flag, attached)?)),
@@ -2639,7 +2642,6 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
         region: region.region(CMD)?,
         block_size: region.block_size,
         family,
-        charset,
         mode,
         max_file_bytes,
         arguments,

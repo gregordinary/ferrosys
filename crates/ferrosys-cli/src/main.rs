@@ -283,6 +283,16 @@ pub enum Error {
         #[source]
         source: ferrosys::fat::ReadError,
     },
+    /// An ext filesystem was opened to read its blocks with its journal unapplied, as
+    /// `--no-replay` asks, and refused, in the words and the class any other open refuses it in.
+    #[error("{path}: ext image refused: {}", refusal(&TreeError::from(.source.clone())))]
+    Ext {
+        /// The file that was opened.
+        path: String,
+        /// What the filesystem refused.
+        #[source]
+        source: ReadError,
+    },
     /// An APFS container was opened to read a volume `--volume` or `--snapshot` chose, and the
     /// container or the volume refused, in the words and the class an open naming neither
     /// refuses it in.
@@ -715,6 +725,7 @@ impl Error {
                 ..
             } => read_verdict(reason),
             Error::Apfs { source, .. } => read_verdict(&TreeError::from(source.clone())),
+            Error::Ext { source, .. } => read_verdict(&TreeError::from(source.clone())),
             Error::Fat { source, .. } => read_verdict(&TreeError::from(source.clone())),
             // What this build cannot read is a command it cannot carry out, as `e2fsck`
             // reports a filesystem whose features it does not support. So is a read a cap
@@ -876,6 +887,7 @@ impl Error {
                 ..
             } => refuses(reason),
             Error::Apfs { source, .. } => refuses(&TreeError::from(source.clone())),
+            Error::Ext { source, .. } => refuses(&TreeError::from(source.clone())),
             Error::Fat { source, .. } => refuses(&TreeError::from(source.clone())),
             // What a read refused after the open, for the bytes it met: a lenient read of the
             // same image may read past them.
@@ -896,6 +908,7 @@ impl Error {
                 ..
             } => unsupported(reason),
             Error::Apfs { source, .. } => unsupported(&TreeError::from(source.clone())),
+            Error::Ext { source, .. } => unsupported(&TreeError::from(source.clone())),
             Error::Fat { source, .. } => unsupported(&TreeError::from(source.clone())),
             Error::Unsupported(_) => true,
             _ => false,
@@ -906,6 +919,7 @@ impl Error {
     fn reason(&self) -> String {
         match self {
             Error::NotAFilesystem { source, .. } => source.to_string(),
+            Error::Ext { source, .. } => refusal(&TreeError::from(source.clone())),
             Error::Fat { source, .. } => refusal(&TreeError::from(source.clone())),
             Error::Apfs { source, .. } => refusal(&TreeError::from(source.clone())),
             Error::NoVolume { .. } => "the container holds no volume at all".to_string(),
@@ -1644,6 +1658,11 @@ options:
                        cp437, cp850, cp852, cp865 or cp866. A FAT volume records no code
                        page, so without it such a name is read as the bytes it is, and a
                        strict read refuses it
+  --no-replay          (ext) read each block as the image holds it, with a journal that
+                       needs recovery left unapplied. Without it the journal is replayed
+                       in memory, and the read is what a mount presents. What is read
+                       then may be short of the filesystem's last writes, so a strict
+                       read refuses it
   --json               report as JSON rather than as text
   --sarif              report the scan's findings as a SARIF 2.1.0 log, for a static-
                        analysis or forensic pipeline; reports findings alone, not the
@@ -1788,6 +1807,11 @@ options:
                        cp437, cp850, cp852, cp865 or cp866. A FAT volume records no code
                        page, so without it such a name is read as the bytes it is, and a
                        strict read refuses it
+  --no-replay          (ext) read each block as the image holds it, with a journal that
+                       needs recovery left unapplied. Without it the journal is replayed
+                       in memory, and the read is what a mount presents. What is read
+                       then may be short of the filesystem's last writes, so a strict
+                       read refuses it
   --max-file-bytes N   refuse to read a file larger than N bytes. A file's size is the
                        image's own claim, and a sparse file legitimately dwarfs the
                        filesystem holding it, so nothing structural bounds one file's.

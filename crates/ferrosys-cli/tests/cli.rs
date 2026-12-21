@@ -8933,6 +8933,115 @@ fn a_code_page_is_refused_for_a_family_whose_names_are_text() {
 }
 
 #[test]
+fn a_read_without_the_replay_gives_the_blocks_as_the_image_holds_them() {
+    // `debugfs` commits a new copy of one file's block to the journal and leaves the block's
+    // home alone, which is what a crash between the commit and the write home leaves.
+    if !available("debugfs") {
+        return;
+    }
+    let dir = scratch();
+    let archive = write_archive(&dir);
+    let image = at(&dir, "fs.img");
+    assert_eq!(code(&format(&image, "16M", Some(&archive))), OK);
+    let path = image.to_str().expect("a text path");
+    let home = ok(&["extract", "--strict", "--cat", "/etc/hostname", path]);
+    let debugfs = |request: &[&str]| {
+        let mut argv = vec!["-w"];
+        argv.extend_from_slice(request);
+        let out = tool("debugfs")
+            .args(argv)
+            .arg(&image)
+            .output()
+            .expect("spawn debugfs");
+        assert!(out.status.success(), "debugfs did not run");
+        String::from_utf8(out.stdout).expect("text")
+    };
+    let block = debugfs(&["-R", "bmap /etc/hostname 0"]).trim().to_string();
+    let copy = at(&dir, "copy");
+    std::fs::write(&copy, vec![b'j'; 4096]).expect("write the new copy");
+    let requests = at(&dir, "requests");
+    let copy = copy.to_str().expect("a text path");
+    std::fs::write(&requests, format!("jo\njw -b {block} {copy}\njc\n")).expect("write");
+    debugfs(&["-f", requests.to_str().expect("a text path")]);
+
+    // Replayed, the file is what the journal holds, and the read is one no strict read refuses.
+    let replayed = ok(&["extract", "--strict", "--cat", "/etc/hostname", path]);
+    assert_eq!(replayed, vec![b'j'; home.len()]);
+    let report = String::from_utf8(ok(&["inspect", path])).expect("text");
+    assert!(
+        report.contains("replayed 1 transactions, 1 blocks"),
+        "{report}"
+    );
+
+    // Unreplayed, it is what its home holds, named as a read short of the journal.
+    let out = run(&["extract", "--no-replay", "--cat", "/etc/hostname", path]);
+    assert_eq!(code(&out), DEVIATED);
+    assert_eq!(out.stdout, home);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("its journal is not replayed"), "{said}");
+    let strict = ["extract", "--strict", "--no-replay", "--list", path];
+    let out = run(&strict);
+    assert_eq!(code(&out), IMAGE_BAD);
+    assert!(out.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("ext image refused: the filesystem needs"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // The report says so, passes the default line, and fails the one drawn below it.
+    let report = String::from_utf8(ok(&["inspect", "--no-replay", path])).expect("text");
+    let recovery = report
+        .lines()
+        .find(|line| line.starts_with("Journal recovery:"))
+        .expect("the line");
+    assert!(recovery.ends_with("not replayed"), "{recovery}");
+    let below = ["inspect", "--no-replay", "--fail-on", "conformance", path];
+    assert_eq!(code(&run(&below)), IMAGE_BAD);
+    let json = String::from_utf8(ok(&["inspect", "--no-replay", "--json", path])).expect("text");
+    assert!(
+        json.contains(r#""journal_recovery":{"needed":true,"replayed":false,"#),
+        "{json}"
+    );
+
+    // A manifest of one read held to the other names the one file the journal rewrites.
+    let manifest = at(&dir, "manifest");
+    let manifest = manifest.to_str().expect("a text path");
+    ok(&["extract", "--manifest", manifest, path]);
+    let out = run(&["extract", "--no-replay", "--check-manifest", manifest, path]);
+    assert_eq!(code(&out), IMAGE_BAD);
+    let said = String::from_utf8_lossy(&out.stderr);
+    let entries: Vec<&str> = said.lines().filter(|l| l.contains(r#"{"entry""#)).collect();
+    assert_eq!(entries.len(), 2, "{said}");
+    assert!(
+        entries.iter().all(|line| line.contains("/etc/hostname")),
+        "{said}"
+    );
+}
+
+#[test]
+fn a_read_without_the_replay_is_refused_for_a_family_that_replays_none() {
+    let dir = scratch();
+    for (family, options) in every_family() {
+        if family == "ext4" {
+            continue;
+        }
+        let image = at(&dir, &format!("{family}.img"));
+        let path = image.to_str().expect("a text path");
+        ok(&[&["format", "-t", family], &options[..], &[path]].concat());
+        for verb in [
+            &["inspect", "--no-replay", path][..],
+            &["extract", "--no-replay", "--list", path],
+        ] {
+            let out = run(verb);
+            assert_eq!(code(&out), OPERATIONAL, "{verb:?}");
+            let said = String::from_utf8_lossy(&out.stderr);
+            assert!(said.contains("--no-replay"), "{said}");
+        }
+    }
+}
+
+#[test]
 fn a_lenient_read_that_cannot_reach_a_path_gives_the_strict_refusal() {
     // A FAT and an exFAT volume cut where `/sub`'s directory is gone. The lenient read gets past
     // the cut and finds no `/sub/f`, and the strict read refused the cut: that refusal is the
@@ -10571,7 +10680,10 @@ fn every_read(family: &str, file: &str, out: &Path) -> Vec<Vec<String>> {
     }
 
     match family {
-        "ext" => read(&["inspect", "--groups"]),
+        "ext" => {
+            read(&["inspect", "--groups"]);
+            read(&["inspect", "--no-replay"]);
+        }
         "fat" => read(&["inspect", "--charset", "cp437"]),
         "apfs" => read(&["inspect", "--volume", "0", "--snapshot", "before"]),
         _ => {}
@@ -10611,8 +10723,10 @@ fn every_read(family: &str, file: &str, out: &Path) -> Vec<Vec<String>> {
             }
             _ => {}
         }
-        if family == "fat" {
-            extract(&["--charset", "cp437", "--list"]);
+        match family {
+            "fat" => extract(&["--charset", "cp437", "--list"]),
+            "ext" => extract(&["--no-replay", "--to-tar", &tar]),
+            _ => {}
         }
     }
     reads

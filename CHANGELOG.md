@@ -280,6 +280,9 @@ These are the changes a caller can see:
   a filesystem that needs recovery is read with its journal unreplayed, each block as its home
   holds it. A strict open refuses such a filesystem as `ext::ReadError::NeedsRecovery`. A lenient
   one reads it, and a scan reports the unclean shutdown once, at conformance.
+- **`ferrosys extract --no-replay` and `ferrosys inspect --no-replay`** read an ext filesystem
+  that way. A manifest of a read without it, held to by a read with it, names the files the
+  journal's writes change. Every other family refuses the option.
 - **`Manifest`, `ManifestDifferences`, `ManifestError` and `MANIFEST_SCHEMA_VERSION`.** A
   manifest records an image and what it was made from, one JSON object a line. It holds every
   entry of a source with its content's SHA-256, the image's length and SHA-256, and lines of the

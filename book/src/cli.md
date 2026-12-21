@@ -954,8 +954,13 @@ Everything after them is that family's own:
 An ext filesystem left needing recovery is reported as a mount would present it. Its journal
 is replayed in memory first, and a `Journal recovery:` line gives the transactions and blocks
 applied, or says the journal was not replayed. The JSON report carries the same under
-`journal_recovery`. Every command that reads an image reads it that way, except `identity`,
-which refuses one needing recovery.
+`journal_recovery`. `extract` reads it that way too, and `identity` refuses one needing
+recovery.
+
+`--no-replay` leaves the journal unapplied, for `inspect` and `extract` alike. What is reported
+is then each block as the image holds it, which can be short of the filesystem's last writes.
+The record of the shutdown is a conformance finding there, and `--fail-on conformance` fails it.
+An image of another family is refused by name.
 
 A filesystem a driver had mounted and did not unmount cleanly is reported the same way in
 every family. A scan gives one cosmetic finding, and its words are the same for all five:
@@ -1622,6 +1627,16 @@ A FAT volume records no code page. A short name with a byte above ASCII is there
 a strict read. A lenient one reads it as the bytes it is. `--charset PAGE` names the page
 the volume was written in: `cp437`, `cp850`, `cp852`, `cp865` or `cp866`. A strict read then
 reads the name in that page.
+
+An ext filesystem left needing recovery is read with its journal replayed in memory, which is
+what a mount presents. `--no-replay` reads each block as the image holds it. That is short of
+the writes the journal holds, so a strict read refuses it. A lenient one says so and exits 1.
+Two manifests, one of each read, name the files those writes change:
+
+```console
+ferrosys extract --manifest replayed.manifest disk.img
+ferrosys extract --no-replay --check-manifest replayed.manifest disk.img
+```
 
 A run that says nothing, and exits 0, read an image it could hold to its format entirely.
 

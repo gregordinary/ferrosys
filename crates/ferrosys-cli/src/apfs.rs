@@ -21,26 +21,25 @@ use ferrosys::apfs::{Container, ReadError, Reader, UnreadableVolume, VolumeEntry
 
 use ferrosys::{DetectError, DetectOptions, Family, FsReader};
 
-use crate::args::VolumeChoice;
+use crate::args::FamilyChoice;
 use crate::{Error, render};
 
 /// Open the image as whichever family holds it, or as `family` where one is named, honouring
-/// `choice` where it is an APFS container and `charset` where it is a FAT volume, and refusing
-/// each where the image is anything else.
+/// each part of `choice` where the image is of the family it is for, and refusing it where the
+/// image is anything else.
 ///
 /// An image of another family is opened by the root, and refused by an option that does not
 /// apply to it rather than by a failure to open. An image more than one family claims is
-/// refused, naming them, unless `family` names the one to read. The volumes passed over on the way to the one
-/// read are named on the standard error unless `said` says they were, by an earlier open of the
-/// same image, and `said` then says so.
+/// refused, naming them, unless `family` names the one to read. The volumes passed over on the
+/// way to the one read are named on the standard error unless `said` says they were, by an
+/// earlier open of the same image, and `said` then says so.
 pub fn open_choosing(
     mut file: File,
     path: &str,
     options: &ferrosys::OpenOptions,
-    choice: &VolumeChoice,
+    choice: &FamilyChoice,
     said: &Cell<bool>,
     family: Option<Family>,
-    charset: Option<ferrosys::fat::ShortNameCharset>,
 ) -> Result<FsReader<File>, Error> {
     let mut detect = DetectOptions::new().base(options.base);
     detect.len = options.len;
@@ -63,7 +62,7 @@ pub fn open_choosing(
         ),
     };
     if found != Family::Apfs
-        && let Some(option) = choice.named_option()
+        && let Some(option) = choice.volume_option()
     {
         // A btrfs keeps snapshots too, as subvolumes a path reaches, so its refusal says so
         // rather than that it has none.
@@ -79,7 +78,7 @@ pub fn open_choosing(
             reason,
         });
     }
-    if let Some(charset) = charset {
+    if let Some(charset) = choice.charset {
         if found != Family::Fat {
             return Err(Error::NotForFamily {
                 option: "--charset",
@@ -96,6 +95,28 @@ pub fn open_choosing(
             .map_err(|source| match &unclaimed {
                 Some(unclaimed) => not_one(unclaimed.clone()),
                 None => Error::Fat {
+                    path: path.to_string(),
+                    source,
+                },
+            });
+    }
+    if choice.no_replay {
+        if found != Family::Ext {
+            return Err(Error::NotForFamily {
+                option: "--no-replay",
+                family: found.as_str(),
+                reason: "a replayed journal is ext's, and an image of this family is read as it \
+                         stands",
+            });
+        }
+        let ext = ferrosys::ext::OpenOptions::new()
+            .common(*options)
+            .recovery(ferrosys::ext::JournalRecovery::AsOnDisk);
+        return ferrosys::ext::Reader::open_with(file, &ext)
+            .map(FsReader::Ext)
+            .map_err(|source| match &unclaimed {
+                Some(unclaimed) => not_one(unclaimed.clone()),
+                None => Error::Ext {
                     path: path.to_string(),
                     source,
                 },
@@ -154,7 +175,7 @@ pub enum Unopened {
 pub fn without_its_volume(
     image: &std::path::Path,
     options: &ferrosys::OpenOptions,
-    choice: &VolumeChoice,
+    choice: &FamilyChoice,
     refused: &Error,
 ) -> Option<(Unopened, Option<usize>)> {
     let malformed =

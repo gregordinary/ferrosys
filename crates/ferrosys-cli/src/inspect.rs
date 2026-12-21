@@ -125,7 +125,6 @@ pub fn run(args: InspectArgs) -> Result<(), Error> {
             &args.choice,
             &said,
             args.family,
-            args.charset,
         )
     };
     let opened = open(ReadPolicy::Lenient);
