@@ -220,6 +220,10 @@ These are the changes a caller can see:
   extended attributes, empty where a node has none, and no `xattrs` for a FAT or exFAT entry.
 - A usage error names what the command line gave it escaped, as every name the tool prints is. An
   option name holding a control character is not an option.
+- `ferrosys-lzfse` 0.10.0: `decompress_lzvn` and `decompress_lzfse` return a `Decoded`, which
+  holds the bytes of the input the stream took, `consumed`, beside the bytes it produced,
+  `produced`. A caller reading the count alone reads `produced`. An LZFSE block whose tables are
+  stored whole, opening with `bvx1`, is `Error::Unsupported`, where it was `Error::Malformed`.
 
 ### Added
 
@@ -315,6 +319,11 @@ These are the changes a caller can see:
   `~` and its slot after the name. Every other family refuses it.
 - **`TreeError::not_found`**: what `FsTree::find` answers for a path that names nothing, for a
   tree implemented outside the crate.
+- **`ferrosys_lzfse::Decoded::consumed`** is where a stream ends in its input, so a caller can
+  hold a stream to the whole of its input. **`ferrosys_lzfse::Error::Unsupported`** names a part
+  of an encoding the crate does not decode, apart from a stream that is not well formed.
+- **What a `ferrosys-lzfse` decoder allocates is documented.** The LZVN decoder allocates
+  nothing, and the LZFSE decoder holds at most 73,792 bytes at once on a 64-bit target.
 
 ### Changed
 
@@ -369,8 +378,9 @@ These are the changes a caller can see:
 - **A lenient APFS read takes one entry of a name listed twice**, the one a lookup finds. A
   listing handed out the entry listed first, and a lookup the other.
 - **`ferrosys-lzfse` and `ferrosys-ucd` state versions of their own**, which move with a change
-  to the crate and with nothing else. Each states 0.9.0, the release that holds it as it is, and
-  `ferrosys` requires each at exactly its version.
+  to the crate and with nothing else: `ferrosys-lzfse` 0.10.0 here, and `ferrosys-ucd` 0.9.0,
+  the release that holds these tables. `ferrosys` requires each at exactly its version.
+  `ferrosys-lzfse`'s description names the decoders and what they derive from.
 
 ### Fixed
 
@@ -548,6 +558,9 @@ These are the changes a caller can see:
   declared `harness = false` prints no summary, and its exit status is its verdict.
   `ci/test-floor.sh` holds it to cargo's line naming it, and fails a file that holds tests and
   printed no summary of them.
+- **What an LZFSE decode allocates is measured** against the bound `ferrosys-lzfse` documents,
+  by a test that counts the heap a decode holds at its peak. It runs as a program of its own, on
+  one thread, so nothing else allocates while it counts.
 
 ## [0.9.0] - 2026-12-03
 

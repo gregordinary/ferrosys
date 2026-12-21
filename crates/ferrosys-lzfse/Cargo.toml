@@ -1,7 +1,7 @@
 [package]
 name = "ferrosys-lzfse"
-description = "LZVN and LZFSE decoders in safe Rust, derived from Apple's lzfse reference decoder, for the APFS reader in ferrosys"
-version = "0.9.0"
+description = "LZVN and LZFSE decoders in safe Rust, derived from Apple's lzfse reference decoder"
+version = "0.10.0"
 edition.workspace = true
 rust-version.workspace = true
 # The decoders are derived from the ones in Apple's lzfse project and are distributed under its
@@ -17,3 +17,12 @@ documentation = "https://docs.rs/ferrosys-lzfse"
 [dependencies]
 # Typed error enums. Build-time proc-macro only; no runtime footprint.
 thiserror = { workspace = true }
+
+[dev-dependencies]
+peak_alloc = { workspace = true }
+
+# The allocation measure counts the whole process's heap, so its program runs alone on the one
+# thread that decodes, where the test harness would run a thread of its own beside it.
+[[test]]
+name = "allocation"
+harness = false

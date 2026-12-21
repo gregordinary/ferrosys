@@ -119,16 +119,16 @@ impl std::fmt::Display for CompiledBy {
 
 /// Why a run of compressed bytes could not be turned back into the bytes it stands for.
 ///
-/// The three are kept apart because they mean different things about the image: a stream this
-/// build has no decoder for is a filesystem that is *fine* and beyond this build, and a stream
-/// that does not decode, or that decodes to more than the record framing it declared, is
-/// damage.
+/// The four are kept apart because they mean different things about the image. A stream this
+/// build has no decoder for, and one holding a part of its encoding that its decoder does not
+/// read, are beyond this build and say nothing against the filesystem. A stream that does not
+/// decode, or that decodes to more than the record framing it declared, is damage.
 ///
 /// A stream that decodes to *fewer* bytes than the record declared is not here, and that is
 /// deliberate: what a caller asked for decides whether a short run is a fault, so it is the
 /// caller that compares the two and names it in its own terms.
 // A build carrying no decoder constructs only `Unavailable` — which is the honest state of
-// such a build rather than an oversight, so the other two are allowed to go unbuilt there.
+// such a build rather than an oversight, so the others are allowed to go unbuilt there.
 #[cfg_attr(
     not(any(
         feature = "zlib",
@@ -157,6 +157,16 @@ pub(crate) enum Error {
         algorithm: Algorithm,
         /// What was wrong with it.
         fault: &'static str,
+    },
+    /// The stream holds a part of its encoding that its decoder does not read.
+    #[cfg_attr(not(feature = "lzvn"), allow(dead_code))]
+    #[error("the {} stream holds {what}, and its decoder does not read one", .algorithm.name())]
+    #[non_exhaustive]
+    Unsupported {
+        /// Which encoding it was.
+        algorithm: Algorithm,
+        /// The part of the encoding it holds.
+        what: &'static str,
     },
     /// The stream fills the buffer it was given and has not ended, so the record's declared
     /// length is not the length of what it holds: it expands past that length, or it is cut
@@ -339,28 +349,32 @@ mod zstd {
     }
 }
 
-/// What `ferrosys-lzfse` answered for a stream of `algorithm`, in this module's terms: the two
-/// faults it reports are the two this module's [`Error`] carries for every decoder, named here
-/// with the algorithm the stream was.
+/// What `ferrosys-lzfse` answered for a stream of `algorithm`, in this module's terms: the bytes
+/// the stream produced, or the fault it reports, named with the algorithm the stream was.
 #[cfg(feature = "lzvn")]
 fn lifted(
     algorithm: Algorithm,
-    answer: Result<usize, ferrosys_lzfse::Error>,
+    answer: Result<ferrosys_lzfse::Decoded, ferrosys_lzfse::Error>,
 ) -> Result<usize, Error> {
-    answer.map_err(|error| match error {
-        ferrosys_lzfse::Error::Malformed { fault, .. } => Error::Malformed { algorithm, fault },
-        ferrosys_lzfse::Error::Overrun { expected, .. } => Error::Overrun {
-            algorithm,
-            expected,
-        },
-        // The decoder crate is released with this one and required at exactly its version,
-        // so a refusal it adds is named here in the same release. Until it is, a stream the
-        // decoder refuses is one that does not decode.
-        _ => Error::Malformed {
-            algorithm,
-            fault: "the decoder refuses the stream",
-        },
-    })
+    answer
+        .map(|decoded| decoded.produced)
+        .map_err(|error| match error {
+            ferrosys_lzfse::Error::Malformed { fault, .. } => Error::Malformed { algorithm, fault },
+            ferrosys_lzfse::Error::Unsupported { what, .. } => {
+                Error::Unsupported { algorithm, what }
+            }
+            ferrosys_lzfse::Error::Overrun { expected, .. } => Error::Overrun {
+                algorithm,
+                expected,
+            },
+            // The decoder crate is required at exactly one version, so a refusal a later
+            // version adds is named here when the requirement moves to it. Until it is, a
+            // stream the decoder refuses is one that does not decode.
+            _ => Error::Malformed {
+                algorithm,
+                fault: "the decoder refuses the stream",
+            },
+        })
 }
 
 /// Write the `count` bytes from `distance` back at `at` of `out`, as a byte at a time would: a

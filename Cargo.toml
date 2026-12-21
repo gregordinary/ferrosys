@@ -95,6 +95,10 @@ lzokay = { version = "2.0.1", default-features = false, features = ["compress", 
 # default-features off, which leaves the hash and drops the object identifiers and the
 # allocator helpers. A development dependency, never shipped.
 sha2 = { version = "0.11.1", default-features = false }
+# A global allocator that counts the bytes held and their peak, for the test that measures what
+# an LZFSE decode allocates against the bound `ferrosys-lzfse` documents. A development
+# dependency, never shipped.
+peak_alloc = "0.3.0"
 # The version is required alongside the path so `cargo publish` accepts the
 # dependency: a published crate cannot carry a path-only dependency. At `0.x` the
 # minor is the breaking axis, so `"0.9"` resolves `>=0.9.0, <0.10.0` — the published
@@ -111,4 +115,4 @@ ferrosys = { path = "crates/ferrosys", version = "0.9" }
 # version moves in the first change to the crate after a release, which `ci/semver.sh` holds it
 # to, and the requirement here moves with it.
 ferrosys-ucd = { path = "crates/ferrosys-ucd", version = "=0.9.0" }
-ferrosys-lzfse = { path = "crates/ferrosys-lzfse", version = "=0.9.0" }
+ferrosys-lzfse = { path = "crates/ferrosys-lzfse", version = "=0.10.0" }

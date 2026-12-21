@@ -1,15 +1,25 @@
 #[non_exhaustive] pub enum ferrosys_lzfse::Error
 #[non_exhaustive] pub ferrosys_lzfse::Error::Malformed
 #[non_exhaustive] pub ferrosys_lzfse::Error::Overrun
+#[non_exhaustive] pub ferrosys_lzfse::Error::Unsupported
+#[non_exhaustive] pub struct ferrosys_lzfse::Decoded
+impl Clone for ferrosys_lzfse::Decoded
 impl Clone for ferrosys_lzfse::Error
+impl Copy for ferrosys_lzfse::Decoded
 impl Copy for ferrosys_lzfse::Error
+impl Debug for ferrosys_lzfse::Decoded
 impl Debug for ferrosys_lzfse::Error
 impl Display for ferrosys_lzfse::Error
+impl Eq for ferrosys_lzfse::Decoded
 impl Eq for ferrosys_lzfse::Error
 impl Error for ferrosys_lzfse::Error
+impl PartialEq for ferrosys_lzfse::Decoded
 impl PartialEq for ferrosys_lzfse::Error
+pub ferrosys_lzfse::Decoded::consumed: usize
+pub ferrosys_lzfse::Decoded::produced: usize
 pub ferrosys_lzfse::Error::Malformed::fault: &'static str
 pub ferrosys_lzfse::Error::Overrun::expected: usize
-pub fn ferrosys_lzfse::decompress_lzfse(input: &[u8], out: &mut [u8]) -> Result<usize, Error>
-pub fn ferrosys_lzfse::decompress_lzvn(input: &[u8], out: &mut [u8]) -> Result<usize, Error>
+pub ferrosys_lzfse::Error::Unsupported::what: &'static str
+pub fn ferrosys_lzfse::decompress_lzfse(input: &[u8], out: &mut [u8]) -> Result<Decoded, Error>
+pub fn ferrosys_lzfse::decompress_lzvn(input: &[u8], out: &mut [u8]) -> Result<Decoded, Error>
 pub mod ferrosys_lzfse

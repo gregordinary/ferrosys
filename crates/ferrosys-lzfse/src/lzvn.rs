@@ -40,7 +40,7 @@
 //! one byte — so the copy is a byte at a time and the overlapping case is ordinary. Every match
 //! is held to this, including the two that take their distance from the instruction before.
 
-use crate::Error;
+use crate::{Decoded, Error};
 
 /// What a stream says it is wrong about.
 fn malformed(fault: &'static str) -> Error {
@@ -50,11 +50,11 @@ fn malformed(fault: &'static str) -> Error {
 /// The bytes the end-of-stream instruction takes.
 const END_LEN: usize = 8;
 
-/// Undo one LZVN stream into `out`, returning how many bytes it produced.
+/// Undo the LZVN stream at the start of `input` into `out`.
 ///
 /// The stream ends at its end marker; bytes after the marker are not read.
-pub(crate) fn decompress(input: &[u8], out: &mut [u8]) -> Result<usize, Error> {
-    decode_from(input, out, 0).map(|(_, end)| end)
+pub(crate) fn decompress(input: &[u8], out: &mut [u8]) -> Result<Decoded, Error> {
+    decode_from(input, out, 0).map(|(consumed, produced)| Decoded { consumed, produced })
 }
 
 /// Undo one LZVN stream into `out` from byte `start`, the bytes before it being output a match
@@ -144,11 +144,43 @@ mod tests {
     /// The end-of-stream instruction.
     const END: [u8; 8] = [0x06, 0, 0, 0, 0, 0, 0, 0];
 
+    /// What `stream` decodes to, in `room` bytes, where it takes all of `stream`.
     fn decode(stream: &[u8], room: usize) -> Result<Vec<u8>, Error> {
         let mut out = vec![0u8; room];
-        let n = decompress(stream, &mut out)?;
-        out.truncate(n);
+        let decoded = decompress(stream, &mut out)?;
+        assert_eq!(decoded.consumed, stream.len(), "the stream's end");
+        out.truncate(decoded.produced);
         Ok(out)
+    }
+
+    #[test]
+    fn a_stream_takes_its_input_through_its_end_marker_and_no_further() {
+        let mut stream = vec![0xE5];
+        stream.extend_from_slice(b"hello");
+        stream.extend_from_slice(&END);
+        let end = stream.len();
+        // Bytes after the marker, among them a whole second stream, are not the stream's.
+        let mut second = stream.clone();
+        second[1] = b'j';
+        stream.extend_from_slice(&second);
+        let mut out = [0u8; 16];
+        let decoded = decompress(&stream, &mut out).expect("the stream decodes");
+        assert_eq!(
+            decoded,
+            Decoded {
+                consumed: end,
+                produced: 5
+            }
+        );
+        assert_eq!(&out[..5], b"hello");
+        // A marker cut short is the stream's, and refused.
+        for cut in end - END_LEN + 1..end {
+            assert_eq!(
+                decompress(&stream[..cut], &mut out),
+                Err(malformed("the end marker is cut short")),
+                "{cut} bytes"
+            );
+        }
     }
 
     #[test]
@@ -218,7 +250,7 @@ mod tests {
         stream.extend_from_slice(&[0xF4, (1 << 6) | 6, b'z', 0xF3]);
         stream.extend_from_slice(&END);
         let whole = decode(&stream, 128).expect("the stream decodes");
-        crate::sweep_changes_of(&stream, whole.len() + 16, decompress);
+        crate::sweep_changes_of(&stream, whole.len() + 16, crate::produced(decompress));
     }
 
     #[test]

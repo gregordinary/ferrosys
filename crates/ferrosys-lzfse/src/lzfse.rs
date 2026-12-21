@@ -21,8 +21,8 @@
 //!
 //! Every count is a little-endian 32-bit word. A block's matches reach back into everything the
 //! stream has produced, the blocks before it included. `bvx1`, an entropy-coded block whose
-//! tables are stored whole, is refused by name: every stream the decoder is held to is made of
-//! the four kinds above.
+//! tables are stored whole, is refused as [`Error::Unsupported`], and nothing after its magic is
+//! read: every stream the decoder is held to is made of the four kinds above.
 //!
 //! # An entropy-coded block
 //!
@@ -49,7 +49,7 @@
 //! whatever the command's match length, so a command matching no bytes states one it could
 //! have used, as the reference decoder requires.
 
-use crate::{Error, lzvn};
+use crate::{Decoded, Error, lzvn};
 
 /// What a stream says it is wrong about.
 fn malformed(fault: &'static str) -> Error {
@@ -124,10 +124,10 @@ const D_BASE: [u32; D_SYMBOLS] = [
     57340, 65532, 81916, 98300, 114684, 131068, 163836, 196604, 229372,
 ];
 
-/// Undo one LZFSE stream into `out`, returning how many bytes it produced.
+/// Undo the LZFSE stream at the start of `input` into `out`.
 ///
 /// The stream ends at its end block; bytes after it are not read.
-pub(crate) fn decompress(input: &[u8], out: &mut [u8]) -> Result<usize, Error> {
+pub(crate) fn decompress(input: &[u8], out: &mut [u8]) -> Result<Decoded, Error> {
     let mut src = 0usize;
     let mut dst = 0usize;
     loop {
@@ -138,7 +138,12 @@ pub(crate) fn decompress(input: &[u8], out: &mut [u8]) -> Result<usize, Error> {
                 .ok_or_else(|| malformed("the stream ends without its end block"))
         };
         match word(src)? {
-            END => return Ok(dst),
+            END => {
+                return Ok(Decoded {
+                    consumed: src + 4,
+                    produced: dst,
+                });
+            }
             RAW => {
                 let n = word(src + 4)? as usize;
                 let body = src + 8;
@@ -183,9 +188,9 @@ pub(crate) fn decompress(input: &[u8], out: &mut [u8]) -> Result<usize, Error> {
                 src += block.header_len + block.literal_bytes + block.command_bytes;
             }
             TABLES_WHOLE => {
-                return Err(malformed(
-                    "a block whose tables are stored whole, which no stream observed carries",
-                ));
+                return Err(Error::Unsupported {
+                    what: "a bvx1 block",
+                });
             }
             _ => return Err(malformed("a block of a kind the encoding does not define")),
         }
@@ -686,10 +691,12 @@ mod tests {
         )
     }
 
+    /// What `stream` decodes to, in `room` bytes, where it takes all of `stream`.
     fn decode(stream: &[u8], room: usize) -> Result<Vec<u8>, Error> {
         let mut out = vec![0u8; room];
-        let n = decompress(stream, &mut out)?;
-        out.truncate(n);
+        let decoded = decompress(stream, &mut out)?;
+        assert_eq!(decoded.consumed, stream.len(), "the stream's end");
+        out.truncate(decoded.produced);
         Ok(out)
     }
 
@@ -704,10 +711,22 @@ mod tests {
         stream.extend_from_slice(&5u32.to_le_bytes());
         stream.extend_from_slice(b"hello");
         stream.extend_from_slice(b"bvx-\x03\0\0\0abc");
-        let mut stream = ended(stream);
-        stream.extend_from_slice(b"anything after the end");
+        let stream = ended(stream);
         assert_eq!(decode(&stream, 16), Ok(b"helloabc".to_vec()));
         assert_eq!(decode(b"bvx$", 4), Ok(Vec::new()));
+        // Bytes after the end block, a block's magic among them, are not the stream's.
+        let end = stream.len();
+        let mut followed = stream;
+        followed.extend_from_slice(b"bvx-\x09\0\0\0after the end");
+        let mut out = [0u8; 16];
+        assert_eq!(
+            decompress(&followed, &mut out),
+            Ok(Decoded {
+                consumed: end,
+                produced: 8
+            })
+        );
+        assert_eq!(&out[..8], b"helloabc");
     }
 
     #[test]
@@ -960,17 +979,29 @@ mod tests {
         raw_then_lzvn.extend_from_slice(&lzvn);
         for stream in [ended(raw_then_lzvn), ended(the_block(12, 8, 4))] {
             let whole = decode(&stream, 64).expect("the stream decodes");
-            crate::sweep_changes_of(&stream, whole.len() + 16, decompress);
+            crate::sweep_changes_of(&stream, whole.len() + 16, crate::produced(decompress));
         }
     }
 
     #[test]
     fn a_block_this_decoder_does_not_read_is_refused_by_what_it_is() {
+        // A block whose tables are stored whole is one the encoding defines and this decoder
+        // does not read, wherever in the stream it is and whatever follows its magic.
+        let unsupported = Err(Error::Unsupported {
+            what: "a bvx1 block",
+        });
         for stream in [
-            &b"bvx1\0\0\0\0"[..],
-            b"bvx9",
+            &b"bvx1"[..],
+            b"bvx1\0\0\0\0",
+            b"bvx-\x02\0\0\0abbvx1 and anything",
+        ] {
+            assert_eq!(decode(stream, 16), unsupported, "{stream:?}");
+        }
+        for stream in [
+            &b"bvx9"[..],
             b"bvx-\x09\0\0\0short",
             b"bvx-\x01\0\0\0x",
+            b"bvx",
         ] {
             assert!(
                 matches!(decode(stream, 16), Err(Error::Malformed { .. })),
