@@ -7,11 +7,12 @@
 
 use std::fs::File;
 
-use ferrosys::ext::Reader;
 use ferrosys::ext::ondisk::Inode;
+use ferrosys::ext::{ReadError, Reader};
 use ferrosys::{Attributes, FsTree, NodeKind, Synthesis};
 
-use crate::extract::{Describe, Described};
+use crate::args::InodeId;
+use crate::extract::{Describe, Described, in_one_numbering};
 use crate::{Error, from_read};
 
 /// The file-type bits of a mode, and the types they name.
@@ -39,6 +40,26 @@ impl Describe<Reader<File>> for Family {
         let (_, inode) = reader.lookup_no_follow(path).map_err(from_read)?;
         let xattrs = reader.xattrs(&inode).map_err(from_read)?;
         describe(reader, path.to_vec(), &inode, xattrs)
+    }
+
+    fn numbered(
+        &self,
+        reader: &mut Reader<File>,
+        inode: InodeId,
+        option: &'static str,
+    ) -> Result<(Inode, Described), Error> {
+        let number = in_one_numbering(inode, option, "ext")?;
+        let node = u32::try_from(number)
+            .map_err(|_| Error::NoSuchInode(inode))
+            .and_then(|number| {
+                reader.inode(number).map_err(|e| match e {
+                    ReadError::NoSuchInode { .. } => Error::NoSuchInode(inode),
+                    other => from_read(other),
+                })
+            })?;
+        let xattrs = reader.xattrs(&node).map_err(from_read)?;
+        let described = describe(reader, Vec::new(), &node, xattrs)?;
+        Ok((node, described))
     }
 
     fn each(
@@ -89,6 +110,7 @@ fn describe(
         size: inode.size,
         attrs: Attributes::read(reader.metadata(inode), xattrs),
         number: inode.number().map(u64::from),
+        subvolume: None,
         links: Some(u32::from(inode.links_count)),
         target,
         blocks: Some(inode.blocks),

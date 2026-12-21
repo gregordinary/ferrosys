@@ -449,6 +449,9 @@ pub enum Error {
     /// A path the filesystem does not have.
     #[error("no such path in the filesystem: {}", render::printable(.0))]
     NoSuchPath(Vec<u8>),
+    /// A number the filesystem has no inode at.
+    #[error("no such inode in the filesystem: {0}")]
+    NoSuchInode(args::InodeId),
     /// A filesystem was read, and it is bad.
     #[error("the filesystem is malformed: {0}")]
     Image(#[source] ReadError),
@@ -498,7 +501,7 @@ pub enum Error {
         /// What the first failure said, and where the scan was.
         first: String,
     },
-    /// `--cat` named something that is not a regular file.
+    /// `--cat` or `--cat-inode` named something that is not a regular file.
     #[error("{}: not a regular file", render::printable(.0))]
     NotAFile(Vec<u8>),
     /// A read of the image failed after the image opened, named by the image as a refusal at
@@ -817,6 +820,7 @@ impl Error {
             | Error::Archive(_)
             | Error::ImageIo(_)
             | Error::NoSuchPath(_)
+            | Error::NoSuchInode(_)
             | Error::NotAFile(_) => exit::OPERATIONAL,
             // A source that failed under the scan says nothing about the filesystem, as an
             // i/o failure under an extraction does not.
@@ -1722,8 +1726,11 @@ usage:
   ferrosys extract [REGION] IMAGE --to-tar FILE|-
   ferrosys extract [REGION] IMAGE --to-dir DIR
   ferrosys extract [REGION] IMAGE --cat PATH
+  ferrosys extract [REGION] IMAGE --cat-inode N
   ferrosys extract [REGION] IMAGE --stat PATH [--json]
+  ferrosys extract [REGION] IMAGE --stat-inode N [--json]
   ferrosys extract [REGION] IMAGE --list [--json|--bodyfile]
+  ferrosys extract [REGION] IMAGE --list-inode N [--json|--bodyfile]
   ferrosys extract [REGION] IMAGE --deleted --list|--to-tar|--to-dir ...
   ferrosys extract [REGION] IMAGE --manifest FILE
   ferrosys extract [REGION] IMAGE --check-manifest FILE
@@ -1761,8 +1768,8 @@ exactly one of:
                        mode (octal and symbolic), ownership, size, times, and — where the
                        family records them — its inode number, link count, a device node's
                        numbers, a symlink's target, a Darwin filesystem's BSD flags, and
-                       its extended attributes with any POSIX ACL decoded. A path naming a symlink describes the link, not
-                       its target; --json reports it as JSON
+                       its extended attributes with any POSIX ACL decoded. A path naming a
+                       symlink describes the link, not its target; --json reports it as JSON
   --list               list the tree; --json lists it as JSON, with each entry's extended
                        attributes and decoded ACLs, and --bodyfile as the body file a
                        timeline is built from: a line per name of
@@ -1773,6 +1780,12 @@ exactly one of:
                        family does not keep, and a time the read filled in rather than read,
                        such as a FAT volume's change time. A name is escaped as every name
                        this tool prints is, and a `|` in one as \\x7c
+  --cat-inode N        (ext, btrfs, apfs) what --cat writes, --stat reports and --list
+  --stat-inode N       lists, for the inode numbered N, as --stat and --list --json report
+  --list-inode N       its number. The first two reach an inode no name leads to, such as a
+                       file deleted while it was open. --list-inode lists each name that
+                       leads to it. A btrfs numbers its inodes in each subvolume apart, and
+                       SUBVOLUME:N names one of another than the top-level subvolume
   --manifest FILE      record the image in FILE: the arguments that asked for the read, the
                        length and SHA-256 of the bytes the filesystem is read from, how it
                        was read, and every entry of the tree an extraction writes, each

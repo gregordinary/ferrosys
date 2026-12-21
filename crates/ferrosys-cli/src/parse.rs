@@ -129,6 +129,9 @@ pub enum ValueError {
     /// The value is a number, but not one the field holds.
     #[error("{0}: out of range")]
     OutOfRange(String),
+    /// The value is not an inode's number.
+    #[error("{0}: expected an inode number, or SUBVOLUME:NUMBER for a btrfs")]
+    NotAnInode(String),
     /// The value is not a byte count with an optional binary suffix.
     #[error("{0}: expected a byte count, optionally suffixed K, M, G, or T")]
     NotASize(String),
@@ -365,6 +368,35 @@ pub fn partition(v: &OsStr) -> Result<u32, ValueError> {
     match count_u32(v)? {
         0 => Err(ValueError::OutOfRange(shown(v))),
         number => Ok(number),
+    }
+}
+
+/// An inode's number, `N`, or `SUBVOLUME:N` where the filesystem numbers its inodes in each
+/// subvolume apart.
+///
+/// # Errors
+///
+/// [`ValueError::NotAnInode`] if the text is not one decimal number, or two separated by a
+/// colon, or if either does not fit in 64 bits.
+pub fn inode(v: &OsStr) -> Result<crate::args::InodeId, ValueError> {
+    let bad = || ValueError::NotAnInode(shown(v));
+    let s = text(v).ok_or_else(bad)?;
+    let (subvolume, number) = match s.split_once(':') {
+        Some((subvolume, number)) => (Some(subvolume), number),
+        None => (None, s),
+    };
+    Ok(crate::args::InodeId {
+        subvolume: subvolume.map(digits).transpose().map_err(|()| bad())?,
+        number: digits(number).map_err(|()| bad())?,
+    })
+}
+
+/// A 64-bit number written in decimal digits and nothing else.
+fn digits(s: &str) -> Result<u64, ()> {
+    if s.bytes().all(|b| b.is_ascii_digit()) {
+        s.parse().map_err(|_| ())
+    } else {
+        Err(())
     }
 }
 

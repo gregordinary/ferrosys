@@ -1699,7 +1699,8 @@ lrwxrwxrwx   1      0      0         17 2023-11-14T22:13:20Z /etc/mtab -> /proc/
 
 `--list --json` produces the same listing as a JSON document. It adds each entry's inode
 number, its extended attributes, and any POSIX ACL decoded into readable entries. The inode
-number is what tells one file with two names from two files with the same contents.
+number is what tells one file with two names from two files with the same contents. A btrfs
+entry has a `subvolume` too, since each subvolume numbers its inodes apart.
 
 The listing is written as the walk reaches each name, in text and in JSON alike. So listing
 a tree costs its walk, and not the length of the listing.
@@ -1813,6 +1814,25 @@ omits them.
 So a field's absence from a listing entry means "a listing does not carry this". A field's
 absence from `--stat` means "this filesystem does not record it". When the question is what
 one path holds, `--stat` is the answer that leaves nothing out.
+
+### An inode, by its number
+
+`--cat-inode N`, `--stat-inode N` and `--list-inode N` ask what `--cat`, `--stat` and `--list`
+do, of the inode numbered `N`. The number is the one `--stat` and `--list --json` report:
+
+```console
+ferrosys extract rootfs.img --list-inode 13
+ferrosys extract rootfs.img --cat-inode 13
+```
+
+`--list-inode` lists each name that leads to the inode, so a file with two names has two lines.
+The other two reach an inode no name leads to, such as a file deleted while a process held it
+open. Its report has no `Path:` line, its document has no `path`, and a listing of it is empty.
+On ext the filesystem's own files are inodes as well, and the journal is commonly inode 8.
+
+A btrfs numbers its inodes in each subvolume apart. Its reports give the subvolume beside the
+number, and `SUBVOLUME:N` names one of that subvolume. A number alone is one of the top-level
+subvolume's. A FAT or exFAT volume numbers no file, and the options are refused for one.
 
 ### A manifest of what an image holds
 

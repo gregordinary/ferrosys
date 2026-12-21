@@ -11,13 +11,15 @@
 //! Every other family in this tool numbers its nodes once for the whole filesystem. A btrfs
 //! numbers them per subvolume, so two subvolumes each have an inode 256 and they are different
 //! files. What a listing shows is the number within the subvolume the node is in, which is what
-//! the format's own tools show and what a `subvol=` mount would report.
+//! the format's own tools show and what a `subvol=` mount would report, and the subvolume beside
+//! it.
 
 use std::fs::File;
 
-use ferrosys::btrfs::{Node, Reader};
+use ferrosys::btrfs::{Node, ReadError, Reader};
 use ferrosys::{Attributes, FsTree, NodeKind, Synthesis};
 
+use crate::args::InodeId;
 use crate::extract::{Describe, Described};
 use crate::{Error, from_btrfs_read};
 
@@ -36,6 +38,25 @@ impl Describe<Reader<File>> for Family {
         // write, and what every other family answering this question answers.
         let node = reader.lookup_no_follow(path).map_err(from_btrfs_read)?;
         describe(reader, path.to_vec(), node, true)
+    }
+
+    fn numbered(
+        &self,
+        reader: &mut Reader<File>,
+        inode: InodeId,
+        _option: &'static str,
+    ) -> Result<(Node, Described), Error> {
+        let tree = match inode.subvolume {
+            Some(tree) => tree,
+            None => reader.top_level().id,
+        };
+        let node = reader.inode(tree, inode.number).map_err(|e| match e {
+            ReadError::MissingTree { .. } | ReadError::MissingInode { .. } => {
+                Error::NoSuchInode(inode)
+            }
+            other => from_btrfs_read(other),
+        })?;
+        Ok((node, describe(reader, Vec::new(), node, true)?))
     }
 
     fn each(
@@ -81,7 +102,10 @@ fn describe(
         kind: kind_of(&node),
         size: node.item.size,
         attrs: Attributes::read(node.metadata(), attributes),
-        number: Some(node.inode),
+        // The empty directory standing where an entry names a subvolume linked elsewhere has no
+        // inode of its own.
+        number: (!node.stub).then_some(node.inode),
+        subvolume: (!node.stub).then_some(node.tree),
         links: Some(node.item.nlink),
         target,
         // What the inode records is a byte count rather than a block count, and the shared

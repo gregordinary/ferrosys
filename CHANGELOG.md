@@ -283,6 +283,11 @@ These are the changes a caller can see:
 - **`ferrosys extract --no-replay` and `ferrosys inspect --no-replay`** read an ext filesystem
   that way. A manifest of a read without it, held to by a read with it, names the files the
   journal's writes change. Every other family refuses the option.
+- **`ferrosys extract --cat-inode N`, `--stat-inode N` and `--list-inode N`** read an ext, btrfs
+  or APFS inode by its number, whether or not a name leads to it, and list each name that does. A
+  btrfs numbers its inodes in each subvolume apart: `SUBVOLUME:N` names one, and `--stat` and
+  `--list --json` report the `subvolume` beside the `inode`. An entry naming a subvolume the
+  filesystem links elsewhere reports neither, since it has no inode of its own.
 - **`Manifest`, `ManifestDifferences`, `ManifestError` and `MANIFEST_SCHEMA_VERSION`.** A
   manifest records an image and what it was made from, one JSON object a line. It holds every
   entry of a source with its content's SHA-256, the image's length and SHA-256, and lines of the

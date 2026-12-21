@@ -671,11 +671,11 @@ pub enum ExtractMode {
         skip_unsupported: bool,
     },
     /// Write one file's bytes, and nothing else.
-    Cat(Vec<u8>),
-    /// Report everything one path's inode records, extended attributes included.
+    Cat(Asked),
+    /// Report everything one inode records, extended attributes included.
     Stat {
-        /// The path inside the image.
-        path: Vec<u8>,
+        /// Which one, by a path inside the image or by its number.
+        target: Asked,
         /// Report as JSON rather than as text.
         json: bool,
     },
@@ -683,9 +683,49 @@ pub enum ExtractMode {
     List {
         /// How the listing is written.
         form: Listing,
+        /// The one inode whose names are listed, or `None` for every name in the tree.
+        inode: Option<InodeId>,
     },
     /// Record the tree, and the bytes it is read from, in a manifest, or hold the run to one.
     Manifest(ManifestRequest),
+}
+
+/// The one node `--cat` and `--stat`, and `--cat-inode` and `--stat-inode`, are asked for.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Asked {
+    /// What a path inside the image names.
+    Path(Vec<u8>),
+    /// An inode by its number, whatever names reach it and whether or not any does.
+    Inode(InodeId),
+}
+
+impl Asked {
+    /// What a message calls the node: its path, or its number.
+    pub fn label(&self) -> Vec<u8> {
+        match self {
+            Asked::Path(path) => path.clone(),
+            Asked::Inode(inode) => format!("inode {inode}").into_bytes(),
+        }
+    }
+}
+
+/// An inode as the command line numbers it: `N`, or `SUBVOLUME:N` for a btrfs, which numbers
+/// its inodes in each subvolume apart.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct InodeId {
+    /// The subvolume the number is one of, where one is named.
+    pub subvolume: Option<u64>,
+    /// The number, as `--stat` and `--list --json` report it.
+    pub number: u64,
+}
+
+impl std::fmt::Display for InodeId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(subvolume) = self.subvolume {
+            write!(f, "{subvolume}:")?;
+        }
+        write!(f, "{}", self.number)
+    }
 }
 
 /// How `extract --list` writes a listing.
@@ -867,8 +907,8 @@ pub enum UsageError {
     },
     /// `extract` was told to produce nothing, or more than one thing.
     #[error(
-        "extract: give exactly one of --to-tar, --to-dir, --cat, --stat, --list, --manifest, or \
-         --check-manifest"
+        "extract: give exactly one of --to-tar, --to-dir, --cat, --cat-inode, --stat, \
+         --stat-inode, --list, --list-inode, --manifest, or --check-manifest"
     )]
     ExtractMode,
     /// `--skip-privileged` was given to an extract that writes no tree it could apply to.
@@ -880,9 +920,10 @@ pub enum UsageError {
     /// `--json` was given to an extract that produces bytes, which have no JSON form.
     #[error("extract: --json applies to --list and --stat")]
     JsonWithoutReport,
-    /// `--deleted` was given with `--cat` or `--stat`, which name one path.
+    /// `--deleted` was given with an option that names one node, by a path or by its number.
     #[error(
-        "extract: --deleted reads every deleted entry, and no path names one, so it applies to \
+        "extract: --deleted reads every deleted entry, and no path or number names one, so it \
+         applies to \
          --list, --to-tar, --to-dir, --manifest and --check-manifest"
     )]
     DeletedWithPath,
@@ -2393,6 +2434,16 @@ fn identity(args: &mut Args) -> Result<Command, UsageError> {
     }))
 }
 
+/// The one node a pair of options asks for, by path or by number, and a refusal where both do.
+fn one_target(path: Option<Vec<u8>>, inode: Option<InodeId>) -> Result<Option<Asked>, UsageError> {
+    match (path, inode) {
+        (None, None) => Ok(None),
+        (Some(path), None) => Ok(Some(Asked::Path(path))),
+        (None, Some(inode)) => Ok(Some(Asked::Inode(inode))),
+        (Some(_), Some(_)) => Err(UsageError::ExtractMode),
+    }
+}
+
 /// `ferrosys extract [options] IMAGE`.
 fn extract(args: &mut Args) -> Result<Command, UsageError> {
     const CMD: &str = "extract";
@@ -2404,8 +2455,11 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
     let mut skip_privileged = false;
     let mut skip_unsupported = false;
     let mut cat: Option<Vec<u8>> = None;
+    let mut cat_inode: Option<InodeId> = None;
     let mut stat: Option<Vec<u8>> = None;
+    let mut stat_inode: Option<InodeId> = None;
     let mut list = false;
+    let mut list_inode: Option<InodeId> = None;
     let mut json = false;
     let mut bodyfile = false;
     let mut write_manifest: Option<PathBuf> = None;
@@ -2472,6 +2526,15 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
                     "stat" => {
                         let value = args.value(&flag, attached)?;
                         stat = Some(os::bytes(&value).to_vec());
+                    }
+                    "cat-inode" | "stat-inode" | "list-inode" => {
+                        let inode = parse::inode(&args.value(&flag, attached)?)
+                            .map_err(value_err(&flag))?;
+                        match name.as_str() {
+                            "cat-inode" => cat_inode = Some(inode),
+                            "stat-inode" => stat_inode = Some(inode),
+                            _ => list_inode = Some(inode),
+                        }
                     }
                     "max-file-bytes" => {
                         max_file_bytes = Some(
@@ -2564,7 +2627,7 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
         (Some(_), Some(_)) => return Err(UsageError::ExtractMode),
     };
     // A listing is a line per name, a JSON document, or a body file, and one of the three.
-    if bodyfile && !list {
+    if bodyfile && !list && list_inode.is_none() {
         return Err(UsageError::BodyfileWithoutList);
     }
     if bodyfile && json {
@@ -2575,6 +2638,12 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
         (false, true) => Listing::Bodyfile,
         (false, false) => Listing::Text,
     };
+    let cat = one_target(cat, cat_inode)?;
+    let stat = one_target(stat, stat_inode)?;
+    if list && list_inode.is_some() {
+        return Err(UsageError::ExtractMode);
+    }
+    let list = list || list_inode.is_some();
     // Exactly one artifact per run: the standard output carries a tar stream, a file's
     // bytes, one path's metadata, or a listing, or the run writes a manifest or holds the
     // image to one, and the tool is told which.
@@ -2585,9 +2654,12 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
             skip_privileged,
             skip_unsupported,
         },
-        (None, None, Some(path), None, false, None) => ExtractMode::Cat(path),
-        (None, None, None, Some(path), false, None) => ExtractMode::Stat { path, json },
-        (None, None, None, None, true, None) => ExtractMode::List { form },
+        (None, None, Some(target), None, false, None) => ExtractMode::Cat(target),
+        (None, None, None, Some(target), false, None) => ExtractMode::Stat { target, json },
+        (None, None, None, None, true, None) => ExtractMode::List {
+            form,
+            inode: list_inode,
+        },
         (None, None, None, None, false, Some(request)) => ExtractMode::Manifest(request),
         _ => return Err(UsageError::ExtractMode),
     };
@@ -2616,7 +2688,8 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
             ExtractMode::ToTar(_)
                 | ExtractMode::ToDir { .. }
                 | ExtractMode::List {
-                    form: Listing::Json
+                    form: Listing::Json,
+                    ..
                 }
                 | ExtractMode::Manifest(_)
         )
@@ -2655,6 +2728,73 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
 
 #[cfg(test)]
 mod tests {
+    /// A path asked for by `--cat`.
+    fn cat(path: &[u8]) -> ExtractMode {
+        ExtractMode::Cat(Asked::Path(path.to_vec()))
+    }
+
+    #[test]
+    fn a_node_is_named_by_its_path_or_by_its_number() {
+        let mode = |text: &str| match line(text).expect("parses") {
+            Command::Extract(a) => a.mode,
+            other => panic!("expected extract, got {other:?}"),
+        };
+        let plain = InodeId {
+            subvolume: None,
+            number: 12,
+        };
+        let within = InodeId {
+            subvolume: Some(257),
+            number: 12,
+        };
+        assert_eq!(
+            mode("extract image.img --cat-inode 12"),
+            ExtractMode::Cat(Asked::Inode(plain))
+        );
+        assert_eq!(
+            mode("extract image.img --stat-inode 257:12 --json"),
+            ExtractMode::Stat {
+                target: Asked::Inode(within),
+                json: true,
+            }
+        );
+        assert_eq!(
+            mode("extract image.img --list-inode 12 --bodyfile"),
+            ExtractMode::List {
+                form: Listing::Bodyfile,
+                inode: Some(plain),
+            }
+        );
+        // A number written as it is reported, and one mode a run.
+        for bad in [
+            "/12",
+            "-1",
+            "+1",
+            "0x10",
+            "1:2:3",
+            ":5",
+            "5:",
+            "",
+            "99999999999999999999",
+        ] {
+            assert!(
+                matches!(
+                    line(&format!("extract image.img --stat-inode={bad}")),
+                    Err(UsageError::Value { .. })
+                ),
+                "{bad}"
+            );
+        }
+        for bad in [
+            "extract image.img --cat /x --cat-inode 12",
+            "extract image.img --stat /x --stat-inode 12",
+            "extract image.img --list --list-inode 12",
+            "extract image.img --cat-inode 12 --stat-inode 12",
+        ] {
+            assert_eq!(line(bad).unwrap_err(), UsageError::ExtractMode, "{bad}");
+        }
+    }
+
     /// What an extraction assumes where the filesystem records nothing.
     #[test]
     fn the_assume_flags_set_what_a_read_invents() {
@@ -3489,7 +3629,7 @@ mod tests {
         }
         match line("extract --cat /etc/hostname image.img").expect("parses") {
             Command::Extract(a) => {
-                assert_eq!(a.mode, ExtractMode::Cat(b"/etc/hostname".to_vec()));
+                assert_eq!(a.mode, cat("/etc/hostname".as_bytes()));
             }
             other => panic!("expected extract, got {other:?}"),
         }
@@ -3497,7 +3637,8 @@ mod tests {
             Command::Extract(a) => assert_eq!(
                 a.mode,
                 ExtractMode::List {
-                    form: Listing::Json
+                    form: Listing::Json,
+                    inode: None,
                 }
             ),
             other => panic!("expected extract, got {other:?}"),
@@ -3713,7 +3854,7 @@ mod tests {
                 OsString::from("image.img"),
             ];
             match parse(argv, None).expect("parses") {
-                Command::Extract(a) => assert_eq!(a.mode, ExtractMode::Cat(b"/od\xffd".to_vec())),
+                Command::Extract(a) => assert_eq!(a.mode, cat(b"/od\xffd")),
                 other => panic!("expected extract, got {other:?}"),
             }
         }

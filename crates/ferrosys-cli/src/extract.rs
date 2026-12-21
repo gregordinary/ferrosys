@@ -101,7 +101,7 @@ use ferrosys::{
 
 use ferrosys::Acl;
 
-use crate::args::{ExtractArgs, ExtractMode, Listing, ManifestRequest, Stream};
+use crate::args::{Asked, ExtractArgs, ExtractMode, InodeId, Listing, ManifestRequest, Stream};
 use crate::dest::{Destination, Reads, Watched};
 use crate::json::Object;
 use crate::region::Span;
@@ -113,7 +113,8 @@ use crate::{Error, Outcome, emit, render};
 /// being rendered directly: they are the questions a family may have no answer to, and `None`
 /// means the format has no such notion — not that the value is zero.
 pub struct Described {
-    /// Absolute path from the filesystem root, as the walk reached it.
+    /// Absolute path from the filesystem root, as the walk reached it. Empty for an inode
+    /// reached by its number, which says nothing of its names.
     pub path: Vec<u8>,
     /// What is at the path, or `None` where the filesystem names a type this vocabulary has
     /// no word for — which a malformed ext inode read leniently can.
@@ -128,6 +129,8 @@ pub struct Described {
     pub attrs: Attributes,
     /// The family's own number for the node, for a family that numbers them.
     pub number: Option<u64>,
+    /// The subvolume `number` is one of, for a family that numbers its nodes in each apart.
+    pub subvolume: Option<u64>,
     /// How many names reach the node, for a family that counts them.
     pub links: Option<u32>,
     /// A symbolic link's target, for a link.
@@ -502,11 +505,11 @@ fn probe_with<R: FsTree, D: Describe<R>>(
         // is held to anything. A JSON one writes every attribute, its name and its value and
         // what frames the two, under every name of the node that has it, and that is what is
         // held: counted as the listing writes it, and refused where it passes the budget.
-        ExtractMode::List { form } => {
+        ExtractMode::List { form, inode } => {
             let json = *form == Listing::Json;
             let mut written = 0u64;
             let mut fields = String::new();
-            family.each(reader, synthesis, json, &mut |entry| {
+            each_name(family, reader, synthesis, json, *inode, &mut |entry| {
                 if entry.attrs.xattrs.is_empty() {
                     return Ok(());
                 }
@@ -522,23 +525,74 @@ fn probe_with<R: FsTree, D: Describe<R>>(
             })
         }
         // The description itself, which is written only once it is whole.
-        ExtractMode::Stat { path, .. } => family.one(reader, path, synthesis).map(|_| ()),
-        ExtractMode::Cat(path) => file_at(reader, path).map(|_| ()),
+        ExtractMode::Stat { target, .. } => {
+            described_at(family, reader, target, synthesis).map(|_| ())
+        }
+        ExtractMode::Cat(target) => file_at(family, reader, target).map(|_| ()),
     }
 }
 
-/// The regular file `path` names, following a link in its last component as in any other, and
-/// its length, held to the cap on one.
-///
-/// A path naming a link and asked for its contents means the contents of what it names, which
-/// is what every reader of a path does.
-fn file_at<R: FsTree>(reader: &mut R, path: &[u8]) -> Result<(R::Node, u64), Error> {
-    let found = reader.find(path)?;
-    let NodeKind::File { size } = found.kind else {
-        return Err(Error::NotAFile(path.to_vec()));
+/// Everything reported about the one node `target` names.
+fn described_at<R: FsTree, D: Describe<R>>(
+    family: &D,
+    reader: &mut R,
+    target: &Asked,
+    synthesis: &Synthesis,
+) -> Result<Described, Error> {
+    match target {
+        Asked::Path(path) => family.one(reader, path, synthesis),
+        Asked::Inode(inode) => Ok(family.numbered(reader, *inode, "--stat-inode")?.1),
+    }
+}
+
+/// Hand `visit` every name in the tree as [`Describe::each`] does, or each name that leads to
+/// `inode` where one is given, which the filesystem is held to having first.
+fn each_name<R: FsTree, D: Describe<R>>(
+    family: &D,
+    reader: &mut R,
+    synthesis: &Synthesis,
+    xattrs: bool,
+    inode: Option<InodeId>,
+    visit: &mut dyn FnMut(Described) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let Some(inode) = inode else {
+        return family.each(reader, synthesis, xattrs, visit);
     };
-    reader.check_file_size(path, size)?;
-    Ok((found.node, size))
+    let (_, wanted) = family.numbered(reader, inode, "--list-inode")?;
+    family.each(reader, synthesis, xattrs, &mut |entry| {
+        if (entry.number, entry.subvolume) == (wanted.number, wanted.subvolume) {
+            visit(entry)
+        } else {
+            Ok(())
+        }
+    })
+}
+
+/// The regular file `target` names, and its length, held to the cap on one.
+///
+/// A path is followed through a link in its last component as in any other: a path naming a
+/// link and asked for its contents means the contents of what it names, which is what every
+/// reader of a path does.
+fn file_at<R: FsTree, D: Describe<R>>(
+    family: &D,
+    reader: &mut R,
+    target: &Asked,
+) -> Result<(R::Node, u64), Error> {
+    let (node, kind) = match target {
+        Asked::Path(path) => {
+            let found = reader.find(path)?;
+            (found.node, Some(found.kind))
+        }
+        Asked::Inode(inode) => {
+            let (node, described) = family.numbered(reader, *inode, "--cat-inode")?;
+            (node, described.kind)
+        }
+    };
+    let Some(NodeKind::File { size }) = kind else {
+        return Err(Error::NotAFile(target.label()));
+    };
+    reader.check_file_size(&target.label(), size)?;
+    Ok((node, size))
 }
 
 /// Whether `error` is a bound the run was held to: one a read reached, whichever bound it was,
@@ -593,6 +647,23 @@ pub trait Describe<R: FsTree> {
     /// that path.
     fn one(&self, reader: &mut R, path: &[u8], synthesis: &Synthesis) -> Result<Described, Error>;
 
+    /// The node numbered `inode`, and everything reported about it, for `option`, which asked
+    /// for it. A family that numbers no node refuses the option, which is what this does
+    /// unless a family answers.
+    fn numbered(
+        &self,
+        reader: &mut R,
+        inode: InodeId,
+        option: &'static str,
+    ) -> Result<(R::Node, Described), Error> {
+        let _ = inode;
+        Err(Error::NotForFamily {
+            option,
+            family: reader.family().as_str(),
+            reason: "the format numbers no file: a directory entry is the file's whole record",
+        })
+    }
+
     /// Everything reported about every name in the tree, each handed to `visit` as a walk
     /// reaches it.
     ///
@@ -606,6 +677,23 @@ pub trait Describe<R: FsTree> {
         xattrs: bool,
         visit: &mut dyn FnMut(Described) -> Result<(), Error>,
     ) -> Result<(), Error>;
+}
+
+/// The number `inode` gives a family that numbers its inodes once for the whole filesystem, and
+/// a refusal of `option` where it names a subvolume.
+fn in_one_numbering(
+    inode: InodeId,
+    option: &'static str,
+    family: &'static str,
+) -> Result<u64, Error> {
+    if inode.subvolume.is_some() {
+        return Err(Error::NotForFamily {
+            option,
+            family,
+            reason: "SUBVOLUME:N names an inode of a btrfs, and here a number alone names one",
+        });
+    }
+    Ok(inode.number)
 }
 
 /// How much of a stream of file bytes or archive members is gathered before it is
@@ -708,8 +796,8 @@ where
         span,
     } = run;
     match args.mode {
-        ExtractMode::Cat(path) => {
-            let (node, size) = file_at(reader, &path)?;
+        ExtractMode::Cat(target) => {
+            let (node, size) = file_at(&family, reader, &target)?;
             to_stdout(|out| {
                 ferrosys::write_content(reader, &node, size, out)?;
                 Ok(())
@@ -717,12 +805,12 @@ where
             // The one file is all the run hands out, so whatever the reader went on past to
             // reach it, open it, or read it was gone past for this file.
             if !reader.passed_deviations().is_empty() {
-                note_damaged(&path);
+                note_damaged(&target.label());
             }
             Ok(())
         }
-        ExtractMode::Stat { path, json } => {
-            let described = family.one(reader, &path, &args.synthesis)?;
+        ExtractMode::Stat { target, json } => {
+            let described = described_at(&family, reader, &target, &args.synthesis)?;
             let text = if json {
                 let recorded = records_xattrs(reader.family());
                 stat_json(&described, recorded, lenient, reader.passed_deviations())
@@ -731,8 +819,18 @@ where
             };
             emit(text.as_bytes())
         }
-        ExtractMode::List { form } => {
-            to_stdout(|out| list(&family, reader, &args.synthesis, form, lenient, out))
+        ExtractMode::List { form, inode } => {
+            let mut names = 0u64;
+            to_stdout(|out| {
+                names = list(&family, reader, &args.synthesis, form, inode, lenient, out)?;
+                Ok(())
+            })?;
+            if let Some(inode) = inode
+                && names == 0
+            {
+                noteln!("{}: no name leads to inode {inode}", crate::args::TOOL);
+            }
+            Ok(())
         }
         ExtractMode::Manifest(ref request) => {
             record(reader, &args, span, request, recorded.as_deref(), lenient)
@@ -893,15 +991,16 @@ fn to_stdout(write: impl FnOnce(&mut dyn Write) -> Result<(), Error>) -> Result<
 
 /// Write the listing to `out`, each name as the walk reaches it: a line per name for a person,
 /// one JSON document for a machine, written an entry at a time, or a line per name of the body
-/// file a timeline is built from.
+/// file a timeline is built from. Answers how many names it listed.
 fn list<R: FsTree, D: Describe<R>>(
     family: &D,
     reader: &mut R,
     synthesis: &Synthesis,
     form: Listing,
+    inode: Option<InodeId>,
     lenient: bool,
     out: &mut dyn Write,
-) -> Result<(), Error> {
+) -> Result<u64, Error> {
     let written = |e: io::Error| Error::Io {
         what: STANDARD_OUTPUT.to_string(),
         source: e,
@@ -912,7 +1011,9 @@ fn list<R: FsTree, D: Describe<R>>(
         out.write_all(document.head().as_bytes()).map_err(written)?;
     }
     let recorded = records_xattrs(reader.family());
-    family.each(reader, synthesis, json, &mut |e| {
+    let mut names = 0u64;
+    each_name(family, reader, synthesis, json, inode, &mut |e| {
+        names += 1;
         let text = match (&mut document, form) {
             (Some(document), _) => document.element(|j| list_entry(j, &e, recorded)),
             (None, Listing::Bodyfile) => body_line(&e),
@@ -925,7 +1026,7 @@ fn list<R: FsTree, D: Describe<R>>(
         let tail = document.tail(|o| how_read(o, lenient, reader.passed_deviations()));
         out.write_all(tail.as_bytes()).map_err(written)?;
     }
-    Ok(())
+    Ok(names)
 }
 
 /// How the filesystem was read, as each document this command emits states it: whether a
@@ -1071,9 +1172,14 @@ fn to_dir<R: FsTree>(
 fn stat_table(e: &Described) -> String {
     let mut rows = render::Rows::summary();
     let mut line = |k: &str, v: String| rows.row(k, v);
-    line("Path:", render::printable(&e.path));
+    if !e.path.is_empty() {
+        line("Path:", render::printable(&e.path));
+    }
     if let Some(number) = e.number {
         line("Inode:", number.to_string());
+    }
+    if let Some(subvolume) = e.subvolume {
+        line("Subvolume:", subvolume.to_string());
     }
     line("Type:", kind_name(e.kind).to_string());
     // The mode twice over: octal, which is how a mode is written and read, and the symbolic
@@ -1310,9 +1416,14 @@ fn records_xattrs(family: Family) -> bool {
 /// inode numbers and no link counts, and reporting either would be this tool answering a
 /// question the format never asked.
 fn entry_fields(o: &mut Object<'_>, e: &Described) {
-    o.bytes("path", &e.path);
+    if !e.path.is_empty() {
+        o.bytes("path", &e.path);
+    }
     if let Some(number) = e.number {
         o.u64("inode", number);
+    }
+    if let Some(subvolume) = e.subvolume {
+        o.u64("subvolume", subvolume);
     }
     o.str("type", kind_name(e.kind));
     // The permission bits as a number. JSON has no octal literal, so this is decimal — 509
@@ -1472,6 +1583,7 @@ mod tests {
             },
             attrs: Attributes::read(Metadata::new(0o644, Timestamp::from_secs(0)), Vec::new()),
             number: None,
+            subvolume: None,
             links: None,
             target: None,
             blocks: None,

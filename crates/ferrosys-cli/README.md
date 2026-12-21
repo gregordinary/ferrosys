@@ -94,12 +94,13 @@ sets the severity at which the run fails.
 
 ### `extract`
 
-`extract` reads the contents back, in one of six forms:
+`extract` reads the contents back, in one of seven forms:
 
 - A tar archive
 - A directory tree on this machine (`--to-dir`, the inverse of `--from-dir`)
 - One file's bytes
 - One path's full metadata (`--stat`, extended attributes and decoded ACLs included)
+- One inode by its number (`--cat-inode`, `--stat-inode`, `--list-inode`), whether or not a name leads to it
 - A listing, as text, as JSON, or as the body file a timeline is built from (`--bodyfile`)
 - A manifest of what the image holds (`--manifest`), which `--check-manifest` holds a later read to
 

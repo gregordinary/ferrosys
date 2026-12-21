@@ -8932,6 +8932,205 @@ fn a_code_page_is_refused_for_a_family_whose_names_are_text() {
     }
 }
 
+/// The number `extract --stat` reports for `path` in `image`, as the command line takes it.
+fn number_of(image: &str, path: &str) -> String {
+    let stat = String::from_utf8(ok(&["extract", "--stat", path, image])).expect("text");
+    let field = |name: &str| {
+        stat.lines()
+            .find_map(|line| line.strip_prefix(name))
+            .map(|value| value.trim().to_string())
+    };
+    let number = field("Inode:").expect("a number");
+    match field("Subvolume:") {
+        Some(subvolume) => format!("{subvolume}:{number}"),
+        None => number,
+    }
+}
+
+#[test]
+fn an_inode_is_read_by_the_number_its_path_reports() {
+    let dir = scratch();
+    let archive = write_archive(&dir);
+    let archive = archive.to_str().expect("a text path");
+    for (family, options) in every_family() {
+        let image = at(&dir, &format!("{family}.img"));
+        let image = image.to_str().expect("a text path");
+        let numbered = !matches!(family, "fat32" | "exfat");
+        let mut argv = vec!["format", "-t", family];
+        argv.extend(&options);
+        if numbered {
+            argv.extend(["--from-tar", archive]);
+        }
+        argv.push(image);
+        ok(&argv);
+        if !numbered {
+            for option in ["--cat-inode", "--stat-inode", "--list-inode"] {
+                let out = run(&["extract", option, "2", image]);
+                assert_eq!(code(&out), OPERATIONAL, "{family}");
+                let said = String::from_utf8_lossy(&out.stderr);
+                assert!(said.contains(option), "{family}: {said}");
+                assert!(said.contains("numbers no file"), "{family}: {said}");
+            }
+            continue;
+        }
+
+        // The file with two names, by its number: its bytes, its metadata but for a path, and
+        // both names.
+        let file = "/etc/hostname";
+        let number = number_of(image, file);
+        let strict = |option: &str| ok(&["extract", "--strict", option, &number, image]);
+        assert_eq!(
+            strict("--cat-inode"),
+            ok(&["extract", "--cat", file, image]),
+            "{family}"
+        );
+        let by_path = String::from_utf8(ok(&["extract", "--stat", file, image])).expect("text");
+        let by_number = String::from_utf8(strict("--stat-inode")).expect("text");
+        assert_eq!(
+            by_path.split_once('\n').expect("a path line").1,
+            by_number,
+            "{family}"
+        );
+        let listed = String::from_utf8(strict("--list-inode")).expect("text");
+        // In the order the family stores them, which is a hash's on APFS.
+        let mut names: Vec<&str> = listed
+            .lines()
+            .filter_map(|line| line.split_whitespace().last())
+            .collect();
+        names.sort_unstable();
+        assert_eq!(names, [file, "/etc/hostname.link"], "{family}");
+
+        // A number with no inode, and one of another shape than the family's.
+        let out = run(&["extract", "--stat-inode", "4000000000", image]);
+        assert_eq!(code(&out), OPERATIONAL, "{family}");
+        assert!(out.stdout.is_empty(), "{family}");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            said.contains("no such inode in the filesystem: 4000000000"),
+            "{family}: {said}"
+        );
+        if family != "btrfs" {
+            let out = run(&["extract", "--stat-inode", "5:2", image]);
+            assert_eq!(code(&out), OPERATIONAL, "{family}");
+            assert!(String::from_utf8_lossy(&out.stderr).contains("SUBVOLUME:N"));
+        }
+        // A directory has metadata and no bytes.
+        let out = run(&["extract", "--cat-inode", &number_of(image, "/etc"), image]);
+        assert_eq!(code(&out), OPERATIONAL, "{family}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("not a regular file"));
+    }
+}
+
+#[test]
+fn an_inode_number_is_one_of_the_subvolume_named_with_it() {
+    let dir = scratch();
+    let tree = at(&dir, "tree");
+    std::fs::create_dir_all(tree.join("data")).expect("the tree");
+    std::fs::write(tree.join("top"), b"top\n").expect("a file");
+    std::fs::write(tree.join("data/inner"), b"inner\n").expect("a file");
+    let image = at(&dir, "btrfs.img");
+    let image = image.to_str().expect("a text path");
+    ok(&[
+        "format",
+        "-t",
+        "btrfs",
+        "--size",
+        "128M",
+        "--fsid",
+        FSID,
+        "--time",
+        TIME,
+        "--subvol",
+        "5f2ac1de-0000-4000-8000-0000000000a1:/data",
+        "--from-dir",
+        tree.to_str().expect("a text path"),
+        image,
+    ]);
+    // Each subvolume's first file has the same number, and the two are different files.
+    let (top, inner) = (number_of(image, "/top"), number_of(image, "/data/inner"));
+    let bare = |id: &str| id.split_once(':').expect("a subvolume").1.to_string();
+    assert_eq!(bare(&top), bare(&inner));
+    assert_ne!(top, inner);
+    assert_eq!(ok(&["extract", "--cat-inode", &top, image]), b"top\n");
+    assert_eq!(ok(&["extract", "--cat-inode", &inner, image]), b"inner\n");
+    // A number alone is the top-level subvolume's.
+    assert_eq!(
+        ok(&["extract", "--cat-inode", &bare(&inner), image]),
+        b"top\n"
+    );
+    let listed = String::from_utf8(ok(&["extract", "--list-inode", &inner, image])).expect("text");
+    assert_eq!(listed.lines().count(), 1, "{listed}");
+    assert!(listed.trim_end().ends_with(" /data/inner"), "{listed}");
+    let json = ok(&["extract", "--list", "--json", image]);
+    let json = String::from_utf8(json).expect("text");
+    let (subvolume, _) = inner.split_once(':').expect("a subvolume");
+    assert!(
+        json.contains(&format!(r#""subvolume":{subvolume},"#)),
+        "{json}"
+    );
+}
+
+#[test]
+fn an_inode_no_name_leads_to_is_read_by_its_number() {
+    // `debugfs` removes one file's only name and leaves its inode in use, which is what a file
+    // deleted while a process held it open is after a crash.
+    if !available("debugfs") {
+        return;
+    }
+    let dir = scratch();
+    let tree = at(&dir, "tree");
+    std::fs::create_dir(&tree).expect("the tree");
+    std::fs::write(tree.join("gone"), b"still here\n").expect("a file");
+    let image = at(&dir, "fs.img");
+    let path = image.to_str().expect("a text path");
+    let out = run(&[
+        "format",
+        "--size",
+        "16M",
+        "--uuid",
+        UUID,
+        "--hash-seed",
+        UUID,
+        "--time",
+        TIME,
+        "--from-dir",
+        tree.to_str().expect("a text path"),
+        path,
+    ]);
+    assert_eq!(code(&out), OK, "{}", String::from_utf8_lossy(&out.stderr));
+    let number = number_of(path, "/gone");
+    let out = tool("debugfs")
+        .args(["-w", "-R", "unlink /gone"])
+        .arg(&image)
+        .output()
+        .expect("spawn debugfs");
+    assert!(out.status.success(), "debugfs did not run");
+
+    assert_eq!(
+        code(&run(&["extract", "--cat", "/gone", path])),
+        OPERATIONAL
+    );
+    assert_eq!(
+        ok(&["extract", "--cat-inode", &number, path]),
+        b"still here\n"
+    );
+    let out = run(&["extract", "--list-inode", &number, path]);
+    assert_eq!(code(&out), OK);
+    assert!(out.stdout.is_empty());
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        said.contains(&format!("no name leads to inode {number}")),
+        "{said}"
+    );
+    // The document of one is an entry with no path.
+    let json = ok(&["extract", "--stat-inode", &number, "--json", path]);
+    let json = String::from_utf8(json).expect("text");
+    assert!(
+        json.contains(&format!(r#""entry":{{"inode":{number},"type":"file""#)),
+        "{json}"
+    );
+}
+
 #[test]
 fn a_read_without_the_replay_gives_the_blocks_as_the_image_holds_them() {
     // `debugfs` commits a new copy of one file's block to the journal and leaves the block's
@@ -10728,6 +10927,11 @@ fn every_read(family: &str, file: &str, out: &Path) -> Vec<Vec<String>> {
             "ext" => extract(&["--no-replay", "--to-tar", &tar]),
             _ => {}
         }
+        // The root, which every family that numbers its nodes has, and `file` where the
+        // listing would show it. A family that numbers none refuses the option.
+        extract(&["--cat-inode", "2"]);
+        extract(&["--stat-inode", "2", "--json"]);
+        extract(&["--list-inode", "2"]);
     }
     reads
 }

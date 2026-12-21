@@ -73,6 +73,7 @@ fn describe(
         size: size_of(&node),
         attrs,
         number: None,
+        subvolume: None,
         links: None,
         target: None,
         blocks: None,

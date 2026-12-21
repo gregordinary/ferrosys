@@ -527,6 +527,7 @@ where
                 size,
                 attrs,
                 number: None,
+                subvolume: None,
                 links: None,
                 target: None,
                 blocks: None,

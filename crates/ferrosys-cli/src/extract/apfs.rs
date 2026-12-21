@@ -7,10 +7,11 @@
 
 use std::fs::File;
 
-use ferrosys::apfs::{Node, Reader};
+use ferrosys::apfs::{Node, ReadError, Reader};
 use ferrosys::{Attributes, FsTree, NodeKind, Synthesis};
 
-use crate::extract::{Describe, Described};
+use crate::args::InodeId;
+use crate::extract::{Describe, Described, in_one_numbering};
 use crate::{Error, from_apfs_read};
 
 /// The APFS family, as the extraction's per-family questions reach it.
@@ -28,6 +29,22 @@ impl Describe<Reader<File>> for Family {
         let node = reader.lookup_no_follow(path).map_err(from_apfs_read)?;
         let kind = reader.kind(&node).map_err(from_apfs_read)?;
         describe(reader, path.to_vec(), node, kind, true)
+    }
+
+    fn numbered(
+        &self,
+        reader: &mut Reader<File>,
+        inode: InodeId,
+        option: &'static str,
+    ) -> Result<(Node, Described), Error> {
+        let number = in_one_numbering(inode, option, "apfs")?;
+        let node = reader.inode(number).map_err(|e| match e {
+            ReadError::MissingInode { .. } => Error::NoSuchInode(inode),
+            other => from_apfs_read(other),
+        })?;
+        let kind = reader.kind(&node).map_err(from_apfs_read)?;
+        let described = describe(reader, Vec::new(), node.clone(), kind, true)?;
+        Ok((node, described))
     }
 
     fn each(
@@ -85,6 +102,7 @@ fn describe(
         size,
         attrs: Attributes::read(node.metadata(), attributes),
         number: Some(node.inode),
+        subvolume: None,
         links,
         target,
         blocks: None,
