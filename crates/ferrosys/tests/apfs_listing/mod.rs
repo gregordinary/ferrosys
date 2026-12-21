@@ -327,9 +327,7 @@ pub fn text(value: &Value) -> &str {
         .unwrap_or_else(|| panic!("expected a string, got {value}"))
 }
 
-pub fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
+pub use crate::util::hex;
 
 pub fn unhex(value: &Value) -> Vec<u8> {
     let s = text(value);

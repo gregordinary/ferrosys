@@ -353,18 +353,19 @@ jobs:
             *) echo "::error::parted pin mismatch"; exit 1 ;;
           esac
 
-      # APFS's oracle is macOS, which runs on none of these runners, so its gate reads a
-      # corpus instead: the containers macOS made and its listings of them, one release
-      # asset the script pins by sha256. Cached like the oracle builds, and fetched again
-      # only when the pin moves; the test step asserts it rather than skipping without it.
-      - name: Cache the APFS corpus
+      # APFS's oracle is macOS, and so is the Apple partition map's, which runs on none of
+      # these runners, so their gates read a corpus instead: the containers and partitioned
+      # disks macOS made and its readings of them, one release asset the script pins by
+      # sha256. Cached like the oracle builds, and fetched again only when the pin moves; the
+      # test step asserts it rather than skipping without it.
+      - name: Cache the macOS corpus
         uses: actions/cache@v5
         with:
-          path: ~/.cache/ferrosys/apfs-corpus
-          key: apfs-corpus-${{ hashFiles('ci/fetch-apfs-corpus.sh') }}
+          path: ~/.cache/ferrosys/macos-corpus
+          key: macos-corpus-${{ hashFiles('ci/fetch-macos-corpus.sh') }}
 
-      - name: Fetch the APFS corpus and assert its hash
-        run: bash ci/fetch-apfs-corpus.sh
+      - name: Fetch the macOS corpus and assert its hash
+        run: bash ci/fetch-macos-corpus.sh
 
       # `--all-features` builds the `tar` archive source and the `dir` directory source,
       # so their PAX/xattr/ACL surface is tested, linted, and doc-checked rather than
@@ -386,8 +387,9 @@ jobs:
         run: ci/test-floor.sh workspace cargo test --workspace --all-features --profile ci --no-fail-fast
         env:
           FERROSYS_REQUIRE_HOST_TOOLS: "1"
-          # The APFS corpus read back and written again, record for record: minutes in a
-          # debug build, so it runs here, optimized, and in none of the library runs below.
+          # The corpus's APFS containers read back and written again, record for record:
+          # minutes in a debug build, so it runs here, optimized, and in none of the library
+          # runs below.
           FERROSYS_APFS_CORPUS_DIFFERENTIAL: "1"
           # The LZVN, LZFSE and LZBITMAP decoders held to the pinned references, here for the
           # same reason.

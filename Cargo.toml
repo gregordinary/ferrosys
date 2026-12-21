@@ -90,10 +90,10 @@ proptest = "1.12.0"
 # decoder it also ships is never called, because a decoder checked against itself checks
 # nothing. A development dependency, never shipped.
 lzokay = { version = "2.0.1", default-features = false, features = ["compress", "std"] }
-# SHA-256, for the APFS corpus gate: macOS's listing of a volume records a digest of every
-# file and attribute, and the corpus index one of every image. default-features off, which
-# leaves the hash and drops the object identifiers and the allocator helpers. A development
-# dependency, never shipped.
+# SHA-256, for the gates that read the macOS corpus: macOS's listing of a volume records a
+# digest of every file and attribute, and the corpus index one of every image.
+# default-features off, which leaves the hash and drops the object identifiers and the
+# allocator helpers. A development dependency, never shipped.
 sha2 = { version = "0.11.1", default-features = false }
 # The version is required alongside the path so `cargo publish` accepts the
 # dependency: a published crate cannot carry a path-only dependency. At `0.x` the

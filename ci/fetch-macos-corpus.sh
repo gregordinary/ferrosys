@@ -1,32 +1,35 @@
 #!/usr/bin/env bash
-# Fetch the APFS corpus the APFS foreign-image gate reads.
+# Fetch the macOS corpus the APFS foreign-image gate and the Apple-made partition map gate
+# read.
 #
-# APFS's oracle is macOS, so the gate's ground truth is what macOS made and what macOS
-# reported about it, from GitHub's hosted macOS runners on macOS 14, 15, 26 and 27, by two
-# probes of the public apfs-probes repository: ten containers per release from the `corpus`
-# probe, each beside macOS's own listing of every volume in it, live and at each snapshot; and
-# one image per stage of the eight scenes the `clonerefs` probe takes clones and their sources
-# through, each beside what macOS read back of every file in it. A runner's macOS moves
-# under its label and Apple's tools make different bytes from the same tree on every run, so
-# the images themselves are the oracle: one release asset, pinned here by its sha256, fetched
-# once and unpacked into a cache like the oracle tool tarballs.
+# Their oracle is macOS, so their ground truth is what macOS made and what macOS reported
+# about it, from GitHub's hosted macOS runners, by three probes of the public apfs-probes
+# repository. On macOS 14, 15, 26 and 27: ten containers per release from the `corpus` probe,
+# each beside macOS's own listing of every volume in it, live and at each snapshot; and one
+# image per stage of the eight scenes the `clonerefs` probe takes clones and their sources
+# through, each beside what macOS read back of every file in it. On macOS 15, 26 and 27: the
+# disks the `partitions` probe has Apple's tools partition, each beside the kernel's reading of
+# its map at four device block sizes and MediaKit's. A runner's macOS moves under its label and
+# Apple's tools make different bytes from the same request on every run, so the images
+# themselves are the oracle: one release asset, pinned here by its sha256, fetched once and
+# unpacked into a cache like the oracle tool tarballs.
 #
 # The asset holds macOS's output and macOS's listings, and nothing this crate wrote.
 #
-# Usage: fetch-apfs-corpus.sh [--from FILE] [PREFIX]
-#   PREFIX defaults to $FERROSYS_APFS_CORPUS, else ~/.cache/ferrosys/apfs-corpus/<ver>.
+# Usage: fetch-macos-corpus.sh [--from FILE] [PREFIX]
+#   PREFIX defaults to $FERROSYS_MACOS_CORPUS, else ~/.cache/ferrosys/macos-corpus/<ver>.
 #   --from FILE unpacks a copy of the asset already on this machine, held to the same sha256.
-# On success the corpus is in PREFIX, one directory per macOS release.
+# On success the corpus is in PREFIX, one directory per probe and macOS release.
 set -euo pipefail
 
-VERSION="2"
-ASSET_SHA256="e079d784f21b3432b700c4e25928b31da8c651eec8f566350284a005984aa4f7"
-URL="https://github.com/gregordinary/apfs-probes/releases/download/corpus-${VERSION}/apfs-corpus-${VERSION}.tar.xz"
+VERSION="3"
+ASSET_SHA256="3df5fbf930f795cf2afd9c4c36a56962e9dfec0045abe8d3495bf78ccf656f68"
+URL="https://github.com/gregordinary/apfs-probes/releases/download/corpus-${VERSION}/macos-corpus-${VERSION}.tar.xz"
 
 # The query flags resolve the cache directory and the three values that *are* the pin, then
 # exit. The gate asks for the directory this way rather than restating the version: a second
 # copy of it is a second pin, and two pins drift.
-default_prefix() { echo "${FERROSYS_APFS_CORPUS:-$HOME/.cache/ferrosys/apfs-corpus/$VERSION}"; }
+default_prefix() { echo "${FERROSYS_MACOS_CORPUS:-$HOME/.cache/ferrosys/macos-corpus/$VERSION}"; }
 case "${1:-}" in
     --print-prefix)  default_prefix; exit 0 ;;
     --print-version) echo "$VERSION"; exit 0 ;;
@@ -56,12 +59,12 @@ fi
 # of another release leaves a marker that does not match.
 MARKER="$PREFIX/.complete"
 if [ -f "$MARKER" ] && [ "$(cat "$MARKER")" = "$ASSET_SHA256" ]; then
-    echo "APFS corpus $VERSION already present at $PREFIX"
+    echo "macOS corpus $VERSION already present at $PREFIX"
     exit 0
 fi
 # What is replaced is only ever a corpus: an empty directory, or one an earlier unpack marked.
 if [ -e "$PREFIX" ] && [ ! -f "$MARKER" ] && [ -n "$(ls -A "$PREFIX" 2>/dev/null)" ]; then
-    echo "$PREFIX holds something other than an APFS corpus; not replacing it" >&2
+    echo "$PREFIX holds something other than a macOS corpus; not replacing it" >&2
     exit 1
 fi
 
@@ -69,10 +72,10 @@ work="$(mktemp -d "$parent/.fetch.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 
 if [ -n "$from" ]; then
-    echo "Unpacking APFS corpus $VERSION from $from"
+    echo "Unpacking macOS corpus $VERSION from $from"
     cp "$from" "$work/asset.tar.xz"
 else
-    echo "Fetching APFS corpus $VERSION"
+    echo "Fetching macOS corpus $VERSION"
     curl -fsSL -o "$work/asset.tar.xz" "$URL"
 fi
 echo "$ASSET_SHA256  $work/asset.tar.xz" | sha256sum -c -
@@ -87,4 +90,4 @@ if [ -e "$PREFIX" ]; then
     mv "$PREFIX" "$work/previous"
 fi
 mv "$work/corpus" "$PREFIX"
-echo "APFS corpus $VERSION at $PREFIX"
+echo "macOS corpus $VERSION at $PREFIX"

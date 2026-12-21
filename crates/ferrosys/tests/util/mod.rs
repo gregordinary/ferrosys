@@ -17,9 +17,10 @@
 //! to an exact version — an upstream that changed its mind between releases would otherwise
 //! turn a distribution upgrade into a phantom regression here.
 //!
-//! APFS's oracle is macOS, which none of these runs, so its gate reads a corpus instead: the
-//! containers macOS made and its listings of them, one hashed release that
-//! `ci/fetch-apfs-corpus.sh` fetches and [`apfs_corpus`] finds.
+//! APFS's oracle is macOS, and so is the Apple partition map's, which none of these runs, so
+//! their gates read a corpus instead: the containers and partitioned disks macOS made and its
+//! readings of them, one hashed release that `ci/fetch-macos-corpus.sh` fetches and
+//! [`macos_corpus`] finds.
 //!
 //! `ferrosys-cli/tests/cli.rs` carries its own aligned versions of these helpers,
 //! because a crate's packaged tests cannot include a file from a sibling crate's
@@ -36,8 +37,12 @@
 // would otherwise fail the dead-code lint in that target alone.
 #![allow(dead_code)]
 
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
+
+use sha2::{Digest, Sha256};
 
 /// An image from the sparse form a committed fixture is stored in: a 16-byte magic, the
 /// image's length and its block size, then each block holding a non-zero byte as its index
@@ -435,26 +440,26 @@ fn check_version(name: &str, suite: Suite, banner: &str) {
     );
 }
 
-/// The APFS corpus `ci/fetch-apfs-corpus.sh` unpacks, or `None`, with a loud banner, where it
+/// The macOS corpus `ci/fetch-macos-corpus.sh` unpacks, or `None`, with a loud banner, where it
 /// is absent and absence is allowed.
 ///
 /// The script is asked where the corpus is and which release it pins, so the pin is written
 /// once. A cache unpacked from another release is not this corpus, and reads as absent. Under
 /// `FERROSYS_REQUIRE_HOST_TOOLS` an absent corpus fails the run, as a missing tool does: a gate
 /// that read nothing verified nothing.
-pub fn apfs_corpus() -> Option<PathBuf> {
-    if !in_repository("the script that fetches the APFS corpus") {
+pub fn macos_corpus() -> Option<PathBuf> {
+    if !in_repository("the script that fetches the macOS corpus") {
         return None;
     }
     let ask = |flag: &str| {
         let out = Command::new("bash")
-            .arg(ci_dir().join("fetch-apfs-corpus.sh"))
+            .arg(ci_dir().join("fetch-macos-corpus.sh"))
             .arg(flag)
             .output()
-            .expect("run ci/fetch-apfs-corpus.sh");
+            .expect("run ci/fetch-macos-corpus.sh");
         assert!(
             out.status.success(),
-            "ci/fetch-apfs-corpus.sh {flag} failed"
+            "ci/fetch-macos-corpus.sh {flag} failed"
         );
         String::from_utf8(out.stdout)
             .expect("the script answers in text")
@@ -469,16 +474,113 @@ pub fn apfs_corpus() -> Option<PathBuf> {
     }
     assert!(
         std::env::var_os("FERROSYS_REQUIRE_HOST_TOOLS").is_none(),
-        "the APFS gate requires its corpus at {}, which ci/fetch-apfs-corpus.sh unpacks",
+        "a gate that reads the macOS corpus requires it at {}, which ci/fetch-macos-corpus.sh \
+         unpacks",
         dir.display()
     );
     eprintln!(
-        "\n!!! SKIPPING the APFS corpus gate: no corpus at {} — run \
-         ci/fetch-apfs-corpus.sh — correctness was NOT verified against macOS !!!\n",
+        "\n!!! SKIPPING a gate that reads the macOS corpus: no corpus at {} — run \
+         ci/fetch-macos-corpus.sh — correctness was NOT verified against macOS !!!\n",
         dir.display()
     );
-    not_run("the APFS corpus is not in the cache");
+    not_run("the macOS corpus is not in the cache");
     None
+}
+
+/// An image as a block dump of the macOS corpus holds it: the runs of nonzero blocks at their
+/// addresses, and zeros everywhere else, served as a seekable source.
+#[derive(Clone)]
+pub struct Dump {
+    /// The image's size in bytes.
+    pub size: u64,
+    /// The first byte of each run and the run's bytes, in address order.
+    runs: Arc<Vec<(u64, Vec<u8>)>>,
+    pos: u64,
+}
+
+impl Dump {
+    /// Parse a dump as the corpus stores it, and the digest its index records for it: SHA-256
+    /// over each run's header and blocks, the terminating header excluded.
+    ///
+    /// The layout is an 8-byte magic, the image size as a little-endian `u64` and the block
+    /// size as a `u32`, then runs of a first block (`u64`) and a block count (`u32`) followed by
+    /// that many blocks, ended by a run whose count is zero.
+    pub fn parse(bytes: &[u8]) -> (Self, String) {
+        let u64_at = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().expect("8"));
+        let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4"));
+        assert_eq!(&bytes[..8], b"BLKDUMP1", "a block dump");
+        let size = u64_at(8);
+        let block = u64::from(u32_at(16));
+        let mut at = 20;
+        let mut runs = Vec::new();
+        let mut digest = Sha256::new();
+        loop {
+            let first = u64_at(at);
+            let count = u64::from(u32_at(at + 8));
+            if count == 0 {
+                break;
+            }
+            digest.update(&bytes[at..at + 12]);
+            at += 12;
+            let len = usize::try_from(count * block).expect("a run fits in memory");
+            digest.update(&bytes[at..at + len]);
+            runs.push((first * block, bytes[at..at + len].to_vec()));
+            at += len;
+        }
+        let dump = Self {
+            size,
+            runs: Arc::new(runs),
+            pos: 0,
+        };
+        (dump, hex(&digest.finalize()))
+    }
+}
+
+impl Read for Dump {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.pos >= self.size || buf.is_empty() {
+            return Ok(0);
+        }
+        let left = usize::try_from(self.size - self.pos).unwrap_or(usize::MAX);
+        let want = buf.len().min(left);
+        // The last run starting at or before the position: it holds the position, or a hole
+        // runs from its end to the next run's start.
+        let next = self.runs.partition_point(|(start, _)| *start <= self.pos);
+        let held = next.checked_sub(1).map(|i| &self.runs[i]);
+        let n = match held {
+            Some((start, data)) if self.pos < start + data.len() as u64 => {
+                let from = usize::try_from(self.pos - start).expect("inside a run");
+                let n = want.min(data.len() - from);
+                buf[..n].copy_from_slice(&data[from..from + n]);
+                n
+            }
+            _ => {
+                let end = self.runs.get(next).map_or(self.size, |(start, _)| *start);
+                let n = want.min(usize::try_from(end - self.pos).unwrap_or(usize::MAX));
+                buf[..n].fill(0);
+                n
+            }
+        };
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for Dump {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        let pos = match to {
+            SeekFrom::Start(n) => Some(n),
+            SeekFrom::End(d) => self.size.checked_add_signed(d),
+            SeekFrom::Current(d) => self.pos.checked_add_signed(d),
+        };
+        self.pos = pos.ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        Ok(self.pos)
+    }
+}
+
+/// Bytes as lower-case hex, two digits each, as the corpus records a digest.
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Run `e2fsck -fn`: the ground truth that a filesystem is healthy, so that anything

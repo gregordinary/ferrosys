@@ -4197,7 +4197,7 @@ mod tests {
         Corpus(CorpusVolume),
     }
 
-    /// A volume of the corpus [`apfs_corpus`] finds: the release's directory without its
+    /// A volume of the corpus [`macos_corpus`] finds: the release's directory without its
     /// `corpus-`, the container's row, the volume's name, and the SHA-256 of the row's block
     /// dump, which the volume is read from only where it matches.
     #[derive(Clone, PartialEq, Eq, Debug)]
@@ -4988,15 +4988,15 @@ mod tests {
             .collect()
     }
 
-    /// The APFS corpus `ci/fetch-apfs-corpus.sh` unpacks, where the script finds it whole: a
+    /// The macOS corpus `ci/fetch-macos-corpus.sh` unpacks, where the script finds it whole: a
     /// cache unpacked from another release is not this corpus, and reads as absent. An absent
     /// corpus is said so loudly, and under `FERROSYS_REQUIRE_HOST_TOOLS` it fails the run.
-    pub(super) fn apfs_corpus() -> Option<std::path::PathBuf> {
+    pub(super) fn macos_corpus() -> Option<std::path::PathBuf> {
         let script =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ci/fetch-apfs-corpus.sh");
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ci/fetch-macos-corpus.sh");
         if !crate::not_run::in_repository() {
             eprintln!(
-                "\n!!! SKIPPING what reads the APFS corpus: this is the published package !!!\n"
+                "\n!!! SKIPPING what reads the macOS corpus: this is the published package !!!\n"
             );
             return None;
         }
@@ -5011,7 +5011,7 @@ mod tests {
         };
         let (dir, pin) = ask("--print-prefix")
             .zip(ask("--print-sha256"))
-            .expect("ci/fetch-apfs-corpus.sh answers");
+            .expect("ci/fetch-macos-corpus.sh answers");
         let dir = std::path::PathBuf::from(dir);
         let marker = std::fs::read_to_string(dir.join(".complete")).unwrap_or_default();
         if marker.trim() == pin {
@@ -5019,11 +5019,11 @@ mod tests {
         }
         assert!(
             std::env::var_os("FERROSYS_REQUIRE_HOST_TOOLS").is_none(),
-            "the APFS corpus is required at {}, which ci/fetch-apfs-corpus.sh unpacks",
+            "the macOS corpus is required at {}, which ci/fetch-macos-corpus.sh unpacks",
             dir.display()
         );
         eprintln!(
-            "\n!!! SKIPPING what reads the APFS corpus: none at {} — run ci/fetch-apfs-corpus.sh !!!\n",
+            "\n!!! SKIPPING what reads the macOS corpus: none at {} — run ci/fetch-macos-corpus.sh !!!\n",
             dir.display()
         );
         None
@@ -5047,7 +5047,7 @@ mod tests {
             eprintln!(
                 "\n!!! SKIPPING the images a corpus volume fills: this build lacks a decoder !!!\n"
             );
-        } else if apfs_corpus().is_some() {
+        } else if macos_corpus().is_some() {
             return sent;
         }
         sent.into_iter()
@@ -6789,7 +6789,7 @@ mod populated {
 /// macOS made, read back as a source and taken through the steps a root image is made with.
 ///
 /// What is sent holds only what the corpus probe wrote and what those steps make. The container
-/// is found only through the corpus `ci/fetch-apfs-corpus.sh` pins, and read only where its dump
+/// is found only through the corpus `ci/fetch-macos-corpus.sh` pins, and read only where its dump
 /// has the digest the row names. What macOS wrote on its own is removed: the search index's
 /// directory, the event log's, and the attribute it sets on the root. Every regular file left is
 /// one the probe's record of what it wrote names, with the content that record gives, and every
@@ -6801,7 +6801,7 @@ mod from_corpus {
 
     use sha2::{Digest, Sha256};
 
-    use super::tests::{CorpusVolume, Held, apfs_corpus, read_dump, to_hex};
+    use super::tests::{CorpusVolume, Held, macos_corpus, read_dump, to_hex};
     use super::*;
     use crate::apfs::{OpenOptions, Reader, VolumeSelector};
     use crate::source::{EntryKind, FileContent, LayeredSource};
@@ -6879,7 +6879,7 @@ mod from_corpus {
     /// replaced by one held plain, and a directory by a file; three directories at the root
     /// hidden; and a generated tree added beneath a directory of its own.
     fn build(volume: &CorpusVolume) -> Built {
-        let corpus = apfs_corpus().expect("the corpus ci/fetch-apfs-corpus.sh unpacks");
+        let corpus = macos_corpus().expect("the corpus ci/fetch-macos-corpus.sh unpacks");
         let what = format!("{}/{}/{}", volume.release, volume.row, volume.volume);
         let dir = corpus.join(format!("corpus-{}", volume.release));
         let index = json(&dir.join("corpus.json"));
@@ -7251,7 +7251,7 @@ mod differential {
         feature = "lzbitmap"
     ))]
     mod corpus {
-        use super::super::tests::apfs_corpus;
+        use super::super::tests::macos_corpus;
         use super::*;
         use crate::apfs::ondisk::{
             DataStream, ExtendedField, FileExtent, SiblingLink, XattrValue, extended_field_blob,
@@ -8045,14 +8045,14 @@ mod differential {
         ///
         /// Run where `FERROSYS_APFS_CORPUS_DIFFERENTIAL` is set, which the optimized workspace run of
         /// CI and of `ci/preflight.sh` sets: a debug build takes minutes over it. Where it is set,
-        /// the corpus `ci/fetch-apfs-corpus.sh` unpacks must be present.
+        /// the corpus `ci/fetch-macos-corpus.sh` unpacks must be present.
         #[test]
         fn every_corpus_volume_is_written_again_record_for_record() {
             if std::env::var_os("FERROSYS_APFS_CORPUS_DIFFERENTIAL").is_none() {
                 crate::not_run::not_asked("FERROSYS_APFS_CORPUS_DIFFERENTIAL is not set");
                 return;
             }
-            let corpus = apfs_corpus().expect("the corpus ci/fetch-apfs-corpus.sh unpacks");
+            let corpus = macos_corpus().expect("the corpus ci/fetch-macos-corpus.sh unpacks");
             let views = views(&corpus);
             let next = std::sync::atomic::AtomicUsize::new(0);
             let results = std::sync::Mutex::new(Vec::new());

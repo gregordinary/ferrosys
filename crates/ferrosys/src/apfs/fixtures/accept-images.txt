@@ -15,7 +15,7 @@
 # directories, files, symbolic links, hard links, device nodes, pipes, sockets, attributes either
 # side of 3,800 bytes, resource forks, names past ASCII, owners and times before 1970;
 # flat:N, N files of one byte each at the root, /f00000 onwards; or
-# corpus:RELEASE:ROW:VOLUME:SHA256, a volume of the APFS corpus ci/fetch-apfs-corpus.sh pins,
+# corpus:RELEASE:ROW:VOLUME:SHA256, a volume of the macOS corpus ci/fetch-macos-corpus.sh pins,
 # read back and changed as below. The rows named tree- hold a tree each: every block size but
 # 8 KiB, a tree of three levels of small files, files past a mebibyte, objects far in, a
 # populated volume beside two empty ones, and the shape of a root a RAM disk holds, one

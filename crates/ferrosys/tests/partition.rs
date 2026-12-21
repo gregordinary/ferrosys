@@ -14,6 +14,10 @@
 //!   found in a filesystem: every image committed beside the crate and every bare filesystem the
 //!   pinned formatters write locates as none.
 //!
+//! A fourth gate reads tables neither tool wrote: the disks macOS's own `hdiutil` and `diskutil`
+//! partitioned, from the macOS corpus. Each is held to the macOS kernel's reading of it, the
+//! media it made of every partition, at each of the four logical blocks a device can have.
+//!
 //! The fuzz target's seeds are rows of the first two gates, and each committed seed is held to
 //! the bytes the pinned tool writes for its row.
 //!
@@ -28,7 +32,9 @@ use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
-use ferrosys::partition::{self, AnomalyKind, DiskId, Entry, LocateError, Role, Scheme, Table};
+use ferrosys::partition::{
+    self, AnomalyKind, DiskId, Entry, LocateError, LogicalBlock, Role, Scheme, Table,
+};
 use ferrosys::{DetectError, DetectOptions, Severity};
 use serde_json::Value;
 
@@ -1956,4 +1962,271 @@ fn every_committed_partition_seed_is_the_disk_its_row_writes() {
         committed.remove(&file);
     }
     assert!(committed.is_empty(), "seeds no row writes: {committed:?}");
+}
+
+// The disks macOS's own tools partitioned.
+
+/// The `partitions` probe's directory for each macOS release the corpus holds it from, and the
+/// release.
+const MACOS_RELEASES: [(&str, &str); 3] = [
+    ("partitions-macos-15", "15."),
+    ("partitions-macos-26", "26."),
+    ("partitions-xcode-27", "27."),
+];
+
+/// The rows of each release: forty, of which the probe keeps every one but `mbr-fat32`, whose
+/// partition opens with a FAT boot sector, code it does not publish.
+const MACOS_ROWS: usize = 40;
+
+/// The name MediaKit gives the kernel's media for each MBR type the probe's rows hold
+/// (observed).
+const MEDIAKIT_MBR_TYPES: [(u8, &str); 2] = [(0x0B, "DOS_FAT_32"), (0xAF, "Apple_HFS")];
+
+/// `row`'s value at `key`, which the probe always records.
+fn field<'a>(row: &'a Value, key: &str) -> &'a Value {
+    row.get(key).unwrap_or_else(|| panic!("no {key} in {row}"))
+}
+
+/// A partition the macOS kernel makes a device of: every one but an APM's free entries and an
+/// MBR's extended record (observed: macOS makes no device of either, and numbers the rest as
+/// the table does).
+fn a_device(p: &partition::Partition) -> bool {
+    match &p.entry {
+        Entry::Apm { type_name, .. } => !type_name.eq_ignore_ascii_case(b"Apple_Free"),
+        Entry::Mbr { role, .. } => *role != Role::Extended,
+        _ => true,
+    }
+}
+
+/// Hold `located` to the macOS kernel's `reading` of the same disk: one partition for each
+/// device, at its offset and length, with its type, its name or the one macOS gives a nameless
+/// partition, and a GPT entry's unique GUID and attributes.
+fn hold_macos(label: &str, located: Result<Table, LocateError>, reading: &Value) {
+    let devices = field(reading, "partitions")
+        .as_array()
+        .expect("the devices");
+    // A disk with no map is content of no kind: an empty word (observed).
+    let scheme = reading["disk"]["Content"]
+        .as_str()
+        .filter(|word| !word.is_empty());
+    let table = match (located, scheme) {
+        (Err(LocateError::NoTable), None) => {
+            assert!(devices.is_empty(), "{label}: devices without a scheme");
+            return;
+        }
+        (Ok(table), Some(scheme)) => {
+            let want = match scheme {
+                "GUID_partition_scheme" => Scheme::Gpt,
+                "FDisk_partition_scheme" => Scheme::Mbr,
+                "Apple_partition_scheme" => Scheme::Apm,
+                other => panic!("{label}: macOS read a {other}"),
+            };
+            assert_eq!(table.scheme, want, "{label}");
+            table
+        }
+        (located, scheme) => panic!("{label}: located {located:?}, and macOS read {scheme:?}"),
+    };
+    assert!(table.anomalies.is_empty(), "{label}: {:?}", table.anomalies);
+    let listed: Vec<&partition::Partition> =
+        table.partitions.iter().filter(|p| a_device(p)).collect();
+    let regions: Vec<(u64, u64, u64)> = listed
+        .iter()
+        .map(|p| (u64::from(p.number), p.offset, p.len))
+        .collect();
+    let read: Vec<(u64, u64, u64)> = devices
+        .iter()
+        .map(|d| {
+            let n = |key: &str| field(d, key).as_u64().expect("a number");
+            (n("Partition ID"), n("Base"), n("Size"))
+        })
+        .collect();
+    assert_eq!(regions, read, "{label}: number, offset and length");
+    for (p, device) in listed.iter().zip(devices) {
+        let at = format!("{label}: partition {}", p.number);
+        let content = field(device, "Content").as_str().expect("a type");
+        let named = field(device, "IORegistryEntryName")
+            .as_str()
+            .expect("a name");
+        let (kind, name) = match &p.entry {
+            Entry::Gpt {
+                type_guid,
+                unique_guid,
+                attributes,
+                name,
+                ..
+            } => {
+                assert_eq!(
+                    unique_guid.to_string(),
+                    field(device, "UUID").as_str().expect("a GUID"),
+                    "{at}"
+                );
+                if let Some(held) = device.get("GPT Attributes") {
+                    assert_eq!(Some(*attributes), held.as_u64(), "{at}");
+                }
+                (type_guid.to_string(), String::from_utf16_lossy(name))
+            }
+            Entry::Apm {
+                type_name, name, ..
+            } => (
+                String::from_utf8_lossy(type_name).into_owned(),
+                String::from_utf8_lossy(name).into_owned(),
+            ),
+            Entry::Mbr { system_id, .. } => {
+                let (_, word) = MEDIAKIT_MBR_TYPES
+                    .iter()
+                    .find(|(id, _)| id == system_id)
+                    .unwrap_or_else(|| panic!("{at}: type {system_id:#04x} has no name here"));
+                ((*word).to_string(), String::new())
+            }
+            other => panic!("{at}: {other:?}"),
+        };
+        assert_eq!(kind, content, "{at}: type");
+        let name = if name.is_empty() {
+            format!("Untitled {}", p.number)
+        } else {
+            name
+        };
+        assert_eq!(name, named, "{at}: name");
+    }
+}
+
+#[test]
+fn every_disk_macos_partitioned_locates_as_its_kernel_reads_it() {
+    let Some(corpus) = util::macos_corpus() else {
+        return;
+    };
+    let mut held = 0;
+    for (release, version) in MACOS_RELEASES {
+        let dir = corpus.join(release);
+        let sw_vers = std::fs::read_to_string(dir.join("log/sw_vers.out")).expect("sw_vers");
+        let product = sw_vers
+            .lines()
+            .find_map(|line| line.strip_prefix("ProductVersion:"))
+            .expect("the run names its macOS")
+            .trim()
+            .to_string();
+        assert!(product.starts_with(version), "{release} is macOS {product}");
+        let index: Value =
+            serde_json::from_slice(&std::fs::read(dir.join("partitions.json")).expect("the index"))
+                .expect("JSON");
+        let rows = field(&index, "rows").as_array().expect("the rows");
+        assert_eq!(rows.len(), MACOS_ROWS, "{release}");
+        for row in rows {
+            let name = field(row, "name").as_str().expect("a name");
+            let label = format!("macOS {product} {name}");
+            let Some(dump) = row["dump"].as_str() else {
+                assert_eq!(name, "mbr-fat32", "{label}: the one row not kept");
+                assert_eq!(row["check"]["keep"], false, "{label}");
+                continue;
+            };
+            let bytes = std::fs::read(dir.join(dump)).expect("the dump");
+            let (disk, digest) = util::Dump::parse(&bytes);
+            let info: Value = serde_json::from_slice(
+                &std::fs::read(dir.join(format!("{dump}.json"))).expect("the dump's record"),
+            )
+            .expect("JSON");
+            assert_eq!(
+                Some(digest.as_str()),
+                info["content_sha256"].as_str(),
+                "{label}"
+            );
+            let made = field(row, "block").as_u64().expect("a block");
+            let made = LogicalBlock::new(u32::try_from(made).expect("a block"))
+                .unwrap_or_else(|| panic!("{label}: made at {made}"));
+            let reading = |block: LogicalBlock| &row["kernel"][block.bytes().to_string()];
+            let named = |block: LogicalBlock| {
+                partition::locate_with(disk.clone(), &DetectOptions::new().block_size(block))
+            };
+
+            // At the block it was made in, named, the disk reads as the kernel reads it on a
+            // device of that block.
+            hold_macos(&label, named(made), reading(made));
+            // Unnamed, an MBR counts in 512-byte sectors, as on a device of 512, and every
+            // other table is found at the block it was made in.
+            let plain = partition::locate(disk.clone());
+            let mbr = matches!(&plain, Ok(table) if table.scheme == Scheme::Mbr);
+            if mbr && made != LogicalBlock::B512 {
+                hold_macos(&label, plain, reading(LogicalBlock::B512));
+            } else {
+                hold_macos(&label, plain, reading(made));
+            }
+            // At any other block: an APM reads the same, as macOS reads it on any device; a
+            // GPT is none, where macOS makes a device of its protective record. An MBR read in
+            // a block it was not made in is not held: its partitions past the disk's end are
+            // listed with no bytes, and macOS makes no device of them.
+            for block in LogicalBlock::ALL.into_iter().filter(|&b| b != made) {
+                let at = format!("{label} at {}", block.bytes());
+                match named(made).map(|table| table.scheme) {
+                    Ok(Scheme::Apm) => hold_macos(&at, named(block), reading(block)),
+                    Ok(Scheme::Gpt) => {
+                        assert!(
+                            matches!(
+                                named(block),
+                                Err(LocateError::Malformed {
+                                    scheme: Scheme::Gpt,
+                                    ..
+                                })
+                            ),
+                            "{at}"
+                        );
+                        let devices = reading(block)["partitions"].as_array().expect("devices");
+                        assert_eq!(reading(block)["disk"]["Content"], "FDisk_partition_scheme");
+                        assert_eq!(devices.len(), 1, "{at}");
+                        assert_eq!(devices[0]["Content"], "0xEE", "{at}");
+                    }
+                    _ => {}
+                }
+            }
+            #[cfg(feature = "apfs")]
+            {
+                // A container in a partition is detected through the partition's region.
+                let table = named(made).ok();
+                for p in table.iter().flat_map(|t| &t.partitions) {
+                    let apfs = match &p.entry {
+                        Entry::Gpt { type_guid, .. } => {
+                            type_guid.to_string() == "7C3457EF-0000-11AA-AA11-00306543ECAC"
+                        }
+                        _ => false,
+                    };
+                    if apfs {
+                        let options = DetectOptions::new().base(p.offset).len(p.len);
+                        let found = ferrosys::detect_with(disk.clone(), &options)
+                            .unwrap_or_else(|e| panic!("{label}: {e}"));
+                        assert_eq!(found.family(), ferrosys::Family::Apfs, "{label}");
+                    }
+                }
+            }
+            held += 1;
+        }
+
+        // A FAT or exFAT boot sector macOS's formatters write over a whole disk holds no
+        // table: what its last 66 bytes read as, as an MBR's records, is no MBR.
+        for fs in ["fat12", "fat16", "fat32", "exfat"] {
+            let records: Value = serde_json::from_slice(
+                &std::fs::read(dir.join(format!("bootsectors/{fs}.json"))).expect("the records"),
+            )
+            .expect("JSON");
+            let mut sector = vec![0u8; 512];
+            for record in field(&records, "records").as_array().expect("four") {
+                let slot = field(record, "slot").as_u64().expect("a slot") as usize;
+                let at = 446 + 16 * (slot - 1);
+                let byte = |key: &str| field(record, key).as_u64().expect("a byte") as u8;
+                let word = |key: &str| field(record, key).as_u64().expect("a number") as u32;
+                sector[at] = byte("boot_indicator");
+                sector[at + 4] = byte("type");
+                sector[at + 8..at + 12].copy_from_slice(&word("start").to_le_bytes());
+                sector[at + 12..at + 16].copy_from_slice(&word("size").to_le_bytes());
+            }
+            let signature = field(&records, "signature").as_str().expect("hex");
+            sector[510] = u8::from_str_radix(&signature[..2], 16).expect("hex");
+            sector[511] = u8::from_str_radix(&signature[2..], 16).expect("hex");
+            assert_eq!(sector[510..], [0x55, 0xAA], "{release} {fs}");
+            assert_eq!(
+                partition::locate(Cursor::new(&sector)),
+                Err(LocateError::NoTable),
+                "{release} {fs}"
+            );
+        }
+    }
+    assert_eq!(held, 3 * (MACOS_ROWS - 1));
 }

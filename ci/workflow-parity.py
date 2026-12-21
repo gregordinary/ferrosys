@@ -116,9 +116,9 @@ NOT_APPLICABLE = {
         "the version already on PATH is asserted",
         {"check": "f6bc457a12989858"},
     ),
-    "Fetch the APFS corpus and assert its hash": (
+    "Fetch the macOS corpus and assert its hash": (
         "the corpus already in the cache is asserted",
-        {"check": "a3ead8d64c74b49b"},
+        {"check": "9c413f1976a943b6"},
     ),
 }
 

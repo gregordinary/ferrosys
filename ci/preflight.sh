@@ -253,14 +253,14 @@ missing_host_tool() {
             return 1
         fi
     done
-    # The APFS gate's oracle is a corpus rather than a tool: macOS's containers and its
-    # listings of them, unpacked by the script that pins them. A cache from another release
-    # is not this corpus.
+    # The APFS gate's oracle is a corpus rather than a tool, and so is the Apple partition
+    # map gate's: macOS's containers and partitioned disks and its readings of them, unpacked
+    # by the script that pins them. A cache from another release is not this corpus.
     local corpus pinned
-    corpus="$(bash "$root/ci/fetch-apfs-corpus.sh" --print-prefix)"
-    pinned="$(bash "$root/ci/fetch-apfs-corpus.sh" --print-sha256)"
+    corpus="$(bash "$root/ci/fetch-macos-corpus.sh" --print-prefix)"
+    pinned="$(bash "$root/ci/fetch-macos-corpus.sh" --print-sha256)"
     if [ "$(cat "$corpus/.complete" 2>/dev/null)" != "$pinned" ]; then
-        echo "the APFS corpus is not at $corpus — run ci/fetch-apfs-corpus.sh"
+        echo "the macOS corpus is not at $corpus — run ci/fetch-macos-corpus.sh"
         return 1
     fi
     return 0

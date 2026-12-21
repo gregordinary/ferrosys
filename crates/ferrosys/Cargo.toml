@@ -162,7 +162,7 @@ serde_json = { workspace = true }
 # format, so what the decoder is held against is a stream this crate had no hand in
 # producing. Never shipped.
 lzokay = { workspace = true }
-# Digests of what the APFS corpus gate reads, held to the ones macOS recorded. Never shipped.
+# Digests of what the macOS corpus gates read, held to the ones macOS recorded. Never shipped.
 sha2 = { workspace = true }
 
 [package.metadata.docs.rs]
