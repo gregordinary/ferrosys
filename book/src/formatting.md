@@ -3038,9 +3038,39 @@ assert!(matches!(what, Filesystem::Ext(Profile::Ext4)));
 ```
 
 A build answers with the families it compiles in, so the enum is `#[non_exhaustive]` and a
-`match` over it carries a wildcard arm. An image no compiled family claims is
+`match` over it carries a wildcard arm. An image nothing claims is
 `DetectError::Unrecognized`, whose message names the feature that compiles each family the
 build leaves out.
+
+A partition table is asked over the same region, in every build, and a table that reads is a
+claim beside the families'. A whole disk, which a table claims and no family does, is
+`DetectError::Partitioned`, carrying the table `partition::locate` reads. Each partition's
+`offset` and `len` are the `base` and `len` to detect its filesystem with:
+
+```rust,ignore
+# extern crate ferrosys;
+use ferrosys::{DetectError, DetectOptions, detect, detect_with};
+
+if let Err(DetectError::Partitioned { table, .. }) = detect(&disk) {
+    for p in &table.partitions {
+        let region = DetectOptions::new().base(p.offset).len(p.len);
+        println!("{}: {:?}", p.number, detect_with(&disk, &region));
+    }
+}
+```
+
+`DetectOptions::block_size` names the logical block a GPT or an MBR counts in, as a
+`partition::LogicalBlock` of 512, 1024, 2048 or 4096 bytes. An image records none, so by default a
+GPT is looked for under each, and an MBR counts in 512-byte sectors. Named, both are read in that
+block alone, as a device of that block is read. An Apple partition map records its own block.
+
+A `Table` displays as the messages write it: its scheme, its block, and each partition's number
+and region. An `Anomaly` displays as a `Finding` does, its kind named by `AnomalyKind::as_str`.
+
+A table and a family both claiming one region, or two tables, is `DetectError::Ambiguous`,
+which lists the tables beside the families. A filesystem made over a whole partitioned disk can
+leave the GPT's backup header in its last sector. A GPT with no MBR in front of it gives way to
+a family that claims the region. Such an image detects as its filesystem.
 
 Families are tried in a fixed order, and the rule behind the order is worth knowing because
 it decides what detection can get wrong. A family whose images carry a distinctive

@@ -28,6 +28,8 @@ fn the_errors_and_reports_every_build_carries_cross_threads() {
     crosses_threads::<ferrosys::TreeError>();
     crosses_threads::<ferrosys::FidelityReport>();
     crosses_threads::<ferrosys::FindingReport>();
+    crosses_threads::<ferrosys::partition::LocateError>();
+    crosses_threads::<ferrosys::partition::Table>();
 }
 
 #[cfg(any(

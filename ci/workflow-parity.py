@@ -82,7 +82,7 @@ NOT_APPLICABLE = {
     "Install the distribution packages the gates and the oracle builds need": (
         "getfattr is required on PATH, and the oracles are asserted where the workflow "
         "builds them",
-        {"check": "a1ca4351f6beda69"},
+        {"check": "7a8c41cc376935cd"},
     ),
     "Build e2fsprogs, put it on PATH, pin its config, assert the version": (
         "the version already on PATH is asserted",
@@ -107,6 +107,14 @@ NOT_APPLICABLE = {
     "Build btrfs-progs, put it on PATH, assert the version": (
         "the version already on PATH is asserted",
         {"check": "2768889af5348680"},
+    ),
+    "Build util-linux, put it on PATH, assert the version": (
+        "the version already on PATH is asserted",
+        {"check": "5eee9b7600d4591d"},
+    ),
+    "Build parted, put it on PATH, assert the version": (
+        "the version already on PATH is asserted",
+        {"check": "f6bc457a12989858"},
     ),
     "Fetch the APFS corpus and assert its hash": (
         "the corpus already in the cache is asserted",

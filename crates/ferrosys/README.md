@@ -408,10 +408,11 @@ its on-disk structures. exFAT is a family of its own rather than a fourth FAT, b
 shares the name and none of the bytes.
 
 Turning every family off is a real build rather than a smaller version of the same one. It
-leaves the family-agnostic substrate the crate root carries. That is the `crc32c`
-primitive, the source and extraction vocabulary, and `detect`, which says which filesystem
-an image holds. It leaves no family code at all, and depends on `thiserror` alone. That is
-the build for a consumer that classifies images without reading them.
+leaves the family-agnostic substrate the crate root carries: the `crc32c` primitive, the source
+and extraction vocabulary, `detect` and `partition`. `detect` says which filesystem an image
+holds, and `partition` lists a whole disk's partitions. It leaves no family code at
+all, and depends on `thiserror` alone. That is the build for a consumer that classifies images
+without reading them.
 
 Six more name an algorithm rather than a family. An encoding is a property of a run of
 bytes, not of the format around it. Each is what lets a build read a file stored that way.
@@ -496,7 +497,8 @@ The default build adds `adler2`, `miniz_oxide` and `ruzstd`, and of those `ruzst
 <!-- readme-facts: end of the generated table -->
 
 **Malformed input is an error.** The fuzz targets in `crates/ferrosys/fuzz` hand arbitrary
-bytes to each family's reader and scan, to family detection, and to the tar source. A target fails on a panic, an out-of-range read, or an allocation sized from a number
+bytes to each family's reader and scan, to detection, to the partition locator, and to the tar
+source. A target fails on a panic, an out-of-range read, or an allocation sized from a number
 the input claims. CI runs every target over its seeds. A length an image declares is held to
 what the image could hold before anything is allocated for it.
 

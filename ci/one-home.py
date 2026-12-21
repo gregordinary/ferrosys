@@ -97,7 +97,7 @@ def strip_tests(source):
     out = list(source.splitlines())
     i = 0
     while i < len(out):
-        if re.match(r"\s*(pub\s+)?mod tests\s*\{", out[i]):
+        if re.match(r"\s*(pub(\(crate\))?\s+)?mod tests\s*\{", out[i]):
             depth = 0
             while i < len(out):
                 depth += out[i].count("{") - out[i].count("}")

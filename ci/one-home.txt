@@ -97,6 +97,18 @@ rule|crates/ferrosys/src/bytes.rs|code|bytes::get_u32 / put_u32 and their siblin
 # records through accessors of its own, in that one file.
 skip|crates/ferrosys-lzfse/src/lzfse.rs:from_le_bytes([buf[|the decoder's crate cannot reach `bytes`, since `ferrosys` depends on it; its one 32-bit accessor, which its 64-bit one is built from
 
+# A 32-bit CRC is a polynomial and a set of tables, and the tables and the loop over them are
+# built once. A CRC computed a bit at a time, or a second table builder, is the engine again.
+rule|crates/ferrosys/src/crc.rs|all|crc::tables and crc::update, from the CRC's own module|\^ \(crc >> 1\)
+
+# CRC-32/ISO-HDLC has one home. Its polynomial, in either bit order, anywhere else is a second
+# copy of a CRC whose value a GPT header records.
+rule|crates/ferrosys/src/crc32.rs|all|crc32::crc32|0x(EDB8_?8320|edb8_?8320|04C1_?1DB7|04c1_?1db7)
+
+# A GUID as a GPT stores it is written as text once: three little-endian fields and eight bytes
+# in order. Hex widths of eight and four joined by a hyphen are that text being written again.
+rule|crates/ferrosys/src/partition/guid.rs|all|partition::guid::Guid's Display|:08[xX]\}-\{[a-z_0-9.]*:04[xX]\}
+
 # --- decoding -------------------------------------------------------------------------
 
 # A copy from earlier in a decoder's output is one loop and one distance check: what a byte at

@@ -21,10 +21,9 @@
 //! crafted image can push past the 64-bit range. Wrapping there is not a failed read; it is a
 //! *successful* read of the wrong bytes, at a small offset the wrap landed on.
 //!
-//! So `offset_of` is checked and returns `None` rather than a number, and the caller names
+//! So [`offset_of`] is checked and returns `None` rather than a number, and the caller names
 //! the referent in its own vocabulary — a block, a group, a sector — because that is the word
-//! the reader of the error needs and this module does not know it. (Named without a link
-//! here: it is compiled only where a family is, and this module is not.)
+//! the reader of the error needs and this module does not know it.
 //!
 //! # What a failure records
 //!
@@ -33,34 +32,24 @@
 //! one records the same two things about it. [`io_error!`] writes that conversion, so the
 //! decision lives here rather than once per enum.
 //!
-//! That pair is what keeps this module out of the family gate the rest of it sits behind:
-//! `DetectError` carries an i/o failure in every build, including the one that compiles no
-//! family and recognizes nothing. Moving the bytes is a family's concern; failing to move
-//! them is not.
+//! That pair is compiled in every build: `DetectError` carries an i/o failure in every build,
+//! including the one that compiles no family and recognizes nothing.
 //!
 //! # What is compiled where
 //!
-//! The rest of the module is gated by what needs it rather than by "a family": a family that
-//! has only a classifier reads one sector at an offset and nothing else, so it reaches
-//! `read_exact_at` and neither the write side nor the unit addressing. Each gate is widened
-//! by the change that gives that family a materializer or a reader, which is what keeps an
-//! unused item here reported rather than quietly allowed.
+//! The read half — [`read_exact_at`], [`Bounded`] and [`offset_of`] — is compiled in every
+//! build too, because a partition table is read in every build, through a region as a family
+//! reads one.
 //!
-//! The gates are widened by different events — a family arrives one direction at a time — and
-//! each direction's gate is the record of which families have earned it. All five families
-//! have both directions, so both gates name all five.
+//! The rest of the module is gated by what needs it rather than by "a family". The write side
+//! is a materializer's, and its gate names each family that has one, which is what keeps an
+//! unused item here reported rather than quietly allowed. All five families write, so the gate
+//! names all five.
 //!
-//! Nothing in this paragraph is a doc link, and deliberately: a link naming an item that is
-//! absent from some configuration resolves in the deepest build and is a hard error in every
+//! The gated items are named in no doc link here, and deliberately: a link naming an item that
+//! is absent from some configuration resolves in the deepest build and is a hard error in every
 //! other, which is the class `ci/lint-features.sh` exists to catch.
 
-#[cfg(any(
-    feature = "ext",
-    feature = "fat",
-    feature = "exfat",
-    feature = "btrfs",
-    feature = "apfs"
-))]
 use std::io::{Read, Result, Seek, SeekFrom};
 // The write half: `ByteSink` is what a materializer takes.
 #[cfg(any(
@@ -162,13 +151,6 @@ impl<W: Write + Seek> ByteSink<W> {
 /// past the end as an out-of-range reference to whatever named it, a rewrite answers it as
 /// the i/o failure it is — so this hands back [`std::io::ErrorKind::UnexpectedEof`] and lets
 /// each one say what it is about.
-#[cfg(any(
-    feature = "ext",
-    feature = "fat",
-    feature = "exfat",
-    feature = "btrfs",
-    feature = "apfs"
-))]
 pub(crate) fn read_exact_at<R: Read + Seek>(
     src: &mut R,
     offset: u64,
@@ -183,13 +165,6 @@ pub(crate) fn read_exact_at<R: Read + Seek>(
 ///
 /// The form for a loop over many runs of one size — a data pass verifying a file sector by
 /// sector — where the allocating form would cost one fresh buffer per read.
-#[cfg(any(
-    feature = "ext",
-    feature = "fat",
-    feature = "exfat",
-    feature = "btrfs",
-    feature = "apfs"
-))]
 pub(crate) fn read_exact_into<R: Read + Seek>(
     src: &mut R,
     offset: u64,
@@ -239,13 +214,6 @@ pub(crate) fn stream<E: From<std::io::Error>>(
 ///
 /// Offsets are the source's own, not the region's: the region begins at the `base` every
 /// reader already adds, and only its end is applied here.
-#[cfg(any(
-    feature = "ext",
-    feature = "fat",
-    feature = "exfat",
-    feature = "btrfs",
-    feature = "apfs"
-))]
 pub(crate) struct Bounded<R> {
     inner: R,
     /// One past the region's last byte, as an offset into `inner`, or `None` where the region
@@ -255,13 +223,6 @@ pub(crate) struct Bounded<R> {
     at: Option<u64>,
 }
 
-#[cfg(any(
-    feature = "ext",
-    feature = "fat",
-    feature = "exfat",
-    feature = "btrfs",
-    feature = "apfs"
-))]
 impl<R> Bounded<R> {
     /// `inner`, ending `len` bytes past `base`, or at its own end where `len` is `None`.
     ///
@@ -296,13 +257,6 @@ impl<R> Bounded<R> {
     }
 }
 
-#[cfg(any(
-    feature = "ext",
-    feature = "fat",
-    feature = "exfat",
-    feature = "btrfs",
-    feature = "apfs"
-))]
 impl<R: Read + Seek> Read for Bounded<R> {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
         let take = self.room(buf.len())?;
@@ -314,13 +268,6 @@ impl<R: Read + Seek> Read for Bounded<R> {
     }
 }
 
-#[cfg(any(
-    feature = "ext",
-    feature = "fat",
-    feature = "exfat",
-    feature = "btrfs",
-    feature = "apfs"
-))]
 impl<R: Seek> Seek for Bounded<R> {
     fn seek(&mut self, pos: SeekFrom) -> Result<u64> {
         // Unknown until the seek has answered, so a seek that fails partway leaves nothing
@@ -373,13 +320,6 @@ impl<W: Write + Seek> Write for Bounded<W> {
 /// `unit` of 1 addresses bytes and `base` of 0 counts from the start of whatever the caller
 /// is addressing within — a filesystem's own first byte, say, with the source's base added
 /// afterwards by whatever places it.
-#[cfg(any(
-    feature = "ext",
-    feature = "fat",
-    feature = "exfat",
-    feature = "btrfs",
-    feature = "apfs"
-))]
 pub(crate) const fn offset_of(base: u64, index: u64, unit: u64) -> Option<u64> {
     match index.checked_mul(unit) {
         Some(within) => base.checked_add(within),

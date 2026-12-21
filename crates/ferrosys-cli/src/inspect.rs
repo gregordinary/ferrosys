@@ -99,6 +99,10 @@ pub enum Dialect {
 /// Report on the filesystem the arguments name.
 pub fn run(args: InspectArgs) -> Result<(), Error> {
     let path = crate::render::path(&args.image);
+    let span = {
+        let file = File::open(&args.image).map_err(|e| Error::io(&args.image, e))?;
+        crate::region::resolve(&file, &args.image, args.region, args.block_size)?
+    };
 
     // The read collects rather than aborts: an image is worth describing even when it is
     // malformed, and what to make of the deviations is the verdict's business, not the
@@ -108,8 +112,8 @@ pub fn run(args: InspectArgs) -> Result<(), Error> {
     // makes the envelope's family field an answer rather than a constant.
     let said = std::cell::Cell::new(false);
     let under = |policy| {
-        let mut options = OpenOptions::new().base(args.offset).policy(policy);
-        options.len = args.length;
+        let mut options = OpenOptions::new().base(span.offset).policy(policy);
+        options.len = span.length;
         options
     };
     let open = |policy| {
@@ -176,7 +180,7 @@ pub fn run(args: InspectArgs) -> Result<(), Error> {
         emit(sarif.as_bytes())?;
         emit(b"\n")?;
     } else if args.json {
-        emit(json(&report, args.offset).as_bytes())?;
+        emit(json(&report, span.offset).as_bytes())?;
     } else {
         emit(table(&report).as_bytes())?;
     }

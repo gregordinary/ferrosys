@@ -92,11 +92,13 @@ jobs:
       # require-env below turns from a soft skip into a hard requirement. exfatprogs links
       # libblkid unconditionally -- there is no flag to build without it -- so its headers
       # have to be here before that build runs, and btrfs-progs links libblkid, libuuid
-      # and zlib on the same terms.
+      # and zlib on the same terms. parted links libuuid and libblkid as well, and
+      # util-linux's partitioning programs build as one set whose `cfdisk` is a curses
+      # program, so that build takes the ncursesw headers.
       - name: Install the distribution packages the gates and the oracle builds need
         run: |
           sudo apt-get update
-          sudo apt-get install -y attr libblkid-dev uuid-dev zlib1g-dev
+          sudo apt-get install -y attr libblkid-dev libncurses-dev uuid-dev zlib1g-dev
 
       # The host-tool validation gates (e2fsck, the dumpe2fs differential oracle,
       # the resize2fs matrix) treat e2fsprogs as ground truth, and its geometry
@@ -309,6 +311,47 @@ jobs:
           # missing one is a silently uncalibrated checker rather than a missing feature.
           test -x "$prefix/bin/btrfs-corrupt-block" \
             || { echo "::error::btrfs-corrupt-block was not installed"; exit 1; }
+
+      # The partition-table oracle tier, pinned on the same grounds. `sfdisk` lays out a GPT
+      # or an MBR, extended partitions included, from a script into a plain file and reads
+      # one back as JSON; `parted` does the same for the Apple partition map. Each is the
+      # second reading the locator's answer is compared with.
+      - name: Cache pinned util-linux
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/ferrosys/util-linux
+          key: util-linux-${{ hashFiles('ci/build-util-linux.sh') }}
+
+      - name: Build util-linux, put it on PATH, assert the version
+        run: |
+          bash ci/build-util-linux.sh
+          prefix="$(bash ci/build-util-linux.sh --print-prefix)"
+          echo "$prefix/sbin" >> "$GITHUB_PATH"
+          # One line, matched at its end, so a point release beside this one is a mismatch.
+          banner="$("$prefix/sbin/sfdisk" --version 2>/dev/null | head -1 || true)"
+          case "$banner" in
+            *"sfdisk from util-linux 2.42.4") ;;
+            *) echo "::error::util-linux pin mismatch for sfdisk"; exit 1 ;;
+          esac
+
+      - name: Cache pinned parted
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/ferrosys/parted
+          key: parted-${{ hashFiles('ci/build-parted.sh') }}
+
+      - name: Build parted, put it on PATH, assert the version
+        run: |
+          bash ci/build-parted.sh
+          prefix="$(bash ci/build-parted.sh --print-prefix)"
+          echo "$prefix/sbin" >> "$GITHUB_PATH"
+          # The first line ends at the version and more follow it, so the first is matched
+          # at its end, as the btrfs-progs banners are.
+          banner="$("$prefix/sbin/parted" --version 2>/dev/null | head -1 || true)"
+          case "$banner" in
+            *"parted (GNU parted) 3.8") ;;
+            *) echo "::error::parted pin mismatch"; exit 1 ;;
+          esac
 
       # APFS's oracle is macOS, which runs on none of these runners, so its gate reads a
       # corpus instead: the containers macOS made and its listings of them, one release

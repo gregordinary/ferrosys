@@ -31,6 +31,9 @@
 //! kept in its resource fork. Each stage's volume, live and at each snapshot, scans clean, and
 //! every file reads back as macOS read it after the stage.
 //!
+//! Every container of both detects as APFS and holds no partition table, so the locator finds
+//! none in a volume macOS made.
+//!
 //! Every container of both, formatted by macOS and written to since, still records the sizing
 //! [`plan_layout`] gives a container of its block count and block size: the two checkpoint
 //! areas, the space manager's chunks, size and arrays, the internal pool and its bitmaps, the
@@ -113,6 +116,7 @@ fn every_corpus_volume_reads_as_macos_listed_it() {
                 "{release} {name}"
             );
             let block_size = row["block_size"].as_u64().expect("a block size");
+            hold_bare(&dump, &format!("{release} {name}"));
             let mut container =
                 Container::open(dump.clone()).expect("the container opens strictly");
             assert_eq!(
@@ -221,6 +225,7 @@ fn every_clone_stage_scans_clean_and_reads_as_macos_read_it() {
             assert_eq!(digest, text(&info["content_sha256"]), "{label}: the dump");
             let record = json(&dir.join(format!("scenes/{scene}/s{k}.json")));
 
+            hold_bare(&dump, &label);
             let mut container =
                 Container::open(dump.clone()).expect("the container opens strictly");
             hold_sizing(&mut container, &label, &mut faults);
@@ -306,6 +311,21 @@ fn hold_nothing_passed(dump: &Dump, slot: usize, label: &str, faults: &mut Fault
 /// Open the volume a corpus row names, by its slot, and check it is the one named.
 /// Hold what a container records of its sizing to what [`plan_layout`] gives a container of
 /// its block count and block size.
+/// A container macOS made is a bare volume: detection names APFS alone, and no partition table
+/// is found in it.
+fn hold_bare(dump: &Dump, label: &str) {
+    assert_eq!(
+        ferrosys::detect(dump.clone()),
+        Ok(ferrosys::Filesystem::Apfs),
+        "{label}: detection"
+    );
+    assert_eq!(
+        ferrosys::partition::locate(dump.clone()),
+        Err(ferrosys::partition::LocateError::NoTable),
+        "{label}: a container locates as a partition table"
+    );
+}
+
 fn hold_sizing(container: &mut Container<Dump>, label: &str, faults: &mut Faults) {
     let sb = container.superblock().clone();
     let bs = sb.block_size;

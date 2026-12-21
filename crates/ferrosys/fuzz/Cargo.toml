@@ -71,6 +71,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "partition_locate"
+path = "fuzz_targets/partition_locate.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "archive_parse"
 path = "fuzz_targets/archive_parse.rs"
 test = false

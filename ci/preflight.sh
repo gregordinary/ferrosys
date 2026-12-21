@@ -44,6 +44,8 @@ MTOOLS="$(bash "$root/ci/build-mtools.sh" --print-version)"
 EXFATPROGS="$(bash "$root/ci/build-exfatprogs.sh" --print-version)"
 RELAN_EXFAT="$(bash "$root/ci/build-exfat-populate.sh" --print-version)"
 BTRFS_PROGS="$(bash "$root/ci/build-btrfs-progs.sh" --print-version)"
+UTIL_LINUX="$(bash "$root/ci/build-util-linux.sh" --print-version)"
+PARTED="$(bash "$root/ci/build-parted.sh" --print-version)"
 CODEC_REFERENCE="$(bash "$root/ci/build-codec-reference.sh" --print-version)"
 
 # The five targets the cross job builds, each with the flags that job passes it.
@@ -172,13 +174,19 @@ have() { command -v "$1" >/dev/null 2>&1; }
 # which decide what the second decodes.
 #
 # btrfs-progs names the tool ahead of the suite everywhere but in the multiplexer, which
-# is the suite. It is also the one suite whose banner *ends* at the version, so the marker
-# carries the line break after it — upstream ships point releases beside their parents,
-# and a bare `v7.1` is a prefix of `v7.1.1`. And its corruptor is the one entry here whose
+# is the suite. Its banner *ends* at the version, so the marker carries the line break
+# after it — upstream ships point releases beside their parents, and a bare `v7.1` is a
+# prefix of `v7.1.1`. And its corruptor is the one entry here whose
 # marker is not a version at all: `btrfs-corrupt-block` prints none anywhere, so what this
 # establishes is that the name runs and is the right program, and what holds it to the pin
 # is the directory it resolves to — which the tier asserts against the baseline's.
+#
+# `sfdisk` and `parted` are the partition-table oracles, one for GPT and MBR and one for the
+# Apple partition map, and each names its suite beside its own name. `parted`'s first line ends
+# at the version and more lines follow it, so its marker carries the line break, as btrfs-progs'
+# does. `sfdisk` prints its one line, which the capture ends at.
 BTRFS_MARK="btrfs-progs v$BTRFS_PROGS"$'\n'
+PARTED_MARK="parted (GNU parted) $PARTED"$'\n'
 HOST_TOOLS=(
     "e2fsck|e2fsck $E2FSPROGS |-V"
     "mke2fs|mke2fs $E2FSPROGS |-V"
@@ -204,6 +212,8 @@ HOST_TOOLS=(
     "btrfstune|btrfstune, part of $BTRFS_MARK|--version"
     "btrfs-image|btrfs-image, part of $BTRFS_MARK|--version"
     "btrfs-corrupt-block|usage: btrfs-corrupt-block|--help"
+    "sfdisk|sfdisk from util-linux $UTIL_LINUX|--version"
+    "parted|$PARTED_MARK|--version"
 )
 
 # Why the host-tool suite cannot run, or nothing and success when it can. The suite
@@ -289,6 +299,10 @@ parity() {
     step="Build btrfs-progs, put it on PATH, assert the version"
     needle "$step" ", part of btrfs-progs v$BTRFS_PROGS\")"
     needle "$step" "*\"btrfs-progs v$BTRFS_PROGS\")"
+    needle "Build util-linux, put it on PATH, assert the version" \
+        "\"sfdisk from util-linux $UTIL_LINUX\")"
+    needle "Build parted, put it on PATH, assert the version" \
+        "\"parted (GNU parted) $PARTED\")"
     python3 "$root/ci/workflow-parity.py" "$root/.github/workflows/ci.yml" "$registry"
 }
 

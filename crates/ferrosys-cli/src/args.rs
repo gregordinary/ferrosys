@@ -31,6 +31,7 @@ use ferrosys::ext::{
     InodeCount, JournalSize, ReservedRatio, Severity,
 };
 use ferrosys::fat::{FatTypeRequest, ShortNameCharset, VolumeLabel};
+use ferrosys::partition::LogicalBlock;
 use ferrosys::{AcceptedLoss, Family, Synthesis};
 
 use crate::parse::{self, BtrfsFeatures, FsType, ValueError};
@@ -397,16 +398,94 @@ pub struct ApfsTarget {
     pub firmlinks: Option<PathBuf>,
 }
 
+/// Where in the image the filesystem a verb reads is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Region {
+    /// The bytes `--offset` and `--length` name: from `offset`, for `length` bytes or to the
+    /// image's end.
+    Bytes {
+        /// Where the filesystem begins within the image.
+        offset: u64,
+        /// How many bytes from the offset on are the filesystem's, or `None` for the rest of
+        /// the image.
+        length: Option<u64>,
+    },
+    /// The partition `--partition` names: the one the partition table at the image's start
+    /// numbers so.
+    Partition(u32),
+}
+
+impl Default for Region {
+    /// The whole image.
+    fn default() -> Self {
+        Region::Bytes {
+            offset: 0,
+            length: None,
+        }
+    }
+}
+
+/// The options that name a region, and the block a table in it counts in, as one verb's
+/// command line gives them.
+#[derive(Default)]
+struct RegionOptions {
+    offset: Option<u64>,
+    length: Option<u64>,
+    partition: Option<u32>,
+    block_size: Option<LogicalBlock>,
+}
+
+impl RegionOptions {
+    /// Read the value of `--offset`, `--length`, `--partition` or `--block-size`, which `name`
+    /// is.
+    fn take(
+        &mut self,
+        args: &mut Args,
+        name: &str,
+        flag: &str,
+        attached: Option<OsString>,
+    ) -> Result<(), UsageError> {
+        let value = args.value(flag, attached)?;
+        match name {
+            "offset" => self.offset = Some(parse::size(&value).map_err(value_err(flag))?),
+            "length" => self.length = Some(parse::size(&value).map_err(value_err(flag))?),
+            "block-size" => {
+                self.block_size = Some(parse::logical_block(&value).map_err(value_err(flag))?);
+            }
+            _ => self.partition = Some(parse::partition(&value).map_err(value_err(flag))?),
+        }
+        Ok(())
+    }
+
+    /// The region named, for `command`. A partition is a region already, so it is named alone.
+    fn region(&self, command: &'static str) -> Result<Region, UsageError> {
+        match *self {
+            RegionOptions {
+                partition: Some(number),
+                offset: None,
+                length: None,
+                ..
+            } => Ok(Region::Partition(number)),
+            RegionOptions {
+                partition: Some(_), ..
+            } => Err(UsageError::PartitionWithBytes { command }),
+            RegionOptions { offset, length, .. } => Ok(Region::Bytes {
+                offset: offset.unwrap_or(0),
+                length,
+            }),
+        }
+    }
+}
+
 /// `ferrosys inspect`: what to report on, and what counts as a failing verdict.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct InspectArgs {
     /// The image to read.
     pub image: PathBuf,
-    /// Where the filesystem begins within it.
-    pub offset: u64,
-    /// How many bytes from the offset on are the filesystem's, or `None` for the rest of
-    /// the file.
-    pub length: Option<u64>,
+    /// Where the filesystem is within it.
+    pub region: Region,
+    /// The logical block a partition table in the image counts in, named with `--block-size`.
+    pub block_size: Option<LogicalBlock>,
     /// The family to read the image as, named with `-t`, or `None` for the one detection
     /// finds.
     pub family: Option<Family>,
@@ -462,11 +541,10 @@ impl VolumeChoice {
 pub struct DetectArgs {
     /// The image to classify.
     pub image: PathBuf,
-    /// Where the filesystem begins within it.
-    pub offset: u64,
-    /// How many bytes from the offset on are the filesystem's, or `None` for the rest of
-    /// the file.
-    pub length: Option<u64>,
+    /// Where the filesystem is within it.
+    pub region: Region,
+    /// The logical block a partition table in the image counts in, named with `--block-size`.
+    pub block_size: Option<LogicalBlock>,
     /// The family to read the image as, named with `-t`, or `None` for the one detection
     /// finds.
     pub family: Option<Family>,
@@ -479,12 +557,11 @@ pub struct DetectArgs {
 pub struct IdentityArgs {
     /// The image to rewrite, opened for reading and writing.
     pub image: PathBuf,
-    /// Where the filesystem begins within the file, for a partition inside a whole-disk
-    /// image. Zero when the filesystem is the file.
-    pub offset: u64,
-    /// How many bytes from the offset on are the filesystem's, or `None` for the rest of
-    /// the file. Nothing past them is read or written.
-    pub length: Option<u64>,
+    /// Where the filesystem is within the file: a partition of a whole-disk image, or the
+    /// whole file. Nothing past it is read or written.
+    pub region: Region,
+    /// The logical block a partition table in the image counts in, named with `--block-size`.
+    pub block_size: Option<LogicalBlock>,
     /// Whether `-t ext` named ext as the filesystem to rewrite, whatever else claims the
     /// image.
     pub named_ext: bool,
@@ -504,11 +581,10 @@ pub struct IdentityArgs {
 pub struct ExtractArgs {
     /// The image to read.
     pub image: PathBuf,
-    /// Where the filesystem begins within it.
-    pub offset: u64,
-    /// How many bytes from the offset on are the filesystem's, or `None` for the rest of
-    /// the file.
-    pub length: Option<u64>,
+    /// Where the filesystem is within it.
+    pub region: Region,
+    /// The logical block a partition table in the image counts in, named with `--block-size`.
+    pub block_size: Option<LogicalBlock>,
     /// The family to read the image as, named with `-t`, or `None` for the one detection
     /// finds.
     pub family: Option<Family>,
@@ -840,6 +916,12 @@ pub enum UsageError {
     /// `inspect --data` widens the scan, which `--quick` skips.
     #[error("inspect: --data widens the scan to file data, and --quick skips the scan")]
     DataWithQuick,
+    /// `--partition` was given with `--offset` or `--length`, which name a region too.
+    #[error("{command}: --partition names a region, and so do --offset and --length; give one")]
+    PartitionWithBytes {
+        /// The subcommand.
+        command: &'static str,
+    },
     /// A value this platform cannot name a file with.
     #[error("{0}: the value is not text this platform can name a file with")]
     NotAFilename(String),
@@ -1969,8 +2051,7 @@ fn format(args: &mut Args, source_date_epoch: Option<OsString>) -> Result<Comman
 fn inspect(args: &mut Args) -> Result<Command, UsageError> {
     const CMD: &str = "inspect";
     let mut image: Option<PathBuf> = None;
-    let mut offset = 0u64;
-    let mut length: Option<u64> = None;
+    let mut region = RegionOptions::default();
     let mut family: Option<Family> = None;
     let mut charset: Option<ShortNameCharset> = None;
     let mut json = false;
@@ -2016,14 +2097,8 @@ fn inspect(args: &mut Args) -> Result<Command, UsageError> {
                                 .map_err(value_err(&flag))?,
                         );
                     }
-                    "offset" => {
-                        offset =
-                            parse::size(&args.value(&flag, attached)?).map_err(value_err(&flag))?;
-                    }
-                    "length" => {
-                        length = Some(
-                            parse::size(&args.value(&flag, attached)?).map_err(value_err(&flag))?,
-                        );
+                    "offset" | "length" | "partition" | "block-size" => {
+                        region.take(args, &name, &flag, attached)?;
                     }
                     "fail-on" => {
                         fail_on = parse::fail_on(&args.value(&flag, attached)?)
@@ -2115,8 +2190,8 @@ fn inspect(args: &mut Args) -> Result<Command, UsageError> {
     }
     Ok(Command::Inspect(InspectArgs {
         image,
-        offset,
-        length,
+        region: region.region(CMD)?,
+        block_size: region.block_size,
         family,
         charset,
         json,
@@ -2133,8 +2208,7 @@ fn inspect(args: &mut Args) -> Result<Command, UsageError> {
 fn detect(args: &mut Args) -> Result<Command, UsageError> {
     const CMD: &str = "detect";
     let mut image: Option<PathBuf> = None;
-    let mut offset = 0u64;
-    let mut length: Option<u64> = None;
+    let mut region = RegionOptions::default();
     let mut family: Option<Family> = None;
     let mut json = false;
 
@@ -2147,14 +2221,8 @@ fn detect(args: &mut Args) -> Result<Command, UsageError> {
                         Args::no_value(&flag, attached)?;
                         return Ok(Command::Help(Topic::Detect));
                     }
-                    "offset" => {
-                        offset =
-                            parse::size(&args.value(&flag, attached)?).map_err(value_err(&flag))?;
-                    }
-                    "length" => {
-                        length = Some(
-                            parse::size(&args.value(&flag, attached)?).map_err(value_err(&flag))?,
-                        );
+                    "offset" | "length" | "partition" | "block-size" => {
+                        region.take(args, &name, &flag, attached)?;
                     }
                     "json" => {
                         Args::no_value(&flag, attached)?;
@@ -2197,8 +2265,8 @@ fn detect(args: &mut Args) -> Result<Command, UsageError> {
     })?;
     Ok(Command::Detect(DetectArgs {
         image,
-        offset,
-        length,
+        region: region.region(CMD)?,
+        block_size: region.block_size,
         family,
         json,
     }))
@@ -2208,8 +2276,7 @@ fn detect(args: &mut Args) -> Result<Command, UsageError> {
 fn identity(args: &mut Args) -> Result<Command, UsageError> {
     const CMD: &str = "identity";
     let mut image: Option<PathBuf> = None;
-    let mut offset = 0u64;
-    let mut length: Option<u64> = None;
+    let mut region = RegionOptions::default();
     let mut family: Option<Family> = None;
     let mut uuid: Option<[u8; 16]> = None;
     let mut volume_name: Option<[u8; 16]> = None;
@@ -2225,14 +2292,8 @@ fn identity(args: &mut Args) -> Result<Command, UsageError> {
                         Args::no_value(&flag, attached)?;
                         return Ok(Command::Help(Topic::Identity));
                     }
-                    "offset" => {
-                        offset =
-                            parse::size(&args.value(&flag, attached)?).map_err(value_err(&flag))?;
-                    }
-                    "length" => {
-                        length = Some(
-                            parse::size(&args.value(&flag, attached)?).map_err(value_err(&flag))?,
-                        );
+                    "offset" | "length" | "partition" | "block-size" => {
+                        region.take(args, &name, &flag, attached)?;
                     }
                     "uuid" => {
                         uuid = Some(
@@ -2309,8 +2370,8 @@ fn identity(args: &mut Args) -> Result<Command, UsageError> {
     }
     Ok(Command::Identity(IdentityArgs {
         image,
-        offset,
-        length,
+        region: region.region(CMD)?,
+        block_size: region.block_size,
         named_ext: family.is_some(),
         uuid,
         volume_name,
@@ -2323,8 +2384,7 @@ fn identity(args: &mut Args) -> Result<Command, UsageError> {
 fn extract(args: &mut Args) -> Result<Command, UsageError> {
     const CMD: &str = "extract";
     let mut image: Option<PathBuf> = None;
-    let mut offset = 0u64;
-    let mut length: Option<u64> = None;
+    let mut region = RegionOptions::default();
     let mut family: Option<Family> = None;
     let mut charset: Option<ShortNameCharset> = None;
     let mut to_tar: Option<Stream> = None;
@@ -2378,14 +2438,8 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
                                 .map_err(value_err(&flag))?,
                         );
                     }
-                    "offset" => {
-                        offset =
-                            parse::size(&args.value(&flag, attached)?).map_err(value_err(&flag))?;
-                    }
-                    "length" => {
-                        length = Some(
-                            parse::size(&args.value(&flag, attached)?).map_err(value_err(&flag))?,
-                        );
+                    "offset" | "length" | "partition" | "block-size" => {
+                        region.take(args, &name, &flag, attached)?;
                     }
                     "volume" => {
                         choice.volume = Some(os::bytes(&args.value(&flag, attached)?).to_vec());
@@ -2582,8 +2636,8 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
     Ok(Command::Extract(ExtractArgs {
         image,
         strict,
-        offset,
-        length,
+        region: region.region(CMD)?,
+        block_size: region.block_size,
         family,
         charset,
         mode,
@@ -3302,12 +3356,13 @@ mod tests {
     #[test]
     fn every_verb_reading_an_image_takes_its_region() {
         // The filesystem runs to the end of the file unless a length says otherwise.
-        let region = |line_text: &str| match line(line_text).expect("parses") {
-            Command::Inspect(a) => (a.offset, a.length),
-            Command::Detect(a) => (a.offset, a.length),
-            Command::Identity(a) => (a.offset, a.length),
-            Command::Extract(a) => (a.offset, a.length),
-            other => panic!("expected a verb reading an image, got {other:?}"),
+        let region = |line_text: &str| match line(line_text) {
+            Ok(Command::Inspect(a)) => Ok(a.region),
+            Ok(Command::Detect(a)) => Ok(a.region),
+            Ok(Command::Identity(a)) => Ok(a.region),
+            Ok(Command::Extract(a)) => Ok(a.region),
+            Ok(other) => panic!("expected a verb reading an image, got {other:?}"),
+            Err(e) => Err(e),
         };
         for verb in [
             "inspect",
@@ -3315,10 +3370,47 @@ mod tests {
             "identity --uuid 5a5a5a5a5a5a4a5a8a5a5a5a5a5a5a5a",
             "extract --list",
         ] {
-            assert_eq!(region(&format!("{verb} disk.img")), (0, None), "{verb}");
+            assert_eq!(
+                region(&format!("{verb} disk.img")),
+                Ok(Region::Bytes {
+                    offset: 0,
+                    length: None
+                }),
+                "{verb}"
+            );
             assert_eq!(
                 region(&format!("{verb} --offset 1M --length 16M disk.img")),
-                (1 << 20, Some(16 << 20)),
+                Ok(Region::Bytes {
+                    offset: 1 << 20,
+                    length: Some(16 << 20)
+                }),
+                "{verb}"
+            );
+            assert_eq!(
+                region(&format!("{verb} --partition 5 disk.img")),
+                Ok(Region::Partition(5)),
+                "{verb}"
+            );
+            // A partition is a region already, so naming bytes beside it names a second one,
+            // an offset of zero included.
+            let command = verb.split(' ').next().expect("a verb");
+            for bytes in ["--offset 0", "--length 1M", "--offset 1M --length 1M"] {
+                assert_eq!(
+                    region(&format!("{verb} --partition 1 {bytes} disk.img")),
+                    Err(UsageError::PartitionWithBytes { command }),
+                    "{verb} {bytes}"
+                );
+                assert_eq!(
+                    region(&format!("{verb} {bytes} --partition 1 disk.img")),
+                    Err(UsageError::PartitionWithBytes { command }),
+                    "{verb} {bytes}"
+                );
+            }
+            assert!(
+                matches!(
+                    region(&format!("{verb} --partition 0 disk.img")),
+                    Err(UsageError::Value { .. })
+                ),
                 "{verb}"
             );
         }
@@ -3336,7 +3428,7 @@ mod tests {
                 // Integrity, not conformance: a filesystem another formatter wrote is not
                 // this tool's output, and it is not thereby broken.
                 assert_eq!(a.fail_on, Some(Severity::Integrity));
-                assert_eq!(a.offset, 0);
+                assert_eq!(a.region, Region::default());
             }
             other => panic!("expected inspect, got {other:?}"),
         }

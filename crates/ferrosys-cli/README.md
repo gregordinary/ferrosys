@@ -109,7 +109,10 @@ names it, by name, identifier, or slot, and `--snapshot` names one of its snapsh
 
 ### `detect`
 
-`detect` says which filesystem an image holds: one word, at an offset if asked.
+`detect` says which filesystem an image holds: one word, at an offset if asked. A whole disk is
+answered with its partition table's scheme and a line for each partition. `--partition N` reads
+one of them on every verb that reads an image, and `--block-size N` names the logical block a GPT
+or an MBR counts in.
 
 ### `identity`
 

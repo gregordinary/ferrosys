@@ -662,6 +662,32 @@ fn every_committed_fuzz_seed_still_opens_and_walks_without_naming_a_family() {
         ("btrfs_reader", cfg!(feature = "btrfs")),
         ("apfs_reader", cfg!(feature = "apfs")),
     ];
+    // Every corpus is read by some gate: these here, the archive's by its own script, and the
+    // partition target's disks by `tests/partition.rs`, which holds each to the bytes its row
+    // writes. A corpus none of them names is one nothing reads.
+    let elsewhere = ["archive_parse", "partition_locate"];
+    let mut present: Vec<String> = std::fs::read_dir("fuzz/seeds")
+        .expect("the fuzz corpus")
+        .map(|e| {
+            e.expect("a corpus")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    present.sort();
+    let mut named: Vec<String> = corpora
+        .iter()
+        .map(|(corpus, _)| *corpus)
+        .chain(elsewhere)
+        .map(String::from)
+        .collect();
+    named.sort();
+    assert_eq!(
+        present, named,
+        "a corpus no gate reads, or a gate's corpus gone"
+    );
+
     let mut checked = 0usize;
     for &(corpus, compiled) in corpora {
         if !compiled {

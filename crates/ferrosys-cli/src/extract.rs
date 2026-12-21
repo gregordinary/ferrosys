@@ -104,6 +104,7 @@ use ferrosys::Acl;
 use crate::args::{ExtractArgs, ExtractMode, Listing, ManifestRequest, Stream};
 use crate::dest::{Destination, Reads, Watched};
 use crate::json::Object;
+use crate::region::Span;
 use crate::{Error, Outcome, emit, render};
 
 /// One name as this tool reports it, in the vocabulary every family answers.
@@ -230,16 +231,16 @@ impl Caps {
     }
 }
 
-/// The filesystem's share of the image the arguments name: where the image ends rather than
-/// the length its metadata gives, which for a block device is zero, less the offset, and within
-/// the region `--length` names where it names one.
-fn filesystem_len(args: &ExtractArgs) -> Result<u64, Error> {
-    let mut file = File::open(&args.image).map_err(|e| Error::io(&args.image, e))?;
+/// The filesystem's share of `image`, the region `span` names in it: from its offset to where
+/// the image ends rather than the length its metadata gives, which for a block device is zero,
+/// and within the span's length where it has one.
+fn filesystem_len(image: &Path, span: Span) -> Result<u64, Error> {
+    let mut file = File::open(image).map_err(|e| Error::io(image, e))?;
     let len = file
         .seek(SeekFrom::End(0))
-        .map_err(|e| Error::io(&args.image, e))?
-        .saturating_sub(args.offset);
-    Ok(args.length.map_or(len, |length| length.min(len)))
+        .map_err(|e| Error::io(image, e))?
+        .saturating_sub(span.offset);
+    Ok(span.length.map_or(len, |length| length.min(len)))
 }
 
 /// Read the filesystem the arguments name.
@@ -260,8 +261,14 @@ pub fn run(args: ExtractArgs) -> Result<Outcome, Error> {
         }
         _ => None,
     };
+    // Where the filesystem is: the bytes named, or the partition named, found in the image's
+    // table.
+    let span = {
+        let file = File::open(&args.image).map_err(|e| Error::io(&args.image, e))?;
+        crate::region::resolve(&file, &args.image, args.region, args.block_size)?
+    };
     // What the defaults below are scaled by.
-    let len = filesystem_len(&args)?;
+    let len = filesystem_len(&args.image, span)?;
     // The defaults are derived rather than absent. The library's own default is no cap, which
     // is right for a caller that knows what it opened; this tool is most often pointed at an
     // image someone else produced, so it starts from what the image could plausibly hold.
@@ -284,10 +291,10 @@ pub fn run(args: ExtractArgs) -> Result<Outcome, Error> {
     let open = |policy| {
         let file = File::open(&args.image).map_err(|e| Error::io(&args.image, e))?;
         let mut options = OpenOptions::new()
-            .base(args.offset)
+            .base(span.offset)
             .policy(policy)
             .limits(limits);
-        options.len = args.length;
+        options.len = span.length;
         crate::apfs::open_choosing(
             file,
             &image,
@@ -364,6 +371,7 @@ pub fn run(args: ExtractArgs) -> Result<Outcome, Error> {
         budget: caps.total,
         lenient,
         recorded,
+        span,
     };
     let ended = match reader {
         FsReader::Fat(mut reader) if args.deleted => {
@@ -444,6 +452,8 @@ struct Run {
     lenient: bool,
     /// The manifest `--check-manifest` names, read before the image was opened.
     recorded: Option<String>,
+    /// Where the filesystem is in the image.
+    span: Span,
 }
 
 /// Ask of `reader` what `mode` will ask of it, but for a file's content, and write nothing:
@@ -703,6 +713,7 @@ where
         budget,
         lenient,
         recorded,
+        span,
     } = run;
     match args.mode {
         ExtractMode::Cat(path) => {
@@ -732,7 +743,7 @@ where
             to_stdout(|out| list(&family, reader, &args.synthesis, form, lenient, out))
         }
         ExtractMode::Manifest(ref request) => {
-            record(reader, &args, request, recorded.as_deref(), lenient)
+            record(reader, &args, span, request, recorded.as_deref(), lenient)
         }
         ExtractMode::ToTar(Stream::Std) => {
             // The archive is the artifact, and it is the only thing on the standard
@@ -790,16 +801,18 @@ const STANDARD_OUTPUT: &str = "standard output";
 fn record<R: FsTree>(
     reader: &mut R,
     args: &ExtractArgs,
+    span: Span,
     request: &ManifestRequest,
     recorded: Option<&str>,
     lenient: bool,
 ) -> Result<(), Error> {
     let mut manifest = crate::manifest::requested(&args.arguments);
-    // The region `--offset` and `--length` name, and the whole image where they name none.
-    let len = filesystem_len(args)?;
+    // The region `--offset` and `--length` or `--partition` name, and the whole image where
+    // they name none.
+    let len = filesystem_len(&args.image, span)?;
     let mut image = File::open(&args.image).map_err(|e| Error::io(&args.image, e))?;
     image
-        .seek(SeekFrom::Start(args.offset))
+        .seek(SeekFrom::Start(span.offset))
         .map_err(|e| Error::io(&args.image, e))?;
     manifest
         .digest("image", image.take(len))

@@ -1,8 +1,8 @@
 # Fuzzing
 
-libFuzzer targets over the three surfaces that read input this crate did not produce: an
-image handed to a family's reader, an image nobody has named a family for, and an archive
-handed to the tar source. Each asserts the same contract — every malformed input is a
+libFuzzer targets over the four surfaces that read input this crate did not produce: an
+image handed to a family's reader, an image nobody has named a family for, a whole disk whose
+partition table is read, and an archive handed to the tar source. Each asserts the same contract — every malformed input is a
 returned error, never a crash, an out-of-range read, or an allocation sized from a number
 the input claims.
 
@@ -28,6 +28,8 @@ cargo +nightly fuzz run apfs_reader corpus/apfs_reader seeds/apfs_reader \
 cargo +nightly fuzz run image_dispatch corpus/image_dispatch \
     seeds/reader_scan seeds/fat_reader seeds/exfat_reader seeds/apfs_reader \
     -- -max_len=16777216 $limits
+cargo +nightly fuzz run partition_locate corpus/partition_locate seeds/partition_locate \
+    -- -max_len=1048576 $limits
 cargo +nightly fuzz run archive_parse corpus/archive_parse seeds/archive_parse
 ```
 
@@ -63,11 +65,11 @@ archive to mutate, either run would exercise the header check and nothing past i
 
 ## Seeds
 
-`seeds/<target>/` holds the starting inputs, one filesystem per file for the reader targets
-and one tar archive per file for the archive target. Every one is small on purpose, so the
-fuzzer mutates them quickly: the ext images are 2 to 16 MiB at a 1 KiB block size, the FAT
-and exFAT ones 2 to 16 MiB, the btrfs ones 48 to 80 MiB, and the archive
-a few members with short bodies. The images are almost entirely zeros, so the
+`seeds/<target>/` holds the starting inputs, one filesystem per file for the reader targets,
+one whole disk per file for the partition target, and one tar archive per file for the archive
+target. Every one is small on purpose, so the fuzzer mutates them quickly: the ext images are
+2 to 16 MiB at a 1 KiB block size, the FAT and exFAT ones 2 to 16 MiB, the btrfs ones 48 to
+80 MiB, the disks 1 MiB, and the archive a few members with short bodies. The images are almost entirely zeros, so the
 repository stores them in on the order of a hundred kilobytes however many megabytes they
 occupy once checked out.
 
@@ -160,6 +162,24 @@ The three APFS seeds, and the command line's APFS fixture, are what the crate's 
 `every_image_the_forge_commits_reads_whole_and_scans_clean` reads every file of each, live and
 at its snapshot. `FERROSYS_BLESS_APFS_IMAGES=1 cargo test -p ferrosys --lib apfs::forge`
 writes them again after a change to the forge that means to move them.
+- `partition_locate/` — ten whole disks of a mebibyte, each a row of the partition gates in
+  `tests/partition.rs`, which holds each seed to the bytes the pinned `sfdisk` or `parted`
+  writes for its row (`FERROSYS_BLESS_PARTITION_SEEDS=1 cargo test -p ferrosys --test
+  partition` writes them again):
+  - `gpt-3` and `gpt-7`, a GPT at 512 and at 4096 bytes a block, three partitions each, one
+    past an unused entry, with names and attribute bits;
+  - `mbr-9`, an extended partition of type `0x85` holding a chain of three logical
+    partitions, and `mbr-10`, one of type `0x0F` holding none;
+  - `apm-several-free`, an Apple partition map with entries for the free space between its
+    partitions;
+  - `gpt-my-lba`, whose primary header is the backup's, so the backup is the table;
+  - `gpt-hybrid` and `gpt-stale`, a GPT behind an MBR with and without a `0xEE` record, so
+    both readings of two tables in one sector are reachable;
+  - `mbr-chain-loop`, whose chain links back to its first EBR;
+  - `apm-beside-mbr`, an Apple partition map with an MBR's records in its block 0, which is
+    two claims.
+
+  The `image_dispatch` target reads them too, as disks detection names a table of.
 - `inspect-huge-group-count` — `ext4-min` claiming as many block groups as its 32-bit
   inode total can count, sixteen million of them, with `s_blocks_count` and
   `s_inodes_count` both agreeing with that many: the crafted superblock the
@@ -256,6 +276,14 @@ PY
   also drives `ext::rewrite_identity`, the one verb that writes into an image it was handed. A
   change it refuses must leave every byte as it was, and one it makes must leave an image that
   opens and records what was asked for.
+- `partition_locate` — `partition::locate` over the fuzzer's bytes, and `locate_with` over
+  the same bytes as a region of a longer source, once at its start and once further in. Every
+  table it answers with keeps what the module documents: each region ends inside the one read
+  or is empty, no two partitions share a number, and an anomaly's severity is its kind's. The
+  bytes past a region never change the answer, and a region further in gives the same table
+  with every offset moved, where none of its regions is clipped or out of range. Detection
+  answers with the same tables. Every count a table holds is the image's own claim, so this is
+  where an entry array, an EBR chain or a map that never ends would be found.
 - `archive_parse` — both tar entry points: `ArchiveSource::from_reader`, which reads
   every body, and `ArchiveSource::from_path`, which locates each body and leaves it on
   disk. The seeking one computes an offset from a declared size, and a PAX `size`
@@ -277,4 +305,6 @@ still reproduces it byte for byte — since a seed is the one part of this setup
 compiler to catch its drift. The image half of that check is
 `every_committed_fuzz_seed_still_opens_and_walks_without_naming_a_family` in
 `tests/seam.rs`, which opens each one through `ferrosys::open` and walks it: written in the
-crate's family-agnostic vocabulary, so one case covers every family's seeds.
+crate's family-agnostic vocabulary, so one case covers every family's seeds. The disks are
+held by `every_committed_partition_seed_is_the_disk_its_row_writes` in `tests/partition.rs`
+instead, and `ci/fuzz-seeds.sh` reads each through `detect`, which names the table it holds.

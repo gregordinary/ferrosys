@@ -14,7 +14,7 @@
 //! success is reported only once the writes are on the disk.
 
 use ferrosys::ext::{IdentityChange, rewrite_identity_at};
-use ferrosys::{DetectOptions, Family, Filesystem};
+use ferrosys::{Family, Filesystem};
 
 use crate::args::IdentityArgs;
 use crate::{Error, emit};
@@ -37,8 +37,8 @@ pub fn run(args: IdentityArgs) -> Result<(), Error> {
     // another family claims as well is refused before a byte of it is written, unless `-t`
     // names ext: the other family's structures may be the filesystem the image holds, and
     // a rewrite would write ext's fields over them.
-    let mut detect = DetectOptions::new().base(args.offset);
-    detect.len = args.length;
+    let span = crate::region::resolve(&file, &args.image, args.region, args.block_size)?;
+    let detect = span.detect_options();
     let found = if args.named_ext {
         ferrosys::detect_as(Family::Ext, &mut file, &detect)
     } else {
@@ -67,7 +67,7 @@ pub fn run(args: IdentityArgs) -> Result<(), Error> {
     change.set_checksum_seed = args.set_checksum_seed;
 
     let report =
-        rewrite_identity_at(&mut file, &change, args.offset, args.length).map_err(|source| {
+        rewrite_identity_at(&mut file, &change, span.offset, span.length).map_err(|source| {
             Error::Identity {
                 path: crate::render::path(&args.image),
                 source,

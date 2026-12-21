@@ -14,9 +14,11 @@
 //! - [`detect`](fn@detect) reads an image and reports the [`Filesystem`] family it holds, and
 //!   [`detect_with`] does the same at an offset within the source, for a partition or a
 //!   region a carver located; [`DetectError`] tells an unreadable source from an
-//!   unrecognized one.
+//!   unrecognized one, and answers a whole disk with its partition table.
 //! - [`OpenOptions`], [`ReadPolicy`], and [`Limits`] say where to look, how strictly, and
 //!   within what bounds a read may allocate.
+//! - [`partition::locate`] reads a whole disk's GPT, MBR or Apple partition map and lists its
+//!   partitions, each as the offset and length the two option types above take.
 // The bullet belongs to the builds that have the item: with no family compiled in there is
 // nothing an image could be opened as, so `open` and `FsReader` are not there to link.
 #![cfg_attr(
@@ -206,9 +208,18 @@ struct Readme;
 // Present regardless of which family backends are enabled. The root exposes only what a
 // detector or a scan produces independent of the family that answers it.
 
+// The engine both CRCs below run on: the tables a reflected polynomial gives, and the loop
+// that folds a message through them eight bytes at a time. Pure, with no family dependencies.
+mod crc;
+
 // The reflected CRC-32C primitive. The module is pure and has no family dependencies.
 mod crc32c;
 pub use crc32c::crc32c;
+
+// CRC-32/ISO-HDLC, the CRC a GPT header and its entry array carry, here beside `crc32c` for
+// the reason the digests are: a CRC is a property of a run of bytes. Compiled in every build,
+// as the partition tables it checks are.
+mod crc32;
 
 // Undoing the encodings a filesystem stores a run of bytes in fewer of them. Here beside
 // `crc32c` and for the same reason: an encoding is a property of a run of bytes rather than
@@ -335,6 +346,11 @@ mod detect;
 pub use detect::{
     DetectError, DetectOptions, Filesystem, detect, detect_all, detect_as, detect_with,
 };
+
+// Partition tables: where the regions of a whole disk are, each one the region detection and
+// every reader take. Not behind a feature: a table is the layer under every family, so every
+// build reads one, as every build detects.
+pub mod partition;
 
 // What a path is made of, and which of its components a directory can hold. Both questions
 // are asked by every family and on both sides of each of them — a source keying entries, a

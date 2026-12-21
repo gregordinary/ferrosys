@@ -30,6 +30,7 @@ use ferrosys::ext::{
 };
 use ferrosys::fat::VolumeLabel as FatVolumeLabel;
 use ferrosys::fat::{FatType, FatTypeRequest};
+use ferrosys::partition::LogicalBlock;
 use ferrosys::{AcceptedLoss, NamedChoice, Property};
 
 /// Which filesystem a `-t` value names: the family, and which variant of it.
@@ -352,6 +353,19 @@ pub fn count_u32(v: &OsStr) -> Result<u32, ValueError> {
             ValueError::NotANumber(shown(v))
         }
     })
+}
+
+/// A partition's number, as its table numbers it: a whole number from 1.
+///
+/// # Errors
+///
+/// [`ValueError::NotANumber`] if the text is not a decimal number;
+/// [`ValueError::OutOfRange`] if it is zero or does not fit in 32 bits.
+pub fn partition(v: &OsStr) -> Result<u32, ValueError> {
+    match count_u32(v)? {
+        0 => Err(ValueError::OutOfRange(shown(v))),
+        number => Ok(number),
+    }
 }
 
 /// An ownership pair, `UID:GID`, each a whole number the 32-bit on-disk fields hold.
@@ -1115,6 +1129,31 @@ pub fn apfs_volume_dir(v: &OsStr) -> Result<(u32, PathBuf), ValueError> {
     Ok((slot, PathBuf::from(dir)))
 }
 
+/// The logical block a partition table counts in, as `--block-size` names it on a verb that
+/// reads an image: 512, 1024, 2048 or 4096.
+///
+/// # Errors
+///
+/// [`ValueError::NotANumber`] or [`ValueError::OutOfRange`] if the text is no 32-bit whole
+/// number, and [`ValueError::NotOneOf`] if a table counts in no block of that many bytes.
+pub fn logical_block(v: &OsStr) -> Result<LogicalBlock, ValueError> {
+    let bytes = count_u32(v)?;
+    LogicalBlock::new(bytes)
+        .ok_or_else(|| not_a_size_of(bytes, LogicalBlock::ALL.map(LogicalBlock::bytes)))
+}
+
+/// The refusal of `bytes` where only the sizes `accepted` are taken, which it lists.
+fn not_a_size_of(bytes: u32, accepted: impl IntoIterator<Item = u32>) -> ValueError {
+    ValueError::NotOneOf {
+        value: bytes.to_string(),
+        expected: accepted
+            .into_iter()
+            .map(|size| size.to_string())
+            .collect::<Vec<_>>()
+            .join(", "),
+    }
+}
+
 /// The block size an APFS container is formatted with, given as the byte count `--block-size`
 /// took.
 ///
@@ -1122,14 +1161,8 @@ pub fn apfs_volume_dir(v: &OsStr) -> Result<(u32, PathBuf), ValueError> {
 ///
 /// [`ValueError::NotOneOf`] if a container has no block size of that many bytes.
 pub fn apfs_block_size(bytes: u32) -> Result<ApfsBlockSize, ValueError> {
-    ApfsBlockSize::new(bytes).ok_or_else(|| ValueError::NotOneOf {
-        value: bytes.to_string(),
-        expected: ApfsBlockSize::ALL
-            .iter()
-            .map(|size| size.bytes().to_string())
-            .collect::<Vec<_>>()
-            .join(", "),
-    })
+    ApfsBlockSize::new(bytes)
+        .ok_or_else(|| not_a_size_of(bytes, ApfsBlockSize::ALL.map(ApfsBlockSize::bytes)))
 }
 
 /// The macOS release whose shape an APFS container is written in: `macos14`, `macos15`,
@@ -1402,6 +1435,25 @@ mod tests {
         assert_eq!(seconds(os("1700000000")).unwrap(), 1_700_000_000);
         assert_eq!(seconds(os("-2000000000")).unwrap(), -2_000_000_000);
         assert!(matches!(seconds(os("now")), Err(ValueError::NotANumber(_))));
+    }
+
+    #[test]
+    fn a_partition_is_numbered_from_one() {
+        assert_eq!(partition(os("1")).unwrap(), 1);
+        assert_eq!(partition(os("4294967295")).unwrap(), u32::MAX);
+        // No table numbers a partition 0, so naming one names nothing.
+        assert_eq!(
+            partition(os("0")).unwrap_err().to_string(),
+            "0: out of range"
+        );
+        assert!(matches!(
+            partition(os("4294967296")),
+            Err(ValueError::OutOfRange(_))
+        ));
+        assert!(matches!(
+            partition(os("gpt:2")),
+            Err(ValueError::NotANumber(_))
+        ));
     }
 
     #[test]

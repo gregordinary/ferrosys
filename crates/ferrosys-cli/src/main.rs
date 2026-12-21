@@ -79,6 +79,7 @@ mod inspect;
 mod json;
 mod manifest;
 mod parse;
+mod region;
 mod render;
 
 use std::ffi::OsString;
@@ -86,6 +87,7 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
+use ferrosys::partition::{LocateError, Scheme, Table};
 use ferrosys::{DetectError, ManifestDifferences, ManifestError, OpenError, TreeError};
 // The directory source `--from-dir` walks with, and the failures it reports, exist on the
 // platform the library builds it for. Every other command and option is the same
@@ -98,7 +100,7 @@ use ferrosys::ext::{
     Severity,
 };
 
-use crate::args::{Command, Topic, UsageError};
+use crate::args::{Command, Region, Topic, UsageError};
 
 /// The exit codes, mirroring `e2fsck`'s.
 pub mod exit {
@@ -218,8 +220,9 @@ pub enum Error {
         /// the image's length.
         named: bool,
     },
-    /// No compiled-in family recognized the image, or more than one did, or the one `-t` named
-    /// did not, so there is no one filesystem to classify it as.
+    /// No compiled-in family recognized the image, a partition table did, more than one claim
+    /// was made, or the one family `-t` named did not, so there is no one filesystem to
+    /// classify it as.
     #[error("{path}: {source}")]
     NotDetected {
         /// The file that was opened.
@@ -492,12 +495,87 @@ pub enum Error {
         /// What the read met.
         source: Box<Error>,
     },
+    /// `--partition` named a partition, and the image's start holds no table to find it in:
+    /// none, one that does not read, or two.
+    #[error("{path}: --partition {number}: {source}")]
+    Locate {
+        /// The file that was opened.
+        path: String,
+        /// The partition that was named.
+        number: u32,
+        /// What locating the table made of the image.
+        #[source]
+        source: LocateError,
+    },
+    /// `--partition` named a number the image's partition table does not list.
+    #[error("{path}: --partition {number}: the table lists no partition {number}; {table}")]
+    NoSuchPartition {
+        /// The file that was opened.
+        path: String,
+        /// The partition that was named.
+        number: u32,
+        /// The table, with every partition it does list.
+        table: Box<Table>,
+    },
+    /// A detection over the partition `--partition` named that named no one filesystem, as it
+    /// reads over any region. A partition table it met is one inside the partition, whose
+    /// numbers `--partition` does not name, and the hint says so.
+    #[error("{0}")]
+    InPartition(Box<Error>),
 }
 
 /// What the blocks an ext filesystem keeps to grow into are, and the option that decides how
 /// many it keeps.
 const GROWTH_HEADROOM: &str = "growth headroom: `--grow none` reserves none, and `--grow SIZE` \
                                reserves only what growing to SIZE needs";
+
+/// The option that names a family to read an image as, for an image more than one claims.
+const NAME_A_FAMILY: &str =
+    "-t FAMILY reads the image as the family named, one of ext, fat, exfat, btrfs and apfs";
+
+/// The option that names one partition, for an image a partition table claims.
+const NAME_A_PARTITION: &str = "--partition N reads the partition the table numbers N";
+
+/// The options that name a region by its bytes, for an image two tables claim, or a partition
+/// holding a table of its own, where a number does not say which table it is in.
+const NAME_A_REGION: &str =
+    "--offset and --length read one partition, at the offset and for the length listed";
+
+/// The hint a detection that named no one filesystem gives: the option that names a family
+/// where a family claims the image, and the options that name a partition where a table does.
+/// A table is named by its numbers where it is the one table at the image's start, and by its
+/// regions' bytes where two tables claim the image or the table is inside the partition
+/// `--partition` named, which `in_partition` says.
+fn detect_hint(source: &DetectError, in_partition: bool) -> Option<String> {
+    let partition = |tables: &[Table]| match tables {
+        [table] if !in_partition => name_a_partition(table),
+        _ => NAME_A_REGION.to_string(),
+    };
+    match source {
+        DetectError::Partitioned { table, .. } => Some(partition(std::slice::from_ref(table))),
+        DetectError::Ambiguous {
+            families, tables, ..
+        } => match (families.is_empty(), tables.is_empty()) {
+            (false, true) => Some(NAME_A_FAMILY.to_string()),
+            (true, _) => Some(partition(tables)),
+            (false, false) => Some(format!("{NAME_A_FAMILY}; {}", partition(tables))),
+        },
+        _ => None,
+    }
+}
+
+/// The options that name one partition of `table`: `--partition N`, and `--block-size` where the
+/// table is one that only it finds, an MBR counting in blocks of more than 512 bytes.
+fn name_a_partition(table: &Table) -> String {
+    if table.scheme == Scheme::Mbr && table.block_size != 512 {
+        format!(
+            "--partition N with --block-size {} reads the partition the table numbers N",
+            table.block_size
+        )
+    } else {
+        NAME_A_PARTITION.to_string()
+    }
+}
 
 /// The two spellings that build an ext filesystem without a journal, for a hint that follows a
 /// sentence naming the journal.
@@ -528,19 +606,25 @@ impl Error {
             Error::PastBudget { named: true, .. } => {
                 Some("a larger --max-total-bytes carries this run out".to_string())
             }
-            // More than one family claims the image, and the reader is the caller's to name.
-            Error::NotDetected {
-                source: DetectError::Ambiguous { .. },
-                ..
-            }
+            // Detection named no one filesystem, and which to read is the caller's to say.
+            Error::NotDetected { source, .. }
             | Error::NotAFilesystem {
-                source: OpenError::Detect(DetectError::Ambiguous { .. }),
+                source: OpenError::Detect(source),
                 ..
-            } => Some(
-                "-t FAMILY reads the image as the family named, one of ext, fat, exfat, btrfs \
-                 and apfs"
-                    .to_string(),
-            ),
+            } => detect_hint(source, false),
+            Error::InPartition(within) => match &**within {
+                Error::NotDetected { source, .. }
+                | Error::NotAFilesystem {
+                    source: OpenError::Detect(source),
+                    ..
+                } => detect_hint(source, true),
+                other => other.hint(),
+            },
+            // Two tables claim the image, and a number names a partition in either.
+            Error::Locate {
+                source: LocateError::Ambiguous { .. },
+                ..
+            } => Some(NAME_A_REGION.to_string()),
             // The growth reservation is part of group 0's overhead, and on a small
             // filesystem it can be most of it. `--grow` is what decides it.
             // So is it of every group an ext2 or ext3 filesystem keeps a descriptor copy in.
@@ -720,6 +804,10 @@ impl Error {
             // i/o failure under an extraction does not.
             Error::SourceFailed { .. } => exit::OPERATIONAL,
             Error::InImage { source, .. } => source.exit_code(),
+            Error::InPartition(source) => source.exit_code(),
+            // The partition named is not one the image's table gives: a command that cannot be
+            // carried out, as a volume `--volume` names that the container does not hold is.
+            Error::Locate { .. } | Error::NoSuchPartition { .. } => exit::OPERATIONAL,
         }
     }
 
@@ -745,6 +833,22 @@ impl Error {
             }
         } else {
             self
+        }
+    }
+
+    /// This failure, from a read of the region `region` names: a detection over a partition
+    /// `--partition` named that named no one filesystem is marked as one, for its hint.
+    fn in_partition(self, region: Region) -> Self {
+        match (region, &self) {
+            (
+                Region::Partition(_),
+                Error::NotDetected { .. }
+                | Error::NotAFilesystem {
+                    source: OpenError::Detect(_),
+                    ..
+                },
+            ) => Error::InPartition(Box::new(self)),
+            _ => self,
         }
     }
 
@@ -1013,15 +1117,23 @@ fn run(argv: Vec<OsString>, source_date_epoch: Option<OsString>) -> Result<Outco
         // reports what it read past, and its verdict is the threshold's.
         Command::Extract(a) => {
             let image = render::path(&a.image);
-            return extract::run(a).map_err(|e| e.in_image(&image));
+            let region = a.region;
+            return extract::run(a).map_err(|e| e.in_image(&image).in_partition(region));
         }
         Command::Format(a) => format::run(*a)?,
         Command::Inspect(a) => {
             let image = render::path(&a.image);
-            inspect::run(a).map_err(|e| e.in_image(&image))?;
+            let region = a.region;
+            inspect::run(a).map_err(|e| e.in_image(&image).in_partition(region))?;
         }
-        Command::Detect(a) => detect::run(a)?,
-        Command::Identity(a) => identity::run(a)?,
+        Command::Detect(a) => {
+            let region = a.region;
+            detect::run(a).map_err(|e| e.in_partition(region))?;
+        }
+        Command::Identity(a) => {
+            let region = a.region;
+            identity::run(a).map_err(|e| e.in_partition(region))?;
+        }
         // Help and the version are what the run was asked to produce, so they are the
         // artifact and go to the standard output.
         Command::Help(topic) => emit(help(topic).as_bytes())?,
@@ -1514,6 +1626,12 @@ options:
                        partition's length. Nothing past them is read, so a filesystem
                        longer than its partition is reported as truncated. Without it the
                        filesystem may run to the end of the file
+  --partition N        the partition numbered N in the GPT, MBR or Apple partition map at
+                       the start of the file, as `detect` lists them: its offset and
+                       length, in place of --offset and --length
+  --block-size N       the logical block a GPT or MBR in the file counts in, as a device
+                       of that block is read: 512, 1024, 2048 or 4096. Without it a GPT
+                       is looked for at each, and an MBR counts in 512-byte sectors
   -t FAMILY            read the image as FAMILY — ext, fat, exfat, btrfs or apfs —
                        without asking which family claims it. An image more than one
                        family claims is refused, naming them, unless this names the one
@@ -1578,14 +1696,16 @@ const EXTRACT_HELP: &str = "\
 ferrosys extract — read a filesystem's contents back out
 
 usage:
-  ferrosys extract [--offset N [--length N]] IMAGE --to-tar FILE|-
-  ferrosys extract [--offset N [--length N]] IMAGE --to-dir DIR
-  ferrosys extract [--offset N [--length N]] IMAGE --cat PATH
-  ferrosys extract [--offset N [--length N]] IMAGE --stat PATH [--json]
-  ferrosys extract [--offset N [--length N]] IMAGE --list [--json|--bodyfile]
-  ferrosys extract [--offset N [--length N]] IMAGE --deleted --list|--to-tar|--to-dir ...
-  ferrosys extract [--offset N [--length N]] IMAGE --manifest FILE
-  ferrosys extract [--offset N [--length N]] IMAGE --check-manifest FILE
+  ferrosys extract [REGION] IMAGE --to-tar FILE|-
+  ferrosys extract [REGION] IMAGE --to-dir DIR
+  ferrosys extract [REGION] IMAGE --cat PATH
+  ferrosys extract [REGION] IMAGE --stat PATH [--json]
+  ferrosys extract [REGION] IMAGE --list [--json|--bodyfile]
+  ferrosys extract [REGION] IMAGE --deleted --list|--to-tar|--to-dir ...
+  ferrosys extract [REGION] IMAGE --manifest FILE
+  ferrosys extract [REGION] IMAGE --check-manifest FILE
+
+REGION is --offset N [--length N], or --partition N, either with --block-size N.
 
 exactly one of:
   --to-tar FILE|-      write the whole tree as a tar archive; `-` writes the standard
@@ -1648,6 +1768,13 @@ options:
   --offset N           where the filesystem begins within the file
   --length N           how many bytes from the offset on are the filesystem's; nothing
                        past them is read
+  --partition N        the partition numbered N in the GPT, MBR or Apple partition map at
+                       the start of the file, as `detect` lists them: its offset and
+                       length, in place of --offset and --length. A manifest records the
+                       option as given and the partition's bytes
+  --block-size N       the logical block a GPT or MBR in the file counts in, as a device
+                       of that block is read: 512, 1024, 2048 or 4096. Without it a GPT
+                       is looked for at each, and an MBR counts in 512-byte sectors
   -t FAMILY            read the image as FAMILY — ext, fat, exfat, btrfs or apfs —
                        whatever other families claim it. An image more than one family
                        claims is refused, naming them, unless this names the one to read.
@@ -1772,7 +1899,8 @@ const DETECT_HELP: &str = "\
 ferrosys detect — say which filesystem an image holds
 
 usage:
-  ferrosys detect [--offset N [--length N]] [-t FAMILY] [--json] IMAGE
+  ferrosys detect [--offset N [--length N] | --partition N] [--block-size N] [-t FAMILY]
+                  [--json] IMAGE
 
 options:
   --offset N           where the filesystem begins within the file, for a partition inside
@@ -1780,20 +1908,32 @@ options:
                        optionally suffixed K, M, G, or T
   --length N           how many bytes from the offset on the region holds; nothing past
                        them is read
+  --partition N        the partition numbered N in the GPT, MBR or Apple partition map at
+                       the start of the file, as a whole disk's answer lists them: its
+                       offset and length, in place of --offset and --length
+  --block-size N       the logical block a GPT or MBR in the file counts in, as a device
+                       of that block is read: 512, 1024, 2048 or 4096. Without it a GPT
+                       is looked for at each, and an MBR counts in 512-byte sectors
   -t FAMILY            answer whether FAMILY — ext, fat, exfat, btrfs or apfs — claims the
                        image, and as which variant
-  --json               report as JSON rather than as one word, with every family that
-                       claims the image listed under `claims`
+  --json               report as JSON rather than as one word, with every claim on the
+                       image, a family's or a partition table's, listed under `claims`
 
 The answer is one word on the standard output — ext2, ext3, ext4, fat12, fat16, fat32,
 exfat, btrfs, apfs, or `unrecognized` — so it reads well in a shell test. For every family
 this tool writes, it is the same word `format -t` takes.
-An unrecognized image exits 8, since there is no filesystem to have an opinion about. So
-does one more than one family claims, which is answered `ambiguous`: a filesystem made over
-another can leave the first one's structures where the second writes nothing, and the image
-alone does not say which it holds. -t names the family to read it as. One
-further word, `unknown`, is the answer when the library classifies a family this build has
-no name for: something recognized the image, so calling it unrecognized would be wrong.
+An unrecognized image exits 8, since there is no filesystem to have an opinion about.
+A whole disk is answered with its partition table's scheme, gpt, mbr or apm, and a line
+for each partition after it: its number, its offset and length in bytes, and the word this
+command answers for that region. It exits 8 as well, since it holds partitions rather than
+a filesystem, and --partition N names the one to read. With --json, `table` holds each
+partition in its table's own words beside what it holds, and what the table holds out of
+the ordinary. An image more than one claim is made on is answered `ambiguous`
+and exits 8: a filesystem made over another, or over a partitioned disk, can leave the first
+one's structures where the second writes nothing, and the image alone does not say which it
+holds. -t names the family to read it as. One further word, `unknown`, is the answer when
+the library classifies a family this build has no name for: something recognized the image,
+so calling it unrecognized would be wrong.
 
 This asks what an image *is*, not whether it is sound: an image with a quirk `inspect` would
 refuse still classifies here. Use `inspect` to be told whether a filesystem is well-formed.
@@ -1811,6 +1951,12 @@ options:
   --length N           how many bytes from the offset on are the filesystem's: the
                        partition's length. Nothing past them is read or written, so a
                        filesystem longer than its partition is refused untouched
+  --partition N        the partition numbered N in the GPT, MBR or Apple partition map at
+                       the start of the file, as `detect` lists them: its offset and
+                       length, in place of --offset and --length
+  --block-size N       the logical block a GPT or MBR in the file counts in, as a device
+                       of that block is read: 512, 1024, 2048 or 4096. Without it a GPT
+                       is looked for at each, and an MBR counts in 512-byte sectors
   -t ext               rewrite the image as ext without asking which family claims it. An
                        image another family claims as well is refused untouched unless
                        this is given

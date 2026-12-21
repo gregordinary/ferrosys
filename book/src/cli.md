@@ -1301,6 +1301,28 @@ $ ferrosys inspect --offset 1M --length 16M disk.img
 
 `detect`, `extract` and `identity` take the same pair.
 
+`--partition N` names a partition by the number the disk's partition table gives it, as
+`detect` lists a whole disk. Its offset and length are the region read, so it takes the place
+of both options and is refused beside either:
+
+```console
+ferrosys inspect --partition 2 disk.img
+```
+
+A number the table does not list is refused, and the message lists the ones it does.
+
+`--block-size N` names the logical block the disk's GPT or MBR counts in, one of 512, 1024,
+2048 and 4096 bytes. An image records none. Without it, a GPT is looked for at each size, and an
+MBR counts in 512-byte sectors. An MBR written for a device of 4096 bytes a block counts in those
+blocks, and reads with `--block-size 4096`:
+
+```console
+ferrosys inspect --block-size 4096 --partition 2 disk.img
+```
+
+An Apple partition map records its own block, so it needs no option. Where a table is one only
+`--block-size` finds, `detect`'s hint names it beside `--partition N`.
+
 ## `extract`
 
 Exactly one of six things comes out.
@@ -1791,8 +1813,8 @@ ferrosys extract disk.img --offset 1M --length 512M --manifest disk.manifest
 ```
 
 `arguments` holds the arguments as given, without the image's path and the two manifest
-options. `image` is the length and SHA-256 of the bytes the filesystem is read from: the region
-`--offset` and `--length` name, or the whole file. `read` says how the filesystem was read, as a
+options. `image` is the length and SHA-256 of the bytes the filesystem is read from. They are
+the region `--offset` and `--length` name, the partition `--partition` names, or the whole file. `read` says how the filesystem was read, as a
 JSON listing ends by saying. Each entry of the tree an extraction writes follows in path order,
 with the fields `format --manifest` gives an entry of its source.
 
@@ -1941,9 +1963,11 @@ $ ferrosys detect esp.img
 fat32
 ```
 
-One word goes to the standard output, so it reads well in a shell test. That word is
-`ext2`, `ext3`, `ext4`, `fat12`, `fat16`, `fat32`, `exfat`, `btrfs`, `apfs`, or
-`unrecognized`. `--json` produces a document instead.
+One word goes to the first line of the standard output, so it reads well in a shell test. That
+word is `ext2`, `ext3`, `ext4`, `fat12`, `fat16`, `fat32`, `exfat`, `btrfs`, `apfs`, or
+`unrecognized`. A whole disk is answered with its partition table's scheme, and its partitions
+follow (below). `--json` produces a
+document instead.
 
 For every family it is the same word `format -t` takes. What `detect` says about an image is
 therefore what you would type to write another like it. `--offset` points it at a partition
@@ -1955,6 +1979,43 @@ wrong word for it.
 
 Every family is asked, and an image one family claims is that family's. An image two
 families claim is answered `ambiguous`, and exits 8 as an unrecognized one does.
+
+A partition table is asked as well: GPT, MBR, or the Apple partition map. A whole disk is
+answered with its table's scheme, `gpt`, `mbr` or `apm`, then a line for each partition. A line
+holds the partition's number, its offset and length in bytes, and the word `detect` answers for
+that region. The disk exits 8, since it holds partitions rather than a filesystem. Here is
+`detect disk.img` on a disk whose MBR holds an ext4 in its first partition:
+
+```text
+mbr
+1 1048576 16777216 ext4
+ferrosys: disk.img: a partition table claims this image, and no filesystem does; mbr at 512 bytes a block: 1 at 1048576 for 16777216 bytes
+hint: --partition N reads the partition the table numbers N
+```
+
+`detect --partition 1 disk.img` then answers `ext4`, as `--offset 1048576 --length 16777216`
+does. A partition's number is the one its table gives it, which is the number the Linux kernel
+names it by:
+
+- A GPT partition is its entry's index, from 1.
+- An MBR record is its slot, from 1 to 4, and a logical partition is its place in the chain,
+  from 5. An empty slot's number goes unused.
+- An APM partition is its entry's index in the map, from 1. The map's own entry and each entry
+  for free space are numbered too.
+
+An extended partition is listed with its slot. Its region begins with the chain's first EBR,
+which reads as an MBR of its own, so `detect` answers `mbr` for it. A table inside a partition
+counts its own numbers, and its regions are named by `--offset` and `--length`. The standard
+error names what the disk's table holds out of the ordinary, such as a damaged backup header.
+
+`--json` gives a whole disk the family `partitioned` and the scheme as its variant. Its `table`
+holds the scheme, the block, each partition, and the table's `anomalies`. A partition carries its
+`number`, `offset` and `length`, its `type` and `name`, and the fields its scheme keeps. Beside
+them are `family`, `variant` and `claims`, as `detect --json` answers for that region.
+
+A table and a filesystem both claiming one image is answered `ambiguous`, as two families are. A
+filesystem made over a whole partitioned disk can leave the GPT's backup header in its last
+sector. With no MBR in front of it, such a GPT gives way to the filesystem, which is the answer.
 
 A filesystem made over another can leave the first one's structures where the second writes
 nothing. An ext superblock in the space a btrfs leaves unused is one. A medium that held a
@@ -2035,8 +2096,8 @@ At least one of `--uuid`, `--label`, and `--set-checksum-seed` is required. A ru
 write nothing is a command line that meant to say something.
 
 `--offset` and `--length` point it at a filesystem inside a whole-disk image, as every
-image-reading verb takes them. Nothing past the length is read or written, and a filesystem
-longer than the length is refused untouched. This command
+image-reading verb takes them, and so does `--partition N`. Nothing past the region's end is read
+or written, and a filesystem longer than its region is refused untouched. This command
 rewrites ext identity fields. Pointed at a sound volume of another family, it refuses with
 the word `detect` prints for what the image holds. The volume is fine and the request does
 not apply to it. That is a different verdict from a damaged filesystem, and it carries a

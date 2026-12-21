@@ -24,8 +24,8 @@ use crate::policy::OpenOptions;
 /// An open filesystem, as whichever family claimed the image.
 ///
 /// Present only in a build that compiles in at least one family: with none, there is
-/// nothing an image could be opened as, and [`detect`](fn@crate::detect) already answers
-/// [`Unrecognized`](crate::DetectError::Unrecognized) for every source.
+/// nothing an image could be opened as, and [`detect`](fn@crate::detect) names no family for
+/// any source.
 ///
 /// Each variant carries that family's own reader, whole: nothing is hidden behind a common
 /// interface, so a caller that has matched its way to one has everything that family
@@ -82,8 +82,8 @@ impl<R> FsReader<R> {
 #[derive(Clone, PartialEq, Eq, Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum OpenError {
-    /// No family this build compiles in recognized the image, or the source could not be
-    /// read at all.
+    /// Detection named no one family for the image — nothing claimed it, a partition table
+    /// did, or more than one claim was made — or the source could not be read at all.
     #[error(transparent)]
     Detect(#[from] crate::detect::DetectError),
     /// A family recognized the image and its reader then refused it — under
@@ -125,9 +125,10 @@ fn refusal(reason: &crate::tree::TreeError) -> String {
 ///
 /// # Errors
 ///
-/// [`OpenError::Detect`] when the source cannot be read or no compiled-in family recognizes
-/// it, and [`OpenError::Refused`] when a family recognized the image and then refused to
-/// read it.
+/// [`OpenError::Detect`] when the source cannot be read, or when detection names no one family
+/// for it: nothing claims it, a partition table does, or more than one claim is made. A whole
+/// disk is refused with its table, whose partitions are each the region to open.
+/// [`OpenError::Refused`] when a family recognized the image and then refused to read it.
 pub fn open<R: Read + Seek>(src: R) -> Result<FsReader<R>, OpenError> {
     open_with(src, &OpenOptions::new())
 }
@@ -149,9 +150,10 @@ pub fn open<R: Read + Seek>(src: R) -> Result<FsReader<R>, OpenError> {
 ///
 /// # Errors
 ///
-/// [`OpenError::Detect`] when the source cannot be read or no compiled-in family recognizes
-/// it, and [`OpenError::Refused`] when a family recognized the image and then refused to
-/// read it.
+/// [`OpenError::Detect`] when the source cannot be read, or when detection names no one family
+/// for it: nothing claims it, a partition table does, or more than one claim is made. A whole
+/// disk is refused with its table, whose partitions are each the region to open.
+/// [`OpenError::Refused`] when a family recognized the image and then refused to read it.
 pub fn open_with<R: Read + Seek>(
     mut src: R,
     options: &OpenOptions,

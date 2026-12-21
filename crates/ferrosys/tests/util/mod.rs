@@ -7,14 +7,15 @@
 //! module is the single copy: how a host tool is probed, how it is invoked, and how
 //! a checker's verdict is read.
 //!
-//! Six upstreams are pinned here, one per family of gate: `e2fsprogs` for ext,
+//! Eight upstreams are pinned here, one per family of gate: `e2fsprogs` for ext,
 //! `dosfstools` for FAT's formatter and checker, `mtools` for reading and populating a
 //! FAT image held in a plain file, `exfatprogs` for exFAT, relan/exfat's `libexfat` for
 //! the one role `exfatprogs` has no tool for — filling a volume — and `btrfs-progs` for
-//! btrfs. Every one of them decides whether an image this crate wrote is acceptable, or
-//! what an image it must read looks like, so every one is held to an exact version — an
-//! upstream that changed its mind between releases would otherwise turn a distribution
-//! upgrade into a phantom regression here.
+//! btrfs. Partition tables have two: `util-linux`'s `sfdisk` for GPT and MBR, and GNU
+//! `parted` for the Apple partition map. Every one of them decides whether an image this
+//! crate wrote is acceptable, or what an image it must read looks like, so every one is held
+//! to an exact version — an upstream that changed its mind between releases would otherwise
+//! turn a distribution upgrade into a phantom regression here.
 //!
 //! APFS's oracle is macOS, which none of these runs, so its gate reads a corpus instead: the
 //! containers macOS made and its listings of them, one hashed release that
@@ -127,6 +128,15 @@ pub const RELAN_EXFAT_VERSION: &str = "1.4.0";
 /// release rather than a format.
 pub const BTRFS_PROGS_VERSION: &str = "7.1";
 
+/// The `util-linux` release whose `sfdisk` the partition gates are written against: it writes
+/// a GPT or an MBR, an extended partition's chain included, from a script, and reads the table
+/// back as JSON. `ci/build-util-linux.sh` builds exactly this version.
+pub const UTIL_LINUX_VERSION: &str = "2.42.4";
+
+/// The GNU `parted` release the partition gates write Apple partition maps with, and read
+/// them back through. `ci/build-parted.sh` builds exactly this version.
+pub const PARTED_VERSION: &str = "3.8";
+
 /// A suite whose tools are held to an exact version, and how each of them says so.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Suite {
@@ -136,6 +146,8 @@ enum Suite {
     Exfatprogs,
     RelanExfat,
     BtrfsProgs,
+    UtilLinux,
+    Parted,
 }
 
 impl Suite {
@@ -147,6 +159,8 @@ impl Suite {
             Suite::Exfatprogs => EXFATPROGS_VERSION,
             Suite::RelanExfat => RELAN_EXFAT_VERSION,
             Suite::BtrfsProgs => BTRFS_PROGS_VERSION,
+            Suite::UtilLinux => UTIL_LINUX_VERSION,
+            Suite::Parted => PARTED_VERSION,
         }
     }
 
@@ -174,6 +188,9 @@ impl Suite {
     /// suite whose line ends at the version, so the terminator has to be the end of the
     /// line: upstream ships point releases — `v6.16.1` beside `v6.16` — and a bare
     /// `btrfs-progs v7.1` is a prefix of `btrfs-progs v7.1.1`.
+    ///
+    /// `util-linux` and `parted` end their version at the line's end too, for the same reason:
+    /// `sfdisk from util-linux 2.42.4` and `parted (GNU parted) 3.8`, each followed by more.
     fn marker(self, name: &str) -> String {
         let version = self.version();
         match self {
@@ -184,6 +201,8 @@ impl Suite {
             Suite::RelanExfat => format!("{name} (relan/exfat) {version}"),
             Suite::BtrfsProgs if name == "btrfs" => format!("btrfs-progs v{version}\n"),
             Suite::BtrfsProgs => format!("{name}, part of btrfs-progs v{version}\n"),
+            Suite::UtilLinux => format!("{name} from util-linux {version}\n"),
+            Suite::Parted => format!("{name} (GNU parted) {version}\n"),
         }
     }
 }
@@ -237,6 +256,8 @@ const PINNED: &[(&str, Suite, &[&str])] = &[
     ("btrfs", Suite::BtrfsProgs, &["--version"]),
     ("btrfstune", Suite::BtrfsProgs, &["--version"]),
     ("btrfs-image", Suite::BtrfsProgs, &["--version"]),
+    ("sfdisk", Suite::UtilLinux, &["--version"]),
+    ("parted", Suite::Parted, &["--version"]),
 ];
 
 fn pinned(name: &str) -> Option<(Suite, &'static [&'static str])> {

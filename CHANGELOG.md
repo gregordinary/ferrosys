@@ -26,6 +26,15 @@ These are the changes a caller can see:
   `deviations` and `more_deviations`.
 - `open_as` answers `DetectError::NotClaimed` for an image the family named does not claim, and
   the commands that take `-t` exit 8 for one. `ferrosys identity -t` takes `ext` alone.
+- `detect`, `detect_with`, `detect_all` and `open` answer a whole disk with
+  `DetectError::Partitioned`, carrying its partition table, where they answered `Unrecognized`.
+  An image a filesystem and a table both claim, or two tables, is `DetectError::Ambiguous`, whose
+  `tables` lists each beside `families`. A GPT read with no MBR in sector 0, as a filesystem
+  formatted over a whole partitioned disk leaves one, claims the image only where no filesystem
+  does. A later copy of a btrfs superblock is asked only where no table claims the image either.
+  `ferrosys detect` answers a whole disk with its table's scheme, `gpt`, `mbr` or `apm`, then a
+  line for each partition: its number, offset and length, and what it holds. It exits 8. `--json`
+  names it `partitioned`, lists the table among the `claims`, and holds it under `table`.
 - A source that ends before its filesystem does is `TreeError::Malformed` in every family, and
   each reader names the place it ends at: `SourceEnds` in FAT, exFAT, btrfs and APFS.
 - A strict open refuses a source shorter than the filesystem it holds, in every family: as
@@ -214,6 +223,29 @@ These are the changes a caller can see:
 
 ### Added
 
+- **`partition::locate` and `partition::locate_with`** read a whole disk's GPT, MBR or Apple
+  partition map and list its partitions, each numbered by its table's own slot and given as the
+  offset and length `DetectOptions` and `OpenOptions` take. A GPT is found at 512, 1024, 2048 or
+  4096 bytes a block, and an Apple partition map in the block its first block records, as macOS's
+  own tools write them. Each extended partition of an MBR is read through its chain of logical
+  partitions, in slot order and numbered on, as the Linux kernel numbers them. What a table holds
+  out of the ordinary, a GPT's damaged or misplaced backup header, a hybrid MBR or a stale GPT
+  behind an MBR among it, is a `partition::Anomaly`. Two tables claiming one disk are
+  `LocateError::Ambiguous`, each listed with its partitions. A `Table` and an `Anomaly` display as
+  a message names them, and `AnomalyKind::as_str` and `Role::as_str` give their words.
+- **`DetectOptions::block_size` and `partition::LogicalBlock`** name the logical block a GPT or an
+  MBR counts in: 512, 1024, 2048 or 4096 bytes. Named, both are read in that block alone, as a
+  device of that block is read; an MBR is otherwise counted in 512-byte sectors.
+- **`--partition N`** on `ferrosys detect`, `inspect`, `extract` and `identity` reads the
+  partition the table at the image's start numbers `N`, in place of `--offset` and `--length`. A
+  number the table does not list is refused with the ones it does, and a manifest records the
+  option and the partition's bytes. `detect --json` holds a whole disk's `table`: each partition's
+  region, its type, name and the fields its scheme keeps, what it holds, and the table's
+  anomalies.
+- **`--block-size N`** on the same four verbs names the logical block a GPT or an MBR in the image
+  counts in, as a device of that block is read: an MBR that macOS's tools wrote on a device of
+  4096 bytes a block reads with `--block-size 4096`. The hint names it where a table is one only
+  it finds.
 - **`FsTree::passed_deviations` and `PassedDeviations`**: what a lenient read met and went on
   past, each place once and up to a bound. `FsTree::read_on_past` is how a sink asks a reader to.
 - **`write_content`** writes one file at its whole length to any writer, as the sinks do.

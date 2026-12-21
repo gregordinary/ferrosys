@@ -7,18 +7,19 @@
 //! a struct definition.
 //!
 //! The unsuffixed helpers are little-endian, because nearly every word this crate touches is.
-//! The `_be` pair is for the jbd2 log superblock, which is the one structure in any of these
-//! formats whose byte order is not its filesystem's — and it is here rather than beside that
-//! structure for the same reason the rest are here: a second spelling of "four bytes, most
-//! significant first" is a second place for an offset to be wrong.
+//! The `_be` helpers are for the two structures here written most significant byte first: the
+//! jbd2 log superblock, whose byte order is not its filesystem's, and the Apple partition map.
+//! They are here rather than beside those structures for the same reason the rest are here: a
+//! second spelling of "four bytes, most significant first" is a second place for an offset to
+//! be wrong.
 //!
 //! # What is compiled where
 //!
-//! [`get_u16`] and [`get_u32`] are always compiled, because the POSIX ACL boundary form is a
-//! fixed little-endian record and the family-agnostic substrate parses one whether or not a
-//! family is present. Everything else serializes a family's on-disk structures and is
-//! compiled where a family is — the 64-bit pair where exFAT or btrfs is, those being the
-//! formats here whose fields are 64 bits wide rather than split across two 32-bit halves.
+//! The readers a partition table is read with — [`get_u16`], [`get_u32`], [`get_u64`],
+//! [`get_u16_be`] and [`get_u32_be`] — are always compiled, because every build reads a table,
+//! and the family-agnostic substrate parses the POSIX ACL boundary form, a fixed little-endian
+//! record, with the first two. Everything else serializes a family's on-disk structures and is
+//! compiled where a family is.
 //!
 //! They live at the crate root because the families compute them identically — the same
 //! bytes in the same order with nothing interpreted — which is the whole test for whether
@@ -63,12 +64,6 @@ pub(crate) fn get_u24(buf: &[u8], off: usize) -> u32 {
 
 /// Read one little-endian `u64` at `off`.
 #[inline]
-#[cfg(any(
-    feature = "ext",
-    feature = "exfat",
-    feature = "btrfs",
-    feature = "apfs"
-))]
 pub(crate) fn get_u64(buf: &[u8], off: usize) -> u64 {
     u64::from_le_bytes([
         buf[off],
@@ -80,6 +75,12 @@ pub(crate) fn get_u64(buf: &[u8], off: usize) -> u64 {
         buf[off + 6],
         buf[off + 7],
     ])
+}
+
+/// Read one big-endian `u16` at `off`: an Apple partition map's signatures and block size.
+#[inline]
+pub(crate) fn get_u16_be(buf: &[u8], off: usize) -> u16 {
+    u16::from_be_bytes([buf[off], buf[off + 1]])
 }
 
 /// Read one big-endian `u32` at `off`.

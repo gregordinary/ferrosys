@@ -14,6 +14,28 @@
 //! `mkfs.exfat` at every size tried): the btrfs superblock at 64 KiB outlives the format, and
 //! each filesystem's own checker accepts the image.
 //!
+//! # A whole disk
+//!
+//! A region may hold a partition table where a filesystem would be: a whole disk, whose
+//! filesystems are in its partitions. The table is asked as every family is, by
+//! [`partition::locate_with`](crate::partition::locate_with) over the same region, and a table
+//! that reads is a claim beside the families'. Where it is the only one, [`detect`] answers
+//! [`DetectError::Partitioned`], carrying the table, and each partition's offset and length are
+//! the region to detect its filesystem in. Where a family or a second table claims the region as
+//! well, the answer is [`DetectError::Ambiguous`], naming every claim. A btrfs superblock written
+//! before a disk was partitioned can outlive the table written in front of it, and then the
+//! region holds the structures of two things, and the caller says which it reads.
+//!
+//! A filesystem formatted over a whole partitioned disk can leave the GPT's backup header in the
+//! last block, with its own boot sector where the protective MBR was. A GPT read with no MBR in
+//! sector 0 (an anomaly of kind [`SectorZero`](crate::partition::AnomalyKind::SectorZero)) is
+//! therefore no claim where a family claims the region, and the filesystem is the answer. Where
+//! no family claims it, the GPT does, so a disk whose first sectors were zeroed is still
+//! answered with its partitions.
+//!
+//! A table's structures that refuse to read claim nothing here, and
+//! [`partition::locate_with`](crate::partition::locate_with) says what they are and why.
+//!
 //! Detection is deliberately more forgiving than reading. A classifier answers "what is
 //! this", and an image that is recognizably ext but not conformant is still ext — so a
 //! quirk that a strict read refuses is not allowed to turn into "unrecognized", which
@@ -101,9 +123,12 @@ impl Filesystem {
             Filesystem::Apfs => crate::finding::Family::Apfs,
         }
     }
+}
 
+impl Filesystem {
     /// The word this classification is named by: the finer one where the family has one —
-    /// `ext4`, `fat32` — and the family's own otherwise.
+    /// `ext4`, `fat32` — and the family's own otherwise. A build with no family has no
+    /// classification to name.
     fn word(self) -> &'static str {
         match self {
             #[cfg(feature = "ext")]
@@ -145,13 +170,21 @@ pub struct DetectOptions {
     /// Detection reads through the region alone: the source ends at the region's end, so no
     /// byte past it is read as the filesystem's.
     pub len: Option<u64>,
+    /// The logical block a GPT or an MBR in the region counts in, or `None` to look for a GPT
+    /// under each [`LogicalBlock`](crate::partition::LogicalBlock) and count an MBR in 512-byte
+    /// sectors. A filesystem records its own block, so no family reads this.
+    pub block_size: Option<crate::partition::LogicalBlock>,
 }
 
 impl DetectOptions {
     /// Detect at the start of the source.
     #[must_use]
     pub const fn new() -> Self {
-        Self { base: 0, len: None }
+        Self {
+            base: 0,
+            len: None,
+            block_size: None,
+        }
     }
 
     /// Detect a filesystem that begins `base` bytes into the source.
@@ -167,14 +200,22 @@ impl DetectOptions {
         self.len = Some(len);
         self
     }
+
+    /// Read a GPT or an MBR in the region in `block`-byte logical blocks, as a device of that
+    /// block is read.
+    #[must_use]
+    pub const fn block_size(mut self, block: crate::partition::LogicalBlock) -> Self {
+        self.block_size = Some(block);
+        self
+    }
 }
 
 /// A failure detecting the filesystem in an image.
 ///
 /// Detection answers which family an image holds, not what a specific family's reader
-/// makes of it, so its failures are the two a classifier has: the source could not be
-/// read, or nothing recognized it. A family's own reader reports the detail behind an
-/// unrecognized image.
+/// makes of it, so its failures are a classifier's: the source could not be read, or it
+/// holds no one filesystem — nothing claims it, a partition table does, or more than one
+/// claim is made. A family's own reader reports the detail behind an unrecognized image.
 #[derive(Clone, PartialEq, Eq, Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum DetectError {
@@ -200,15 +241,33 @@ pub enum DetectError {
         FamiliesLeftOut
     )]
     Unrecognized,
-    /// More than one compiled-in family claims the image, each finding its own structures
-    /// where it looks for them, so the source alone does not say which filesystem it holds.
-    /// [`detect_all`] lists the claims; a caller that knows which filesystem the image holds
-    /// opens that family's reader.
-    #[error("{} each claim this image", Claims(.families))]
+    /// The image is a whole disk: a partition table claims it, and no compiled-in family does.
+    ///
+    /// The table is what [`partition::locate_with`](crate::partition::locate_with) reads over
+    /// the same region. Each of its partitions is a region of its own, and the filesystem in one
+    /// is detected or opened with [`DetectOptions::base`] and [`DetectOptions::len`] set to the
+    /// partition's offset and length.
+    #[error(
+        "a partition table claims this image, and no filesystem does; {}",
+        .table
+    )]
+    #[non_exhaustive]
+    Partitioned {
+        /// The table, with every partition it lists.
+        table: crate::partition::Table,
+    },
+    /// More than one claim is made: by two families, by a family and a partition table, or by
+    /// two tables, each finding its own structures where it looks for them, so the source alone
+    /// does not say what it holds. A caller that knows which filesystem the image holds opens
+    /// that family's reader, and one that knows it is a disk names a partition's region from a
+    /// table listed here.
+    #[error("{}", Claims(.families, .tables))]
     #[non_exhaustive]
     Ambiguous {
         /// Every family that claims the image, in the order [`detect_all`] lists them.
         families: Vec<Filesystem>,
+        /// Every partition table that claims the image, each with every partition it lists.
+        tables: Vec<crate::partition::Table>,
     },
     /// The one family asked does not claim the image: what it holds, if anything, is another
     /// filesystem. A statement about the question, and none about the image.
@@ -220,22 +279,32 @@ pub enum DetectError {
     },
 }
 
-/// The families of an ambiguous claim, as a sentence lists them: `ext4 and btrfs`.
-struct Claims<'a>(&'a [Filesystem]);
+/// The claims of an ambiguous image, as a sentence lists them — `ext4 and btrfs`, `fat32 and
+/// gpt` — followed by each table's partitions as its [`Display`](std::fmt::Display) writes them.
+struct Claims<'a>(&'a [Filesystem], &'a [crate::partition::Table]);
 
 impl std::fmt::Display for Claims<'_> {
-    #[cfg_attr(
-        not(any(
-            feature = "ext",
-            feature = "fat",
-            feature = "exfat",
-            feature = "btrfs",
-            feature = "apfs"
-        )),
-        allow(unused_variables, unreachable_code)
-    )]
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        for (at, claim) in self.0.iter().enumerate() {
+        let Claims(families, tables) = *self;
+        let words: Vec<&str> = families
+            .iter()
+            .map(|family| family.word())
+            .chain(tables.iter().map(|table| table.scheme.as_str()))
+            .collect();
+        write!(f, "{} each claim this image", Words(&words))?;
+        for table in tables {
+            write!(f, "; {table}")?;
+        }
+        Ok(())
+    }
+}
+
+/// Words as a sentence lists them: `ext4`, `ext4 and btrfs`, `fat32, gpt and apm`.
+pub(crate) struct Words<'a>(pub(crate) &'a [&'a str]);
+
+impl std::fmt::Display for Words<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (at, word) in self.0.iter().enumerate() {
             if at > 0 {
                 f.write_str(if at + 1 == self.0.len() {
                     " and "
@@ -243,14 +312,7 @@ impl std::fmt::Display for Claims<'_> {
                     ", "
                 })?;
             }
-            #[cfg(any(
-                feature = "ext",
-                feature = "fat",
-                feature = "exfat",
-                feature = "btrfs",
-                feature = "apfs"
-            ))]
-            f.write_str(claim.word())?;
+            f.write_str(word)?;
         }
         Ok(())
     }
@@ -289,8 +351,7 @@ crate::io::io_error!(DetectError);
 ///
 /// # Errors
 ///
-/// Returns [`DetectError::Io`] when the source cannot be read, or
-/// [`DetectError::Unrecognized`] when no compiled-in family recognizes the image.
+/// As [`detect_with`].
 pub fn detect<R: Read + Seek>(src: R) -> Result<Filesystem, DetectError> {
     detect_with(src, &DetectOptions::new())
 }
@@ -309,48 +370,77 @@ pub fn detect<R: Read + Seek>(src: R) -> Result<Filesystem, DetectError> {
 ///
 /// # Errors
 ///
-/// Returns [`DetectError::Io`] when the source cannot be read,
-/// [`DetectError::Unrecognized`] when no compiled-in family recognizes the image, and
-/// [`DetectError::Ambiguous`] when more than one does.
+/// - [`DetectError::Io`] when the source cannot be read.
+/// - [`DetectError::Unrecognized`] when nothing recognizes the image.
+/// - [`DetectError::Partitioned`] when a partition table claims it and no family does.
+/// - [`DetectError::Ambiguous`] when more than one claim is made, of families or tables.
 pub fn detect_with<R: Read + Seek>(
     src: R,
     options: &DetectOptions,
 ) -> Result<Filesystem, DetectError> {
-    let mut claims = detect_all(src, options)?;
-    match claims.len() {
-        1 => Ok(claims.remove(0)),
-        _ => Err(DetectError::Ambiguous { families: claims }),
+    let mut claims = claimants(src, options)?;
+    if claims.families.len() == 1 && claims.tables.is_empty() {
+        return Ok(claims.families.remove(0));
     }
+    Err(claims.refusal())
 }
 
 /// Every filesystem family that claims the image under `options`, in the order the module
 /// documentation sets out.
 ///
 /// Each family is asked as [`detect_with`] asks it, and each that claims the image is
-/// listed. Where none claims it by its own first structures, a btrfs is asked for by a
-/// later copy of its superblock, which outlives the filesystem it was written for and so is
-/// evidence of what the image holds only where nothing else is.
+/// listed. A partition table is asked as well, and is not a family, so it is not listed here:
+/// where a table claims the image beside a family, [`detect_with`] names both. Where nothing
+/// claims it by its own first structures, family or table, a btrfs is asked for by a later
+/// copy of its superblock, which outlives the filesystem it was written for and so is evidence
+/// of what the image holds only where nothing else is.
 ///
 /// # Errors
 ///
-/// Returns [`DetectError::Io`] when the source cannot be read, or
-/// [`DetectError::Unrecognized`] when no compiled-in family recognizes the image: the list
-/// handed back holds at least one family.
+/// [`DetectError::Io`] when the source cannot be read. Where no family claims the image, the
+/// error is the one [`detect_with`] answers: [`DetectError::Unrecognized`] where nothing does,
+/// [`DetectError::Partitioned`] where a table does, and [`DetectError::Ambiguous`] where two
+/// tables do. The list handed back holds at least one family.
 pub fn detect_all<R: Read + Seek>(
-    #[allow(unused_mut)] mut src: R,
+    src: R,
     options: &DetectOptions,
 ) -> Result<Vec<Filesystem>, DetectError> {
+    let claims = claimants(src, options)?;
+    if claims.families.is_empty() {
+        return Err(claims.refusal());
+    }
+    Ok(claims.families)
+}
+
+/// Everything that claims a region: each family, and each partition table.
+struct Claimants {
+    families: Vec<Filesystem>,
+    tables: Vec<crate::partition::Table>,
+}
+
+impl Claimants {
+    /// What a region is answered with where its claims are other than one family's alone.
+    fn refusal(mut self) -> DetectError {
+        match (self.families.len(), self.tables.len()) {
+            (0, 0) => DetectError::Unrecognized,
+            (0, 1) => DetectError::Partitioned {
+                table: self.tables.remove(0),
+            },
+            _ => DetectError::Ambiguous {
+                families: self.families,
+                tables: self.tables,
+            },
+        }
+    }
+}
+
+/// Ask every compiled-in family and the partition tables whether they claim the region
+/// `options` names, in the order the module documentation sets out.
+fn claimants<R: Read + Seek>(src: R, options: &DetectOptions) -> Result<Claimants, DetectError> {
     #[allow(unused_mut)]
     let mut claims = Vec::new();
     // Every probe reads through the region, so a family measuring its source measures the
-    // region and none reads past it. Compiled where a family is: with none, nothing reads.
-    #[cfg(any(
-        feature = "ext",
-        feature = "fat",
-        feature = "exfat",
-        feature = "btrfs",
-        feature = "apfs"
-    ))]
+    // region and none reads past it.
     let mut src = crate::io::Bounded::new(src, options.base, options.len);
 
     // Tier 1: every family whose images carry a distinctive multi-byte magic at a fixed
@@ -391,18 +481,54 @@ pub fn detect_all<R: Read + Seek>(
     #[cfg(feature = "fat")]
     claims.extend(crate::fat::claim(&mut src, options)?);
 
-    // Asked last and only here, where no family has claimed the image by its own first
-    // structures.
+    // A partition table, a claim beside the families' as the module documentation's whole
+    // disk sets out: a GPT with no MBR in front of it only where no family claims the region.
+    let mut tables = tables(&mut src, options)?;
+    if !claims.is_empty() {
+        tables.retain(|table| {
+            !table
+                .anomalies
+                .iter()
+                .any(|a| a.kind == crate::partition::AnomalyKind::SectorZero)
+        });
+    }
+
+    // Asked last and only here, where nothing has claimed the image by its own first
+    // structures: no family, and no table.
     #[cfg(feature = "btrfs")]
-    if claims.is_empty() {
+    if claims.is_empty() && tables.is_empty() {
         claims.extend(crate::btrfs::claim_through_copies(&mut src, options)?);
     }
 
-    let _ = (&mut src, options);
-    if claims.is_empty() {
-        return Err(DetectError::Unrecognized);
+    Ok(Claimants {
+        families: claims,
+        tables,
+    })
+}
+
+/// Every partition table that claims the region `options` names: the one
+/// [`partition::locate_with`](crate::partition::locate_with) reads, or each of those it refuses
+/// as two claims.
+///
+/// A table claims the region only where it reads. Structures that refuse to — both of a GPT's
+/// headers failing, a map in a form this build does not read, a count past its bound — claim
+/// nothing, as a family's structures that are not its own claim nothing.
+fn tables<R: Read + Seek>(
+    src: R,
+    options: &DetectOptions,
+) -> Result<Vec<crate::partition::Table>, DetectError> {
+    use crate::partition::LocateError;
+    match crate::partition::locate_with(src, options) {
+        Ok(table) => Ok(vec![table]),
+        Err(LocateError::Ambiguous { tables }) => Ok(tables),
+        Err(LocateError::Io { kind, message }) => Err(DetectError::Io { kind, message }),
+        Err(
+            LocateError::NoTable
+            | LocateError::Malformed { .. }
+            | LocateError::Unsupported { .. }
+            | LocateError::LimitExceeded { .. },
+        ) => Ok(Vec::new()),
     }
-    Ok(claims)
 }
 
 /// What `family` classifies the image as, where it claims it, whatever the others make of it.
@@ -554,7 +680,10 @@ fn ext_signature(bytes: &[u8]) -> Option<crate::feature::Profile> {
 /// cases need no image, which is what lets them run in both builds.
 #[cfg(test)]
 mod agnostic_tests {
-    use super::{DetectError, DetectOptions, FAMILY_FEATURES};
+    use super::{DetectError, DetectOptions, FAMILY_FEATURES, detect, detect_all};
+    use crate::partition::tests::{Failing, Gpt, apm_beside_mbr, apm_disk, mbr_disk};
+    use crate::partition::{LocateError, locate};
+    use std::io::Cursor;
 
     #[test]
     fn an_unrecognized_image_names_each_family_the_build_leaves_out() {
@@ -577,6 +706,102 @@ mod agnostic_tests {
                 "unrecognized filesystem: no compiled-in family claims this image"
             );
         }
+    }
+
+    /// A whole disk is answered with its table, whichever families the build carries: the table
+    /// is the substrate's to read, and none of these disks is any family's.
+    #[test]
+    fn a_partitioned_disk_is_answered_with_its_table() {
+        for disk in [
+            mbr_disk(4 << 20, &[(1, 0x83, 2048, 2048), (3, 0x0C, 4096, 2048)]),
+            Gpt::new(512, 4 << 20, &[(1, 2048, 4095, "root")]).build(),
+            Gpt::new(4096, 4 << 20, &[(2, 256, 511, "root")]).build(),
+            apm_disk(4 << 20, &[(b"Apple_HFS", b"disk", 2048, 2048)]),
+        ] {
+            let table = locate(Cursor::new(&disk)).expect("the fixture is a table");
+            let partitioned = DetectError::Partitioned { table };
+            assert_eq!(detect(Cursor::new(&disk)), Err(partitioned.clone()));
+            // Listing families, which a table is not, the answer is the same refusal.
+            assert_eq!(
+                detect_all(Cursor::new(&disk), &DetectOptions::new()),
+                Err(partitioned)
+            );
+        }
+
+        // The message names each partition's region, which is what a caller reads it for.
+        let disk = mbr_disk(4 << 20, &[(1, 0x83, 2048, 2048), (3, 0x0C, 4096, 2048)]);
+        assert_eq!(
+            detect(Cursor::new(&disk)).unwrap_err().to_string(),
+            "a partition table claims this image, and no filesystem does; mbr at 512 bytes a \
+             block: 1 at 1048576 for 1048576 bytes, 3 at 2097152 for 1048576 bytes"
+        );
+    }
+
+    /// A block named for detection is the one a table in the region is read in.
+    #[test]
+    fn a_named_block_reaches_the_table() {
+        let disk = mbr_disk(4 << 20, &[(1, 0x83, 64, 128)]);
+        let named = DetectOptions::new().block_size(crate::partition::LogicalBlock::B4096);
+        let Err(DetectError::Partitioned { table }) =
+            super::detect_with(Cursor::new(&disk), &named)
+        else {
+            panic!("a table")
+        };
+        assert_eq!(table.block_size, 4096);
+        assert_eq!(
+            table.partition(1).map(|p| (p.offset, p.len)),
+            Some((64 * 4096, 128 * 4096))
+        );
+    }
+
+    #[test]
+    fn two_tables_and_no_family_are_ambiguous() {
+        let disk = apm_beside_mbr();
+        let Err(LocateError::Ambiguous { tables }) = locate(Cursor::new(&disk)) else {
+            panic!("the fixture is two tables")
+        };
+        let ambiguous = DetectError::Ambiguous {
+            families: Vec::new(),
+            tables,
+        };
+        assert_eq!(detect(Cursor::new(&disk)), Err(ambiguous.clone()));
+        assert_eq!(
+            detect_all(Cursor::new(&disk), &DetectOptions::new()),
+            Err(ambiguous.clone())
+        );
+        let message = ambiguous.to_string();
+        assert!(
+            message.starts_with(
+                "mbr and apm each claim this image; mbr at 512 bytes a block: 1 at 1048576 for \
+                 1048576 bytes; apm at 512 bytes a block: 1 at 512"
+            ),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_table_that_refuses_to_read_claims_nothing() {
+        // A protective MBR with no GPT behind it: a table's structures, which the locator
+        // refuses, and which detection then counts as no claim.
+        let disk = mbr_disk(4 << 20, &[(1, 0xEE, 1, 8191)]);
+        assert!(matches!(
+            locate(Cursor::new(&disk)),
+            Err(LocateError::Malformed { .. })
+        ));
+        assert_eq!(detect(Cursor::new(&disk)), Err(DetectError::Unrecognized));
+    }
+
+    #[test]
+    fn a_source_that_fails_is_an_io_error_in_every_build() {
+        // Whichever probe meets the failure first, a build carrying no family included, where
+        // the table's is the only one.
+        assert!(matches!(
+            detect(Failing),
+            Err(DetectError::Io {
+                kind: std::io::ErrorKind::Other,
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -604,8 +829,7 @@ mod agnostic_tests {
     )))]
     #[test]
     fn a_build_with_no_family_recognizes_nothing() {
-        use super::{detect, detect_with};
-        use std::io::Cursor;
+        use super::detect_with;
 
         for bytes in [vec![0u8; 4096], b"not a filesystem".to_vec(), Vec::new()] {
             assert_eq!(
@@ -613,8 +837,8 @@ mod agnostic_tests {
                 DetectError::Unrecognized
             );
         }
-        // And the source is never read, so an offset past its end is the same answer
-        // rather than an I/O failure.
+        // And a region past the source's end holds nothing, which is the same answer rather
+        // than an I/O failure.
         assert_eq!(
             detect_with(
                 Cursor::new(vec![0u8; 1024]),
@@ -798,6 +1022,131 @@ mod every_family {
     }
 
     #[test]
+    fn a_filesystem_in_a_partition_is_detected_in_the_region_its_table_names() {
+        // The handoff the partition module exists for: a whole disk is answered with its table,
+        // and a partition's offset and length are the region its filesystem is detected in.
+        use crate::partition::tests::Gpt;
+        const START: u64 = 2048;
+        for (want, bytes) in images() {
+            let sectors = (bytes.len() as u64).div_ceil(512);
+            let size = usize::try_from((START + sectors) * 512 + (1 << 20)).expect("in memory");
+            let used = [(1, START, START + sectors - 1, "fs")];
+            let mut disk = Gpt::new(512, size, &used).build();
+            disk[START as usize * 512..][..bytes.len()].copy_from_slice(&bytes);
+
+            let Err(DetectError::Partitioned { table }) = detect(Cursor::new(&disk)) else {
+                panic!("{want:?}: the disk is answered with its table")
+            };
+            let p = table.partition(1).expect("the partition");
+            assert_eq!((p.offset, p.len), (START * 512, sectors * 512));
+            let region = DetectOptions::new().base(p.offset).len(p.len);
+            assert_eq!(detect_with(Cursor::new(&disk), &region), Ok(want));
+            // An open, which detects as `detect_with` does, refuses the disk with its table.
+            assert!(matches!(
+                crate::open(Cursor::new(&disk)),
+                Err(crate::OpenError::Detect(DetectError::Partitioned { .. }))
+            ));
+        }
+    }
+
+    #[test]
+    fn a_filesystem_formatted_over_a_whole_partitioned_disk_is_the_one_claim() {
+        // A disk partitioned with a GPT and then formatted whole, over its first sectors and
+        // short of its last: the GPT is still read, through the backup header the format left
+        // in the last block, and with no MBR in front of it it defers to the filesystem.
+        use crate::partition::tests::{Gpt, kinds};
+        use crate::partition::{AnomalyKind, locate};
+        for (want, bytes) in images() {
+            let size = bytes.len().div_ceil(512) * 512 + (1 << 20);
+            let mut disk = Gpt::new(512, size, &[(1, 40, 47, "stale")]).build();
+            disk[..bytes.len()].copy_from_slice(&bytes);
+
+            let table = locate(Cursor::new(&disk)).expect("the backup header");
+            assert!(
+                kinds(&table).contains(&AnomalyKind::SectorZero)
+                    && kinds(&table).contains(&AnomalyKind::PrimaryHeader),
+                "{want:?}: the fixture's first sectors are formatted over"
+            );
+            assert_eq!(detect(Cursor::new(&disk)), Ok(want));
+
+            // With the filesystem's first sectors zeroed, nothing claims the region but the
+            // GPT, which then answers for the disk.
+            disk[..bytes.len().min(1 << 20)].fill(0);
+            let table = locate(Cursor::new(&disk)).expect("the backup header");
+            assert_eq!(
+                detect(Cursor::new(&disk)),
+                Err(DetectError::Partitioned { table }),
+                "{want:?}"
+            );
+        }
+    }
+
+    /// The same filesystem over a GPT disk's start, with a protective MBR's `0xEE` record in its
+    /// sector 0: the GPT stands in front of the disk again, and detection names both. An ext
+    /// filesystem keeps nothing in sector 0, so it is the case always asked.
+    #[cfg(feature = "ext")]
+    #[test]
+    fn a_gpt_with_an_mbr_in_front_of_it_is_still_a_claim_beside_a_family() {
+        use crate::partition::locate;
+        use crate::partition::tests::{Gpt, put_record};
+        let mut asked = 0;
+        for (want, bytes) in images() {
+            let size = bytes.len().div_ceil(512) * 512 + (1 << 20);
+            let mut disk = Gpt::new(512, size, &[(1, 40, 47, "stale")]).build();
+            disk[..bytes.len()].copy_from_slice(&bytes);
+            let blocks = u32::try_from(size / 512 - 1).expect("a small disk");
+            disk[446..510].fill(0);
+            put_record(&mut disk[..512], 1, 0, 0xEE, 1, blocks);
+            disk[510] = 0x55;
+            disk[511] = 0xAA;
+            // A family whose own first sector now holds an MBR's records may no longer claim.
+            if detect_as(want.family(), Cursor::new(&disk), &DetectOptions::new()) != Ok(want) {
+                continue;
+            }
+            let table = locate(Cursor::new(&disk)).expect("the backup header");
+            assert_eq!(
+                detect(Cursor::new(&disk)),
+                Err(DetectError::Ambiguous {
+                    families: vec![want],
+                    tables: vec![table],
+                }),
+                "{want:?}"
+            );
+            asked += 1;
+        }
+        assert!(asked > 0, "no family claimed a disk with an MBR in front");
+    }
+
+    /// One sector, two readings: a FAT or exFAT boot sector keeps boot code where an MBR keeps
+    /// its records, so boot code that spells a record in use is an MBR's sector as well as the
+    /// volume's, and both claim the region.
+    #[cfg(any(feature = "fat", feature = "exfat"))]
+    #[test]
+    fn a_boot_sector_whose_boot_code_reads_as_a_record_is_two_claims() {
+        use crate::partition::locate;
+        use crate::partition::tests::put_record;
+        let mut asked = 0;
+        for (want, mut bytes) in images() {
+            if !["fat", "exfat"].contains(&want.family().as_str()) {
+                continue;
+            }
+            // Untouched, the boot code is zero, and no record is in use.
+            assert_eq!(detect(Cursor::new(&bytes)), Ok(want));
+            put_record(&mut bytes[..512], 1, 0x00, 0x83, 2048, 2048);
+            let table = locate(Cursor::new(&bytes)).expect("an MBR");
+            assert_eq!(
+                detect(Cursor::new(&bytes)),
+                Err(DetectError::Ambiguous {
+                    families: vec![want],
+                    tables: vec![table],
+                })
+            );
+            asked += 1;
+        }
+        assert!(asked > 0, "a build with FAT or exFAT has an image of one");
+    }
+
+    #[test]
     fn a_source_that_is_not_a_filesystem_is_claimed_by_nobody() {
         // The negative every family owes. A false positive is the one detection failure that
         // silently misidentifies something, so what is asserted is that *no* compiled-in
@@ -910,6 +1259,41 @@ mod exfat_tests {
         // longer a FAT one — its parameter block is gone — and this family may have it.
         bytes[11..64].fill(0);
         assert_eq!(detect(Cursor::new(&bytes)).ok(), None);
+    }
+}
+
+/// What only the btrfs family can be asked, in a build carrying it.
+#[cfg(all(test, feature = "btrfs"))]
+mod btrfs_tests {
+    use super::{DetectError, DetectOptions, Filesystem, detect, detect_as};
+    use crate::btrfs::forge::Forge;
+    use crate::finding::Family;
+    use crate::io::ByteSink;
+
+    #[test]
+    fn a_partition_table_outweighs_a_later_copy_of_a_superblock() {
+        // A device whose first superblock is gone and whose second survives, with a table
+        // written in front of it: the copy outlives what it was written for, and a table is
+        // evidence of what the device holds now, so the copy is not asked.
+        const TWO_COPIES: u64 = (64 << 20) + (2 << 20);
+        let mut forge = Forge::of_size(TWO_COPIES);
+        forge.erase_superblock(0);
+        assert_eq!(detect(forge.source()), Ok(Filesystem::Btrfs));
+
+        let mut disk = forge.source();
+        let mbr = crate::partition::tests::mbr_disk(512, &[(1, 0x83, 2048, 2048)]);
+        ByteSink::new(&mut disk)
+            .write_at(0, &mbr)
+            .expect("write the table");
+        assert!(matches!(
+            detect(disk.clone()),
+            Err(DetectError::Partitioned { .. })
+        ));
+        // Named, the family is asked by its copies as it always is.
+        assert_eq!(
+            detect_as(Family::Btrfs, disk, &DetectOptions::new()),
+            Ok(Filesystem::Btrfs)
+        );
     }
 }
 

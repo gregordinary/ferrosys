@@ -8101,6 +8101,641 @@ fn an_image_two_families_claim_is_refused_by_every_read_verb_until_t_names_one()
     );
 }
 
+/// Write record `slot` (1 to 4) of the MBR-shaped sector `sector`: of type `system_id`, from
+/// sector `start` for `sectors` (UEFI 2.10, Tables 5.1 and 5.2), and the sector's signature.
+fn put_record(sector: &mut [u8], slot: usize, system_id: u8, start: u32, sectors: u32) {
+    let record = &mut sector[446 + 16 * (slot - 1)..][..16];
+    record[4] = system_id;
+    record[8..12].copy_from_slice(&start.to_le_bytes());
+    record[12..16].copy_from_slice(&sectors.to_le_bytes());
+    sector[510] = 0x55;
+    sector[511] = 0xAA;
+}
+
+/// Write an MBR into `sector`: one record in slot 1, of type `0x83`, from sector `start` for
+/// `sectors`.
+fn put_mbr(sector: &mut [u8], start: u32, sectors: u32) {
+    put_record(sector, 1, 0x83, start, sectors);
+}
+
+/// The committed disks the partition locator's fuzz target is seeded with: GPTs at 512 and
+/// 4096 bytes a block, MBRs with chains of logical partitions, Apple partition maps, a stale
+/// GPT behind an MBR, and an APM beside an MBR. Each is a mebibyte the pinned `sfdisk` or
+/// `parted` wrote.
+fn partition_seed(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../ferrosys/fuzz/seeds/partition_locate")
+        .join(name)
+}
+
+#[test]
+fn a_whole_disk_is_answered_with_its_table_and_a_partition_read_through_its_region() {
+    let dir = scratch();
+    let ext = at(&dir, "ext.img");
+    assert_eq!(code(&format(&ext, "16M", None)), OK);
+    let fs = std::fs::read(&ext).expect("the ext");
+
+    // A disk whose MBR holds one partition, the ext filesystem, a mebibyte in.
+    let mut disk = vec![0u8; (1 << 20) + fs.len() + (1 << 20)];
+    put_mbr(&mut disk, 2048, (fs.len() / 512) as u32);
+    disk[1 << 20..][..fs.len()].copy_from_slice(&fs);
+    let image = at(&dir, "disk.img");
+    std::fs::write(&image, &disk).expect("write");
+    let path = image.to_str().expect("a text path");
+
+    // The table's scheme is the answer, then a line for each partition: its number, its
+    // region, and what it holds. The message lists the regions, and the hint names the
+    // partition by its number.
+    let out = run(&["detect", path]);
+    assert_eq!(code(&out), OPERATIONAL);
+    assert_eq!(out.stdout, b"mbr\n1 1048576 16777216 ext4\n");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        said.contains(
+            "a partition table claims this image, and no filesystem does; mbr at 512 bytes a \
+             block: 1 at 1048576 for 16777216 bytes"
+        ),
+        "{said}"
+    );
+    assert!(
+        said.contains("hint: --partition N reads the partition"),
+        "{said}"
+    );
+    assert!(!said.contains("-t FAMILY"), "{said}");
+    let json = String::from_utf8(run(&["detect", "--json", path]).stdout).expect("text");
+    assert!(
+        json.contains(
+            "\"family\":\"partitioned\",\"variant\":\"mbr\",\"offset\":0,\"claims\":[\
+             {\"family\":\"partitioned\",\"variant\":\"mbr\"}],\"table\":{\"scheme\":\"mbr\",\
+             \"block_size\":512,\"partitions\":[{\"number\":1,\"offset\":1048576,\
+             \"length\":16777216,\"type\":\"0x83\",\"name\":null,\"bootable\":false,\
+             \"role\":\"primary\",\"family\":\"ext\",\"variant\":\"ext4\",\"claims\":[\
+             {\"family\":\"ext\",\"variant\":\"ext4\"}]}],\"anomalies\":[]}}"
+        ),
+        "{json}"
+    );
+    let out = run(&["inspect", path]);
+    assert_eq!(code(&out), OPERATIONAL);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("1 at 1048576 for 16777216 bytes"), "{said}");
+    assert!(said.contains("--partition N"), "{said}");
+
+    // The partition's number names the region its table gives, as its offset and length do.
+    for region in [
+        &["--partition", "1"][..],
+        &["--offset", "1048576", "--length", "16777216"][..],
+    ] {
+        assert_eq!(ok(&[&["detect"][..], region, &[path]].concat()), b"ext4\n");
+        ok(&[&["inspect"][..], region, &[path]].concat());
+    }
+    // A filesystem's own answer carries no table.
+    let json =
+        String::from_utf8(ok(&["detect", "--json", "--partition", "1", path])).expect("text");
+    assert!(
+        json.contains("\"variant\":\"ext4\",\"offset\":1048576,")
+            && json.contains("\"table\":null"),
+        "{json}"
+    );
+
+    // An MBR written over the boot block of an ext filesystem made on the whole disk: the
+    // filesystem and the table each claim it, and the hint names both ways to say which.
+    let mut both = fs.clone();
+    put_mbr(&mut both, 2048, 2048);
+    let image = at(&dir, "both.img");
+    std::fs::write(&image, &both).expect("write");
+    let path = image.to_str().expect("a text path");
+    let out = run(&["detect", path]);
+    assert_eq!(code(&out), OPERATIONAL);
+    assert_eq!(out.stdout, b"ambiguous\n");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        said.contains("ext4 and mbr each claim this image"),
+        "{said}"
+    );
+    assert!(
+        said.contains("-t FAMILY") && said.contains("--partition N"),
+        "{said}"
+    );
+    let json = String::from_utf8(run(&["detect", "--json", path]).stdout).expect("text");
+    assert!(
+        json.contains(
+            "\"claims\":[{\"family\":\"ext\",\"variant\":\"ext4\"},\
+             {\"family\":\"partitioned\",\"variant\":\"mbr\"}],\"table\":null"
+        ),
+        "{json}"
+    );
+    assert_eq!(ok(&["detect", "-t", "ext", path]), b"ext4\n");
+    // The table's partition is read where a filesystem claims the whole image as well: here,
+    // a mebibyte inside the ext filesystem, which holds none of its own.
+    let out = run(&["detect", "--partition", "1", path]);
+    assert_eq!(code(&out), OPERATIONAL);
+    assert_eq!(out.stdout, b"unrecognized\n");
+}
+
+/// A 44 MiB disk: an ext filesystem in primary partition 1, an extended partition in slot 2,
+/// and in its chain logical partition 5, eight mebibytes of zeros, and logical partition 6,
+/// a second ext filesystem. Each EBR is 2048 sectors before its logical partition, a logical
+/// record counts from its own EBR, and a link counts from the extended partition's start, as
+/// the pinned `sfdisk` writes a chain.
+fn disk_with_logical_partitions(fs: &[u8]) -> Vec<u8> {
+    let sectors = (fs.len() / 512) as u32;
+    let extended = 2048 + sectors;
+    let second_ebr = extended + 2048 + 16384;
+    let end = second_ebr + 2048 + sectors;
+    let mut disk = vec![0u8; (end as usize + 2048) * 512];
+    put_record(&mut disk, 1, 0x83, 2048, sectors);
+    put_record(&mut disk, 2, 0x05, extended, end - extended);
+    let ebr = extended as usize * 512;
+    put_record(&mut disk[ebr..], 1, 0x83, 2048, 16384);
+    put_record(
+        &mut disk[ebr..],
+        2,
+        0x05,
+        second_ebr - extended,
+        end - second_ebr,
+    );
+    let ebr = second_ebr as usize * 512;
+    put_record(&mut disk[ebr..], 1, 0x83, 2048, sectors);
+    disk[2048 * 512..][..fs.len()].copy_from_slice(fs);
+    disk[(second_ebr as usize + 2048) * 512..][..fs.len()].copy_from_slice(fs);
+    disk
+}
+
+/// A 34 MiB disk whose MBR counts in 4096-byte blocks, as macOS's tools write one on a device of
+/// that block: an ext filesystem in primary partition 1 at block 256, and an extended partition
+/// in slot 2 whose one EBR opens its first block and records logical partition 5, a second ext
+/// filesystem, 256 blocks on.
+fn disk_counted_in_4096(fs: &[u8]) -> Vec<u8> {
+    let blocks = (fs.len() / 4096) as u32;
+    let extended = 256 + blocks;
+    let end = extended + 256 + blocks;
+    let mut disk = vec![0u8; end as usize * 4096];
+    put_record(&mut disk, 1, 0x83, 256, blocks);
+    put_record(&mut disk, 2, 0x05, extended, end - extended);
+    put_record(&mut disk[extended as usize * 4096..], 1, 0x83, 256, blocks);
+    disk[256 * 4096..][..fs.len()].copy_from_slice(fs);
+    disk[(extended as usize + 256) * 4096..][..fs.len()].copy_from_slice(fs);
+    disk
+}
+
+#[test]
+fn every_verb_reads_an_mbr_in_the_block_named() {
+    let dir = scratch();
+    let ext = at(&dir, "ext.img");
+    assert_eq!(code(&format(&ext, "16M", None)), OK);
+    let fs = std::fs::read(&ext).expect("the ext");
+    let disk = disk_counted_in_4096(&fs);
+    let image = at(&dir, "disk.img");
+    std::fs::write(&image, &disk).expect("write");
+    let path = image.to_str().expect("a text path");
+
+    let out = run(&["detect", "--block-size", "4096", path]);
+    assert_eq!(code(&out), OPERATIONAL);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "mbr\n\
+         1 1048576 16777216 ext4\n\
+         2 17825792 17825792 mbr\n\
+         5 18874368 16777216 ext4\n"
+    );
+    // The table is one only the block named finds, so the hint names it with the partition.
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("hint: --partition N with --block-size 4096 reads the partition"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json = String::from_utf8(run(&["detect", "--json", "--block-size", "4096", path]).stdout)
+        .expect("text");
+    assert!(json.contains("\"block_size\":4096"), "{json}");
+
+    // Each verb reads partition 5 where the block puts it.
+    assert_eq!(
+        ok(&["detect", "--block-size", "4096", "--partition", "5", path]),
+        b"ext4\n"
+    );
+    let json = String::from_utf8(ok(&[
+        "inspect",
+        "--json",
+        "--partition",
+        "5",
+        "--block-size",
+        "4096",
+        path,
+    ]))
+    .expect("text");
+    assert!(json.contains("\"offset\":18874368"), "{json}");
+    ok(&[
+        "extract",
+        "--list",
+        "--block-size",
+        "4096",
+        "--partition",
+        "1",
+        path,
+    ]);
+    ok(&[
+        "identity",
+        "--block-size",
+        "4096",
+        "--partition",
+        "5",
+        "--uuid",
+        "5a5a5a5a5a5a4a5a8a5a5a5a5a5a5a5a",
+        path,
+    ]);
+    let rewritten = std::fs::read(&image).expect("the disk");
+    let five = 18874368..18874368 + fs.len();
+    assert_ne!(rewritten[five.clone()], disk[five.clone()]);
+    assert_eq!(rewritten[..five.start], disk[..five.start]);
+    assert_eq!(rewritten[five.end..], disk[five.end..]);
+
+    // A manifest records the option as given.
+    let manifest = at(&dir, "five.manifest");
+    let manifest_path = manifest.to_str().expect("a text path");
+    ok(&[
+        "extract",
+        "--block-size",
+        "4096",
+        "--partition",
+        "5",
+        path,
+        "--manifest",
+        manifest_path,
+    ]);
+    let recorded = std::fs::read_to_string(&manifest).expect("the manifest");
+    assert_eq!(
+        recorded.lines().nth(1),
+        Some("{\"arguments\":[\"--block-size\",\"4096\",\"--partition\",\"5\"]}")
+    );
+
+    // Unnamed, the records count in 512-byte sectors, and partition 1 is somewhere else.
+    let out = run(&["detect", "--partition", "1", path]);
+    assert_ne!(out.stdout, b"ext4\n");
+    // A block no table counts in is refused, naming the ones that are.
+    let out = run(&["detect", "--block-size", "1000", path]);
+    assert_eq!(code(&out), USAGE);
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("--block-size: 1000: expected one of 512, 1024, 2048, 4096"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn every_verb_reads_a_partition_by_the_number_its_table_gives_it() {
+    let dir = scratch();
+    let ext = at(&dir, "ext.img");
+    assert_eq!(code(&format(&ext, "16M", None)), OK);
+    let fs = std::fs::read(&ext).expect("the ext");
+    let disk = disk_with_logical_partitions(&fs);
+    let image = at(&dir, "disk.img");
+    std::fs::write(&image, &disk).expect("write");
+    let path = image.to_str().expect("a text path");
+
+    // Primary 1, the extended record 2, whose region holds the chain's first EBR and so reads
+    // as an MBR, and logical 5 and 6 in chain order. Slots 3 and 4 are empty and unnumbered.
+    let listed = "mbr\n\
+                  1 1048576 16777216 ext4\n\
+                  2 17825792 27262976 mbr\n\
+                  5 18874368 8388608 unrecognized\n\
+                  6 28311552 16777216 ext4\n";
+    let out = run(&["detect", path]);
+    assert_eq!(code(&out), OPERATIONAL);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), listed);
+    // Each line's word is what `detect --partition N` answers.
+    for line in listed.lines().skip(1) {
+        let fields: Vec<&str> = line.split(' ').collect();
+        let out = run(&["detect", "--partition", fields[0], path]);
+        let answered = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(answered.lines().next(), Some(fields[3]), "{line}");
+    }
+
+    // A number the table does not give is refused with the ones it does.
+    let out = run(&["inspect", "--partition", "3", path]);
+    assert_eq!(code(&out), OPERATIONAL);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        said.contains(
+            "--partition 3: the table lists no partition 3; mbr at 512 bytes a block: 1 at \
+             1048576 for 16777216 bytes, 2 at 17825792 for 27262976 bytes, 5 at 18874368 for \
+             8388608 bytes, 6 at 28311552 for 16777216 bytes"
+        ),
+        "{said}"
+    );
+    // The extended partition holds a table whose numbers are not the disk's, so the hint
+    // names its regions by their bytes.
+    let out = run(&["inspect", "--partition", "2", path]);
+    assert_eq!(code(&out), OPERATIONAL);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        said.contains("hint: --offset and --length read one partition"),
+        "{said}"
+    );
+    assert!(!said.contains("--partition N"), "{said}");
+    // A region is named once.
+    let out = run(&[
+        "extract",
+        "--list",
+        "--partition",
+        "6",
+        "--offset",
+        "0",
+        path,
+    ]);
+    assert_eq!(code(&out), USAGE);
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("extract: --partition names a region, and so do --offset and --length"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // An image with no table has no partition to name.
+    let out = run(&[
+        "detect",
+        "--partition",
+        "1",
+        ext.to_str().expect("a text path"),
+    ]);
+    assert_eq!(code(&out), OPERATIONAL);
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("--partition 1: no partition table: the region holds no GPT, MBR or APM"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // A manifest records the option as given and the partition's bytes.
+    let manifest = at(&dir, "six.manifest");
+    let manifest_path = manifest.to_str().expect("a text path");
+    ok(&[
+        "extract",
+        "--partition",
+        "6",
+        path,
+        "--manifest",
+        manifest_path,
+    ]);
+    let recorded = std::fs::read_to_string(&manifest).expect("the manifest");
+    let lines: Vec<&str> = recorded.lines().collect();
+    assert_eq!(lines[1], "{\"arguments\":[\"--partition\",\"6\"]}");
+    assert_eq!(
+        lines[2],
+        format!(
+            "{{\"image\":{{\"bytes\":{},\"sha256\":\"{}\"}}}}",
+            fs.len(),
+            sha256_hex(&disk[28311552..][..fs.len()])
+        )
+    );
+    ok(&[
+        "extract",
+        "--partition",
+        "6",
+        path,
+        "--check-manifest",
+        manifest_path,
+    ]);
+
+    // The rewrite reaches the partition named and no byte outside it.
+    ok(&[
+        "identity",
+        "--partition",
+        "6",
+        "--uuid",
+        "5a5a5a5a5a5a4a5a8a5a5a5a5a5a5a5a",
+        path,
+    ]);
+    let rewritten = std::fs::read(&image).expect("the disk");
+    let six = 28311552..28311552 + fs.len();
+    assert_ne!(rewritten[six.clone()], disk[six.clone()]);
+    assert_eq!(rewritten[..six.start], disk[..six.start]);
+    assert_eq!(rewritten[six.end..], disk[six.end..]);
+    let json =
+        String::from_utf8(ok(&["inspect", "--json", "--partition", "6", path])).expect("text");
+    assert!(
+        json.contains("\"identifier\":\"5a5a5a5a-5a5a-4a5a-8a5a-5a5a5a5a5a5a\""),
+        "{json}"
+    );
+    assert!(json.contains("\"offset\":28311552"), "{json}");
+}
+
+#[test]
+fn a_partition_shorter_than_its_filesystem_reads_as_the_region_its_offset_and_length_name() {
+    let dir = scratch();
+    let ext = at(&dir, "ext.img");
+    assert_eq!(code(&format(&ext, "16M", None)), OK);
+    let fs = std::fs::read(&ext).expect("the ext");
+    // The record gives the filesystem half its length.
+    let mut disk = vec![0u8; (1 << 20) + fs.len()];
+    put_mbr(&mut disk, 2048, (fs.len() / 1024) as u32);
+    disk[1 << 20..][..fs.len()].copy_from_slice(&fs);
+    let image = at(&dir, "disk.img");
+    std::fs::write(&image, &disk).expect("write");
+    let path = image.to_str().expect("a text path");
+
+    let half = (fs.len() / 2).to_string();
+    let bytes = ["--offset", "1048576", "--length", &half];
+    for verb in [
+        &["inspect"][..],
+        &["extract", "--list"][..],
+        &["identity", "--label", "short"][..],
+    ] {
+        let named = run(&[verb, &["--partition", "1", path][..]].concat());
+        let given = run(&[verb, &bytes[..], &[path][..]].concat());
+        assert_ne!(code(&named), OK, "{verb:?}");
+        assert_eq!(code(&named), code(&given), "{verb:?}");
+        assert_eq!(named.stdout, given.stdout, "{verb:?}");
+        assert_eq!(named.stderr, given.stderr, "{verb:?}");
+    }
+    // Refused untouched.
+    assert_eq!(std::fs::read(&image).expect("the disk"), disk);
+}
+
+#[test]
+fn detect_lists_every_committed_disk_as_its_json_does_and_names_what_the_table_holds() {
+    use ferrosys::partition::locate;
+
+    for name in [
+        "apm-several-free.img",
+        "gpt-3.img",
+        "gpt-7.img",
+        "gpt-hybrid.img",
+        "gpt-my-lba.img",
+        "gpt-stale.img",
+        "mbr-10.img",
+        "mbr-9.img",
+        "mbr-chain-loop.img",
+    ] {
+        let seed = partition_seed(name);
+        let path = seed.to_str().expect("a text path");
+        let table = locate(std::fs::File::open(&seed).expect("the seed")).expect(name);
+        let out = run(&["detect", path]);
+        assert_eq!(code(&out), OPERATIONAL, "{name}");
+        // The scheme, then each partition the table lists, in its order, with the word
+        // `detect --partition N` gives.
+        let text = String::from_utf8(out.stdout).expect("text");
+        let mut lines = text.lines();
+        assert_eq!(lines.next(), Some(table.scheme.as_str()), "{name}");
+        for partition in &table.partitions {
+            let number = partition.number.to_string();
+            let inside = run(&["detect", "--partition", &number, path]).stdout;
+            let word = String::from_utf8(inside).expect("text");
+            let word = word.lines().next().expect("an answer");
+            assert_eq!(
+                lines.next(),
+                Some(format!("{number} {} {} {word}", partition.offset, partition.len).as_str()),
+                "{name}"
+            );
+        }
+        assert_eq!(lines.next(), None, "{name}");
+        // What the table holds out of the ordinary is named, each anomaly on a line.
+        let said = String::from_utf8_lossy(&out.stderr);
+        for anomaly in &table.anomalies {
+            let note = format!("{path}: {} table: {anomaly}", table.scheme.as_str());
+            assert!(said.contains(&note), "{name}: {said}");
+        }
+        // The JSON carries the same partitions and anomalies.
+        let json = String::from_utf8(run(&["detect", "--json", path]).stdout).expect("text");
+        for partition in &table.partitions {
+            let region = format!(
+                "{{\"number\":{},\"offset\":{},\"length\":{},\"type\":",
+                partition.number, partition.offset, partition.len
+            );
+            assert!(json.contains(&region), "{name}: {json}");
+        }
+        for anomaly in &table.anomalies {
+            let kind = format!("\"kind\":\"{}\"", anomaly.kind.as_str());
+            assert!(json.contains(&kind), "{name}: {json}");
+        }
+    }
+
+    // A GPT partition in its table's words: the type and unique GUIDs as text, its attributes,
+    // and a name of UTF-16 read as text.
+    let json = String::from_utf8(
+        run(&[
+            "detect",
+            "--json",
+            partition_seed("gpt-7.img").to_str().expect("a text path"),
+        ])
+        .stdout,
+    )
+    .expect("text");
+    assert!(
+        json.contains(
+            "{\"number\":1,\"offset\":24576,\"length\":131072,\
+             \"type\":\"0FC63DAF-8483-4772-8E79-3D69D8477DE4\",\"name\":\"café\",\
+             \"guid\":\"5054A106-0000-4000-8000-000000000001\",\"attributes\":10376293541461622789,"
+        ),
+        "{json}"
+    );
+    assert!(json.contains("\"name\":\"Ωμέγα\""), "{json}");
+    assert!(!json.contains("name_hex"), "{json}");
+    // A stale GPT is the MBR's anomaly, naming the GPT's partitions.
+    let json = String::from_utf8(
+        run(&[
+            "detect",
+            "--json",
+            partition_seed("gpt-stale.img")
+                .to_str()
+                .expect("a text path"),
+        ])
+        .stdout,
+    )
+    .expect("text");
+    assert!(
+        json.contains(
+            "\"anomalies\":[{\"kind\":\"stale gpt\",\"severity\":\"conformance\",\"offset\":512,"
+        ),
+        "{json}"
+    );
+    assert!(
+        json.contains("\"partitions\":[{\"number\":1,\"offset\":51200,\"length\":131072}"),
+        "{json}"
+    );
+    // An APM entry's type and name are its bytes as text.
+    let json = String::from_utf8(
+        run(&[
+            "detect",
+            "--json",
+            partition_seed("apm-several-free.img")
+                .to_str()
+                .expect("a text path"),
+        ])
+        .stdout,
+    )
+    .expect("text");
+    assert!(
+        json.contains("{\"number\":2,\"offset\":262144,\"length\":131072,\"type\":\"Apple_HFS\",\"name\":\"alpha\",\"status\":127,"),
+        "{json}"
+    );
+
+    // Two tables: no partition's number says which, so --partition is refused with both and
+    // the hint names their regions' bytes.
+    let path = partition_seed("apm-beside-mbr.img");
+    let path = path.to_str().expect("a text path");
+    let out = run(&["detect", path]);
+    assert_eq!(out.stdout, b"ambiguous\n");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("hint: --offset and --length"), "{said}");
+    let out = run(&["detect", "--partition", "1", path]);
+    assert_eq!(code(&out), OPERATIONAL);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        said.contains("--partition 1: mbr and apm each claim this disk; mbr at 512 bytes a block"),
+        "{said}"
+    );
+    assert!(said.contains("hint: --offset and --length"), "{said}");
+}
+
+#[test]
+fn a_gpt_name_whose_units_are_not_utf16_is_carried_as_its_bytes_beside_the_text() {
+    if !available("python3") {
+        return;
+    }
+    // The first unit of entry 1's name, in both arrays, made an unpaired high surrogate, and
+    // every CRC over it sealed again by Python's `zlib`.
+    let reseal = r#"
+import struct, sys, zlib
+disk = bytearray(open(sys.argv[1], "rb").read())
+for lba in (1, len(disk) // 512 - 1):
+    at = lba * 512
+    size, = struct.unpack_from("<I", disk, at + 12)
+    first, count, each = struct.unpack_from("<QII", disk, at + 72)
+    entries = first * 512
+    struct.pack_into("<H", disk, entries + 56, 0xD800)
+    struct.pack_into("<I", disk, at + 88, zlib.crc32(bytes(disk[entries:entries + count * each])))
+    struct.pack_into("<I", disk, at + 16, 0)
+    struct.pack_into("<I", disk, at + 16, zlib.crc32(bytes(disk[at:at + size])))
+open(sys.argv[2], "wb").write(disk)
+"#;
+    let dir = scratch();
+    let image = at(&dir, "surrogate.img");
+    let seed = partition_seed("gpt-3.img");
+    let status = tool("python3")
+        .args(["-c", reseal])
+        .arg(&seed)
+        .arg(&image)
+        .status()
+        .expect("python3 runs");
+    assert!(status.success());
+    let path = image.to_str().expect("a text path");
+    let out = run(&["detect", "--json", path]);
+    let json = String::from_utf8(out.stdout).expect("text");
+    let mut hex = String::from("00d8");
+    for unit in "bcdefghijklmnopqrstuvwxyz0123456789".bytes() {
+        hex.push_str(&format!("{unit:02x}00"));
+    }
+    assert!(
+        json.contains(&format!(
+            "\"name\":\"\u{FFFD}bcdefghijklmnopqrstuvwxyz0123456789\",\"name_hex\":\"{hex}\","
+        )),
+        "{json}"
+    );
+    // Sealed again, the table reads with nothing out of the ordinary.
+    assert!(json.contains("\"anomalies\":[]"), "{json}");
+}
+
 #[test]
 fn a_filesystem_its_family_refuses_is_bad_and_one_this_build_does_not_follow_is_no_verdict() {
     // Two ext images every open refuses, each still recognized by its superblock's header.
