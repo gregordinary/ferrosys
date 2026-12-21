@@ -515,6 +515,9 @@ These are the changes a caller can see:
 - **The exFAT gates run against `exfatprogs` 1.4.3.**
 - **The cross-target check builds for `wasm32-unknown-unknown`**, where a reader runs in a sandbox
   that reaches only the bytes it is handed.
+- **A read leaves the image as it was.** Every option of `detect`, `inspect` and `extract` runs
+  over each family, over volumes a kernel left as a crash does and over a partitioned disk, and
+  the image keeps its bytes, its length and its times.
 - **What a family's checker rejects of what a gate damages, a scan finds or a strict read
   refuses.** A sweep damages small ext, FAT, exFAT and btrfs filesystems and holds each one the
   pinned checker complains of to that. For FAT and exFAT the finding is one `inspect` exits 4

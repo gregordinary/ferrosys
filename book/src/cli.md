@@ -64,6 +64,18 @@ filesystem could be formed at all:
 | `8`  | The command could not be carried out. The host got in the way, the bytes are no filesystem, a cap stopped a read, or the request is beyond the build or family. |
 | `16` | The command line could not be understood.                              |
 
+## A read leaves the image as it was
+
+`detect`, `inspect` and `extract` open the image to read it and for nothing else. An ext
+filesystem whose journal needs replaying is replayed in memory, where a mount would write the
+result back. A manifest or an archive that would be written over the image is refused.
+
+The tests hold this for every option of the three commands. They run over each family, and
+over volumes a kernel left as a crash does. After each run the image has the bytes, the length
+and the times it had before.
+
+`format` writes the image it makes, and `identity` rewrites fields of the one it is given.
+
 ## `format`
 
 ```console

@@ -10514,3 +10514,283 @@ fn a_fat_name_whose_first_byte_is_lost_is_written_under_one_its_directory_does_n
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+// ---------------------------------------------------------------------------
+// A read leaves its image as it was
+// ---------------------------------------------------------------------------
+
+/// What a write to a file changes, whatever it writes: its length and its times, and which
+/// file the name leads to. The change time is among them, which no call sets back.
+#[derive(PartialEq, Eq, Debug)]
+struct AsItWas {
+    len: u64,
+    modified: std::time::SystemTime,
+    /// The device, the inode, and the change time in seconds and nanoseconds.
+    #[cfg(unix)]
+    inode: (u64, u64, i64, i64),
+}
+
+impl AsItWas {
+    fn of(image: &Path) -> Self {
+        let meta = std::fs::metadata(image).expect("stat the image");
+        Self {
+            len: meta.len(),
+            modified: meta.modified().expect("a modification time"),
+            #[cfg(unix)]
+            inode: {
+                use std::os::unix::fs::MetadataExt as _;
+                (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
+            },
+        }
+    }
+}
+
+/// Every way the three reading commands read an image, as the arguments beside it. `out` is
+/// where a mode that writes a file or a tree writes it, `family` the image's own, and `file` a
+/// file it holds.
+fn every_read(family: &str, file: &str, out: &Path) -> Vec<Vec<String>> {
+    let named = |name: &str| out.join(name).to_str().expect("a text path").to_string();
+    let len = "--length=1M";
+    let mut reads: Vec<Vec<String>> = Vec::new();
+    let mut read = |argv: &[&str]| reads.push(argv.iter().map(|a| a.to_string()).collect());
+
+    for shape in [&[][..], &["--json"], &["-t", family], &["--offset", "0"]] {
+        read(&[&["detect"], shape].concat());
+    }
+    read(&["detect", "--block-size", "512", len]);
+    for shape in [
+        &[][..],
+        &["--json"],
+        &["--sarif"],
+        &["--quick"],
+        &["--data"],
+        &["--fail-on", "cosmetic"],
+        &["-t", family],
+    ] {
+        read(&[&["inspect"], shape].concat());
+    }
+
+    match family {
+        "ext" => read(&["inspect", "--groups"]),
+        "fat" => read(&["inspect", "--charset", "cp437"]),
+        "apfs" => read(&["inspect", "--volume", "0", "--snapshot", "before"]),
+        _ => {}
+    }
+
+    let (tar, manifest) = (named("tree.tar"), named("manifest"));
+    for strict in [&[][..], &["--strict"]] {
+        let mut extract = |argv: &[&str]| read(&[&["extract"], strict, argv].concat());
+        extract(&["--list"]);
+        extract(&["--list", "--json"]);
+        extract(&["--list", "--bodyfile", "-t", family]);
+        extract(&["--stat", "/", "--json", "--assume-owner", "1:1"]);
+        extract(&["--cat", file, "--max-file-bytes", "16M"]);
+        extract(&["--to-tar", "-", "--max-total-bytes", "64M"]);
+        extract(&["--to-tar", &tar, "--assume-modes", "600:700"]);
+        extract(&["--to-tar", &tar, "--atomic"]);
+        extract(&["--manifest", &manifest]);
+        extract(&["--check-manifest", &manifest]);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        extract(&[
+            "--to-dir",
+            &named(if strict.is_empty() { "tree" } else { "strict" }),
+            "--skip-privileged",
+            "--skip-unsupported",
+        ]);
+        match family {
+            "fat" | "exfat" => {
+                extract(&["--deleted", "--list"]);
+                extract(&["--deleted", "--list", "--json"]);
+                extract(&["--deleted", "--list", "--bodyfile"]);
+                extract(&["--deleted", "--to-tar", &tar]);
+                extract(&["--deleted", "--manifest", &manifest]);
+            }
+            "apfs" => {
+                extract(&["--volume", "0", "--list"]);
+                extract(&["--snapshot", "before", "--list"]);
+            }
+            _ => {}
+        }
+        if family == "fat" {
+            extract(&["--charset", "cp437", "--list"]);
+        }
+    }
+    reads
+}
+
+/// Run every read of `image`, and hold it after each to the length, the times and the inode
+/// it had before the first, and after the last to its bytes.
+fn read_every_way(name: &str, family: &str, image: &Path) {
+    // Old enough that a time any write leaves is another one.
+    let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+    std::fs::File::options()
+        .write(true)
+        .open(image)
+        .and_then(|f| f.set_modified(old))
+        .expect("set the image's time");
+    let out = tempfile::tempdir().expect("a scratch directory");
+    let before = AsItWas::of(image);
+    let bytes = std::fs::read(image).expect("read the image");
+    // The first regular file of the listing, whose line begins with the hyphen of its mode.
+    let path = image.to_str().expect("a text path");
+    let listing = run(&["extract", "--list", path]).stdout;
+    let listing = String::from_utf8(listing).expect("text");
+    let file = listing
+        .lines()
+        .find(|line| line.starts_with('-'))
+        .and_then(|line| line.split_whitespace().last())
+        .unwrap_or_else(|| panic!("{name}: no file in\n{listing}"));
+    for argv in every_read(family, file, out.path()) {
+        let mut argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+        argv.push(path);
+        let ran = run(&argv);
+        // A read, whatever it found: a command line no command takes reads nothing.
+        assert_ne!(
+            code(&ran),
+            USAGE,
+            "{name}: {argv:?}: {}",
+            String::from_utf8_lossy(&ran.stderr)
+        );
+        assert_eq!(AsItWas::of(image), before, "{name}: {argv:?} changed it");
+    }
+    assert!(
+        std::fs::read(image).expect("read the image") == bytes,
+        "{name}: a read changed the image's bytes"
+    );
+}
+
+/// A filesystem a kernel left as a crash does, from the library crate's committed fixtures:
+/// each non-zero block of the image after its index.
+fn kernel_left(dir: &tempfile::TempDir, name: &str) -> PathBuf {
+    use std::io::{Seek as _, SeekFrom};
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../ferrosys/tests/fixtures")
+        .join(format!("{name}.sparse"));
+    let stored = std::fs::read(fixture).expect("read the fixture");
+    let (head, blocks) = stored.split_at(28);
+    let image = at(dir, &format!("{name}.img"));
+    let mut file = std::fs::File::create(&image).expect("create the image");
+    file.set_len(u64::from_le_bytes(head[16..24].try_into().expect("eight")))
+        .expect("size the image");
+    let block = u32::from_le_bytes(head[24..28].try_into().expect("four"));
+    for stored in blocks.chunks_exact(4 + block as usize) {
+        let (index, bytes) = stored.split_at(4);
+        let index = u32::from_le_bytes(index.try_into().expect("four"));
+        file.seek(SeekFrom::Start(u64::from(index) * u64::from(block)))
+            .expect("seek");
+        file.write_all(bytes).expect("write a block");
+    }
+    image
+}
+
+#[test]
+fn every_read_of_a_sound_volume_leaves_the_image_as_it_was() {
+    let dir = scratch();
+    let archive = at(&dir, "tree.tar");
+    std::fs::write(&archive, manifest_archive(b"box\n")).expect("write");
+    std::thread::scope(|s| {
+        for (variant, options) in every_family() {
+            let image = at(&dir, &format!("{variant}.img"));
+            let out = format_with(variant, &options, &archive, &[], &image);
+            assert_eq!(code(&out), OK, "{variant}");
+            let family = match variant {
+                "ext4" => "ext",
+                "fat32" => "fat",
+                same => same,
+            };
+            s.spawn(move || read_every_way(variant, family, &image));
+        }
+    });
+}
+
+#[test]
+fn every_read_of_a_volume_left_in_use_leaves_the_image_as_it_was() {
+    // The images that ask something of whoever writes them next: a journal to replay, a log
+    // tree to apply, a mark that says a volume was in use. A mount acts on each, and a read
+    // that did would be changing what it reads.
+    let dir = scratch();
+    let logged = btrfs_written(&dir, "logged.img");
+    for at in [64 << 10, BTRFS_SECOND_SUPERBLOCK] {
+        amend_image(&logged, at, 4096, |copy| {
+            use ferrosys::btrfs::ondisk::{ChecksumType, SuperBlock};
+            let mut superblock = SuperBlock::read_from(copy).expect("a superblock");
+            superblock.log_root = superblock.root;
+            superblock.write_to(copy);
+            ChecksumType::Crc32c.seal(copy);
+        });
+    }
+    let snapshotted = apfs_fixture(&dir);
+    let left = |name| kernel_left(&dir, name);
+    let images = [
+        ("ext", left("ext4-kernel-unclean-journal")),
+        ("ext", left("ext4-kernel-unclean")),
+        ("ext", left("ext4-kernel-errors")),
+        ("fat", left("fat12-kernel-unclean")),
+        ("fat", left("fat16-kernel-unclean")),
+        ("fat", left("fat32-kernel-unclean")),
+        ("exfat", left("exfat-kernel-unclean")),
+        ("btrfs", logged),
+        ("apfs", snapshotted),
+    ];
+    std::thread::scope(|s| {
+        for (family, image) in &images {
+            let name = image.file_name().expect("a name").to_string_lossy();
+            s.spawn(move || read_every_way(&name, family, image));
+        }
+    });
+}
+
+#[test]
+fn every_read_of_a_partition_leaves_the_disk_as_it_was() {
+    let dir = scratch();
+    let image = at(&dir, "fs.img");
+    assert_eq!(code(&format(&image, "16M", None)), OK);
+    let disk = at(&dir, "disk.img");
+    let mut bytes = vec![0u8; 1 << 20];
+    put_mbr(&mut bytes[..512], 2048, (16 << 20) / 512);
+    bytes.extend_from_slice(&std::fs::read(&image).expect("read"));
+    std::fs::write(&disk, &bytes).expect("write the disk");
+    let before = AsItWas::of(&disk);
+    let path = disk.to_str().expect("a text path");
+    assert_eq!(code(&run(&["detect", path])), OPERATIONAL);
+    for command in [&["detect"][..], &["inspect"], &["extract", "--list"]] {
+        for block in [&[][..], &["--block-size", "512"]] {
+            ok(&[command, &["--partition", "1"], block, &[path]].concat());
+        }
+    }
+    assert_eq!(AsItWas::of(&disk), before);
+    assert!(std::fs::read(&disk).expect("read") == bytes);
+}
+
+#[test]
+fn every_option_of_a_reading_command_is_among_the_reads_held_to_leave_the_image() {
+    // The list above is held to the commands' own help, so an option added to one is added to
+    // the reads that are run.
+    let mut covered: std::collections::BTreeSet<String> = ["ext", "fat", "exfat", "btrfs", "apfs"]
+        .into_iter()
+        .flat_map(|family| every_read(family, "/file", Path::new("out")))
+        .flatten()
+        .filter(|a| a.starts_with("--"))
+        .map(|a| a.split('=').next().expect("a first part").to_string())
+        .collect();
+    // The partition case's own.
+    covered.insert("--partition".to_string());
+    // What the help names of another command, and the one that asks for the help itself.
+    let elsewhere = ["--from-tar", "--from-dir", "--accept-loss", "--help"];
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    covered.extend(["--to-dir", "--skip-privileged", "--skip-unsupported"].map(String::from));
+    for command in ["detect", "inspect", "extract"] {
+        let help = String::from_utf8(ok(&["help", command])).expect("text");
+        let options: Vec<&str> = help
+            .split(|c: char| !(c.is_ascii_lowercase() || c == '-'))
+            .filter(|w| w.len() > 2 && w.starts_with("--"))
+            .collect();
+        assert!(options.len() > 5, "{command}: its help names its options");
+        for option in options {
+            assert!(
+                covered.contains(option) || elsewhere.contains(&option),
+                "{command} {option}: no read of an image is run with it"
+            );
+        }
+    }
+}

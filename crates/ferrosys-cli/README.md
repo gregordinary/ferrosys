@@ -121,6 +121,14 @@ label, and the seed its metadata checksums derive from. It writes every superblo
 and the journal's own record of the UUID. It writes nothing until every check has passed,
 and refuses a filesystem needing journal recovery, which its next mount would undo.
 
+## A read leaves the image as it was
+
+`detect`, `inspect` and `extract` open the image to read it and for nothing else. An ext
+journal that needs replaying is replayed in memory. The tests run every option of the three
+over each family, volumes left mounted by a crash among them. They hold each image to the
+bytes, the length and the times it had. `identity` is the command that writes to an image it
+is given.
+
 ## Streams and exit codes
 
 The standard output carries exactly one artifact per run: a report, a listing, a tar
