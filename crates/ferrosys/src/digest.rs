@@ -1,5 +1,6 @@
-//! The digests btrfs may checksum with besides crc32c: XXH64, SHA-256 and BLAKE2b. SHA-256 is
-//! also what a [`Manifest`](crate::Manifest) records an image and each file by.
+//! The digests of a run of bytes: MD5, SHA-1 and SHA-256, which a caller takes through
+//! [`Digest`] and a [`Manifest`](crate::Manifest) records, and XXH64 and BLAKE2b, which btrfs may
+//! checksum with, as it may with SHA-256.
 //!
 //! Here at the crate root beside [`crc32c`](crate::crc32c()) for the reason it is here: a digest
 //! is a property of a run of bytes rather than of the format that stores it. How a format places
@@ -9,43 +10,253 @@
 //! path that depends on what the processor offers. That makes a digest the same on every target
 //! the crate builds for, including one with no vector unit at all.
 //!
-//! This module is pure and allocates nothing.
+//! The algorithms are pure and allocate nothing.
 
 #[cfg(feature = "btrfs")]
 mod blake2b;
+mod blocks;
+mod md5;
+mod sha1;
 mod sha256;
 #[cfg(feature = "btrfs")]
 mod xxh64;
 
-pub(crate) use sha256::Sha256;
 #[cfg(feature = "btrfs")]
 pub(crate) use {blake2b::blake2b, sha256::sha256, xxh64::xxh64};
+use {md5::Md5, sha1::Sha1, sha256::Sha256};
+
+/// An algorithm a [`Digest`] is taken by.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[non_exhaustive]
+pub enum DigestAlgorithm {
+    /// SHA-256, of FIPS 180-4: 32 bytes.
+    Sha256,
+    /// SHA-1, of FIPS 180-4: 20 bytes. Two runs of bytes with one SHA-1 have been made, so it is
+    /// for matching a run to a record that names it so.
+    Sha1,
+    /// MD5, of RFC 1321: 16 bytes. Two runs of bytes with one MD5 can be made at will, so it is
+    /// for matching a run to a record that names it so.
+    Md5,
+}
+
+crate::naming::named_choice!(DigestAlgorithm {
+    DigestAlgorithm::Sha256 => "sha256",
+    DigestAlgorithm::Sha1 => "sha1",
+    DigestAlgorithm::Md5 => "md5",
+});
+
+/// A digest of the bytes written to it, by one algorithm.
+///
+/// It takes the bytes as a writer, in any number of pieces, so
+/// [`write_content`](crate::write_content) takes a file's as it would write the file out.
+///
+/// ```
+/// # use ferrosys::{Digest, DigestAlgorithm, hex};
+/// # use std::io::Write as _;
+/// let mut digest = Digest::new(DigestAlgorithm::Md5);
+/// digest.write_all(b"message ")?;
+/// digest.write_all(b"digest")?;
+/// assert_eq!(hex(&digest.finish()), "f96b697d7cb7938d525a2f31aaf161d0");
+/// # Ok::<_, std::io::Error>(())
+/// ```
+pub struct Digest(State);
+
+/// The one digest a [`Digest`] takes.
+enum State {
+    Sha256(Sha256),
+    Sha1(Sha1),
+    Md5(Md5),
+}
+
+impl Digest {
+    /// A digest of no bytes yet.
+    #[must_use]
+    pub const fn new(algorithm: DigestAlgorithm) -> Self {
+        Self(match algorithm {
+            DigestAlgorithm::Sha256 => State::Sha256(Sha256::new()),
+            DigestAlgorithm::Sha1 => State::Sha1(Sha1::new()),
+            DigestAlgorithm::Md5 => State::Md5(Md5::new()),
+        })
+    }
+
+    /// The digest of every byte written, which [`hex`](crate::hex()) spells as a record does.
+    #[must_use]
+    pub fn finish(self) -> Vec<u8> {
+        match self.0 {
+            State::Sha256(digest) => digest.finish().to_vec(),
+            State::Sha1(digest) => digest.finish().to_vec(),
+            State::Md5(digest) => digest.finish().to_vec(),
+        }
+    }
+}
+
+impl std::fmt::Debug for Digest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let algorithm = match self.0 {
+            State::Sha256(_) => DigestAlgorithm::Sha256,
+            State::Sha1(_) => DigestAlgorithm::Sha1,
+            State::Md5(_) => DigestAlgorithm::Md5,
+        };
+        f.debug_tuple("Digest").field(&algorithm).finish()
+    }
+}
+
+/// Every write takes all it is given and succeeds.
+impl std::io::Write for Digest {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        match &mut self.0 {
+            State::Sha256(digest) => digest.update(bytes),
+            State::Sha1(digest) => digest.update(bytes),
+            State::Md5(digest) => digest.update(bytes),
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
 
 #[cfg(test)]
 mod streamed {
-    use super::Sha256;
+    use super::*;
+    use crate::escape::hex;
+    use std::io::Write as _;
+
+    /// The digest of `pieces`, one after another.
+    fn taken<'a>(
+        algorithm: DigestAlgorithm,
+        pieces: impl IntoIterator<Item = &'a [u8]>,
+    ) -> Vec<u8> {
+        let mut digest = Digest::new(algorithm);
+        for piece in pieces {
+            digest.write_all(piece).expect("a digest takes every write");
+        }
+        digest.finish()
+    }
 
     #[test]
-    fn a_sha256_taken_in_pieces_is_the_digest_of_the_whole() {
-        // Every length up to five blocks, each cut at every place, and once into pieces of
+    fn a_digest_gives_its_specifications_examples() {
+        // RFC 1321's appendix A.5 test suite, and the one-block and two-block examples NIST
+        // publishes for each hash of FIPS 180.
+        let two_blocks = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+        let digits =
+            "12345678901234567890123456789012345678901234567890123456789012345678901234567890";
+        let cases = [
+            (DigestAlgorithm::Md5, "", "d41d8cd98f00b204e9800998ecf8427e"),
+            (
+                DigestAlgorithm::Md5,
+                "a",
+                "0cc175b9c0f1b6a831c399e269772661",
+            ),
+            (
+                DigestAlgorithm::Md5,
+                "abc",
+                "900150983cd24fb0d6963f7d28e17f72",
+            ),
+            (
+                DigestAlgorithm::Md5,
+                "message digest",
+                "f96b697d7cb7938d525a2f31aaf161d0",
+            ),
+            (
+                DigestAlgorithm::Md5,
+                "abcdefghijklmnopqrstuvwxyz",
+                "c3fcd3d76192e4007dfb496cca67e13b",
+            ),
+            (
+                DigestAlgorithm::Md5,
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
+                "d174ab98d277d9f5a5611c2c9f419d9f",
+            ),
+            (
+                DigestAlgorithm::Md5,
+                digits,
+                "57edf4a22be3c955ac49da2e2107b67a",
+            ),
+            (
+                DigestAlgorithm::Sha1,
+                "abc",
+                "a9993e364706816aba3e25717850c26c9cd0d89d",
+            ),
+            (
+                DigestAlgorithm::Sha1,
+                two_blocks,
+                "84983e441c3bd26ebaae4aa1f95129e5e54670f1",
+            ),
+            (
+                DigestAlgorithm::Sha256,
+                "abc",
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            ),
+            (
+                DigestAlgorithm::Sha256,
+                two_blocks,
+                "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+            ),
+        ];
+        for (algorithm, message, want) in cases {
+            assert_eq!(
+                hex(&taken(algorithm, [message.as_bytes()])),
+                want,
+                "{algorithm:?} of {message:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_digest_agrees_with_an_independent_implementation_at_every_length() {
+        // For each length up to five blocks, the digest of that much of the buffer, and then one
+        // digest of those one after another: the same figure CPython's `hashlib` gives. The
+        // lengths cross each place the padding spills into a second block.
+        let buf: Vec<u8> = (0..320u32).map(|i| ((i * 131 + 17) % 256) as u8).collect();
+        for (algorithm, want) in [
+            (DigestAlgorithm::Md5, "460efc0d58178edb3bea921f39a4ed8e"),
+            (
+                DigestAlgorithm::Sha1,
+                "cd37b4af3819f20f73e7c5e6851defc9c782688b",
+            ),
+            (
+                DigestAlgorithm::Sha256,
+                "3fe3193b2a4daf8de9d06148fa8124f2c757213c725560a65b24ad20909e7a0b",
+            ),
+        ] {
+            let each: Vec<Vec<u8>> = (0..=buf.len())
+                .map(|len| taken(algorithm, [&buf[..len]]))
+                .collect();
+            assert_eq!(
+                hex(&taken(algorithm, each.iter().map(Vec::as_slice))),
+                want,
+                "{algorithm:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_digest_taken_in_pieces_is_the_digest_of_the_whole() {
+        // Every length up to three blocks, each cut at every place, and once into pieces of
         // every size: a block boundary falls inside a piece, at its edge, and in the pending
         // bytes, at each of the lengths where the padding spills into a second block.
-        use sha2::Digest as _;
-        let buf: Vec<u8> = (0..320u32).map(|i| ((i * 131 + 17) % 256) as u8).collect();
-        for len in 0..=buf.len() {
-            let want: [u8; 32] = sha2::Sha256::digest(&buf[..len]).into();
-            for cut in 0..=len {
-                let mut digest = Sha256::new();
-                digest.update(&buf[..cut]);
-                digest.update(&buf[cut..len]);
-                assert_eq!(digest.finish(), want, "{len} bytes cut at {cut}");
-            }
-            for piece in 1..=len.max(1) {
-                let mut digest = Sha256::new();
-                for chunk in buf[..len].chunks(piece) {
-                    digest.update(chunk);
+        let buf: Vec<u8> = (0..192u32).map(|i| ((i * 131 + 17) % 256) as u8).collect();
+        for &algorithm in DigestAlgorithm::NAMES {
+            for len in 0..=buf.len() {
+                let run = &buf[..len];
+                let want = taken(algorithm, [run]);
+                for cut in 0..=len {
+                    let (first, second) = run.split_at(cut);
+                    assert_eq!(
+                        taken(algorithm, [first, second]),
+                        want,
+                        "{algorithm:?}: {len} bytes cut at {cut}"
+                    );
                 }
-                assert_eq!(digest.finish(), want, "{len} bytes in pieces of {piece}");
+                for piece in 1..=len.max(1) {
+                    assert_eq!(
+                        taken(algorithm, run.chunks(piece)),
+                        want,
+                        "{algorithm:?}: {len} bytes in pieces of {piece}"
+                    );
+                }
             }
         }
     }
@@ -77,25 +288,6 @@ mod tests {
                 "seed {seed:#x}, {len} bytes"
             );
         }
-    }
-
-    #[test]
-    fn sha256_gives_the_standards_examples() {
-        // The examples FIPS 180-2's appendix B works through: one block, and two.
-        assert_eq!(
-            hex(&sha256(b"abc")),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-        assert_eq!(
-            hex(&sha256(
-                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
-            )),
-            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
-        );
-        assert_eq!(
-            hex(&sha256(b"")),
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        );
     }
 
     #[test]

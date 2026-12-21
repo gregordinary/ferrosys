@@ -21,7 +21,7 @@ use ferrosys::{
     Synthesis, TreeEntry, TreeError, Usage,
 };
 
-use crate::extract::{Describe, Described};
+use crate::extract::{Describe, Described, Visit};
 use crate::{Error, from_exfat_read, from_fat_read};
 
 /// What a listing says of a deleted entry beyond what it says of a live one.
@@ -480,13 +480,13 @@ where
 /// The deleted entries, as the listings describe them.
 pub struct Family;
 
-impl<R: Recovers> Describe<Recovered<'_, R>> for Family
+impl<'r, R: Recovers> Describe<Recovered<'r, R>> for Family
 where
     R::Node: Copy,
 {
     fn one(
         &self,
-        _reader: &mut Recovered<'_, R>,
+        _reader: &mut Recovered<'r, R>,
         _path: &[u8],
         _synthesis: &Synthesis,
     ) -> Result<Described, Error> {
@@ -496,14 +496,21 @@ where
 
     fn each(
         &self,
-        view: &mut Recovered<'_, R>,
+        view: &mut Recovered<'r, R>,
         synthesis: &Synthesis,
         _xattrs: bool,
-        visit: &mut dyn FnMut(Described) -> Result<(), Error>,
+        visit: &mut Visit<'_, Recovered<'r, R>>,
     ) -> Result<(), Error> {
+        // Where in the view each entry is, which is where its content is read.
+        let mut placed = vec![None; view.found.len()];
+        for (at, place) in view.places.iter().enumerate() {
+            if let What::Gone(found) = place.what {
+                placed[found] = Some(at);
+            }
+        }
         // Every deleted entry, by the path it was found at and in the order it was found,
         // whether or not the view could place it.
-        for index in 0..view.found.len() {
+        for (index, placed) in placed.iter().enumerate() {
             let found = &view.found[index];
             let (path, directory) = (found.path.clone(), found.directory);
             let node = R::node(&found.entry);
@@ -521,7 +528,7 @@ where
                 R::recorded(&found.entry)
             };
             let attrs = view.reader.stat(&node, synthesis)?;
-            visit(Described {
+            let described = Described {
                 path,
                 kind: Some(kind),
                 size,
@@ -533,7 +540,9 @@ where
                 blocks: None,
                 flags: None,
                 gone: Some(gone),
-            })?;
+            };
+            let node = placed.as_ref().map(|at| (at, view.kind(*at)));
+            visit(view, node, described)?;
         }
         Ok(())
     }

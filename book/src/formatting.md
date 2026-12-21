@@ -689,6 +689,10 @@ The text is one JSON object a line. The first names the manifest's shape,
 next, and then one line for each entry, in path order. `record` is where the options your code
 formats with belong, so a changed option is a changed line.
 
+`Manifest::with_digests` starts one that records an MD5, a SHA-1 or both beside each SHA-256, for
+matching a record that names a file by one. `Digest` takes any one of the three from the bytes
+written to it.
+
 `compare` takes a recorded manifest's text and answers the lines that differ. `removed` holds
 the recorded lines this manifest lacks, and `added` the lines it holds that the record does not.
 A changed file is two lines, its entry before and after, beside the image's. A manifest records

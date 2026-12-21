@@ -1614,6 +1614,9 @@ manifest:
   --check-manifest FILE  write the image, and hold the manifest this run would write to
                        FILE line by line. Exits 4 and names each line that differs. Same
                        arguments, same source, same version: same manifest
+  --digest LIST        what a manifest records beside each SHA-256: md5, sha1, or both,
+                       separated by a comma. They match a record that names a file by one.
+                       The SHA-256 is what holds an image to its manifest
 
 destination:
   --force              replace a file already at the destination, which is refused
@@ -1729,7 +1732,7 @@ usage:
   ferrosys extract [REGION] IMAGE --cat-inode N
   ferrosys extract [REGION] IMAGE --stat PATH [--json]
   ferrosys extract [REGION] IMAGE --stat-inode N [--json]
-  ferrosys extract [REGION] IMAGE --list [--json|--bodyfile]
+  ferrosys extract [REGION] IMAGE --list [--json|--bodyfile [--digest md5]]
   ferrosys extract [REGION] IMAGE --list-inode N [--json|--bodyfile]
   ferrosys extract [REGION] IMAGE --deleted --list|--to-tar|--to-dir ...
   ferrosys extract [REGION] IMAGE --manifest FILE
@@ -1774,8 +1777,9 @@ exactly one of:
                        attributes and decoded ACLs, and --bodyfile as the body file a
                        timeline is built from: a line per name of
                        MD5|name|inode|mode_as_string|UID|GID|size|atime|mtime|ctime|crtime.
-                       No hash is taken, which the format writes as 0, and a family that
-                       numbers no node has 0 for its inode. A time is whole seconds since
+                       The MD5 is 0, the format's word for none taken, unless --digest md5
+                       asks for it, and a family that numbers no node has 0 for its inode.
+                       A time is whole seconds since
                        the epoch, and 0 where the image records none: a birth time the
                        family does not keep, and a time the read filled in rather than read,
                        such as a FAT volume's change time. A name is escaped as every name
@@ -1799,6 +1803,12 @@ exactly one of:
                        holds: each line that differs is named on the standard error, and the
                        run exits 4. Read at two snapshots of a volume, or before and after a
                        change, the lines that differ are the entries that did
+  --digest LIST        what a manifest records beside each SHA-256: md5, sha1, or both,
+                       separated by a comma. They match a record that names a file by one.
+                       The SHA-256 is what holds an image to its manifest. With --bodyfile,
+                       md5: each file is read, once however many names it has, and the
+                       first field is the MD5 of what --cat writes of it. The files are held
+                       to --max-total-bytes
 
 options:
   --offset N           where the filesystem begins within the file
@@ -1831,8 +1841,9 @@ options:
                        Defaults to sixteen times the length of the filesystem being read,
                        which no ordinary file approaches; name a size to read one that is
                        legitimately sparser than that. Over the cap the read is an error
-                       rather than a short file. --list and --stat state a file's length
-                       and read none of it, so the cap holds no file they name
+                       rather than a short file. --stat, and --list without --digest,
+                       state a file's length and read none of it, so the cap holds no file
+                       they name
   --max-total-bytes N  with --to-tar or --to-dir, refuse an extraction whose files and
                        extended attributes declare more than N bytes between them, a node
                        with more than one name counted once. Many files, each within
@@ -1840,7 +1851,8 @@ options:
                        sum, and an image may store one attribute value for any number of
                        nodes. A manifest reads what an extraction writes, and is held the
                        same. With --list --json, the same of what it writes for the
-                       attributes, names and values, under every name of a node.
+                       attributes, names and values, under every name of a node, and with
+                       --bodyfile --digest md5, of the files it reads.
                        Defaults to sixteen times the length of the filesystem being read.
                        The sum is taken before anything is written, so a refused run
                        writes nothing

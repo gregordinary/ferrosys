@@ -133,13 +133,6 @@ pub(crate) fn put_u16(buf: &mut [u8], off: usize, v: u16) {
 
 /// Write one little-endian `u32` at `off`.
 #[inline]
-#[cfg(any(
-    feature = "ext",
-    feature = "fat",
-    feature = "exfat",
-    feature = "btrfs",
-    feature = "apfs"
-))]
 pub(crate) fn put_u32(buf: &mut [u8], off: usize, v: u32) {
     buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
 }

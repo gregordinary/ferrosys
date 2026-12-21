@@ -31,7 +31,7 @@ use ferrosys::ext::{
 use ferrosys::fat::VolumeLabel as FatVolumeLabel;
 use ferrosys::fat::{FatType, FatTypeRequest};
 use ferrosys::partition::LogicalBlock;
-use ferrosys::{AcceptedLoss, NamedChoice, Property};
+use ferrosys::{AcceptedLoss, DigestAlgorithm, NamedChoice, Property};
 
 /// Which filesystem a `-t` value names: the family, and which variant of it.
 ///
@@ -929,6 +929,19 @@ pub fn accepted_loss(v: &OsStr) -> Result<AcceptedLoss, ValueError> {
         set = set.and(property);
     }
     Ok(if all { AcceptedLoss::ALL } else { set })
+}
+
+/// What a run digests files by: a comma-separated list of `sha256`, `sha1` and `md5`, the names
+/// a manifest records each under.
+///
+/// # Errors
+///
+/// [`ValueError::NotOneOf`] if an element names no digest, an empty one among them.
+pub fn digests(v: &OsStr) -> Result<Vec<DigestAlgorithm>, ValueError> {
+    let Some(s) = text(v) else {
+        return named(v).map(|digest| vec![digest]);
+    };
+    s.split(',').map(|name| named(OsStr::new(name))).collect()
 }
 
 /// The name of a property, as this tool writes it: the library's [`Property::key`].

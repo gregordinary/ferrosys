@@ -1,6 +1,7 @@
 #[non_exhaustive] pub enum ferrosys::AclError
 #[non_exhaustive] pub enum ferrosys::Bound
 #[non_exhaustive] pub enum ferrosys::DetectError
+#[non_exhaustive] pub enum ferrosys::DigestAlgorithm
 #[non_exhaustive] pub enum ferrosys::Direction
 #[non_exhaustive] pub enum ferrosys::EntryKind
 #[non_exhaustive] pub enum ferrosys::Family
@@ -78,6 +79,7 @@ impl Clone for ferrosys::CompressedForm
 impl Clone for ferrosys::Darwin
 impl Clone for ferrosys::DetectError
 impl Clone for ferrosys::DetectOptions
+impl Clone for ferrosys::DigestAlgorithm
 impl Clone for ferrosys::Direction
 impl Clone for ferrosys::EntryKind
 impl Clone for ferrosys::Family
@@ -127,6 +129,7 @@ impl Copy for ferrosys::AclQualifier
 impl Copy for ferrosys::Bound
 impl Copy for ferrosys::Civil
 impl Copy for ferrosys::DetectOptions
+impl Copy for ferrosys::DigestAlgorithm
 impl Copy for ferrosys::Direction
 impl Copy for ferrosys::Family
 impl Copy for ferrosys::Filesystem
@@ -160,6 +163,8 @@ impl Debug for ferrosys::CompressedForm
 impl Debug for ferrosys::Darwin
 impl Debug for ferrosys::DetectError
 impl Debug for ferrosys::DetectOptions
+impl Debug for ferrosys::Digest
+impl Debug for ferrosys::DigestAlgorithm
 impl Debug for ferrosys::Direction
 impl Debug for ferrosys::EntryKind
 impl Debug for ferrosys::Family
@@ -243,6 +248,7 @@ impl Eq for ferrosys::CompressedForm
 impl Eq for ferrosys::Darwin
 impl Eq for ferrosys::DetectError
 impl Eq for ferrosys::DetectOptions
+impl Eq for ferrosys::DigestAlgorithm
 impl Eq for ferrosys::Direction
 impl Eq for ferrosys::EntryKind
 impl Eq for ferrosys::Family
@@ -301,6 +307,7 @@ impl From<ImageFile> for ferrosys::ImageFile
 impl From<String> for ferrosys::FileContent
 impl From<Vec<u8>> for ferrosys::FileContent
 impl Hash for ferrosys::AcceptedLoss
+impl Hash for ferrosys::DigestAlgorithm
 impl Hash for ferrosys::Direction
 impl Hash for ferrosys::Family
 impl Hash for ferrosys::Filesystem
@@ -311,7 +318,9 @@ impl Hash for ferrosys::partition::Guid
 impl Hash for ferrosys::partition::LogicalBlock
 impl Hash for ferrosys::partition::Role
 impl Hash for ferrosys::partition::Scheme
+impl NamedChoice for ferrosys::DigestAlgorithm
 impl NamedChoice for ferrosys::Severity
+impl Ord for ferrosys::DigestAlgorithm
 impl Ord for ferrosys::Severity
 impl PartialEq for ferrosys::AcceptedLoss
 impl PartialEq for ferrosys::Acl
@@ -326,6 +335,7 @@ impl PartialEq for ferrosys::CompressedForm
 impl PartialEq for ferrosys::Darwin
 impl PartialEq for ferrosys::DetectError
 impl PartialEq for ferrosys::DetectOptions
+impl PartialEq for ferrosys::DigestAlgorithm
 impl PartialEq for ferrosys::Direction
 impl PartialEq for ferrosys::EntryKind
 impl PartialEq for ferrosys::Family
@@ -367,11 +377,13 @@ impl PartialEq for ferrosys::partition::Partition
 impl PartialEq for ferrosys::partition::Role
 impl PartialEq for ferrosys::partition::Scheme
 impl PartialEq for ferrosys::partition::Table
+impl PartialOrd for ferrosys::DigestAlgorithm
 impl PartialOrd for ferrosys::Severity
 impl Source for Vec<SourceEntry>
 impl Source for ferrosys::ImageSource
 impl Source for ferrosys::LayeredSource
 impl Source for ferrosys::TreeBuilder
+impl Write for ferrosys::Digest
 impl<A: Clone> Clone for ferrosys::ScanReport<A>
 impl<A: Debug> Debug for ferrosys::ScanReport<A>
 impl<A: Eq> Eq for ferrosys::ScanReport<A>
@@ -386,6 +398,7 @@ impl<N: Eq> Eq for ferrosys::TreeEntry<N>
 impl<N: PartialEq> PartialEq for ferrosys::Child<N>
 impl<N: PartialEq> PartialEq for ferrosys::TreeEntry<N>
 impl<const N: usize> From<&[u8; N]> for ferrosys::FileContent
+pub const <ferrosys::DigestAlgorithm as NamedChoice>::NAMES: &'static [Self]
 pub const <ferrosys::Severity as NamedChoice>::NAMES: &'static [Self]
 pub const ferrosys::AcceptedLoss::ALL: Self
 pub const ferrosys::AcceptedLoss::NONE: Self
@@ -395,6 +408,7 @@ pub const ferrosys::Acl::EXEC: u16
 pub const ferrosys::Acl::READ: u16
 pub const ferrosys::Acl::WRITE: u16
 pub const ferrosys::Darwin::COMPRESSED: u32
+pub const ferrosys::DigestAlgorithm::NAMES: &'static [Self]
 pub const ferrosys::FINDINGS_SCHEMA_VERSION: u32
 pub const ferrosys::FidelityReport::MAX_READ_PAST: usize
 pub const ferrosys::FidelityReport::MAX_RECORDS: usize
@@ -420,6 +434,8 @@ pub const fn ferrosys::DetectOptions::base(self, base: u64) -> Self
 pub const fn ferrosys::DetectOptions::block_size(self, block: crate::partition::LogicalBlock) -> Self
 pub const fn ferrosys::DetectOptions::len(self, len: u64) -> Self
 pub const fn ferrosys::DetectOptions::new() -> Self
+pub const fn ferrosys::Digest::new(algorithm: DigestAlgorithm) -> Self
+pub const fn ferrosys::DigestAlgorithm::as_str(self) -> &'static str
 pub const fn ferrosys::Direction::as_str(self) -> &'static str
 pub const fn ferrosys::Family::as_str(self) -> &'static str
 pub const fn ferrosys::FileRange::is_empty(&self) -> bool
@@ -504,6 +520,9 @@ pub ferrosys::DetectError::Unrecognized
 pub ferrosys::DetectOptions::base: u64
 pub ferrosys::DetectOptions::block_size: Option<crate::partition::LogicalBlock>
 pub ferrosys::DetectOptions::len: Option<u64>
+pub ferrosys::DigestAlgorithm::Md5
+pub ferrosys::DigestAlgorithm::Sha1
+pub ferrosys::DigestAlgorithm::Sha256
 pub ferrosys::Direction::Dropped
 pub ferrosys::Direction::Synthesized
 pub ferrosys::EntryKind::BlockDevice
@@ -695,6 +714,8 @@ pub fn ferrosys::Darwin::compressed(self, form: CompressedFile) -> Self
 pub fn ferrosys::Deviation::is_source_failure(&self) -> bool /* required */
 pub fn ferrosys::Deviation::severity(&self) -> Severity /* required */
 pub fn ferrosys::Deviation::to_finding(&self, unit: u32) -> Finding /* required */
+pub fn ferrosys::Digest::finish(self) -> Vec<u8>
+pub fn ferrosys::DigestAlgorithm::from_name(name: &str) -> Option<Self>
 pub fn ferrosys::FidelityReport::count(&self, direction: Direction, property: Property) -> u64
 pub fn ferrosys::FidelityReport::has_more_read_past(&self) -> bool
 pub fn ferrosys::FidelityReport::is_faithful(&self) -> bool
@@ -757,6 +778,7 @@ pub fn ferrosys::Manifest::source(&mut self, entries: &[SourceEntry]) -> Result<
 pub fn ferrosys::Manifest::source_named(&mut self, name: &str, entries: &[SourceEntry]) -> Result<(), ManifestError>
 pub fn ferrosys::Manifest::text(&self) -> String
 pub fn ferrosys::Manifest::tree<T: FsTree>(&mut self, tree: &mut T, synthesis: &Synthesis) -> Result<FidelityReport, TreeError>
+pub fn ferrosys::Manifest::with_digests(digests: impl IntoIterator<Item = DigestAlgorithm>) -> Self
 pub fn ferrosys::ManifestDifferences::is_empty(&self) -> bool
 pub fn ferrosys::Metadata::new(mode: u16, mtime: Timestamp) -> Self
 pub fn ferrosys::Metadata::owned_by(self, uid: u32, gid: u32) -> Self
@@ -829,6 +851,7 @@ pub mod ferrosys::partition
 pub struct ferrosys::AcceptedLoss(/* private */)
 pub struct ferrosys::Acl { /* private fields */ }
 pub struct ferrosys::AclEntry
+pub struct ferrosys::Digest(/* private */)
 pub struct ferrosys::FidelityReport { /* private fields */ }
 pub struct ferrosys::FileRange { /* private fields */ }
 pub struct ferrosys::FindingReport { /* private fields */ }

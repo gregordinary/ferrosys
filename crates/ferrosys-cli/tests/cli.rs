@@ -10738,6 +10738,258 @@ fn a_bodyfile_lists_each_name_as_a_timeline_reads_it() {
 }
 
 // ---------------------------------------------------------------------------
+// --digest
+// ---------------------------------------------------------------------------
+
+/// The digest of `bytes` by `algorithm`, as lowercase hex.
+fn digest_hex(algorithm: ferrosys::DigestAlgorithm, bytes: &[u8]) -> String {
+    let mut digest = ferrosys::Digest::new(algorithm);
+    digest.write_all(bytes).expect("a digest takes every write");
+    ferrosys::hex(&digest.finish())
+}
+
+/// The MD5 of `bytes`, as lowercase hex.
+fn md5_hex(bytes: &[u8]) -> String {
+    digest_hex(ferrosys::DigestAlgorithm::Md5, bytes)
+}
+
+/// The first field of the body file line in `listed` naming `name`.
+fn body_sum<'a>(listed: &'a str, name: &str) -> &'a str {
+    listed
+        .lines()
+        .map(|line| line.split('|').collect::<Vec<_>>())
+        .find(|fields| fields[1] == name)
+        .unwrap_or_else(|| panic!("no {name} in\n{listed}"))[0]
+}
+
+#[test]
+fn a_manifest_records_each_digest_asked_for_beside_the_sha256() {
+    let dir = scratch();
+    let archive = at(&dir, "tree.tar");
+    std::fs::write(&archive, manifest_archive(b"box\n")).expect("write");
+    // What CPython's `hashlib` gives for the file.
+    let content = "\"sha256\":\"9d8f48dbb150f0403fe850ddeace30e2844a311d05e9bd232c7a0e99388773d1\",\
+                   \"sha1\":\"b62a974035b128f4005ffc66a8d62d585725378d\",\
+                   \"md5\":\"19a86833023ec6d40d08fad62097ae5b\"";
+    for (family, options) in every_family() {
+        let image = at(&dir, &format!("{family}.img"));
+        let i = image.to_str().expect("a text path");
+        let made = at(&dir, &format!("{family}.made"));
+        let m = made.to_str().expect("a text path");
+        let read = at(&dir, &format!("{family}.read"));
+        let r = read.to_str().expect("a text path");
+        let digests = ["--digest", "md5,sha1"];
+        let extra = [&digests[..], &["--manifest", m]].concat();
+        let out = format_with(family, &options, &archive, &extra, &image);
+        assert_eq!(
+            code(&out),
+            OK,
+            "{family}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        ok(&["extract", i, "--digest", "md5,sha1", "--manifest", r]);
+
+        // Both ends record the image and the file by all three.
+        let bytes = std::fs::read(&image).expect("read the image");
+        let whole = format!(
+            "{{\"image\":{{\"bytes\":{},\"sha256\":\"{}\",\"sha1\":\"{}\",\"md5\":\"{}\"}}}}",
+            bytes.len(),
+            sha256_hex(&bytes),
+            digest_hex(ferrosys::DigestAlgorithm::Sha1, &bytes),
+            md5_hex(&bytes),
+        );
+        for path in [&made, &read] {
+            let text = std::fs::read_to_string(path).expect("read the manifest");
+            assert!(text.lines().any(|line| line == whole), "{family}:\n{text}");
+            assert!(text.contains(content), "{family}:\n{text}");
+            assert!(
+                text.lines()
+                    .nth(1)
+                    .expect("a line")
+                    .contains("\"--digest\",\"md5,sha1\""),
+                "{family}: the request is recorded:\n{text}"
+            );
+        }
+
+        // A later read taking the same digests is held to it, and one taking none differs in
+        // every line that records a digest and in no other but the arguments.
+        ok(&["extract", i, "--digest", "md5,sha1", "--check-manifest", r]);
+        let out = run(&["extract", i, "--check-manifest", r]);
+        assert_eq!(code(&out), IMAGE_BAD, "{family}");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(said.contains("in 6 lines"), "{family}: {said}");
+    }
+}
+
+#[test]
+fn a_bodyfile_holds_the_md5_of_each_file_where_one_is_asked_for() {
+    let dir = scratch();
+    let archive = write_archive(&dir);
+    for (family, options) in every_family() {
+        if matches!(family, "fat32" | "exfat") {
+            continue;
+        }
+        let image = at(&dir, &format!("{family}.img"));
+        let out = format_with(family, &options, &archive, &[], &image);
+        assert_eq!(code(&out), OK, "{family}");
+        let i = image.to_str().expect("a text path");
+        let list = ["extract", i, "--list", "--bodyfile"];
+        let plain = String::from_utf8(ok(&list)).expect("text");
+        let summed = [&list[..], &["--digest", "md5"]].concat();
+        let summed = String::from_utf8(ok(&summed)).expect("text");
+        assert_eq!(plain.lines().count(), summed.lines().count(), "{family}");
+        let mut files = 0;
+        for (without, with) in plain.lines().zip(summed.lines()) {
+            // The first field is the one that differs, and it holds the MD5 of what the name
+            // reads as: a file under each of its names, and nothing else.
+            let (_, rest) = without.split_once('|').expect("a field");
+            let (sum, same) = with.split_once('|').expect("a field");
+            assert_eq!(rest, same, "{family}");
+            let fields: Vec<&str> = with.split('|').collect();
+            if fields[3].starts_with("-/") {
+                files += 1;
+                let content = ok(&["extract", i, "--cat", fields[1]]);
+                assert_eq!(sum, md5_hex(&content), "{family}: {with}");
+            } else {
+                assert_eq!(sum, "0", "{family}: {with}");
+            }
+        }
+        assert!(files > 1, "{family}: the tree holds files\n{summed}");
+
+        // The names of one inode alone read the one file.
+        let number = number_of(i, "/etc/hostname");
+        let listed = String::from_utf8(ok(&[
+            "extract",
+            "--list-inode",
+            &number,
+            "--bodyfile",
+            "--digest=md5",
+            i,
+        ]))
+        .expect("text");
+        assert_eq!(listed.lines().count(), 2, "{family}: {listed}");
+        for line in listed.lines() {
+            assert!(summed.lines().any(|l| l == line), "{family}: {line}");
+        }
+    }
+}
+
+#[test]
+fn a_bodyfile_holding_md5s_is_held_to_the_bounds_on_what_a_run_reads() {
+    // One file of five bytes under two names is read once, so it is five bytes of the budget.
+    let dir = scratch();
+    let archive = at(&dir, "linked.tar");
+    let mut b = tar::Builder::new(Vec::new());
+    let mut add = |name: &str, kind: tar::EntryType, body: &[u8], link: &str| {
+        let mut h = tar::Header::new_ustar();
+        h.set_entry_type(kind);
+        h.set_mode(0o644);
+        h.set_uid(0);
+        h.set_gid(0);
+        h.set_mtime(1_700_000_000);
+        h.set_size(body.len() as u64);
+        if !link.is_empty() {
+            h.set_link_name(link).expect("a link name");
+        }
+        h.set_path(name).expect("a name");
+        h.set_cksum();
+        b.append(&h, body).expect("append");
+    };
+    add("one", tar::EntryType::Regular, b"five\n", "");
+    add("two", tar::EntryType::Link, b"", "one");
+    std::fs::write(&archive, b.into_inner().expect("finish")).expect("write");
+    let image = at(&dir, "fs.img");
+    let out = format_with(
+        "ext4",
+        &["--uuid", UUID, "--time", TIME, "--size", "64M"],
+        &archive,
+        &[],
+        &image,
+    );
+    assert_eq!(code(&out), OK, "{}", String::from_utf8_lossy(&out.stderr));
+    let i = image.to_str().expect("a text path");
+    let list = ["extract", i, "--list", "--bodyfile", "--digest", "md5"];
+    let listed =
+        String::from_utf8(ok(&[&list[..], &["--max-total-bytes", "5"]].concat())).expect("text");
+    let sum = md5_hex(b"five\n");
+    assert_eq!(body_sum(&listed, "/one"), sum);
+    assert_eq!(body_sum(&listed, "/two"), sum);
+    for bound in ["--max-total-bytes", "--max-file-bytes"] {
+        let out = run(&[&list[..], &[bound, "4"]].concat());
+        assert_eq!(code(&out), OPERATIONAL, "{bound}");
+        assert!(out.stdout.is_empty(), "{bound}: nothing is listed");
+    }
+    // A listing that reads no file has no such sum.
+    assert_eq!(
+        code(&run(&[&list[..4], &["--max-total-bytes", "5"]].concat())),
+        USAGE
+    );
+}
+
+#[test]
+fn a_bodyfile_names_a_file_whose_md5_was_taken_past_a_deviation() {
+    let dir = scratch();
+    let image = btrfs_written(&dir, "damaged.img");
+    change_a_byte_of_the_large_file(&image);
+    let i = image.to_str().expect("a text path");
+    let list = ["extract", i, "--list", "--bodyfile", "--digest", "md5"];
+    let out = run(&[&list[..], &["--strict"]].concat());
+    assert_eq!(code(&out), IMAGE_BAD);
+    // Without the MD5s no file is read, so there is nothing to go past.
+    ok(&list[..4]);
+    let out = run(&list);
+    assert_eq!(code(&out), DEVIATED);
+    let said = String::from_utf8_lossy(&out.stderr);
+    let past = ": read on past what --strict refuses";
+    let named: Vec<&str> = said
+        .lines()
+        .filter_map(|line| line.strip_prefix("ferrosys: ")?.strip_suffix(past))
+        .collect();
+    assert_eq!(named.len(), 1, "{said}");
+    // It is the MD5 of the bytes an extraction writes.
+    let written = run(&["extract", i, "--cat", named[0]]);
+    assert_eq!(code(&written), DEVIATED);
+    let listed = String::from_utf8(out.stdout).expect("text");
+    assert_eq!(body_sum(&listed, named[0]), md5_hex(&written.stdout));
+}
+
+#[test]
+fn a_digest_is_asked_of_a_run_that_records_one() {
+    let dir = scratch();
+    let image = at(&dir, "fs.img");
+    let i = image.to_str().expect("a text path");
+    let make = ["format", "--size", "16M", "--uuid", UUID, "--time", TIME];
+    let refused = |argv: &[&str], says: &str| {
+        let out = run(argv);
+        assert_eq!(code(&out), USAGE, "{argv:?}");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(said.contains(says), "{argv:?}: {said}");
+    };
+    refused(
+        &[&make[..], &["--digest", "md5", i]].concat(),
+        "--digest names what --manifest or --check-manifest records",
+    );
+    for mode in [&["--list"][..], &["--list", "--json"], &["--cat", "/f"]] {
+        refused(
+            &[&["extract", i, "--digest", "md5"], mode].concat(),
+            "--digest names what --manifest, --check-manifest or --list --bodyfile records",
+        );
+    }
+    for digests in ["sha256", "md5,sha1"] {
+        refused(
+            &["extract", i, "--list", "--bodyfile", "--digest", digests],
+            "--bodyfile takes --digest md5",
+        );
+    }
+    for digests in ["", "md5,", "crc32", "MD5"] {
+        refused(
+            &["extract", i, "--manifest", "m", "--digest", digests],
+            "sha256, sha1, md5",
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
 // extract --deleted
 // ---------------------------------------------------------------------------
 
@@ -10822,6 +11074,19 @@ fn extract_deleted_reads_back_what_an_exfat_volume_deleted() {
         let fields: Vec<&str> = line.split('|').collect();
         assert_eq!(fields.len(), 11, "{line}");
         assert!(fields[1].ends_with(" (deleted)"), "{line}");
+    }
+    // Each deleted file by the MD5 of what its clusters hold, which is what an extraction writes.
+    let list = ["extract", i, "--list", "--bodyfile", "--deleted"];
+    let summed = String::from_utf8(ok(&[&list[..], &["--digest", "md5"]].concat())).expect("text");
+    for (name, sum) in [
+        ("/gone.txt (deleted)", md5_hex(&populated_bytes(3000, 3))),
+        (
+            "/Gone_Dir/inside.bin (deleted)",
+            md5_hex(&populated_bytes(5000, 2)),
+        ),
+        ("/Gone_Dir (deleted)", "0".to_string()),
+    ] {
+        assert_eq!(body_sum(&summed, name), sum, "{name}");
     }
 
     let archive = ok(&["extract", i, "--to-tar", "-", "--deleted"]);
@@ -11027,6 +11292,8 @@ fn every_read(family: &str, file: &str, out: &Path) -> Vec<Vec<String>> {
         extract(&["--to-tar", &tar, "--atomic"]);
         extract(&["--manifest", &manifest]);
         extract(&["--check-manifest", &manifest]);
+        extract(&["--digest", "md5,sha1", "--manifest", &manifest]);
+        extract(&["--digest", "md5", "--list", "--bodyfile"]);
         #[cfg(any(target_os = "linux", target_os = "android"))]
         extract(&[
             "--to-dir",

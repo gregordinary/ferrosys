@@ -11,7 +11,7 @@ use ferrosys::apfs::{Node, ReadError, Reader};
 use ferrosys::{Attributes, FsTree, NodeKind, Synthesis};
 
 use crate::args::InodeId;
-use crate::extract::{Describe, Described, in_one_numbering};
+use crate::extract::{Describe, Described, Visit, in_one_numbering};
 use crate::{Error, from_apfs_read};
 
 /// The APFS family, as the extraction's per-family questions reach it.
@@ -28,7 +28,7 @@ impl Describe<Reader<File>> for Family {
         // describes the link, which is what every other family answering this question answers.
         let node = reader.lookup_no_follow(path).map_err(from_apfs_read)?;
         let kind = reader.kind(&node).map_err(from_apfs_read)?;
-        describe(reader, path.to_vec(), node, kind, true)
+        describe(reader, path.to_vec(), &node, kind, true)
     }
 
     fn numbered(
@@ -43,7 +43,7 @@ impl Describe<Reader<File>> for Family {
             other => from_apfs_read(other),
         })?;
         let kind = reader.kind(&node).map_err(from_apfs_read)?;
-        let described = describe(reader, Vec::new(), node.clone(), kind, true)?;
+        let described = describe(reader, Vec::new(), &node, kind, true)?;
         Ok((node, described))
     }
 
@@ -52,16 +52,15 @@ impl Describe<Reader<File>> for Family {
         reader: &mut Reader<File>,
         _synthesis: &Synthesis,
         xattrs: bool,
-        visit: &mut dyn FnMut(Described) -> Result<(), Error>,
+        visit: &mut Visit<'_, Reader<File>>,
     ) -> Result<(), Error> {
         // The walk yields the root first under the empty path, which a listing does not list.
         reader.walk_tree::<Error, _>(|reader, entry| {
             if entry.path.is_empty() {
                 return Ok(());
             }
-            visit(describe(
-                reader, entry.path, entry.node, entry.kind, xattrs,
-            )?)
+            let described = describe(reader, entry.path, &entry.node, entry.kind, xattrs)?;
+            visit(reader, Some((&entry.node, entry.kind)), described)
         })
     }
 }
@@ -70,17 +69,17 @@ impl Describe<Reader<File>> for Family {
 fn describe(
     reader: &mut Reader<File>,
     path: Vec<u8>,
-    node: Node,
+    node: &Node,
     kind: NodeKind,
     xattrs: bool,
 ) -> Result<Described, Error> {
     let attributes = if xattrs {
-        reader.xattrs(&node).map_err(from_apfs_read)?
+        reader.xattrs(node).map_err(from_apfs_read)?
     } else {
         Vec::new()
     };
     let target = if node.is_symlink() {
-        Some(reader.link_target(&node).map_err(from_apfs_read)?)
+        Some(reader.link_target(node).map_err(from_apfs_read)?)
     } else {
         None
     };

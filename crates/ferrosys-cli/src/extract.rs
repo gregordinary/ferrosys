@@ -75,7 +75,8 @@
 //! the first cap write their sum. The values of extended attributes count in that sum, since
 //! an image may store one value for any number of nodes. A JSON listing writes each node's
 //! attributes whole, names and values, under every name the node has, and what those take in
-//! the document is the whole of its sum. The sum is taken before anything is written, so a
+//! the document is the whole of its sum. A body file holding MD5s reads each file once, and what
+//! those files declare is the whole of its own. The sum is taken before anything is written, so a
 //! run past it writes nothing. The library defaults to no cap, which is right for a caller
 //! that knows what it opened; this tool is most often pointed at an image someone else
 //! produced.
@@ -87,6 +88,7 @@ mod exfat;
 mod ext;
 mod fat;
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -98,6 +100,7 @@ use ferrosys::{
     Attributes, Direction, Family, FidelityReport, FsReader, FsTree, Limits, NodeKind, OpenOptions,
     PassedDeviations, Property, ReadPolicy, Synthesis, Timestamp, Xattr,
 };
+use ferrosys::{Digest, DigestAlgorithm};
 
 use ferrosys::Acl;
 
@@ -371,14 +374,14 @@ pub fn run(args: ExtractArgs) -> Result<Outcome, Error> {
     let ended = match reader {
         FsReader::Fat(mut reader) if args.deleted => {
             let view = deleted::Recovered::new(&mut reader)?;
-            if reads_content(&args.mode) {
+            if writes_tree(&args.mode) {
                 view.note_renamed();
             }
             dispatch(view, deleted::Family, args, run)
         }
         FsReader::ExFat(mut reader) if args.deleted => {
             let view = deleted::Recovered::new(&mut reader)?;
-            if reads_content(&args.mode) {
+            if writes_tree(&args.mode) {
                 view.note_renamed();
             }
             dispatch(view, deleted::Family, args, run)
@@ -397,12 +400,22 @@ pub fn run(args: ExtractArgs) -> Result<Outcome, Error> {
 
 /// Whether `mode` reads a file's content, which a probe of the metadata leaves unread.
 fn reads_content(mode: &ExtractMode) -> bool {
+    writes_tree(mode)
+        || matches!(
+            mode,
+            ExtractMode::Cat(_)
+                | ExtractMode::List {
+                    form: Listing::Bodyfile { md5: true },
+                    ..
+                }
+        )
+}
+
+/// Whether `mode` writes the tree out or records it as one written out, a node to a path.
+fn writes_tree(mode: &ExtractMode) -> bool {
     matches!(
         mode,
-        ExtractMode::ToTar(_)
-            | ExtractMode::ToDir { .. }
-            | ExtractMode::Cat(_)
-            | ExtractMode::Manifest(_)
+        ExtractMode::ToTar(_) | ExtractMode::ToDir { .. } | ExtractMode::Manifest(_)
     )
 }
 
@@ -501,28 +514,46 @@ fn probe_with<R: FsTree, D: Describe<R>>(
         ExtractMode::ToDir { .. } | ExtractMode::Manifest(_) => {
             caps.hold(ferrosys::survey(reader, synthesis)?.declared_bytes())
         }
-        // The listing itself, with nothing made of it. It reads no file, so no file's length
-        // is held to anything. A JSON one writes every attribute, its name and its value and
+        // The listing itself, with nothing made of it. A body file holding MD5s reads each file
+        // once, however many names it has, and each one's length is held to the cap on a file
+        // and their sum to the budget. Any other reads no file. A JSON one writes every attribute, its name and its value and
         // what frames the two, under every name of the node that has it, and that is what is
         // held: counted as the listing writes it, and refused where it passes the budget.
         ExtractMode::List { form, inode } => {
             let json = *form == Listing::Json;
             let mut written = 0u64;
             let mut fields = String::new();
-            each_name(family, reader, synthesis, json, *inode, &mut |entry| {
-                if entry.attrs.xattrs.is_empty() {
-                    return Ok(());
-                }
-                fields.clear();
-                let mut o = Object::new(&mut fields);
-                xattr_fields(&mut o, &entry.attrs.xattrs);
-                o.end();
-                // The field as an object of its own. The listing writes it after the entry's
-                // other fields, with a comma before it where these are two braces.
-                let field = fields.len().saturating_sub(1) as u64;
-                written = written.saturating_add(field);
-                caps.hold_reached(written)
-            })
+            let mut sums = (*form == Listing::Bodyfile { md5: true }).then(Sums::default);
+            each_name(
+                family,
+                reader,
+                synthesis,
+                json,
+                *inode,
+                &mut |reader, node, entry| {
+                    if let Some(sums) = &mut sums
+                        && let Some((_, NodeKind::File { size })) = node
+                        && sums.known(&entry).is_none()
+                    {
+                        reader.check_file_size(&entry.path, size)?;
+                        sums.keep(&entry, String::new());
+                        written = written.saturating_add(size);
+                        return caps.hold_reached(written);
+                    }
+                    if entry.attrs.xattrs.is_empty() {
+                        return Ok(());
+                    }
+                    fields.clear();
+                    let mut o = Object::new(&mut fields);
+                    xattr_fields(&mut o, &entry.attrs.xattrs);
+                    o.end();
+                    // The field as an object of its own. The listing writes it after the entry's
+                    // other fields, with a comma before it where these are two braces.
+                    let field = fields.len().saturating_sub(1) as u64;
+                    written = written.saturating_add(field);
+                    caps.hold_reached(written)
+                },
+            )
         }
         // The description itself, which is written only once it is whole.
         ExtractMode::Stat { target, .. } => {
@@ -553,15 +584,15 @@ fn each_name<R: FsTree, D: Describe<R>>(
     synthesis: &Synthesis,
     xattrs: bool,
     inode: Option<InodeId>,
-    visit: &mut dyn FnMut(Described) -> Result<(), Error>,
+    visit: &mut Visit<'_, R>,
 ) -> Result<(), Error> {
     let Some(inode) = inode else {
         return family.each(reader, synthesis, xattrs, visit);
     };
     let (_, wanted) = family.numbered(reader, inode, "--list-inode")?;
-    family.each(reader, synthesis, xattrs, &mut |entry| {
+    family.each(reader, synthesis, xattrs, &mut |reader, node, entry| {
         if (entry.number, entry.subvolume) == (wanted.number, wanted.subvolume) {
-            visit(entry)
+            visit(reader, node, entry)
         } else {
             Ok(())
         }
@@ -665,7 +696,7 @@ pub trait Describe<R: FsTree> {
     }
 
     /// Everything reported about every name in the tree, each handed to `visit` as a walk
-    /// reaches it.
+    /// reaches it, with the node it leads to.
     ///
     /// `xattrs` says whether each entry's extended attributes are gathered. Only the JSON
     /// listing shows them, and reading a whole tree's attributes to print none of them is a
@@ -675,8 +706,40 @@ pub trait Describe<R: FsTree> {
         reader: &mut R,
         synthesis: &Synthesis,
         xattrs: bool,
-        visit: &mut dyn FnMut(Described) -> Result<(), Error>,
+        visit: &mut Visit<'_, R>,
     ) -> Result<(), Error>;
+}
+
+/// What a listing does with each name: the reader, the node the name leads to and what an
+/// extraction writes it as, and everything reported about it. A deleted entry an extraction
+/// does not reach has no node.
+pub type Visit<'v, R> = dyn FnMut(&mut R, Option<(&<R as FsTree>::Node, NodeKind)>, Described) -> Result<(), Error>
+    + 'v;
+
+/// The MD5 of each file a listing has read, for the files that have more than one name.
+#[derive(Default)]
+struct Sums(HashMap<(Option<u64>, u64), String>);
+
+impl Sums {
+    /// What tells the node `e` names from any other, where another name may lead to it.
+    fn node(e: &Described) -> Option<(Option<u64>, u64)> {
+        let shared = e.links.is_some_and(|links| links > 1);
+        e.number
+            .filter(|_| shared)
+            .map(|number| (e.subvolume, number))
+    }
+
+    /// What was kept for the node `e` names, under an earlier name.
+    fn known(&self, e: &Described) -> Option<&str> {
+        self.0.get(&Self::node(e)?).map(String::as_str)
+    }
+
+    /// Keep `sum` for the node `e` names, where another name may lead to it.
+    fn keep(&mut self, e: &Described, sum: String) {
+        if let Some(node) = Self::node(e) {
+            self.0.insert(node, sum);
+        }
+    }
 }
 
 /// The number `inode` gives a family that numbers its inodes once for the whole filesystem, and
@@ -745,20 +808,26 @@ fn note_damaged(path: &[u8]) {
 /// deviation, and count the rest. The deviations themselves are named by where in the
 /// filesystem each is, and this says which of the files written they touched.
 fn note_read_past(fidelity: &FidelityReport) {
-    let tool = crate::args::TOOL;
     let paths = fidelity.read_past();
-    for path in paths.iter().take(NAMED_DEVIATIONS) {
+    let named = &paths[..paths.len().min(NAMED_DEVIATIONS)];
+    note_each_damaged(
+        named,
+        paths.len() - named.len(),
+        fidelity.has_more_read_past(),
+    );
+}
+
+/// Name each of `named` as [`note_damaged`] does, and count the `rest`, which are at least that
+/// many where `at_least` says.
+fn note_each_damaged(named: &[Vec<u8>], rest: usize, at_least: bool) {
+    for path in named {
         note_damaged(path);
     }
-    let rest = paths.len().saturating_sub(NAMED_DEVIATIONS);
     if rest > 0 {
         noteln!(
-            "{tool}: and {}{rest} more entries written the same way",
-            if fidelity.has_more_read_past() {
-                "at least "
-            } else {
-                ""
-            }
+            "{}: and {}{rest} more entries written the same way",
+            crate::args::TOOL,
+            if at_least { "at least " } else { "" }
         );
     }
 }
@@ -885,7 +954,8 @@ const STANDARD_OUTPUT: &str = "standard output";
 /// one `--check-manifest` named.
 ///
 /// The lines: the arguments that asked for the read, the bytes the filesystem is read from, how
-/// it was read, and the tree, each file by the SHA-256 of what `--to-tar` writes of it. So a
+/// it was read, and the tree, each file by the SHA-256 of what `--to-tar` writes of it and by
+/// the digests `--digest` names. So a
 /// manifest names a run's result whole, and what the image held is held to it without the
 /// image or its contents being kept.
 fn record<R: FsTree>(
@@ -896,7 +966,7 @@ fn record<R: FsTree>(
     recorded: Option<&str>,
     lenient: bool,
 ) -> Result<(), Error> {
-    let mut manifest = crate::manifest::requested(&args.arguments);
+    let mut manifest = crate::manifest::requested(&args.arguments, &args.digests);
     // The region `--offset` and `--length` or `--partition` name, and the whole image where
     // they name none.
     let len = filesystem_len(&args.image, span)?;
@@ -992,6 +1062,9 @@ fn to_stdout(write: impl FnOnce(&mut dyn Write) -> Result<(), Error>) -> Result<
 /// Write the listing to `out`, each name as the walk reaches it: a line per name for a person,
 /// one JSON document for a machine, written an entry at a time, or a line per name of the body
 /// file a timeline is built from. Answers how many names it listed.
+///
+/// A body file holding MD5s names, on the standard error, each file whose content was read by
+/// going on past a deviation.
 fn list<R: FsTree, D: Describe<R>>(
     family: &D,
     reader: &mut R,
@@ -1012,20 +1085,49 @@ fn list<R: FsTree, D: Describe<R>>(
     }
     let recorded = records_xattrs(reader.family());
     let mut names = 0u64;
-    each_name(family, reader, synthesis, json, inode, &mut |e| {
-        names += 1;
-        let text = match (&mut document, form) {
-            (Some(document), _) => document.element(|j| list_entry(j, &e, recorded)),
-            (None, Listing::Bodyfile) => body_line(&e),
-            (None, _) => list_row(&e),
-        };
-        out.write_all(text.as_bytes()).map_err(written)
-    })?;
+    let mut sums = (form == Listing::Bodyfile { md5: true }).then(Sums::default);
+    let (mut damaged, mut more_damaged) = (Vec::new(), 0usize);
+    each_name(
+        family,
+        reader,
+        synthesis,
+        json,
+        inode,
+        &mut |reader, node, e| {
+            names += 1;
+            let mut md5 = None;
+            if let Some(sums) = &mut sums
+                && let Some((node, NodeKind::File { size })) = node
+            {
+                md5 = sums.known(&e).map(str::to_string);
+                if md5.is_none() {
+                    let mut digest = Digest::new(DigestAlgorithm::Md5);
+                    if ferrosys::write_content(reader, node, size, &mut digest)? {
+                        if damaged.len() < NAMED_DEVIATIONS {
+                            damaged.push(e.path.clone());
+                        } else {
+                            more_damaged += 1;
+                        }
+                    }
+                    let sum = ferrosys::hex(&digest.finish());
+                    sums.keep(&e, sum.clone());
+                    md5 = Some(sum);
+                }
+            }
+            let text = match (&mut document, form) {
+                (Some(document), _) => document.element(|j| list_entry(j, &e, recorded)),
+                (None, Listing::Bodyfile { .. }) => body_line(&e, md5.as_deref()),
+                (None, _) => list_row(&e),
+            };
+            out.write_all(text.as_bytes()).map_err(written)
+        },
+    )?;
     if let Some(document) = &document {
         // Last, since it is known once the walk is over.
         let tail = document.tail(|o| how_read(o, lenient, reader.passed_deviations()));
         out.write_all(tail.as_bytes()).map_err(written)?;
     }
+    note_each_damaged(&damaged, more_damaged, false);
     Ok(names)
 }
 
@@ -1327,15 +1429,15 @@ fn gone_note(gone: &deleted::Gone) -> String {
 /// One name as a line of the body file a timeline is built from:
 /// `MD5|name|inode|mode_as_string|UID|GID|size|atime|mtime|ctime|crtime`.
 ///
-/// No hash is taken, which the format writes as `0`, and a family that numbers no node has `0`
-/// for its inode. The mode is the type letter, a slash, and the mode as `ls` writes it, which
+/// The hash is `md5` where one is given, and otherwise `0`, which is how the format says that
+/// none was taken. A family that numbers no node has `0` for its inode. The mode is the type letter, a slash, and the mode as `ls` writes it, which
 /// starts with the type letter again: the one type this tool has stands on both sides. A time
 /// is whole seconds since the epoch, and `0` where the image records none: a birth time the
 /// family does not keep, and a time the read filled in rather than read, which a body file has
 /// no other way to say. The name is escaped as every name this tool prints is, with `|` named
 /// as its byte as well, so a line holds the fields it says and a name can be read back from
 /// it.
-fn body_line(e: &Described) -> String {
+fn body_line(e: &Described, md5: Option<&str>) -> String {
     let meta = &e.attrs.meta;
     let recorded = |property: Property| !e.attrs.synthesized.contains(&property);
     let secs = |property: Property, t: Option<Timestamp>| {
@@ -1349,7 +1451,8 @@ fn body_line(e: &Described) -> String {
         name.push_str(" (deleted)");
     }
     format!(
-        "0|{name}|{}|{kind}/{mode}|{}|{}|{}|{}|{}|{}|{}\n",
+        "{}|{name}|{}|{kind}/{mode}|{}|{}|{}|{}|{}|{}|{}\n",
+        md5.unwrap_or("0"),
         e.number.unwrap_or(0),
         meta.uid,
         meta.gid,
@@ -1608,11 +1711,11 @@ mod tests {
         // The name's separator, its newline and its byte that is not text are each one escape,
         // so the line is eleven fields and the name can be read back out of it.
         assert_eq!(
-            body_line(&e),
+            body_line(&e, None),
             "0|/dir/a\\x7cb\\x0ac\\xffd|12|-/-rwsr-xr-x|1000|100|9|1700000001|1700000002|\
              1700000003|-86400\n"
         );
-        assert_eq!(body_line(&e).trim_end().split('|').count(), 11);
+        assert_eq!(body_line(&e, None).trim_end().split('|').count(), 11);
 
         // A time the read filled in, a birth time not kept, and a node the family numbers
         // not: each is the format's zero, and the times the image does hold stand.
@@ -1621,16 +1724,16 @@ mod tests {
         e.number = None;
         e.path = b"/f".to_vec();
         assert_eq!(
-            body_line(&e),
+            body_line(&e, None),
             "0|/f|0|-/-rwsr-xr-x|1000|100|9|1700000001|1700000002|0|0\n"
         );
 
         // The type letter stands on both sides of the slash.
         let mut d = described(NodeKind::Directory);
         d.attrs.meta.mode = 0o755;
-        assert!(body_line(&d).starts_with("0|/etc/hostname|0|d/drwxr-xr-x|"));
+        assert!(body_line(&d, None).starts_with("0|/etc/hostname|0|d/drwxr-xr-x|"));
         let l = described(NodeKind::Symlink);
-        assert!(body_line(&l).starts_with("0|/etc/hostname|0|l/lrw-r--r--|"));
+        assert!(body_line(&l, None).starts_with("0|/etc/hostname|0|l/lrw-r--r--|"));
     }
 
     #[test]

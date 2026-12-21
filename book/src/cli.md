@@ -506,6 +506,10 @@ arguments that asked for the image, as given. It leaves out the destination, `--
 `SOURCE_DATE_EPOCH` supplied the time, an `environment` line records it. `image` is the image's
 length and SHA-256, and `receipt` is what `--json` prints.
 
+`--digest md5,sha1` records either or both beside each SHA-256, as fields of their own. Many
+records name a file by its MD5 or SHA-1, and these match one. Two files with one MD5 or one
+SHA-1 can be made, so the SHA-256 is what holds an image to its manifest.
+
 Each entry of the source follows in path order, with its metadata and its content's SHA-256.
 An entry names its fields as `extract --list --json` does. A tree an APFS volume after the
 first holds is listed with its slot under `source`, and a firmlink list by its SHA-256.
@@ -1746,11 +1750,26 @@ ferrosys extract rootfs.img --list --bodyfile
 0|/etc/hostname|13|-/-rw-r--r--|1000|1000|9|1700000000|1700000000|1700000000|1700000000
 ```
 
-No hash is taken, which the format writes as `0`, and a family that numbers no node writes
-`0` for the inode. A time is whole seconds since the epoch. It is `0` where the image records
+The first field is `0`, the format's word for no hash taken. A family that numbers no node
+writes `0` for the inode. A time is whole seconds since the epoch. It is `0` where the image records
 none, such as a FAT volume's change time, and where the read filled it in. A name is escaped as
 every name this tool prints is, and a `|` in one is written `\x7c`. So each line holds eleven
 fields, and its name reads back as the bytes the filesystem holds.
+
+`--digest md5` fills the first field with each file's MD5, for a tool that looks files up by it:
+
+```console
+ferrosys extract rootfs.img --list --bodyfile --digest md5
+```
+
+```text
+0|/etc|12|d/drwxr-xr-x|0|0|4096|1700000000|1700000000|1700000000|1700000000
+f8de6ab5bc7a2bd64fb3950d3ee2daf6|/etc/hostname|13|-/-rw-r--r--|1000|1000|9|...
+```
+
+The MD5 is of what `--cat` writes of the file, and a file under several names is read once. What
+the files declare between them is held to `--max-total-bytes`. Without `--strict` a damaged file
+is read on past its damage. The standard error names it, and the run exits 1.
 
 ### One path's metadata
 
@@ -1896,6 +1915,20 @@ ferrosys extract mac.img --volume Data --snapshot before-upgrade --manifest befo
 ferrosys extract mac.img --volume Data --check-manifest before.manifest
 ```
 
+`--digest md5,sha1` records either or both beside each SHA-256, of the image and of each file. A
+list of known files often names each by one of these:
+
+```console
+ferrosys extract disk.img --partition 1 --digest md5,sha1 --manifest disk.manifest
+```
+
+```text
+{"image":{"bytes":536870912,"sha256":"5d41402a...","sha1":"7b502c3a...","md5":"0f343b09..."}}
+```
+
+A check takes the same `--digest` as the manifest it is held to. The SHA-256 is recorded either
+way, and it is the one that holds an image to its manifest.
+
 The manifest is a file of its own beside the image. A FILE that is the image, by any name, is
 refused before anything is read.
 
@@ -1980,12 +2013,13 @@ Many files can each declare a length within that cap and store none of it. An im
 store one attribute value for any number of nodes. So an extraction is held to a second bound,
 on what its files and their attributes declare between them. A node with more than one name is
 counted once. `--list --json` writes every attribute's name and value under every name of
-the node, and is held to the same bound on what it writes. The default is
-the same sixteen times the filesystem's length, and `--max-total-bytes N` names another.
+the node, and is held to the same bound on what it writes. A manifest, and a body file
+holding MD5s, are held to it on what they read.
 
-The sum is taken before anything is written, so a run past the bound writes nothing. The
-message names the bound and the flag. Here is `extract bomb.img --to-tar -` on
-a 4 MiB image of a thousand such files:
+The default is the same sixteen times the filesystem's length, and `--max-total-bytes N` names
+another. The sum is taken before anything is written, so a run past the bound writes nothing.
+The message names the bound and the flag. Here is `extract bomb.img --to-tar -` on a 4 MiB
+image of a thousand such files:
 
 ```text
 ferrosys: the entries of this tree declare 2098176000 bytes of content and attributes between them, past the 67108864 bytes this run writes

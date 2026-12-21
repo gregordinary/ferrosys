@@ -172,7 +172,7 @@ impl Recording {
 /// A manifest holding what the arguments asked for: the arguments themselves, and
 /// `SOURCE_DATE_EPOCH` where it supplied the time.
 fn requested(args: &FormatArgs) -> Manifest {
-    let mut manifest = crate::manifest::requested(&args.arguments);
+    let mut manifest = crate::manifest::requested(&args.arguments, &args.digests);
     if let Some(epoch) = &args.source_date_epoch {
         manifest.record(|o| {
             let mut e = o.obj("environment");

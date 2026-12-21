@@ -12,7 +12,7 @@ use ferrosys::ext::{ReadError, Reader};
 use ferrosys::{Attributes, FsTree, NodeKind, Synthesis};
 
 use crate::args::InodeId;
-use crate::extract::{Describe, Described, in_one_numbering};
+use crate::extract::{Describe, Described, Visit, in_one_numbering};
 use crate::{Error, from_read};
 
 /// The file-type bits of a mode, and the types they name.
@@ -67,7 +67,7 @@ impl Describe<Reader<File>> for Family {
         reader: &mut Reader<File>,
         _synthesis: &Synthesis,
         xattrs: bool,
-        visit: &mut dyn FnMut(Described) -> Result<(), Error>,
+        visit: &mut Visit<'_, Reader<File>>,
     ) -> Result<(), Error> {
         // The walk an extraction takes, so a listing shows what an extraction writes and passes
         // over what it passes over. It yields the root first under the empty path, which is
@@ -82,7 +82,8 @@ impl Describe<Reader<File>> for Family {
             } else {
                 Vec::new()
             };
-            visit(describe(reader, entry.path, &entry.node, attrs)?)
+            let described = describe(reader, entry.path, &entry.node, attrs)?;
+            visit(reader, Some((&entry.node, entry.kind)), described)
         })
     }
 }

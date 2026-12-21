@@ -8,7 +8,7 @@
 use std::ffi::OsString;
 use std::path::Path;
 
-use ferrosys::Manifest;
+use ferrosys::{DigestAlgorithm, Manifest};
 
 use crate::Error;
 use crate::args::os;
@@ -17,9 +17,9 @@ use crate::args::os;
 /// it records, in order: `{"arguments":[…]}`.
 ///
 /// Each argument is written as text, with what is not printable escaped as this tool prints a
-/// name.
-pub fn requested(given: &[OsString]) -> Manifest {
-    let mut manifest = Manifest::new();
+/// name. The manifest records each of `digests` beside each SHA-256.
+pub fn requested(given: &[OsString], digests: &[DigestAlgorithm]) -> Manifest {
+    let mut manifest = Manifest::with_digests(digests.iter().copied());
     let given: Vec<String> = given.iter().map(|a| os::shown(a)).collect();
     let given: Vec<&str> = given.iter().map(String::as_str).collect();
     manifest.record(|o| o.strings("arguments", &given));

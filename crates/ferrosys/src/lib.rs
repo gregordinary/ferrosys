@@ -230,11 +230,12 @@ mod crc32;
 #[cfg(any(feature = "btrfs", feature = "apfs"))]
 mod compress;
 
-// The digests a filesystem may checksum with besides crc32c, here beside it and for the same
-// reason: a digest is a property of a run of bytes. SHA-256 is compiled in every build, since
-// a manifest records an image by it; the other two where btrfs, the family that checksums
-// with them, is.
+// The digests a filesystem may checksum with besides crc32c, and the ones a record names a run
+// of bytes by, here beside it and for the same reason: a digest is a property of a run of
+// bytes. SHA-256, SHA-1 and MD5 are compiled in every build, since a manifest records an image
+// by them; the other two where btrfs, the family that checksums with them, is.
 mod digest;
+pub use digest::{Digest, DigestAlgorithm};
 
 // The little-endian byte accessors every family's on-disk layer serializes through. Two
 // families compute them identically with nothing interpreted, which is what makes them a

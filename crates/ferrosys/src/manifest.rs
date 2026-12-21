@@ -16,9 +16,9 @@
 //! person can read: an entry, the image, or a request.
 
 use std::collections::BTreeMap;
-use std::io::Read;
+use std::io::{Read, Write as _};
 
-use crate::digest::Sha256;
+use crate::digest::{Digest, DigestAlgorithm};
 use crate::escape::{hex, printable};
 use crate::fidelity::{Direction, FidelityReport, Property, Synthesis};
 use crate::image_source::{Gathered, gather};
@@ -56,6 +56,9 @@ const READ_WINDOW: usize = 1 << 20;
 /// its `bsd_flags`, and a compressed form's header and the length and SHA-256 of its fork. A
 /// name that is not text is written as text with a `_hex` field beside it holding the bytes.
 ///
+/// Every digest is a SHA-256. A manifest made by [`with_digests`](Self::with_digests) records
+/// others beside each one, under their own names.
+///
 /// An entry of a tree an image holds says what of it the image did not: `synthesized` names
 /// each property the reader filled from the caller's [`Synthesis`], in the words
 /// [`Property::key`] gives, and `read_past` is `true` where the reader went on past a deviation
@@ -80,6 +83,8 @@ const READ_WINDOW: usize = 1 << 20;
 /// ```
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Manifest {
+    /// What is recorded of a run of bytes beside its SHA-256: each once, in order.
+    beside: Vec<DigestAlgorithm>,
     /// The lines a caller added, in order.
     records: Vec<String>,
     /// One line for each entry of each source, by the source's name and then the entry's
@@ -92,6 +97,34 @@ impl Manifest {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A manifest that records each of `digests` beside each SHA-256, for matching what it
+    /// holds to a record that names a file or an image by one.
+    ///
+    /// Each is a field after the SHA-256's, named by its [name](DigestAlgorithm::as_str): `md5`
+    /// after `sha256`, and `fork_md5` after `fork_sha256`. The fields are in the order of
+    /// [`DigestAlgorithm::NAMES`], whatever the order `digests` gives.
+    ///
+    /// ```
+    /// # use ferrosys::{DigestAlgorithm, Manifest};
+    /// let mut manifest = Manifest::with_digests([DigestAlgorithm::Md5]);
+    /// manifest.digest("image", &b"abc"[..])?;
+    /// assert!(manifest.text().contains(r#""md5":"900150983cd24fb0d6963f7d28e17f72""#));
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
+    #[must_use]
+    pub fn with_digests(digests: impl IntoIterator<Item = DigestAlgorithm>) -> Self {
+        let mut beside: Vec<_> = digests
+            .into_iter()
+            .filter(|&digest| digest != DigestAlgorithm::Sha256)
+            .collect();
+        beside.sort_unstable();
+        beside.dedup();
+        Self {
+            beside,
+            ..Self::default()
+        }
     }
 
     /// Add a line of the caller's own, the object `build` fills.
@@ -107,31 +140,32 @@ impl Manifest {
     }
 
     /// Add a line recording the length and SHA-256 of what `content` reads to its end, under
-    /// `key`: `{"<key>":{"bytes":…,"sha256":"…"}}`.
+    /// `key`: `{"<key>":{"bytes":…,"sha256":"…"}}`, and any digest
+    /// [`with_digests`](Self::with_digests) names after it.
     ///
     /// # Errors
     ///
     /// What reading `content` fails with.
     pub fn digest(&mut self, key: &str, mut content: impl Read) -> std::io::Result<()> {
-        let mut digest = Sha256::new();
+        let mut digests = Digests::new(&self.beside);
         let mut buf = vec![0u8; READ_WINDOW];
         let mut bytes = 0u64;
         loop {
             match content.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    digest.update(&buf[..n]);
+                    digests.write_all(&buf[..n])?;
                     bytes += n as u64;
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(e) => return Err(e),
             }
         }
-        let sha256 = hex(&digest.finish());
+        let taken = digests.finish();
         self.record(|o| {
             let mut d = o.obj(key);
             d.u64("bytes", bytes);
-            d.str("sha256", &sha256);
+            taken.fields(&mut d, "");
             d.end();
         });
         Ok(())
@@ -166,7 +200,7 @@ impl Manifest {
     /// Both of the above. Entries at one path keep the order they were given in.
     fn list(&mut self, name: Option<&str>, entries: &[SourceEntry]) -> Result<(), ManifestError> {
         for entry in entries {
-            let recorded = Recorded::of(entry)?;
+            let recorded = Recorded::of(entry, &self.beside)?;
             self.add(name, entry, &recorded);
         }
         Ok(())
@@ -206,11 +240,11 @@ impl Manifest {
             } = gathered;
             let mut recorded = Recorded::default();
             if let Some(file) = file {
-                let mut content = Sha256::new();
+                let mut content = Digests::new(&self.beside);
                 read_past |= write_part(tree, &file.node, Part::Content, file.len, &mut content)?;
                 recorded.content = Some((file.len, content.finish()));
                 if let Some(len) = file.fork {
-                    let mut fork = Sha256::new();
+                    let mut fork = Digests::new(&self.beside);
                     read_past |= write_part(tree, &file.node, Part::Fork, len, &mut fork)?;
                     recorded.fork = Some((len, fork.finish()));
                 }
@@ -347,19 +381,71 @@ fn rooted(path: &[u8]) -> Vec<u8> {
 /// read by whoever gave the entry, and what of it the image did not hold.
 #[derive(Default)]
 struct Recorded {
-    /// A regular file's length and the SHA-256 of its content.
-    content: Option<(u64, [u8; 32])>,
-    /// The length and SHA-256 of the resource fork a compressed file is stored in.
-    fork: Option<(u64, [u8; 32])>,
+    /// A regular file's length and the digests of its content.
+    content: Option<(u64, Taken)>,
+    /// The length and digests of the resource fork a compressed file is stored in.
+    fork: Option<(u64, Taken)>,
     /// The properties a reader filled in rather than read.
     synthesized: Vec<Property>,
     /// Whether a reader went on past a deviation to reach the entry or to read it.
     read_past: bool,
 }
 
+/// The digests of one run of bytes as it is read: its SHA-256, and those recorded beside it.
+struct Digests(Vec<(DigestAlgorithm, Digest)>);
+
+impl Digests {
+    /// A SHA-256 of no bytes yet, and each of `beside`.
+    fn new(beside: &[DigestAlgorithm]) -> Self {
+        Self(
+            std::iter::once(&DigestAlgorithm::Sha256)
+                .chain(beside)
+                .map(|&algorithm| (algorithm, Digest::new(algorithm)))
+                .collect(),
+        )
+    }
+
+    /// The digests of every byte written.
+    fn finish(self) -> Taken {
+        Taken(
+            self.0
+                .into_iter()
+                .map(|(algorithm, digest)| (algorithm, hex(&digest.finish())))
+                .collect(),
+        )
+    }
+}
+
+/// Every byte goes to each digest.
+impl std::io::Write for Digests {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        for (_, digest) in &mut self.0 {
+            digest.write_all(bytes)?;
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// What a run of bytes digested to: each algorithm, and its digest in hexadecimal.
+struct Taken(Vec<(DigestAlgorithm, String)>);
+
+impl Taken {
+    /// Write each digest into `o`, under the algorithm's name with `before` in front.
+    fn fields(&self, o: &mut Object<'_>, before: &str) {
+        for (algorithm, digest) in &self.0 {
+            o.str(&format!("{before}{}", algorithm.as_str()), digest);
+        }
+    }
+}
+
 impl Recorded {
-    /// What a source's `entry` holds, read from the content it gives.
-    fn of(entry: &SourceEntry) -> Result<Self, ManifestError> {
+    /// What a source's `entry` holds, read from the content it gives, each run of it by its
+    /// SHA-256 and by each of `beside`.
+    fn of(entry: &SourceEntry, beside: &[DigestAlgorithm]) -> Result<Self, ManifestError> {
         let unread = |e: std::io::Error| ManifestError::Content {
             path: entry.path.clone(),
             kind: e.kind(),
@@ -367,7 +453,7 @@ impl Recorded {
         };
         let mut recorded = Self::default();
         if let EntryKind::File(content) = &entry.kind {
-            recorded.content = Some((content.len(), content_sha256(content).map_err(unread)?));
+            recorded.content = Some((content.len(), digested(content, beside).map_err(unread)?));
         }
         if let Some(fork) = entry
             .darwin
@@ -375,7 +461,7 @@ impl Recorded {
             .and_then(|darwin| darwin.compressed.as_ref())
             .and_then(|form| form.fork.as_ref())
         {
-            recorded.fork = Some((fork.len(), content_sha256(fork).map_err(unread)?));
+            recorded.fork = Some((fork.len(), digested(fork, beside).map_err(unread)?));
         }
         Ok(recorded)
     }
@@ -404,9 +490,9 @@ fn entry_line(name: Option<&str>, path: &[u8], entry: &SourceEntry, recorded: &R
     }
     match &entry.kind {
         EntryKind::File(_) => {
-            if let Some((size, sha256)) = recorded.content {
-                x.u64("size", size);
-                x.str("sha256", &hex(&sha256));
+            if let Some((size, taken)) = &recorded.content {
+                x.u64("size", *size);
+                taken.fields(&mut x, "");
             }
         }
         EntryKind::Symlink(target) => x.bytes("target", target),
@@ -430,9 +516,9 @@ fn entry_line(name: Option<&str>, path: &[u8], entry: &SourceEntry, recorded: &R
         if let Some(form) = &darwin.compressed {
             let mut c = x.obj("compressed");
             c.str("header", &hex(&form.header));
-            if let Some((size, sha256)) = recorded.fork {
-                c.u64("fork_size", size);
-                c.str("fork_sha256", &hex(&sha256));
+            if let Some((size, taken)) = &recorded.fork {
+                c.u64("fork_size", *size);
+                taken.fields(&mut c, "fork_");
             }
             c.end();
         }
@@ -469,21 +555,21 @@ fn time(o: &mut Object<'_>, key: &str, t: Timestamp) {
     o.u64(&format!("{key}_nanos"), u64::from(t.nanos));
 }
 
-/// The SHA-256 of a file's content, read a window at a time.
-fn content_sha256(content: &FileContent) -> std::io::Result<[u8; 32]> {
+/// The SHA-256 of a file's content, and each of `beside`, read a window at a time.
+fn digested(content: &FileContent, beside: &[DigestAlgorithm]) -> std::io::Result<Taken> {
     let len = content.len();
     let mut buf = vec![0u8; usize::try_from(len).unwrap_or(usize::MAX).min(READ_WINDOW)];
-    let mut digest = Sha256::new();
+    let mut digests = Digests::new(beside);
     let mut at = 0u64;
     while at < len {
         let n = usize::try_from(len - at)
             .unwrap_or(usize::MAX)
             .min(buf.len());
         content.read_at(at, &mut buf[..n])?;
-        digest.update(&buf[..n]);
+        digests.write_all(&buf[..n])?;
         at += n as u64;
     }
-    Ok(digest.finish())
+    Ok(digests.finish())
 }
 
 #[cfg(test)]
@@ -534,14 +620,68 @@ mod tests {
                  \"gid\":0,{times},\"xattrs\":[]}}}}\n\
                  {{\"entry\":{{\"path\":\"/etc/hostname\",\"type\":\"file\",\"mode\":420,\
                  \"uid\":0,\"gid\":0,{times},\"size\":4,\"sha256\":\
-                 \"{}\",\"xattrs\":[]}}}}\n",
-                hex(&crate::digest::Sha256::finish({
-                    let mut d = Sha256::new();
-                    d.update(b"box\n");
-                    d
-                }))
+                 \"9d8f48dbb150f0403fe850ddeace30e2844a311d05e9bd232c7a0e99388773d1\",\
+                 \"xattrs\":[]}}}}\n"
             )
         );
+    }
+
+    #[test]
+    fn each_digest_asked_for_is_recorded_after_the_sha256() {
+        // The algorithms as given, twice and out of order, are each once and in one order, and
+        // the SHA-256 is recorded whether or not it is among them.
+        let given = [
+            DigestAlgorithm::Md5,
+            DigestAlgorithm::Sha1,
+            DigestAlgorithm::Md5,
+        ];
+        let mut m = Manifest::with_digests(given);
+        m.digest("image", &b"abc"[..]).unwrap();
+        let mut compressed = file("/hostname", b"box\n");
+        compressed.darwin = Some(crate::source::Darwin {
+            bsd_flags: 0x20,
+            compressed: Some(crate::source::CompressedFile {
+                header: vec![1],
+                fork: Some(FileContent::Owned(b"abc".to_vec())),
+            }),
+        });
+        m.source(&[compressed]).unwrap();
+        let text = m.text();
+        // Each the figure CPython's `hashlib` gives.
+        let of = |before: &str, sha256, sha1, md5| {
+            format!(
+                "\"{before}sha256\":\"{sha256}\",\"{before}sha1\":\"{sha1}\",\
+                 \"{before}md5\":\"{md5}\""
+            )
+        };
+        let abc = |before| {
+            of(
+                before,
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+                "a9993e364706816aba3e25717850c26c9cd0d89d",
+                "900150983cd24fb0d6963f7d28e17f72",
+            )
+        };
+        let content = of(
+            "",
+            "9d8f48dbb150f0403fe850ddeace30e2844a311d05e9bd232c7a0e99388773d1",
+            "b62a974035b128f4005ffc66a8d62d585725378d",
+            "19a86833023ec6d40d08fad62097ae5b",
+        );
+        let image = format!("{{\"image\":{{\"bytes\":3,{}}}}}\n", abc(""));
+        assert!(text.contains(&image), "{text}");
+        assert!(text.contains(&format!("\"size\":4,{content}")), "{text}");
+        assert!(
+            text.contains(&format!("\"fork_size\":3,{}", abc("fork_"))),
+            "{text}"
+        );
+
+        // One that asks for the SHA-256 alone is the manifest that asks for none.
+        let mut plain = Manifest::with_digests([DigestAlgorithm::Sha256]);
+        plain.digest("image", &b"abc"[..]).unwrap();
+        let mut none = Manifest::new();
+        none.digest("image", &b"abc"[..]).unwrap();
+        assert_eq!(plain, none);
     }
 
     #[test]
@@ -660,8 +800,8 @@ mod tests {
         let big: Vec<u8> = (0..READ_WINDOW * 2 + 5).map(|i| (i % 251) as u8).collect();
         let mut m = Manifest::new();
         m.source(&[file("/big", &big)]).unwrap();
-        let mut whole = Sha256::new();
-        whole.update(&big);
+        let mut whole = Digest::new(DigestAlgorithm::Sha256);
+        whole.write_all(&big).unwrap();
         assert!(m.text().contains(&hex(&whole.finish())));
         let mut image = Manifest::new();
         image.digest("image", big.as_slice()).unwrap();

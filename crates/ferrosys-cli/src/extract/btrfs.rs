@@ -20,7 +20,7 @@ use ferrosys::btrfs::{Node, ReadError, Reader};
 use ferrosys::{Attributes, FsTree, NodeKind, Synthesis};
 
 use crate::args::InodeId;
-use crate::extract::{Describe, Described};
+use crate::extract::{Describe, Described, Visit};
 use crate::{Error, from_btrfs_read};
 
 /// The btrfs family, as the extraction's per-family questions reach it.
@@ -64,7 +64,7 @@ impl Describe<Reader<File>> for Family {
         reader: &mut Reader<File>,
         _synthesis: &Synthesis,
         xattrs: bool,
-        visit: &mut dyn FnMut(Described) -> Result<(), Error>,
+        visit: &mut Visit<'_, Reader<File>>,
     ) -> Result<(), Error> {
         // The walk yields the root first under the empty path, which is what a sink needs and
         // what a listing does not: a listing lists names, and the root has none.
@@ -72,7 +72,8 @@ impl Describe<Reader<File>> for Family {
             if entry.path.is_empty() {
                 return Ok(());
             }
-            visit(describe(reader, entry.path, entry.node, xattrs)?)
+            let described = describe(reader, entry.path, entry.node, xattrs)?;
+            visit(reader, Some((&entry.node, entry.kind)), described)
         })
     }
 }

@@ -65,7 +65,8 @@ takes its name only once it is whole, and `--force` lets it replace a file alrea
 `--manifest FILE` records the arguments, every entry of the source with its content's
 SHA-256, and the image's SHA-256, one JSON object a line. `--check-manifest FILE` writes the
 image again and exits 4 if any line of that record differs, naming each line. A recipe and its
-manifest can then be kept in place of the image.
+manifest can then be kept in place of the image. `--digest md5,sha1` records either or both beside
+each SHA-256.
 
 Walking a tree records Linux inode metadata and Linux extended attributes, so
 `--from-dir` runs on Linux. `--from-tar` reads an archive on any platform the binary
@@ -101,7 +102,7 @@ sets the severity at which the run fails.
 - One file's bytes
 - One path's full metadata (`--stat`, extended attributes and decoded ACLs included)
 - One inode by its number (`--cat-inode`, `--stat-inode`, `--list-inode`), whether or not a name leads to it
-- A listing, as text, as JSON, or as the body file a timeline is built from (`--bodyfile`)
+- A listing, as text, as JSON, or as the body file a timeline is built from (`--bodyfile`), with each file's MD5 under `--digest md5`
 - A manifest of what the image holds (`--manifest`), which `--check-manifest` holds a later read to
 
 A btrfs is read the same way, subvolumes included. A path crosses a subvolume boundary the

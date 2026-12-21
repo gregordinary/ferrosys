@@ -32,7 +32,7 @@ use ferrosys::ext::{
 };
 use ferrosys::fat::{FatTypeRequest, ShortNameCharset, VolumeLabel};
 use ferrosys::partition::LogicalBlock;
-use ferrosys::{AcceptedLoss, Family, Synthesis};
+use ferrosys::{AcceptedLoss, DigestAlgorithm, Family, Synthesis};
 
 use crate::parse::{self, BtrfsFeatures, FsType, ValueError};
 
@@ -198,11 +198,12 @@ pub struct FormatArgs {
     pub target: Target,
     /// Write a manifest of the image and what it was made from, or hold the run to one.
     pub manifest: Option<ManifestRequest>,
-    /// The arguments that asked for the image, as given and in order: every one but the
-    /// destination, and the four that decide how the run reports, whether it replaces the
-    /// destination, and how it records the image: `--json`, `--force`, `--manifest` and
-    /// `--check-manifest`. What
-    /// a manifest records of the request.
+    /// The digests `--digest` names, which a manifest records beside each SHA-256.
+    pub digests: Vec<DigestAlgorithm>,
+    /// The arguments that asked for the image and for what a manifest records of it, as given
+    /// and in order: every one but the destination and the four that decide how the run reports,
+    /// whether it replaces the destination, and where its manifest is, which are `--json`,
+    /// `--force`, `--manifest` and `--check-manifest`. What a manifest records of the request.
     pub arguments: Vec<OsString>,
     /// `SOURCE_DATE_EPOCH`, as given, where it supplied the time.
     pub source_date_epoch: Option<OsString>,
@@ -651,6 +652,9 @@ pub struct ExtractArgs {
     pub strict: bool,
     /// What is asked of the read that one family alone answers.
     pub choice: FamilyChoice,
+    /// The digests `--digest` names, which a manifest records beside each SHA-256. A body
+    /// file's MD5 is its [`Listing`]'s.
+    pub digests: Vec<DigestAlgorithm>,
     /// Read the entries a FAT or exFAT volume holds for what was deleted from it, rather than
     /// the live tree.
     pub deleted: bool,
@@ -736,7 +740,10 @@ pub enum Listing {
     /// One JSON document.
     Json,
     /// The body file a timeline is built from, a line per name.
-    Bodyfile,
+    Bodyfile {
+        /// Read each file, and give its MD5 in the field the format has for one.
+        md5: bool,
+    },
 }
 
 /// A command line that cannot be understood.
@@ -933,11 +940,23 @@ pub enum UsageError {
     /// `--list` was given `--json` and `--bodyfile`, two forms of one listing.
     #[error("extract: --json and --bodyfile are two forms of a listing; give one")]
     BodyfileWithJson,
+    /// `--digest` was given to a run that records none.
+    #[error("{command}: --digest names what {where_to} records")]
+    DigestWithoutRecord {
+        /// The command it was given to.
+        command: &'static str,
+        /// The options that record a digest.
+        where_to: &'static str,
+    },
+    /// `--digest` asked a body file for a digest other than the one it has a field for.
+    #[error("extract: a body file holds one digest, the MD5, so --bodyfile takes --digest md5")]
+    BodyfileDigest,
     /// `--max-total-bytes` was given to an extract that reads neither the files of a tree nor
     /// writes their attributes.
     #[error(
         "extract: --max-total-bytes bounds what a whole tree is written out or read as, so it \
-         applies to --to-tar, --to-dir, --list --json, --manifest and --check-manifest"
+         applies to --to-tar, --to-dir, --list --json, --list --bodyfile --digest md5, \
+         --manifest and --check-manifest"
     )]
     TotalBytesWithoutTree,
     /// `identity -t` named a family whose identity this command does not rewrite.
@@ -1362,6 +1381,7 @@ fn format(args: &mut Args, source_date_epoch: Option<OsString>) -> Result<Comman
     let mut dry_run = false;
     let mut write_manifest: Option<PathBuf> = None;
     let mut check_manifest: Option<PathBuf> = None;
+    let mut digests: Vec<DigestAlgorithm> = Vec::new();
     // The arguments that ask for the image, as given, which a manifest records.
     let mut arguments: Vec<OsString> = Vec::new();
     // Every option seen that does not belong to every family, with the families it does
@@ -1724,6 +1744,12 @@ fn format(args: &mut Args, source_date_epoch: Option<OsString>) -> Result<Comman
                         check_manifest = Some(PathBuf::from(args.value(&flag, attached)?));
                         asks = false;
                     }
+                    "digest" => {
+                        digests.extend(
+                            parse::digests(&args.value(&flag, attached)?)
+                                .map_err(value_err(&flag))?,
+                        );
+                    }
                     _ => {
                         return Err(UsageError::UnknownFlag { command: CMD, flag });
                     }
@@ -1860,6 +1886,12 @@ fn format(args: &mut Args, source_date_epoch: Option<OsString>) -> Result<Comman
     };
     if manifest.is_some() && dry_run {
         return Err(UsageError::ManifestWithDryRun);
+    }
+    if manifest.is_none() && !digests.is_empty() {
+        return Err(UsageError::DigestWithoutRecord {
+            command: CMD,
+            where_to: "--manifest or --check-manifest",
+        });
     }
     // Now that the family is settled, build what only it takes.
     let target = match fs_type {
@@ -2107,6 +2139,7 @@ fn format(args: &mut Args, source_date_epoch: Option<OsString>) -> Result<Comman
         dry_run,
         target,
         manifest,
+        digests,
         arguments,
         source_date_epoch: time_from_environment,
     })))
@@ -2471,6 +2504,7 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
     let mut deleted = false;
     let mut synthesis = Synthesis::new();
     let mut choice = FamilyChoice::default();
+    let mut digests: Vec<DigestAlgorithm> = Vec::new();
     // The arguments that ask for the read, as given, which a manifest records.
     let mut arguments: Vec<OsString> = Vec::new();
 
@@ -2497,6 +2531,12 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
                     "bodyfile" => {
                         Args::no_value(&flag, attached)?;
                         bodyfile = true;
+                    }
+                    "digest" => {
+                        digests.extend(
+                            parse::digests(&args.value(&flag, attached)?)
+                                .map_err(value_err(&flag))?,
+                        );
                     }
                     "offset" | "length" | "partition" | "block-size" => {
                         region.take(args, &name, &flag, attached)?;
@@ -2635,7 +2675,9 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
     }
     let form = match (json, bodyfile) {
         (true, _) => Listing::Json,
-        (false, true) => Listing::Bodyfile,
+        (false, true) => Listing::Bodyfile {
+            md5: !digests.is_empty(),
+        },
         (false, false) => Listing::Text,
     };
     let cat = one_target(cat, cat_inode)?;
@@ -2679,16 +2721,37 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
     if json && !matches!(mode, ExtractMode::List { .. } | ExtractMode::Stat { .. }) {
         return Err(UsageError::JsonWithoutReport);
     }
+    // A digest is recorded by a manifest, or by a body file, which has a field for the MD5 and
+    // for no other.
+    match mode {
+        _ if digests.is_empty() => {}
+        ExtractMode::Manifest(_) => {}
+        ExtractMode::List {
+            form: Listing::Bodyfile { .. },
+            ..
+        } => {
+            if digests.iter().any(|&d| d != DigestAlgorithm::Md5) {
+                return Err(UsageError::BodyfileDigest);
+            }
+        }
+        _ => {
+            return Err(UsageError::DigestWithoutRecord {
+                command: CMD,
+                where_to: "--manifest, --check-manifest or --list --bodyfile",
+            });
+        }
+    }
     // The budget is of what a whole tree is written out or read as: its files' content and its
-    // attributes' values. A manifest reads every file and writes every attribute. A listing a
-    // person or a timeline reads, one path's description and one file's bytes take neither sum.
+    // attributes' values. A manifest reads every file and writes every attribute, and a body
+    // file holding MD5s reads every file. A listing that reads none, one path's description and
+    // one file's bytes take neither sum.
     if max_total_bytes.is_some()
         && !matches!(
             mode,
             ExtractMode::ToTar(_)
                 | ExtractMode::ToDir { .. }
                 | ExtractMode::List {
-                    form: Listing::Json,
+                    form: Listing::Json | Listing::Bodyfile { md5: true },
                     ..
                 }
                 | ExtractMode::Manifest(_)
@@ -2722,6 +2785,7 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
         atomic,
         synthesis,
         choice,
+        digests,
         deleted,
     }))
 }
@@ -2761,7 +2825,7 @@ mod tests {
         assert_eq!(
             mode("extract image.img --list-inode 12 --bodyfile"),
             ExtractMode::List {
-                form: Listing::Bodyfile,
+                form: Listing::Bodyfile { md5: false },
                 inode: Some(plain),
             }
         );

@@ -318,6 +318,12 @@ These are the changes a caller can see:
   way name the entries that changed between them.
 - **`ferrosys extract --list --bodyfile`** lists a tree as the body file `mactime` and plaso build
   a timeline from. A time the image does not record, or that the read filled in, is `0`.
+- **`Digest` and `DigestAlgorithm`** take the SHA-256, SHA-1 or MD5 of the bytes written to them,
+  each written in the crate from its published specification. `Manifest::with_digests` records an
+  MD5, a SHA-1 or both beside each SHA-256.
+- **`--digest LIST`** on `ferrosys format` and `ferrosys extract` names what a manifest records
+  beside each SHA-256: `md5`, `sha1` or both. With `extract --list --bodyfile`, `--digest md5`
+  fills the body file's first field with each file's MD5.
 - **`Property::key` and `Property::ALL`**: a property's name in a document, which
   `--accept-loss` reads, and every property there is.
 - **`fat::Reader::deleted` and `fat::Reader::walk_deleted`, and the same on `exfat::Reader`.**

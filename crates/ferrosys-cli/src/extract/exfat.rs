@@ -23,7 +23,7 @@ use std::fs::File;
 use ferrosys::exfat::{Node, Reader};
 use ferrosys::{FsTree, NodeKind, Synthesis};
 
-use crate::extract::{Describe, Described};
+use crate::extract::{Describe, Described, Visit};
 use crate::{Error, from_exfat_read};
 
 /// The exFAT family, as the extraction's per-family questions reach it.
@@ -49,7 +49,7 @@ impl Describe<Reader<File>> for Family {
         reader: &mut Reader<File>,
         synthesis: &Synthesis,
         _xattrs: bool,
-        visit: &mut dyn FnMut(Described) -> Result<(), Error>,
+        visit: &mut Visit<'_, Reader<File>>,
     ) -> Result<(), Error> {
         // An exFAT volume carries no extended attributes at all, so gathering them costs
         // nothing and the flag is ignored rather than branched on.
@@ -59,7 +59,8 @@ impl Describe<Reader<File>> for Family {
             if entry.path.is_empty() {
                 return Ok(());
             }
-            visit(describe(reader, entry.path, entry.node, synthesis)?)
+            let described = describe(reader, entry.path, entry.node, synthesis)?;
+            visit(reader, Some((&entry.node, entry.kind)), described)
         })
     }
 }
