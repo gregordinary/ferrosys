@@ -166,7 +166,8 @@ pub enum Error {
          so every other byte of the destination must already read as zero"
     )]
     NotARegularFile(String),
-    /// Something is already at a format's destination, and `--force` was not given.
+    /// Something is already at a format's destination, or at the one of its manifest, and
+    /// `--force` was not given.
     #[error(
         "{0}: already exists, and a format replaces a file only where it is asked to — name \
          another destination, or pass --force to replace it"
@@ -1652,7 +1653,8 @@ manifest:
                        content's SHA-256, the image's length and SHA-256, and the receipt
                        --json prints, one JSON object a line. FILE is a file of its own:
                        the image, an archive the run reads, and a file of a tree it walks
-                       are refused, by any name
+                       are refused, by any name, and so is a file already there without
+                       --force
   --check-manifest FILE  write the image, and hold the manifest this run would write to
                        FILE line by line. Exits 4 and names each line that differs. Same
                        arguments, same source, same version: same manifest
@@ -1661,20 +1663,23 @@ manifest:
                        The SHA-256 is what holds an image to its manifest
 
 destination:
-  --force              replace a file already at the destination, which is refused
-                       otherwise. The image becomes a new file: its mode comes from this
-                       process's umask, and any ownership, ACLs, or extra hard links the
-                       old file had do not survive. A symbolic link is replaced itself,
-                       and the file it leads to is left as it is
+  --force              replace a file already at the destination, and one at the path
+                       --manifest names, each of which is refused otherwise. The image
+                       becomes a new file, made in a directory this process may write: its
+                       mode comes from this process's umask, and any ownership, ACLs, or
+                       extra hard links the old file had do not survive. A symbolic link is
+                       replaced itself, and the file it leads to is left as it is. A
+                       manifest's FILE is replaced the same way, but for a link, which it is
+                       written through
 
 The destination must be a regular file, or a name nothing holds yet. A format writes only
 the blocks the filesystem uses, so every byte it does not write must already read as zero,
 which a block device does not guarantee and a new file does. The image is written to a
-temporary file beside the destination, and takes its name once the whole image is on the
-disk. A run that fails leaves the destination as it was, and nothing beside it. One a signal
-stops leaves the destination as it was too, and beside it the temporary file, whose name is
-.ferrosys-, sixteen digits and .tmp: no later run removes it, and it is safe to delete once no
-run is writing there.
+temporary file beside the destination, and takes its name last: once the whole image is on
+the disk, and the manifest and the receipt are written. A run that fails leaves the
+destination as it was, and nothing beside it. One a signal stops leaves the destination as it
+was too, and beside it the temporary file, whose name is .ferrosys-, sixteen digits and .tmp:
+no later run removes it, and it is safe to delete once no run is writing there.
 ";
 
 const INSPECT_HELP: &str = "\

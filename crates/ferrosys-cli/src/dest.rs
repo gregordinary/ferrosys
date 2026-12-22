@@ -7,8 +7,9 @@
 //!
 //! An image is always written beside its destination and named once it is whole. It takes a
 //! name nothing holds, and replaces a file already there only where `--force` asks
-//! ([`Destination::beside`]). An archive and a manifest are written in place, and an archive
-//! beside its destination under `--atomic` ([`Destination::open`]).
+//! ([`Destination::beside`]). An archive is written in place, and beside its destination under
+//! `--atomic` ([`Destination::open`]). A manifest is written beside its destination, and in
+//! place where that is a pipe, a device or a link ([`Destination::record`]).
 //!
 //! # A destination written in place is never a file the run reads
 //!
@@ -130,19 +131,21 @@ impl Reads {
     }
 }
 
-/// Whether `a` and `b` name one file: the same path as written, or two names of one file that
-/// exists.
+/// Whether `a` and `b` name one file: the same path as written, two names of one file that
+/// exists, or one name of one directory, which is one file once either is written.
 pub fn same_file(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
-    }
-    match (std::fs::metadata(a), std::fs::metadata(b)) {
+    let one = |a: &Path, b: &Path| match (std::fs::metadata(a), std::fs::metadata(b)) {
         (Ok(at_a), Ok(at_b)) => matches!(
             (identity(a, &at_a), identity(b, &at_b)),
             (Ok(x), Ok(y)) if x == y
         ),
         _ => false,
-    }
+    };
+    a == b
+        || one(a, b)
+        || (a.file_name().is_some()
+            && a.file_name() == b.file_name()
+            && one(directory(a), directory(b)))
 }
 
 /// A writer that keeps the first failure of the one it wraps, so a failure a reader reports
@@ -266,7 +269,37 @@ impl Destination {
         Self::opened(out, placing, reads)
     }
 
-    /// Every way of opening one, for [`open`](Self::open) and [`beside`](Self::beside).
+    /// Refuse `out` as a manifest's destination: where its directory is not there, and where a
+    /// file is at it and `replace` does not say to replace one.
+    ///
+    /// A pipe or a device is something to write into, and holds nothing a manifest would
+    /// replace. This is the early answer, and [`record`](Self::record) and
+    /// [`commit`](Self::commit) give the ones that hold.
+    pub fn recordable(out: &Path, replace: bool) -> Result<(), Error> {
+        std::fs::metadata(directory(out)).map_err(|e| Error::io(out, e))?;
+        if replace || is_written_into(out) {
+            return Ok(());
+        }
+        Self::vacant(out)
+    }
+
+    /// Open a manifest's destination: beside `out`, taking a name something already holds only
+    /// where `replace` says so, or `out` itself where that is a pipe, a device, or a link
+    /// `replace` lets be written through.
+    ///
+    /// A link is written through because `/dev/stdout` and a shell's `/dev/fd` names are links:
+    /// what a caller means by one is where it leads. It is refused where that is one of
+    /// `reads`, from the handle written through.
+    pub fn record(out: &Path, replace: bool, reads: &Reads) -> Result<Self, Error> {
+        let linked = std::fs::symlink_metadata(out).is_ok_and(|m| m.file_type().is_symlink());
+        if is_written_into(out) || (replace && linked) {
+            return Self::opened(out, Placing::InPlace, reads);
+        }
+        reads.refuse(out)?;
+        Self::beside(out, replace)
+    }
+
+    /// Every way of opening one.
     fn opened(out: &Path, placing: Placing, reads: &Reads) -> Result<Self, Error> {
         let beside = placing != Placing::InPlace;
         let (written, file) = if beside {
@@ -337,33 +370,45 @@ impl Destination {
         &mut self.file
     }
 
-    /// The file the bytes were written to, for reading them back.
-    pub fn written(&self) -> &Path {
-        &self.written
+    /// The bytes written beside the destination, read back from the first through the handle
+    /// they were written through, so they are this run's whatever holds the path.
+    pub fn read_back(&mut self) -> io::Result<&mut File> {
+        self.file.rewind()?;
+        Ok(&mut self.file)
     }
 
-    /// Make the written bytes the destination's.
+    /// Make the written bytes the destination's: [`settle`](Self::settle) them, and
+    /// [`take`](Self::take) its name.
+    pub fn commit(self) -> Result<(), Error> {
+        self.settle()?;
+        self.take()
+    }
+
+    /// Flush the written bytes to disk, leaving the destination's name as it is.
     ///
-    /// A regular file's bytes are flushed to disk either way, which is also where a write
-    /// the system accepted and could not carry out is reported: a close reports nothing a
-    /// run can act on. For a file written beside its destination that comes before the
-    /// name moves and the directory entry's flush after it, since a name that reached the
-    /// disk before the bytes it names would leave the destination holding an artifact that
-    /// was never finished, which is the one outcome writing beside it exists to prevent.
+    /// This is also where a write the system accepted and could not carry out is reported: a
+    /// close reports nothing a run can act on. For a file written beside its destination it
+    /// comes before the name moves, since a name that reached the disk before the bytes it
+    /// names would leave the destination holding an artifact that was never finished, which is
+    /// the one outcome writing beside it exists to prevent. A run writing two artifacts
+    /// settles both before either takes its name.
+    pub fn settle(&self) -> Result<(), Error> {
+        // A pipe or a terminal has nothing to flush to, and says so with an error that is
+        // not a failed write.
+        let regular = self.file.metadata().is_ok_and(|m| m.file_type().is_file());
+        if regular {
+            self.file.sync_all().map_err(|e| Error::io(&self.out, e))?;
+        }
+        Ok(())
+    }
+
+    /// Give the written bytes the destination's name, and flush the directory entry that does.
     ///
     /// # Errors
     ///
     /// [`Error::DestinationExists`] where the destination was to be new and something has
     /// taken its name since the run began. What took it is left as it is.
-    pub fn commit(self) -> Result<(), Error> {
-        // A pipe or a terminal has nothing to flush to, and says so with an error that is
-        // not a failed write.
-        let regular = self.file.metadata().is_ok_and(|m| m.file_type().is_file());
-        if regular {
-            self.file
-                .sync_all()
-                .map_err(|e| Error::io(&self.written, e))?;
-        }
+    pub fn take(self) -> Result<(), Error> {
         match self.placing {
             Placing::InPlace => return Ok(()),
             Placing::Replacing => {
@@ -378,6 +423,12 @@ impl Destination {
             let _ = dir.sync_all();
         }
         Ok(())
+    }
+
+    /// Whether [`take`](Self::take) takes a name nothing holds, and so one that can be given
+    /// back.
+    pub fn is_new(&self) -> bool {
+        self.placing == Placing::New
     }
 
     /// Give the bytes written the destination's name, which nothing may hold.
@@ -424,6 +475,12 @@ fn temporary_name() -> String {
         ".ferrosys-{:016x}.tmp",
         RandomState::new().build_hasher().finish()
     )
+}
+
+/// Whether what `path` leads to is something to write into rather than a file to replace: a
+/// pipe, a socket, a terminal or another device.
+fn is_written_into(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|meta| !meta.is_file() && !meta.is_dir())
 }
 
 /// The directory `path`'s name is in: `.` for a name alone.

@@ -204,8 +204,9 @@ directory, so the run needs to be able to write there.
 
 The source is parsed, the geometry planned, and the inode model built and checked first. The
 image is then written to a temporary file beside the destination. It takes the destination's
-name once the whole of it is on the disk. A run that fails at any point leaves the path as it
-was, and removes the temporary file. While `--force` replaces an image, the disk holds both.
+name last: once the whole of it is on the disk, and the manifest and the `--json` receipt are
+written. A run that fails at any point leaves the path as it was, and removes the temporary
+file. While `--force` replaces an image, the disk holds both.
 
 A run stopped by a signal leaves the path as it was too, and the temporary file beside it. Its
 name is `.ferrosys-`, sixteen hexadecimal digits, and `.tmp`. No later run removes it, since
@@ -529,7 +530,10 @@ An entry names its fields as `extract --list --json` does. A tree an APFS volume
 first holds is listed with its slot under `source`, and a firmlink list by its SHA-256.
 
 The manifest is a file of its own, and a FILE the run reads is refused by any name. That is the
-image, an archive the run reads, a file of a tree it walks, and the firmlink list.
+image, an archive the run reads, a file of a tree it walks, and the firmlink list. A file already
+at FILE is refused like one at the image's path, and `--force` replaces both. The manifest is
+written before the image takes its name. A run that cannot write one fails, and the file at the
+image's path is as it was.
 
 `--check-manifest FILE` holds a run to a manifest. It reads FILE before anything else and
 writes the image as the arguments say. Then it compares the manifest this run would write with

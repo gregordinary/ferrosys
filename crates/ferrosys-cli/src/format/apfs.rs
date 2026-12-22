@@ -29,8 +29,8 @@ use crate::args::{ApfsTarget, FormatArgs};
 use std::fs::File;
 
 use crate::dest::Watched;
-use crate::format::{Plan, Recording, Written};
-use crate::{Error, emit, render};
+use crate::format::{Made, Plan, Recording, Written};
+use crate::{Error, render};
 
 impl Plan for FormatPlan {
     type Options = FormatOptions;
@@ -59,13 +59,13 @@ impl Written for FormatPlan {
 
 /// Write the APFS container the arguments describe.
 ///
-/// Hands back the receipt, which `--json` prints and a manifest records, and lists every
+/// Hands back the receipt, the summary and the image, yet to take its name, and lists every
 /// volume's source and the firmlink list into `manifest` where one is being made.
 pub fn run(
     args: &FormatArgs,
     target: &ApfsTarget,
     manifest: &mut Option<Recording>,
-) -> Result<String, Error> {
+) -> Result<Made, Error> {
     // As in every other family: everything a format can fail at that is not the destination's
     // own I/O happens here, and the destination is not opened until it has succeeded.
     let options = options(args, target, manifest)?;
@@ -76,19 +76,17 @@ pub fn run(
         .map(Firmlinks::len)
         .sum();
     let plan: FormatPlan = crate::format::planned(args, options, manifest)?;
-    let (layout, written) = crate::format::realize(args, &plan)?;
+    let (layout, image) = crate::format::realize(args, &plan)?;
     let outcome = Outcome {
         layout: &layout,
         plan: &plan,
         listed,
     };
-    let receipt = receipt(args, target, &outcome, written);
-    if args.json {
-        emit(receipt.as_bytes())?;
-    } else {
-        note!("{}", summary(args, target, &outcome));
-    }
-    Ok(receipt)
+    Ok(Made {
+        receipt: receipt(args, target, &outcome, image.is_some()),
+        summary: summary(args, target, &outcome),
+        image,
+    })
 }
 
 /// What a format came to: the geometry it realized, the plan it carried out, and how many
@@ -124,10 +122,7 @@ fn options(
         let text = std::fs::read(path).map_err(|e| Error::io(path, e))?;
         if let Some(recording) = manifest {
             recording.reads_file(path)?;
-            recording
-                .manifest()
-                .digest("firmlinks", text.as_slice())
-                .map_err(|e| Error::io(path, e))?;
+            recording.digest("firmlinks", &text);
         }
         let links = Firmlinks::parse(&text).map_err(|source| Error::Firmlinks {
             path: crate::render::path(path),

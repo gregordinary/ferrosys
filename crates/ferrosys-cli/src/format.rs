@@ -28,17 +28,26 @@
 //!
 //! A file already at the destination is refused before anything is planned, and replaced only
 //! where `--force` says so: a mistyped path is as likely to name an image worth keeping as a
-//! name nothing holds.
+//! name nothing holds. So is one at the path `--manifest` names.
+//!
+//! The image takes its name last of all. The manifest and the receipt are written before it, so
+//! a destination of theirs that is full or that cannot be written is a failed run like any
+//! other, with the file that was at the image's path still there.
 //!
 //! # A manifest records the image and what it was made from
 //!
 //! A format is reproducible, so the arguments, the source and the tool's version decide the
 //! image. `--manifest` writes down both ends once the image is written: the arguments that
 //! asked for it, every entry of every source with its content's SHA-256, the image's length
-//! and SHA-256, and the receipt `--json` prints. `--check-manifest` reads a manifest before
+//! and SHA-256, and the receipt `--json` prints. `--check-manifest` opens a manifest before
 //! the run starts, writes the image as the arguments say, and holds the manifest this run
 //! would write to it line by line. The image is written either way; a line that differs is a
 //! failing verdict, and the run names each one.
+//!
+//! The image is digested through the handle it was written through, so what is recorded is the
+//! image this run wrote whatever else is writing at the path. The manifest's text is held until
+//! then, as the source's entries are: a file made any sooner might be in the tree the run
+//! walks.
 //!
 //! # `--from-dir` is Linux's
 //!
@@ -62,9 +71,9 @@ use std::path::{Path, PathBuf};
 use ferrosys::DirectorySource;
 use ferrosys::{ArchiveSource, Manifest, Slack, Source, SourceEntry, TreeBuilder};
 
-use crate::Error;
 use crate::args::{Contents, FormatArgs, ManifestRequest, Size, Stream, Target, os};
 use crate::dest::{Destination, Reads, Watched};
+use crate::{Error, emit};
 
 /// Write the filesystem the arguments describe, and record it in a manifest or hold it to
 /// one where the arguments ask.
@@ -74,25 +83,83 @@ pub fn run(args: FormatArgs) -> Result<(), Error> {
     if !args.dry_run {
         writable(&args.out, args.force)?;
     }
-    let mut manifest = args.manifest.as_ref().map(|request| Recording {
-        manifest: requested(&args),
-        reads: Reads::default(),
-        out: match request {
-            ManifestRequest::Write(path) => Some(path.clone()),
-            ManifestRequest::Check(_) => None,
-        },
-    });
-    let receipt = match &args.target {
-        Target::Ext(target) => ext::run(&args, target, &mut manifest),
-        Target::Fat(target) => fat::run(&args, target, &mut manifest),
-        Target::ExFat(target) => exfat::run(&args, target, &mut manifest),
-        Target::Btrfs(target) => btrfs::run(&args, target, &mut manifest),
-        Target::Apfs(target) => apfs::run(&args, target, &mut manifest),
+    let mut recording = args
+        .manifest
+        .as_ref()
+        .map(|request| Recording::new(&args, request));
+    let Made {
+        receipt,
+        summary,
+        mut image,
+    } = match &args.target {
+        Target::Ext(target) => ext::run(&args, target, &mut recording),
+        Target::Fat(target) => fat::run(&args, target, &mut recording),
+        Target::ExFat(target) => exfat::run(&args, target, &mut recording),
+        Target::Btrfs(target) => btrfs::run(&args, target, &mut recording),
+        Target::Apfs(target) => apfs::run(&args, target, &mut recording),
     }?;
-    match (manifest, &args.manifest) {
-        (Some(manifest), Some(request)) => finish(&args, manifest, &receipt, request, recorded),
-        _ => Ok(()),
+    // The image is whole and under another name. Everything else that can fail is done before
+    // it takes its own.
+    let mut written = None;
+    let mut held = None;
+    if let (Some(recording), Some(request), Some(image)) = (recording, &args.manifest, &mut image) {
+        let (manifest, reads) = recording.finish(&args, image, &receipt)?;
+        match request {
+            ManifestRequest::Write(path) => {
+                let mut dest = Destination::record(path, args.force, &reads)
+                    .map_err(crate::manifest::refused)?;
+                dest.file()
+                    .write_all(manifest.text().as_bytes())
+                    .map_err(|e| Error::io(path, e))?;
+                dest.settle()?;
+                written = Some((path, dest));
+            }
+            ManifestRequest::Check(path) => held = recorded.map(|check| (check, path, manifest)),
+        }
     }
+    if let Some(image) = &image {
+        image.settle()?;
+    }
+    if args.json {
+        emit(receipt.as_bytes())?;
+    }
+    // The manifest first, since a name it takes that nothing held can be given back.
+    let mut named = None;
+    if let Some((path, dest)) = written {
+        let is_new = dest.is_new();
+        dest.take()?;
+        named = is_new.then_some(path);
+    }
+    if let Some(image) = image {
+        image.take().inspect_err(|_| {
+            if let Some(path) = named {
+                let _ = std::fs::remove_file(path);
+            }
+        })?;
+    }
+    if !args.json {
+        note!("{summary}");
+    }
+    match held {
+        Some((recorded, path, manifest)) => crate::manifest::hold(
+            &manifest,
+            path,
+            &recorded,
+            "the image and what it was made from",
+        ),
+        None => Ok(()),
+    }
+}
+
+/// What a family's format came to: what it says of itself, and the image it wrote.
+pub(crate) struct Made {
+    /// The receipt `--json` prints and a manifest records.
+    pub(crate) receipt: String,
+    /// The summary a person reads.
+    pub(crate) summary: String,
+    /// The image, whole and yet to take the destination's name, or `None` where a dry run
+    /// wrote none.
+    pub(crate) image: Option<Destination>,
 }
 
 /// The manifest `--check-manifest` names, read before anything is planned or written, or
@@ -100,38 +167,58 @@ pub fn run(args: FormatArgs) -> Result<(), Error> {
 ///
 /// Read first, so a manifest that does not read is a run that never starts. A manifest path
 /// naming the destination is refused for either option: the image would be written over the
-/// manifest, or the manifest over the image.
+/// manifest, or the manifest over the image. So is one `--manifest` could not write.
 fn recorded(args: &FormatArgs) -> Result<Option<String>, Error> {
-    let (ManifestRequest::Write(path) | ManifestRequest::Check(path)) = match &args.manifest {
-        Some(request) => request,
+    let path = match &args.manifest {
+        Some(ManifestRequest::Write(path) | ManifestRequest::Check(path)) => path,
         None => return Ok(None),
     };
     if crate::dest::same_file(path, &args.out) {
         return Err(Error::ManifestIsDestination(crate::render::path(path)));
     }
-    let ManifestRequest::Check(path) = args.manifest.as_ref().expect("asked above") else {
-        return Ok(None);
-    };
-    crate::manifest::recorded(path).map(Some)
+    match &args.manifest {
+        Some(ManifestRequest::Check(path)) => crate::manifest::recorded(path).map(Some),
+        _ => Destination::recordable(path, args.force).map(|()| None),
+    }
 }
 
 /// A manifest being made, and the host files the run reads, which it is never written over.
 ///
 /// Each source is listed into the manifest through this, and each file the run reads beside a
 /// source is named to it: an archive, a firmlink list. A manifest `--manifest` names that is
-/// one of them is refused where it is found, before the image is written, and again from the
-/// handle the manifest is written through.
+/// one of them is refused where it is found, before the image is written, and again as the
+/// manifest is.
 pub(crate) struct Recording {
-    /// The manifest.
+    /// The manifest, whose text is held until the image is written.
     manifest: Manifest,
     /// The host files the run reads.
     reads: Reads,
-    /// Where `--manifest` writes the manifest, and `None` where `--check-manifest` holds the run
-    /// to one, which writes nothing.
+    /// The file `--manifest` writes the manifest to, and `None` where it writes none.
     out: Option<PathBuf>,
 }
 
 impl Recording {
+    /// A manifest holding what the arguments asked for: the arguments themselves, and
+    /// `SOURCE_DATE_EPOCH` where it supplied the time.
+    fn new(args: &FormatArgs, request: &ManifestRequest) -> Self {
+        let mut manifest = crate::manifest::requested(&args.arguments, &args.digests);
+        if let Some(epoch) = &args.source_date_epoch {
+            manifest.record(|o| {
+                let mut e = o.obj("environment");
+                e.str("SOURCE_DATE_EPOCH", &os::shown(epoch));
+                e.end();
+            });
+        }
+        Self {
+            manifest,
+            reads: Reads::default(),
+            out: match request {
+                ManifestRequest::Write(path) => Some(path.clone()),
+                ManifestRequest::Check(_) => None,
+            },
+        }
+    }
+
     /// List `entries`, the run's source, into the manifest, and note the files they read.
     pub(crate) fn source(&mut self, entries: &[SourceEntry]) -> Result<(), Error> {
         self.manifest.source(entries)?;
@@ -154,9 +241,11 @@ impl Recording {
         self.reading(Reads::file(path)?)
     }
 
-    /// The manifest, for a line of the caller's own.
-    pub(crate) fn manifest(&mut self) -> &mut Manifest {
-        &mut self.manifest
+    /// Record `bytes`, what a file the run reads beside its source holds, under `key`.
+    pub(crate) fn digest(&mut self, key: &str, bytes: &[u8]) {
+        self.manifest
+            .digest(key, bytes)
+            .expect("bytes held in memory read");
     }
 
     /// Note `reads`, refusing the manifest's destination where it is one of them.
@@ -167,60 +256,22 @@ impl Recording {
         self.reads = std::mem::take(&mut self.reads).and(reads);
         Ok(())
     }
-}
 
-/// A manifest holding what the arguments asked for: the arguments themselves, and
-/// `SOURCE_DATE_EPOCH` where it supplied the time.
-fn requested(args: &FormatArgs) -> Manifest {
-    let mut manifest = crate::manifest::requested(&args.arguments, &args.digests);
-    if let Some(epoch) = &args.source_date_epoch {
-        manifest.record(|o| {
-            let mut e = o.obj("environment");
-            e.str("SOURCE_DATE_EPOCH", &os::shown(epoch));
-            e.end();
-        });
-    }
-    manifest
-}
-
-/// Record the image the run wrote and the receipt it printed or would have, and write the
-/// manifest or hold it to the one recorded.
-///
-/// The manifest is written through a destination that refuses every file the run read, the
-/// image among them, from the handle it is written through.
-fn finish(
-    args: &FormatArgs,
-    recording: Recording,
-    receipt: &str,
-    request: &ManifestRequest,
-    recorded: Option<String>,
-) -> Result<(), Error> {
-    let Recording {
-        mut manifest,
-        reads,
-        ..
-    } = recording;
-    let image = File::open(&args.out).map_err(|e| Error::io(&args.out, e))?;
-    manifest
-        .digest("image", image)
-        .map_err(|e| Error::io(&args.out, e))?;
-    manifest.record(|o| o.raw("receipt", receipt.trim_end()));
-    match request {
-        ManifestRequest::Write(path) => {
-            let reads = reads.and(Reads::file(&args.out)?);
-            let mut dest =
-                Destination::open(path, false, &reads).map_err(crate::manifest::refused)?;
-            dest.file()
-                .write_all(manifest.text().as_bytes())
-                .map_err(|e| Error::io(path, e))?;
-            dest.commit()
-        }
-        ManifestRequest::Check(path) => crate::manifest::hold(
-            &manifest,
-            path,
-            recorded.as_deref().unwrap_or_default(),
-            "the image and what it was made from",
-        ),
+    /// Record the image `image` holds and the receipt the run prints or would have, and give the
+    /// manifest and the files the run read.
+    fn finish(
+        mut self,
+        args: &FormatArgs,
+        image: &mut Destination,
+        receipt: &str,
+    ) -> Result<(Manifest, Reads), Error> {
+        image
+            .read_back()
+            .and_then(|image| self.manifest.digest("image", image))
+            .map_err(|e| Error::io(&args.out, e))?;
+        self.manifest
+            .record(|o| o.raw("receipt", receipt.trim_end()));
+        Ok((self.manifest, self.reads))
     }
 }
 
@@ -253,7 +304,7 @@ pub(crate) trait Plan: Sized {
 ///
 /// Every family but ext is: its whole write step is open the destination, write, commit, and
 /// report the geometry that came back. ext's is not — it reads the filesystem's own free
-/// counts back out of what was just written, between the write and the commit — so it opens
+/// counts back out of what was just written — so it opens
 /// the destination itself, and this trait is every other family's.
 ///
 /// That is the shape the split follows generally: what every family does identically is
@@ -299,16 +350,19 @@ pub(crate) fn written_to<T>(
 /// the write would use, so what it reports is exact rather than an estimate — and the
 /// destination is never opened at all.
 ///
-/// The second half of the answer says which of the two happened, because a report has to: a
-/// receipt claiming an image was written when none was is worse than one that says nothing.
-pub(crate) fn realize<P: Written>(args: &FormatArgs, plan: &P) -> Result<(P::Layout, bool), Error> {
+/// The second half of the answer is the image, where one was written, because a report has to
+/// say which of the two happened: a receipt claiming an image was written when none was is
+/// worse than one that says nothing.
+pub(crate) fn realize<P: Written>(
+    args: &FormatArgs,
+    plan: &P,
+) -> Result<(P::Layout, Option<Destination>), Error> {
     if args.dry_run {
-        return Ok((plan.planned_layout(), false));
+        return Ok((plan.planned_layout(), None));
     }
     let mut dest = Destination::beside(&args.out, args.force)?;
     let layout = written_to(&mut dest, &args.out, |out| plan.write_to(out))?;
-    dest.commit()?;
-    Ok((layout, true))
+    Ok((layout, Some(dest)))
 }
 
 /// Plan the format the arguments describe, without opening the destination.

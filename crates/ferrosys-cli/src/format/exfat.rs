@@ -27,8 +27,8 @@ use crate::args::{ExFatTarget, FormatArgs};
 use std::fs::File;
 
 use crate::dest::Watched;
-use crate::format::{Plan, Recording, Written};
-use crate::{Error, emit, render};
+use crate::format::{Made, Plan, Recording, Written};
+use crate::{Error, render};
 
 impl Plan for FormatPlan {
     type Options = FormatOptions;
@@ -56,13 +56,13 @@ impl Written for FormatPlan {
 
 /// Write the exFAT volume the arguments describe.
 ///
-/// Hands back the receipt, which `--json` prints and a manifest records, and lists the source
+/// Hands back the receipt, the summary and the image, yet to take its name, and lists the source
 /// into `manifest` where one is being made.
 pub fn run(
     args: &FormatArgs,
     target: &ExFatTarget,
     manifest: &mut Option<Recording>,
-) -> Result<String, Error> {
+) -> Result<Made, Error> {
     // As in the other two families: everything a format can fail at that is not the
     // destination's own I/O happens here, and the destination is not opened until it has
     // succeeded. The fidelity report is readable off the plan, so what a build will cost is a
@@ -71,8 +71,13 @@ pub fn run(
     // Read before the write consumes nothing, so the dry run and the real one report the same
     // number.
     let free = plan.free_clusters();
-    let (layout, written) = crate::format::realize(args, &plan)?;
-    report(args, target, &layout, free, plan.fidelity(), written)
+    let (layout, image) = crate::format::realize(args, &plan)?;
+    let fidelity = plan.fidelity();
+    Ok(Made {
+        receipt: receipt(target, &layout, free, fidelity, image.is_some()),
+        summary: summary(target, &layout, free, fidelity),
+        image,
+    })
 }
 
 /// The library options one set of arguments names.
@@ -88,24 +93,6 @@ fn options(target: &ExFatTarget) -> FormatOptions {
         .label(target.label)
         .accepted_loss(target.accepted_loss)
         .synthesis(target.synthesis)
-}
-
-/// Report the geometry, and what the build cost in fidelity.
-fn report(
-    args: &FormatArgs,
-    target: &ExFatTarget,
-    layout: &ExfatLayout,
-    free_clusters: u32,
-    fidelity: &FidelityReport,
-    written: bool,
-) -> Result<String, Error> {
-    let receipt = receipt(target, layout, free_clusters, fidelity, written);
-    if args.json {
-        emit(receipt.as_bytes())?;
-    } else {
-        note!("{}", summary(target, layout, free_clusters, fidelity));
-    }
-    Ok(receipt)
 }
 
 /// The label as text, or `None` for a volume that carries no name.

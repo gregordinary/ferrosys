@@ -17,7 +17,6 @@
 //! family's is, so a caller writing one build step against all of them asks each the same
 //! question.
 
-use std::fs::File;
 use std::path::Path;
 
 use ferrosys::ext::ondisk::unpadded;
@@ -26,8 +25,8 @@ use ferrosys::{FidelityReport, Slack, Source};
 
 use crate::args::{ExtTarget, FormatArgs};
 use crate::dest::Destination;
-use crate::format::{Plan, Recording};
-use crate::{Error, emit, render};
+use crate::format::{Made, Plan, Recording};
+use crate::{Error, render};
 
 impl Plan for FormatPlan {
     type Options = FormatOptions;
@@ -43,13 +42,13 @@ impl Plan for FormatPlan {
 
 /// Write the ext filesystem the arguments describe.
 ///
-/// Hands back the receipt, which `--json` prints and a manifest records, and lists the source
+/// Hands back the receipt, the summary and the image, yet to take its name, and lists the source
 /// into `manifest` where one is being made.
 pub fn run(
     args: &FormatArgs,
     target: &ExtTarget,
     manifest: &mut Option<Recording>,
-) -> Result<String, Error> {
+) -> Result<Made, Error> {
     // Everything a format can fail at that is not the destination's own I/O happens here:
     // the archive is read and parsed, the geometry is planned, and the inode model is built
     // and checked against it. The destination is not opened until this has succeeded, so a
@@ -60,7 +59,14 @@ pub fn run(
     // value the write would use, so what it reports is exact rather than an estimate — and
     // the destination is never opened at all.
     if args.dry_run {
-        return report(args, target, plan.layout(), plan.fidelity(), None);
+        return Ok(made(
+            args,
+            target,
+            plan.layout(),
+            plan.fidelity(),
+            None,
+            None,
+        ));
     }
 
     let mut dest = Destination::beside(&args.out, args.force)?;
@@ -70,31 +76,31 @@ pub fn run(
     // The filesystem's own account of what it has left, read back from what was just
     // written rather than estimated from the plan: the free counts depend on what the
     // source occupies, and reading them back proves the image opens.
-    let usage = Usage::of(dest.written())?;
-    dest.commit()?;
-    report(args, target, &layout, &fidelity, Some(usage))
+    let usage = Usage::of(&mut dest, &args.out)?;
+    Ok(made(
+        args,
+        target,
+        &layout,
+        &fidelity,
+        Some(usage),
+        Some(dest),
+    ))
 }
 
-/// Report the geometry: the receipt a machine reads on the standard output, or the summary
-/// a person reads on the standard error.
-///
-/// The image itself is the artifact of a format, and it is already on disk. A JSON receipt
-/// is an artifact the caller asked for, so it goes to the standard output; the human
-/// summary is a diagnostic, so it goes to the standard error.
-fn report(
+/// What the format came to, from the geometry it realized and the free counts read back.
+fn made(
     args: &FormatArgs,
     target: &ExtTarget,
     layout: &Layout,
     fidelity: &FidelityReport,
     usage: Option<Usage>,
-) -> Result<String, Error> {
-    let receipt = receipt(args, target, layout, fidelity, usage);
-    if args.json {
-        emit(receipt.as_bytes())?;
-    } else {
-        note!("{}", summary(args, target, layout, fidelity, usage));
+    image: Option<Destination>,
+) -> Made {
+    Made {
+        receipt: receipt(args, target, layout, fidelity, usage),
+        summary: summary(args, target, layout, fidelity, usage),
+        image,
     }
-    Ok(receipt)
 }
 
 /// What a filesystem has left once it is written: its own free counts, as its superblock
@@ -112,11 +118,11 @@ pub struct Usage {
 }
 
 impl Usage {
-    /// Read the counts back from the image at `path`.
-    fn of(path: &Path) -> Result<Self, Error> {
-        let file = File::open(path).map_err(|e| Error::io(path, e))?;
-        let reader = Reader::open(file).map_err(|source| Error::NotExt {
-            path: crate::render::path(path),
+    /// Read the counts back from the image `dest` holds, which is to be named `out`.
+    fn of(dest: &mut Destination, out: &Path) -> Result<Self, Error> {
+        let image = dest.read_back().map_err(|e| Error::io(out, e))?;
+        let reader = Reader::open(image).map_err(|source| Error::NotExt {
+            path: crate::render::path(out),
             source,
         })?;
         let sb = reader.superblock();

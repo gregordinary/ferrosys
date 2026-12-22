@@ -32,8 +32,8 @@ use crate::args::{BtrfsTarget, FormatArgs};
 use std::fs::File;
 
 use crate::dest::Watched;
-use crate::format::{Plan, Recording, Written};
-use crate::{Error, emit, render};
+use crate::format::{Made, Plan, Recording, Written};
+use crate::{Error, render};
 
 impl Plan for FormatPlan {
     type Options = FormatOptions;
@@ -62,19 +62,24 @@ impl Written for FormatPlan {
 
 /// Write the btrfs filesystem the arguments describe.
 ///
-/// Hands back the receipt, which `--json` prints and a manifest records, and lists the source
+/// Hands back the receipt, the summary and the image, yet to take its name, and lists the source
 /// into `manifest` where one is being made.
 pub fn run(
     args: &FormatArgs,
     target: &BtrfsTarget,
     manifest: &mut Option<Recording>,
-) -> Result<String, Error> {
+) -> Result<Made, Error> {
     // As in the other three families: everything a format can fail at that is not the
     // destination's own I/O happens here, and the destination is not opened until it has
     // succeeded.
     let plan: FormatPlan = crate::format::planned(args, options(args, target), manifest)?;
-    let (layout, written) = crate::format::realize(args, &plan)?;
-    report(args, target, &layout, plan.fidelity(), written)
+    let (layout, image) = crate::format::realize(args, &plan)?;
+    let fidelity = plan.fidelity();
+    Ok(Made {
+        receipt: receipt(args, target, &layout, fidelity, image.is_some()),
+        summary: summary(args, target, &layout, fidelity),
+        image,
+    })
 }
 
 /// The library options one set of arguments names.
@@ -108,23 +113,6 @@ fn options(args: &FormatArgs, target: &BtrfsTarget) -> FormatOptions {
         options = options.default_subvolume(path.clone());
     }
     options
-}
-
-/// Report the geometry the format realized.
-fn report(
-    args: &FormatArgs,
-    target: &BtrfsTarget,
-    layout: &BtrfsLayout,
-    fidelity: &FidelityReport,
-    written: bool,
-) -> Result<String, Error> {
-    let receipt = receipt(args, target, layout, fidelity, written);
-    if args.json {
-        emit(receipt.as_bytes())?;
-    } else {
-        note!("{}", summary(args, target, layout, fidelity));
-    }
-    Ok(receipt)
 }
 
 /// The label as a person reads it, or that the filesystem carries none.
