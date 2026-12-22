@@ -497,7 +497,8 @@ is most of it. On a `--dry-run`, where no filesystem was written to have them, b
 #### `--manifest` and `--check-manifest`
 
 The arguments, the source and the tool's version decide the image, byte for byte. `--manifest
-FILE` writes down both ends once the image is written, one JSON object a line:
+FILE` writes down both ends once the image is written, one JSON object a line. `-` writes them
+to the standard output:
 
 ```console
 ferrosys format -t fat32 --size 64M --volume-id 1A2B-3C4D --time 1700000000 \
@@ -509,25 +510,25 @@ ferrosys format -t fat32 --size 64M --volume-id 1A2B-3C4D --time 1700000000 \
 ```text
 {"schema":1,"ferrosys":"0.10.0"}
 {"arguments":["-t","fat32","--size","64M","--volume-id","1A2B-3C4D","--time","1700000000",...]}
-{"image":{"bytes":67108864,"sha256":"05037a71..."}}
-{"receipt":{"schema":4,"family":"fat","variant":"fat32",...}}
 {"entry":{"path":"/etc","type":"directory","mode":493,"uid":0,"gid":0,...}}
 {"entry":{"path":"/etc/hostname","type":"file",...,"size":4,"sha256":"9d8f48db...",...}}
+{"image":{"bytes":67108864,"sha256":"05037a71..."}}
+{"receipt":{"schema":4,"family":"fat","variant":"fat32",...}}
 ```
 
 The first line names the manifest's shape and the tool's version. `arguments` holds the
 arguments that asked for the image, as given. It leaves out the destination, `--json`,
 `--force` and the two manifest options, none of which changes the image. Where
-`SOURCE_DATE_EPOCH` supplied the time, an `environment` line records it. `image` is the image's
-length and SHA-256, and `receipt` is what `--json` prints.
+`SOURCE_DATE_EPOCH` supplied the time, an `environment` line records it.
+
+Each entry of the source follows in path order, with its metadata and its content's SHA-256.
+An entry names its fields as `extract --list --json` does. A tree an APFS volume after the
+first holds is listed with its slot under `source`, and a firmlink list by its SHA-256. `image`
+is the image's length and SHA-256, and `receipt` is what `--json` prints.
 
 `--digest md5,sha1` records either or both beside each SHA-256, as fields of their own. Many
 records name a file by its MD5 or SHA-1, and these match one. Two files with one MD5 or one
 SHA-1 can be made, so the SHA-256 is what holds an image to its manifest.
-
-Each entry of the source follows in path order, with its metadata and its content's SHA-256.
-An entry names its fields as `extract --list --json` does. A tree an APFS volume after the
-first holds is listed with its slot under `source`, and a firmlink list by its SHA-256.
 
 The manifest is a file of its own, and a FILE the run reads is refused by any name. That is the
 image, an archive the run reads, a file of a tree it walks, and the firmlink list. A file already
@@ -535,9 +536,9 @@ at FILE is refused like one at the image's path, and `--force` replaces both. Th
 written before the image takes its name. A run that cannot write one fails, and the file at the
 image's path is as it was.
 
-`--check-manifest FILE` holds a run to a manifest. It reads FILE before anything else and
-writes the image as the arguments say. Then it compares the manifest this run would write with
-FILE, line by line. So a recipe and its manifest can be kept, and the image made again wherever
+`--check-manifest FILE` holds a run to a manifest. It opens FILE before anything else, and
+refuses one that does not open as a manifest does. It writes the image as the arguments say. Then
+it compares the manifest this run would write with FILE, line by line. So a recipe and its manifest can be kept, and the image made again wherever
 it is needed:
 
 ```console
@@ -550,15 +551,16 @@ Run over a tree whose `/etc/hostname` changed, it says on the standard error:
 
 ```text
 ferrosys: esp.manifest: the image and what it was made from are not what it records, in 4 lines
-- {"image":{"bytes":67108864,"sha256":"05037a71..."}}
 - {"entry":{"path":"/etc/hostname",...,"sha256":"9d8f48db...",...}}
-+ {"image":{"bytes":67108864,"sha256":"76ef8af7..."}}
+- {"image":{"bytes":67108864,"sha256":"05037a71..."}}
 + {"entry":{"path":"/etc/hostname",...,"sha256":"175cc6f3...",...}}
++ {"image":{"bytes":67108864,"sha256":"76ef8af7..."}}
 ```
 
 A line marked `-` is in FILE and not in this run's manifest, and one marked `+` is the other
-way round. A line that differs is a failing verdict, and the run exits 4. The image is written
-either way. The arguments are compared as given, so a path among them is compared as typed:
+way round. Up to a mebibyte of them is named, and the rest are counted. A line that differs is a
+failing verdict, and the run exits 4. The image is written either way. The first line is one of
+them: another version of the tool may write another image. The arguments are compared as given, so a path among them is compared as typed:
 run the recipe from the same directory. A manifest records no checker's verdict and no right
 to redistribute the image. Those are yours to keep beside it.
 
@@ -1916,16 +1918,21 @@ ferrosys extract disk.img --offset 1M --length 512M --manifest disk.manifest
 {"schema":1,"ferrosys":"0.10.0"}
 {"arguments":["--offset","1M","--length","512M"]}
 {"image":{"bytes":536870912,"sha256":"5d41402a..."}}
-{"read":{"lenient":false,"deviations":0,"more_deviations":false}}
 {"entry":{"path":"/","type":"directory","mode":493,"uid":0,"gid":0,...}}
 {"entry":{"path":"/etc/hostname","type":"file",...,"size":4,"sha256":"9d8f48db...",...}}
+{"read":{"lenient":false,"deviations":0,"more_deviations":false}}
 ```
 
 `arguments` holds the arguments as given, without the image's path and the two manifest
 options. `image` is the length and SHA-256 of the bytes the filesystem is read from. They are
-the region `--offset` and `--length` name, the partition `--partition` names, or the whole file. `read` says how the filesystem was read, as a
-JSON listing ends by saying. Each entry of the tree an extraction writes follows in path order,
-with the fields `format --manifest` gives an entry of its source.
+the region `--offset` and `--length` name, the partition `--partition` names, or the whole file.
+Each entry of the tree an extraction writes follows, in the order the image is walked, with the
+fields `format --manifest` gives an entry of its source. `read` says how the filesystem was read,
+as a JSON listing ends by saying.
+
+Each line is written as the walk reaches its entry, so a manifest of any length costs the memory
+of a listing. `-` writes it to the standard output. A file already at FILE is replaced, once the
+manifest is whole.
 
 A file's SHA-256 is of what `--to-tar` writes of it. Without `--strict` the read is lenient. Bytes
 that fail a checksum are taken as the image holds them, and zeros stand for what it cannot give. An entry the read went past a deviation to reach or to read carries
@@ -2101,8 +2108,9 @@ Many files can each declare a length within that cap and store none of it. An im
 store one attribute value for any number of nodes. So an extraction is held to a second bound,
 on what its files and their attributes declare between them. A node with more than one name is
 counted once. `--list --json` writes every attribute's name and value under every name of
-the node, and is held to the same bound on what it writes. A manifest, and a body file
-holding MD5s, are held to it on what they read.
+the node, and is held to the same bound on what it writes. A manifest reads each file and writes a
+line under every name, and is held to it on the two together. A body file holding MD5s is held to
+it on what it reads.
 
 The default is the same sixteen times the filesystem's length, and `--max-total-bytes N` names
 another. The sum is taken before anything is written, so a run past the bound writes nothing.
@@ -2110,8 +2118,8 @@ The message names the bound and the flag. Here is `extract bomb.img --to-tar -` 
 image of a thousand such files:
 
 ```text
-ferrosys: the entries of this tree declare 2098176000 bytes of content and attributes between them, past the 67108864 bytes this run writes
-hint: no --max-total-bytes was given, so the budget is sixteen times the length of the filesystem being read; a tree whose files are sparse or compressed may declare more, and naming a larger --max-total-bytes carries it out
+ferrosys: the entries of this tree come to 2098176000 bytes between them, past the 67108864 bytes this run is held to
+hint: no --max-total-bytes was given, so the budget is sixteen times the length of the filesystem being read; a tree whose files are sparse or compressed, or have many names, may come to more, and naming a larger --max-total-bytes carries it out
 ```
 
 `--to-dir` writes a run of zeros as a hole, so a sparse file it extracts occupies what the

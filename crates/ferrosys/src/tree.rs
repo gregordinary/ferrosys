@@ -180,7 +180,8 @@ impl TreeError {
 /// read past it is one a larger setting carries out. [`Entries`](Self::Entries) is the
 /// caller's cap too, or the names the image's storage has room to describe where that is
 /// lower, which a well-formed filesystem never reaches. [`TotalBytes`](Self::TotalBytes) is the
-/// caller's as well, set on the sink an extraction writes through.
+/// caller's as well, set on the sink an extraction writes through or the manifest a tree is
+/// recorded in.
 /// [`PathBytes`](Self::PathBytes) is this crate's own and has no setting.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[non_exhaustive]
@@ -196,13 +197,14 @@ pub enum Bound {
     /// nested deeper than the paths a walk hands out reach. Every format here holds such a
     /// tree, and a scan reads one whole.
     PathBytes,
-    /// A sink's budget, which is the caller's: the files and the attributes of one extraction
-    /// declaring more bytes between them than the sink was told it may write.
+    /// The budget of a sink or a manifest, which is the caller's: the files and the attributes of
+    /// one extraction, or the files a manifest reads and the lines it writes, coming to more
+    /// bytes between them than it was given.
     TotalBytes,
 }
 
-/// What one extraction may write as file content and attribute values, and how much of it its
-/// entries have declared.
+/// What one extraction may write as file content and attribute values, or one manifest read as
+/// content and write as lines, and how much of it the entries have come to.
 ///
 /// A file's length is a claim the image makes, and [`Limits::max_file_bytes`](crate::Limits)
 /// holds each claim alone. A tree of many files, each within that cap and each a hole or an
@@ -210,27 +212,25 @@ pub enum Bound {
 /// a tree whose nodes' attributes name one stored value between them, which is written once
 /// for each. The budget is what holds the sum. It is a sink's, since the sum is of one
 /// extraction and a reader serves any number of them.
-#[cfg(any(
-    feature = "tar",
-    all(feature = "dir", any(target_os = "linux", target_os = "android"))
-))]
+#[derive(Debug)]
 pub(crate) struct Budget {
     cap: u64,
     declared: u64,
 }
 
-#[cfg(any(
-    feature = "tar",
-    all(feature = "dir", any(target_os = "linux", target_os = "android"))
-))]
 impl Budget {
     /// A budget of `cap` bytes, none of them declared.
     pub(crate) const fn new(cap: u64) -> Self {
         Self { cap, declared: 0 }
     }
 
+    /// How many bytes were counted.
+    pub(crate) const fn declared(&self) -> u64 {
+        self.declared
+    }
+
     /// Count the `size` bytes the entry at `path` declares, as its content or as the values of
-    /// its attributes, before any of them is written.
+    /// its attributes, before any of them is written, or that the line recording it takes.
     ///
     /// `family` names the family the error reports, and is called only when the count passes
     /// the budget.
@@ -263,8 +263,8 @@ impl Budget {
                 family(),
                 Bound::TotalBytes,
                 &format_args!(
-                    "{}: the entries reached so far declare {} bytes of content and attributes \
-                     between them, more than the {}-byte budget this extraction is held to",
+                    "{}: the entries reached so far come to {} bytes between them, more than the \
+                     {}-byte budget this run is held to",
                     crate::escape::printable(path),
                     self.declared,
                     self.cap
@@ -282,10 +282,6 @@ impl Budget {
 /// so an image can have every one of its files held here. Each is held as its own name beside
 /// the directory's path, which the names in one directory share as a walk's frontier does, so
 /// what an entry costs is its name however deep the directory lies.
-#[cfg(any(
-    feature = "tar",
-    all(feature = "dir", any(target_os = "linux", target_os = "android"))
-))]
 pub(crate) struct FirstNames<A> {
     /// The directory of the name held last. A walk is depth-first, so the next is most often
     /// in it.
@@ -294,20 +290,12 @@ pub(crate) struct FirstNames<A> {
 }
 
 /// One node's first name, split where its directory ends.
-#[cfg(any(
-    feature = "tar",
-    all(feature = "dir", any(target_os = "linux", target_os = "android"))
-))]
 struct FirstName<A> {
     dir: std::rc::Rc<[u8]>,
     name: Box<[u8]>,
     beside: A,
 }
 
-#[cfg(any(
-    feature = "tar",
-    all(feature = "dir", any(target_os = "linux", target_os = "android"))
-))]
 impl<A> FirstNames<A> {
     /// No node met.
     pub(crate) fn new() -> Self {

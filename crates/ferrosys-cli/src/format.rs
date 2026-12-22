@@ -73,6 +73,7 @@ use ferrosys::{ArchiveSource, Manifest, Slack, Source, SourceEntry, TreeBuilder}
 
 use crate::args::{Contents, FormatArgs, ManifestRequest, Size, Stream, Target, os};
 use crate::dest::{Destination, Reads, Watched};
+use crate::manifest::Recorded;
 use crate::{Error, emit};
 
 /// Write the filesystem the arguments describe, and record it in a manifest or hold it to
@@ -105,11 +106,12 @@ pub fn run(args: FormatArgs) -> Result<(), Error> {
     if let (Some(recording), Some(request), Some(image)) = (recording, &args.manifest, &mut image) {
         let (manifest, reads) = recording.finish(&args, image, &receipt)?;
         match request {
-            ManifestRequest::Write(path) => {
+            ManifestRequest::Write(Stream::Std) => emit(&manifest)?,
+            ManifestRequest::Write(Stream::File(path)) => {
                 let mut dest = Destination::record(path, args.force, &reads)
                     .map_err(crate::manifest::refused)?;
                 dest.file()
-                    .write_all(manifest.text().as_bytes())
+                    .write_all(&manifest)
                     .map_err(|e| Error::io(path, e))?;
                 dest.settle()?;
                 written = Some((path, dest));
@@ -141,12 +143,10 @@ pub fn run(args: FormatArgs) -> Result<(), Error> {
         note!("{summary}");
     }
     match held {
-        Some((recorded, path, manifest)) => crate::manifest::hold(
-            &manifest,
-            path,
-            &recorded,
-            "the image and what it was made from",
-        ),
+        Some((mut check, path, manifest)) => {
+            check.write_all(&manifest).map_err(|e| Error::io(path, e))?;
+            crate::manifest::hold(check, path, "the image and what it was made from")
+        }
         None => Ok(()),
     }
 }
@@ -162,16 +162,16 @@ pub(crate) struct Made {
     pub(crate) image: Option<Destination>,
 }
 
-/// The manifest `--check-manifest` names, read before anything is planned or written, or
+/// The manifest `--check-manifest` names, opened before anything is planned or written, or
 /// `None` where the run is held to none.
 ///
-/// Read first, so a manifest that does not read is a run that never starts. A manifest path
+/// Opened first, so a file that is no manifest is a run that never starts. A manifest path
 /// naming the destination is refused for either option: the image would be written over the
 /// manifest, or the manifest over the image. So is one `--manifest` could not write.
-fn recorded(args: &FormatArgs) -> Result<Option<String>, Error> {
+fn recorded(args: &FormatArgs) -> Result<Option<Recorded>, Error> {
     let path = match &args.manifest {
-        Some(ManifestRequest::Write(path) | ManifestRequest::Check(path)) => path,
-        None => return Ok(None),
+        Some(ManifestRequest::Write(Stream::File(path)) | ManifestRequest::Check(path)) => path,
+        Some(ManifestRequest::Write(Stream::Std)) | None => return Ok(None),
     };
     if crate::dest::same_file(path, &args.out) {
         return Err(Error::ManifestIsDestination(crate::render::path(path)));
@@ -190,31 +190,37 @@ fn recorded(args: &FormatArgs) -> Result<Option<String>, Error> {
 /// manifest is.
 pub(crate) struct Recording {
     /// The manifest, whose text is held until the image is written.
-    manifest: Manifest,
+    manifest: Manifest<Vec<u8>>,
     /// The host files the run reads.
     reads: Reads,
     /// The file `--manifest` writes the manifest to, and `None` where it writes none.
     out: Option<PathBuf>,
 }
 
+/// What a write to a manifest held in memory answers.
+const HELD: &str = "a manifest held in memory takes every write";
+
 impl Recording {
     /// A manifest holding what the arguments asked for: the arguments themselves, and
     /// `SOURCE_DATE_EPOCH` where it supplied the time.
     fn new(args: &FormatArgs, request: &ManifestRequest) -> Self {
-        let mut manifest = crate::manifest::requested(&args.arguments, &args.digests);
+        let mut manifest = Manifest::new(Vec::new()).digests(args.digests.iter().copied());
+        crate::manifest::requested(&mut manifest, &args.arguments).expect(HELD);
         if let Some(epoch) = &args.source_date_epoch {
-            manifest.record(|o| {
-                let mut e = o.obj("environment");
-                e.str("SOURCE_DATE_EPOCH", &os::shown(epoch));
-                e.end();
-            });
+            manifest
+                .record(|o| {
+                    let mut e = o.obj("environment");
+                    e.str("SOURCE_DATE_EPOCH", &os::shown(epoch));
+                    e.end();
+                })
+                .expect(HELD);
         }
         Self {
             manifest,
             reads: Reads::default(),
             out: match request {
-                ManifestRequest::Write(path) => Some(path.clone()),
-                ManifestRequest::Check(_) => None,
+                ManifestRequest::Write(Stream::File(path)) => Some(path.clone()),
+                ManifestRequest::Write(Stream::Std) | ManifestRequest::Check(_) => None,
             },
         }
     }
@@ -243,9 +249,7 @@ impl Recording {
 
     /// Record `bytes`, what a file the run reads beside its source holds, under `key`.
     pub(crate) fn digest(&mut self, key: &str, bytes: &[u8]) {
-        self.manifest
-            .digest(key, bytes)
-            .expect("bytes held in memory read");
+        self.manifest.digest(key, bytes).expect(HELD);
     }
 
     /// Note `reads`, refusing the manifest's destination where it is one of them.
@@ -258,20 +262,21 @@ impl Recording {
     }
 
     /// Record the image `image` holds and the receipt the run prints or would have, and give the
-    /// manifest and the files the run read.
+    /// manifest's text and the files the run read.
     fn finish(
         mut self,
         args: &FormatArgs,
         image: &mut Destination,
         receipt: &str,
-    ) -> Result<(Manifest, Reads), Error> {
+    ) -> Result<(Vec<u8>, Reads), Error> {
         image
             .read_back()
             .and_then(|image| self.manifest.digest("image", image))
             .map_err(|e| Error::io(&args.out, e))?;
         self.manifest
-            .record(|o| o.raw("receipt", receipt.trim_end()));
-        Ok((self.manifest, self.reads))
+            .record(|o| o.raw("receipt", receipt.trim_end()))
+            .expect(HELD);
+        Ok((self.manifest.finish().expect(HELD), self.reads))
     }
 }
 

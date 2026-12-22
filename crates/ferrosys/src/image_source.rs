@@ -31,14 +31,13 @@
 //! writing over the image the source reads is a format reading what it has already
 //! overwritten.
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::fidelity::{Direction, FidelityReport, Property, Synthesis};
 use crate::source::{
     CompressedFile, Darwin, EntryKind, FileContent, Metadata, Source, SourceEntry,
 };
-use crate::tree::{FsTree, NodeKind, Part, TreeError, walk_contents};
+use crate::tree::{FirstNames, FsTree, NodeKind, Part, TreeError, walk_contents};
 
 /// A regular file's bytes in an image this crate reads, read when the file is placed: its
 /// content, or the resource fork its content is stored compressed in.
@@ -368,7 +367,7 @@ where
     F: FnMut(&mut T, Gathered<T::Node>) -> Result<(), E>,
 {
     // For a node of more than one name, the path and metadata of the first.
-    let mut first_names: HashMap<u64, (Vec<u8>, Metadata)> = HashMap::new();
+    let mut first_names: FirstNames<Metadata> = FirstNames::new();
     walk_contents(tree, |tree, entry, reached| -> Result<(), E> {
         let before = tree.passed_deviations().met();
         let path = if entry.path.is_empty() {
@@ -376,12 +375,10 @@ where
         } else {
             entry.path.clone()
         };
-        if let Some((first, meta)) = entry.shared.and_then(|id| first_names.get(&id)) {
+        if let Some((first, meta)) = entry.shared.and_then(|id| first_names.get(id)) {
             // Attributes and metadata belong to the node, which the first name carries, so the
             // node is read once however many names it has.
-            let link = EntryKind::HardLink {
-                target: first.clone(),
-            };
+            let link = EntryKind::HardLink { target: first };
             let gathered = Gathered {
                 entry: SourceEntry::new(path, link, *meta),
                 file: None,
@@ -421,7 +418,7 @@ where
             NodeKind::Socket => EntryKind::Socket,
         };
         if let Some(id) = entry.shared {
-            first_names.insert(id, (path.clone(), attributes.meta));
+            first_names.insert(id, &path, attributes.meta);
         }
         let read_past = reached || tree.passed_deviations().met() != before;
         let mut source =

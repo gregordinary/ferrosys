@@ -8,9 +8,10 @@ use std::io::Cursor;
 
 use ferrosys::apfs::{FormatOptions, Reader, VolumeName, VolumeRequest};
 use ferrosys::{
-    AcceptedLoss, CompressedFile, Darwin, EntryKind, FidelityReport, FileContent, FsReader, FsTree,
-    ImageSource, LayeredSource, Manifest, Metadata, NodeKind, OpenOptions, Property, ReadPolicy,
-    RemovalError, Source, SourceEntry, Synthesis, Timestamp, TreeBuilder, TreeError, Xattr, open,
+    AcceptedLoss, Bound, CompressedFile, Darwin, DigestAlgorithm, EntryKind, FidelityReport,
+    FileContent, FsReader, FsTree, ImageSource, LayeredSource, Manifest, ManifestCheck,
+    ManifestDifferences, Metadata, NodeKind, OpenOptions, Property, ReadPolicy, RemovalError,
+    Source, SourceEntry, Synthesis, Timestamp, TreeBuilder, TreeError, Xattr, open,
 };
 
 const TIME: Timestamp = Timestamp::from_secs(1_700_000_000);
@@ -820,15 +821,28 @@ fn content_a_reader_gives_only_past_a_deviation_is_no_file_a_format_writes() {
     );
 }
 
+/// The text of a manifest held in memory.
+fn text_of(manifest: Manifest<Vec<u8>>) -> String {
+    let text = manifest.finish().expect("a vector takes every write");
+    String::from_utf8(text).expect("a manifest is text")
+}
+
+/// What `text`, a manifest's, differs in from `recorded`.
+fn differences(recorded: &str, text: &str) -> ManifestDifferences {
+    let mut check = ManifestCheck::new(recorded.as_bytes()).expect("a manifest");
+    std::io::Write::write_all(&mut check, text.as_bytes()).expect("the recorded one reads");
+    check.finish().expect("the recorded one reads")
+}
+
 /// The manifest of the tree an image holds, read through `options`, and what the read did not
 /// hold of it.
 fn manifest_of(
     image: Vec<u8>,
     options: &OpenOptions,
-) -> Result<(Manifest, FidelityReport), TreeError> {
+) -> Result<(String, FidelityReport), TreeError> {
     let reader = ferrosys::open_with(Cursor::new(image), options).expect("the image opens");
     let synthesis = Synthesis::default();
-    let mut manifest = Manifest::new();
+    let mut manifest = Manifest::new(Vec::new());
     let fidelity = match reader {
         FsReader::Apfs(mut r) => manifest.tree(&mut r, &synthesis),
         FsReader::Ext(mut r) => manifest.tree(&mut r, &synthesis),
@@ -836,16 +850,16 @@ fn manifest_of(
         FsReader::Fat(mut r) => manifest.tree(&mut r, &synthesis),
         _ => unreachable!("a family this test records"),
     }?;
-    Ok((manifest, fidelity))
+    Ok((text_of(manifest), fidelity))
 }
 
 /// The manifest a source of the tree an image holds records, as a format from it would.
-fn manifest_of_source(image: Vec<u8>) -> Manifest {
-    let mut manifest = Manifest::new();
+fn manifest_of_source(image: Vec<u8>) -> String {
+    let mut manifest = Manifest::new(Vec::new());
     manifest
         .source(source_of(image).entries())
         .expect("every file reads");
-    manifest
+    text_of(manifest)
 }
 
 /// The line of `text` recording the entry at `path`.
@@ -875,12 +889,13 @@ fn a_tree_an_image_holds_whole_is_recorded_as_its_source_records_it() {
         ("btrfs", btrfs(tree()).expect("btrfs formats it")),
     ];
     for (family, image) in images {
-        let (manifest, fidelity) =
+        let (text, fidelity) =
             manifest_of(image.clone(), &OpenOptions::new()).expect("the tree reads");
         assert!(fidelity.is_faithful(), "{family}");
-        let text = manifest.text();
-        // The lines a format would record of a source read from the image, and no field more.
-        assert_eq!(text, manifest_of_source(image.clone()).text(), "{family}");
+        // The lines a format would record of a source read from the image, and no field more,
+        // in the order the walk reaches them where a source's are in path order.
+        let source = manifest_of_source(image.clone());
+        assert_eq!(differences(&source, &text), Default::default(), "{family}");
         // The root, a file's content, and the second name of one.
         assert!(
             line_of(&text, "/").contains(r#""type":"directory""#),
@@ -902,7 +917,62 @@ fn a_tree_an_image_holds_whole_is_recorded_as_its_source_records_it() {
         );
         // Read again, it holds what it held.
         let (again, _) = manifest_of(image, &OpenOptions::new()).expect("the tree reads");
-        assert!(again.compare(&text).is_empty(), "{family}");
+        assert!(differences(&text, &again).is_empty(), "{family}");
+    }
+}
+
+#[test]
+fn a_manifest_is_held_to_what_it_reads_and_writes_and_says_so_before_either() {
+    fn held<T: FsTree>(tree: &mut T, digests: &[DigestAlgorithm]) {
+        let synthesis = Synthesis::default();
+        let manifest = || Manifest::new(Vec::new()).digests(digests.iter().copied());
+        let declared = manifest()
+            .declared_bytes(tree, &synthesis)
+            .expect("the tree reads");
+        // The lines, and each length one of them records of content that was read.
+        let mut whole = manifest().budget(declared);
+        whole.tree(tree, &synthesis).expect("the budget holds it");
+        let text = text_of(whole);
+        let lines: usize = text.lines().skip(1).map(|line| line.len() + 1).sum();
+        let read: u64 = [r#""size":"#, r#""fork_size":"#]
+            .iter()
+            .flat_map(|key| text.match_indices(key))
+            .map(|(at, key)| {
+                let rest = &text[at + key.len()..];
+                let end = rest.find(|c: char| !c.is_ascii_digit()).expect("more");
+                rest[..end].parse::<u64>().expect("a length")
+            })
+            .sum();
+        assert_eq!(declared, lines as u64 + read, "{text}");
+        // A byte less is refused at the entry that passes it, and its line is not written.
+        let mut short = manifest().budget(declared - 1);
+        let refused = short.tree(tree, &synthesis).expect_err("past the budget");
+        assert!(
+            matches!(refused, TreeError::LimitExceeded { bound, .. } if bound == Bound::TotalBytes),
+            "{refused}"
+        );
+        let short = text_of(short);
+        assert!(text.starts_with(&short), "{short}");
+        assert_eq!(short.lines().count() + 1, text.lines().count());
+    }
+    // A file kept in a fork beside its content has both read.
+    let forked = vec![b'f'; 5000];
+    let form = Darwin::new(0).compressed(fork_form(&forked));
+    let file = SourceEntry::new(
+        "/forked",
+        EntryKind::File(forked.into()),
+        Metadata::new(0o644, TIME),
+    );
+    let mut entries = tree().into_entries();
+    entries.push(file.with_darwin(form));
+    for image in [ext(tree()).expect("ext formats it"), apfs(entries)] {
+        for digests in [&[][..], &[DigestAlgorithm::Md5, DigestAlgorithm::Sha1]] {
+            match open(Cursor::new(&image[..])).expect("the image opens") {
+                FsReader::Ext(mut r) => held(&mut r, digests),
+                FsReader::Apfs(mut r) => held(&mut r, digests),
+                _ => unreachable!("a family this test writes"),
+            }
+        }
     }
 }
 
@@ -918,10 +988,8 @@ fn a_manifest_of_a_family_recording_less_names_what_was_synthesized() {
         ),
     ];
     let image = fat(entries, AcceptedLoss::ALL).expect("FAT formats it");
-    let (manifest, fidelity) =
-        manifest_of(image.clone(), &OpenOptions::new()).expect("the tree reads");
+    let (text, fidelity) = manifest_of(image.clone(), &OpenOptions::new()).expect("the tree reads");
     assert!(!fidelity.is_faithful());
-    let text = manifest.text();
     let note = line_of(&text, "/docs/note.txt");
     let named = |line: &str| -> Vec<String> {
         let at = line
@@ -957,7 +1025,7 @@ fn a_manifest_of_a_family_recording_less_names_what_was_synthesized() {
             None => format!("{line}\n"),
         })
         .collect();
-    assert_eq!(without, manifest_of_source(image).text());
+    assert_eq!(without, manifest_of_source(image));
 }
 
 #[test]
@@ -977,7 +1045,7 @@ fn a_changed_byte_of_one_file_is_that_files_line_alone() {
         .expect("the file's data");
     changed[at] ^= 0x20;
     let (after, _) = manifest_of(changed, &OpenOptions::new()).expect("the tree reads");
-    let differences = after.compare(&before.text());
+    let differences = differences(&before, &after);
     assert_eq!(differences.removed.len(), 1, "{differences:?}");
     assert_eq!(differences.added.len(), 1, "{differences:?}");
     for line in differences.removed.iter().chain(&differences.added) {
@@ -1014,21 +1082,20 @@ fn a_file_read_past_a_deviation_is_recorded_as_an_extraction_writes_it() {
 
     manifest_of(image.clone(), &OpenOptions::new()).expect_err("a strict read refuses the file");
     let lenient = OpenOptions::new().policy(ReadPolicy::Lenient);
-    let (manifest, fidelity) = manifest_of(image, &lenient).expect("a lenient read goes on");
+    let (text, fidelity) = manifest_of(image, &lenient).expect("a lenient read goes on");
     assert_eq!(fidelity.read_past(), [b"/data"]);
     assert!(!fidelity.is_faithful());
-    let text = manifest.text();
     let data = line_of(&text, "/data");
     assert!(data.ends_with(r#""read_past":true}}"#), "{data}");
     // The SHA-256 of the bytes as they stand, which a manifest of those bytes records.
-    let mut held = Manifest::new();
+    let mut held = Manifest::new(Vec::new());
     held.source(&[SourceEntry::new(
         "/data",
         EntryKind::File(stored.into()),
         meta,
     )])
     .expect("held in memory");
-    let want = held.text();
+    let want = text_of(held);
     assert_eq!(
         string_in(data, "sha256"),
         string_in(line_of(&want, "/data"), "sha256")
@@ -1046,12 +1113,10 @@ fn a_manifest_of_a_compressed_file_records_the_form_it_is_stored_in() {
             .with_darwin(Darwin::new(0).compressed(fork_form(&forked))),
     ];
     let image = apfs(entries);
-    let (manifest, fidelity) =
-        manifest_of(image.clone(), &OpenOptions::new()).expect("the tree reads");
+    let (text, fidelity) = manifest_of(image.clone(), &OpenOptions::new()).expect("the tree reads");
     assert!(fidelity.is_faithful());
-    let text = manifest.text();
     let line = line_of(&text, "/forked");
     assert!(line.contains(r#""fork_size":"#), "{line}");
     assert!(line.contains(r#""fork_sha256":"#), "{line}");
-    assert_eq!(text, manifest_of_source(image).text());
+    assert_eq!(text, manifest_of_source(image));
 }

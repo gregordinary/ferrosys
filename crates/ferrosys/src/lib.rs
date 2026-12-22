@@ -399,7 +399,9 @@ pub use source::{
 // rather than with a family: a source and an image's bytes are what every family's format
 // takes and makes.
 mod manifest;
-pub use manifest::{MANIFEST_SCHEMA_VERSION, Manifest, ManifestDifferences, ManifestError};
+pub use manifest::{
+    MANIFEST_SCHEMA_VERSION, Manifest, ManifestCheck, ManifestDifferences, ManifestError,
+};
 
 // What a scan found, and what renders it. A family keeps its own typed taxonomy and
 // projects into `Finding`, so there is one document shape and one severity scale however

@@ -10014,9 +10014,9 @@ fn a_budget_holds_what_a_json_listing_writes_and_is_refused_where_nothing_is_sum
         (
             json,
             2 * field,
-            format!("declare at least {} bytes", 2 * field),
+            format!("come to at least {} bytes", 2 * field),
         ),
-        (tar, 1_000, "declare 1000 bytes".to_string()),
+        (tar, 1_000, "come to 1000 bytes".to_string()),
     ] {
         let out = with(&sum.to_string(), mode);
         assert_eq!(code(&out), OK, "{mode:?}");
@@ -10206,8 +10206,7 @@ fn an_extraction_whose_files_declare_past_its_budget_writes_nothing() {
         let said = String::from_utf8_lossy(&out.stderr);
         assert!(
             said.contains(&format!(
-                "declare {declared} bytes of content and attributes between them, past the \
-                 {budget}"
+                "come to {declared} bytes between them, past the {budget}"
             )),
             "{argv:?}: {said}"
         );
@@ -10315,8 +10314,8 @@ fn every_family_writes_a_manifest_a_second_run_is_held_to() {
             "{family}: the manifest is a file, not output"
         );
 
-        // One JSON object a line: the shape, the arguments, the image, the receipt `--json`
-        // prints, and the source's two entries.
+        // One JSON object a line: the shape, the arguments, the source's two entries, the image,
+        // and the receipt `--json` prints.
         let text = std::fs::read_to_string(&manifest).expect("read the manifest");
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(
@@ -10334,7 +10333,7 @@ fn every_family_writes_a_manifest_a_second_run_is_held_to() {
         );
         let image = std::fs::read(&first).expect("read the image");
         assert_eq!(
-            lines[2],
+            lines[4],
             format!(
                 "{{\"image\":{{\"bytes\":{},\"sha256\":\"{}\"}}}}",
                 image.len(),
@@ -10353,7 +10352,7 @@ fn every_family_writes_a_manifest_a_second_run_is_held_to() {
             argv
         });
         assert_eq!(
-            lines[3],
+            lines[5],
             format!(
                 "{{\"receipt\":{}}}",
                 String::from_utf8(receipt).expect("text").trim_end()
@@ -10361,11 +10360,11 @@ fn every_family_writes_a_manifest_a_second_run_is_held_to() {
             "{family}: the receipt is the one --json prints"
         );
         assert_eq!(lines.len(), 6, "{family}:\n{text}");
-        assert!(lines[4].starts_with("{\"entry\":{\"path\":\"/etc\",\"type\":\"directory\""));
+        assert!(lines[2].starts_with("{\"entry\":{\"path\":\"/etc\",\"type\":\"directory\""));
         assert!(
-            lines[5].contains(&format!("\"sha256\":\"{}\"", sha256_hex(b"box\n"))),
+            lines[3].contains(&format!("\"sha256\":\"{}\"", sha256_hex(b"box\n"))),
             "{family}: {}",
-            lines[5]
+            lines[3]
         );
 
         // The same arguments and the same source are held to it, into another destination.
@@ -10654,12 +10653,12 @@ fn every_family_records_what_an_image_holds_and_holds_a_second_read_to_it() {
         );
 
         // The shape, the arguments that asked for the read (none but the image and the
-        // manifest, which are not recorded), the bytes read, how they were read, and the tree.
+        // manifest, which are not recorded), the bytes read, the tree, and how it was read.
         let text = std::fs::read_to_string(&manifest).expect("read the manifest");
         let lines: Vec<&str> = text.lines().collect();
         let bytes = std::fs::read(&image).expect("read the image");
         assert_eq!(
-            lines[..4],
+            lines[..3],
             [
                 format!(
                     "{{\"schema\":1,\"ferrosys\":\"{}\"}}",
@@ -10673,27 +10672,30 @@ fn every_family_records_what_an_image_holds_and_holds_a_second_read_to_it() {
                     sha256_hex(&bytes)
                 )
                 .as_str(),
-                "{\"read\":{\"lenient\":false,\"deviations\":0,\"more_deviations\":false}}",
             ],
             "{family}"
         );
         // The root, the directory and the file, and on ext no empty `/lost+found`, which an
         // extraction does not write either.
         assert_eq!(lines.len(), 7, "{family}:\n{text}");
-        assert!(lines[4].starts_with("{\"entry\":{\"path\":\"/\",\"type\":\"directory\""));
-        assert!(lines[5].starts_with("{\"entry\":{\"path\":\"/etc\",\"type\":\"directory\""));
+        assert!(lines[3].starts_with("{\"entry\":{\"path\":\"/\",\"type\":\"directory\""));
+        assert!(lines[4].starts_with("{\"entry\":{\"path\":\"/etc\",\"type\":\"directory\""));
         assert!(
-            lines[6].contains(&format!("\"sha256\":\"{}\"", sha256_hex(RECORDED_BODY))),
+            lines[5].contains(&format!("\"sha256\":\"{}\"", sha256_hex(RECORDED_BODY))),
             "{family}: {}",
-            lines[6]
+            lines[5]
+        );
+        assert_eq!(
+            lines[6], "{\"read\":{\"lenient\":false,\"deviations\":0,\"more_deviations\":false}}",
+            "{family}"
         );
         // What a family records nothing of is named, in the words --accept-loss takes.
         let synthesizes = matches!(family, "fat32" | "exfat");
         assert_eq!(
-            lines[6].contains("\"synthesized\":[\"ownership\""),
+            lines[5].contains("\"synthesized\":[\"ownership\""),
             synthesizes,
             "{family}: {}",
-            lines[6]
+            lines[5]
         );
 
         // Read again, it holds what it held.
@@ -10971,6 +10973,7 @@ fn a_format_that_fails_at_its_manifest_or_its_receipt_leaves_the_image_there_was
     for (extra, full) in [
         (&["--manifest", nowhere][..], false),
         (&["--manifest", "/dev/full"], false),
+        (&["--manifest", "-"], true),
         (&["--json"], true),
         (&["--json", "--manifest", beside], true),
     ] {
@@ -11073,6 +11076,173 @@ fn a_format_manifest_replaces_a_file_only_under_force() {
     assert_eq!(code(&out), OPERATIONAL);
     assert!(String::from_utf8_lossy(&out.stderr).contains("is the destination"));
     assert!(!fresh.exists());
+}
+
+#[test]
+fn a_manifest_written_to_the_standard_output_is_the_one_a_file_holds() {
+    let dir = scratch();
+    let (family, options, archive) = manifest_inputs(&dir, "fat32", b"box\n");
+    let image = at(&dir, "fs.img");
+    let (i, m) = (image.to_str().expect("a text path"), at(&dir, "m"));
+    let m = m.to_str().expect("a text path");
+    let out = format_with(family, &options, &archive, &["--manifest", m], &image);
+    assert_eq!(code(&out), OK, "{}", String::from_utf8_lossy(&out.stderr));
+    let extra = ["--manifest", "-", "--force"];
+    let out = format_with(family, &options, &archive, &extra, &image);
+    assert_eq!(code(&out), OK, "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(out.stdout, std::fs::read(m).expect("read"));
+
+    ok(&["extract", i, "--manifest", m]);
+    assert_eq!(
+        ok(&["extract", i, "--manifest", "-"]),
+        std::fs::read(m).expect("read")
+    );
+
+    // The receipt is the standard output's already, and what reads a file takes one alone.
+    let out = format_with(
+        family,
+        &options,
+        &archive,
+        &["--manifest", "-", "--json", "--force"],
+        &image,
+    );
+    assert_eq!(code(&out), USAGE);
+    let out = format_with(family, &options, &archive, &[], Path::new("-"));
+    assert_eq!(code(&out), USAGE);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("./- names a file"), "{said}");
+    for argv in [
+        &["extract", i, "--check-manifest", "-"][..],
+        &["format", "--check-manifest", "-", i],
+    ] {
+        let out = run(argv);
+        assert_eq!(code(&out), USAGE, "{argv:?}");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(said.contains("./- names a file"), "{argv:?}: {said}");
+    }
+}
+
+#[test]
+fn a_file_that_is_no_manifest_is_refused_before_the_run_begins() {
+    let dir = scratch();
+    let (family, options, archive) = manifest_inputs(&dir, "fat32", b"box\n");
+    let image = at(&dir, "fs.img");
+    let i = image.to_str().expect("a text path");
+    let out = format_with(family, &options, &archive, &[], &image);
+    assert_eq!(code(&out), OK, "{}", String::from_utf8_lossy(&out.stderr));
+    let empty = at(&dir, "empty");
+    std::fs::write(&empty, b"").expect("write");
+    let fresh = at(&dir, "fresh.img");
+    for file in [&empty, &archive, &image] {
+        let f = file.to_str().expect("a text path");
+        for out in [
+            format_with(family, &options, &archive, &["--check-manifest", f], &fresh),
+            run(&["extract", i, "--check-manifest", f]),
+        ] {
+            assert_eq!(code(&out), OPERATIONAL, "{f}");
+            let said = String::from_utf8_lossy(&out.stderr);
+            assert!(said.contains("not a manifest"), "{f}: {said}");
+        }
+        assert!(!fresh.exists());
+    }
+}
+
+/// An archive of fifteen directories, each in the one before it, and `links` names of one file
+/// in the last. Each name is some 4000 bytes from the root, and its own is a few.
+#[cfg(target_os = "linux")]
+fn many_long_names_archive(links: usize) -> Vec<u8> {
+    let mut b = tar::Builder::new(Vec::new());
+    let header = |kind: tar::EntryType, mode: u32| {
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(kind);
+        h.set_size(0);
+        h.set_mode(mode);
+        h.set_uid(0);
+        h.set_gid(0);
+        h.set_mtime(1_700_000_000);
+        h
+    };
+    let mut path = PathBuf::new();
+    for _ in 0..15 {
+        path.push("d".repeat(255));
+        let mut h = header(tar::EntryType::Directory, 0o755);
+        b.append_data(&mut h, &path, &[][..]).expect("append");
+    }
+    let file = path.join("0");
+    let mut h = header(tar::EntryType::Regular, 0o644);
+    b.append_data(&mut h, &file, &[][..]).expect("append");
+    for n in 1..links {
+        let mut h = header(tar::EntryType::Link, 0o644);
+        b.append_link(&mut h, path.join(n.to_string()), &file)
+            .expect("append");
+    }
+    b.into_inner().expect("archive")
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_manifest_of_any_length_is_recorded_and_checked_in_one_amount_of_memory() {
+    // Ten thousand names of one file, each some 4000 bytes from the root, in an image of a few
+    // mebibytes: a manifest gives each name and what it links to, eighty megabytes of lines.
+    let dir = scratch();
+    let archive = at(&dir, "names.tar");
+    std::fs::write(&archive, many_long_names_archive(10_000)).expect("write");
+    let image = at(&dir, "names.img");
+    let i = image.to_str().expect("a text path");
+    ok(&[
+        "format",
+        "-t",
+        "ext2",
+        "--uuid",
+        UUID,
+        "--time",
+        TIME,
+        "--size",
+        "4M",
+        "--from-tar",
+        archive.to_str().expect("a text path"),
+        i,
+    ]);
+    std::fs::remove_file(&archive).expect("remove");
+    let held = |argv: &[&str]| {
+        Command::new("sh")
+            .args(["-c", "ulimit -v 65536 && exec \"$@\"", "sh", FERROSYS])
+            .args(argv)
+            .output()
+            .expect("the shell runs")
+    };
+    let manifest = at(&dir, "m");
+    let m = manifest.to_str().expect("a text path");
+
+    // Held to the budget, which counts the lines: sixteen times the image is less than they
+    // take, and the run is refused before a line is written.
+    let out = held(&["extract", i, "--manifest", m]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(code(&out), OPERATIONAL, "{said}");
+    assert!(said.contains("--max-total-bytes"), "{said}");
+    assert!(!manifest.exists());
+
+    let budget = ["--max-total-bytes", "1G"];
+    let out = held(&[&["extract", i, "--manifest", m][..], &budget].concat());
+    assert_eq!(code(&out), OK, "{}", String::from_utf8_lossy(&out.stderr));
+    let length = std::fs::metadata(&manifest).expect("the manifest").len();
+    assert!(length > 70 << 20, "{length}");
+    let out = held(&[&["extract", i, "--check-manifest", m][..], &budget].concat());
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(code(&out), OK, "{said}");
+
+    // Held to a manifest that shares no line with it but the first, it names what there is
+    // room for and counts the rest.
+    std::fs::write(
+        &manifest,
+        format!("{{\"schema\":1,\"ferrosys\":\"{}\"}}\n", "0.0.0"),
+    )
+    .expect("write");
+    let out = held(&[&["extract", i, "--check-manifest", m][..], &budget].concat());
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(code(&out), IMAGE_BAD, "{said}");
+    assert!(said.contains("more of this run's"));
+    assert!(out.stderr.len() < 2 << 20, "{}", out.stderr.len());
 }
 
 // ---------------------------------------------------------------------------

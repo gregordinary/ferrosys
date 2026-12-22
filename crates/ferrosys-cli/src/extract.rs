@@ -67,6 +67,9 @@
 //! standard output, `--to-tar` streams each member's bytes into the archive, and `--list`
 //! writes each name as the walk reaches it, so pulling a multi-gigabyte file out of an image
 //! costs a working set rather than the file's size, and listing a tree costs its walk.
+//! `--manifest` writes each line as the walk reaches its entry, and `--check-manifest` reads the
+//! recorded one beside it, so a manifest is held by neither. A check keeps a digest of each
+//! line the two do not yet share, and a bounded amount of their text.
 //!
 //! What a file's *declared* size costs is a separate question, and the one an image gets to
 //! choose. A read of a file writes its declared length, holes reading back as zeros, and
@@ -78,9 +81,10 @@
 //! the first cap write their sum. The values of extended attributes count in that sum, since
 //! an image may store one value for any number of nodes. A JSON listing writes each node's
 //! attributes whole, names and values, under every name the node has, and what those take in
-//! the document is the whole of its sum. A body file holding MD5s reads each file once, and what
-//! those files declare is the whole of its own. The sum is taken before anything is written, so a
-//! run past it writes nothing. The library defaults to no cap, which is right for a caller
+//! the document is the whole of its sum. A manifest reads each file and writes a line for each
+//! name, and what the two come to is the whole of its own. A body file holding MD5s reads each
+//! file once, and what those files declare is the whole of its own. The sum is taken before
+//! anything is written, so a run past it writes nothing. The library defaults to no cap, which is right for a caller
 //! that knows what it opened; this tool is most often pointed at an image someone else
 //! produced.
 
@@ -100,8 +104,8 @@ use ferrosys::ArchiveSink;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use ferrosys::DirectorySink;
 use ferrosys::{
-    Attributes, Direction, Family, FidelityReport, FsReader, FsTree, Limits, NodeKind, OpenOptions,
-    PassedDeviations, Property, ReadPolicy, Synthesis, Timestamp, Xattr,
+    Attributes, Direction, Family, FidelityReport, FsReader, FsTree, Limits, Manifest, NodeKind,
+    OpenOptions, PassedDeviations, Property, ReadPolicy, Synthesis, Timestamp, Xattr,
 };
 use ferrosys::{Digest, DigestAlgorithm};
 
@@ -110,6 +114,7 @@ use ferrosys::Acl;
 use crate::args::{Asked, ExtractArgs, ExtractMode, InodeId, Listing, ManifestRequest, Stream};
 use crate::dest::{Destination, Reads, Watched};
 use crate::json::Object;
+use crate::manifest::Recorded;
 use crate::region::Span;
 use crate::{Error, Outcome, emit, render};
 
@@ -262,7 +267,8 @@ pub fn run(args: ExtractArgs) -> Result<Outcome, Error> {
         ExtractMode::Manifest(ManifestRequest::Check(path)) => {
             Some(crate::manifest::recorded(path)?)
         }
-        ExtractMode::Manifest(ManifestRequest::Write(path)) => {
+        ExtractMode::Manifest(ManifestRequest::Write(Stream::File(path))) => {
+            Destination::recordable(path, true)?;
             Reads::file(&args.image)?
                 .refuse(path)
                 .map_err(crate::manifest::refused)?;
@@ -318,14 +324,7 @@ pub fn run(args: ExtractArgs) -> Result<Outcome, Error> {
     // is written.
     let asked = |policy| -> Result<FsReader<File>, Error> {
         let mut reader = open(policy)?;
-        probe(
-            &mut reader,
-            &args.mode,
-            args.deleted,
-            &args.synthesis,
-            &caps,
-            policy,
-        )?;
+        probe(&mut reader, &args, &caps, policy)?;
         Ok(reader)
     };
     // The strict read is tried first whatever was asked for, and this is the one command
@@ -478,8 +477,8 @@ struct Run {
     budget: u64,
     /// Whether a strict read of the image was refused before this one began.
     lenient: bool,
-    /// The manifest `--check-manifest` names, read before the image was opened.
-    recorded: Option<String>,
+    /// The manifest `--check-manifest` names, opened before the image was.
+    recorded: Option<Recorded>,
     /// Where the filesystem is in the image.
     span: Span,
 }
@@ -490,35 +489,29 @@ struct Run {
 /// that is not in use is refused under a strict `policy`.
 fn probe(
     reader: &mut FsReader<File>,
-    mode: &ExtractMode,
-    deleted: bool,
-    synthesis: &Synthesis,
+    args: &ExtractArgs,
     caps: &Caps,
     policy: ReadPolicy,
 ) -> Result<(), Error> {
-    if deleted {
+    if args.deleted {
         return match reader {
             FsReader::Fat(reader) => {
                 let mut view = deleted::Recovered::new(reader)?;
-                probe_with(&mut view, &deleted::Family, mode, synthesis, caps, policy)
+                probe_with(&mut view, &deleted::Family, args, caps, policy)
             }
             FsReader::ExFat(reader) => {
                 let mut view = deleted::Recovered::new(reader)?;
-                probe_with(&mut view, &deleted::Family, mode, synthesis, caps, policy)
+                probe_with(&mut view, &deleted::Family, args, caps, policy)
             }
             other => Err(not_deleted(other)),
         };
     }
     match reader {
-        FsReader::Ext(reader) => probe_with(reader, &ext::Family, mode, synthesis, caps, policy),
-        FsReader::Fat(reader) => probe_with(reader, &fat::Family, mode, synthesis, caps, policy),
-        FsReader::ExFat(reader) => {
-            probe_with(reader, &exfat::Family, mode, synthesis, caps, policy)
-        }
-        FsReader::Btrfs(reader) => {
-            probe_with(reader, &btrfs::Family, mode, synthesis, caps, policy)
-        }
-        FsReader::Apfs(reader) => probe_with(reader, &apfs::Family, mode, synthesis, caps, policy),
+        FsReader::Ext(reader) => probe_with(reader, &ext::Family, args, caps, policy),
+        FsReader::Fat(reader) => probe_with(reader, &fat::Family, args, caps, policy),
+        FsReader::ExFat(reader) => probe_with(reader, &exfat::Family, args, caps, policy),
+        FsReader::Btrfs(reader) => probe_with(reader, &btrfs::Family, args, caps, policy),
+        FsReader::Apfs(reader) => probe_with(reader, &apfs::Family, args, caps, policy),
         _ => Err(Error::UnsupportedFamily),
     }
 }
@@ -527,19 +520,23 @@ fn probe(
 fn probe_with<R: FsTree, D: Describe<R>>(
     reader: &mut R,
     family: &D,
-    mode: &ExtractMode,
-    synthesis: &Synthesis,
+    args: &ExtractArgs,
     caps: &Caps,
     policy: ReadPolicy,
 ) -> Result<(), Error> {
-    match mode {
+    let synthesis = &args.synthesis;
+    match &args.mode {
         ExtractMode::ToTar(_) => {
             let sink = ArchiveSink::new(io::sink()).synthesis(*synthesis);
             caps.hold(sink.survey(reader)?.declared_bytes())
         }
-        // A manifest reads every file it records, which is what a tree written out reads.
-        ExtractMode::ToDir { .. } | ExtractMode::Manifest(_) => {
+        ExtractMode::ToDir { .. } => {
             caps.hold(ferrosys::survey(reader, synthesis)?.declared_bytes())
+        }
+        // A manifest reads every file it records, and writes a line under every name.
+        ExtractMode::Manifest(_) => {
+            let manifest = Manifest::new(io::sink()).digests(args.digests.iter().copied());
+            caps.hold(manifest.declared_bytes(reader, synthesis)?)
         }
         // The listing itself, with nothing made of it. A body file holding MD5s reads each file
         // once, however many names it has, and each one's length is held to the cap on a file
@@ -1042,7 +1039,13 @@ where
             Ok(())
         }
         ExtractMode::Manifest(ref request) => {
-            record(reader, &args, span, request, recorded.as_deref(), lenient)
+            let from = Recording {
+                args: &args,
+                span,
+                lenient,
+                budget,
+            };
+            record(reader, &from, request, recorded)
         }
         ExtractMode::ToTar(Stream::Std) => {
             // The archive is the artifact, and it is the only thing on the standard
@@ -1091,60 +1094,102 @@ where
 /// What a failure writing the standard output calls it.
 const STANDARD_OUTPUT: &str = "standard output";
 
-/// Record the tree `reader` holds in a manifest, and write it or hold the run to `recorded`, the
-/// one `--check-manifest` named.
-///
-/// The lines: the arguments that asked for the read, the bytes the filesystem is read from, how
-/// it was read, and the tree, each file by the SHA-256 of what `--to-tar` writes of it and by
-/// the digests `--digest` names. So a
-/// manifest names a run's result whole, and what the image held is held to it without the
-/// image or its contents being kept.
+/// What a manifest of a read records beside the tree.
+struct Recording<'a> {
+    args: &'a ExtractArgs,
+    span: Span,
+    /// Whether a strict read of the image was refused before this one began.
+    lenient: bool,
+    /// The most the run reads as content and writes as the tree's lines.
+    budget: u64,
+}
+
+/// Record the tree `reader` holds in a manifest, and write it where `request` says or hold it to
+/// `recorded`, the one `--check-manifest` named.
 fn record<R: FsTree>(
     reader: &mut R,
-    args: &ExtractArgs,
-    span: Span,
+    from: &Recording<'_>,
     request: &ManifestRequest,
-    recorded: Option<&str>,
-    lenient: bool,
+    recorded: Option<Recorded>,
 ) -> Result<(), Error> {
-    let mut manifest = crate::manifest::requested(&args.arguments, &args.digests);
-    // The region `--offset` and `--length` or `--partition` name, and the whole image where
-    // they name none.
-    let len = filesystem_len(&args.image, span)?;
-    let mut image = File::open(&args.image).map_err(|e| Error::io(&args.image, e))?;
-    image
-        .seek(SeekFrom::Start(span.offset))
-        .map_err(|e| Error::io(&args.image, e))?;
-    manifest
-        .digest("image", image.take(len))
-        .map_err(|e| Error::io(&args.image, e))?;
-    let fidelity = manifest.tree(reader, &args.synthesis)?;
-    manifest.record(|o| {
-        let mut read = o.obj("read");
-        how_read(&mut read, lenient, reader.passed_deviations());
-        read.end();
-    });
-    note!("{}", not_kept(&fidelity));
-    note_read_past(&fidelity);
-    match request {
-        ManifestRequest::Write(path) => {
-            // Asked again from the handle the manifest is written through, which is the answer
-            // that holds: a manifest written over the image would destroy what it records.
-            let reads = Reads::file(&args.image)?;
+    match (request, recorded) {
+        (ManifestRequest::Write(Stream::Std), _) => {
+            write_manifest(reader, from, io::stdout().lock(), STANDARD_OUTPUT)
+        }
+        (ManifestRequest::Write(Stream::File(path)), _) => {
+            // The image is refused again as the destination is opened, which is the answer that
+            // holds: a manifest written over the image would destroy what it records.
+            let reads = Reads::file(&from.args.image)?;
             let mut dest =
-                Destination::open(path, false, &reads).map_err(crate::manifest::refused)?;
-            dest.file()
-                .write_all(manifest.text().as_bytes())
-                .map_err(|e| Error::io(path, e))?;
+                Destination::record(path, true, &reads).map_err(crate::manifest::refused)?;
+            write_manifest(reader, from, dest.file(), &render::path(path))?;
             dest.commit()
         }
-        ManifestRequest::Check(path) => crate::manifest::hold(
-            &manifest,
-            path,
-            recorded.unwrap_or_default(),
-            "the image and what it holds",
-        ),
+        (ManifestRequest::Check(path), Some(mut recorded)) => {
+            write_manifest(reader, from, &mut recorded, &render::path(path))?;
+            crate::manifest::hold(recorded, path, "the image and what it holds")
+        }
+        (ManifestRequest::Check(_), None) => {
+            unreachable!("the run opens the manifest it is held to before anything else")
+        }
     }
+}
+
+/// Write the manifest of the tree `reader` holds to `out`, buffered, and flush it, naming what
+/// the tree has that the image did not record and each entry the read went on past a deviation
+/// for. A write `out` refuses is reported under `name`.
+///
+/// The lines: the arguments that asked for the read, the bytes the filesystem is read from, the
+/// tree, each file by the SHA-256 of what `--to-tar` writes of it and by the digests
+/// `--digest` names, and how it was read, which is known once it has been. So a manifest names
+/// a run's result whole, and what the image held is held to it without the image or its
+/// contents being kept.
+fn write_manifest<R: FsTree>(
+    reader: &mut R,
+    from: &Recording<'_>,
+    out: impl Write,
+    name: &str,
+) -> Result<(), Error> {
+    let args = from.args;
+    let mut out = Watched::new(io::BufWriter::with_capacity(OUTPUT_BUFFER, out));
+    let mut write = || -> Result<FidelityReport, Error> {
+        let at_image = |e| Error::io(&args.image, e);
+        let mut manifest = Manifest::new(&mut out)
+            .digests(args.digests.iter().copied())
+            .budget(from.budget);
+        crate::manifest::requested(&mut manifest, &args.arguments).map_err(at_image)?;
+        // The region `--offset` and `--length` or `--partition` name, and the whole image where
+        // they name none.
+        let len = filesystem_len(&args.image, from.span)?;
+        let mut image = File::open(&args.image).map_err(at_image)?;
+        image
+            .seek(SeekFrom::Start(from.span.offset))
+            .map_err(at_image)?;
+        manifest
+            .digest("image", image.take(len))
+            .map_err(at_image)?;
+        let fidelity = manifest.tree(reader, &args.synthesis)?;
+        manifest
+            .record(|o| {
+                let mut read = o.obj("read");
+                how_read(&mut read, from.lenient, reader.passed_deviations());
+                read.end();
+            })
+            .map_err(at_image)?;
+        manifest.finish().map_err(at_image)?;
+        Ok(fidelity)
+    };
+    let wrote = write();
+    if let Some(source) = out.failed.take() {
+        return Err(Error::Io {
+            what: name.to_string(),
+            source,
+        });
+    }
+    let fidelity = wrote?;
+    note!("{}", not_kept(&fidelity));
+    note_read_past(&fidelity);
+    Ok(())
 }
 
 /// Write `reader`'s tree to `out` as an archive, buffered, and flush it. A write `out` refuses

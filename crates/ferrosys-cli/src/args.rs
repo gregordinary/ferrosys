@@ -119,8 +119,8 @@ pub enum Topic {
     Identity,
 }
 
-/// Where an archive is read from, or written to: a named file, or the standard stream,
-/// which the single argument `-` names.
+/// Where an archive is read from, or an archive or a manifest written to: a named file, or the
+/// standard stream, which the single argument `-` names.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Stream {
     /// The process's standard input or standard output.
@@ -138,6 +138,20 @@ impl Stream {
             Stream::File(PathBuf::from(v))
         }
     }
+}
+
+/// The file a value of `what` names, for an option or an argument that reads or writes a file
+/// alone: `-` is the standard stream to the options that take one, so here it is refused, with
+/// the spelling that names a file called that.
+fn file_alone(
+    command: &'static str,
+    what: &'static str,
+    v: OsString,
+) -> Result<PathBuf, UsageError> {
+    if v == OsStr::new("-") {
+        return Err(UsageError::NoStream { command, what });
+    }
+    Ok(PathBuf::from(v))
 }
 
 /// What a format populates the filesystem from. At most one is given; without either the
@@ -212,8 +226,8 @@ pub struct FormatArgs {
 /// What a run does with a manifest.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum ManifestRequest {
-    /// Write one to this path once the run has done what it records.
-    Write(PathBuf),
+    /// Write one here once the run has done what it records.
+    Write(Stream),
     /// Hold what the run did to the one at this path.
     Check(PathBuf),
 }
@@ -984,6 +998,20 @@ pub enum UsageError {
     /// manifest to record.
     #[error("format: a manifest records the image a run writes, and --dry-run writes none")]
     ManifestWithDryRun,
+    /// `format --manifest -` with `--json`, which writes the receipt to the standard output too.
+    #[error(
+        "format: --manifest - and --json both write the standard output, and a manifest holds \
+         the receipt --json prints; give one, or name a file"
+    )]
+    ManifestWithJson,
+    /// `-` was given where a file alone is read or written.
+    #[error("{command}: {what} is a file, and - is the standard stream; ./- names a file called -")]
+    NoStream {
+        /// The command it was given to.
+        command: &'static str,
+        /// The option or the argument it was given as.
+        what: &'static str,
+    },
     /// An ext option that sizes a structure the filesystem asked for has no feature for.
     #[error(
         "format: {option} decides {decides}, and this filesystem is asked for without {feature}"
@@ -1397,7 +1425,7 @@ fn format(args: &mut Args, source_date_epoch: Option<OsString>) -> Result<Comman
     let mut json = false;
     let mut force = false;
     let mut dry_run = false;
-    let mut write_manifest: Option<PathBuf> = None;
+    let mut write_manifest: Option<Stream> = None;
     let mut check_manifest: Option<PathBuf> = None;
     let mut digests: Vec<DigestAlgorithm> = Vec::new();
     // The arguments that ask for the image, as given, which a manifest records.
@@ -1758,11 +1786,12 @@ fn format(args: &mut Args, source_date_epoch: Option<OsString>) -> Result<Comman
                         dry_run = true;
                     }
                     "manifest" => {
-                        write_manifest = Some(PathBuf::from(args.value(&flag, attached)?));
+                        write_manifest = Some(Stream::from_value(args.value(&flag, attached)?));
                         asks = false;
                     }
                     "check-manifest" => {
-                        check_manifest = Some(PathBuf::from(args.value(&flag, attached)?));
+                        let path = args.value(&flag, attached)?;
+                        check_manifest = Some(file_alone(CMD, "--check-manifest", path)?);
                         asks = false;
                     }
                     "digest" => {
@@ -1806,7 +1835,7 @@ fn format(args: &mut Args, source_date_epoch: Option<OsString>) -> Result<Comman
                         value: os::shown(&value),
                     });
                 }
-                out = Some(PathBuf::from(value));
+                out = Some(file_alone(CMD, "the output", value)?);
             }
         }
         // The destination is positional, and so is never among what an option gave.
@@ -1900,12 +1929,15 @@ fn format(args: &mut Args, source_date_epoch: Option<OsString>) -> Result<Comman
     // one to record or be held to.
     let manifest = match (write_manifest, check_manifest) {
         (None, None) => None,
-        (Some(path), None) => Some(ManifestRequest::Write(path)),
+        (Some(to), None) => Some(ManifestRequest::Write(to)),
         (None, Some(path)) => Some(ManifestRequest::Check(path)),
         (Some(_), Some(_)) => return Err(UsageError::TwoManifests),
     };
     if manifest.is_some() && dry_run {
         return Err(UsageError::ManifestWithDryRun);
+    }
+    if json && manifest == Some(ManifestRequest::Write(Stream::Std)) {
+        return Err(UsageError::ManifestWithJson);
     }
     if manifest.is_none() && !digests.is_empty() {
         return Err(UsageError::DigestWithoutRecord {
@@ -2531,7 +2563,7 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
     let mut list_inode: Option<InodeId> = None;
     let mut json = false;
     let mut bodyfile = false;
-    let mut write_manifest: Option<PathBuf> = None;
+    let mut write_manifest: Option<Stream> = None;
     let mut check_manifest: Option<PathBuf> = None;
     let mut max_file_bytes: Option<u64> = None;
     let mut max_total_bytes: Option<u64> = None;
@@ -2557,11 +2589,12 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
                         return Ok(Command::Help(Topic::Extract));
                     }
                     "manifest" => {
-                        write_manifest = Some(PathBuf::from(args.value(&flag, attached)?));
+                        write_manifest = Some(Stream::from_value(args.value(&flag, attached)?));
                         asks = false;
                     }
                     "check-manifest" => {
-                        check_manifest = Some(PathBuf::from(args.value(&flag, attached)?));
+                        let path = args.value(&flag, attached)?;
+                        check_manifest = Some(file_alone(CMD, "--check-manifest", path)?);
                         asks = false;
                     }
                     "bodyfile" => {
@@ -2698,7 +2731,7 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
     // A manifest is written or held to, and one run does one of those.
     let manifest = match (write_manifest, check_manifest) {
         (None, None) => None,
-        (Some(path), None) => Some(ManifestRequest::Write(path)),
+        (Some(to), None) => Some(ManifestRequest::Write(to)),
         (None, Some(path)) => Some(ManifestRequest::Check(path)),
         (Some(_), Some(_)) => return Err(UsageError::ExtractMode),
     };
@@ -3982,7 +4015,9 @@ mod tests {
         ));
         assert_eq!(
             a.manifest,
-            Some(ManifestRequest::Write(PathBuf::from("m.json")))
+            Some(ManifestRequest::Write(Stream::File(PathBuf::from(
+                "m.json"
+            ))))
         );
         // An attached value stays attached, a short option keeps its letter, and the
         // destination and the options that decide nothing of the image are left out.
@@ -4041,6 +4076,33 @@ mod tests {
             UsageError::ManifestWithDryRun
         );
         assert_eq!(fmt(&format!("{LINE} out.img")).manifest, None);
+    }
+
+    #[test]
+    fn the_standard_stream_is_named_only_to_what_takes_it() {
+        const LINE: &str = "format --size 16M --uuid f0e17055-0000-4000-8000-000000000000 \
+                            --time 1700000000";
+        assert_eq!(
+            fmt(&format!("{LINE} --manifest - out.img")).manifest,
+            Some(ManifestRequest::Write(Stream::Std))
+        );
+        assert_eq!(
+            line(&format!("{LINE} --manifest - --json out.img")).unwrap_err(),
+            UsageError::ManifestWithJson
+        );
+        let no_stream = |argv: &str, command, what| {
+            assert_eq!(
+                line(argv).unwrap_err(),
+                UsageError::NoStream { command, what },
+                "{argv}"
+            );
+        };
+        no_stream(&format!("{LINE} -"), "format", "the output");
+        let check = "--check-manifest";
+        no_stream(&format!("{LINE} {check} - out.img"), "format", check);
+        no_stream(&format!("extract i.img {check} -"), "extract", check);
+        // A file of that name is reached by a path to it.
+        assert_eq!(fmt(&format!("{LINE} ./-")).out, PathBuf::from("./-"));
     }
 
     #[test]

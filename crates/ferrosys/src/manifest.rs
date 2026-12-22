@@ -10,13 +10,17 @@
 //! manifest records a tree an image holds in the same lines, as an extraction writes the tree
 //! out, and an image can be held to what it held when it was first recorded.
 //!
-//! The text is one JSON object a line. Two runs that made the same image from the same source
-//! and recorded the same requests write the same text, so [`Manifest::compare`] holds a
-//! manifest to a recorded one line by line, and each line that differs is a whole record a
+//! The text is one JSON object a line, written as each thing is recorded, so what a manifest
+//! costs in memory is a line. Two runs that made the same image from the same source and
+//! recorded the same requests write the same text, and a [`ManifestCheck`] holds one run's
+//! manifest to a recorded one as it is written. Each line that differs is a whole record a
 //! person can read: an entry, the image, or a request.
 
-use std::collections::BTreeMap;
-use std::io::{Read, Write as _};
+mod check;
+
+use std::io::{Read, Write};
+
+pub use check::{ManifestCheck, ManifestDifferences};
 
 use crate::digest::{Digest, DigestAlgorithm};
 use crate::escape::{hex, printable};
@@ -25,7 +29,7 @@ use crate::image_source::{Gathered, gather};
 use crate::json::Object;
 use crate::source::{EntryKind, FileContent, SourceEntry};
 use crate::time::Timestamp;
-use crate::tree::{FsTree, Part, TreeError, write_part};
+use crate::tree::{Budget, FsTree, Part, TreeError, write_part};
 
 /// The version of a manifest's shape, carried as `schema` on its first line.
 ///
@@ -36,71 +40,86 @@ pub const MANIFEST_SCHEMA_VERSION: u64 = 1;
 /// The most bytes a manifest reads at once, of a file's content or of an image.
 const READ_WINDOW: usize = 1 << 20;
 
-/// A record of an image and what it was made from, one JSON object a line.
+/// A record of an image and what it was made from, written to `W` one JSON object a line.
 ///
-/// The lines are, in order:
+/// The first line is `{"schema":1,"ferrosys":"<version>"}`: the shape's version and the
+/// crate's. After it comes what the caller records, in the order it records it:
 ///
-/// - `{"schema":1,"ferrosys":"<version>"}`: the shape's version and the crate's.
-/// - Each line a caller adds with [`record`](Self::record) or [`digest`](Self::digest), in
-///   the order added. `{"image":{"bytes":…,"sha256":"…"}}` is the one a format records.
-/// - `{"entry":{…}}` for each entry of each source given to [`source`](Self::source) or
-///   [`source_named`](Self::source_named), and of each tree given to [`tree`](Self::tree): the
-///   unnamed ones' first and then each named one's by name, each in path order.
+/// - A line of the caller's own with [`record`](Self::record) or [`digest`](Self::digest).
+///   `{"image":{"bytes":…,"sha256":"…"}}` is the one a format records.
+/// - `{"entry":{…}}` for each entry of a source given to [`source`](Self::source) or
+///   [`source_named`](Self::source_named), in path order, and of a tree given to
+///   [`tree`](Self::tree), in the order the walk reaches them.
 ///
 /// An entry records its path from the root, with one separator between components and one in
 /// front; its `type`; its `mode`, `uid` and `gid`; each time as whole seconds and
-/// nanoseconds (`mtime` and `mtime_nanos`), the birth time where the source states one; and
-/// its `xattrs`, each a `name` and a `value`. A file adds its `size` and the `sha256` of its
-/// content, a symbolic link its `target`, a hard link the path it `link`s to, and a device
-/// its `major` and `minor` numbers. An entry carrying what a Darwin filesystem records adds
+/// nanoseconds (`mtime` and `mtime_nanos`), the birth time where the source states one or the
+/// image records one; and its `xattrs`, each a `name` and a `value`, in the order the source or
+/// the reader gives them. A file adds its `size` and the `sha256` of its content, a symbolic
+/// link its `target`, a hard link the path it `link`s to, and a device its `major` and `minor`
+/// numbers. A hard link's `mode`, owner and times are those its source states, and for a tree
+/// those of the file it names. An entry carrying what a Darwin filesystem records adds
 /// its `bsd_flags`, and a compressed form's header and the length and SHA-256 of its fork. A
 /// name that is not text is written as text with a `_hex` field beside it holding the bytes.
 ///
-/// Every digest is a SHA-256. A manifest made by [`with_digests`](Self::with_digests) records
-/// others beside each one, under their own names.
+/// Every digest is a SHA-256. [`digests`](Self::digests) records others beside each one, under
+/// their own names.
 ///
 /// An entry of a tree an image holds says what of it the image did not: `synthesized` names
 /// each property the reader filled from the caller's [`Synthesis`], in the words
 /// [`Property::key`] gives, and `read_past` is `true` where the reader went on past a deviation
-/// from the format to reach the entry or to read it. Each is absent where it says nothing, so
-/// an entry an image holds whole and records every property of is the line its source would
-/// write.
+/// from the format to reach the entry or to read it. Each is absent where it says nothing.
+///
+/// A line is written as it is recorded. A `W` that writes a line in several calls, as a file
+/// does, is worth a [`BufWriter`](std::io::BufWriter).
 ///
 /// ```
-/// # use ferrosys::{EntryKind, FileContent, Manifest, Metadata, SourceEntry, Timestamp};
+/// # use ferrosys::{EntryKind, FileContent, Metadata, SourceEntry, Timestamp};
+/// use ferrosys::{Manifest, ManifestCheck};
+///
 /// let entries = vec![SourceEntry::new(
 ///     "/hello",
 ///     EntryKind::File(FileContent::Owned(b"hi\n".to_vec())),
 ///     Metadata::new(0o644, Timestamp::from_secs(1_700_000_000)),
 /// )];
-/// let mut manifest = Manifest::new();
+/// let mut manifest = Manifest::new(Vec::new());
 /// manifest.source(&entries)?;
 /// # let image: &[u8] = &[];
 /// manifest.digest("image", image)?;
-/// let text = manifest.text();
-/// assert!(manifest.compare(&text).is_empty());
+/// let recorded = manifest.finish()?;
+///
+/// // A later run writes its own into a check of the recorded one.
+/// let mut again = Manifest::new(ManifestCheck::new(&recorded[..])?);
+/// again.source(&entries)?;
+/// again.digest("image", image)?;
+/// assert!(again.finish()?.finish()?.is_empty());
 /// # Ok::<_, Box<dyn std::error::Error>>(())
 /// ```
-#[derive(Clone, PartialEq, Eq, Debug, Default)]
-pub struct Manifest {
+#[derive(Debug)]
+pub struct Manifest<W> {
+    out: W,
+    /// Whether the first line is written.
+    begun: bool,
     /// What is recorded of a run of bytes beside its SHA-256: each once, in order.
     beside: Vec<DigestAlgorithm>,
-    /// The lines a caller added, in order.
-    records: Vec<String>,
-    /// One line for each entry of each source, by the source's name and then the entry's
-    /// path: the unnamed source first.
-    entries: BTreeMap<(Option<String>, Vec<u8>), Vec<String>>,
+    /// What [`tree`](Self::tree) may read and write.
+    budget: Budget,
 }
 
-impl Manifest {
-    /// A manifest holding its first line alone.
+impl<W: Write> Manifest<W> {
+    /// A manifest written to `out`, holding its first line alone.
     #[must_use]
-    pub fn new() -> Self {
-        Self::default()
+    pub const fn new(out: W) -> Self {
+        Self {
+            out,
+            begun: false,
+            beside: Vec::new(),
+            budget: Budget::new(u64::MAX),
+        }
     }
 
-    /// A manifest that records each of `digests` beside each SHA-256, for matching what it
-    /// holds to a record that names a file or an image by one.
+    /// Record each of `digests` beside each SHA-256, for matching what the manifest holds to a
+    /// record that names a file or an image by one.
     ///
     /// Each is a field after the SHA-256's, named by its [name](DigestAlgorithm::as_str): `md5`
     /// after `sha256`, and `fork_md5` after `fork_sha256`. The fields are in the order of
@@ -108,44 +127,59 @@ impl Manifest {
     ///
     /// ```
     /// # use ferrosys::{DigestAlgorithm, Manifest};
-    /// let mut manifest = Manifest::with_digests([DigestAlgorithm::Md5]);
+    /// let mut manifest = Manifest::new(Vec::new()).digests([DigestAlgorithm::Md5]);
     /// manifest.digest("image", &b"abc"[..])?;
-    /// assert!(manifest.text().contains(r#""md5":"900150983cd24fb0d6963f7d28e17f72""#));
+    /// let text = String::from_utf8(manifest.finish()?).expect("a manifest is text");
+    /// assert!(text.contains(r#""md5":"900150983cd24fb0d6963f7d28e17f72""#));
     /// # Ok::<_, std::io::Error>(())
     /// ```
     #[must_use]
-    pub fn with_digests(digests: impl IntoIterator<Item = DigestAlgorithm>) -> Self {
+    pub fn digests(mut self, digests: impl IntoIterator<Item = DigestAlgorithm>) -> Self {
         let mut beside: Vec<_> = digests
             .into_iter()
             .filter(|&digest| digest != DigestAlgorithm::Sha256)
             .collect();
         beside.sort_unstable();
         beside.dedup();
-        Self {
-            beside,
-            ..Self::default()
-        }
+        self.beside = beside;
+        self
     }
 
-    /// Add a line of the caller's own, the object `build` fills.
+    /// Hold what [`tree`](Self::tree) records to `bytes`: the content and the forks it reads,
+    /// and the lines it writes, summed over every tree this manifest records.
+    ///
+    /// A small image may declare any number of long files, and may reach one node, or one
+    /// attribute, by any number of long names, so neither sum follows from its length. A
+    /// manifest has no budget unless it is given one.
+    #[must_use]
+    pub const fn budget(mut self, bytes: u64) -> Self {
+        self.budget = Budget::new(bytes);
+        self
+    }
+
+    /// Write a line of the caller's own, the object `build` fills.
     ///
     /// The object should lead with a key no other line does, which says what the line
     /// records: `{"arguments":[…]}`, say.
-    pub fn record(&mut self, build: impl FnOnce(&mut Object<'_>)) {
+    ///
+    /// # Errors
+    ///
+    /// What writing the line fails with.
+    pub fn record(&mut self, build: impl FnOnce(&mut Object<'_>)) -> std::io::Result<()> {
         let mut line = String::new();
         let mut o = Object::new(&mut line);
         build(&mut o);
         o.end();
-        self.records.push(line);
+        self.put(line)
     }
 
-    /// Add a line recording the length and SHA-256 of what `content` reads to its end, under
+    /// Write a line recording the length and SHA-256 of what `content` reads to its end, under
     /// `key`: `{"<key>":{"bytes":…,"sha256":"…"}}`, and any digest
-    /// [`with_digests`](Self::with_digests) names after it.
+    /// [`digests`](Self::digests) names after it.
     ///
     /// # Errors
     ///
-    /// What reading `content` fails with.
+    /// What reading `content` or writing the line fails with.
     pub fn digest(&mut self, key: &str, mut content: impl Read) -> std::io::Result<()> {
         let mut digests = Digests::new(&self.beside);
         let mut buf = vec![0u8; READ_WINDOW];
@@ -167,22 +201,22 @@ impl Manifest {
             d.u64("bytes", bytes);
             taken.fields(&mut d, "");
             d.end();
-        });
-        Ok(())
+        })
     }
 
-    /// Add a line for each of `entries`, in path order, reading each file's content to take
+    /// Write a line for each of `entries`, in path order, reading each file's content to take
     /// its SHA-256.
     ///
     /// # Errors
     ///
     /// [`ManifestError::Content`] for the first entry whose content does not read, a file
-    /// declared by its length alone among them.
+    /// declared by its length alone among them, and [`ManifestError::Write`] where a line does
+    /// not write.
     pub fn source(&mut self, entries: &[SourceEntry]) -> Result<(), ManifestError> {
         self.list(None, entries)
     }
 
-    /// Add a line for each of `entries`, as [`source`](Self::source) does, with each line
+    /// Write a line for each of `entries`, as [`source`](Self::source) does, with each line
     /// naming the source `name` it belongs to: for a filesystem made from more than one,
     /// where one path may be in several.
     ///
@@ -199,17 +233,19 @@ impl Manifest {
 
     /// Both of the above. Entries at one path keep the order they were given in.
     fn list(&mut self, name: Option<&str>, entries: &[SourceEntry]) -> Result<(), ManifestError> {
-        for entry in entries {
+        let mut ordered: Vec<&SourceEntry> = entries.iter().collect();
+        ordered.sort_by_cached_key(|entry| crate::path::canonical_key(&entry.path));
+        for entry in ordered {
             let recorded = Recorded::of(entry, &self.beside)?;
-            self.add(name, entry, &recorded);
+            self.put(entry_line(name, entry, &recorded))?;
         }
         Ok(())
     }
 
-    /// Add a line for each entry `tree` holds, as an extraction writes the tree out: the root,
-    /// as `/`, and every entry below it, a second name for a node as a link to the first. An ext
-    /// filesystem's `/lost+found` is not among them where it is an empty directory, which the
-    /// format makes for itself.
+    /// Write a line for each entry `tree` holds, as an extraction writes the tree out and as
+    /// the walk reaches it: the root, as `/`, and every entry below it, a second name for a
+    /// node as a link to the first. An ext filesystem's `/lost+found` is not among them where
+    /// it is an empty directory, which the format makes for itself.
     ///
     /// Each regular file's SHA-256 is of the bytes [`write_content`](crate::write_content)
     /// gives, so it is of the file an extraction writes. Through a lenient reader those are the
@@ -224,108 +260,150 @@ impl Manifest {
     /// # Errors
     ///
     /// The [`TreeError`] the walk, a stat, a link's target, the reader's cap on a file's length,
-    /// or a read of a file reports.
+    /// or a read of a file reports; one naming [`Bound::TotalBytes`](crate::Bound::TotalBytes)
+    /// where the tree comes to more than the [`budget`](Self::budget), before what passes it is
+    /// read or written; and [`TreeError::Io`] for a line that does not write.
     pub fn tree<T: FsTree>(
         &mut self,
         tree: &mut T,
         synthesis: &Synthesis,
     ) -> Result<FidelityReport, TreeError> {
-        let mut fidelity = FidelityReport::new();
-        gather(tree, synthesis, |tree, gathered| -> Result<(), TreeError> {
-            let Gathered {
-                entry,
-                file,
-                synthesized,
-                mut read_past,
-            } = gathered;
-            let mut recorded = Recorded::default();
-            if let Some(file) = file {
-                let mut content = Digests::new(&self.beside);
-                read_past |= write_part(tree, &file.node, Part::Content, file.len, &mut content)?;
-                recorded.content = Some((file.len, content.finish()));
-                if let Some(len) = file.fork {
-                    let mut fork = Digests::new(&self.beside);
-                    read_past |= write_part(tree, &file.node, Part::Fork, len, &mut fork)?;
-                    recorded.fork = Some((len, fork.finish()));
-                }
-            }
-            if read_past {
-                fidelity.note_read_past(&entry.path);
-            }
-            for &property in &synthesized {
-                fidelity.record(Direction::Synthesized, &entry.path, property);
-            }
-            recorded.synthesized = synthesized;
-            recorded.read_past = read_past;
-            self.add(None, &entry, &recorded);
-            Ok(())
-        })?;
-        fidelity.note_reader(tree.passed_deviations());
-        Ok(fidelity)
+        let Self {
+            out,
+            begun,
+            beside,
+            budget,
+        } = self;
+        each_line(tree, synthesis, beside, budget, true, |line| {
+            put(out, begun, line).map_err(|e| {
+                let (kind, message) = crate::io::io_fault(&e);
+                TreeError::Io { kind, message }
+            })
+        })
     }
 
-    /// Add the line recording `entry`, in the source `name` where one is named.
-    fn add(&mut self, name: Option<&str>, entry: &SourceEntry, recorded: &Recorded) {
-        let path = rooted(&entry.path);
-        let line = entry_line(name, &path, entry, recorded);
-        self.entries
-            .entry((name.map(str::to_string), path))
-            .or_default()
-            .push(line);
-    }
-
-    /// The manifest's text: every line, each ending in a newline.
-    #[must_use]
-    pub fn text(&self) -> String {
-        let mut out = String::new();
-        let mut o = Object::new(&mut out);
-        o.u64("schema", MANIFEST_SCHEMA_VERSION);
-        o.str("ferrosys", env!("CARGO_PKG_VERSION"));
-        o.end();
-        out.push('\n');
-        for line in self.records.iter().chain(self.entries.values().flatten()) {
-            out.push_str(line);
-            out.push('\n');
-        }
-        out
-    }
-
-    /// The lines that differ between `recorded`, a manifest's text, and this one.
+    /// What recording `tree` comes to against a [`budget`](Self::budget), with no content read
+    /// and nothing written: the length of every file and fork [`tree`](Self::tree) would read,
+    /// and of every line it would write.
     ///
-    /// Each line is compared whole, as text: a line `recorded` holds that this one does not is
-    /// [`removed`](ManifestDifferences::removed), and one this one holds that `recorded` does
-    /// not is [`added`](ManifestDifferences::added). A line ending in a carriage return
-    /// compares as the line without it, and an empty line is no line, so a manifest that
-    /// passed through a checkout converting line endings compares as written.
-    #[must_use]
-    pub fn compare(&self, recorded: &str) -> ManifestDifferences {
-        let text = self.text();
-        let ours: Vec<&str> = lines(&text).collect();
-        let theirs: Vec<&str> = lines(recorded).collect();
-        ManifestDifferences {
-            removed: unmatched(&theirs, &ours),
-            added: unmatched(&ours, &theirs),
+    /// A lenient reader may go on past more as it reads the content, and `tree` says so in the
+    /// line, so the answer is the least `tree` comes to.
+    ///
+    /// # Errors
+    ///
+    /// What [`tree`](Self::tree) fails with, but for reading a file and writing a line.
+    pub fn declared_bytes<T: FsTree>(
+        &self,
+        tree: &mut T,
+        synthesis: &Synthesis,
+    ) -> Result<u64, TreeError> {
+        let mut budget = Budget::new(u64::MAX);
+        each_line(
+            tree,
+            synthesis,
+            &self.beside,
+            &mut budget,
+            false,
+            |_| Ok(()),
+        )?;
+        Ok(budget.declared())
+    }
+
+    /// Flush what was written, the first line where nothing else was recorded, and give back
+    /// what it was written to.
+    ///
+    /// # Errors
+    ///
+    /// What writing or flushing fails with.
+    pub fn finish(mut self) -> std::io::Result<W> {
+        begin(&mut self.out, &mut self.begun)?;
+        self.out.flush()?;
+        Ok(self.out)
+    }
+
+    /// Write `line`, ending it.
+    fn put(&mut self, line: String) -> std::io::Result<()> {
+        put(&mut self.out, &mut self.begun, line)
+    }
+}
+
+/// Write `line` to `out`, ending it, after the first line where `begun` says it is yet to come.
+fn put(out: &mut impl Write, begun: &mut bool, mut line: String) -> std::io::Result<()> {
+    begin(out, begun)?;
+    line.push('\n');
+    out.write_all(line.as_bytes())
+}
+
+/// Write a manifest's first line to `out` where `begun` says it is yet to come.
+fn begin(out: &mut impl Write, begun: &mut bool) -> std::io::Result<()> {
+    if std::mem::replace(begun, true) {
+        return Ok(());
+    }
+    out.write_all(first_line().as_bytes())
+}
+
+/// A manifest's first line: the shape's version and the crate's.
+fn first_line() -> String {
+    let mut line = String::new();
+    let mut o = Object::new(&mut line);
+    o.u64("schema", MANIFEST_SCHEMA_VERSION);
+    o.str("ferrosys", env!("CARGO_PKG_VERSION"));
+    o.end();
+    line.push('\n');
+    line
+}
+
+/// Hand `put` the line of each entry `tree` holds, in the order the walk reaches them, with the
+/// digests `beside` names, and answer what the read filled in or went past.
+///
+/// `budget` counts each file and fork before it is read and each line before it is handed on.
+/// Where `contents` is false no content is read, and each digest stands in at its length.
+fn each_line<T: FsTree>(
+    tree: &mut T,
+    synthesis: &Synthesis,
+    beside: &[DigestAlgorithm],
+    budget: &mut Budget,
+    contents: bool,
+    mut put: impl FnMut(String) -> Result<(), TreeError>,
+) -> Result<FidelityReport, TreeError> {
+    let mut fidelity = FidelityReport::new();
+    gather(tree, synthesis, |tree, gathered| -> Result<(), TreeError> {
+        let Gathered {
+            entry,
+            file,
+            synthesized,
+            mut read_past,
+        } = gathered;
+        let mut recorded = Recorded::default();
+        if let Some(file) = file {
+            let mut taken = |part: Part, len: u64| -> Result<(u64, Taken), TreeError> {
+                budget.declare(|| tree.family(), &entry.path, len)?;
+                let mut digests = Digests::new(beside);
+                if contents {
+                    read_past |= write_part(tree, &file.node, part, len, &mut digests)?;
+                }
+                Ok((len, digests.finish()))
+            };
+            recorded.content = Some(taken(Part::Content, file.len)?);
+            if let Some(len) = file.fork {
+                recorded.fork = Some(taken(Part::Fork, len)?);
+            }
         }
-    }
-}
-
-/// What differs between two manifests, line by line: what [`Manifest::compare`] answers.
-#[derive(Clone, PartialEq, Eq, Debug, Default)]
-#[non_exhaustive]
-pub struct ManifestDifferences {
-    /// The lines of the recorded manifest the compared one does not hold, in the recorded
-    /// one's order.
-    pub removed: Vec<String>,
-    /// The lines of the compared manifest the recorded one does not hold, in its order.
-    pub added: Vec<String>,
-}
-
-impl ManifestDifferences {
-    /// Whether the two manifests hold the same lines.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.removed.is_empty() && self.added.is_empty()
-    }
+        if read_past {
+            fidelity.note_read_past(&entry.path);
+        }
+        for &property in &synthesized {
+            fidelity.record(Direction::Synthesized, &entry.path, property);
+        }
+        recorded.synthesized = synthesized;
+        recorded.read_past = read_past;
+        let line = entry_line(None, &entry, &recorded);
+        // And the newline that ends it.
+        budget.declare(|| tree.family(), &entry.path, line.len() as u64 + 1)?;
+        put(line)
+    })?;
+    fidelity.note_reader(tree.passed_deviations());
+    Ok(fidelity)
 }
 
 /// Why a manifest could not record a source.
@@ -343,31 +421,23 @@ pub enum ManifestError {
         /// What the failure said.
         message: String,
     },
+    /// A line did not write.
+    #[error("writing the manifest: {message}")]
+    #[non_exhaustive]
+    Write {
+        /// The kind of the failure.
+        kind: std::io::ErrorKind,
+        /// What the failure said.
+        message: String,
+    },
 }
 
-/// The lines of `text` a comparison takes: without a carriage return before the newline, and
-/// without the empty ones.
-fn lines(text: &str) -> impl Iterator<Item = &str> {
-    text.split('\n')
-        .map(|line| line.strip_suffix('\r').unwrap_or(line))
-        .filter(|line| !line.is_empty())
-}
-
-/// The lines of `these` that `those` does not hold, counting each line as often as it
-/// appears: a line `these` holds twice and `those` once is one line unmatched.
-fn unmatched(these: &[&str], those: &[&str]) -> Vec<String> {
-    let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-    for line in those {
-        *counts.entry(line).or_default() += 1;
+/// Every i/o failure that is not an entry's content is a line's.
+impl From<std::io::Error> for ManifestError {
+    fn from(e: std::io::Error) -> Self {
+        let (kind, message) = crate::io::io_fault(&e);
+        Self::Write { kind, message }
     }
-    let mut out = Vec::new();
-    for line in these {
-        match counts.get_mut(line) {
-            Some(n) if *n > 0 => *n -= 1,
-            _ => out.push((*line).to_string()),
-        }
-    }
-    out
 }
 
 /// `path` from the root: its components joined by one separator, with one in front.
@@ -467,16 +537,16 @@ impl Recorded {
     }
 }
 
-/// The line recording `entry`, at `path` from the root, in the source `name` where one is
-/// named, with what `recorded` holds of it.
-fn entry_line(name: Option<&str>, path: &[u8], entry: &SourceEntry, recorded: &Recorded) -> String {
+/// The line recording `entry`, in the source `name` where one is named, with what `recorded`
+/// holds of it.
+fn entry_line(name: Option<&str>, entry: &SourceEntry, recorded: &Recorded) -> String {
     let mut line = String::new();
     let mut o = Object::new(&mut line);
     let mut x = o.obj("entry");
     if let Some(name) = name {
         x.str("source", name);
     }
-    x.bytes("path", path);
+    x.bytes("path", &rooted(&entry.path));
     x.str("type", kind_name(&entry.kind));
     let meta = &entry.meta;
     x.u64("mode", u64::from(meta.mode));
@@ -594,13 +664,24 @@ mod tests {
         )
     }
 
+    /// A manifest held in memory.
+    fn held() -> Manifest<Vec<u8>> {
+        Manifest::new(Vec::new())
+    }
+
+    /// The text a manifest held in memory comes to.
+    fn written(manifest: Manifest<Vec<u8>>) -> String {
+        String::from_utf8(manifest.finish().unwrap()).unwrap()
+    }
+
     /// The whole text of a small manifest, byte for byte. This is what pins the shape: a field
     /// renamed, moved or added fails here, beside the change to
     /// [`MANIFEST_SCHEMA_VERSION`] it calls for.
     #[test]
     fn a_manifest_is_its_lines_in_a_fixed_order() {
-        let mut m = Manifest::new();
-        m.record(|o| o.strings("arguments", &["-t", "fat32"]));
+        let mut m = held();
+        m.record(|o| o.strings("arguments", &["-t", "fat32"]))
+            .unwrap();
         m.digest("image", &b"abc"[..]).unwrap();
         m.source(&[file("etc//hostname", b"box\n"), dir("/etc"), dir("/")])
             .unwrap();
@@ -608,7 +689,7 @@ mod tests {
         let times = "\"atime\":1700000000,\"atime_nanos\":0,\"ctime\":1700000000,\
                      \"ctime_nanos\":0,\"mtime\":1700000000,\"mtime_nanos\":0";
         assert_eq!(
-            m.text(),
+            written(m),
             format!(
                 "{{\"schema\":1,\"ferrosys\":\"{version}\"}}\n\
                  {{\"arguments\":[\"-t\",\"fat32\"]}}\n\
@@ -635,7 +716,7 @@ mod tests {
             DigestAlgorithm::Sha1,
             DigestAlgorithm::Md5,
         ];
-        let mut m = Manifest::with_digests(given);
+        let mut m = held().digests(given);
         m.digest("image", &b"abc"[..]).unwrap();
         let mut compressed = file("/hostname", b"box\n");
         compressed.darwin = Some(crate::source::Darwin {
@@ -646,7 +727,7 @@ mod tests {
             }),
         });
         m.source(&[compressed]).unwrap();
-        let text = m.text();
+        let text = written(m);
         // Each the figure CPython's `hashlib` gives.
         let of = |before: &str, sha256, sha1, md5| {
             format!(
@@ -677,11 +758,11 @@ mod tests {
         );
 
         // One that asks for the SHA-256 alone is the manifest that asks for none.
-        let mut plain = Manifest::with_digests([DigestAlgorithm::Sha256]);
+        let mut plain = held().digests([DigestAlgorithm::Sha256]);
         plain.digest("image", &b"abc"[..]).unwrap();
-        let mut none = Manifest::new();
+        let mut none = held();
         none.digest("image", &b"abc"[..]).unwrap();
-        assert_eq!(plain, none);
+        assert_eq!(written(plain), written(none));
     }
 
     #[test]
@@ -699,35 +780,37 @@ mod tests {
                 Metadata::new(0o644, Timestamp::from_secs(0)),
             ),
         ];
-        let mut forward = Manifest::new();
+        let mut forward = held();
         forward.source(&entries).unwrap();
-        let mut backward = Manifest::new();
+        let mut backward = held();
         let reversed: Vec<_> = entries.iter().rev().cloned().collect();
         backward.source(&reversed).unwrap();
-        assert_eq!(forward.text(), backward.text());
-        assert!(forward.text().contains("\"link\":\"/a/x\""));
+        let forward = written(forward);
+        assert_eq!(forward, written(backward));
+        assert!(forward.contains("\"link\":\"/a/x\""));
     }
 
     #[test]
     fn each_line_that_differs_is_named_whole() {
-        let mut recorded = Manifest::new();
-        recorded
-            .source(&[dir("/"), file("/a", b"one"), file("/b", b"same")])
-            .unwrap();
-        let recorded = recorded.text();
+        let of = |entries: &[SourceEntry]| {
+            let mut m = held();
+            m.source(entries).unwrap();
+            written(m)
+        };
+        let recorded = of(&[dir("/"), file("/a", b"one"), file("/b", b"same")]);
+        let compare = |entries: &[SourceEntry], recorded: &str| {
+            let mut m = Manifest::new(ManifestCheck::new(recorded.as_bytes()).unwrap());
+            m.source(entries).unwrap();
+            m.finish().unwrap().finish().unwrap()
+        };
 
-        let mut same = Manifest::new();
-        same.source(&[file("/b", b"same"), file("/a", b"one"), dir("/")])
-            .unwrap();
-        assert!(same.compare(&recorded).is_empty());
+        let same = [file("/b", b"same"), file("/a", b"one"), dir("/")];
+        assert!(compare(&same, &recorded).is_empty());
         // Line endings a checkout converted compare as written.
-        assert!(same.compare(&recorded.replace('\n', "\r\n")).is_empty());
+        assert!(compare(&same, &recorded.replace('\n', "\r\n")).is_empty());
 
-        let mut changed = Manifest::new();
-        changed
-            .source(&[dir("/"), file("/a", b"two"), file("/b", b"same")])
-            .unwrap();
-        let differences = changed.compare(&recorded);
+        let changed = [dir("/"), file("/a", b"two"), file("/b", b"same")];
+        let differences = compare(&changed, &recorded);
         assert_eq!(differences.removed.len(), 1);
         assert_eq!(differences.added.len(), 1);
         assert!(differences.removed[0].starts_with("{\"entry\":{\"path\":\"/a\""));
@@ -735,16 +818,37 @@ mod tests {
 
         // A line held twice where the other holds it once is one line unmatched.
         let doubled = format!("{recorded}{}\n", recorded.lines().last().unwrap());
-        let differences = same.compare(&doubled);
+        let differences = compare(&same, &doubled);
         assert_eq!((differences.removed.len(), differences.added.len()), (1, 0));
     }
 
     #[test]
+    fn a_line_that_does_not_write_is_no_fault_of_an_entry() {
+        /// Room for a few bytes, and then for none.
+        struct Full(usize);
+        impl Write for Full {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                let n = bytes.len().min(self.0);
+                self.0 -= n;
+                Ok(n)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let err = Manifest::new(Full(40)).source(&[dir("/")]).unwrap_err();
+        assert!(matches!(err, ManifestError::Write { .. }), "{err:?}");
+        // One nothing was recorded in is its first line, which has to write too.
+        assert!(Manifest::new(Full(4)).finish().is_err());
+        assert_eq!(written(held()), first_line());
+    }
+
+    #[test]
     fn a_named_source_names_itself_on_each_line() {
-        let mut m = Manifest::new();
+        let mut m = held();
         m.source(&[dir("/")]).unwrap();
         m.source_named("volume 2", &[dir("/")]).unwrap();
-        let text = m.text();
+        let text = written(m);
         let entries: Vec<&str> = text.lines().filter(|l| l.contains("entry")).collect();
         assert_eq!(entries.len(), 2);
         assert!(entries[0].starts_with("{\"entry\":{\"path\":\"/\""));
@@ -769,9 +873,9 @@ mod tests {
             EntryKind::Symlink(b"/dev/null".to_vec()),
             Metadata::new(0o777, Timestamp::from_secs(0)),
         );
-        let mut m = Manifest::new();
+        let mut m = held();
         m.source(&[device, link]).unwrap();
-        let text = m.text();
+        let text = written(m);
         assert!(text.contains("\"type\":\"char_device\""), "{text}");
         assert!(text.contains("\"major\":1,\"minor\":3"), "{text}");
         assert!(text.contains("\"mtime\":-1"), "{text}");
@@ -788,7 +892,7 @@ mod tests {
             EntryKind::File(FileContent::Declared { len: 10, key: 1 }),
             Metadata::new(0o644, Timestamp::from_secs(0)),
         );
-        let err = Manifest::new().source(&[declared]).unwrap_err();
+        let err = held().source(&[declared]).unwrap_err();
         assert!(
             matches!(&err, ManifestError::Content { path, .. } if path == b"/big"),
             "{err:?}"
@@ -798,14 +902,15 @@ mod tests {
     #[test]
     fn content_longer_than_one_window_is_read_whole() {
         let big: Vec<u8> = (0..READ_WINDOW * 2 + 5).map(|i| (i % 251) as u8).collect();
-        let mut m = Manifest::new();
+        let mut m = held();
         m.source(&[file("/big", &big)]).unwrap();
         let mut whole = Digest::new(DigestAlgorithm::Sha256);
         whole.write_all(&big).unwrap();
-        assert!(m.text().contains(&hex(&whole.finish())));
-        let mut image = Manifest::new();
+        assert!(written(m).contains(&hex(&whole.finish())));
+        let mut image = held();
         image.digest("image", big.as_slice()).unwrap();
-        assert_eq!(image.records.len(), 1);
-        assert!(image.records[0].contains(&format!("\"bytes\":{}", big.len())));
+        let image = written(image);
+        assert_eq!(image.lines().count(), 2);
+        assert!(image.contains(&format!("\"bytes\":{}", big.len())));
     }
 }

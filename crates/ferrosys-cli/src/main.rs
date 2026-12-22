@@ -197,7 +197,7 @@ pub enum Error {
     /// two record, the arguments, or the tool's version differs.
     #[error(
         "{path}: {what} are not what it records, in {}{}",
-        lines(differences.removed.len() + differences.added.len()),
+        lines(differences.lines()),
         differing(differences)
     )]
     ManifestDiffers {
@@ -206,13 +206,13 @@ pub enum Error {
         /// What the two record, as a sentence names it.
         what: &'static str,
         /// The lines that differ.
-        differences: ManifestDifferences,
+        differences: Box<ManifestDifferences>,
     },
-    /// The tree being read declares more bytes of content and attributes between its entries
-    /// than the run writes. Refused before anything is written.
+    /// The tree being read comes to more bytes between its entries, of what the run reads or
+    /// writes, than the run is held to. Refused before anything is written.
     #[error(
-        "the entries of this tree declare {}{declared} bytes of content and attributes between \
-         them, past the {budget} bytes this run writes",
+        "the entries of this tree come to {}{declared} bytes between them, past the {budget} \
+         bytes this run is held to",
         if *floor { "at least " } else { "" }
     )]
     PastBudget {
@@ -645,9 +645,10 @@ impl Error {
         match self {
             Error::PastBudget { named: false, .. } => Some(
                 "no --max-total-bytes was given, so the budget is sixteen times the length of \
-                 the filesystem being read; a tree whose files are sparse or compressed may \
-                 declare more, and naming a larger --max-total-bytes carries it out"
-                    .to_string(),
+                 the filesystem being read; a tree whose files are sparse or compressed, or have \
+                 many names, may come to more, and naming a larger --max-total-bytes carries it \
+                 out"
+                .to_string(),
             ),
             Error::PastBudget { named: true, .. } => {
                 Some("a larger --max-total-bytes carries this run out".to_string())
@@ -999,7 +1000,7 @@ fn read_verdict(error: &TreeError) -> u8 {
 }
 
 /// `n` lines, in the number the count takes.
-fn lines(n: usize) -> String {
+fn lines(n: u64) -> String {
     if n == 1 {
         "1 line".to_string()
     } else {
@@ -1011,17 +1012,21 @@ fn lines(n: usize) -> String {
 /// holds and this run's does not, and `+ ` before one this run's holds and the recorded one
 /// does not.
 ///
-/// A manifest's lines are JSON, whose writer escapes everything a terminal acts on, so a name
-/// in one reaches the standard error as it reads.
+/// A line past what the check keeps is counted at the end.
 fn differing(differences: &ManifestDifferences) -> String {
     let mut out = String::new();
-    for line in &differences.removed {
-        out.push_str("\n- ");
-        out.push_str(line);
+    for (mark, named) in [('-', &differences.removed), ('+', &differences.added)] {
+        for line in named {
+            out.push_str(&format!("\n{mark} {}", line));
+        }
     }
-    for line in &differences.added {
-        out.push_str("\n+ ");
-        out.push_str(line);
+    for (more, which) in [
+        (differences.more_removed, "recorded"),
+        (differences.more_added, "of this run's"),
+    ] {
+        if more > 0 {
+            out.push_str(&format!("\nand {more} more {which}"));
+        }
     }
     out
 }
@@ -1648,13 +1653,13 @@ output:
                        there is nothing for --force to decide and the two cannot pair
 
 manifest:
-  --manifest FILE      once the image is written, write a manifest of it to FILE: the
+  --manifest FILE|-    once the image is written, write a manifest of it to FILE: the
                        arguments that asked for it, every entry of the source with its
                        content's SHA-256, the image's length and SHA-256, and the receipt
-                       --json prints, one JSON object a line. FILE is a file of its own:
-                       the image, an archive the run reads, and a file of a tree it walks
-                       are refused, by any name, and so is a file already there without
-                       --force
+                       --json prints, one JSON object a line. `-` writes the standard
+                       output, which --json then cannot. FILE is a file of its own: the
+                       image, an archive the run reads, and a file of a tree it walks are
+                       refused, by any name, and so is a file already there without --force
   --check-manifest FILE  write the image, and hold the manifest this run would write to
                        FILE line by line. Exits 4 and names each line that differs. Same
                        arguments, same source, same version: same manifest
@@ -1785,7 +1790,7 @@ usage:
   ferrosys extract [REGION] IMAGE --list [--json|--bodyfile [--digest md5]]
   ferrosys extract [REGION] IMAGE --list-inode N [--json|--bodyfile]
   ferrosys extract [REGION] IMAGE --deleted --list|--to-tar|--to-dir ...
-  ferrosys extract [REGION] IMAGE --manifest FILE
+  ferrosys extract [REGION] IMAGE --manifest FILE|-
   ferrosys extract [REGION] IMAGE --check-manifest FILE
 
 REGION is --offset N [--length N], or --partition N, either with --block-size N.
@@ -1844,14 +1849,15 @@ exactly one of:
                        in use, and when one that is not was deleted. The blocks of an inode
                        not in use may be another file's by now: --cat-inode names it on the
                        standard error and exits 1, and --strict refuses it
-  --manifest FILE      record the image in FILE: the arguments that asked for the read, the
-                       length and SHA-256 of the bytes the filesystem is read from, how it
-                       was read, and every entry of the tree an extraction writes, each
-                       file with the SHA-256 of what --to-tar writes of it. An entry names
+  --manifest FILE|-    record the image in FILE: the arguments that asked for the read, the
+                       length and SHA-256 of the bytes the filesystem is read from, every
+                       entry of the tree an extraction writes, each file with the SHA-256
+                       of what --to-tar writes of it, and how it was read. An entry names
                        each property the read filled in rather than read, in the words
                        --accept-loss takes, and says where the read went on past a deviation
-                       to reach or read it. FILE is a file of its own beside the image, and
-                       naming the image is refused
+                       to reach or read it. `-` writes the standard output. FILE is a file
+                       of its own beside the image: a file already there is replaced once
+                       the manifest is whole, and naming the image is refused
   --check-manifest FILE
                        read the image as --manifest would and hold it to the manifest FILE
                        holds: each line that differs is named on the standard error, and the
@@ -1903,10 +1909,10 @@ options:
                        with more than one name counted once. Many files, each within
                        --max-file-bytes and storing none of what it declares, write their
                        sum, and an image may store one attribute value for any number of
-                       nodes. A manifest reads what an extraction writes, and is held the
-                       same. With --list --json, the same of what it writes for the
-                       attributes, names and values, under every name of a node, and with
-                       --bodyfile --digest md5, of the files it reads.
+                       nodes. For a manifest it bounds the files it reads and the lines it
+                       writes, one under every name of a node. With --list --json, what it
+                       writes for the attributes, names and values, under every name of a
+                       node, and with --bodyfile --digest md5, the files it reads.
                        Defaults to sixteen times the length of the filesystem being read.
                        The sum is taken before anything is written, so a refused run
                        writes nothing

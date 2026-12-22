@@ -60,7 +60,8 @@ same inputs write the same image every time.
 
 Each family's geometry has its own options. ferrosys refuses an option that belongs to
 another family, and names it. `--dry-run` reports the geometry and writes nothing. The image
-takes its name only once it is whole, and `--force` lets it replace a file already there.
+takes its name only once it is whole and its manifest and receipt are written, and `--force`
+lets it replace a file already there.
 
 `--manifest FILE` records the arguments, every entry of the source with its content's
 SHA-256, and the image's SHA-256, one JSON object a line. `--check-manifest FILE` writes the
