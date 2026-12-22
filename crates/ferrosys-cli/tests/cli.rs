@@ -8382,6 +8382,49 @@ fn every_verb_reads_an_mbr_in_the_block_named() {
 }
 
 #[test]
+fn a_hybrid_image_is_listed_with_its_filesystem_from_sector_0() {
+    // The table a hybrid ISO 9660 image carries: the volume from sector 0, then an appended EFI
+    // system partition, here a FAT.
+    let dir = scratch();
+    let esp = at(&dir, "esp.img");
+    let esp_path = esp.to_str().expect("a text path");
+    ok(&[
+        "format",
+        "-t",
+        "fat12",
+        "--size",
+        "2M",
+        "--volume-id",
+        "12345678",
+        "--time",
+        TIME,
+        esp_path,
+    ]);
+    let fat = std::fs::read(&esp).expect("the FAT");
+    let mut disk = vec![0u8; 724 * 512];
+    put_record(&mut disk, 1, 0x83, 0, 724);
+    put_record(&mut disk, 2, 0xEF, 724, (fat.len() / 512) as u32);
+    disk.extend_from_slice(&fat);
+    let image = at(&dir, "hybrid.iso");
+    std::fs::write(&image, &disk).expect("write");
+    let path = image.to_str().expect("a text path");
+    let out = run(&["detect", path]);
+    assert_eq!(code(&out), OPERATIONAL);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "mbr\n1 0 370688 mbr\n2 370688 2097152 fat12\n"
+    );
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        said.contains(
+            "mbr table: over table (conformance) at byte 446: record 1 begins at sector 0"
+        ),
+        "{said}"
+    );
+    assert_eq!(ok(&["detect", "--partition", "2", path]), b"fat12\n");
+}
+
+#[test]
 fn every_verb_reads_a_partition_by_the_number_its_table_gives_it() {
     let dir = scratch();
     let ext = at(&dir, "ext.img");

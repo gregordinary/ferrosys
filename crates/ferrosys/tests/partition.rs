@@ -1513,7 +1513,8 @@ const DAMAGE: &[Damage] = &[
     Damage {
         name: "mbr-chain-leaves",
         base: Base::Mbr("mbr-6"),
-        // The first EBR's link names a sector one past the extended partition's end.
+        // The first EBR's link names a sector one past the extended partition's end, which holds no
+        // EBR.
         damage: |clean, image| {
             let extended = extended_start(clean);
             put_u32(
@@ -1524,7 +1525,10 @@ const DAMAGE: &[Damage] = &[
         },
         expect: Expect::Read {
             scheme: Scheme::Mbr,
-            anomalies: &[(AnomalyKind::Chain, STRUCTURAL)],
+            anomalies: &[
+                (AnomalyKind::OutOfRange, STRUCTURAL),
+                (AnomalyKind::Chain, STRUCTURAL),
+            ],
             check: |clean, got| {
                 assert_eq!(got.partitions, clean.table.partitions[..5]);
             },

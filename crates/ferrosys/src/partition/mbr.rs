@@ -13,9 +13,21 @@
 //! records are. So sector 0 is an MBR where each of these holds:
 //! - it ends in `0x55 0xAA` (documented);
 //! - a record is in use;
-//! - no record in use begins at sector 0, which is the table's own;
+//! - the one record in use, where there is one, does not begin at sector 0, which is the table's
+//!   own;
 //! - every record in use has the boot indicator `0x00` or `0x80`, the two values a record holds
-//!   (documented, Microsoft's "Partition Table Fields").
+//!   (documented, Microsoft's "Partition Table Fields"). The kernel holds the other records to
+//!   those values too, and reads no partition of a sector where one has another (observed).
+//!
+//! One record that begins at sector 0 names the region the sector heads, which is a volume whose
+//! boot sector holds the record: the pinned `mkfs.exfat -P mbr` writes one so (observed). Beside
+//! others it is a partition as they are, with an anomaly. A hybrid installer image holds one over
+//! its ISO 9660 volume and another for the EFI system partition appended to it, and the kernel
+//! makes a device of each (observed, with images the `xorriso` 1.5.6 release writes).
+//!
+//! A record of type zero that counts sectors is listed where the sector is an MBR, with an anomaly,
+//! since the kernel and the pinned `sfdisk` number it (observed). It is not what makes the sector
+//! one.
 //!
 //! # Numbers
 //!
@@ -41,14 +53,29 @@
 //! the kernel's reading of them: a logical partition's counts from its own EBR, and a link's from
 //! the extended partition's start.
 //!
-//! The chain stops, with an anomaly, at an EBR with no signature, at a link outside the extended
-//! partition, and at a link to an EBR it has read.
+//! An EBR holding anything but a logical partition, then a link, is read as the kernel reads it
+//! (observed, with a disk for each arrangement), with an anomaly:
+//! - The link is the first record of an extended type that counts sectors, in whichever slot, and
+//!   any after it is passed over.
+//! - Every other record that counts sectors is a logical partition, in slot order, one of type zero
+//!   among them.
+//! - One in the third or the fourth slot is read only where it ends within both the extended
+//!   partition and the sectors the link to its EBR counts. Outside either it takes no number. One
+//!   in the first two slots is listed wherever it lies.
+//!
+//! The chain stops, with an anomaly, at an EBR with no signature, at one past the source's end, and
+//! at a link to an EBR it has read. A link that leaves the extended partition is followed, with an
+//! anomaly, as the kernel follows it (observed). At a link back, the kernel lists the loop's
+//! partitions again on each pass, until it has numbered 255 (observed), so the numbers up to the
+//! link are its own.
 //!
 //! Where sector 0 holds more than one extended record, each one's chain is read, in slot order,
 //! and every record after the first is an anomaly. The kernel reads every chain so (observed),
-//! and the pinned `sfdisk` refuses to write a second extended partition (observed). The chains
-//! share one set of EBRs read and one bound on how many are, so a chain that links into another's
-//! stops as one that links back into its own does.
+//! and the pinned `sfdisk` refuses to write a second extended partition (observed). A chain that
+//! links into another's reads its EBRs again, and its logical partitions take numbers of their own
+//! there, as the kernel's do (observed). One bound on how many EBRs are read serves every chain.
+//! After a chain that links back, the chains that follow are not read, with an anomaly: the kernel
+//! gives their partitions no number (observed).
 //!
 //! # In front of a GPT
 //!
@@ -90,6 +117,9 @@ const BOOTABLE: u8 = 0x80;
 /// The type of the record that marks a GPT.
 const PROTECTIVE: u8 = 0xEE;
 
+/// The number the first logical partition takes.
+const FIRST_LOGICAL: u32 = 5;
+
 /// The types of an extended partition.
 const EXTENDED: [u8; 3] = [0x05, 0x0F, 0x85];
 
@@ -116,6 +146,11 @@ impl Record {
 
     fn in_use(self) -> bool {
         self.system_id != 0 && self.sectors != 0
+    }
+
+    /// Whether the record names a region, whatever its type.
+    fn is_sized(self) -> bool {
+        self.sectors != 0
     }
 
     fn is_extended(self) -> bool {
@@ -152,10 +187,11 @@ impl Sector {
             signature: get_u32(sector, DISK_SIGNATURE),
             records: std::array::from_fn(|slot| Record::read(sector, slot)),
         };
-        let mut used = parsed.used().peekable();
-        let ok = used.peek().is_some()
-            && used.all(|(_, r)| r.start != 0 && matches!(r.boot, 0 | BOOTABLE));
-        drop(used);
+        let used: Vec<Record> = parsed.used().map(|(_, record)| record).collect();
+        let heads_a_volume = matches!(used[..], [only] if only.start == 0);
+        let ok = !used.is_empty()
+            && !heads_a_volume
+            && used.iter().all(|r| matches!(r.boot, 0 | BOOTABLE));
         ok.then_some(parsed)
     }
 
@@ -167,6 +203,11 @@ impl Sector {
     /// Each record in use, with its slot's number from 1.
     fn used(&self) -> impl Iterator<Item = (u32, Record)> + '_ {
         (1..).zip(self.records).filter(|(_, r)| r.in_use())
+    }
+
+    /// Each record that names a region, one of type zero among them, with its slot's number.
+    fn sized(&self) -> impl Iterator<Item = (u32, Record)> + '_ {
+        (1..).zip(self.records).filter(|(_, r)| r.is_sized())
     }
 }
 
@@ -182,7 +223,7 @@ fn record_at<R>(disk: &Disk<R>, number: u32) -> u64 {
 /// # Errors
 ///
 /// [`LocateError::Io`] where the source fails, and [`LocateError::LimitExceeded`] where the
-/// chain holds more than [`MAX_ENTRIES`] EBRs.
+/// chains hold more than [`MAX_ENTRIES`] EBRs or logical partitions.
 pub(crate) fn table<R: Read + Seek>(
     disk: &mut Disk<R>,
     sector: &Sector,
@@ -191,7 +232,7 @@ pub(crate) fn table<R: Read + Seek>(
     read_table(disk, sector, block, MAX_ENTRIES)
 }
 
-/// [`table`], reading at most `cap` EBRs.
+/// [`table`], reading at most `cap` EBRs and `cap` logical partitions.
 fn read_table<R: Read + Seek>(
     disk: &mut Disk<R>,
     sector: &Sector,
@@ -201,9 +242,19 @@ fn read_table<R: Read + Seek>(
     let mut anomalies = Vec::new();
     let mut primaries = Vec::new();
     let mut extended: Vec<(u32, Record)> = Vec::new();
-    for (number, record) in sector.used() {
+    for (number, record) in sector.sized() {
         let entry_at = record_at(disk, number);
         let start = u64::from(record.start);
+        if record.system_id == 0 {
+            anomalies.push(untyped(entry_at, format_args!("record {number}")));
+        }
+        if start == 0 {
+            anomalies.push(Anomaly::new(
+                AnomalyKind::OverTable,
+                entry_at,
+                format!("record {number} begins at sector 0, which holds the table"),
+            ));
+        }
         let Some((offset, len)) = super::region(disk, start, u64::from(record.sectors), block)
         else {
             anomalies.push(Anomaly::new(
@@ -240,13 +291,24 @@ fn read_table<R: Read + Seek>(
         });
     }
     let mut chains = Chains {
-        number: 5,
-        read: HashSet::new(),
+        number: FIRST_LOGICAL,
         reads: 0,
+        looped: None,
         cap,
     };
     let mut logicals = Vec::new();
     for (number, record) in extended {
+        if let Some(looped) = chains.looped {
+            anomalies.push(Anomaly::new(
+                AnomalyKind::Chain,
+                record_at(disk, number),
+                format!(
+                    "the chain of the extended partition in slot {number} is not read, since the \
+                     one in slot {looped} links back into itself"
+                ),
+            ));
+            continue;
+        }
         logicals.extend(chain(
             disk,
             number,
@@ -270,17 +332,78 @@ fn read_table<R: Read + Seek>(
     })
 }
 
+/// A record of type zero that counts sectors, `named` as a message names it.
+fn untyped(entry_at: u64, named: std::fmt::Arguments<'_>) -> Anomaly {
+    Anomaly::new(
+        AnomalyKind::Untyped,
+        entry_at,
+        format!("{named} counts sectors and is of type 0x00, which marks a record unused"),
+    )
+}
+
 /// What one MBR's chains share as each is read in turn: the number the next logical partition
-/// takes, the EBRs read, and the bound on how many are.
+/// takes, how many EBRs have been read, the slot of the extended partition whose chain links back
+/// into itself, and the bound on the EBRs and the logical partitions.
 struct Chains {
     number: u32,
-    read: HashSet<u64>,
     reads: u32,
+    looped: Option<u32>,
     cap: u32,
 }
 
+impl Chains {
+    /// The limit reached at more than `cap` of `what`, in the extended partition in `slot`.
+    fn past(&self, what: &str, slot: u32) -> LocateError {
+        LocateError::LimitExceeded {
+            scheme: Scheme::Mbr,
+            detail: format!(
+                "the chains hold more than {} {what}, the last read in the extended partition in \
+                 slot {slot}",
+                self.cap
+            ),
+        }
+    }
+}
+
+/// An EBR's four records, read as the module documentation sets out.
+struct Ebr {
+    records: [Record; 4],
+    /// The slot, from 0, of the record that links to the next EBR.
+    link: Option<usize>,
+}
+
+impl Ebr {
+    fn read(sector: &[u8]) -> Ebr {
+        let records: [Record; 4] = std::array::from_fn(|slot| Record::read(sector, slot));
+        Ebr {
+            records,
+            link: records.iter().position(|r| r.is_sized() && r.is_extended()),
+        }
+    }
+
+    /// Whether each record is where the format puts it: a logical partition in the first, a link in
+    /// the second, and nothing in the other two. Either of the first two may be unused.
+    fn is_regular(&self) -> bool {
+        let [logical, link, third, fourth] = self.records;
+        !(logical.is_sized() && logical.is_extended())
+            && (!link.is_sized() || link.is_extended())
+            && !third.is_sized()
+            && !fourth.is_sized()
+    }
+
+    /// Each record in slot order, in words.
+    fn words(&self) -> String {
+        let words = self.records.map(|r| match (r.is_sized(), r.is_extended()) {
+            (false, _) => "nothing",
+            (true, true) => "a link",
+            (true, false) => "a partition",
+        });
+        words.join(", ")
+    }
+}
+
 /// The logical partitions the chain of the extended partition `record`, numbered `slot`,
-/// holds, counting in `block`-byte blocks, read after the chains `chains` has read.
+/// holds, counting in `block`-byte blocks, numbered on from the chains `chains` has read.
 fn chain<R: Read + Seek>(
     disk: &mut Disk<R>,
     slot: u32,
@@ -292,8 +415,15 @@ fn chain<R: Read + Seek>(
     let first = u64::from(record.start);
     // One past the extended partition's last sector. Two 32-bit numbers, so no wrap.
     let end = first + u64::from(record.sectors);
+    let room = format!(
+        "its extended partition, sectors {first} to {}",
+        end.saturating_sub(1)
+    );
     let mut logicals = Vec::new();
+    let mut read = HashSet::new();
     let mut ebr = first;
+    // The sectors the record naming this EBR counts, from the EBR.
+    let mut extent = u64::from(record.sectors);
     loop {
         let ebr_at = disk.at(ebr, block).unwrap_or(u64::MAX);
         let stop = |detail: String| {
@@ -303,22 +433,16 @@ fn chain<R: Read + Seek>(
                 format!("{detail}, and the chain stops there"),
             )
         };
-        if !chains.read.insert(ebr) {
+        if !read.insert(ebr) {
             anomalies.push(stop(format!(
                 "a link names the EBR at sector {ebr}, which has been read"
             )));
+            chains.looped = Some(slot);
             break;
         }
         chains.reads += 1;
         if chains.reads > chains.cap {
-            return Err(LocateError::LimitExceeded {
-                scheme: Scheme::Mbr,
-                detail: format!(
-                    "the chains hold more than {} EBRs, the last read in the extended partition \
-                     in slot {slot}",
-                    chains.cap
-                ),
-            });
+            return Err(chains.past("EBRs", slot));
         }
         let bytes = match crate::io::offset_of(0, ebr, u64::from(block)) {
             Some(at) => disk.read(at, SECTOR as usize)?,
@@ -336,61 +460,104 @@ fn chain<R: Read + Seek>(
             )));
             break;
         }
-        let logical = Record::read(&bytes, 0);
-        let link = Record::read(&bytes, 1);
-        if logical.in_use() {
-            let number = chains.number;
-            let entry_at = ebr_at.saturating_add(RECORDS as u64);
-            let start = ebr + u64::from(logical.start);
+        let held = Ebr::read(&bytes);
+        if !held.is_regular() {
+            anomalies.push(Anomaly::new(
+                AnomalyKind::ChainLayout,
+                ebr_at,
+                format!(
+                    "the EBR at sector {ebr} holds, in slot order, {}, where one holds a partition, \
+                     a link, nothing, nothing",
+                    held.words()
+                ),
+            ));
+        }
+        for (at, logical) in held.records.into_iter().enumerate() {
+            if !logical.is_sized() || logical.is_extended() {
+                continue;
+            }
+            let entry_at = ebr_at.saturating_add((RECORDS + RECORD_BYTES * at) as u64);
+            let within = u64::from(logical.start);
+            let start = ebr + within;
             let sectors = u64::from(logical.sectors);
-            match super::region(disk, start, sectors, block) {
-                Some((offset, len)) => {
-                    if logical.start == 0 || start + sectors > end {
-                        anomalies.push(Anomaly::new(
-                            AnomalyKind::OutOfRange,
-                            entry_at,
-                            format!(
-                                "logical partition {number}, {sectors} sectors from sector \
-                                 {start}, lies outside its extended partition, sectors {first} \
-                                 to {}",
-                                end - 1
-                            ),
-                        ));
-                    }
-                    logicals.push(Listed {
-                        partition: Partition {
-                            number,
-                            offset,
-                            len,
-                            entry: logical.entry(Role::Logical),
-                        },
-                        entry_at,
-                    });
-                }
-                None => anomalies.push(Anomaly::new(
+            let outside = start + sectors > end;
+            if at >= 2 && (outside || within + sectors > extent) {
+                anomalies.push(Anomaly::new(
+                    AnomalyKind::OutOfRange,
+                    entry_at,
+                    format!(
+                        "record {} of the EBR at sector {ebr}, {sectors} sectors from sector \
+                         {start}, lies outside {}, and is not listed",
+                        at + 1,
+                        if outside {
+                            room.clone()
+                        } else {
+                            format!("the {extent} sectors its EBR's link counts")
+                        }
+                    ),
+                ));
+                continue;
+            }
+            let number = chains.number;
+            if number - FIRST_LOGICAL >= chains.cap {
+                return Err(chains.past("logical partitions", slot));
+            }
+            chains.number += 1;
+            if logical.system_id == 0 {
+                anomalies.push(untyped(
+                    entry_at,
+                    format_args!("logical partition {number}"),
+                ));
+            }
+            let Some((offset, len)) = super::region(disk, start, sectors, block) else {
+                anomalies.push(Anomaly::new(
                     AnomalyKind::OutOfRange,
                     entry_at,
                     format!(
                         "logical partition {number}, from sector {start}, leaves the 64-bit \
                          range and is not listed"
                     ),
-                )),
+                ));
+                continue;
+            };
+            if within == 0 || outside {
+                anomalies.push(Anomaly::new(
+                    AnomalyKind::OutOfRange,
+                    entry_at,
+                    format!(
+                        "logical partition {number}, {sectors} sectors from sector {start}, lies \
+                         {}",
+                        if outside {
+                            format!("outside {room}")
+                        } else {
+                            "over its own EBR".to_string()
+                        }
+                    ),
+                ));
             }
-            chains.number += 1;
+            logicals.push(Listed {
+                partition: Partition {
+                    number,
+                    offset,
+                    len,
+                    entry: logical.entry(Role::Logical),
+                },
+                entry_at,
+            });
         }
-        if !link.in_use() {
+        let Some(link) = held.link else {
             break;
-        }
-        let next = first + u64::from(link.start);
+        };
+        let next = first + u64::from(held.records[link].start);
         if next >= end {
-            anomalies.push(stop(format!(
-                "the EBR at sector {ebr} links to sector {next}, outside its extended \
-                 partition, sectors {first} to {}",
-                end - 1
-            )));
-            break;
+            anomalies.push(Anomaly::new(
+                AnomalyKind::OutOfRange,
+                ebr_at.saturating_add((RECORDS + RECORD_BYTES * link) as u64),
+                format!("the EBR at sector {ebr} links to sector {next}, outside {room}"),
+            ));
         }
         ebr = next;
+        extent = u64::from(held.records[link].sectors);
     }
     Ok(logicals)
 }
@@ -623,17 +790,19 @@ mod tests {
             d
         };
         let empty = mbr_disk(1 << 20, &[]);
+        let untyped = mbr_disk(1 << 20, &[(1, 0, 2048, 16)]);
+        // A record for the whole region is the one a volume's own boot sector holds.
         let at_zero = mbr_disk(1 << 20, &[(1, 0x83, 0, 16)]);
         let boot_byte = {
             let mut d = mbr_disk(1 << 20, &[(1, 0x83, 2048, 16)]);
             d[446] = 0x6F;
             d
         };
-        for disk in [unsigned, empty, at_zero, boot_byte] {
+        for disk in [unsigned, empty, untyped, at_zero, boot_byte] {
             assert_eq!(locate(Cursor::new(&disk)), Err(LocateError::NoTable));
         }
         // A boot sector whose code fills the record area is no table either, where its bytes
-        // name a record that begins at sector 0 or carries a boot indicator a record does not.
+        // name a record that carries a boot indicator a record does not.
         let mut code = vec![0u8; 1 << 20];
         for (i, b) in code[..510].iter_mut().enumerate() {
             *b = (i * 7) as u8;
@@ -668,13 +837,16 @@ mod tests {
         );
         let mut unsigned = chained(0x05, 2);
         unsigned[55296 * 512 + 510] = 0;
-        for (disk, detail) in [
+        for (disk, met, detail) in [
+            // The link leads to the source's end too, where no EBR is.
             (
                 leaves,
+                &[AnomalyKind::OutOfRange, AnomalyKind::Chain][..],
                 "links to sector 131072, outside its extended partition",
             ),
             (
                 unsigned,
+                &[AnomalyKind::Chain],
                 "the EBR at sector 55296 does not end in 0x55 0xAA",
             ),
         ] {
@@ -683,7 +855,7 @@ mod tests {
                 starts(&table),
                 [(1, 2048), (2, 18432), (5, 20480), (6, 38912)]
             );
-            assert_eq!(kinds(&table), [AnomalyKind::Chain]);
+            assert_eq!(kinds(&table), met);
             assert!(
                 table.anomalies[0].detail.contains(detail),
                 "{}",
@@ -760,9 +932,9 @@ mod tests {
     }
 
     #[test]
-    fn a_chain_that_names_an_ebr_another_chain_read_stops_there() {
-        // A second extended record over the first's sectors: its chain's first EBR is the first
-        // chain's, so its logical partition is not listed again under another number.
+    fn an_ebr_in_two_chains_is_read_in_each() {
+        // A second extended record over the first's sectors: the kernel numbers its chain's
+        // logical partition again (observed).
         let mut disk = mbr_disk(
             64 << 20,
             &[
@@ -775,13 +947,369 @@ mod tests {
         let table = locate(Cursor::new(&disk)).expect("an MBR");
         assert_eq!(
             starts(&table),
-            [(1, 2048), (2, 18432), (3, 18432), (5, 20480)]
+            [(1, 2048), (2, 18432), (3, 18432), (5, 20480), (6, 20480)]
         );
-        assert!(
-            kinds(&table).contains(&AnomalyKind::Chain),
-            "{:?}",
-            table.anomalies
+        assert_eq!(
+            kinds(&table),
+            [
+                AnomalyKind::SecondExtended,
+                AnomalyKind::Overlap,
+                AnomalyKind::Overlap
+            ]
         );
+    }
+
+    #[test]
+    fn a_chain_after_one_that_links_back_is_not_read() {
+        // The kernel numbers the loop's partitions to 255 and the second chain's not at all
+        // (observed), so no number here names a region other than its own.
+        let mut disk = two_extended();
+        ebr(&mut disk, 18432, (0x83, 2048, 8000), (0x05, 18432, 18432));
+        ebr(&mut disk, 36864, (0x83, 2048, 8000), (0x05, 0, 18432));
+        let table = locate(Cursor::new(&disk)).expect("an MBR");
+        assert_eq!(
+            starts(&table),
+            [(1, 2048), (2, 18432), (3, 55296), (5, 20480), (6, 38912)]
+        );
+        assert_eq!(
+            kinds(&table),
+            [
+                AnomalyKind::SecondExtended,
+                AnomalyKind::Chain,
+                AnomalyKind::Chain
+            ]
+        );
+        assert_eq!(table.anomalies[2].offset, 446 + 32);
+        assert_eq!(
+            table.anomalies[2].detail,
+            "the chain of the extended partition in slot 3 is not read, since the one in slot 2 \
+             links back into itself"
+        );
+    }
+
+    /// One EBR record in a slot from 1: `(slot, type, start, sectors)`.
+    type InSlot = (usize, u8, u32, u32);
+
+    /// An MBR of 131,072 sectors: a primary partition from 2048, and an extended one of `room`
+    /// sectors from 18432 whose chain is `ebrs`, each an EBR's sector and its records.
+    fn arranged(room: u32, ebrs: &[(u32, &[InSlot])]) -> Vec<u8> {
+        let mut disk = mbr_disk(64 << 20, &[(1, 0x83, 2048, 16384), (2, 0x05, 18432, room)]);
+        for &(sector, records) in ebrs {
+            let at = sector as usize * 512;
+            let ebr = &mut disk[at..at + 512];
+            for &(slot, system_id, start, sectors) in records {
+                put_record(ebr, slot, 0, system_id, start, sectors);
+            }
+            ebr[510..512].copy_from_slice(&BOOT_SIGNATURE);
+        }
+        disk
+    }
+
+    /// The logical partitions of [`arranged`]'s disk, each its number and its first sector, and
+    /// the kinds of anomaly it is read with.
+    fn arrangement(room: u32, ebrs: &[(u32, &[InSlot])]) -> (Vec<(u32, u64)>, Vec<AnomalyKind>) {
+        let table = locate(Cursor::new(arranged(room, ebrs))).expect("an MBR");
+        let (outer, logical) = starts(&table).into_iter().partition(|p| p.0 < 5);
+        let outer: Vec<(u32, u64)> = outer;
+        assert_eq!(outer, [(1, 2048), (2, 18432)]);
+        (logical, kinds(&table))
+    }
+
+    /// The extended partition's room on the disks the kernel was given.
+    const ROOM: u32 = 110_000;
+
+    #[test]
+    fn an_ebrs_records_are_told_apart_by_type_in_whichever_slots_they_are() {
+        // The kernel gives each of these arrangements the same two logical partitions (observed,
+        // and the pinned `sfdisk` lists them so).
+        for link in 1..=4 {
+            for logical in (1..=4).filter(|&slot| slot != link) {
+                let (found, met) = arrangement(
+                    ROOM,
+                    &[
+                        (
+                            18432,
+                            &[(link, 0x05, 18432, 18432), (logical, 0x83, 2048, 8000)],
+                        ),
+                        (36864, &[(1, 0x83, 2048, 8000)]),
+                    ],
+                );
+                assert_eq!(found, [(5, 20480), (6, 38912)], "{link} {logical}");
+                let documented = (logical, link) == (1, 2);
+                let expected: &[AnomalyKind] = if documented {
+                    &[]
+                } else {
+                    &[AnomalyKind::ChainLayout]
+                };
+                assert_eq!(met, expected, "{link} {logical}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_arrangement_of_an_ebr_takes_the_kernels_numbers() {
+        use AnomalyKind::{Chain, ChainLayout, OutOfRange, Untyped};
+        const LAST: &[InSlot] = &[(1, 0x83, 2048, 8000)];
+        /// What an EBR arrangement is, its extended partition's room, its EBRs, the logical
+        /// partitions the kernel gives it (observed, each on a virtual disk), and the anomalies
+        /// it is read with.
+        type Row = (
+            &'static str,
+            u32,
+            &'static [(u32, &'static [InSlot])],
+            &'static [(u32, u64)],
+            &'static [AnomalyKind],
+        );
+        let rows: &[Row] = &[
+            (
+                "a middle logical of type 0 that counts sectors",
+                ROOM,
+                &[
+                    (18432, &[(1, 0x83, 2048, 8000), (2, 5, 18432, 18432)]),
+                    (36864, &[(1, 0, 2048, 8000), (2, 5, 36864, 18432)]),
+                    (55296, LAST),
+                ],
+                &[(5, 20480), (6, 38912), (7, 57344)],
+                &[Untyped],
+            ),
+            (
+                "a middle EBR with a link alone",
+                ROOM,
+                &[
+                    (18432, &[(1, 0x83, 2048, 8000), (2, 5, 18432, 18432)]),
+                    (36864, &[(2, 5, 36864, 18432)]),
+                    (55296, LAST),
+                ],
+                &[(5, 20480), (6, 57344)],
+                &[],
+            ),
+            (
+                "a second record of a type that is not extended",
+                ROOM,
+                &[
+                    (18432, &[(1, 0x83, 2048, 8000), (2, 0x83, 18432, 18432)]),
+                    (36864, LAST),
+                ],
+                &[(5, 20480), (6, 36864)],
+                &[ChainLayout],
+            ),
+            (
+                "a logical partition in the third record",
+                ROOM,
+                &[
+                    (
+                        18432,
+                        &[
+                            (1, 0x83, 2048, 1000),
+                            (2, 5, 18432, 18432),
+                            (3, 0x83, 4096, 1000),
+                        ],
+                    ),
+                    (36864, LAST),
+                ],
+                &[(5, 20480), (6, 22528), (7, 38912)],
+                &[ChainLayout],
+            ),
+            (
+                "a type 0 record in the third slot",
+                ROOM,
+                &[
+                    (
+                        18432,
+                        &[
+                            (1, 0x83, 2048, 1000),
+                            (2, 5, 18432, 18432),
+                            (3, 0, 6000, 1000),
+                        ],
+                    ),
+                    (36864, LAST),
+                ],
+                &[(5, 20480), (6, 24432), (7, 38912)],
+                &[ChainLayout, Untyped],
+            ),
+            (
+                "four logical partitions and no link",
+                ROOM,
+                &[(
+                    18432,
+                    &[
+                        (1, 0x83, 2048, 100),
+                        (2, 0x83, 3000, 100),
+                        (3, 0x83, 4000, 100),
+                        (4, 0x83, 5000, 100),
+                    ],
+                )],
+                &[(5, 20480), (6, 21432), (7, 22432), (8, 23432)],
+                &[ChainLayout],
+            ),
+            (
+                "two links, the first one followed",
+                ROOM,
+                &[
+                    (
+                        18432,
+                        &[
+                            (1, 0x83, 2048, 8000),
+                            (2, 5, 36864, 18432),
+                            (3, 5, 18432, 18432),
+                        ],
+                    ),
+                    (36864, LAST),
+                    (55296, LAST),
+                ],
+                &[(5, 20480), (6, 57344)],
+                &[ChainLayout],
+            ),
+            (
+                "a link that counts no sectors before one that does",
+                ROOM,
+                &[
+                    (
+                        18432,
+                        &[
+                            (1, 0x83, 2048, 8000),
+                            (2, 5, 18432, 0),
+                            (3, 5, 36864, 18432),
+                        ],
+                    ),
+                    (36864, LAST),
+                    (55296, LAST),
+                ],
+                &[(5, 20480), (6, 57344)],
+                &[ChainLayout],
+            ),
+            (
+                "a third record that ends where its extended partition does",
+                ROOM,
+                &[(18432, &[(1, 0x83, 2048, 8000), (3, 0x83, 109_000, 1000)])],
+                &[(5, 20480), (6, 127_432)],
+                &[ChainLayout],
+            ),
+            (
+                "a third record a sector past its extended partition's end",
+                ROOM,
+                &[(18432, &[(1, 0x83, 2048, 8000), (3, 0x83, 109_001, 1000)])],
+                &[(5, 20480)],
+                &[ChainLayout, OutOfRange],
+            ),
+            (
+                "a third record that ends where the sectors its EBR's link counts do",
+                ROOM,
+                &[
+                    (18432, &[(1, 0x83, 2048, 8000), (2, 5, 18432, 18432)]),
+                    (36864, &[(1, 0x83, 2048, 8000), (3, 0x83, 17432, 1000)]),
+                ],
+                &[(5, 20480), (6, 38912), (7, 54296)],
+                &[ChainLayout],
+            ),
+            (
+                "a third record a sector past what its EBR's link counts",
+                ROOM,
+                &[
+                    (18432, &[(1, 0x83, 2048, 8000), (2, 5, 18432, 18432)]),
+                    (36864, &[(1, 0x83, 2048, 8000), (3, 0x83, 17433, 1000)]),
+                ],
+                &[(5, 20480), (6, 38912)],
+                &[ChainLayout, OutOfRange],
+            ),
+            (
+                "a third record within what its link counts, past the extended partition's end",
+                39000,
+                &[
+                    (18432, &[(1, 0x83, 2048, 8000), (2, 5, 18432, 50000)]),
+                    (36864, &[(1, 0x83, 2048, 8000), (3, 0x83, 20000, 1000)]),
+                ],
+                &[(5, 20480), (6, 38912)],
+                &[ChainLayout, OutOfRange],
+            ),
+            (
+                "a second record past the extended partition's end",
+                30000,
+                &[
+                    (18432, &[(1, 0x83, 2048, 8000), (2, 5, 18432, 18432)]),
+                    (36864, &[(1, 0x83, 2048, 8000), (2, 0x83, 30000, 1000)]),
+                ],
+                &[(5, 20480), (6, 38912), (7, 66864)],
+                &[ChainLayout, OutOfRange],
+            ),
+            (
+                "a link that leaves the extended partition",
+                18432,
+                &[
+                    (18432, &[(1, 0x83, 2048, 8000), (2, 5, 18432, 18432)]),
+                    (36864, LAST),
+                ],
+                &[(5, 20480), (6, 38912)],
+                &[OutOfRange, OutOfRange],
+            ),
+            (
+                "a link to its own EBR",
+                ROOM,
+                &[(18432, &[(1, 0x83, 2048, 8000), (2, 5, 0, 18432)])],
+                &[(5, 20480)],
+                &[Chain],
+            ),
+            (
+                "a logical partition over its own EBR",
+                ROOM,
+                &[
+                    (
+                        18432,
+                        &[
+                            (1, 0x83, 2048, 8000),
+                            (2, 5, 18432, 18432),
+                            (3, 0x83, 0, 1000),
+                        ],
+                    ),
+                    (36864, LAST),
+                ],
+                &[(5, 20480), (6, 18432), (7, 38912)],
+                &[ChainLayout, OutOfRange],
+            ),
+        ];
+        for &(what, room, ebrs, logicals, met) in rows {
+            let (found, kinds) = arrangement(room, ebrs);
+            assert_eq!(found, logicals, "{what}");
+            assert_eq!(kinds, met, "{what}");
+        }
+        // The whole message for one, which names each record in words.
+        let table = locate(Cursor::new(arranged(rows[3].1, rows[3].2))).expect("an MBR");
+        assert_eq!(
+            table.anomalies[0].to_string(),
+            "chain layout (conformance) at byte 9437184: the EBR at sector 18432 holds, in slot \
+             order, a partition, a link, a partition, nothing, where one holds a partition, a link, \
+             nothing, nothing"
+        );
+    }
+
+    #[test]
+    fn a_primary_record_of_type_zero_that_counts_sectors_is_listed_with_an_anomaly() {
+        // The kernel and the pinned `sfdisk` both number it (observed).
+        let disk = mbr_disk(
+            32 << 20,
+            &[
+                (1, 0x83, 2048, 16384),
+                (2, 0, 20000, 1000),
+                (3, 0x83, 40000, 1000),
+            ],
+        );
+        let table = locate(Cursor::new(&disk)).expect("an MBR");
+        assert_eq!(starts(&table), [(1, 2048), (2, 20000), (3, 40000)]);
+        assert_eq!(kinds(&table), [AnomalyKind::Untyped]);
+        assert_eq!(table.anomalies[0].severity, Severity::Conformance);
+        assert_eq!(table.anomalies[0].offset, 446 + 16);
+    }
+
+    #[test]
+    fn a_record_from_sector_0_beside_others_is_a_partition_with_an_anomaly() {
+        // The table `xorriso` writes for an ISO 9660 image with an EFI system partition appended
+        // (observed): the volume from sector 0, then the partition after it.
+        let disk = mbr_disk(4 << 20, &[(1, 0x83, 0, 724), (2, 0xEF, 724, 4096)]);
+        let table = locate(Cursor::new(&disk)).expect("an MBR");
+        assert_eq!(starts(&table), [(1, 0), (2, 724)]);
+        assert_eq!(kinds(&table), [AnomalyKind::OverTable]);
+        assert_eq!(table.anomalies[0].severity, Severity::Conformance);
+        assert_eq!(table.anomalies[0].offset, 446);
     }
 
     #[test]
@@ -800,6 +1328,26 @@ mod tests {
         assert_eq!(
             detail,
             "the chains hold more than 2 EBRs, the last read in the extended partition in slot 2"
+        );
+
+        // An EBR may hold four logical partitions, and they are bounded as the EBRs are.
+        let disk = arranged(
+            ROOM,
+            &[(18432, &[(1, 0x83, 2048, 100), (2, 0x83, 3000, 100)])],
+        );
+        let sector = Sector::parse(&disk[..512]).expect("an MBR");
+        let mut region =
+            Disk::open(Cursor::new(&disk), &crate::DetectOptions::new()).expect("open");
+        assert!(read_table(&mut region, &sector, SECTOR, 2).is_ok());
+        let Err(LocateError::LimitExceeded { detail, .. }) =
+            read_table(&mut region, &sector, SECTOR, 1)
+        else {
+            panic!("a limit")
+        };
+        assert_eq!(
+            detail,
+            "the chains hold more than 1 logical partitions, the last read in the extended \
+             partition in slot 2"
         );
     }
 }

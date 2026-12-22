@@ -2089,9 +2089,15 @@ names it by:
 
 - A GPT partition is its entry's index, from 1.
 - An MBR record is its slot, from 1 to 4, and a logical partition is its place in the chain,
-  from 5. An empty slot's number goes unused.
+  from 5. An empty slot's number goes unused. A record of type 0 that counts sectors is numbered,
+  and so is each record of a chain laid out otherwise than the format has it. The standard error
+  names both.
 - An APM partition is its entry's index in the map, from 1. The map's own entry and each entry
   for free space are numbered too.
+
+A hybrid installer image can hold an MBR whose first record covers its ISO 9660 volume, from
+sector 0, beside one for the EFI system partition. Both are listed. Where such a record is the
+only one, the sector is the boot sector of the volume it covers, and the volume is the answer.
 
 An extended partition is listed with its slot. Its region begins with the chain's first EBR,
 which reads as an MBR of its own, so `detect` answers `mbr` for it. A table inside a partition

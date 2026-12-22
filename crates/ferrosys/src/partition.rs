@@ -74,8 +74,8 @@
 //! Every count a table holds is the image's own claim, and each is read within a bound:
 //! - a GPT's entry array lies between its header and the partitions, as the specification
 //!   places it, and holds at most eight mebibytes of entries;
-//! - an MBR's chain stops where it names an EBR read already or leaves its extended partition,
-//!   and its chains are read to 65,536 EBRs at most between them;
+//! - an MBR's chain stops where it names an EBR it has read, and its chains are read to 65,536
+//!   EBRs and 65,536 logical partitions at most between them;
 //! - an APM's map holds the entries its first entry counts, and at most 65,536.
 //!
 //! A count past its bound is [`LocateError::LimitExceeded`]. A partition that runs past the
@@ -217,8 +217,7 @@ pub enum Role {
     /// A record in sector 0 naming an extended partition: the container a chain of logical
     /// partitions is in. Its region is the record's whole extent.
     Extended,
-    /// A logical partition, named by the first record of an EBR in an extended partition's
-    /// chain.
+    /// A logical partition, named by a record of an EBR in an extended partition's chain.
     Logical,
 }
 
@@ -316,16 +315,28 @@ pub enum AnomalyKind {
     /// A valid GPT lies behind an MBR with no `0xEE` record. The anomaly lists its partitions.
     StaleGpt,
     /// A partition lies outside the room its table gives partitions: a GPT's usable blocks, or
-    /// the extended partition a logical one is in. An entry that ends before it begins, or
-    /// whose extent leaves the 64-bit range, is not listed.
+    /// the extended partition a logical one is in, which a link of its chain may leave too. An
+    /// entry that ends before it begins, or whose extent leaves the 64-bit range, is not listed,
+    /// and neither is a third or fourth record of an EBR that lies outside the sectors the EBR has.
     OutOfRange,
     /// Two partitions overlap.
     Overlap,
     /// A partition runs past the source's end, and its region ends there.
     PastEnd,
-    /// An MBR's chain of logical partitions stops early: at an EBR with no signature, at a link
-    /// that leaves the extended partition, or at a link to an EBR already read.
+    /// An MBR's chain of logical partitions stops early: at an EBR with no signature, at one past
+    /// the source's end, or at a link to an EBR already read. A chain after one that links back is
+    /// not read.
     Chain,
+    /// An EBR holds something other than a logical partition in its first record and a link to the
+    /// next EBR in its second. It is read as the Linux kernel reads one (observed), so each
+    /// logical partition keeps the kernel's number.
+    ChainLayout,
+    /// An MBR record that counts sectors has the type `0x00`, which marks a record unused. It is
+    /// listed, since the Linux kernel makes a partition of it (observed).
+    Untyped,
+    /// A record of an MBR begins at sector 0, which holds the table, beside others. It is listed,
+    /// as a hybrid installer image's record for its whole ISO 9660 volume is.
+    OverTable,
     /// An MBR holds more than one extended partition. Each one's chain is read, in slot order,
     /// and the anomaly is at each record after the first.
     SecondExtended,
@@ -356,6 +367,9 @@ impl AnomalyKind {
             AnomalyKind::Overlap => "overlap",
             AnomalyKind::PastEnd => "past end",
             AnomalyKind::Chain => "chain",
+            AnomalyKind::ChainLayout => "chain layout",
+            AnomalyKind::Untyped => "untyped",
+            AnomalyKind::OverTable => "over table",
             AnomalyKind::SecondExtended => "second extended",
             AnomalyKind::MapCount => "map count",
             AnomalyKind::MapEnd => "map end",
@@ -372,6 +386,9 @@ impl AnomalyKind {
             | AnomalyKind::ProtectiveMbr
             | AnomalyKind::HybridMbr
             | AnomalyKind::StaleGpt
+            | AnomalyKind::ChainLayout
+            | AnomalyKind::Untyped
+            | AnomalyKind::OverTable
             | AnomalyKind::SecondExtended => Severity::Conformance,
             AnomalyKind::PrimaryHeader
             | AnomalyKind::BackupHeader
