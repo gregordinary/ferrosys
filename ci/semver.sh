@@ -45,12 +45,15 @@ if ! grep -qE "$release" <<<"$tags"; then
 fi
 
 # The newest of the tags matching `pattern`, fetched where origin alone holds it; empty where
-# none matches.
+# none matches, and a failure where the fetch fails. Each fetch runs with git's automatic
+# maintenance off: that runs on in the background and rewrites `.git/shallow`, and a second
+# fetch reading the file at that moment stops with "shallow file has changed since we read it".
 newest() {
     local tag
     tag="$(grep -E "$1" <<<"$tags" | sort -V | tail -1 || true)"
     if [ -n "$tag" ] && [ "$remote" = 1 ] && ! git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
-        git fetch --quiet --depth 1 origin "refs/tags/$tag:refs/tags/$tag"
+        git -c maintenance.auto=false fetch --quiet --depth 1 origin \
+            "refs/tags/$tag:refs/tags/$tag" || return 1
     fi
     echo "$tag"
 }
