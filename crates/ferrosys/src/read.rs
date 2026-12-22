@@ -3170,13 +3170,19 @@ impl<R: Read + Seek> Reader<R> {
                 JournalRecovery::Replay => reader.recover().map_err(|e| short.unwrap_or(e))?,
                 JournalRecovery::AsOnDisk => reader.read_as_on_disk()?,
             }
-        } else if let Some(fault @ ReadError::JournalHoldsTransactions { .. }) =
-            reader.journal_at_rest_fault()
-        {
-            // Read strictly, a filesystem whose log holds transactions it does not ask to
-            // have recovered is refused: what its home blocks hold may not be what it holds.
-            // A journal superblock that is damaged some other way is a scan's to report.
-            reader.pass(fault)?;
+        } else {
+            // What the look at the log goes past is about the journal alone, which no read of
+            // the filesystem rests on while it asks for no recovery, so it is a scan's to
+            // report.
+            let passed = reader.passed.clone();
+            let fault = reader.journal_at_rest_fault();
+            reader.passed = passed;
+            if let Some(fault @ ReadError::JournalHoldsTransactions { .. }) = fault {
+                // Read strictly, a filesystem whose log holds transactions it does not ask to
+                // have recovered is refused: what its home blocks hold may not be what it
+                // holds.
+                reader.pass(fault)?;
+            }
         }
         // A filesystem whose source ends before its last block is not all there, which every
         // read of it is held to as a scan is. The length is the one a recovery leaves:
@@ -17307,6 +17313,29 @@ mod tests {
         );
         // And the open kept what it went past.
         assert_eq!(r.passed.findings().len(), 1);
+    }
+
+    #[test]
+    fn a_damaged_journal_inode_at_rest_is_a_scans_to_report_and_no_reads() {
+        // The journal of a filesystem that asks for no recovery holds nothing a read rests on,
+        // so opening one says nothing of a fault in it, under either policy.
+        let mut bytes = format(TreeBuilder::new(), 16 * MIB, opts())
+            .unwrap()
+            .into_bytes();
+        let at = inode_offset(&bytes, 8);
+        bytes[at + Inode::CHECKSUM_LO_OFFSET] ^= 0xff;
+        Reader::open(std::io::Cursor::new(bytes.as_slice())).expect("a strict open");
+        let lenient = OpenOptions::new().policy(ReadPolicy::Lenient);
+        let mut r = Reader::open_with(std::io::Cursor::new(bytes.as_slice()), &lenient).unwrap();
+        assert!(r.passed.is_empty(), "{:?}", r.passed);
+        let report = r.scan();
+        assert!(
+            report
+                .anomalies()
+                .iter()
+                .any(|a| a.location.inode == Some(8) || a.category == Category::Journal),
+            "{report:?}"
+        );
     }
 
     #[test]
