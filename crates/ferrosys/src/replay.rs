@@ -115,6 +115,17 @@ pub(crate) struct Skipped {
     pub computed: u32,
 }
 
+impl From<Skipped> for ReadError {
+    fn from(skipped: Skipped) -> Self {
+        ReadError::JournalCopyChecksum {
+            block: skipped.home,
+            sequence: skipped.sequence,
+            stored: skipped.stored,
+            computed: skipped.computed,
+        }
+    }
+}
+
 /// Which checksums the log carries.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Checksums {

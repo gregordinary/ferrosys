@@ -2882,8 +2882,16 @@ struct Recovery {
 
 /// Whether the journal was replayed.
 enum Outcome {
-    /// The log was replayed into the overlay. Any copy it skipped is listed, for a scan.
-    Replayed(JournalReplay, Vec<ReadError>),
+    /// The log was replayed into the overlay.
+    Replayed {
+        /// What the replay applied.
+        report: JournalReplay,
+        /// Each copy it skipped, for a scan.
+        skipped: Vec<ReadError>,
+        /// What is wrong with the superblock on disk, where the journal carries another in its
+        /// place, for a scan.
+        home: Vec<ReadError>,
+    },
     /// The log could not be replayed, and a lenient read went ahead without it.
     NotReplayed(ReadError),
     /// The read was opened under [`JournalRecovery::AsOnDisk`], and reads every block as its
@@ -3072,8 +3080,9 @@ impl<R: Read + Seek> Reader<R> {
     /// [`ReadError::UnsupportedLayout`] under either policy for a layout this reader does not
     /// place, `bigalloc` at a 1024-byte block. Under a strict policy, also
     /// [`ReadError::ChecksumMismatch`] where the image carries checksums and the superblock's
-    /// does not hold, and [`ReadError::SourceTooShort`] where the source ends before the
-    /// filesystem's last block; a lenient open keeps each as a deviation and reads on.
+    /// does not hold, and [`ReadError::SourceTooShort`] where the source ends before the last
+    /// block of the filesystem recovery leaves; a lenient open keeps each as a deviation and
+    /// reads on.
     ///
     /// Where the filesystem needs recovery and the policy is strict, also
     /// [`ReadError::JournalUnsupported`], [`ReadError::JournalMalformed`], or
@@ -3153,14 +3162,12 @@ impl<R: Read + Seek> Reader<R> {
         if let Some(fault) = reader.superblock_checksum_fault() {
             reader.pass(fault)?;
         }
-        // A filesystem whose source ends before its last block is not all there, which every
-        // read of it is held to as a scan is.
-        if let Some(fault) = reader.source_short_fault() {
-            reader.pass(fault)?;
-        }
         if needs_recovery {
+            // A log the source ends before is one no recovery reads, and where the source ends
+            // is what is wrong with it.
+            let short = reader.source_short_fault();
             match recovery {
-                JournalRecovery::Replay => reader.recover()?,
+                JournalRecovery::Replay => reader.recover().map_err(|e| short.unwrap_or(e))?,
                 JournalRecovery::AsOnDisk => reader.read_as_on_disk()?,
             }
         } else if let Some(fault @ ReadError::JournalHoldsTransactions { .. }) =
@@ -3169,6 +3176,14 @@ impl<R: Read + Seek> Reader<R> {
             // Read strictly, a filesystem whose log holds transactions it does not ask to
             // have recovered is refused: what its home blocks hold may not be what it holds.
             // A journal superblock that is damaged some other way is a scan's to report.
+            reader.pass(fault)?;
+        }
+        // A filesystem whose source ends before its last block is not all there, which every
+        // read of it is held to as a scan is. The length is the one a recovery leaves:
+        // observed, the pinned `e2fsck` recovers a journal whose superblock is a filesystem
+        // the source holds whole, over a home copy that records more blocks than there are,
+        // and calls what is left clean.
+        if let Some(fault) = reader.source_short_fault() {
             reader.pass(fault)?;
         }
         Ok(reader)
@@ -3698,16 +3713,7 @@ impl<R: Read + Seek> Reader<R> {
     /// Plan the replay, install it, and take the superblock it leaves.
     fn replay_journal(&mut self) -> Result<(), ReadError> {
         let replay = self.plan_replay()?;
-        let skipped: Vec<ReadError> = replay
-            .skipped
-            .iter()
-            .map(|s| ReadError::JournalCopyChecksum {
-                block: s.home,
-                sequence: s.sequence,
-                stored: s.stored,
-                computed: s.computed,
-            })
-            .collect();
+        let skipped: Vec<ReadError> = replay.skipped.iter().map(|&s| ReadError::from(s)).collect();
         for fault in &skipped {
             self.pass(fault.clone())?;
         }
@@ -3716,13 +3722,25 @@ impl<R: Read + Seek> Reader<R> {
             blocks: replay.copies.len() as u64,
             skipped: u32::try_from(skipped.len()).unwrap_or(u32::MAX),
         };
+        // The superblock on disk is what a driver opens, before it has a journal to recover.
+        let home = self.superblock_opening_faults();
         self.journal = Some(Box::new(Recovery {
             overlay: replay.copies,
-            outcome: Outcome::Replayed(report, skipped),
+            outcome: Outcome::Replayed {
+                report,
+                skipped,
+                home: Vec::new(),
+            },
         }));
         // Anything read while planning was read from the homes.
         self.table_cache = table_cache(self.block_size);
         let sb_bytes = self.read_at(1024, SuperBlock::SIZE)?;
+        if sb_bytes != self.sb_raw
+            && let Some(Outcome::Replayed { home: kept, .. }) =
+                self.journal.as_deref_mut().map(|j| &mut j.outcome)
+        {
+            *kept = home;
+        }
         let (sb, feature, block_size) = Self::checked_superblock(&sb_bytes)?;
         if block_size != self.block_size {
             return Err(ReadError::JournalMalformed {
@@ -4819,7 +4837,8 @@ impl<R: Read + Seek> Reader<R> {
     /// the image carries and the bounds of every reference it follows. It holds each name
     /// of an indexed directory to the leaf its hash leads to, and reports what a journal
     /// replay could not apply or skipped, and the state the last driver left the
-    /// filesystem in.
+    /// filesystem in. Where a replayed journal holds a superblock of its own, what is wrong
+    /// with the one on disk is reported beside what is wrong with the one that replaces it.
     ///
     /// What parts of the filesystem say of each other is held together as well, with or
     /// without checksums: each bitmap to the counts beside it and to the filesystem's own
@@ -4877,9 +4896,17 @@ impl<R: Read + Seek> Reader<R> {
         // at open, where a strict read would have refused them.
         match self.journal.as_deref().map(|j| &j.outcome) {
             None => {}
-            Some(Outcome::Replayed(_, skipped)) => {
+            Some(Outcome::Replayed { skipped, home, .. }) => {
                 for fault in skipped {
                     anomalies.push(fault.anomaly());
+                }
+                for fault in home {
+                    let mut anomaly = fault.anomaly();
+                    anomaly.detail = format!(
+                        "{}, in the superblock on disk, which the journal holds another copy of",
+                        anomaly.detail
+                    );
+                    anomalies.push(anomaly);
                 }
             }
             Some(Outcome::NotReplayed(fault)) => anomalies.push(fault.anomaly()),
@@ -5288,6 +5315,38 @@ impl<R: Read + Seek> Reader<R> {
             blocks: self.sb.blocks_count,
             held,
         })
+    }
+
+    /// What is wrong with the superblock that stops a checker opening it, whatever its journal
+    /// holds: a feature this reader does not follow, a checksum that does not hold, and the
+    /// [`superblock_faults`](Self::superblock_faults) in a field the open rests on.
+    ///
+    /// Observed, over a home superblock damaged in one field and a journal carrying a sound
+    /// one: the pinned `e2fsck` opens none of these, and stops or goes on from a backup copy.
+    /// It recovers the journal over a home copy that is only stale, one that holds back more
+    /// blocks than its bound, and one naming two ways to keep a descriptor table, and calls
+    /// what is left clean. It does the same over one that reserves more descriptor blocks than
+    /// its bound where the filesystem is one block group, and takes a backup copy where it is
+    /// more.
+    fn superblock_opening_faults(&self) -> Vec<ReadError> {
+        let unsupported = unsupported_incompat(self.feature.incompat);
+        let one_group = self.group_count() == 1;
+        let recovered = |field: &str| match field {
+            "s_r_blocks_count" | "s_feature_incompat" => true,
+            "s_reserved_gdt_blocks" => one_group,
+            _ => false,
+        };
+        (unsupported != 0)
+            .then_some(ReadError::UnsupportedIncompat { bits: unsupported })
+            .into_iter()
+            .chain(self.superblock_checksum_fault())
+            .chain(self.superblock_faults().into_iter().filter(|fault| {
+                !matches!(
+                    fault,
+                    ReadError::Parse(ParseError::InvalidField { field, .. }) if recovered(field)
+                )
+            }))
+            .collect()
     }
 
     /// The superblock's fields no read here follows and a driver does, held to the bounds the
@@ -7794,7 +7853,7 @@ impl<R: Read + Seek> Reader<R> {
     #[must_use]
     pub fn journal_replay(&self) -> Option<&JournalReplay> {
         match self.journal.as_deref().map(|j| &j.outcome) {
-            Some(Outcome::Replayed(report, _)) => Some(report),
+            Some(Outcome::Replayed { report, .. }) => Some(report),
             None | Some(Outcome::NotReplayed(_) | Outcome::AsOnDisk) => None,
         }
     }

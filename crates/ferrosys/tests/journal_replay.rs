@@ -16,7 +16,9 @@ mod util;
 use std::io::{Cursor, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 
-use ferrosys::ext::{FormatOptions, OpenOptions, ReadError, ReadPolicy, Reader, Timestamp, format};
+use ferrosys::ext::{
+    FormatOptions, OpenOptions, ReadError, ReadPolicy, Reader, Severity, Timestamp, format,
+};
 use util::{available, tool};
 
 const KIB: usize = 1024;
@@ -239,6 +241,11 @@ impl Workspace {
 
 /// An `mke2fs` filesystem of 32 MiB at 1 KiB blocks, with or without `64bit`.
 fn mke2fs_base(ws: &Workspace, wide: bool) -> Vec<u8> {
+    mke2fs_base_of(ws, wide, "32M")
+}
+
+/// The same, `size` long as `mke2fs` reads one.
+fn mke2fs_base_of(ws: &Workspace, wide: bool, size: &str) -> Vec<u8> {
     let path = ws.path("base.img");
     let _ = std::fs::remove_file(&path);
     let mut cmd = tool("mke2fs");
@@ -246,7 +253,7 @@ fn mke2fs_base(ws: &Workspace, wide: bool) -> Vec<u8> {
     if !wide {
         cmd.args(["-O", "^64bit"]);
     }
-    let out = cmd.arg(&path).arg("32M").output().expect("mke2fs");
+    let out = cmd.arg(&path).arg(size).output().expect("mke2fs");
     assert!(
         out.status.success(),
         "mke2fs: {}",
@@ -568,6 +575,112 @@ fn a_journaled_superblock_is_the_superblock_read() {
     let r = Reader::open(Cursor::new(bytes.as_slice())).expect("open");
     assert_eq!(&r.superblock().volume_name, b"from-the-journal");
     assert_eq!(&oracle[BLOCK + 0x78..BLOCK + 0x88], b"from-the-journal");
+}
+
+#[test]
+fn a_superblock_the_journal_replaces_is_held_to_what_opens_it() {
+    // A journal carrying a sound superblock over a home copy damaged in one field. A checker
+    // opens the copy on disk before it has a journal to recover, so a field that opening rests
+    // on is a fault whatever the journal holds, and one it does not rest on is repaired by the
+    // recovery. Which is which is the pinned `e2fsck`'s to say, and it differs between a
+    // filesystem of several block groups, which has a backup to go on from, and one of one.
+    if !available("debugfs") || !available("mke2fs") || !available("e2fsck") {
+        return;
+    }
+    for size in ["32M", "4M"] {
+        hold_a_replaced_superblock_to_e2fsck(size);
+    }
+}
+
+/// Damage the superblock on disk of a filesystem `size` long a field at a time, under a journal
+/// holding a sound one, and hold what a read says of each to what the pinned `e2fsck` does.
+fn hold_a_replaced_superblock_to_e2fsck(size: &str) {
+    let ws = Workspace::new();
+    let base = mke2fs_base_of(&ws, true, size);
+    std::fs::write(ws.path("sb.bin"), &base[BLOCK..2 * BLOCK]).expect("write");
+    let dirty = ws.path("dirty.img");
+    std::fs::write(&dirty, &base).expect("write the base");
+    debugfs(
+        &ws,
+        &dirty,
+        &[
+            Checksums::V3.open().to_string(),
+            "jw -b 1 sb.bin".to_string(),
+            "jc".to_string(),
+        ],
+    );
+    let dirty = std::fs::read(&dirty).expect("read");
+    let word = |bytes: &[u8], at: usize| {
+        u32::from_le_bytes(
+            bytes[BLOCK + at..BLOCK + at + 4]
+                .try_into()
+                .expect("a word"),
+        )
+    };
+    let blocks = word(&dirty, 0x04);
+    let incompat = word(&dirty, 0x60);
+
+    // The word damaged, what it holds, and whether the checksum over it is taken again.
+    let cases = [
+        ("nothing", 0x78, word(&dirty, 0x78), true),
+        ("s_checksum", 0x78, 0x4141_4141, false),
+        ("s_feature_incompat", 0x60, incompat | 0x4000_0000, true),
+        ("s_rev_level", 0x4c, 2, true),
+        ("s_log_cluster_size", 0x1c, 9, true),
+        ("s_clusters_per_group", 0x24, 4096, true),
+        ("s_journal_uuid", 0xd0, 77, true),
+        ("s_log_groups_per_flex", 0x174, 40, true),
+        ("s_r_blocks_count_lo", 0x08, blocks, true),
+        ("s_reserved_gdt_blocks", 0xcc, 2000 << 16, true),
+        ("two descriptor tables", 0x60, incompat | 0x10, true),
+        ("s_blocks_count_lo", 0x04, blocks + 1, true),
+        ("s_free_blocks_count_lo", 0x0c, 5, true),
+    ];
+    for (what, at, value, resealed) in cases {
+        let mut bytes = dirty.clone();
+        bytes[BLOCK + at..BLOCK + at + 4].copy_from_slice(&value.to_le_bytes());
+        if resealed {
+            let c = ferrosys::crc32c(!0, &bytes[BLOCK..BLOCK + 0x3fc]);
+            bytes[BLOCK + 0x3fc..2 * BLOCK].copy_from_slice(&c.to_le_bytes());
+        }
+        let checked = ws.path("checked.img");
+        std::fs::write(&checked, &bytes).expect("write");
+        let status = tool("e2fsck")
+            .args(["-f", "-y"])
+            .arg(&checked)
+            .output()
+            .expect("e2fsck")
+            .status
+            .code()
+            .expect("an exit status");
+        // 0 is a journal recovered and nothing else to say. Past a copy it does not open, it
+        // takes a backup and corrects the primary, or stops.
+        let refused = status != 0;
+
+        let lenient = OpenOptions::new().policy(ReadPolicy::Lenient);
+        let mut r = Reader::open_with(Cursor::new(bytes.as_slice()), &lenient).expect(what);
+        assert!(r.journal_replay().is_some(), "{what}");
+        let report = r.scan();
+        let named: Vec<_> = report
+            .anomalies()
+            .iter()
+            .filter(|a| a.detail.contains("in the superblock on disk"))
+            .collect();
+        assert_eq!(
+            !named.is_empty(),
+            refused,
+            "{size}, {what}: e2fsck {status}: {report:?}"
+        );
+        // The unclean shutdown is all that is said of the rest.
+        let only_unclean = report
+            .anomalies()
+            .iter()
+            .all(|a| a.severity == Severity::Cosmetic);
+        assert_eq!(only_unclean, !refused, "{size}, {what}: {report:?}");
+        if !refused {
+            Reader::open(Cursor::new(bytes.as_slice())).expect(what);
+        }
+    }
 }
 
 #[test]
