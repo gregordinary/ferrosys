@@ -1017,7 +1017,7 @@ fn differing(differences: &ManifestDifferences) -> String {
     let mut out = String::new();
     for (mark, named) in [('-', &differences.removed), ('+', &differences.added)] {
         for line in named {
-            out.push_str(&format!("\n{mark} {}", line));
+            out.push_str(&format!("\n{mark} {}", recorded_line(line)));
         }
     }
     for (more, which) in [
@@ -1029,6 +1029,20 @@ fn differing(differences: &ManifestDifferences) -> String {
         }
     }
     out
+}
+
+/// A line of a manifest, for a person to read.
+///
+/// A line this tool writes is JSON, in which whatever a terminal acts on is already an escape,
+/// and it reads here as it is. A recorded manifest is a file like any other, so what a terminal
+/// acts on in a line of one is escaped as in a name. A backslash is left single, since JSON's own
+/// escapes begin with one.
+fn recorded_line(line: &str) -> String {
+    let parts: Vec<String> = line
+        .split('\\')
+        .map(|part| render::printable(part.as_bytes()))
+        .collect();
+    parts.join("\\")
 }
 
 /// A refusal in the family reader's own words, without the classification's, as the root's open
