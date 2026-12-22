@@ -222,6 +222,9 @@ pub mod objectid {
     pub const RAID_STRIPE_TREE: u64 = 12;
     /// Logical address remapping, under `remap-tree`.
     pub const REMAP_TREE: u64 = 13;
+    /// The records of the inodes a tree is still to free, each an `ORPHAN_ITEM` keyed by the
+    /// inode: a file its last name is gone from while something held it open.
+    pub const ORPHAN: u64 = u64::MAX - 4;
     /// The checksums covering data extents, which is what every `EXTENT_CSUM` item in the
     /// checksum tree is keyed by. A logical address is the key's *offset* rather than its
     /// objectid, so every checksum item shares this one id.
@@ -288,6 +291,7 @@ pub mod objectid {
             REMAP_TREE => "REMAP_TREE",
             TREE_RELOC => "TREE_RELOC",
             DATA_RELOC_TREE => "DATA_RELOC_TREE",
+            ORPHAN => "ORPHAN",
             EXTENT_CSUM => "EXTENT_CSUM",
             FREE_SPACE => "FREE_SPACE",
             _ => return None,

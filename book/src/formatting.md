@@ -2503,7 +2503,7 @@ reads as are not what the file holds. That too is a refusal.
 ### Scanning a whole filesystem
 
 `Reader::scan` walks every tree and reports rather than stopping, which is what a caller asking
-"is anything wrong with this image" wants. Three of what it reports are this family's own.
+"is anything wrong with this image" wants. Four of what it reports are described here.
 
 **A live log tree**. A filesystem that was not cleanly unmounted has a nonzero `log_root`, and
 the committed trees are stale with respect to it. The btrfs reader never replays a log tree,
@@ -2521,6 +2521,10 @@ integrity severity, since one copy of the filesystem's own metadata is damaged.
 **An item type this reader has no opinion about**. Skipped, counted, and named, one finding per
 type with the count. A used filesystem carries thousands of records of a handful of types
 nothing here interprets. A report with one entry per record is a report nobody reads.
+
+**A file no name leads to**. Every inode records the names it has, and one that records none is
+a file no path reaches. An inode the filesystem lists as being deleted is not reported: it is
+what a file unlinked while open leaves until the last handle on it closes.
 
 A finding from this family carries no byte offset, and that is deliberate. Every address it
 reports is logical, and the byte one sits at is on the far side of the chunk map. A finding

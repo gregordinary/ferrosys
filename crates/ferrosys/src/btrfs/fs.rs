@@ -1540,7 +1540,8 @@ impl<R: Read + Seek> Reader<R> {
     /// - an entry's name is one a directory can hold, and what it names is an inode the tree
     ///   holds, of the type the entry records, or a subvolume, which it records as a directory;
     /// - each name an inode records of itself is the name of the entry its directory lists at
-    ///   the place the record gives, and that entry names the inode;
+    ///   the place the record gives, and that entry names the inode, and an inode records at
+    ///   least one or is recorded as being deleted;
     /// - a directory is named by one entry;
     /// - an extended attribute frames;
     /// - an extent record is of a shape and an encoding the format defines, stays inside the
@@ -1879,6 +1880,7 @@ impl<R: Read + Seek> Reader<R> {
                 }
             }
             ItemType::INODE_REF => {
+                view.named = true;
                 let mut names = Vec::new();
                 let framed = for_each_packed::<InodeRef, _>(data, |head, name| {
                     names.push((key.offset, head.index, name.to_vec()));
@@ -1887,6 +1889,7 @@ impl<R: Read + Seek> Reader<R> {
                 self.view_names(view, key.objectid, names, framed.is_ok(), scan);
             }
             ItemType::INODE_EXTREF => {
+                view.named = true;
                 let mut names = Vec::new();
                 let framed = for_each_packed::<InodeExtref, _>(data, |head, name| {
                     names.push((head.parent_objectid, head.index, name.to_vec()));
@@ -2268,6 +2271,21 @@ impl<R: Read + Seek> Reader<R> {
                 view.refused(scan, &fault.of(view.tree, view.inode));
             }
         }
+        if let Some(item) = view.item
+            && !view.named
+            && view.inode != view.root_dir
+            && !self.being_removed(view.tree, view.inode)
+        {
+            view.say(
+                scan,
+                Severity::Integrity,
+                format!(
+                    "inode {}, of {} bytes, records no name of itself, so no path the \
+                     filesystem vouches for leads to it, and nothing records it as being deleted",
+                    view.inode, item.size
+                ),
+            );
+        }
         if verify
             && let Some(item) = view.item
             && item.mode_type() == MODE_REG
@@ -2294,6 +2312,17 @@ impl<R: Read + Seek> Reader<R> {
         view.by_name.clear();
         view.has_entries = false;
         view.item = None;
+    }
+
+    /// Whether subvolume `tree` records inode `inode` as one being deleted: a file its last name
+    /// is gone from, which something held open or a crash left to be freed. One whose record
+    /// does not read is taken to be, since that is a fault of its own.
+    fn being_removed(&mut self, tree: u64, inode: u64) -> bool {
+        let Ok(root) = self.tree_root(tree) else {
+            return true;
+        };
+        let key = DiskKey::new(objectid::ORPHAN, ItemType::ORPHAN_ITEM, inode);
+        !matches!(self.volume.tree(root).find_exact(key), Ok(None))
     }
 
     /// Hold the UUID tree and the subvolume root items to each other.
@@ -3308,6 +3337,8 @@ const VIEW_ITEM_OVERHEAD: usize = 64;
 struct ViewState {
     /// The subvolume whose tree is being read.
     tree: u64,
+    /// Its root directory, which the tree above names.
+    root_dir: u64,
     /// The object the items being read belong to. Zero before the first.
     inode: u64,
     /// Its inode record, once met.
@@ -3319,6 +3350,8 @@ struct ViewState {
     has_entries: bool,
     /// What the extent records read of it cover, or [`None`] once one does not parse.
     coverage: Option<Coverage>,
+    /// Whether any record of a name of it has been met.
+    named: bool,
     /// Every directory of the tree an entry has named, and the root directory, which the
     /// tree above names.
     named_dirs: HashSet<u64>,
@@ -3336,11 +3369,13 @@ impl ViewState {
     fn new(tree: u64, root_dir: u64) -> Self {
         Self {
             tree,
+            root_dir,
             inode: 0,
             item: None,
             by_name: BTreeMap::new(),
             has_entries: false,
             coverage: None,
+            named: false,
             named_dirs: HashSet::from([root_dir]),
         }
     }
@@ -3352,6 +3387,7 @@ impl ViewState {
         self.by_name.clear();
         self.has_entries = false;
         self.coverage = Some(coverage);
+        self.named = false;
     }
 
     /// Report something the records of this tree say that no single read would refuse.
@@ -6049,6 +6085,39 @@ mod tests {
     }
 
     #[test]
+    fn an_inode_with_no_name_is_reported_unless_it_is_recorded_as_being_deleted() {
+        let lost = |nlink: u32| {
+            vec![
+                (
+                    DiskKey::new(257, ItemType::INODE_ITEM, 0),
+                    inode_item(MODE_REG | 0o644, 4, nlink),
+                ),
+                (
+                    DiskKey::new(257, ItemType::EXTENT_DATA, 0),
+                    inline_extent(b"lost"),
+                ),
+            ]
+        };
+        let orphan = (
+            DiskKey::new(objectid::ORPHAN, ItemType::ORPHAN_ITEM, 257),
+            Vec::new(),
+        );
+        for nlink in [0, 1] {
+            let mut reader = open(&a_filesystem_holding(lost(nlink)));
+            let report = reader.scan();
+            assert_eq!(report.anomalies().len(), 1, "{:?}", report.anomalies());
+            let said = &report.anomalies()[0];
+            assert_eq!(said.severity, Severity::Integrity);
+            assert!(said.detail.contains("inode 257, of 4 bytes"), "{said:?}");
+
+            let mut items = lost(nlink);
+            items.push(orphan.clone());
+            let report = open(&a_filesystem_holding(items)).scan();
+            assert!(report.is_clean(), "{:?}", report.anomalies());
+        }
+    }
+
+    #[test]
     fn an_inode_asked_for_by_number_is_held_to_its_file_type() {
         let forge = hostile("an inode of no file type");
         assert!(matches!(
@@ -6923,6 +6992,14 @@ mod tests {
             "do not frame",
         ));
 
+        // A file no entry names and whose inode records no name, with nothing to say it is being
+        // deleted.
+        out.push((
+            "a file no name leads to",
+            a_filesystem_holding(file(257, b"lost")),
+            "records no name of itself",
+        ));
+
         // A file one of whose extent records is gone, which reads as a hole.
         let mut items = vec![
             (
@@ -6997,7 +7074,8 @@ mod tests {
         // The scan and the read are two passes over the same records, and nothing but this
         // holds one to the other: for every filesystem here, a strict extraction that fails
         // implies a scan that is not clean. Most of them fail it; the ones that do not are the
-        // ones a read cannot see from where it stands, and the scan names those as well.
+        // ones a read cannot see from where it stands, a file no name leads to among them, and
+        // the scan names those as well.
         let mut refused = 0;
         for (what, forge, says) in hostile_filesystems() {
             let read = read_strictly(&forge);
@@ -7091,7 +7169,7 @@ mod tests {
                 a_filesystem_with_checksums(&[1; 4096], &[2; 4096]),
             ),
         ]);
-        let (mut whole, mut gone_past) = (0, 0);
+        let (mut whole, mut gone_past, mut scanned_and_whole) = (0, 0, 0);
         for (what, forge) in filesystems {
             let strict = read(&forge, ReadPolicy::Strict);
             let lenient = read(&forge, ReadPolicy::Lenient);
@@ -7103,6 +7181,7 @@ mod tests {
                         "{what}: a strict read gets through it and a lenient one kept {passed:?}"
                     );
                     whole += 1;
+                    scanned_and_whole += u32::from(!open_leniently(&forge).scan().is_clean());
                 }
                 (Err(refused), Ok(passed)) => {
                     assert!(
@@ -7116,8 +7195,12 @@ mod tests {
             }
         }
         assert!(
-            whole >= 2 && gone_past >= 9,
+            whole >= 3 && gone_past >= 9,
             "{whole} whole, {gone_past} gone past"
+        );
+        assert!(
+            scanned_and_whole >= 1,
+            "none of them is one a scan reports and a strict read gets through"
         );
     }
 

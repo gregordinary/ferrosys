@@ -14,7 +14,7 @@
 //!
 //! It is test scaffolding and is compiled only under `cfg(test)`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Result as IoResult, Seek, SeekFrom, Write};
 
 use crate::Timestamp;
@@ -561,7 +561,36 @@ pub fn entry(
 /// The items are sorted rather than taken as given: a tree's items are in key order, which the
 /// format requires and a walk checks, and a fixture written out in the order a person thinks of
 /// them is not in the order the key tuple gives.
+///
+/// An inode that records no name of itself is given one for each entry listing it, as every
+/// inode a driver writes has, so a fixture states names only where they are what it is about.
 pub fn fs_tree(at: u64, owner: u64, mut items: Vec<(DiskKey, Vec<u8>)>) -> Vec<u8> {
+    let of = |items: &[(DiskKey, Vec<u8>)], kind| -> BTreeSet<u64> {
+        let held = items.iter().filter(|(key, _)| key.kind == kind);
+        held.map(|(key, _)| key.objectid).collect()
+    };
+    let inodes = of(&items, ItemType::INODE_ITEM);
+    let mut named = of(&items, ItemType::INODE_REF);
+    named.extend(of(&items, ItemType::INODE_EXTREF));
+    let mut names: BTreeMap<DiskKey, Vec<u8>> = BTreeMap::new();
+    for (key, record) in &items {
+        if key.kind != ItemType::DIR_INDEX {
+            continue;
+        }
+        let _ = ondisk::for_each_packed::<DirItem, _>(record, |head, tail| {
+            let inode = head.location.objectid;
+            if head.location.kind == ItemType::INODE_ITEM
+                && inodes.contains(&inode)
+                && !named.contains(&inode)
+            {
+                let at = DiskKey::new(inode, ItemType::INODE_REF, key.objectid);
+                let name = inode_ref(key.offset, head.split(tail).0);
+                names.entry(at).or_default().extend(name);
+            }
+            true
+        });
+    }
+    items.extend(names);
     items.sort_by_key(|(key, _)| *key);
     leaf(at, owner, &items)
 }
