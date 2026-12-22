@@ -2469,9 +2469,14 @@ no inode at all.
 
 A run of a file that was never written reads back as zeros, and the format spells that two
 ways. With `no-holes` there is no extent record at all, and a reader has to notice the
-absence. Without it there is a record whose extent address is zero. A preallocated extent
-reads back as zeros too, because handing back what is on the volume there would be handing
-back another file's deleted bytes.
+absence. Without it there is a record whose extent address is zero, and a run no record
+covers is damage. An inode also counts the bytes its extents hold, which is how a missing
+record shows on a filesystem with `no-holes`. A strict read refuses a file whose records
+cover less or more than that count, as `ReadError::ExtentBytes`. A lenient one records it and
+reads the run as zeros, and `scan` reports it.
+
+A preallocated extent reads back as zeros too, because handing back what is on the volume
+there would be handing back another file's deleted bytes.
 
 ### What data checksums buy
 

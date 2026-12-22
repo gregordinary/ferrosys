@@ -1888,6 +1888,27 @@ pub enum ReadError {
         /// What is wrong with it.
         fault: &'static str,
     },
+    /// A file's extent records do not hold the bytes its inode says are stored for it.
+    ///
+    /// An inode counts the bytes of its file that extents hold, holes left out, so the count and
+    /// the records say the same twice. Where the records hold fewer, one of them is missing, and
+    /// the run it covered reads as a hole. A strict read refuses the file, and a lenient one
+    /// reads what the records give.
+    #[error(
+        "inode {inode} of subvolume {tree} counts {recorded} bytes in extents, and its extent \
+         records hold {held}"
+    )]
+    #[non_exhaustive]
+    ExtentBytes {
+        /// Which subvolume.
+        tree: u64,
+        /// Which inode.
+        inode: u64,
+        /// The bytes the inode counts.
+        recorded: u64,
+        /// The bytes its extent records hold.
+        held: u64,
+    },
     /// A file's bytes are compressed by an algorithm this build does not decode.
     #[error(
         "inode {inode} of subvolume {tree} is compressed with {}, which this build does not \

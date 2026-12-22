@@ -48,9 +48,9 @@ use crate::{Limits, OpenOptions, ReadPolicy};
 
 use super::decode;
 use super::ondisk::{
-    CSUM_FIELD_LEN, DirEntryType, DirItem, DiskKey, ExtentKind, FileExtentItem, InodeExtref,
-    InodeItem, InodeRef, ItemType, RootFlags, RootItem, RootRef, extref_hash, for_each_packed,
-    name_hash, objectid,
+    CSUM_FIELD_LEN, DirEntryType, DirItem, DiskKey, ExtentKind, FileExtentItem, IncompatFlags,
+    InodeExtref, InodeItem, InodeRef, ItemType, RootFlags, RootItem, RootRef, extref_hash,
+    for_each_packed, name_hash, objectid,
 };
 use super::scan::{
     Anomaly, Category, Scan, ScanReport, has_live_log, mirror_anomaly, owner_anomaly, tree_name,
@@ -248,6 +248,112 @@ pub struct Reader<R> {
     /// each thing that is wrong with it: the words of the first sector it was met at, which
     /// every later sector of the file it is met at is kept in again.
     data_said: BTreeMap<(u64, u64, DataFault), Anomaly>,
+    /// The file read last, by subvolume and inode, and what its extent records and its inode
+    /// disagree about.
+    judged: Option<((u64, u64), Vec<Uncovered>)>,
+}
+
+/// What the extent records of one file cover, gathered record by record in file order.
+///
+/// Two facts a filesystem keeps say whether a record is missing, which on its own reads as a
+/// hole. An inode counts the bytes of its file that extents hold: a record of data written or
+/// allocated ahead counts its length, an inline one its bytes, and a hole nothing. And without
+/// the `no-holes` feature every hole has a record, so the records cover the file to its last
+/// sector, an inline record the sector it is in. Observed of `mkfs.btrfs` 7.1 and of a Linux 7.1
+/// driver, over files written, appended to, truncated both ways, punched, allocated ahead,
+/// zeroed, cloned and compressed: both hold of every one, and the pinned checker rejects a file
+/// either fails for.
+struct Coverage {
+    sector: u64,
+    /// Whether the filesystem gives every hole a record.
+    holes_recorded: bool,
+    /// Where the records met so far end.
+    end: u64,
+    /// How many bytes they hold.
+    held: u64,
+    /// Where the first run no record covers begins.
+    gap: Option<u64>,
+}
+
+/// One thing a file's inode and its extent records disagree about.
+#[derive(Clone, Copy, Debug)]
+enum Uncovered {
+    /// The inode counts other bytes than the records hold.
+    Bytes { recorded: u64, held: u64 },
+    /// A run beginning here has no record.
+    Gap { at: u64 },
+}
+
+impl Coverage {
+    /// Whether the file an inode describes is one its records are held to: a regular file that a
+    /// name or an open handle keeps. The extents of one with no link left are being freed.
+    fn judges(item: &InodeItem) -> bool {
+        item.mode_type() == MODE_REG && item.nlink > 0
+    }
+
+    fn new<R: Read + Seek>(volume: &Volume<R>) -> Self {
+        let sb = volume.superblock();
+        Self {
+            sector: u64::from(sb.sectorsize).max(1),
+            holes_recorded: !sb.incompat_flags.contains(IncompatFlags::NO_HOLES),
+            end: 0,
+            held: 0,
+            gap: None,
+        }
+    }
+
+    /// Take the record keyed at `at`.
+    fn meet(&mut self, at: u64, item: &FileExtentItem) {
+        self.reach(at);
+        let covers = if item.kind.is_inline() {
+            item.ram_bytes
+        } else {
+            item.num_bytes
+        };
+        if item.kind.is_inline() || !item.is_hole() {
+            self.held = self.held.saturating_add(covers);
+        }
+        self.end = self.end.max(at.saturating_add(covers));
+    }
+
+    /// Note a gap where the sectors the records cover end before `to`.
+    fn reach(&mut self, to: u64) {
+        let covered = self.end.checked_next_multiple_of(self.sector);
+        if self.holes_recorded && covered.is_some_and(|covered| covered < to) {
+            self.gap = self.gap.or(covered);
+        }
+    }
+
+    /// What `item`, the file's inode, and the records disagree about, every record met.
+    fn faults(mut self, item: &InodeItem) -> Vec<Uncovered> {
+        self.reach(item.size);
+        let bytes = (item.nbytes != self.held).then_some(Uncovered::Bytes {
+            recorded: item.nbytes,
+            held: self.held,
+        });
+        let gap = self.gap.map(|at| Uncovered::Gap { at });
+        gap.into_iter().chain(bytes).collect()
+    }
+}
+
+impl Uncovered {
+    /// The error it is of file `inode` in subvolume `tree`.
+    fn of(self, tree: u64, inode: u64) -> ReadError {
+        match self {
+            Uncovered::Bytes { recorded, held } => ReadError::ExtentBytes {
+                tree,
+                inode,
+                recorded,
+                held,
+            },
+            Uncovered::Gap { at } => ReadError::BadExtent {
+                tree,
+                inode,
+                at,
+                fault: "no record covers it, and this filesystem gives every hole a record",
+            },
+        }
+    }
 }
 
 /// What a lenient read goes on past in a file's data, each of which it says once of a file.
@@ -382,6 +488,7 @@ impl<R: Read + Seek> Reader<R> {
             rootless: BTreeSet::new(),
             unverified: BTreeMap::new(),
             data_said: BTreeMap::new(),
+            judged: None,
         };
         reader.settle_unreferenced(&links, &unreferenced)?;
         reader.settle_subvolumes(&links)?;
@@ -1108,6 +1215,12 @@ impl<R: Read + Seek> Reader<R> {
     /// A short fill means the file ends there. A run the file never had written — a hole, or a
     /// preallocated extent nothing has been put in — reads back as zeros, which is what it is.
     ///
+    /// **A file's extent records are held to its inode first**, once for each file read in turn:
+    /// to the bytes the inode counts in extents, and, where the filesystem records its holes, to
+    /// covering every run of the file. A record that is missing reads as a hole where nothing
+    /// holds the file to more, so a strict read refuses the file and a lenient one keeps the
+    /// fault.
+    ///
     /// A node that is not a regular file holds no bytes and yields none: a directory's storage
     /// is its entries and a device node's is a pair of numbers, and handing either back as
     /// contents would be a record read as data.
@@ -1124,10 +1237,13 @@ impl<R: Read + Seek> Reader<R> {
     ///
     /// # Errors
     ///
-    /// [`ReadError::BadExtent`] where an extent record does not describe a run of the file,
-    /// [`ReadError::UnsupportedCompression`] where its bytes are stored in a form this build
-    /// does not decode, [`ReadError::DataChecksum`] and [`ReadError::MissingDataChecksum`]
-    /// under a strict read, and whatever reading the tree or the data refuses.
+    /// [`ReadError::BadExtent`] where an extent record does not describe a run of the file, and
+    /// under a strict read where a run has none on a filesystem that records its holes,
+    /// [`ReadError::ExtentBytes`] under a strict read where the records do not hold the bytes the
+    /// inode counts, [`ReadError::UnsupportedCompression`] where its bytes are stored in a form
+    /// this build does not decode, [`ReadError::DataChecksum`] and
+    /// [`ReadError::MissingDataChecksum`] under a strict read, and whatever reading the tree or the
+    /// data refuses.
     pub fn read_into(
         &mut self,
         node: &Node,
@@ -1144,6 +1260,7 @@ impl<R: Read + Seek> Reader<R> {
         let want = buf
             .len()
             .min(usize::try_from(size - offset).unwrap_or(usize::MAX));
+        self.hold_storage(node)?;
         let out = &mut buf[..want];
         // Everything the extents do not cover is a hole, so the answer starts as zeros and
         // what is read overwrites them. A record that covers nothing therefore leaves the
@@ -1154,6 +1271,51 @@ impl<R: Read + Seek> Reader<R> {
             self.place_extent(node, at, &item, &raw, offset, out)?;
         }
         Ok(want)
+    }
+
+    /// Hold the extent records of the file `node` to its inode, as [`Coverage`] judges them.
+    ///
+    /// The records are read through once and what is wrong with them is kept for the reads of
+    /// the same file that follow, each of which goes on past it again. A record or a block that
+    /// does not read leaves the file unjudged here: the read that needs it says so.
+    fn hold_storage(&mut self, node: &Node) -> Result<(), ReadError> {
+        if !Coverage::judges(&node.item) {
+            return Ok(());
+        }
+        let file = (node.tree, node.inode);
+        if self.judged.as_ref().is_none_or(|(held, _)| *held != file) {
+            let root = self.tree_root(node.tree)?;
+            let mut coverage = Coverage::new(&self.volume);
+            let mut whole = true;
+            let from = DiskKey::first_of(node.inode, ItemType::EXTENT_DATA);
+            let walked = self
+                .volume
+                .tree(root)
+                .for_each_item_from(from, |key, data| {
+                    if key.objectid != node.inode || key.kind != ItemType::EXTENT_DATA {
+                        return false;
+                    }
+                    match FileExtentItem::read_from(data) {
+                        Ok(item) => coverage.meet(key.offset, &item),
+                        Err(_) => whole = false,
+                    }
+                    whole
+                });
+            let faults = if whole && walked.is_ok() {
+                coverage.faults(&node.item)
+            } else {
+                Vec::new()
+            };
+            self.judged = Some((file, faults));
+        }
+        let faults = self
+            .judged
+            .as_ref()
+            .map_or_else(Vec::new, |(_, faults)| faults.clone());
+        for fault in faults {
+            self.volume.pass(fault.of(node.tree, node.inode))?;
+        }
+        Ok(())
     }
 
     /// Every byte of a regular file or a symbolic link's target, gathered into memory, and
@@ -1383,7 +1545,9 @@ impl<R: Read + Seek> Reader<R> {
     /// - an extended attribute frames;
     /// - an extent record is of a shape and an encoding the format defines, stays inside the
     ///   extent and the item it names, names an address the chunk map covers, and begins
-    ///   where the record before it ends or later.
+    ///   where the record before it ends or later;
+    /// - a file's extent records hold the bytes its inode counts in extents, and cover every run
+    ///   of it where the filesystem gives its holes records.
     ///
     /// Three of what it reports are this family's own: **a live log tree**, which means the
     /// committed trees are stale with respect to writes this reader does not replay, reported
@@ -1587,7 +1751,7 @@ impl<R: Read + Seek> Reader<R> {
         }
         if key.objectid != view.inode {
             self.close_object(view, scan, verify);
-            view.begin(key.objectid);
+            view.begin(key.objectid, Coverage::new(&self.volume));
         }
         match key.kind {
             ItemType::INODE_ITEM => match InodeItem::read_from(data) {
@@ -1744,8 +1908,9 @@ impl<R: Read + Seek> Reader<R> {
             ItemType::EXTENT_DATA => match FileExtentItem::read_from(data) {
                 Ok(item) => {
                     let at = key.offset;
+                    let previous_end = view.coverage.as_ref().map_or(0, |held| held.end);
                     if let Some(fault) = self
-                        .extent_fault(&item, data, at, view.extent_end)
+                        .extent_fault(&item, data, at, previous_end)
                         .or_else(|| self.written_though_unwritten(&item))
                     {
                         view.refused(
@@ -1780,14 +1945,14 @@ impl<R: Read + Seek> Reader<R> {
                             );
                         }
                     }
-                    let covers = if item.kind.is_inline() {
-                        item.ram_bytes
-                    } else {
-                        item.num_bytes
-                    };
-                    view.extent_end = view.extent_end.max(at.saturating_add(covers));
+                    if let Some(coverage) = &mut view.coverage {
+                        coverage.meet(at, &item);
+                    }
                 }
-                Err(e) => view.refused(scan, &e.into()),
+                Err(e) => {
+                    view.coverage = None;
+                    view.refused(scan, &e.into());
+                }
             },
             _ => {}
         }
@@ -2093,6 +2258,14 @@ impl<R: Read + Seek> Reader<R> {
                     Severity::Structural,
                     format!("entries are recorded under inode {}, {holder}", view.inode),
                 );
+            }
+        }
+        if let Some(item) = view.item
+            && Coverage::judges(&item)
+            && let Some(coverage) = view.coverage.take()
+        {
+            for fault in coverage.faults(&item) {
+                view.refused(scan, &fault.of(view.tree, view.inode));
             }
         }
         if verify
@@ -3144,8 +3317,8 @@ struct ViewState {
     by_name: BTreeMap<Vec<u8>, NamedEntry>,
     /// Whether any entry, by name or by position, was recorded under it.
     has_entries: bool,
-    /// Where the last extent record read of it ends, in bytes of the file.
-    extent_end: u64,
+    /// What the extent records read of it cover, or [`None`] once one does not parse.
+    coverage: Option<Coverage>,
     /// Every directory of the tree an entry has named, and the root directory, which the
     /// tree above names.
     named_dirs: HashSet<u64>,
@@ -3167,18 +3340,18 @@ impl ViewState {
             item: None,
             by_name: BTreeMap::new(),
             has_entries: false,
-            extent_end: 0,
+            coverage: None,
             named_dirs: HashSet::from([root_dir]),
         }
     }
 
     /// Start on the object `inode`.
-    fn begin(&mut self, inode: u64) {
+    fn begin(&mut self, inode: u64, coverage: Coverage) {
         self.inode = inode;
         self.item = None;
         self.by_name.clear();
         self.has_entries = false;
-        self.extent_end = 0;
+        self.coverage = Some(coverage);
     }
 
     /// Report something the records of this tree say that no single read would refuse.
@@ -3868,7 +4041,7 @@ mod tests {
     use crate::btrfs::forge::{
         CSUM_TREE_AT, DATA_AT, DATA_BYTE, FS_TREE_AT, Forge, NODE_SIZE, ROOT_DIR, TIME,
         addressed_extent, compressed_extent, csum_root, csum_tree, entry, fs_tree, inline_extent,
-        inode_item, inode_ref, leaf, root_item,
+        inode_holding, inode_item, inode_ref, leaf, root_item,
     };
     use crate::btrfs::ondisk::{Compression, InodeFlags};
     use crate::btrfs::scan::Anomaly;
@@ -5647,7 +5820,7 @@ mod tests {
         let mut items = vec![
             (
                 DiskKey::new(257, ItemType::INODE_ITEM, 0),
-                inode_item(MODE_REG | 0o644, 12288, 1),
+                inode_holding(MODE_REG | 0o644, 12288, 4096, 1),
             ),
             // Nothing at all for the first 4 KiB, a written extent, then a recorded hole.
             (
@@ -5685,6 +5858,194 @@ mod tests {
             .read_into(&node, 5000, &mut buf)
             .expect("a read from the middle of an extent");
         assert!(buf.iter().all(|&b| b == DATA_BYTE));
+    }
+
+    /// A file whose inode is `inode` and whose extent records are `records`, linked as `/f`, on
+    /// a filesystem that gives its holes records where `holes_recorded`.
+    fn a_file_of_records(
+        inode: Vec<u8>,
+        records: Vec<(u64, Vec<u8>)>,
+        holes_recorded: bool,
+    ) -> Forge {
+        let mut items = vec![(DiskKey::new(257, ItemType::INODE_ITEM, 0), inode)];
+        items.extend(
+            records
+                .into_iter()
+                .map(|(at, record)| (DiskKey::new(257, ItemType::EXTENT_DATA, at), record)),
+        );
+        items.extend(root_entry(2, b"f", 257, DirEntryType::RegFile));
+        let mut forge = a_filesystem_holding(items);
+        if holes_recorded {
+            forge.amend_superblock(0, |sb| {
+                sb.incompat_flags = sb.incompat_flags.without(IncompatFlags::NO_HOLES);
+            });
+        }
+        forge
+    }
+
+    #[test]
+    fn a_files_extent_records_are_held_to_the_bytes_its_inode_counts_and_to_covering_it() {
+        const FILE: u32 = MODE_REG | 0o644;
+        let data = |sectors: u64| {
+            let bytes = sectors * 4096;
+            addressed_extent(ExtentKind::Regular, DATA_AT, 4096 * 4, 0, bytes)
+        };
+        let ahead = || addressed_extent(ExtentKind::Prealloc, DATA_AT + 4096, 4096, 0, 4096);
+        let hole = |sectors: u64| addressed_extent(ExtentKind::Regular, 0, 0, 0, sectors * 4096);
+        let compressed = || compressed_extent(Compression::Zlib, &[0; 40], 3000);
+        let bytes = |recorded: u64, held: u64| {
+            format!(
+                "inode 257 of subvolume 5 counts {recorded} bytes in extents, and its extent \
+                 records hold {held}"
+            )
+        };
+        let gap = |at: u64| {
+            format!(
+                "the extent at offset {at} of inode 257 in subvolume 5: no record covers it, and \
+                 this filesystem gives every hole a record"
+            )
+        };
+        // Each file's size, the bytes its inode counts and its records, and what is said of it
+        // where the filesystem gives its holes no record and where it gives each one.
+        type Row = (
+            &'static str,
+            u64,
+            u64,
+            Vec<(u64, Vec<u8>)>,
+            Vec<String>,
+            Vec<String>,
+        );
+        let sound = Vec::<String>::new;
+        let rows: Vec<Row> = vec![
+            ("an empty file", 0, 0, vec![], sound(), sound()),
+            (
+                "an inline one",
+                5,
+                5,
+                vec![(0, inline_extent(b"hello"))],
+                sound(),
+                sound(),
+            ),
+            (
+                "a compressed inline one",
+                3000,
+                3000,
+                vec![(0, compressed())],
+                sound(),
+                sound(),
+            ),
+            (
+                "one ending inside its last sector",
+                5000,
+                8192,
+                vec![(0, data(2))],
+                sound(),
+                sound(),
+            ),
+            (
+                "an inline one a write followed",
+                4196,
+                4101,
+                vec![(0, inline_extent(b"hello")), (4096, data(1))],
+                sound(),
+                sound(),
+            ),
+            (
+                "one with a recorded hole and space ahead of its end",
+                12288,
+                8192,
+                vec![(0, data(1)), (4096, hole(2)), (12288, ahead())],
+                sound(),
+                sound(),
+            ),
+            (
+                "one all hole, with no record of it",
+                9000,
+                0,
+                vec![],
+                sound(),
+                vec![gap(0)],
+            ),
+            (
+                "one with an unrecorded hole at its start",
+                8192,
+                4096,
+                vec![(4096, data(1))],
+                sound(),
+                vec![gap(0)],
+            ),
+            (
+                "one with an unrecorded hole at its end",
+                9000,
+                4096,
+                vec![(0, data(1))],
+                sound(),
+                vec![gap(4096)],
+            ),
+            (
+                "one whose last record is gone",
+                8192,
+                8192,
+                vec![(0, data(1))],
+                vec![bytes(8192, 4096)],
+                vec![gap(4096), bytes(8192, 4096)],
+            ),
+            (
+                "one whose every record is gone",
+                8192,
+                8192,
+                vec![],
+                vec![bytes(8192, 0)],
+                vec![gap(0), bytes(8192, 0)],
+            ),
+            (
+                "one holding more than its inode counts",
+                8192,
+                4096,
+                vec![(0, data(2))],
+                vec![bytes(4096, 8192)],
+                vec![bytes(4096, 8192)],
+            ),
+        ];
+        for (what, size, nbytes, records, unrecorded, recorded) in rows {
+            for (holes_recorded, says) in [(false, unrecorded), (true, recorded)] {
+                let what = format!("{what}, holes recorded: {holes_recorded}");
+                let inode = |nlink| inode_holding(FILE, size, nbytes, nlink);
+                let forge = a_file_of_records(inode(1), records.clone(), holes_recorded);
+                let mut lenient = open_leniently(&forge);
+                let found: Vec<String> = lenient
+                    .scan()
+                    .anomalies()
+                    .iter()
+                    .map(|a| a.detail.clone())
+                    .collect();
+                let prefixed: Vec<String> = says.iter().map(|s| format!("FS_TREE: {s}")).collect();
+                assert_eq!(found, prefixed, "{what}: the scan");
+
+                // A read of one byte, which no record it touches need be wrong for. The stream
+                // here is no stream, so a compressed file is held to its records and not read.
+                if size == 0 || what.contains("compressed") {
+                    continue;
+                }
+                let node = lenient.lookup(b"/f").expect("the file");
+                let mut byte = [0u8; 1];
+                for reads in 1..=2 {
+                    lenient
+                        .read_into(&node, 0, &mut byte)
+                        .expect("a lenient read");
+                    assert_eq!(passed(&lenient), says, "{what}: what a lenient read kept");
+                    let met = FsTree::passed_deviations(&lenient).met();
+                    assert_eq!(met, reads * says.len() as u64, "{what}: once for each read");
+                }
+                let mut strict = open(&forge);
+                let read = strict.read_into(&node, 0, &mut byte).err();
+                assert_eq!(
+                    read.map(|e| e.to_string()).as_ref(),
+                    says.first(),
+                    "{what}: a strict read"
+                );
+            }
+        }
     }
 
     #[test]
@@ -6562,6 +6923,24 @@ mod tests {
             "do not frame",
         ));
 
+        // A file one of whose extent records is gone, which reads as a hole.
+        let mut items = vec![
+            (
+                DiskKey::new(257, ItemType::INODE_ITEM, 0),
+                inode_item(MODE_REG | 0o644, 8192, 1),
+            ),
+            (
+                DiskKey::new(257, ItemType::EXTENT_DATA, 0),
+                addressed_extent(ExtentKind::Regular, DATA_AT, 4096, 0, 4096),
+            ),
+        ];
+        items.extend(root_entry(2, b"short", 257, DirEntryType::RegFile));
+        out.push((
+            "a file missing an extent record",
+            a_filesystem_holding(items),
+            "counts 8192 bytes in extents, and its extent records hold 4096",
+        ));
+
         // Extent records a read of the file refuses, or reads the wrong bytes through.
         for (what, records, says) in [
             (
@@ -6712,7 +7091,7 @@ mod tests {
                 a_filesystem_with_checksums(&[1; 4096], &[2; 4096]),
             ),
         ]);
-        let (mut whole, mut gone_past, mut scanned_and_whole) = (0, 0, 0);
+        let (mut whole, mut gone_past) = (0, 0);
         for (what, forge) in filesystems {
             let strict = read(&forge, ReadPolicy::Strict);
             let lenient = read(&forge, ReadPolicy::Lenient);
@@ -6724,7 +7103,6 @@ mod tests {
                         "{what}: a strict read gets through it and a lenient one kept {passed:?}"
                     );
                     whole += 1;
-                    scanned_and_whole += u32::from(!open_leniently(&forge).scan().is_clean());
                 }
                 (Err(refused), Ok(passed)) => {
                     assert!(
@@ -6738,12 +7116,8 @@ mod tests {
             }
         }
         assert!(
-            whole >= 3 && gone_past >= 9,
+            whole >= 2 && gone_past >= 9,
             "{whole} whole, {gone_past} gone past"
-        );
-        assert!(
-            scanned_and_whole >= 1,
-            "none of them is one a scan reports and a strict read gets through"
         );
     }
 

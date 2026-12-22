@@ -725,12 +725,18 @@ pub const TIME: Timestamp = Timestamp {
 
 /// An inode item of `mode`, `size` bytes long, with `nlink` names.
 pub fn inode_item(mode: u32, size: u64, nlink: u32) -> Vec<u8> {
+    inode_holding(mode, size, size, nlink)
+}
+
+/// The same, counting `nbytes` of its bytes in extents: fewer than its size where it has a
+/// hole, and more where its last extent runs past its end.
+pub fn inode_holding(mode: u32, size: u64, nbytes: u64, nlink: u32) -> Vec<u8> {
     let mut record = vec![0u8; InodeItem::SIZE];
     InodeItem {
         generation: GENERATION,
         transid: GENERATION,
         size,
-        nbytes: size,
+        nbytes,
         block_group: 0,
         nlink,
         uid: 0,
