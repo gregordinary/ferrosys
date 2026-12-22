@@ -88,7 +88,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use ferrosys::partition::{LocateError, Scheme, Table};
-use ferrosys::{DetectError, ManifestDifferences, ManifestError, OpenError, TreeError};
+use ferrosys::{DetectError, Family, ManifestDifferences, ManifestError, OpenError, TreeError};
 // The directory source `--from-dir` walks with, and the failures it reports, exist on the
 // platform the library builds it for. Every other command and option is the same
 // everywhere; `format::from_dir` is where the difference is confined.
@@ -237,6 +237,9 @@ pub enum Error {
         /// What detection made of it.
         #[source]
         source: DetectError,
+        /// Whether the command acts on an ext filesystem alone, so ext is the one family its
+        /// `-t` names.
+        ext_alone: bool,
     },
     /// The bytes are not an ext filesystem: no superblock could be read from them, so
     /// there is nothing to have an opinion about.
@@ -561,6 +564,10 @@ const GROWTH_HEADROOM: &str = "growth headroom: `--grow none` reserves none, and
 const NAME_A_FAMILY: &str =
     "-t FAMILY reads the image as the family named, one of ext, fat, exfat, btrfs and apfs";
 
+/// The option that names ext, for an image ext and another family claim, to the command that
+/// acts on ext alone.
+const NAME_EXT: &str = "-t ext takes the image for the ext filesystem it holds";
+
 /// The option that names one partition, for an image a partition table claims.
 const NAME_A_PARTITION: &str = "--partition N reads the partition the table numbers N";
 
@@ -574,8 +581,9 @@ const NAME_A_REGION: &str =
 /// A table is named by its numbers where it is the one table the whole file holds, which
 /// `whole_file` says was read, since those are the numbers `--partition` takes. Every other is
 /// named by its regions' bytes: each of two that claim the image, and one inside a region the
-/// command line named.
-fn detect_hint(source: &DetectError, whole_file: bool) -> Option<String> {
+/// command line named. A command that acts on ext alone, which `ext_alone` says, takes no family
+/// but that one, and only of an image ext claims.
+fn detect_hint(source: &DetectError, whole_file: bool, ext_alone: bool) -> Option<String> {
     let partition = |tables: &[Table]| match tables {
         [table] if whole_file => name_a_partition(table),
         _ => NAME_A_REGION.to_string(),
@@ -584,11 +592,19 @@ fn detect_hint(source: &DetectError, whole_file: bool) -> Option<String> {
         DetectError::Partitioned { table, .. } => Some(partition(std::slice::from_ref(table))),
         DetectError::Ambiguous {
             families, tables, ..
-        } => match (families.is_empty(), tables.is_empty()) {
-            (false, true) => Some(NAME_A_FAMILY.to_string()),
-            (true, _) => Some(partition(tables)),
-            (false, false) => Some(format!("{NAME_A_FAMILY}; {}", partition(tables))),
-        },
+        } => {
+            let family = if !ext_alone {
+                (!families.is_empty()).then(|| NAME_A_FAMILY.to_string())
+            } else {
+                let ext = families.iter().any(|f| f.family() == Family::Ext);
+                ext.then(|| NAME_EXT.to_string())
+            };
+            let partition = (!tables.is_empty()).then(|| partition(tables));
+            match (family, partition) {
+                (Some(family), Some(partition)) => Some(format!("{family}; {partition}")),
+                (family, partition) => family.or(partition),
+            }
+        }
         _ => None,
     }
 }
@@ -636,17 +652,21 @@ impl Error {
                 Some("a larger --max-total-bytes carries this run out".to_string())
             }
             // Detection named no one filesystem, and which to read is the caller's to say.
-            Error::NotDetected { source, .. }
-            | Error::NotAFilesystem {
+            Error::NotDetected {
+                source, ext_alone, ..
+            } => detect_hint(source, true, *ext_alone),
+            Error::NotAFilesystem {
                 source: OpenError::Detect(source),
                 ..
-            } => detect_hint(source, true),
+            } => detect_hint(source, true, false),
             Error::InRegion(within) => match &**within {
-                Error::NotDetected { source, .. }
-                | Error::NotAFilesystem {
+                Error::NotDetected {
+                    source, ext_alone, ..
+                } => detect_hint(source, false, *ext_alone),
+                Error::NotAFilesystem {
                     source: OpenError::Detect(source),
                     ..
-                } => detect_hint(source, false),
+                } => detect_hint(source, false, false),
                 other => other.hint(),
             },
             // Two tables claim the image, and a number names a partition in either.

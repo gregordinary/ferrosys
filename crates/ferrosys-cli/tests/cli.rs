@@ -8093,6 +8093,13 @@ fn an_image_two_families_claim_is_refused_by_every_read_verb_until_t_names_one()
             "{argv:?} wrote to the image"
         );
     }
+    // Its hint is the one family its `-t` takes, and the option does what the hint says.
+    let out = run(&["identity", "--label", "renamed", path]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("-t ext takes"), "{said}");
+    assert!(!said.contains("-t FAMILY"), "{said}");
+    ok(&["identity", "-t", "ext", "--label", "renamed", path]);
+    std::fs::write(&both, &bytes).expect("write");
     assert_eq!(
         code(&run(&["identity", "-t", "fat32", "--label", "x", path])),
         USAGE

@@ -198,6 +198,7 @@ pub fn run(args: crate::args::DetectArgs) -> Result<(), Error> {
     let not_detected = |source| Error::NotDetected {
         path: path.clone(),
         source,
+        ext_alone: false,
     };
     // The source could not be read, so there is no answer about what it holds: the failure is
     // the whole of what the run says.

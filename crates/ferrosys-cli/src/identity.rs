@@ -57,6 +57,7 @@ pub fn run(args: IdentityArgs) -> Result<(), Error> {
             return Err(Error::NotDetected {
                 path: crate::render::path(&args.image),
                 source,
+                ext_alone: true,
             });
         }
     }
