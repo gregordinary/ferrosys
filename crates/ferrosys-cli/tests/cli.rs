@@ -12091,7 +12091,7 @@ fn a_deleted_file_its_clusters_do_not_hold_is_named_and_the_run_says_so() {
     let json =
         String::from_utf8(ok(&["extract", i, "--list", "--json", "--deleted"])).expect("text");
     assert!(
-        json.contains("\"live\":\"/LIVE.BIN\"},\"bytes\":9000"),
+        json.contains("\"live\":\"/LIVE.BIN\"},\"recorded\":9000,\"bytes\":9000,\"partial\":true"),
         "{json}"
     );
     assert!(json.contains(&format!("\"bytes\":{per},")), "{json}");
@@ -12127,6 +12127,41 @@ fn a_deleted_file_its_clusters_do_not_hold_is_named_and_the_run_says_so() {
             assert_eq!(sum("/?AKEN.BIN"), md5_hex(&long(5)));
         }
     }
+
+    // And a manifest marks the three in their own lines, so what it holds of each is known for
+    // what it is where the manifest is all there is.
+    let manifest = at(&dir, "deleted.jsonl");
+    let m = manifest.to_str().expect("a text path");
+    for option in ["--manifest", "--check-manifest"] {
+        let out = run(&["extract", i, "--deleted", option, m]);
+        assert_eq!(code(&out), DEVIATED, "{option}: {out:?}");
+    }
+    let recorded = std::fs::read_to_string(&manifest).expect("read the manifest");
+    let line = |name: &str| {
+        recorded
+            .lines()
+            .find(|line| line.contains(&format!("\"path\":\"{name}\"")))
+            .unwrap_or_else(|| panic!("no {name} in\n{recorded}"))
+    };
+    for (name, bytes, partial) in [
+        ("/?HOLE.BIN", 9000, false),
+        ("/?CROSS.BIN", per, true),
+        ("/?AST.BIN", 0, true),
+        ("/?AKEN.BIN", 9000, true),
+    ] {
+        let line = line(name);
+        let end = if partial { ",\"partial\":true" } else { "" };
+        assert!(line.contains(&format!("\"size\":{bytes},")), "{line}");
+        assert!(line.contains("\"deleted\":{\"slot\":"), "{line}");
+        assert!(
+            line.contains(&format!(
+                "\"recorded\":9000,\"bytes\":{bytes}{end},\"first_byte"
+            )),
+            "{line}"
+        );
+    }
+    // The root holds them and was not deleted.
+    assert!(!line("/").contains("\"deleted\""), "{recorded}");
 }
 
 #[cfg(target_os = "linux")]

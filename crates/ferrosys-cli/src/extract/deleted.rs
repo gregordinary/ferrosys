@@ -25,17 +25,19 @@ use ferrosys::{
     PassedDeviations, Synthesis, TreeEntry, TreeError, Usage,
 };
 
-use crate::extract::{Describe, Described, NAMED_DEVIATIONS, Visit};
+use crate::extract::{Describe, Described, NAMED_DEVIATIONS, Visit, gone_fields};
 use crate::json::Object;
 use crate::{Error, from_exfat_read, from_fat_read};
 
-/// What a listing says of a deleted entry beyond what it says of a live one.
+/// What a listing or a manifest says of a deleted entry beyond what it says of a live one.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Gone {
     /// Which slot of its directory the entry is.
     pub slot: u32,
     /// The clusters it names and how many of them are free now, where it names any.
     pub run: Option<DeletedRun>,
+    /// For a file, how many bytes the entry records.
+    pub recorded: Option<u64>,
     /// For a file, how many bytes the run gives: fewer than the entry records where the volume
     /// does not hold it whole.
     pub given: Option<u64>,
@@ -46,6 +48,9 @@ pub struct Gone {
     /// For a directory whose entries are listed under another entry that names the same
     /// cluster, that entry's path.
     pub contents: Option<Vec<u8>>,
+    /// For a file, whether the bytes the run gives may not be the file the entry records: fewer
+    /// than it records, or from clusters not all known to be free.
+    pub partial: bool,
     /// For a directory whose entries were read, whether it may hold more than was read.
     pub cut: bool,
     /// On FAT, whether the short name's first byte is lost: whether the name is the short name
@@ -120,10 +125,12 @@ impl Recovers for ferrosys::fat::Reader<File> {
         Gone {
             slot: entry.index,
             run: entry.run,
+            recorded: None,
             given: None,
             directory: None,
             live: None,
             contents: None,
+            partial: false,
             cut: false,
             first_byte_lost: Some(!entry.has_long_name),
             name_end_seen: Some(entry.name_end_seen),
@@ -172,10 +179,12 @@ impl Recovers for ferrosys::exfat::Reader<File> {
         Gone {
             slot: entry.index,
             run: entry.run,
+            recorded: None,
             given: None,
             directory: None,
             live: None,
             contents: None,
+            partial: false,
             cut: false,
             first_byte_lost: None,
             name_end_seen: None,
@@ -513,8 +522,11 @@ where
     fn gone(&self, index: usize) -> Gone {
         let walked = &self.found.entries()[index];
         let directory = self.found.directories()[walked.directory].entry;
+        let file = !R::is_dir(&walked.entry);
         Gone {
-            given: (!R::is_dir(&walked.entry)).then(|| self.reader.length(&walked.entry)),
+            recorded: file.then(|| R::recorded(&walked.entry)),
+            given: file.then(|| self.reader.length(&walked.entry)),
+            partial: self.partial(index).is_some(),
             directory: directory
                 .and_then(|entry| R::run(&self.found.entries()[entry].entry))
                 .map(|run| run.first),
@@ -704,6 +716,19 @@ where
             visit(view, node, described)?;
         }
         Ok(())
+    }
+
+    fn record(&self, view: &Recovered<'r, R>, at: &usize, o: &mut Object<'_>) {
+        // A live directory a deleted entry is below is in the tree and is no deleted entry.
+        let What::Gone(index) = view.places[*at].what else {
+            return;
+        };
+        let gone = Gone {
+            // By the path the tree has it at, as the entry's own is.
+            contents: view.read_under(index).map(|u| view.path(view.live + u)),
+            ..view.gone(index)
+        };
+        gone_fields(o, &gone);
     }
 
     fn total(&self, view: &Recovered<'r, R>, o: &mut Object<'_>) {

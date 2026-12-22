@@ -255,6 +255,7 @@ impl ImageSource {
             synthesis,
             |_, gathered| -> Result<(), TreeError> {
                 let Gathered {
+                    node,
                     entry,
                     file,
                     synthesized,
@@ -267,7 +268,7 @@ impl ImageSource {
                     fidelity.record(Direction::Synthesized, &entry.path, property);
                 }
                 let content = file.map(|file| {
-                    nodes.push(file.node);
+                    nodes.push(node);
                     Found {
                         index: nodes.len() - 1,
                         len: file.len,
@@ -326,11 +327,13 @@ impl Source for ImageSource {
 
 /// One entry of a tree, as a source of the tree gives it: what [`gather`] hands its visitor.
 pub(crate) struct Gathered<N> {
+    /// Its node.
+    pub(crate) node: N,
     /// The entry that would write it again. A regular file's is
     /// [`EntryKind::File`] holding nothing, and its bytes are where [`file`](Self::file) says.
     pub(crate) entry: SourceEntry,
     /// For a regular file, where its bytes are.
-    pub(crate) file: Option<FileAt<N>>,
+    pub(crate) file: Option<FileAt>,
     /// The properties the reader filled from the caller's [`Synthesis`] rather than read.
     pub(crate) synthesized: Vec<Property>,
     /// Whether the reads that reached the entry, or that read what it records, went on past a
@@ -339,9 +342,7 @@ pub(crate) struct Gathered<N> {
 }
 
 /// Where a regular file's bytes are in the tree a [`Gathered`] entry came from.
-pub(crate) struct FileAt<N> {
-    /// Its node.
-    pub(crate) node: N,
+pub(crate) struct FileAt {
     /// The length of its content, held to the reader's cap on one.
     pub(crate) len: u64,
     /// The length of the resource fork its content is stored compressed in, where it is.
@@ -380,6 +381,7 @@ where
             // node is read once however many names it has.
             let link = EntryKind::HardLink { target: first };
             let gathered = Gathered {
+                node: entry.node,
                 entry: SourceEntry::new(path, link, *meta),
                 file: None,
                 synthesized: Vec::new(),
@@ -404,11 +406,7 @@ where
             NodeKind::Directory => EntryKind::Directory,
             NodeKind::File { size } => {
                 tree.check_file_size(&path, size)?;
-                file = Some(FileAt {
-                    node: entry.node,
-                    len: size,
-                    fork,
-                });
+                file = Some(FileAt { len: size, fork });
                 EntryKind::File(FileContent::Owned(Vec::new()))
             }
             NodeKind::Symlink => EntryKind::Symlink(tree.link_target(&entry.node)?),
@@ -425,6 +423,7 @@ where
             SourceEntry::new(path, kind, attributes.meta).with_xattrs(attributes.xattrs);
         source.darwin = darwin;
         let gathered = Gathered {
+            node: entry.node,
             entry: source,
             file,
             synthesized: attributes.synthesized,

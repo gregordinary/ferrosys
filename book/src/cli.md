@@ -2048,24 +2048,33 @@ This is what the mtools and `libexfat` releases the tests run leave behind. A dr
 more of an entry than its mark leaves less to read.
 
 `--list --json` carries the same in a `deleted` object on each entry. It holds `slot`, and `run`
-with `first`, `clusters` and `declared`. `run` has `free` where the count is known, and `live`, the
-path of the live name that begins there, where there is one. A file has `bytes`, how many of its
-`size` the volume holds. An entry found in a deleted directory has `deleted_directory`. A
-directory listed under another entry has `read_as`, and one that may have held more has `cut`. FAT
-adds `first_byte_lost` and `name_end_seen`, and exFAT adds `intact`. After the entries, `unlisted`
-counts the deleted entries whose name no directory can hold, which are not among them. The
-standard error gives that count for every form.
+with `first`, `clusters` and `declared`. `run` has `free` where the count is known. It has
+`live`, the path of the live name that begins there, where there is one.
+
+A file has `recorded`, the length its entry records, and `bytes`, how many of them the volume
+holds. It has `partial`, as `true`, where those bytes are fewer or their clusters are not all
+known to be free.
+
+An entry found in a deleted directory has `deleted_directory`. A directory listed under another
+entry has `read_as`, and one that is not known to be read whole has `cut`. FAT adds
+`first_byte_lost` and `name_end_seen`, and exFAT adds `intact`.
+
+After the entries, `unlisted` counts the deleted entries whose name no directory can hold, which
+are not among them. The standard error gives that count for every form.
 
 `--list --bodyfile` writes ` (deleted)` after each name, as a timeline marks a name that is not
 allocated. With `--digest md5`, a file the volume does not hold whole has `0` for its digest.
 
 `--to-tar` and `--to-dir` write each deleted file as its clusters hold it now. They write it in
 the live directories it was found in, which are written too. A directory can hold any number of
-deleted entries of one name, and a tree written out holds one node a path. So where a name is
-taken, by another deleted entry or by a live directory, the entry is written with `~` and its slot
-after the name, and the standard error names it. The end of a long name gives way to the mark, so
-a name of up to 255 bytes stays within what a host holds. `--manifest` records the same tree, each
-file by the SHA-256 of what was written of it.
+deleted entries of one name, and a tree written out holds one node a path. So where another
+deleted entry or a live directory has a name, the entry is written with `~` and its slot after
+it. The standard error names each one. The end of a long name gives way to the mark, so a name of
+up to 255 bytes stays within what a host holds.
+
+`--manifest` records the same tree, each file by the SHA-256 of what those two write of it. Each
+deleted entry's line carries the `deleted` object of the JSON listing. So the line of a file read
+from fewer bytes, or from clusters not all free, says it is `partial`.
 
 A file read from fewer bytes than its entry records, or from clusters not all known to be free, is
 written all the same. The standard error names it and says why, and the run exits 1, with

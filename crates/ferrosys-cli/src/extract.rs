@@ -795,6 +795,10 @@ pub trait Describe<R: FsTree> {
         visit: &mut Visit<'_, R>,
     ) -> Result<(), Error>;
 
+    /// Add to a manifest's line for `node` what is known of it beyond what the tree says:
+    /// nothing, unless a family's nodes hold more than one of a live tree.
+    fn record(&self, _reader: &R, _node: &R::Node, _o: &mut Object<'_>) {}
+
     /// Add to the end of a JSON listing what is true of it as a whole and of no one entry:
     /// nothing, unless a family's listing leaves something out.
     fn total(&self, _reader: &R, _o: &mut Object<'_>) {}
@@ -1045,7 +1049,7 @@ where
                 lenient,
                 budget,
             };
-            record(reader, &from, request, recorded)
+            record(&family, reader, &from, request, recorded)
         }
         ExtractMode::ToTar(Stream::Std) => {
             // The archive is the artifact, and it is the only thing on the standard
@@ -1106,7 +1110,8 @@ struct Recording<'a> {
 
 /// Record the tree `reader` holds in a manifest, and write it where `request` says or hold it to
 /// `recorded`, the one `--check-manifest` named.
-fn record<R: FsTree>(
+fn record<R: FsTree, D: Describe<R>>(
+    family: &D,
     reader: &mut R,
     from: &Recording<'_>,
     request: &ManifestRequest,
@@ -1114,7 +1119,7 @@ fn record<R: FsTree>(
 ) -> Result<(), Error> {
     match (request, recorded) {
         (ManifestRequest::Write(Stream::Std), _) => {
-            write_manifest(reader, from, io::stdout().lock(), STANDARD_OUTPUT)
+            write_manifest(family, reader, from, io::stdout().lock(), STANDARD_OUTPUT)
         }
         (ManifestRequest::Write(Stream::File(path)), _) => {
             // The image is refused again as the destination is opened, which is the answer that
@@ -1122,11 +1127,11 @@ fn record<R: FsTree>(
             let reads = Reads::file(&from.args.image)?;
             let mut dest =
                 Destination::record(path, true, &reads).map_err(crate::manifest::refused)?;
-            write_manifest(reader, from, dest.file(), &render::path(path))?;
+            write_manifest(family, reader, from, dest.file(), &render::path(path))?;
             dest.commit()
         }
         (ManifestRequest::Check(path), Some(mut recorded)) => {
-            write_manifest(reader, from, &mut recorded, &render::path(path))?;
+            write_manifest(family, reader, from, &mut recorded, &render::path(path))?;
             crate::manifest::hold(recorded, path, "the image and what it holds")
         }
         (ManifestRequest::Check(_), None) => {
@@ -1144,7 +1149,8 @@ fn record<R: FsTree>(
 /// `--digest` names, and how it was read, which is known once it has been. So a manifest names
 /// a run's result whole, and what the image held is held to it without the image or its
 /// contents being kept.
-fn write_manifest<R: FsTree>(
+fn write_manifest<R: FsTree, D: Describe<R>>(
+    family: &D,
     reader: &mut R,
     from: &Recording<'_>,
     out: impl Write,
@@ -1168,7 +1174,9 @@ fn write_manifest<R: FsTree>(
         manifest
             .digest("image", image.take(len))
             .map_err(at_image)?;
-        let fidelity = manifest.tree(reader, &args.synthesis)?;
+        let fidelity = manifest.tree_with(reader, &args.synthesis, |reader, node, o| {
+            family.record(reader, node, o);
+        })?;
         manifest
             .record(|o| {
                 let mut read = o.obj("read");
@@ -1726,7 +1734,8 @@ fn list_entry(j: &mut Object<'_>, e: &Described, recorded: bool) {
 
 /// A deleted entry's `deleted` object: the slot it sits in, the deleted directory it was found
 /// in by that directory's first cluster, the run it names, the bytes of a file the run gives, the
-/// other names that lead there, and what of it is known not to be what was there. A field a
+/// other names that lead there, and what of it is known not to be what was there. A listing and a
+/// manifest carry the same one. A field a
 /// family has no answer for is absent, and so is one whose answer is not known.
 fn gone_fields(o: &mut Object<'_>, gone: &deleted::Gone) {
     let mut d = o.obj("deleted");
@@ -1747,8 +1756,14 @@ fn gone_fields(o: &mut Object<'_>, gone: &deleted::Gone) {
         }
         r.end();
     }
+    if let Some(recorded) = gone.recorded {
+        d.u64("recorded", recorded);
+    }
     if let Some(given) = gone.given {
         d.u64("bytes", given);
+    }
+    if gone.partial {
+        d.bool("partial", true);
     }
     if let Some(contents) = &gone.contents {
         d.bytes("read_as", contents);

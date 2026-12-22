@@ -69,6 +69,7 @@ const READ_WINDOW: usize = 1 << 20;
 /// each property the reader filled from the caller's [`Synthesis`], in the words
 /// [`Property::key`] gives, and `read_past` is `true` where the reader went on past a deviation
 /// from the format to reach the entry or to read it. Each is absent where it says nothing.
+/// What a caller adds with [`tree_with`](Self::tree_with) comes after them.
 ///
 /// A line is written as it is recorded. A `W` that writes a line in several calls, as a file
 /// does, is worth a [`BufWriter`](std::io::BufWriter).
@@ -237,7 +238,7 @@ impl<W: Write> Manifest<W> {
         ordered.sort_by_cached_key(|entry| crate::path::canonical_key(&entry.path));
         for entry in ordered {
             let recorded = Recorded::of(entry, &self.beside)?;
-            self.put(entry_line(name, entry, &recorded))?;
+            self.put(entry_line(name, entry, &recorded, |_| {}))?;
         }
         Ok(())
     }
@@ -268,13 +269,50 @@ impl<W: Write> Manifest<W> {
         tree: &mut T,
         synthesis: &Synthesis,
     ) -> Result<FidelityReport, TreeError> {
+        self.tree_with(tree, synthesis, |_, _, _| {})
+    }
+
+    /// Write a line for each entry `tree` holds, as [`tree`](Self::tree) does, with what `add`
+    /// writes of the entry's node as the last fields of its `entry` object: for what a caller
+    /// knows of a node and [`FsTree`] has no question for.
+    ///
+    /// `add` is handed the node of every line, a second name for a node among them.
+    ///
+    /// ```
+    /// # #[cfg(feature = "fat")] {
+    /// use ferrosys::fat::{FormatOptions, Reader, Timestamp, format};
+    /// use ferrosys::{Manifest, Synthesis, TreeBuilder};
+    ///
+    /// let options = FormatOptions::new(0x1234_abcd, Timestamp::from_secs(1_700_000_000));
+    /// let image = format(TreeBuilder::new(), 1 << 20, options)?;
+    /// let mut reader = Reader::open(std::io::Cursor::new(image.as_bytes()))?;
+    ///
+    /// let mut manifest = Manifest::new(Vec::new());
+    /// manifest.tree_with(&mut reader, &Synthesis::default(), |_, _, line| {
+    ///     line.str("case", "2026-114");
+    /// })?;
+    /// let text = String::from_utf8(manifest.finish()?)?;
+    /// assert!(text.ends_with(",\"case\":\"2026-114\"}}\n"));
+    /// # }
+    /// # Ok::<_, Box<dyn std::error::Error>>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// What [`tree`](Self::tree) fails with.
+    pub fn tree_with<T: FsTree>(
+        &mut self,
+        tree: &mut T,
+        synthesis: &Synthesis,
+        add: impl FnMut(&T, &T::Node, &mut Object<'_>),
+    ) -> Result<FidelityReport, TreeError> {
         let Self {
             out,
             begun,
             beside,
             budget,
         } = self;
-        each_line(tree, synthesis, beside, budget, true, |line| {
+        each_line(tree, synthesis, beside, budget, true, add, |line| {
             put(out, begun, line).map_err(|e| {
                 let (kind, message) = crate::io::io_fault(&e);
                 TreeError::Io { kind, message }
@@ -287,7 +325,8 @@ impl<W: Write> Manifest<W> {
     /// and of every line it would write.
     ///
     /// A lenient reader may go on past more as it reads the content, and `tree` says so in the
-    /// line, so the answer is the least `tree` comes to.
+    /// line, so the answer is the least `tree` comes to. What [`tree_with`](Self::tree_with)
+    /// adds to a line is not in it.
     ///
     /// # Errors
     ///
@@ -304,6 +343,7 @@ impl<W: Write> Manifest<W> {
             &self.beside,
             &mut budget,
             false,
+            |_, _, _| {},
             |_| Ok(()),
         )?;
         Ok(budget.declared())
@@ -354,7 +394,8 @@ fn first_line() -> String {
 }
 
 /// Hand `put` the line of each entry `tree` holds, in the order the walk reaches them, with the
-/// digests `beside` names, and answer what the read filled in or went past.
+/// digests `beside` names and what `add` writes of its node, and answer what the read filled in
+/// or went past.
 ///
 /// `budget` counts each file and fork before it is read and each line before it is handed on.
 /// Where `contents` is false no content is read, and each digest stands in at its length.
@@ -364,11 +405,13 @@ fn each_line<T: FsTree>(
     beside: &[DigestAlgorithm],
     budget: &mut Budget,
     contents: bool,
+    mut add: impl FnMut(&T, &T::Node, &mut Object<'_>),
     mut put: impl FnMut(String) -> Result<(), TreeError>,
 ) -> Result<FidelityReport, TreeError> {
     let mut fidelity = FidelityReport::new();
     gather(tree, synthesis, |tree, gathered| -> Result<(), TreeError> {
         let Gathered {
+            node,
             entry,
             file,
             synthesized,
@@ -380,7 +423,7 @@ fn each_line<T: FsTree>(
                 budget.declare(|| tree.family(), &entry.path, len)?;
                 let mut digests = Digests::new(beside);
                 if contents {
-                    read_past |= write_part(tree, &file.node, part, len, &mut digests)?;
+                    read_past |= write_part(tree, &node, part, len, &mut digests)?;
                 }
                 Ok((len, digests.finish()))
             };
@@ -397,7 +440,7 @@ fn each_line<T: FsTree>(
         }
         recorded.synthesized = synthesized;
         recorded.read_past = read_past;
-        let line = entry_line(None, &entry, &recorded);
+        let line = entry_line(None, &entry, &recorded, |o| add(tree, &node, o));
         // And the newline that ends it.
         budget.declare(|| tree.family(), &entry.path, line.len() as u64 + 1)?;
         put(line)
@@ -538,8 +581,13 @@ impl Recorded {
 }
 
 /// The line recording `entry`, in the source `name` where one is named, with what `recorded`
-/// holds of it.
-fn entry_line(name: Option<&str>, entry: &SourceEntry, recorded: &Recorded) -> String {
+/// holds of it and then what `add` writes.
+fn entry_line(
+    name: Option<&str>,
+    entry: &SourceEntry,
+    recorded: &Recorded,
+    add: impl FnOnce(&mut Object<'_>),
+) -> String {
     let mut line = String::new();
     let mut o = Object::new(&mut line);
     let mut x = o.obj("entry");
@@ -600,6 +648,7 @@ fn entry_line(name: Option<&str>, entry: &SourceEntry, recorded: &Recorded) -> S
     if recorded.read_past {
         x.bool("read_past", true);
     }
+    add(&mut x);
     x.end();
     o.end();
     line
