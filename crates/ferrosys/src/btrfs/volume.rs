@@ -1762,6 +1762,26 @@ pub enum ReadError {
         /// The name listed twice.
         name: Vec<u8>,
     },
+    /// The two copies a directory keeps of an entry are not one entry: the one found by the hash
+    /// of its name, which a lookup goes through, and the one kept under its place, which a
+    /// listing and a walk read. A path and a listing then lead to different things, and nothing
+    /// says which was meant. A strict read refuses it. A lenient one goes on with the copy it
+    /// was reading.
+    #[error(
+        "the entry {} of directory inode {directory} of subvolume {tree} {fault}",
+        crate::escape::printable(.name)
+    )]
+    #[non_exhaustive]
+    EntryCopies {
+        /// The subvolume the directory is in.
+        tree: u64,
+        /// The directory's inode.
+        directory: u64,
+        /// The entry's name.
+        name: Vec<u8>,
+        /// How the copies differ.
+        fault: &'static str,
+    },
     /// A directory entry records one file type and what it names another. A lookup answers from
     /// the entry without reaching the inode on some paths and from the inode on others, so the
     /// name is two kinds of thing. A strict read refuses it, and a lenient one takes the

@@ -32,7 +32,7 @@
 //!
 //! This module does I/O, through the volume it owns.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{Read, Seek, Write};
 use std::rc::Rc;
 
@@ -49,8 +49,8 @@ use crate::{Limits, OpenOptions, ReadPolicy};
 use super::decode;
 use super::ondisk::{
     CSUM_FIELD_LEN, DirEntryType, DirItem, DiskKey, ExtentKind, FileExtentItem, InodeExtref,
-    InodeItem, InodeRef, ItemType, RootFlags, RootItem, RootRef, for_each_packed, name_hash,
-    objectid,
+    InodeItem, InodeRef, ItemType, RootFlags, RootItem, RootRef, extref_hash, for_each_packed,
+    name_hash, objectid,
 };
 use super::scan::{
     Anomaly, Category, Scan, ScanReport, has_live_log, mirror_anomaly, owner_anomaly, tree_name,
@@ -705,11 +705,17 @@ impl<R: Read + Seek> Reader<R> {
     /// the fault and hands back every entry that frames: those ahead of the fault in its record,
     /// and those of the directory's other records.
     ///
+    /// A directory keeps each entry twice: under its place, which is the copy handed back, and
+    /// under the hash of its name, which is the copy [`lookup`](Self::lookup) goes through. A
+    /// strict read refuses a directory whose two copies of an entry are not one entry, since
+    /// a path leads to one thing and a listing to another. A lenient read keeps each such entry
+    /// among the deviations it passed.
+    ///
     /// # Errors
     ///
     /// [`ReadError::NotADirectory`] where the node is not one, whatever a walk of the tree
     /// refuses, and under a strict read [`ReadError::Parse`] where a record does not frame as
-    /// entries.
+    /// entries and [`ReadError::EntryCopies`] where the two copies of an entry disagree.
     pub fn read_dir(&mut self, node: &Node) -> Result<Vec<Entry>, ReadError> {
         if !node.is_dir() {
             return Err(ReadError::NotADirectory { path: Vec::new() });
@@ -717,6 +723,13 @@ impl<R: Read + Seek> Reader<R> {
         if node.stub {
             return Ok(Vec::new());
         }
+        let entries = self.listed(node)?;
+        self.hold_copies(node, &entries)?;
+        Ok(entries)
+    }
+
+    /// Every entry of directory `node`, from the copies kept under their places.
+    fn listed(&mut self, node: &Node) -> Result<Vec<Entry>, ReadError> {
         let root = self.tree_root(node.tree)?;
         let from = DiskKey::first_of(node.inode, ItemType::DIR_INDEX);
         let mut entries = Vec::new();
@@ -752,14 +765,77 @@ impl<R: Read + Seek> Reader<R> {
         Ok(entries)
     }
 
+    /// Hold each of `entries`, which directory `dir` lists, to the copy of it kept under its
+    /// name's hash, and each of those copies to being listed.
+    ///
+    /// The copies are the items beside the listing's in the same tree, so this is one more pass
+    /// over records of the directory's own, and holds only the entries that disagree.
+    fn hold_copies(&mut self, dir: &Node, entries: &[Entry]) -> Result<(), ReadError> {
+        let root = self.tree_root(dir.tree)?;
+        // Where each name is listed, or [`None`] for one listed more than once: which of its
+        // entries a copy belongs to is then no question, and whoever reads the listing holds
+        // its names to being distinct.
+        let mut places: HashMap<&[u8], Option<usize>> = HashMap::with_capacity(entries.len());
+        for (at, entry) in entries.iter().enumerate() {
+            places
+                .entry(&entry.name)
+                .and_modify(|place| *place = None)
+                .or_insert(Some(at));
+        }
+        let mut found = vec![false; entries.len()];
+        let mut faults: Vec<ReadError> = Vec::new();
+        let mut failure = None;
+        let from = DiskKey::first_of(dir.inode, ItemType::DIR_ITEM);
+        self.volume
+            .tree(root)
+            .for_each_item_from(from, |key, data| {
+                if key.objectid != dir.inode || key.kind != ItemType::DIR_ITEM {
+                    return false;
+                }
+                let framed = for_each_packed::<DirItem, _>(data, |head, tail| {
+                    let (name, _) = head.split(tail);
+                    // An entry under another name's hash is one no lookup finds.
+                    if name_hash(name) != key.offset {
+                        return true;
+                    }
+                    let fault = match places.get(name) {
+                        None => Some(FOUND_NOT_LISTED),
+                        Some(None) => None,
+                        Some(&Some(at)) => {
+                            found[at] = true;
+                            let listed = &entries[at];
+                            (listed.location != head.location || listed.kind != head.kind)
+                                .then_some(NAMES_TWO_THINGS)
+                        }
+                    };
+                    faults.extend(fault.map(|fault| entry_copies(dir, name, fault)));
+                    true
+                });
+                if let Err(e) = framed {
+                    failure.get_or_insert(ReadError::from(e));
+                }
+                true
+            })?;
+        for (at, entry) in entries.iter().enumerate() {
+            if !found[at] && places.get(entry.name.as_slice()) == Some(&Some(at)) {
+                faults.push(entry_copies(dir, &entry.name, LISTED_NOT_FOUND));
+            }
+        }
+        for fault in failure.into_iter().chain(faults) {
+            self.volume.pass(fault)?;
+        }
+        Ok(())
+    }
+
     /// The node at `path`, resolved from the root of the top-level subvolume, expanding every
     /// symbolic link along the way including one in the last component.
     ///
-    /// Each component is found through the `DIR_ITEM` keyed by the hash of its name, so a
-    /// resolution costs one descent per component rather than a listing per directory. A
-    /// component naming a subvolume continues in that subvolume's tree where the subvolume's
-    /// backref names that entry, which is what makes a path across a subvolume boundary one
-    /// path. Any other entry naming one is an empty directory, a [`Node::stub`].
+    /// Each component is found through the `DIR_ITEM` keyed by the hash of its name, and held to
+    /// the copy its directory lists at the place the inode records, so a resolution costs a few
+    /// descents per component rather than a listing per directory. A component naming a subvolume
+    /// continues in that subvolume's tree where the subvolume's backref names that entry, which is
+    /// what makes a path across a subvolume boundary one path. Any other entry naming one is an
+    /// empty directory, a [`Node::stub`].
     ///
     /// A `..` component ascends to the directory the resolution descended from, staying at the
     /// root where there is nothing to ascend to — so it crosses back out of a subvolume the
@@ -810,8 +886,9 @@ impl<R: Read + Seek> Reader<R> {
     /// # Errors
     ///
     /// Whatever a descent refuses, [`ReadError::RepeatedName`] under a strict read where two
-    /// entries are found by the name, and [`ReadError::Parse`] where an item under the name's
-    /// own hash does not frame as entries.
+    /// entries are found by the name, [`ReadError::EntryCopies`] under one where the directory
+    /// lists the name as something else or not at all, and [`ReadError::Parse`] where an item under
+    /// the name's own hash does not frame as entries.
     pub fn find_entry(&mut self, dir: &Node, name: &[u8]) -> Result<Option<Entry>, ReadError> {
         if dir.stub {
             return Ok(None);
@@ -829,7 +906,82 @@ impl<R: Read + Seek> Reader<R> {
             }
         }
         found.truncate(1);
-        Ok(found.pop())
+        let found = found.pop();
+        if let Some(entry) = &found
+            && let Some(fault) = self.copy_fault(dir, entry)?
+        {
+            self.volume.pass(entry_copies(dir, name, fault))?;
+        }
+        Ok(found)
+    }
+
+    /// What is wrong with how directory `dir` lists `entry`, which was found by its name, or
+    /// [`None`] where the listing holds the same entry.
+    ///
+    /// The copy found by name does not say which place the listing keeps it at. The inode it
+    /// names does, in its own record of the name, so agreement costs a descent for that record
+    /// and one for the place. The directory is read through only where that finds no agreement,
+    /// and for a subvolume, whose record of its name is in another tree.
+    fn copy_fault(&mut self, dir: &Node, entry: &Entry) -> Result<Option<&'static str>, ReadError> {
+        let same = |listed: &Entry| {
+            listed.name == entry.name
+                && listed.location == entry.location
+                && listed.kind == entry.kind
+        };
+        if entry.location.kind == ItemType::INODE_ITEM {
+            for place in self.places_of(dir, entry)? {
+                if self
+                    .entries_at(dir.tree, dir.inode, place)?
+                    .iter()
+                    .any(same)
+                {
+                    return Ok(None);
+                }
+            }
+        }
+        let mut fault = Some(FOUND_NOT_LISTED);
+        for listed in self.listed(dir)? {
+            if same(&listed) {
+                return Ok(None);
+            }
+            if listed.name == entry.name {
+                fault = Some(NAMES_TWO_THINGS);
+            }
+        }
+        Ok(fault)
+    }
+
+    /// The places in directory `dir` at which the inode `entry` names records having the entry's
+    /// name. One, where the records are sound.
+    fn places_of(&mut self, dir: &Node, entry: &Entry) -> Result<Vec<u64>, ReadError> {
+        let inode = entry.location.objectid;
+        let root = self.tree_root(dir.tree)?;
+        let mut places = Vec::new();
+        // The record kept beside the inode, and the extended one a full record spills into,
+        // which is under a hash of the directory and the name. One that does not frame says
+        // nothing here: a scan reports it, and the listing is what the entry is held to.
+        let beside = DiskKey::new(inode, ItemType::INODE_REF, dir.inode);
+        if let Some(found) = self.volume.tree(root).find_exact(beside)? {
+            let _ = for_each_packed::<InodeRef, _>(&found.data, |head, name| {
+                if name == entry.name {
+                    places.push(head.index);
+                }
+                true
+            });
+        }
+        if places.is_empty() {
+            let hash = extref_hash(dir.inode, &entry.name);
+            let extended = DiskKey::new(inode, ItemType::INODE_EXTREF, hash);
+            if let Some(found) = self.volume.tree(root).find_exact(extended)? {
+                let _ = for_each_packed::<InodeExtref, _>(&found.data, |head, name| {
+                    if head.parent_objectid == dir.inode && name == entry.name {
+                        places.push(head.index);
+                    }
+                    true
+                });
+            }
+        }
+        Ok(places)
     }
 
     /// Every entry found by `name` in directory `dir` of `tree`, through the copies keyed by
@@ -1527,30 +1679,27 @@ impl<R: Read + Seek> Reader<R> {
                             ),
                         );
                     }
-                    let shown = crate::escape::printable(&name);
+                    let copies = |fault| ReadError::EntryCopies {
+                        tree: view.tree,
+                        directory: key.objectid,
+                        name: name.clone(),
+                        fault,
+                    };
                     let disagreement = match view.by_name.get_mut(&name) {
-                        None => Some(format!(
-                            "the entry {shown} of directory inode {} is listed at position {} \
-                             and no entry is found by that name",
-                            key.objectid, key.offset
-                        )),
-                        Some(named) if named.listed => Some(format!(
-                            "directory inode {} lists the name {shown} twice",
-                            key.objectid
-                        )),
+                        None => Some(copies(LISTED_NOT_FOUND)),
+                        Some(named) if named.listed => Some(ReadError::RepeatedName {
+                            tree: view.tree,
+                            directory: key.objectid,
+                            name: name.clone(),
+                        }),
                         Some(named) => {
                             named.listed = true;
-                            (named.location != location || named.kind != kind).then(|| {
-                                format!(
-                                    "the entry {shown} of directory inode {} names one thing \
-                                     where it is found by name and another where it is listed",
-                                    key.objectid
-                                )
-                            })
+                            (named.location != location || named.kind != kind)
+                                .then(|| copies(NAMES_TWO_THINGS))
                         }
                     };
-                    if let Some(detail) = disagreement {
-                        view.say(scan, Severity::Integrity, detail);
+                    if let Some(err) = disagreement {
+                        view.refused(scan, &err);
                     }
                     self.view_target(view, key.objectid, &name, location, kind, scan);
                 }
@@ -1911,14 +2060,14 @@ impl<R: Read + Seek> Reader<R> {
     fn close_object(&mut self, view: &mut ViewState, scan: &mut Scan, verify: bool) {
         for (name, named) in &view.by_name {
             if !named.listed {
-                view.say(
+                view.refused(
                     scan,
-                    Severity::Integrity,
-                    format!(
-                        "the entry {} of directory inode {} is found by name and is not listed",
-                        crate::escape::printable(name),
-                        view.inode
-                    ),
+                    &ReadError::EntryCopies {
+                        tree: view.tree,
+                        directory: view.inode,
+                        name: name.clone(),
+                        fault: FOUND_NOT_LISTED,
+                    },
                 );
             }
         }
@@ -2908,6 +3057,27 @@ impl<R: Read + Seek> Reader<R> {
 
 /// What is wrong with an entry naming a tree that is one of the filesystem's own.
 const NOT_A_SUBVOLUME: &str = "the entry names a tree that is not a subvolume's";
+
+/// What is wrong with an entry a directory's listing holds and a lookup of its name does not find.
+const LISTED_NOT_FOUND: &str = "is listed, and is not found by its name";
+
+/// What is wrong with an entry a lookup of its name finds and the directory's listing does not
+/// hold.
+const FOUND_NOT_LISTED: &str = "is found by its name, and is not listed";
+
+/// What is wrong with an entry whose two copies are not one entry.
+const NAMES_TWO_THINGS: &str =
+    "names one thing where it is found by its name and another where it is listed";
+
+/// The two copies of the entry `name` of directory `dir` disagreeing, as `fault` says.
+fn entry_copies(dir: &Node, name: &[u8], fault: &'static str) -> ReadError {
+    ReadError::EntryCopies {
+        tree: dir.tree,
+        directory: dir.inode,
+        name: name.to_vec(),
+        fault,
+    }
+}
 
 /// Whether an entry recording `kind` agrees with what `node`, which it names, is. An entry that
 /// records no type says nothing to disagree with, and neither does a mode that names none.
@@ -5115,7 +5285,16 @@ mod tests {
             .map(|entry| entry.path)
             .collect();
         assert_eq!(paths, vec![Vec::new(), b"/b".to_vec()]);
-        assert_eq!(passed(&lenient).len(), 1, "{:?}", passed(&lenient));
+        // The record itself, and the entry its name's own copy still says is there.
+        assert_eq!(
+            passed(&lenient)[1..],
+            [
+                "the entry a of directory inode 256 of subvolume 5 is found by its name, and is \
+              not listed"
+            ],
+            "{:?}",
+            passed(&lenient)
+        );
     }
 
     #[test]
@@ -6236,7 +6415,7 @@ mod tests {
         out.push((
             "a name the listing holds and a lookup does not find",
             a_filesystem_holding(items),
-            "no entry is found by that name",
+            LISTED_NOT_FOUND,
         ));
         let mut items = file(257, b"one");
         items.extend(only(
@@ -6246,7 +6425,7 @@ mod tests {
         out.push((
             "a name a lookup finds and the listing does not hold",
             a_filesystem_holding(items),
-            "is found by name and is not listed",
+            FOUND_NOT_LISTED,
         ));
 
         // One name, naming one file where it is found and another where it is listed: a
@@ -6264,7 +6443,7 @@ mod tests {
         out.push((
             "a name naming two files",
             a_filesystem_holding(items),
-            "names one thing where it is found by name and another where it is listed",
+            NAMES_TWO_THINGS,
         ));
 
         // A name listed twice.
@@ -6277,7 +6456,7 @@ mod tests {
         out.push((
             "a name listed twice",
             a_filesystem_holding(items),
-            "lists the name twice",
+            "lists the name twice twice",
         ));
 
         // A name no directory can hold.
@@ -6405,8 +6584,7 @@ mod tests {
         // The scan and the read are two passes over the same records, and nothing but this
         // holds one to the other: for every filesystem here, a strict extraction that fails
         // implies a scan that is not clean. Most of them fail it; the ones that do not are the
-        // ones a read cannot see from where it stands, a name its lookup and its listing
-        // disagree about, and the scan names those as well.
+        // ones a read cannot see from where it stands, and the scan names those as well.
         let mut refused = 0;
         for (what, forge, says) in hostile_filesystems() {
             let read = read_strictly(&forge);
@@ -6437,7 +6615,7 @@ mod tests {
             );
         }
         assert!(
-            refused >= 9,
+            refused >= 15,
             "{refused} of the filesystems here are ones a strict read refuses"
         );
 
@@ -6526,12 +6704,12 @@ mod tests {
             }
         }
         assert!(
-            whole >= 4 && gone_past >= 5,
+            whole >= 3 && gone_past >= 9,
             "{whole} whole, {gone_past} gone past"
         );
         assert!(
-            scanned_and_whole >= 2,
-            "{scanned_and_whole} of them are ones a scan reports and a strict read gets through"
+            scanned_and_whole >= 1,
+            "none of them is one a scan reports and a strict read gets through"
         );
     }
 
@@ -6540,10 +6718,7 @@ mod tests {
         // The root lists `twice` at index 2 and again at index 3. A strict walk refuses the
         // second; a lenient one yields the path once, so no consumer is handed one path for
         // two entries.
-        let (_, forge, _) = hostile_filesystems()
-            .into_iter()
-            .find(|(what, ..)| *what == "a name listed twice")
-            .expect("the forge");
+        let forge = hostile("a name listed twice");
         assert_eq!(
             open(&forge)
                 .read_dir(&open(&forge).root().unwrap())
@@ -6574,26 +6749,68 @@ mod tests {
     }
 
     #[test]
-    fn a_name_its_lookup_and_its_listing_disagree_about_reads_as_two_files() {
-        // What the scan's cross-check is for, shown from the reading side: every record
-        // verifies and parses, a listing shows one file under the name, and a read by path
-        // returns another's bytes. Neither read is refused, so only holding the two copies of
-        // the entry to each other says anything is wrong.
-        let (_, forge, _) = hostile_filesystems()
-            .into_iter()
-            .find(|(what, ..)| *what == "a name naming two files")
-            .expect("the fixture");
-        let mut reader = open(&forge);
-        let listed = reader
-            .walk()
-            .expect("a walk")
-            .into_iter()
-            .find(|entry| entry.path == b"/hello.txt")
-            .expect("the name is listed");
-        assert_eq!(listed.node.item.size, 5);
+    fn a_name_whose_two_copies_disagree_is_refused_strictly_and_named_leniently() {
+        // Every record here verifies and parses, a listing shows one file under the name and a
+        // read by path returns another's bytes, so only the two copies of the entry held to
+        // each other say anything is wrong. Each of the three ways a strict read reaches a name
+        // refuses it: the walk, the listing and the lookup.
+        let disagrees = |err: &ReadError| {
+            matches!(err, ReadError::EntryCopies { tree: objectid::FS_TREE, directory: ROOT_DIR, fault, .. }
+                if *fault == NAMES_TWO_THINGS)
+        };
+        let forge = hostile("a name naming two files");
+        let mut strict = open(&forge);
+        let root = strict.root().expect("the root");
+        for refused in [
+            strict.walk().err(),
+            strict.read_dir(&root).err(),
+            strict.lookup(b"/hello.txt").err(),
+        ] {
+            assert!(refused.as_ref().is_some_and(disagrees), "{refused:?}");
+        }
+        assert!(!strict.scan().is_clean());
+
+        // A lenient read goes on with the copy it reads, and says so each time it meets one.
+        let mut reader = open_leniently(&forge);
+        let walked = reader.walk().expect("a lenient walk");
+        assert_eq!(walked[1].path, b"/hello.txt");
+        assert_eq!(walked[1].node.item.size, 5);
+        assert_eq!(FsTree::passed_deviations(&reader).met(), 1);
         let found = reader.lookup(b"/hello.txt").expect("the name is found");
-        assert_eq!(reader.read_data(&found).expect("its bytes").len(), 2000);
-        assert!(!reader.scan().is_clean());
+        assert_eq!(found.item.size, 2000);
+        assert_eq!(FsTree::passed_deviations(&reader).met(), 2);
+        assert!(
+            passed(&reader)[0].contains("hello.txt"),
+            "{:?}",
+            passed(&reader)
+        );
+
+        // A name only one copy holds. The listing shows the one it holds, and a lookup of the
+        // other finds it and is told the directory does not list it.
+        let mut strict = open(&hostile(
+            "a name the listing holds and a lookup does not find",
+        ));
+        assert!(matches!(
+            strict.walk(),
+            Err(ReadError::EntryCopies { fault, .. }) if fault == LISTED_NOT_FOUND
+        ));
+        let mut strict = open(&hostile(
+            "a name a lookup finds and the listing does not hold",
+        ));
+        for refused in [strict.walk().err(), strict.lookup(b"/found").err()] {
+            assert!(
+                matches!(refused, Some(ReadError::EntryCopies { fault, .. }) if fault == FOUND_NOT_LISTED),
+                "{refused:?}"
+            );
+        }
+    }
+
+    /// The one of the hostile filesystems that is `named`.
+    fn hostile(named: &str) -> Forge {
+        let found = hostile_filesystems()
+            .into_iter()
+            .find(|(what, ..)| *what == named);
+        found.expect("the fixture").1
     }
 
     #[test]

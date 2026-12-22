@@ -2456,9 +2456,16 @@ nothing said. So opening a filesystem holds each subvolume to it. A strict open 
 filesystem, and a lenient one enters the subvolume at the entry that names it. The same goes
 for a subvolume whose tree holds no root directory, which a lenient read shows as empty.
 
+The two copies of an entry say the same thing. A strict `read_dir` or walk refuses an entry
+only one of them holds, or whose copies name two different things, as
+`ReadError::EntryCopies`, and a strict `lookup` refuses one it finds that the directory does
+not list the same. A name with no `DIR_ITEM` is one `lookup` does not find. A lenient read
+records the disagreement, lists what the `DIR_INDEX` says, and looks up what the `DIR_ITEM`
+says. `scan` reports it with the name.
+
 An entry also records what type of file it names. A strict read refuses one that disagrees
-with the inode. A lenient read takes the inode's word, and passes over a name that leads to no
-inode at all.
+with the inode. A lenient read takes the inode's word, and passes over a name that leads to
+no inode at all.
 
 A run of a file that was never written reads back as zeros, and the format spells that two
 ways. With `no-holes` there is no extent record at all, and a reader has to notice the
