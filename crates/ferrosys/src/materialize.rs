@@ -236,8 +236,9 @@ pub struct FormatOptions {
 }
 
 impl FormatOptions {
-    /// Reject a format-time clock the superblock's 32-bit time fields cannot hold, so a
-    /// far-future creation time is refused rather than silently truncated to 1970-plus.
+    /// Hold the format-time clock to what the low 32 bits of the superblock's time fields
+    /// reach. Each field has eight bits more, elsewhere in the superblock, and a reader that
+    /// takes the low 32 alone reads a time past them as one 136 years earlier.
     fn validate_format_time(&self) -> Result<(), FormatError> {
         let secs = self.time.secs;
         if secs < 0 || secs > u64::from(u32::MAX) as i64 {
@@ -533,11 +534,11 @@ pub enum FormatError {
         /// The largest share a fit search accepts.
         limit: u16,
     },
-    /// The format-time clock ([`FormatOptions::time`]) lies outside the range the
-    /// superblock's 32-bit time fields hold: seconds in `[0, 2^32)`, from 1970 to 2106.
-    /// It is refused rather than truncated to a different instant. Per-file timestamps
-    /// span a wider range; this bound is on the filesystem's own creation clock.
-    #[error("format time of {secs}s is outside the superblock range [0, 2^32) seconds")]
+    /// The format-time clock ([`FormatOptions::time`]) lies outside the range a format takes:
+    /// seconds in `[0, 2^32)`, from 1970 to 2106, which the low 32 bits of the superblock's
+    /// forty-bit time fields hold and every reader of one takes. Per-file timestamps span a
+    /// wider range; this bound is on the filesystem's own creation clock.
+    #[error("format time of {secs}s is outside the range a format takes, [0, 2^32) seconds")]
     #[non_exhaustive]
     FormatTimeOutOfRange {
         /// The out-of-range seconds value.
@@ -3348,8 +3349,8 @@ journal_blocks 1024
 
     #[test]
     fn a_format_time_past_the_superblock_range_is_rejected() {
-        // The superblock's time fields are 32 bits; a format clock past 2106 would
-        // truncate to a different instant, so it is refused rather than written wrong.
+        // A format clock past 2106 is past what the low 32 bits of a superblock time hold,
+        // which are all that some readers take.
         let mut o = opts();
         o.time = Timestamp::from_secs(i64::from(u32::MAX) + 1);
         let Err(err) = format(TreeBuilder::new(), 64 * MIB, o) else {

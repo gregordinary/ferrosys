@@ -1005,7 +1005,9 @@ A body gives what the volume records of its own use as well, which differs by fa
   newest first. Each has its version, a time, and the last transaction it wrote. The times the
   volume was last modified and last unmounted follow.
 
-A time the volume does not record has no row in the table, and is `0` in the JSON report.
+A mount, a send, a receive or an unmount the volume does not record has no row in the table, and
+its time is `0` in the JSON report. The times ext was created, last written and last checked
+always have a row, and one the filesystem holds as `0` prints as 1970-01-01T00:00:00Z.
 
 So a tool that only wants to know what an image is, and whether it is sound, reads the head
 and stops:
