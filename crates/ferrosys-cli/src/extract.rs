@@ -265,7 +265,7 @@ pub fn run(args: ExtractArgs) -> Result<Outcome, Error> {
     // is the image, which writing it would destroy.
     let recorded = match &args.mode {
         ExtractMode::Manifest(ManifestRequest::Check(path)) => {
-            Some(crate::manifest::recorded(path)?)
+            Some(crate::manifest::recorded(path)?.any_version())
         }
         ExtractMode::Manifest(ManifestRequest::Write(Stream::File(path))) => {
             Destination::recordable(path, true)?;

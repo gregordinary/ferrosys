@@ -1862,7 +1862,9 @@ exactly one of:
                        read the image as --manifest would and hold it to the manifest FILE
                        holds: each line that differs is named on the standard error, and the
                        run exits 4. Read at two snapshots of a volume, or before and after a
-                       change, the lines that differ are the entries that did
+                       change, the lines that differ are the entries that did. Another
+                       version of this tool may have recorded it: the standard error says so,
+                       and it is no difference
   --digest LIST        what a manifest records beside each SHA-256: md5, sha1, or both,
                        separated by a comma. They match a record that names a file by one.
                        The SHA-256 is what holds an image to its manifest. With --bodyfile,

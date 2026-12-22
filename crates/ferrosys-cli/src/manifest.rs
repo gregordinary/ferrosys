@@ -54,9 +54,17 @@ pub fn recorded(path: &Path) -> Result<Recorded, Error> {
 /// The verdict of `check`, which the run's manifest was written into, on the one at `path`,
 /// where `what` is what the two record, as a sentence names it: a note on the standard error
 /// where every line is the same, and [`Error::ManifestDiffers`] naming each line where one is
-/// not.
+/// not. A version of this tool that is not the one that recorded it is noted either way.
 pub fn hold(check: Recorded, path: &Path, what: &'static str) -> Result<(), Error> {
     let differences = check.finish().map_err(|e| Error::io(path, e))?;
+    if let Some(version) = &differences.recorded_version {
+        noteln!(
+            "{}: recorded by ferrosys {}, and read here by {}",
+            crate::render::path(path),
+            crate::render::printable(version.as_bytes()),
+            env!("CARGO_PKG_VERSION")
+        );
+    }
     if differences.is_empty() {
         noteln!("{}: {what} are what it records", crate::render::path(path));
         Ok(())

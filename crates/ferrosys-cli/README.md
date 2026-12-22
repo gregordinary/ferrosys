@@ -104,7 +104,7 @@ sets the severity at which the run fails.
 - One path's full metadata (`--stat`, extended attributes and decoded ACLs included)
 - One inode by its number (`--cat-inode`, `--stat-inode`, `--list-inode`), whether or not a name leads to it
 - A listing, as text, as JSON, or as the body file a timeline is built from (`--bodyfile`), with each file's MD5 under `--digest md5`
-- A manifest of what the image holds (`--manifest`), which `--check-manifest` holds a later read to
+- A manifest of what the image holds (`--manifest`), which `--check-manifest` holds a later read to, by this version of the tool or another
 
 A btrfs is read the same way, subvolumes included. A path crosses a subvolume boundary the
 way it crosses a directory. An APFS container is read one volume at a time. `--volume`

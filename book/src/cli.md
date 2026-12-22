@@ -1941,7 +1941,8 @@ read filled in, under `synthesized`. Each of the two is absent where it says not
 
 `--check-manifest FILE` reads the image the same way and holds it to FILE, as
 `format --check-manifest` does. Each line that differs is named on the standard error, and the
-run exits 4:
+run exits 4. A FILE another version of this tool recorded is held to as well. The standard error
+names the version, and it is no difference:
 
 ```console
 ferrosys extract disk.img --offset 1M --length 512M --check-manifest disk.manifest

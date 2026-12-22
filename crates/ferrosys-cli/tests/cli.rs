@@ -11245,6 +11245,51 @@ fn a_manifest_of_any_length_is_recorded_and_checked_in_one_amount_of_memory() {
     assert!(out.stderr.len() < 2 << 20, "{}", out.stderr.len());
 }
 
+#[test]
+fn a_read_is_held_to_a_manifest_another_version_recorded_and_a_format_is_not() {
+    let dir = scratch();
+    let (family, options, archive) = manifest_inputs(&dir, "fat32", b"box\n");
+    let image = at(&dir, "fs.img");
+    let i = image.to_str().expect("a text path");
+    let made = at(&dir, "made");
+    let read = at(&dir, "read");
+    let (made, read) = (made.to_str().unwrap(), read.to_str().unwrap());
+    let out = format_with(family, &options, &archive, &["--manifest", made], &image);
+    assert_eq!(code(&out), OK, "{}", String::from_utf8_lossy(&out.stderr));
+    ok(&["extract", i, "--manifest", read]);
+    let amended = |path: &str, from: &str, to: &str| {
+        let text = std::fs::read_to_string(path).expect("read the manifest");
+        assert!(text.contains(from), "{text}");
+        std::fs::write(path, text.replacen(from, to, 1)).expect("write");
+    };
+    let version = format!("\"ferrosys\":\"{}\"", env!("CARGO_PKG_VERSION"));
+    for path in [made, read] {
+        amended(path, &version, "\"ferrosys\":\"0.0.0\"");
+    }
+
+    let out = run(&["extract", i, "--check-manifest", read]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(code(&out), OK, "{said}");
+    assert!(said.contains("recorded by ferrosys 0.0.0"), "{said}");
+    let extra = ["--check-manifest", made, "--force"];
+    let out = format_with(family, &options, &archive, &extra, &image);
+    assert_eq!(code(&out), IMAGE_BAD);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("in 2 lines"), "{said}");
+
+    // The shape is compared either way, and an entry that differs is one still.
+    amended(read, "{\"schema\":1,", "{\"schema\":2,");
+    let out = run(&["extract", i, "--check-manifest", read]);
+    assert_eq!(code(&out), IMAGE_BAD);
+    amended(read, "{\"schema\":2,", "{\"schema\":1,");
+    amended(read, "\"size\":4", "\"size\":5");
+    let out = run(&["extract", i, "--check-manifest", read]);
+    assert_eq!(code(&out), IMAGE_BAD);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("in 2 lines"), "{said}");
+    assert!(said.contains("recorded by ferrosys 0.0.0"), "{said}");
+}
+
 // ---------------------------------------------------------------------------
 // extract --list --bodyfile
 // ---------------------------------------------------------------------------
