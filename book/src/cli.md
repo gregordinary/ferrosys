@@ -970,6 +970,7 @@ recovery.
 `--no-replay` leaves the journal unapplied, for `inspect` and `extract` alike. What is reported
 is then each block as the image holds it, which can be short of the filesystem's last writes.
 The record of the shutdown is a conformance finding there, and `--fail-on conformance` fails it.
+The journal itself is still checked, and `inspect` reports one that is missing or damaged.
 An image of another family is refused by name.
 
 A filesystem a driver had mounted and did not unmount cleanly is reported the same way in

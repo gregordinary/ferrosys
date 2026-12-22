@@ -3716,6 +3716,14 @@ impl<R: Read + Seek> Reader<R> {
         Ok(())
     }
 
+    /// Whether the filesystem asks for recovery and the read leaves its journal as it is.
+    fn reads_as_on_disk(&self) -> bool {
+        matches!(
+            self.journal.as_deref().map(|j| &j.outcome),
+            Some(Outcome::AsOnDisk)
+        )
+    }
+
     /// Plan the replay, install it, and take the superblock it leaves.
     fn replay_journal(&mut self) -> Result<(), ReadError> {
         let replay = self.plan_replay()?;
@@ -4842,9 +4850,10 @@ impl<R: Read + Seek> Reader<R> {
     /// attribute block, plus the journal superblock — checking each metadata checksum
     /// the image carries and the bounds of every reference it follows. It holds each name
     /// of an indexed directory to the leaf its hash leads to, and reports what a journal
-    /// replay could not apply or skipped, and the state the last driver left the
-    /// filesystem in. Where a replayed journal holds a superblock of its own, what is wrong
-    /// with the one on disk is reported beside what is wrong with the one that replaces it.
+    /// replay could not apply or skipped, or would where the journal is left as it is, and the
+    /// state the last driver left the filesystem in. Where a replayed journal holds a superblock
+    /// of its own, what is wrong with the one on disk is reported beside what is wrong with
+    /// the one that replaces it.
     ///
     /// What parts of the filesystem say of each other is held together as well, with or
     /// without checksums: each bitmap to the counts beside it and to the filesystem's own
@@ -4916,9 +4925,8 @@ impl<R: Read + Seek> Reader<R> {
                 }
             }
             Some(Outcome::NotReplayed(fault)) => anomalies.push(fault.anomaly()),
-            // The one record of the unclean shutdown, in place of the cosmetic one, since the
-            // read leaves the writes it names unapplied. The message says what is missing
-            // rather than which field held it, as btrfs's for a log tree it leaves unread does.
+            // The one record of the unclean shutdown, and it says what the read leaves
+            // unapplied, as btrfs's does for a log tree it leaves unread.
             Some(Outcome::AsOnDisk) => anomalies.push(Anomaly {
                 detail: format!(
                     "{}; what is read here is each block as its home holds it, without the \
@@ -4927,6 +4935,20 @@ impl<R: Read + Seek> Reader<R> {
                 ),
                 ..ReadError::NeedsRecovery.anomaly()
             }),
+        }
+        // A journal left unreplayed was not read at open, so what a recovery of it would meet
+        // is asked here: whether there is one, and whether its log holds together. A form of
+        // log this reader does not replay is no fault of the image's.
+        if self.reads_as_on_disk() {
+            match self.plan_replay() {
+                Ok(replay) => {
+                    for skipped in &replay.skipped {
+                        anomalies.push(ReadError::from(*skipped).anomaly());
+                    }
+                }
+                Err(ReadError::JournalUnsupported { .. }) => {}
+                Err(fault) => anomalies.push(fault.anomaly()),
+            }
         }
         // Which of two hashes a name in an index has, where the superblock says it is both.
         let both = HashSignedness::SIGNED_FLAG | HashSignedness::UNSIGNED_FLAG;
@@ -17313,6 +17335,50 @@ mod tests {
         );
         // And the open kept what it went past.
         assert_eq!(r.passed.findings().len(), 1);
+    }
+
+    #[test]
+    fn a_journal_left_as_it_is_is_held_together_by_a_scan() {
+        // What a recovery would refuse, a scan reports under either choice of what a read does
+        // with the journal: no journal at all, a log that names a block past the filesystem,
+        // and a copy whose tag is torn.
+        let (sound, jsb) = needing_recovery();
+        let journalless = {
+            let mut bytes = sound.clone();
+            let compat = crate::bytes::get_u32(&bytes, 1024 + 0x5C);
+            crate::bytes::put_u32(&mut bytes, 1024 + 0x5C, compat & !0x4);
+            crate::bytes::put_u32(&mut bytes, 1024 + 0xE0, 0);
+            let sum = superblock_checksum(&bytes[1024..2048]);
+            crate::bytes::put_u32(&mut bytes, 1024 + SuperBlock::CHECKSUM_OFFSET, sum);
+            bytes
+        };
+        let with = |at: usize, value: u32| {
+            let mut bytes = sound.clone();
+            crate::bytes::put_u32_be(&mut bytes, jsb * 4096 + at, value);
+            bytes
+        };
+        for (what, bytes) in [
+            ("no journal", journalless),
+            ("a journal of another block size", with(0x0c, 1024)),
+            ("a home past the filesystem", with(4096 + 12, 1 << 30)),
+        ] {
+            for recovery in [JournalRecovery::Replay, JournalRecovery::AsOnDisk] {
+                let options = OpenOptions::new()
+                    .recovery(recovery)
+                    .policy(ReadPolicy::Lenient);
+                let mut r = Reader::open_with(std::io::Cursor::new(bytes.as_slice()), &options)
+                    .expect(what);
+                let report = r.scan();
+                assert!(
+                    report
+                        .anomalies()
+                        .iter()
+                        .any(|a| a.category == Category::Journal
+                            && a.severity == Severity::Structural),
+                    "{what}, {recovery:?}: {report:?}"
+                );
+            }
+        }
     }
 
     #[test]
