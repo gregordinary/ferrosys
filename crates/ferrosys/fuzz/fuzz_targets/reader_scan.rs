@@ -12,7 +12,7 @@
 
 use std::io::Cursor;
 
-use ferrosys::ext::{OpenOptions, ReadPolicy, Reader};
+use ferrosys::ext::{JournalRecovery, OpenOptions, ReadPolicy, Reader};
 use ferrosys::{ArchiveSink, Limits, TreeError};
 use libfuzzer_sys::fuzz_target;
 
@@ -95,6 +95,27 @@ fuzz_target!(|data: &[u8]| {
     ) {
         let mut archive = Vec::new();
         let _ = ArchiveSink::new(&mut archive).write_tree(&mut reader);
+    }
+
+    // The blocks as the image holds them, with a journal that needs recovery left unreplayed.
+    // The scan plans the replay it does not apply, and each inode is asked whether it is in use
+    // before its record is read, as a read of an inode by its number does.
+    if let Ok(mut reader) = Reader::open_with(
+        Cursor::new(data),
+        &OpenOptions::new()
+            .policy(ReadPolicy::Lenient)
+            .recovery(JournalRecovery::AsOnDisk)
+            .limits(limits),
+    ) {
+        let _ = reader.scan();
+        let _ = reader.walk();
+        for number in 0..64 {
+            let _ = reader.inode_allocation(number);
+            if let Ok(inode) = reader.inode(number) {
+                let _ = reader.read_data(&inode);
+                let _ = reader.xattrs(&inode);
+            }
+        }
     }
 
     // At a nonzero base offset, exercising the base-relative accessors that read a
