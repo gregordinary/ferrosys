@@ -19,14 +19,18 @@ use std::fs::File;
 
 use ferrosys::apfs::{Container, ReadError, Reader, UnreadableVolume, VolumeEntry};
 
-use ferrosys::{DetectError, DetectOptions, Family, FsReader};
+use ferrosys::{DetectError, Family, FsReader};
 
 use crate::args::FamilyChoice;
+use crate::region::Span;
 use crate::{Error, render};
 
 /// Open the image as whichever family holds it, or as `family` where one is named, honouring
 /// each part of `choice` where the image is of the family it is for, and refusing it where the
 /// image is anything else.
+///
+/// Which family holds it is asked of `span`, the region `options` opens, with the block `span`
+/// names, so a whole disk is refused with the table `detect` lists for it.
 ///
 /// An image of another family is opened by the root, and refused by an option that does not
 /// apply to it rather than by a failure to open. An image more than one family claims is
@@ -36,13 +40,13 @@ use crate::{Error, render};
 pub fn open_choosing(
     mut file: File,
     path: &str,
+    span: Span,
     options: &ferrosys::OpenOptions,
     choice: &FamilyChoice,
     said: &Cell<bool>,
     family: Option<Family>,
 ) -> Result<FsReader<File>, Error> {
-    let mut detect = DetectOptions::new().base(options.base);
-    detect.len = options.len;
+    let detect = span.detect_options();
     let not_one = |source: DetectError| Error::NotAFilesystem {
         path: path.to_string(),
         source: source.into(),

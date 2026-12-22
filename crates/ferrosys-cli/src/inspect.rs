@@ -121,6 +121,7 @@ pub fn run(args: InspectArgs) -> Result<(), Error> {
         crate::apfs::open_choosing(
             file,
             &path,
+            span,
             &under(policy),
             &args.choice,
             &said,

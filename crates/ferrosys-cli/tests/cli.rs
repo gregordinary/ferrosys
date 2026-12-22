@@ -8307,6 +8307,27 @@ fn every_verb_reads_an_mbr_in_the_block_named() {
         .expect("text");
     assert!(json.contains("\"block_size\":4096"), "{json}");
 
+    // Every verb that opens the whole disk lists that table, and its hint names the block.
+    for verb in [
+        &["inspect"][..],
+        &["extract", "--list"][..],
+        &["extract", "--no-replay", "--list"][..],
+        &["identity", "--label", "disk"][..],
+    ] {
+        let out = run(&[verb, &["--block-size", "4096", path][..]].concat());
+        assert_eq!(code(&out), OPERATIONAL, "{verb:?}");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            said.contains("mbr at 4096 bytes a block: 1 at 1048576 for 16777216 bytes"),
+            "{verb:?}: {said}"
+        );
+        assert!(
+            said.contains("hint: --partition N with --block-size 4096 reads the partition"),
+            "{verb:?}: {said}"
+        );
+    }
+    assert_eq!(std::fs::read(&image).expect("the disk"), disk);
+
     // Each verb reads partition 5 where the block puts it.
     assert_eq!(
         ok(&["detect", "--block-size", "4096", "--partition", "5", path]),

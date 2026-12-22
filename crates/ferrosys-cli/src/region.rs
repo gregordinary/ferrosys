@@ -14,7 +14,7 @@ use ferrosys::partition::{self, LogicalBlock, Table};
 use crate::Error;
 use crate::args::Region;
 
-/// A region as bytes, and the block a partition table in it counts in.
+/// A region as bytes, and the block a partition table in the image or in it counts in.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Span {
     /// Where it begins within the image.

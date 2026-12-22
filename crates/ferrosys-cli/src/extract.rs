@@ -301,7 +301,15 @@ pub fn run(args: ExtractArgs) -> Result<Outcome, Error> {
             .policy(policy)
             .limits(limits);
         options.len = span.length;
-        crate::apfs::open_choosing(file, &image, &options, &args.choice, &said, args.family)
+        crate::apfs::open_choosing(
+            file,
+            &image,
+            span,
+            &options,
+            &args.choice,
+            &said,
+            args.family,
+        )
     };
     // The image opened under `policy`, and asked what the mode will ask of it before anything
     // is written.
