@@ -120,6 +120,11 @@ occupy once checked out.
 - `fat12-long-dir` — 200 files with long names in one directory, which spans several
   clusters, so a lookup that stops at its name and a listing that reads to the end take
   different paths through it.
+- `fat12-deleted`, `exfat-deleted` — a volume the pinned mtools, or the pinned `libexfat`,
+  wrote and then deleted from: a file with a long name, a directory with a file in it, a
+  name part of which a later file took, and a file whose clusters a later one took. An entry
+  marked deleted is one the live walk passes over, so these are what a walk of the deleted
+  entries starts from.
 - `exfat-populated`, `exfat-chained`, `exfat-512b-clusters` — a tree on an 8 MiB exFAT at
   4 KiB clusters, the same with its streams chained through the allocation table rather
   than contiguous, and the tree again at 512-byte clusters.

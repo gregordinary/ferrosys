@@ -1,14 +1,36 @@
 #![no_main]
 
 //! Drive the exFAT reader over arbitrary bytes. Opening a volume, a strict walk, a lenient
-//! whole-volume scan, and every by-node read must never panic: every malformed input is a
-//! returned error, not a crash.
+//! whole-volume scan, a walk of what was deleted, and every by-node read must never panic:
+//! every malformed input is a returned error, not a crash.
 
-use std::io::Cursor;
+use std::io::{Cursor, Read, Seek};
 
 use ferrosys::exfat::Reader;
 use ferrosys::{OpenOptions, ReadPolicy};
 use libfuzzer_sys::fuzz_target;
+
+/// Everything a walk of the deleted entries hands out: each path it joins, and a window at
+/// each end of what each entry's run gives.
+fn deleted<R: Read + Seek>(reader: &mut Reader<R>) {
+    let Ok(found) = reader.walk_deleted() else {
+        return;
+    };
+    for at in 0..found.directories().len() {
+        let _ = found.directory_path(at);
+    }
+    let mut window = [0u8; 512];
+    for (at, walked) in found.entries().iter().enumerate() {
+        let _ = found.path(at);
+        if let Some(live) = walked.live {
+            let _ = found.live_path(live);
+        }
+        let len = reader.deleted_length(&walked.entry);
+        for from in [0, len.saturating_sub(1), len, u64::MAX - 1] {
+            let _ = reader.read_deleted_into(&walked.entry, from, &mut window);
+        }
+    }
+}
 
 fuzz_target!(|data: &[u8]| {
     // Strict, at the start of the source: the path a caller takes by default, where a
@@ -38,6 +60,7 @@ fuzz_target!(|data: &[u8]| {
         for path in [&b"/"[..], b"/../..", b"/a/b/c", b"//./", b"/\xff\xfe"] {
             let _ = reader.lookup(path);
         }
+        deleted(&mut reader);
     }
 
     // Lenient: the scan, which follows every stream and every entry set and collects rather
@@ -53,6 +76,7 @@ fuzz_target!(|data: &[u8]| {
         let _ = report.to_report().to_json();
         let _ = report.to_report().to_sarif(Some("fuzz.img"));
         let _ = report.to_report().to_table();
+        deleted(&mut reader);
     }
 
     // At a nonzero base, which exercises the base-relative addressing a volume embedded
@@ -63,5 +87,6 @@ fuzz_target!(|data: &[u8]| {
     ) {
         let _ = reader.scan();
         let _ = reader.walk();
+        deleted(&mut reader);
     }
 });
