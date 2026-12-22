@@ -7,11 +7,12 @@
 
 use std::fs::File;
 
+use ferrosys::apfs::ondisk::inode_number;
 use ferrosys::apfs::{Node, ReadError, Reader};
 use ferrosys::{Attributes, FsTree, NodeKind, Synthesis};
 
 use crate::args::InodeId;
-use crate::extract::{Describe, Described, Visit, in_one_numbering};
+use crate::extract::{Describe, Described, Numbered, Visit, in_one_numbering};
 use crate::{Error, from_apfs_read};
 
 /// The APFS family, as the extraction's per-family questions reach it.
@@ -27,8 +28,21 @@ impl Describe<Reader<File>> for Family {
         // Not following a link in the last component, so a listing of a path naming a link
         // describes the link, which is what every other family answering this question answers.
         let node = reader.lookup_no_follow(path).map_err(from_apfs_read)?;
-        let kind = reader.kind(&node).map_err(from_apfs_read)?;
-        describe(reader, path.to_vec(), &node, kind, true)
+        self.describe(reader, path.to_vec(), &node)
+    }
+
+    fn describe(
+        &self,
+        reader: &mut Reader<File>,
+        path: Vec<u8>,
+        node: &Node,
+    ) -> Result<Described, Error> {
+        let kind = reader.kind(node).map_err(from_apfs_read)?;
+        describe(reader, path, node, kind, true)
+    }
+
+    fn is_root(&self, _reader: &mut Reader<File>, node: &Node) -> Result<bool, Error> {
+        Ok(node.inode == inode_number::ROOT)
     }
 
     fn numbered(
@@ -36,15 +50,20 @@ impl Describe<Reader<File>> for Family {
         reader: &mut Reader<File>,
         inode: InodeId,
         option: &'static str,
-    ) -> Result<(Node, Described), Error> {
+    ) -> Result<Numbered<Node>, Error> {
         let number = in_one_numbering(inode, option, "apfs")?;
         let node = reader.inode(number).map_err(|e| match e {
             ReadError::MissingInode { .. } => Error::NoSuchInode(inode),
             other => from_apfs_read(other),
         })?;
         let kind = reader.kind(&node).map_err(from_apfs_read)?;
-        let described = describe(reader, Vec::new(), &node, kind, true)?;
-        Ok((node, described))
+        Ok(Numbered {
+            kind: Some(kind),
+            number: node.inode,
+            subvolume: None,
+            node: Some(node),
+            standing: None,
+        })
     }
 
     fn each(

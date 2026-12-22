@@ -324,6 +324,7 @@ pub fn run(args: ExtractArgs) -> Result<Outcome, Error> {
             args.deleted,
             &args.synthesis,
             &caps,
+            policy,
         )?;
         Ok(reader)
     };
@@ -485,33 +486,39 @@ struct Run {
 
 /// Ask of `reader` what `mode` will ask of it, but for a file's content, and write nothing:
 /// every entry of a tree a mode writes or lists, one path's description, or the file a path
-/// names. What the run would write is held to the budget `caps` names.
+/// names. What the run would write is held to the budget `caps` names, and a file in an inode
+/// that is not in use is refused under a strict `policy`.
 fn probe(
     reader: &mut FsReader<File>,
     mode: &ExtractMode,
     deleted: bool,
     synthesis: &Synthesis,
     caps: &Caps,
+    policy: ReadPolicy,
 ) -> Result<(), Error> {
     if deleted {
         return match reader {
             FsReader::Fat(reader) => {
                 let mut view = deleted::Recovered::new(reader)?;
-                probe_with(&mut view, &deleted::Family, mode, synthesis, caps)
+                probe_with(&mut view, &deleted::Family, mode, synthesis, caps, policy)
             }
             FsReader::ExFat(reader) => {
                 let mut view = deleted::Recovered::new(reader)?;
-                probe_with(&mut view, &deleted::Family, mode, synthesis, caps)
+                probe_with(&mut view, &deleted::Family, mode, synthesis, caps, policy)
             }
             other => Err(not_deleted(other)),
         };
     }
     match reader {
-        FsReader::Ext(reader) => probe_with(reader, &ext::Family, mode, synthesis, caps),
-        FsReader::Fat(reader) => probe_with(reader, &fat::Family, mode, synthesis, caps),
-        FsReader::ExFat(reader) => probe_with(reader, &exfat::Family, mode, synthesis, caps),
-        FsReader::Btrfs(reader) => probe_with(reader, &btrfs::Family, mode, synthesis, caps),
-        FsReader::Apfs(reader) => probe_with(reader, &apfs::Family, mode, synthesis, caps),
+        FsReader::Ext(reader) => probe_with(reader, &ext::Family, mode, synthesis, caps, policy),
+        FsReader::Fat(reader) => probe_with(reader, &fat::Family, mode, synthesis, caps, policy),
+        FsReader::ExFat(reader) => {
+            probe_with(reader, &exfat::Family, mode, synthesis, caps, policy)
+        }
+        FsReader::Btrfs(reader) => {
+            probe_with(reader, &btrfs::Family, mode, synthesis, caps, policy)
+        }
+        FsReader::Apfs(reader) => probe_with(reader, &apfs::Family, mode, synthesis, caps, policy),
         _ => Err(Error::UnsupportedFamily),
     }
 }
@@ -523,6 +530,7 @@ fn probe_with<R: FsTree, D: Describe<R>>(
     mode: &ExtractMode,
     synthesis: &Synthesis,
     caps: &Caps,
+    policy: ReadPolicy,
 ) -> Result<(), Error> {
     match mode {
         ExtractMode::ToTar(_) => {
@@ -578,8 +586,20 @@ fn probe_with<R: FsTree, D: Describe<R>>(
         ExtractMode::Stat { target, .. } => {
             described_at(family, reader, target, synthesis).map(|_| ())
         }
-        ExtractMode::Cat(target) => file_at(family, reader, target).map(|_| ()),
+        ExtractMode::Cat(target) => match file_at(family, reader, target)?.free {
+            Some(inode) if policy == ReadPolicy::Strict => Err(Error::InodeNotInUse(inode)),
+            _ => Ok(()),
+        },
     }
+}
+
+/// What `--stat` and `--stat-inode` report of the node they were asked for.
+struct Report {
+    /// Everything the node's record says, or none for a free inode that holds no record.
+    entry: Option<Described>,
+    /// The number and what the filesystem says of its use, for a node asked for by number in a
+    /// family whose inodes are in use or free.
+    inode: Option<(InodeId, Standing)>,
 }
 
 /// Everything reported about the one node `target` names.
@@ -588,11 +608,31 @@ fn described_at<R: FsTree, D: Describe<R>>(
     reader: &mut R,
     target: &Asked,
     synthesis: &Synthesis,
-) -> Result<Described, Error> {
-    match target {
-        Asked::Path(path) => family.one(reader, path, synthesis),
-        Asked::Inode(inode) => Ok(family.numbered(reader, *inode, "--stat-inode")?.1),
-    }
+) -> Result<Report, Error> {
+    Ok(match target {
+        Asked::Path(path) => Report {
+            entry: Some(family.one(reader, path, synthesis)?),
+            inode: None,
+        },
+        Asked::Inode(inode) => {
+            let found = family.numbered(reader, *inode, "--stat-inode")?;
+            let entry = match &found.node {
+                None => None,
+                Some(node) => match family.describe(reader, Vec::new(), node) {
+                    // What a free inode's record names is another file's by now or none's, so
+                    // a fault met there is no fault of the filesystem's.
+                    Err(e) if found.is_free() && e.is_a_refusal() => {
+                        return Err(Error::InodeNotInUse(*inode));
+                    }
+                    described => Some(described?),
+                },
+            };
+            Report {
+                entry,
+                inode: found.standing.map(|standing| (*inode, standing)),
+            }
+        }
+    })
 }
 
 /// Hand `visit` every name in the tree as [`Describe::each`] does, or each name that leads to
@@ -608,14 +648,31 @@ fn each_name<R: FsTree, D: Describe<R>>(
     let Some(inode) = inode else {
         return family.each(reader, synthesis, xattrs, visit);
     };
-    let (_, wanted) = family.numbered(reader, inode, "--list-inode")?;
+    let wanted = family.numbered(reader, inode, "--list-inode")?;
+    // The root, which a walk begins at and no entry names, is what `/` leads to.
+    if let (Some(node), Some(kind)) = (&wanted.node, wanted.kind)
+        && family.is_root(reader, node)?
+    {
+        let entry = family.describe(reader, b"/".to_vec(), node)?;
+        visit(reader, Some((node, kind)), entry)?;
+    }
+    let wanted = (Some(wanted.number), wanted.subvolume);
     family.each(reader, synthesis, xattrs, &mut |reader, node, entry| {
-        if (entry.number, entry.subvolume) == (wanted.number, wanted.subvolume) {
+        if (entry.number, entry.subvolume) == wanted {
             visit(reader, node, entry)
         } else {
             Ok(())
         }
     })
+}
+
+/// The regular file `--cat` or `--cat-inode` names.
+struct FoundFile<N> {
+    node: N,
+    /// Its length, held to the cap on one.
+    size: u64,
+    /// The inode it was asked for by, where the filesystem marks that free.
+    free: Option<InodeId>,
 }
 
 /// The regular file `target` names, and its length, held to the cap on one.
@@ -627,22 +684,26 @@ fn file_at<R: FsTree, D: Describe<R>>(
     family: &D,
     reader: &mut R,
     target: &Asked,
-) -> Result<(R::Node, u64), Error> {
-    let (node, kind) = match target {
+) -> Result<FoundFile<R::Node>, Error> {
+    let (node, kind, free) = match target {
         Asked::Path(path) => {
             let found = reader.find(path)?;
-            (found.node, Some(found.kind))
+            (found.node, Some(found.kind), None)
         }
         Asked::Inode(inode) => {
-            let (node, described) = family.numbered(reader, *inode, "--cat-inode")?;
-            (node, described.kind)
+            let found = family.numbered(reader, *inode, "--cat-inode")?;
+            let free = found.is_free().then_some(*inode);
+            let Some(node) = found.node else {
+                return Err(Error::InodeNotInUse(*inode));
+            };
+            (node, found.kind, free)
         }
     };
     let Some(NodeKind::File { size }) = kind else {
         return Err(Error::NotAFile(target.label()));
     };
     reader.check_file_size(&target.label(), size)?;
-    Ok((node, size))
+    Ok(FoundFile { node, size, free })
 }
 
 /// Whether `error` is a bound the run was held to: one a read reached, whichever bound it was,
@@ -697,21 +758,30 @@ pub trait Describe<R: FsTree> {
     /// that path.
     fn one(&self, reader: &mut R, path: &[u8], synthesis: &Synthesis) -> Result<Described, Error>;
 
-    /// The node numbered `inode`, and everything reported about it, for `option`, which asked
-    /// for it. A family that numbers no node refuses the option, which is what this does
-    /// unless a family answers.
+    /// Everything reported about `node`, a node [`numbered`](Self::numbered) found, at `path`,
+    /// or at none where `path` is empty. A family that numbers no node has none to describe.
+    fn describe(&self, reader: &mut R, path: Vec<u8>, node: &R::Node) -> Result<Described, Error> {
+        let _ = (path, node);
+        Err(numbers_no_file(reader.family(), "--stat-inode"))
+    }
+
+    /// Whether `node` is the filesystem's root directory, which a listing gives no name.
+    fn is_root(&self, reader: &mut R, node: &R::Node) -> Result<bool, Error> {
+        let _ = (reader, node);
+        Ok(false)
+    }
+
+    /// The node numbered `inode`, for `option`, which asked for it. What is read is the inode's
+    /// own record, and none of what the record names. A family that numbers no node refuses the
+    /// option, which is what this does unless a family answers.
     fn numbered(
         &self,
         reader: &mut R,
         inode: InodeId,
         option: &'static str,
-    ) -> Result<(R::Node, Described), Error> {
+    ) -> Result<Numbered<R::Node>, Error> {
         let _ = inode;
-        Err(Error::NotForFamily {
-            option,
-            family: reader.family().as_str(),
-            reason: "the format numbers no file: a directory entry is the file's whole record",
-        })
+        Err(numbers_no_file(reader.family(), option))
     }
 
     /// Everything reported about every name in the tree, each handed to `visit` as a walk
@@ -731,6 +801,50 @@ pub trait Describe<R: FsTree> {
     /// Add to the end of a JSON listing what is true of it as a whole and of no one entry:
     /// nothing, unless a family's listing leaves something out.
     fn total(&self, _reader: &R, _o: &mut Object<'_>) {}
+}
+
+/// `option`, which names a node by number, asked of a family that numbers none.
+fn numbers_no_file(family: Family, option: &'static str) -> Error {
+    Error::NotForFamily {
+        option,
+        family: family.as_str(),
+        reason: "the format numbers no file: a directory entry is the file's whole record",
+    }
+}
+
+/// One inode, as a family finds it by its number.
+pub struct Numbered<N> {
+    /// The node, or none where the inode is free and its slot holds no record.
+    pub node: Option<N>,
+    /// What the node is, as [`Described::kind`] gives it.
+    pub kind: Option<NodeKind>,
+    /// Its number, as [`Described::number`] gives it.
+    pub number: u64,
+    /// The subvolume the number is one of, as [`Described::subvolume`] gives it.
+    pub subvolume: Option<u64>,
+    /// What the filesystem says of its use, in a family that keeps a record for an inode that
+    /// is not in use. The trees of the others hold the inodes in use and none besides.
+    pub standing: Option<Standing>,
+}
+
+impl<N> Numbered<N> {
+    /// Whether the filesystem marks the inode free.
+    fn is_free(&self) -> bool {
+        matches!(self.standing, Some(Standing::Free { .. }))
+    }
+}
+
+/// Whether an inode is in use.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Standing {
+    /// It is, by the filesystem's own account.
+    InUse,
+    /// It is free.
+    Free {
+        /// When the file that had it was deleted, in seconds since the epoch, where its record
+        /// says.
+        deleted: Option<u32>,
+    },
 }
 
 /// What a listing does with each name: the reader, the node the name leads to and what an
@@ -889,7 +1003,7 @@ where
     } = run;
     match args.mode {
         ExtractMode::Cat(target) => {
-            let (node, size) = file_at(&family, reader, &target)?;
+            let FoundFile { node, size, free } = file_at(&family, reader, &target)?;
             to_stdout(|out| {
                 ferrosys::write_content(reader, &node, size, out)?;
                 Ok(())
@@ -899,15 +1013,18 @@ where
             if !reader.passed_deviations().is_empty() {
                 note_damaged(&target.label());
             }
+            if let Some(inode) = free {
+                noteln!("{}: {}", crate::args::TOOL, Error::InodeNotInUse(inode));
+            }
             Ok(())
         }
         ExtractMode::Stat { target, json } => {
-            let described = described_at(&family, reader, &target, &args.synthesis)?;
+            let report = described_at(&family, reader, &target, &args.synthesis)?;
             let text = if json {
                 let recorded = records_xattrs(reader.family());
-                stat_json(&described, recorded, lenient, reader.passed_deviations())
+                stat_json(&report, recorded, lenient, reader.passed_deviations())
             } else {
-                stat_table(&described)
+                stat_table(&report)
             };
             emit(text.as_bytes())
         }
@@ -1296,19 +1413,37 @@ fn to_dir<R: FsTree>(
     Err(Error::NoDirectorySink)
 }
 
-/// One path's metadata as a person reads it: one field per line, attributes last.
-fn stat_table(e: &Described) -> String {
+/// One node's metadata as a person reads it: one field per line, attributes last. A free inode
+/// that holds no record is its number and that it is free.
+fn stat_table(report: &Report) -> String {
     let mut rows = render::Rows::summary();
     let mut line = |k: &str, v: String| rows.row(k, v);
-    if !e.path.is_empty() {
-        line("Path:", render::printable(&e.path));
+    if let Some(e) = &report.entry {
+        if !e.path.is_empty() {
+            line("Path:", render::printable(&e.path));
+        }
+        if let Some(number) = e.number {
+            line("Inode:", number.to_string());
+        }
+        if let Some(subvolume) = e.subvolume {
+            line("Subvolume:", subvolume.to_string());
+        }
+    } else if let Some((inode, _)) = report.inode {
+        line("Inode:", inode.to_string());
     }
-    if let Some(number) = e.number {
-        line("Inode:", number.to_string());
+    match report.inode {
+        None => {}
+        Some((_, Standing::InUse)) => line("In use:", "yes".to_string()),
+        Some((_, Standing::Free { deleted })) => {
+            line("In use:", "no".to_string());
+            if let Some(deleted) = deleted {
+                line("Deleted:", render::iso8601(i64::from(deleted)));
+            }
+        }
     }
-    if let Some(subvolume) = e.subvolume {
-        line("Subvolume:", subvolume.to_string());
-    }
+    let Some(e) = &report.entry else {
+        return rows.finish();
+    };
     line("Type:", kind_name(e.kind).to_string());
     // The mode twice over: octal, which is how a mode is written and read, and the symbolic
     // form a listing shows.
@@ -1373,30 +1508,51 @@ fn stat_table(e: &Described) -> String {
     rows.finish()
 }
 
-/// One path's metadata as a machine reads it, with its attributes where `recorded` says the
+/// One node's metadata as a machine reads it, with its attributes where `recorded` says the
 /// family records them.
-fn stat_json(e: &Described, recorded: bool, lenient: bool, passed: &PassedDeviations) -> String {
+fn stat_json(report: &Report, recorded: bool, lenient: bool, passed: &PassedDeviations) -> String {
     crate::json::document(|o| {
         let mut j = o.obj("entry");
-        entry_fields(&mut j, e);
-        if let Some(blocks) = e.blocks {
-            j.u64("blocks", blocks);
+        match &report.entry {
+            Some(e) => node_fields(&mut j, e, recorded),
+            None => {
+                if let Some((inode, _)) = report.inode {
+                    j.u64("inode", inode.number);
+                }
+            }
         }
-        if let Some(flags) = e.flags {
-            j.u64("bsd_flags", u64::from(flags));
-        }
-        if let Some((major, minor)) = device_of(e.kind) {
-            let mut d = j.obj("device");
-            d.u64("major", u64::from(major));
-            d.u64("minor", u64::from(minor));
-            d.end();
-        }
-        if recorded {
-            xattr_fields(&mut j, &e.attrs.xattrs);
+        if let Some((_, standing)) = report.inode {
+            j.bool("in_use", standing == Standing::InUse);
+            if let Standing::Free {
+                deleted: Some(deleted),
+            } = standing
+            {
+                j.i64("dtime", i64::from(deleted));
+            }
         }
         j.end();
         how_read(o, lenient, passed);
     })
+}
+
+/// The fields a stat document gives a node: a listing's, and what a listing leaves out.
+fn node_fields(j: &mut Object<'_>, e: &Described, recorded: bool) {
+    entry_fields(j, e);
+    if let Some(blocks) = e.blocks {
+        j.u64("blocks", blocks);
+    }
+    if let Some(flags) = e.flags {
+        j.u64("bsd_flags", u64::from(flags));
+    }
+    if let Some((major, minor)) = device_of(e.kind) {
+        let mut d = j.obj("device");
+        d.u64("major", u64::from(major));
+        d.u64("minor", u64::from(minor));
+        d.end();
+    }
+    if recorded {
+        xattr_fields(j, &e.attrs.xattrs);
+    }
 }
 
 /// One line of the listing a person reads, in the columns `ls -l` puts them in.
@@ -1739,6 +1895,14 @@ mod tests {
         entries.iter().map(list_row).collect()
     }
 
+    /// What a stat reports of `entry`, asked for by its path.
+    fn by_path(entry: Described) -> Report {
+        Report {
+            entry: Some(entry),
+            inode: None,
+        }
+    }
+
     /// A description carrying just enough to render.
     fn described(kind: NodeKind) -> Described {
         Described {
@@ -1832,8 +1996,9 @@ mod tests {
             document.element(|j| list_entry(j, &e, recorded))
         };
         assert!(entry(true).contains("\"xattrs\":[]"), "{}", entry(true));
-        assert!(stat_json(&e, true, false, &sound).contains("\"xattrs\":[]"));
         assert!(!entry(false).contains("xattrs"), "{}", entry(false));
+        let e = by_path(e);
+        assert!(stat_json(&e, true, false, &sound).contains("\"xattrs\":[]"));
         assert!(!stat_json(&e, false, false, &sound).contains("xattrs"));
         for family in [Family::Fat, Family::ExFat] {
             assert!(!records_xattrs(family));
@@ -1845,11 +2010,11 @@ mod tests {
 
     #[test]
     fn a_nodes_bsd_flags_are_reported_where_it_records_any() {
-        let mut e = described(NodeKind::Directory);
+        let mut e = by_path(described(NodeKind::Directory));
         assert!(!stat_table(&e).contains("BSD flags:"));
         let sound = PassedDeviations::new();
         assert!(!stat_json(&e, true, false, &sound).contains("bsd_flags"));
-        e.flags = Some(0x8000);
+        e.entry.as_mut().expect("an entry").flags = Some(0x8000);
         let table = stat_table(&e);
         assert!(
             table

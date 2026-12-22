@@ -7,12 +7,13 @@
 
 use std::fs::File;
 
+use ferrosys::ext::model::ROOT_INO;
 use ferrosys::ext::ondisk::Inode;
-use ferrosys::ext::{ReadError, Reader};
-use ferrosys::{Attributes, FsTree, NodeKind, Synthesis};
+use ferrosys::ext::{InodeAllocation, ReadError, Reader};
+use ferrosys::{Attributes, FsTree, NodeKind, Synthesis, TreeError};
 
 use crate::args::InodeId;
-use crate::extract::{Describe, Described, Visit, in_one_numbering};
+use crate::extract::{Describe, Described, Numbered, Standing, Visit, in_one_numbering};
 use crate::{Error, from_read};
 
 /// The file-type bits of a mode, and the types they name.
@@ -38,8 +39,21 @@ impl Describe<Reader<File>> for Family {
         // The lookup holds the inode to what its entry says of it, as the walk does, so a path
         // names what the listing would show there.
         let (_, inode) = reader.lookup_no_follow(path).map_err(from_read)?;
-        let xattrs = reader.xattrs(&inode).map_err(from_read)?;
-        describe(reader, path.to_vec(), &inode, xattrs)
+        self.describe(reader, path.to_vec(), &inode)
+    }
+
+    fn describe(
+        &self,
+        reader: &mut Reader<File>,
+        path: Vec<u8>,
+        inode: &Inode,
+    ) -> Result<Described, Error> {
+        let xattrs = reader.xattrs(inode).map_err(from_read)?;
+        describe(reader, path, inode, xattrs)
+    }
+
+    fn is_root(&self, _reader: &mut Reader<File>, inode: &Inode) -> Result<bool, Error> {
+        Ok(inode.number() == Some(ROOT_INO))
     }
 
     fn numbered(
@@ -47,19 +61,43 @@ impl Describe<Reader<File>> for Family {
         reader: &mut Reader<File>,
         inode: InodeId,
         option: &'static str,
-    ) -> Result<(Inode, Described), Error> {
-        let number = in_one_numbering(inode, option, "ext")?;
-        let node = u32::try_from(number)
-            .map_err(|_| Error::NoSuchInode(inode))
-            .and_then(|number| {
-                reader.inode(number).map_err(|e| match e {
-                    ReadError::NoSuchInode { .. } => Error::NoSuchInode(inode),
-                    other => from_read(other),
-                })
-            })?;
-        let xattrs = reader.xattrs(&node).map_err(from_read)?;
-        let described = describe(reader, Vec::new(), &node, xattrs)?;
-        Ok((node, described))
+    ) -> Result<Numbered<Inode>, Error> {
+        let wide = in_one_numbering(inode, option, "ext")?;
+        let number = u32::try_from(wide).map_err(|_| Error::NoSuchInode(inode))?;
+        let held = match reader.inode_allocation(number) {
+            Ok(held) => Some(held),
+            Err(ReadError::NoSuchInode { .. }) => return Err(Error::NoSuchInode(inode)),
+            // Where the bitmap does not read, nothing says whether the inode is in use, which
+            // a strict read stops at.
+            Err(e) => {
+                reader.read_on_past(TreeError::from(e))?;
+                None
+            }
+        };
+        let in_use = held.is_none_or(|held| held == InodeAllocation::InUse);
+        let node = match held {
+            Some(InodeAllocation::Uninitialized) => None,
+            _ => match reader.inode(number) {
+                Ok(node) => Some(node),
+                // A free inode's slot is held to nothing, so one that does not parse as a
+                // record holds none.
+                Err(ReadError::Parse(_)) if !in_use => None,
+                Err(e) => return Err(from_read(e)),
+            },
+        };
+        let standing = held.map(|_| match &node {
+            _ if in_use => Standing::InUse,
+            node => Standing::Free {
+                deleted: node.as_ref().map(|node| node.dtime).filter(|&t| t != 0),
+            },
+        });
+        Ok(Numbered {
+            kind: node.as_ref().and_then(|node| kind_of(reader, node)),
+            node,
+            number: wide,
+            subvolume: None,
+            standing,
+        })
     }
 
     fn each(

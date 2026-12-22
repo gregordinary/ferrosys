@@ -9145,9 +9145,12 @@ fn an_inode_is_read_by_the_number_its_path_reports() {
         );
         let by_path = String::from_utf8(ok(&["extract", "--stat", file, image])).expect("text");
         let by_number = String::from_utf8(strict("--stat-inode")).expect("text");
+        // An ext filesystem keeps a record for an inode in use or not, and says which it is.
+        let in_use = "In use:                 yes\n";
+        assert_eq!(by_number.contains(in_use), family == "ext4", "{family}");
         assert_eq!(
             by_path.split_once('\n').expect("a path line").1,
-            by_number,
+            by_number.replace(in_use, ""),
             "{family}"
         );
         let listed = String::from_utf8(strict("--list-inode")).expect("text");
@@ -9158,6 +9161,21 @@ fn an_inode_is_read_by_the_number_its_path_reports() {
             .collect();
         names.sort_unstable();
         assert_eq!(names, [file, "/etc/hostname.link"], "{family}");
+
+        // The root has no entry that names it, and is where every path begins.
+        let root = String::from_utf8(ok(&[
+            "extract",
+            "--strict",
+            "--list-inode",
+            &number_of(image, "/"),
+            image,
+        ]))
+        .expect("text");
+        assert_eq!(root.lines().count(), 1, "{family}: {root}");
+        assert!(
+            root.starts_with('d') && root.ends_with(" /\n"),
+            "{family}: {root}"
+        );
 
         // A number with no inode, and one of another shape than the family's.
         let out = run(&["extract", "--stat-inode", "4000000000", image]);
@@ -9414,6 +9432,157 @@ fn an_inode_no_name_leads_to_is_read_by_its_number() {
         json.contains(&format!(r#""entry":{{"inode":{number},"type":"file""#)),
         "{json}"
     );
+}
+
+/// An ext4 image of 16 MiB at `name` in `dir`, holding `files`.
+fn ext_image(dir: &tempfile::TempDir, name: &str, files: &[(&str, &[u8])]) -> String {
+    let tree = at(dir, &format!("{name}.tree"));
+    std::fs::create_dir(&tree).expect("the tree");
+    for (file, bytes) in files {
+        std::fs::write(tree.join(file), bytes).expect("a file");
+    }
+    let image = at(dir, name).to_str().expect("a text path").to_string();
+    let tree = tree.to_str().expect("a text path");
+    let identity = ["--uuid", UUID, "--hash-seed", UUID, "--time", TIME];
+    let mut argv = vec!["format", "--size", "16M", "--from-dir", tree];
+    argv.extend(identity);
+    argv.push(&image);
+    ok(&argv);
+    image
+}
+
+#[test]
+fn an_inode_not_in_use_is_reported_as_free_and_its_bytes_are_never_passed_for_a_files() {
+    if !available("debugfs") {
+        return;
+    }
+    let dir = scratch();
+    let deleted = vec![b'd'; 9000];
+    let path = &ext_image(
+        &dir,
+        "fs.img",
+        &[("deleted", &deleted), ("kept", b"kept\n")],
+    );
+    let number = number_of(path, "/deleted");
+    // `debugfs` removes the file as a kernel does but for its record, which it leaves: the
+    // inode and its blocks are free, and the inode holds the time.
+    let script = at(&dir, "script");
+    std::fs::write(&script, "set_current_time @1700000123\nrm /deleted\n").expect("the script");
+    let out = tool("debugfs")
+        .args(["-w", "-f"])
+        .arg(&script)
+        .arg(path)
+        .output()
+        .expect("spawn debugfs");
+    assert!(out.status.success(), "debugfs did not run");
+
+    let free = format!("inode {number} is not in use");
+    // The record says it is free, and what it holds is reported by either read.
+    for policy in [&["--strict"][..], &[]] {
+        let mut argv = vec!["extract"];
+        argv.extend(policy);
+        argv.extend(["--stat-inode", &number, path]);
+        let table = String::from_utf8(ok(&argv)).expect("text");
+        assert!(table.contains("In use:                 no\n"), "{table}");
+        assert!(
+            table.contains("Deleted:                2023-11-14T22:15:23Z\n"),
+            "{table}"
+        );
+        assert!(table.contains("Size:                   9000\n"), "{table}");
+    }
+    let json = ok(&["extract", "--stat-inode", &number, "--json", path]);
+    let json = String::from_utf8(json).expect("text");
+    assert!(
+        json.contains(r#""in_use":false,"dtime":1700000123}"#),
+        "{json}"
+    );
+
+    // Its content is refused under --strict, and otherwise written, named and exit 1.
+    let out = run(&["extract", "--strict", "--cat-inode", &number, path]);
+    assert_eq!(code(&out), OPERATIONAL);
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains(&free));
+    let out = run(&["extract", "--cat-inode", &number, path]);
+    assert_eq!(code(&out), DEVIATED);
+    assert_eq!(out.stdout, deleted);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        said.lines().last().is_some_and(|l| l.contains("--strict")),
+        "{said}"
+    );
+    assert!(said.contains(&free), "{said}");
+
+    // An image that is lenient for another reason names it all the same.
+    let mut bytes = std::fs::read(path).expect("the image");
+    // `s_state`, under the superblock's checksum.
+    bytes[1024 + 0x3a] ^= 0x04;
+    let damaged = at(&dir, "damaged.img");
+    std::fs::write(&damaged, &bytes).expect("write");
+    let damaged = damaged.to_str().expect("a text path");
+    let out = run(&["extract", "--cat-inode", &number, damaged]);
+    assert_eq!(code(&out), DEVIATED);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains(&free), "{said}");
+}
+
+#[test]
+fn an_inode_whose_slot_was_never_written_is_free_and_holds_no_record() {
+    // A table a lazy format leaves unwritten holds what the device did, which here is no
+    // record at all, and the filesystem is sound.
+    let dir = scratch();
+    let path = &ext_image(&dir, "fs.img", &[("kept", b"kept\n")]);
+    let mut bytes = std::fs::read(path).expect("the image");
+    let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().expect("a word"));
+    // Group 0's descriptor is the first of block 1: its table's block is at 0x08.
+    let slot = word(4096 + 0x08) as usize * 4096 + (900 - 1) * 256;
+    bytes[4096 + 0x12] &= !0x04;
+    bytes[slot..slot + 256].fill(0xa5);
+    std::fs::write(path, &bytes).expect("write");
+
+    let report = ok(&["extract", "--stat-inode", "900", path]);
+    assert_eq!(
+        String::from_utf8(report).expect("text"),
+        "Inode:                  900\nIn use:                 no\n"
+    );
+    let json = ok(&["extract", "--strict", "--stat-inode", "900", "--json", path]);
+    let json = String::from_utf8(json).expect("text");
+    assert!(
+        json.contains(r#""entry":{"inode":900,"in_use":false}"#),
+        "{json}"
+    );
+    for policy in [&["--strict"][..], &[]] {
+        let mut argv = vec!["extract"];
+        argv.extend(policy);
+        argv.extend(["--cat-inode", "900", path]);
+        let out = run(&argv);
+        assert_eq!(code(&out), OPERATIONAL);
+        assert!(out.stdout.is_empty());
+    }
+}
+
+#[test]
+fn a_file_read_by_its_inode_takes_no_more_than_a_read_by_its_path() {
+    // An attribute block that does not read is nothing the content rests on, whichever way the
+    // file is asked for.
+    if !available("debugfs") {
+        return;
+    }
+    let dir = scratch();
+    let path = &ext_image(&dir, "fs.img", &[("file", b"content\n")]);
+    let number = number_of(path, "/file");
+    let out = tool("debugfs")
+        .args(["-w", "-R", "sif /file file_acl 2000"])
+        .arg(path)
+        .output()
+        .expect("spawn debugfs");
+    assert!(out.status.success(), "debugfs did not run");
+    for by in [["--cat", "/file"], ["--cat-inode", &number]] {
+        let out = run(&["extract", "--strict", by[0], by[1], path]);
+        assert_eq!(code(&out), OK, "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.stdout, b"content\n");
+    }
+    let out = run(&["extract", "--strict", "--stat-inode", &number, path]);
+    assert_eq!(code(&out), IMAGE_BAD);
 }
 
 #[test]

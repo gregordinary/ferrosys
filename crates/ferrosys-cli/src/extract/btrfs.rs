@@ -20,7 +20,7 @@ use ferrosys::btrfs::{Node, ReadError, Reader};
 use ferrosys::{Attributes, FsTree, NodeKind, Synthesis};
 
 use crate::args::InodeId;
-use crate::extract::{Describe, Described, Visit};
+use crate::extract::{Describe, Described, Numbered, Visit};
 use crate::{Error, from_btrfs_read};
 
 /// The btrfs family, as the extraction's per-family questions reach it.
@@ -40,12 +40,26 @@ impl Describe<Reader<File>> for Family {
         describe(reader, path.to_vec(), node, true)
     }
 
+    fn describe(
+        &self,
+        reader: &mut Reader<File>,
+        path: Vec<u8>,
+        node: &Node,
+    ) -> Result<Described, Error> {
+        describe(reader, path, *node, true)
+    }
+
+    fn is_root(&self, reader: &mut Reader<File>, node: &Node) -> Result<bool, Error> {
+        let top = reader.top_level();
+        Ok((node.tree, node.inode) == (top.id, top.root_dir))
+    }
+
     fn numbered(
         &self,
         reader: &mut Reader<File>,
         inode: InodeId,
         _option: &'static str,
-    ) -> Result<(Node, Described), Error> {
+    ) -> Result<Numbered<Node>, Error> {
         let tree = match inode.subvolume {
             Some(tree) => tree,
             None => reader.top_level().id,
@@ -56,7 +70,13 @@ impl Describe<Reader<File>> for Family {
             }
             other => from_btrfs_read(other),
         })?;
-        Ok((node, describe(reader, Vec::new(), node, true)?))
+        Ok(Numbered {
+            kind: kind_of(&node),
+            number: node.inode,
+            subvolume: Some(node.tree),
+            node: Some(node),
+            standing: None,
+        })
     }
 
     fn each(

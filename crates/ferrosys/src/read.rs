@@ -57,14 +57,14 @@ use crate::model::{MAX_LINKS, ROOT_INO};
 #[cfg(test)]
 use crate::ondisk::parse_inline;
 use crate::ondisk::{
-    BG_BLOCK_UNINIT, BG_INODE_UNINIT, DIR_TAIL_LEN, DX_CHECKSUM_OFFSET, DX_ENTRY_LEN,
-    DX_HASH_CONTINUED, DX_MAX_INDIRECT_LEVELS, DX_NODE_COUNT_OFFSET, DX_ROOT_COUNT_OFFSET,
-    DX_TAIL_LEN, DirEntry, DxEntry, EXTENT_ENTRY_SIZE, EXTENT_TAIL_LEN, FileType,
-    GOOD_OLD_FIRST_INODE, GOOD_OLD_INODE_SIZE, GroupDescriptor, Inode, InodeFlags, MMP_MAGIC,
-    MMP_SEQ_CLEAN, MMP_SEQ_FSCK, MMP_SEQ_MAX, Mmp, ParseError, STATE_CLEAN, STATE_ERRORS,
-    SuperBlock, XATTR_CHECKSUM_OFFSET, decode_device, dx_limit, dx_tail_offset, get_u16, get_u32,
-    orphan_entries_len, parse_block_stored, parse_inline_stored, put_u16, read_dx_entries,
-    read_dx_root_info, read_orphan_tail, superblock_checksum,
+    BG_BLOCK_UNINIT, BG_INODE_UNINIT, BG_INODE_ZEROED, DIR_TAIL_LEN, DX_CHECKSUM_OFFSET,
+    DX_ENTRY_LEN, DX_HASH_CONTINUED, DX_MAX_INDIRECT_LEVELS, DX_NODE_COUNT_OFFSET,
+    DX_ROOT_COUNT_OFFSET, DX_TAIL_LEN, DirEntry, DxEntry, EXTENT_ENTRY_SIZE, EXTENT_TAIL_LEN,
+    FileType, GOOD_OLD_FIRST_INODE, GOOD_OLD_INODE_SIZE, GroupDescriptor, Inode, InodeFlags,
+    MMP_MAGIC, MMP_SEQ_CLEAN, MMP_SEQ_FSCK, MMP_SEQ_MAX, Mmp, ParseError, STATE_CLEAN,
+    STATE_ERRORS, SuperBlock, XATTR_CHECKSUM_OFFSET, decode_device, dx_limit, dx_tail_offset,
+    get_u16, get_u32, orphan_entries_len, parse_block_stored, parse_inline_stored, put_u16,
+    read_dx_entries, read_dx_root_info, read_orphan_tail, superblock_checksum,
 };
 use crate::ondisk::{StoredXattr, XattrValue};
 use crate::path::is_hostile_entry;
@@ -2930,6 +2930,22 @@ pub enum JournalRecovery {
     /// [`scan`](Reader::scan) reports it at [`Severity::Conformance`]. A filesystem that asks
     /// for no recovery reads the same under either choice.
     AsOnDisk,
+}
+
+/// Whether an inode is in use: what [`Reader::inode_allocation`] answers.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[non_exhaustive]
+pub enum InodeAllocation {
+    /// The group's inode bitmap marks the inode in use.
+    InUse,
+    /// The inode is free. Its record is what was left there: a deleted file's, with the time
+    /// of the deletion in [`dtime`](crate::ext::ondisk::Inode::dtime), or zeros where no file had
+    /// the inode.
+    Free,
+    /// The inode is free, and its slot of the inode table was never written: the group's
+    /// descriptor counts it past the last inode given out and does not say the table is
+    /// zeroed. What the slot's bytes hold is whatever the device held before the format.
+    Uninitialized,
 }
 
 /// What recovering a filesystem's journal applied when the filesystem was opened.
@@ -6472,26 +6488,54 @@ impl<R: Read + Seek> Reader<R> {
     /// slot no file was given all zeros, checksum included. A group whose inodes are marked
     /// uninitialized holds none in use, and a bitmap that does not read leaves the inode held.
     fn held_in_use(&mut self, number: u32) -> bool {
+        self.inode_allocation(number)
+            .map_or(true, |held| held == InodeAllocation::InUse)
+    }
+
+    /// Whether inode `number` is in use, by its group's descriptor and inode bitmap.
+    ///
+    /// [`inode`](Self::inode) reads the record of any number the filesystem has an inode at. A
+    /// record that is not in use is what was left there: a deleted file's names the blocks the
+    /// file had, which another file may hold since.
+    ///
+    /// # Errors
+    ///
+    /// [`ReadError::NoSuchInode`] if the number is zero or past the inode count;
+    /// [`ReadError`] variants if the group's descriptor or its bitmap does not read.
+    pub fn inode_allocation(&mut self, number: u32) -> Result<InodeAllocation, ReadError> {
+        if number == 0 || number > self.sb.inodes_count {
+            return Err(ReadError::NoSuchInode { inode: number });
+        }
         let per_group = self.sb.inodes_per_group.max(1);
         let index = (number - 1) % per_group;
-        let Ok(desc) = self.group_descriptor((number - 1) / per_group) else {
-            return true;
-        };
-        if self.uninit_flags_apply() && desc.flags & BG_INODE_UNINIT != 0 {
-            return false;
+        let desc = self.group_descriptor((number - 1) / per_group)?;
+        let applies = self.uninit_flags_apply();
+        let empty = applies && desc.flags & BG_INODE_UNINIT != 0;
+        if !empty {
+            self.check_block(desc.inode_bitmap)?;
+            let at = offset_of(
+                u64::from(index / 8),
+                desc.inode_bitmap,
+                self.block_size as u64,
+            )
+            .ok_or(ReadError::OutOfRange {
+                what: "block",
+                index: desc.inode_bitmap,
+            })?;
+            if self.table_bytes(at, 1)?[0] & (1 << (index % 8)) != 0 {
+                return Ok(InodeAllocation::InUse);
+            }
         }
-        if self.check_block(desc.inode_bitmap).is_err() {
-            return true;
-        }
-        let at = offset_of(
-            u64::from(index / 8),
-            desc.inode_bitmap,
-            self.block_size as u64,
-        );
-        match at.map(|at| self.table_bytes(at, 1)) {
-            Some(Ok(byte)) => byte[0] & (1 << (index % 8)) != 0,
-            _ => true,
-        }
+        // The descriptor counts the inodes at the end of its table that were never given out,
+        // and a flag beside the count says the table was zeroed. Without the flag nothing says
+        // what a slot past the last inode given out holds.
+        let given = per_group.saturating_sub(desc.itable_unused);
+        let unwritten = applies && desc.flags & BG_INODE_ZEROED == 0 && (empty || index >= given);
+        Ok(if unwritten {
+            InodeAllocation::Uninitialized
+        } else {
+            InodeAllocation::Free
+        })
     }
 
     /// Inode `number` out of its bytes on disk, `raw`, as every read of one takes it.
@@ -17402,6 +17446,34 @@ mod tests {
                 .any(|a| a.location.inode == Some(8) || a.category == Category::Journal),
             "{report:?}"
         );
+    }
+
+    #[test]
+    fn an_inode_is_in_use_free_or_never_written() {
+        let bytes = format(TreeBuilder::new(), 16 * MIB, opts())
+            .unwrap()
+            .into_bytes();
+        let asked = |bytes: &[u8], number| {
+            Reader::open(std::io::Cursor::new(bytes))
+                .expect("open")
+                .inode_allocation(number)
+        };
+        assert_eq!(asked(&bytes, ROOT_INO), Ok(InodeAllocation::InUse));
+        // The table this crate writes is zeros past the last inode, and its descriptor says so.
+        assert_eq!(asked(&bytes, 500), Ok(InodeAllocation::Free));
+        for number in [0, u32::MAX] {
+            assert_eq!(
+                asked(&bytes, number),
+                Err(ReadError::NoSuchInode { inode: number })
+            );
+        }
+        // Without the flag, the slots the descriptor counts as never given out hold whatever
+        // the device did.
+        let mut unzeroed = bytes;
+        let flags = 4096 + 0x12;
+        unzeroed[flags] &= !(BG_INODE_ZEROED as u8);
+        assert_eq!(asked(&unzeroed, 500), Ok(InodeAllocation::Uninitialized));
+        assert_eq!(asked(&unzeroed, ROOT_INO), Ok(InodeAllocation::InUse));
     }
 
     #[test]

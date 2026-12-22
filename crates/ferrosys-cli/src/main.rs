@@ -453,6 +453,13 @@ pub enum Error {
     /// A number the filesystem has no inode at.
     #[error("no such inode in the filesystem: {0}")]
     NoSuchInode(args::InodeId),
+    /// An inode whose content or attributes were asked for, and which the filesystem marks
+    /// free: a strict read stops there, and a lenient one reads what the record names.
+    #[error(
+        "inode {0} is not in use, so the blocks its record names may hold what was written \
+         there since"
+    )]
+    InodeNotInUse(args::InodeId),
     /// A filesystem was read, and it is bad.
     #[error("the filesystem is malformed: {0}")]
     Image(#[source] ReadError),
@@ -824,6 +831,7 @@ impl Error {
             | Error::ImageIo(_)
             | Error::NoSuchPath(_)
             | Error::NoSuchInode(_)
+            | Error::InodeNotInUse(_)
             | Error::NotAFile(_) => exit::OPERATIONAL,
             // A source that failed under the scan says nothing about the filesystem, as an
             // i/o failure under an extraction does not.
@@ -907,7 +915,8 @@ impl Error {
             // same image may read past them.
             Error::Tree(reason) | Error::Unsupported(reason) => refuses(reason),
             Error::Archive(ArchiveError::Read(reason)) => refuses(reason),
-            Error::Image(_) => true,
+            // A record left in a free inode reads, and a lenient read is what hands it out.
+            Error::Image(_) | Error::InodeNotInUse(_) => true,
             _ => false,
         }
     }
@@ -1798,8 +1807,12 @@ exactly one of:
   --stat-inode N       lists, for the inode numbered N, as --stat and --list --json report
   --list-inode N       its number. The first two reach an inode no name leads to, such as a
                        file deleted while it was open. --list-inode lists each name that
-                       leads to it. A btrfs numbers its inodes in each subvolume apart, and
-                       SUBVOLUME:N names one of another than the top-level subvolume
+                       leads to it, and the root as `/`. A btrfs numbers its inodes in each
+                       subvolume apart, and SUBVOLUME:N names one of another than the
+                       top-level subvolume. On ext --stat-inode says whether the inode is
+                       in use, and when one that is not was deleted. The blocks of an inode
+                       not in use may be another file's by now: --cat-inode names it on the
+                       standard error and exits 1, and --strict refuses it
   --manifest FILE      record the image in FILE: the arguments that asked for the read, the
                        length and SHA-256 of the bytes the filesystem is read from, how it
                        was read, and every entry of the tree an extraction writes, each

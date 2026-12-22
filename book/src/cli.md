@@ -1869,10 +1869,21 @@ ferrosys extract rootfs.img --list-inode 13
 ferrosys extract rootfs.img --cat-inode 13
 ```
 
-`--list-inode` lists each name that leads to the inode, so a file with two names has two lines.
+`--list-inode` lists each name that leads to the inode, so a file with two names has two lines,
+and the root directory is `/`.
 The other two reach an inode no name leads to, such as a file deleted while a process held it
 open. Its report has no `Path:` line, its document has no `path`, and a listing of it is empty.
 On ext the filesystem's own files are inodes as well, and the journal is commonly inode 8.
+
+An ext filesystem keeps a record for every inode number, in use or not. So `--stat-inode` has an
+`In use:` line there, and `in_use` in its document. For an inode that is not in use, the record
+is what the last file to have it left. The report gives the time that file was deleted, as
+`Deleted:` and `dtime`, where the record holds one. An inode whose slot of the inode table was
+never written has no record, and its report is its number and `In use: no`.
+
+The blocks such a record names may belong to another file since. So `--cat-inode` of an inode
+not in use writes what those blocks hold, names the inode on the standard error, and exits 1.
+With `--strict` it writes nothing and exits 8.
 
 A btrfs numbers its inodes in each subvolume apart. Its reports give the subvolume beside the
 number, and `SUBVOLUME:N` names one of that subvolume. A number alone is one of the top-level
