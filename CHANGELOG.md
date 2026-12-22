@@ -505,6 +505,11 @@ These are the changes a caller can see:
 - **A scan reports a damaged ext superblock the journal holds a sound copy of.** The replayed copy
   answered for the one on disk, so an image `e2fsck` refuses to open, or opens from a backup, was
   reported clean. What a recovery repairs, stale counts among it, is no finding.
+- **A btrfs that lost power after a file was synchronized is not reported as damaged.** Linux
+  records the log tree that holds such a file in the first copy of the superblock alone, until the
+  next transaction. `inspect` called each later copy `diverged`, an integrity finding, and exited
+  4 for an image `btrfs check` passes. The copies are `present`, the one finding is the log tree,
+  and a strict read is refused for the log tree by name.
 - **A strict ext read opens a filesystem whose journal inode is damaged and which needs no
   recovery**, and the scan reports the journal. A lenient read of one no longer counts it among
   the deviations of every file.

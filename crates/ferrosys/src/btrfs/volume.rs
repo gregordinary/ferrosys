@@ -148,6 +148,11 @@ pub enum Mirror {
     /// Every copy a transaction writes is the same record but for those two fields, so one
     /// that differs anywhere else at the same generation describes another filesystem, or
     /// this one inconsistently — a checksum that covers it says only that it is intact.
+    ///
+    /// The log tree is the one other field copies of a transaction differ in. A Linux driver
+    /// making a file's writes durable between two transactions records the log that holds them
+    /// in the first copy alone (observed), so a later copy that records no log beside a first
+    /// that does is [`Present`](Self::Present).
     Diverged {
         /// The transaction it records, which is the live one.
         generation: u64,
@@ -488,14 +493,22 @@ impl<R: Read + Seek> Volume<R> {
             check_readable(&superblock)?;
 
             // A copy at the live generation is the live record but for its checksum and its
-            // own location, which is how every transaction writes them. One that differs
-            // anywhere else is not a copy of this filesystem's live state, however well its
-            // checksum covers it.
+            // own location, which is how every transaction writes them, and for the log tree
+            // where the live copy is the first. One that differs anywhere else is not a copy
+            // of this filesystem's live state, however well its checksum covers it.
             let live = records[chosen].as_ref().expect("the chosen copy was read");
+            let without_log = (chosen == 0 && superblock.log_root != 0).then(|| {
+                let mut committed = live.clone();
+                SuperBlock::clear_log(&mut committed);
+                committed
+            });
             for (index, record) in records.iter().enumerate() {
                 if let (Some(record), Mirror::Present { generation }) = (record, found[index])
                     && generation == superblock.generation
                     && !same_record(record, live)
+                    && !without_log
+                        .as_ref()
+                        .is_some_and(|committed| same_record(record, committed))
                 {
                     found[index] = Mirror::Diverged { generation };
                 }
@@ -2499,6 +2512,63 @@ mod tests {
             assert_eq!(
                 lenient.superblock().generation,
                 super::super::forge::GENERATION
+            );
+        }
+    }
+
+    #[test]
+    fn a_log_recorded_in_the_first_copy_alone_leaves_the_others_copies_of_it() {
+        // What a driver leaves between two transactions: the first copy names the log, and
+        // the rest are as the last transaction wrote them. `tests/unclean.rs` holds the same
+        // to an image a kernel left; these are its neighbours, none of which one leaves.
+        type Edit = fn(&mut SuperBlock);
+        let logged: Edit = |sb| (sb.log_root, sb.log_root_level) = (CHUNK_LOGICAL, 1);
+        let nothing: Edit = |_| {};
+        let present = Mirror::Present {
+            generation: super::super::forge::GENERATION,
+        };
+        let diverged = Mirror::Diverged {
+            generation: super::super::forge::GENERATION,
+        };
+        let cases: [(&str, Edit, Edit, Mirror); 6] = [
+            ("the first names a log", logged, nothing, present),
+            ("both name the same log", logged, logged, present),
+            ("the second alone names a log", nothing, logged, diverged),
+            (
+                "each names a log of its own",
+                logged,
+                |sb| sb.log_root = CHUNK_LOGICAL + 4096,
+                diverged,
+            ),
+            (
+                "the second keeps the height of a log it does not name",
+                logged,
+                |sb| sb.log_root_level = 1,
+                diverged,
+            ),
+            (
+                "the first names a log and the second another label",
+                logged,
+                |sb| sb.label[0] ^= 1,
+                diverged,
+            ),
+        ];
+        for (what, first, second, expected) in cases {
+            let mut forge = Forge::of_size(TWO_MIRRORS);
+            forge.amend_superblock(0, first).amend_superblock(1, second);
+            let lenient = OpenOptions::new().policy(ReadPolicy::Lenient);
+            let volume = Volume::open_with(forge.source(), lenient)
+                .unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(volume.mirrors()[1], expected, "{what}");
+            // The two policies agree: a strict open refuses what a lenient one records.
+            let strict = Volume::open(forge.source()).err();
+            assert_eq!(
+                matches!(
+                    strict,
+                    Some(ReadError::MirrorDisagreement { mirror: 1, .. })
+                ),
+                expected == diverged,
+                "{what}: {strict:?}"
             );
         }
     }

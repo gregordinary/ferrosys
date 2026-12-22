@@ -6195,24 +6195,20 @@ fn the_data_scan_is_refused_for_a_family_that_records_no_checksum_of_file_data()
 /// that makes a filesystem bad by default.
 #[test]
 fn a_btrfs_holding_a_log_tree_is_read_with_a_notice_and_refused_strictly() {
-    use ferrosys::btrfs::ondisk::{ChecksumType, SuperBlock};
-
     let dir = scratch();
-    let image = btrfs_written(&dir, "logged.img");
+    let image = kernel_left(&dir, "btrfs-kernel-unclean");
     let path = image.to_str().expect("a text path");
-    for at in [64 << 10, BTRFS_SECOND_SUPERBLOCK] {
-        amend_image(&image, at, 4096, |copy| {
-            let mut superblock = SuperBlock::read_from(copy).expect("a superblock");
-            // Any address will do: nothing here reads the log, which is the point.
-            superblock.log_root = superblock.root;
-            superblock.write_to(copy);
-            ChecksumType::Crc32c.seal(copy);
-        });
-    }
 
     let report = String::from_utf8_lossy(&ok(&["inspect", path])).into_owned();
     assert!(report.contains("not cleanly unmounted"), "{report}");
     assert!(report.contains("conformance"), "{report}");
+    // The kernel records the log in the first copy of the superblock alone, and the second is a
+    // copy of it all the same.
+    assert!(!report.contains("integrity"), "{report}");
+    assert!(
+        report.contains("present, present, outside the device"),
+        "{report}"
+    );
     let out = run(&["inspect", "--fail-on", "conformance", path]);
     assert_eq!(code(&out), IMAGE_BAD);
 
@@ -12445,16 +12441,6 @@ fn every_read_of_a_volume_left_in_use_leaves_the_image_as_it_was() {
     // tree to apply, a mark that says a volume was in use. A mount acts on each, and a read
     // that did would be changing what it reads.
     let dir = scratch();
-    let logged = btrfs_written(&dir, "logged.img");
-    for at in [64 << 10, BTRFS_SECOND_SUPERBLOCK] {
-        amend_image(&logged, at, 4096, |copy| {
-            use ferrosys::btrfs::ondisk::{ChecksumType, SuperBlock};
-            let mut superblock = SuperBlock::read_from(copy).expect("a superblock");
-            superblock.log_root = superblock.root;
-            superblock.write_to(copy);
-            ChecksumType::Crc32c.seal(copy);
-        });
-    }
     let snapshotted = apfs_fixture(&dir);
     let left = |name| kernel_left(&dir, name);
     let images = [
@@ -12465,7 +12451,7 @@ fn every_read_of_a_volume_left_in_use_leaves_the_image_as_it_was() {
         ("fat", left("fat16-kernel-unclean")),
         ("fat", left("fat32-kernel-unclean")),
         ("exfat", left("exfat-kernel-unclean")),
-        ("btrfs", logged),
+        ("btrfs", left("btrfs-kernel-unclean")),
         ("apfs", snapshotted),
     ];
     std::thread::scope(|s| {

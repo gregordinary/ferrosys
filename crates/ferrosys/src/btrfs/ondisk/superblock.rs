@@ -315,6 +315,14 @@ impl SuperBlock {
     /// Byte offset of [`generation`](Self::generation), which decides between copies.
     pub const GENERATION_OFFSET: usize = 72;
 
+    /// Clear what the superblock in `buf` records of a log tree, its address and its height, and
+    /// leave every other byte, one this crate gives no name included. The checksum is left as it
+    /// was, over the record that named the log.
+    pub(crate) fn clear_log(buf: &mut [u8]) {
+        put_u64(buf, 96, 0);
+        buf[200] = 0;
+    }
+
     /// Recover a superblock from the first [`SIZE`](Self::SIZE) bytes of `buf`.
     ///
     /// The magic is checked here and nowhere else, so a classifier and a reader cannot come to

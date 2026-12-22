@@ -2287,13 +2287,18 @@ Every copy is judged whether or not it is the one used, and the states are not o
 | `Damaged` | a superblock whose checksum does not cover it |
 | `Misplaced` | a superblock recording a different location as its own |
 | `Present` | a superblock, at the transaction it records |
-| `Diverged` | a superblock at the live transaction whose bytes differ from the live copy's |
+| `Diverged` | a superblock at the live transaction that is not a copy of the live one |
 | `Foreign` | a superblock of another filesystem, as one written over a used device leaves |
 
 `Misplaced` is the one worth dwelling on. A superblock records where it lives, and that field
 is *inside* what its checksum covers. A copy written somewhere other than where it belongs
 therefore verifies perfectly, and still says the wrong thing about itself. That is what an
 image carved out of a disk at the wrong offset looks like, and no checksum can catch it.
+
+Copies of one transaction hold the same bytes but for their checksum and the location each
+records, and one that differs anywhere else is `Diverged`. The log tree is the one exception. A
+Linux driver synchronizing a file between two transactions records the log in the first copy
+alone. A later copy that names no log is therefore `Present` beside a first that names one.
 
 Under `ReadPolicy::Strict` a copy the device has room for that is anything but `Present` at
 the live generation is a refusal. Under `ReadPolicy::Lenient` the volume opens through the

@@ -6,14 +6,15 @@
 //! the cosmetic severity, in the same words. The record is the format working rather than
 //! failing, so a strict open goes ahead and a verdict drawn at the conformance line passes. An
 //! ext filesystem read with its journal left as it is reports the same words at the
-//! conformance line, since that read hands back less than a mount would.
+//! conformance line, since that read hands back less than a mount would, and so does a btrfs
+//! holding a log tree.
 //!
 //! The fixtures are images a Linux kernel left behind rather than images with a bit set by
 //! hand, because what a kernel actually records is the thing being tested. Each was formatted
 //! by the pinned tool for its family, attached to a Linux 7.1 guest, mounted read-write and
 //! written to, and the guest was then stopped without unmounting it. Stored without their zero
 //! blocks, as [`util::unsparse`] reads them.
-#![cfg(all(feature = "ext", feature = "fat", feature = "exfat"))]
+#![cfg(all(feature = "ext", feature = "fat", feature = "exfat", feature = "btrfs"))]
 
 mod util;
 
@@ -50,6 +51,12 @@ const FAT32_UNMOUNTED: &[u8] = include_bytes!("fixtures/fat32-kernel-unmounted.s
 
 /// An 8 MiB exFAT volume, written and synchronized, and the guest stopped.
 const EXFAT: &[u8] = include_bytes!("fixtures/exfat-kernel-unclean.sparse");
+
+/// A 128 MiB btrfs at 4 KiB nodes with nine subvolumes. The driver wrote a file at the top and
+/// synchronized the filesystem, then wrote a file in each subvolume and synchronized each alone,
+/// which puts it in a log tree, and the guest stopped. Nine subvolumes with a log apiece make the
+/// tree of logs two levels high.
+const BTRFS: &[u8] = include_bytes!("fixtures/btrfs-kernel-unclean.sparse");
 
 /// Open `image` strictly, walk its tree, and scan it, in the vocabulary every family shares.
 ///
@@ -262,4 +269,57 @@ fn a_volume_a_linux_driver_unmounted_cleanly_carries_no_record() {
     };
     assert_eq!(reader.boot_sector().tail.volume().reserved, 0);
     assert!(!reader.volume_dirty());
+}
+
+#[test]
+fn a_btrfs_log_a_kernel_left_is_the_one_finding_and_its_superblock_copies_agree() {
+    // The driver records a log in the first copy of the superblock and leaves the second as the
+    // last transaction wrote it, so the two differ in the log's address and height, and the
+    // pinned checker passes the image.
+    use ferrosys::btrfs::{Mirror, OpenOptions, ReadError, Reader, ondisk::SuperBlock};
+    let image = util::unsparse(BTRFS);
+    let copy = |at: usize| SuperBlock::read_from(&image[at..at + 4096]).expect("a superblock");
+    let (first, second) = (copy(64 << 10), copy(64 << 20));
+    assert_eq!(first.generation, second.generation);
+    assert_ne!(first.log_root, 0, "the first copy names the log");
+    assert_eq!(first.log_root_level, 1);
+    assert_eq!((second.log_root, second.log_root_level), (0, 0));
+
+    // A strict read is refused for the log, which holds writes this reader does not hand back.
+    let refused = Reader::open(Cursor::new(&image)).err();
+    assert!(
+        matches!(refused, Some(ReadError::LiveLogTree { log_root, .. }) if log_root == first.log_root),
+        "{refused:?}"
+    );
+
+    let lenient = OpenOptions::new().policy(ReadPolicy::Lenient);
+    let mut reader = Reader::open_with(Cursor::new(&image), &lenient).expect("a lenient open");
+    let present = Mirror::Present {
+        generation: first.generation,
+    };
+    assert_eq!(
+        reader.volume().mirrors(),
+        &[present, present, Mirror::OutsideDevice]
+    );
+    let report = reader.scan().to_report();
+    let findings = report.findings();
+    assert_eq!(findings.len(), 1, "{}", report.to_table());
+    assert_eq!(findings[0].severity, Severity::Conformance);
+    let words = ferrosys::ext::ReadError::NotCleanlyUnmounted.to_string();
+    assert!(
+        findings[0].detail.starts_with(&words),
+        "{}",
+        findings[0].detail
+    );
+
+    // What is read is the last transaction: the file it holds, and none the log does.
+    let mut names = Vec::new();
+    reader
+        .walk_tree::<TreeError, _>(|_, entry| {
+            names.push(String::from_utf8_lossy(&entry.path).into_owned());
+            Ok(())
+        })
+        .expect("the tree walks");
+    assert!(names.iter().any(|n| n.ends_with("committed")), "{names:?}");
+    assert!(!names.iter().any(|n| n.ends_with("logged")), "{names:?}");
 }
