@@ -8403,6 +8403,70 @@ fn every_verb_reads_an_mbr_in_the_block_named() {
 }
 
 #[test]
+fn a_table_met_in_a_named_region_is_hinted_at_by_its_partitions_bytes() {
+    // The same ext filesystem twice: in partition 1 of the disk, and in partition 1 of a second
+    // disk, which is the disk's partition 2.
+    let dir = scratch();
+    let ext = at(&dir, "ext.img");
+    assert_eq!(code(&format(&ext, "16M", None)), OK);
+    let fs = std::fs::read(&ext).expect("the ext");
+    let sectors = (fs.len() / 512) as u32;
+    let inner = (2048 + sectors) as usize * 512;
+    let mut disk = vec![0u8; inner + (1 << 20) + fs.len()];
+    let inner_sectors = 2048 + sectors;
+    put_record(&mut disk, 1, 0x83, 2048, sectors);
+    put_record(&mut disk, 2, 0x83, inner_sectors, inner_sectors);
+    put_mbr(&mut disk[inner..], 2048, sectors);
+    disk[1 << 20..][..fs.len()].copy_from_slice(&fs);
+    disk[inner + (1 << 20)..][..fs.len()].copy_from_slice(&fs);
+    let image = at(&dir, "disk.img");
+    std::fs::write(&image, &disk).expect("write");
+    let path = image.to_str().expect("a text path");
+
+    let offset = inner.to_string();
+    let length = (inner_sectors as usize * 512).to_string();
+    for region in [
+        &["--offset", &offset][..],
+        &["--offset", &offset, "--length", &length][..],
+        &["--length", &length][..],
+        &["--partition", "2"][..],
+    ] {
+        for verb in [
+            &["detect"][..],
+            &["inspect"][..],
+            &["extract", "--list"][..],
+            &["identity", "--label", "x"][..],
+        ] {
+            let out = run(&[verb, region, &[path][..]].concat());
+            assert_eq!(code(&out), OPERATIONAL, "{verb:?} {region:?}");
+            let said = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                said.contains("hint: --offset and --length read one partition"),
+                "{verb:?} {region:?}: {said}"
+            );
+            assert!(
+                !said.contains("--partition N"),
+                "{verb:?} {region:?}: {said}"
+            );
+        }
+    }
+    // What the hint names is the inner disk's filesystem, and the outer one's bytes are left.
+    ok(&[
+        "identity",
+        "--offset",
+        &(inner + (1 << 20)).to_string(),
+        "--length",
+        &fs.len().to_string(),
+        "--label",
+        "inner",
+        path,
+    ]);
+    let rewritten = std::fs::read(&image).expect("the disk");
+    assert_eq!(rewritten[..inner + (1 << 20)], disk[..inner + (1 << 20)]);
+    assert_ne!(rewritten, disk);
+}
+
+#[test]
 fn a_hybrid_image_is_listed_with_its_filesystem_from_sector_0() {
     // The table a hybrid ISO 9660 image carries: the volume from sector 0, then an appended EFI
     // system partition, here a FAT.

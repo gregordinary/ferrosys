@@ -536,11 +536,12 @@ pub enum Error {
         /// The table, with every partition it does list.
         table: Box<Table>,
     },
-    /// A detection over the partition `--partition` named that named no one filesystem, as it
-    /// reads over any region. A partition table it met is one inside the partition, whose
-    /// numbers `--partition` does not name, and the hint says so.
+    /// A detection over part of the file that named no one filesystem: over the partition
+    /// `--partition` named, or the bytes `--offset` and `--length` did. `--partition` numbers the
+    /// partitions of the table the whole file holds, so the hint names those of a table met here
+    /// by their bytes.
     #[error("{0}")]
-    InPartition(Box<Error>),
+    InRegion(Box<Error>),
 }
 
 /// What the blocks an ext filesystem keeps to grow into are, and the option that decides how
@@ -555,19 +556,20 @@ const NAME_A_FAMILY: &str =
 /// The option that names one partition, for an image a partition table claims.
 const NAME_A_PARTITION: &str = "--partition N reads the partition the table numbers N";
 
-/// The options that name a region by its bytes, for an image two tables claim, or a partition
+/// The options that name a region by its bytes, for an image two tables claim, or a region
 /// holding a table of its own, where a number does not say which table it is in.
 const NAME_A_REGION: &str =
     "--offset and --length read one partition, at the offset and for the length listed";
 
 /// The hint a detection that named no one filesystem gives: the option that names a family
 /// where a family claims the image, and the options that name a partition where a table does.
-/// A table is named by its numbers where it is the one table at the image's start, and by its
-/// regions' bytes where two tables claim the image or the table is inside the partition
-/// `--partition` named, which `in_partition` says.
-fn detect_hint(source: &DetectError, in_partition: bool) -> Option<String> {
+/// A table is named by its numbers where it is the one table the whole file holds, which
+/// `whole_file` says was read, since those are the numbers `--partition` takes. Every other is
+/// named by its regions' bytes: each of two that claim the image, and one inside a region the
+/// command line named.
+fn detect_hint(source: &DetectError, whole_file: bool) -> Option<String> {
     let partition = |tables: &[Table]| match tables {
-        [table] if !in_partition => name_a_partition(table),
+        [table] if whole_file => name_a_partition(table),
         _ => NAME_A_REGION.to_string(),
     };
     match source {
@@ -630,13 +632,13 @@ impl Error {
             | Error::NotAFilesystem {
                 source: OpenError::Detect(source),
                 ..
-            } => detect_hint(source, false),
-            Error::InPartition(within) => match &**within {
+            } => detect_hint(source, true),
+            Error::InRegion(within) => match &**within {
                 Error::NotDetected { source, .. }
                 | Error::NotAFilesystem {
                     source: OpenError::Detect(source),
                     ..
-                } => detect_hint(source, true),
+                } => detect_hint(source, false),
                 other => other.hint(),
             },
             // Two tables claim the image, and a number names a partition in either.
@@ -826,7 +828,7 @@ impl Error {
             // i/o failure under an extraction does not.
             Error::SourceFailed { .. } => exit::OPERATIONAL,
             Error::InImage { source, .. } => source.exit_code(),
-            Error::InPartition(source) => source.exit_code(),
+            Error::InRegion(source) => source.exit_code(),
             // The partition named is not one the image's table gives: a command that cannot be
             // carried out, as a volume `--volume` names that the container does not hold is.
             Error::Locate { .. } | Error::NoSuchPartition { .. } => exit::OPERATIONAL,
@@ -858,18 +860,25 @@ impl Error {
         }
     }
 
-    /// This failure, from a read of the region `region` names: a detection over a partition
-    /// `--partition` named that named no one filesystem is marked as one, for its hint.
-    fn in_partition(self, region: Region) -> Self {
+    /// This failure, from a read of the region `region` names: a detection over anything but the
+    /// whole file that named no one filesystem is marked as one, for its hint.
+    fn in_region(self, region: Region) -> Self {
         match (region, &self) {
             (
-                Region::Partition(_),
+                Region::Bytes {
+                    offset: 0,
+                    length: None,
+                },
+                _,
+            ) => self,
+            (
+                _,
                 Error::NotDetected { .. }
                 | Error::NotAFilesystem {
                     source: OpenError::Detect(_),
                     ..
                 },
-            ) => Error::InPartition(Box::new(self)),
+            ) => Error::InRegion(Box::new(self)),
             _ => self,
         }
     }
@@ -1143,21 +1152,21 @@ fn run(argv: Vec<OsString>, source_date_epoch: Option<OsString>) -> Result<Outco
         Command::Extract(a) => {
             let image = render::path(&a.image);
             let region = a.region;
-            return extract::run(a).map_err(|e| e.in_image(&image).in_partition(region));
+            return extract::run(a).map_err(|e| e.in_image(&image).in_region(region));
         }
         Command::Format(a) => format::run(*a)?,
         Command::Inspect(a) => {
             let image = render::path(&a.image);
             let region = a.region;
-            inspect::run(a).map_err(|e| e.in_image(&image).in_partition(region))?;
+            inspect::run(a).map_err(|e| e.in_image(&image).in_region(region))?;
         }
         Command::Detect(a) => {
             let region = a.region;
-            detect::run(a).map_err(|e| e.in_partition(region))?;
+            detect::run(a).map_err(|e| e.in_region(region))?;
         }
         Command::Identity(a) => {
             let region = a.region;
-            identity::run(a).map_err(|e| e.in_partition(region))?;
+            identity::run(a).map_err(|e| e.in_region(region))?;
         }
         // Help and the version are what the run was asked to produce, so they are the
         // artifact and go to the standard output.

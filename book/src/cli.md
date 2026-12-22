@@ -2101,8 +2101,10 @@ only one, the sector is the boot sector of the volume it covers, and the volume 
 
 An extended partition is listed with its slot. Its region begins with the chain's first EBR,
 which reads as an MBR of its own, so `detect` answers `mbr` for it. A table inside a partition
-counts its own numbers, and its regions are named by `--offset` and `--length`. The standard
-error names what the disk's table holds out of the ordinary, such as a damaged backup header.
+counts its own numbers, and its regions are named by `--offset` and `--length`. So are those of a
+table met at `--offset`, since `--partition` numbers the partitions of the table at the start of
+the file. The standard error names what the disk's table holds out of the ordinary, such as a
+damaged backup header.
 
 `--json` gives a whole disk the family `partitioned` and the scheme as its variant. Its `table`
 holds the scheme, the block, each partition, and the table's `anomalies`. A partition carries its
