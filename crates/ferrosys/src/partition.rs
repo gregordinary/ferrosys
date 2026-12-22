@@ -508,7 +508,7 @@ pub enum LocateError {
         detail: String,
     },
     /// A table's structures are there, in a form this reader does not read: an APM in the
-    /// earlier `TS` format, or one whose blocks are not 512 bytes.
+    /// earlier `TS` format, or one in blocks that are no power of two from 512 bytes.
     #[error("unsupported {} partition table: {detail}", .scheme.as_str())]
     #[non_exhaustive]
     Unsupported {

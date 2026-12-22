@@ -202,6 +202,7 @@ fn read_map<R: Read + Seek>(disk: &mut Disk<R>, cap: u32) -> Result<Option<Table
             entry_at,
         });
     }
+    super::overlaps(&listed, &mut anomalies);
     let partitions = super::clipped(disk, listed, &mut anomalies);
     Ok(Some(Table {
         scheme: Scheme::Apm,
@@ -326,6 +327,18 @@ mod tests {
     }
 
     #[test]
+    fn entries_that_overlap_are_an_anomaly() {
+        let mut disk = parted();
+        // The third entry begins inside the second.
+        disk[3 * 512 + 8..3 * 512 + 12].copy_from_slice(&4096u32.to_be_bytes());
+        let table = locate(Cursor::new(&disk)).expect("an APM");
+        assert!(kinds(&table).contains(&AnomalyKind::Overlap));
+        assert_eq!(table.anomalies[0].severity, Severity::Structural);
+        assert_eq!(table.anomalies[0].offset, 3 * 512);
+        assert_eq!(table.partitions.len(), 6);
+    }
+
+    #[test]
     fn a_map_that_ends_before_its_count_stops_with_an_anomaly() {
         let mut disk = parted();
         disk[4 * 512..5 * 512].fill(0);
@@ -353,7 +366,8 @@ mod tests {
     /// The map macOS's `diskutil partitionDisk` writes for three partitions with a gap after the
     /// first, on a 64 MiB device of `block` bytes a block (observed, at 2048): its own entry, the
     /// three, and an `Apple_Free` entry for the gap and one for the room left at the end, each
-    /// counted in the device's blocks.
+    /// counted in the device's blocks. The map's own entry holds 63 blocks and the first partition
+    /// begins after them, at block 64, whatever the block (observed).
     fn diskutil(block: u32) -> Vec<u8> {
         // The entries' starts and lengths at 2048, in 512-byte sectors.
         let blocks = |sectors: u32| sectors / (block / 512);
@@ -361,7 +375,7 @@ mod tests {
             block as usize,
             64 << 20,
             &[
-                (b"noformat", b"", blocks(256), blocks(31264)),
+                (b"noformat", b"", 64, blocks(31520) - 64),
                 (b"Apple_Free", b"", blocks(31520), blocks(15392)),
                 (b"noformat", b"", blocks(46912), blocks(31264)),
                 (b"noformat", b"", blocks(78176), blocks(52864)),
@@ -378,12 +392,17 @@ mod tests {
             let Some(&p) = table.partition(2).as_ref() else {
                 panic!("partition 2")
             };
-            assert_eq!((p.offset, p.len), (64 * 2048, 7816 * 2048), "at {block}");
+            let start = 64 * u64::from(block);
+            assert_eq!(
+                (p.offset, p.len),
+                (start, 31520 * 512 - start),
+                "at {block}"
+            );
             assert_eq!(
                 numbers(&table),
                 [
                     (1, u64::from(block / 512), u64::from(63 * block / 512)),
-                    (2, 256, 31264),
+                    (2, start / 512, 31520 - start / 512),
                     (3, 31520, 15392),
                     (4, 46912, 31264),
                     (5, 78176, 52864),
