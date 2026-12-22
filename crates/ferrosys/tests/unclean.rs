@@ -197,6 +197,71 @@ fn a_journal_left_as_it_is_is_the_one_shutdown_and_at_the_conformance_line() {
     }
 }
 
+/// A source that keeps the ranges read of it.
+struct Watched<'a> {
+    inner: Cursor<&'a [u8]>,
+    ranges: &'a std::cell::RefCell<Vec<std::ops::Range<u64>>>,
+}
+
+impl std::io::Read for Watched<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let from = self.inner.position();
+        let got = self.inner.read(buf)?;
+        self.ranges.borrow_mut().push(from..self.inner.position());
+        Ok(got)
+    }
+}
+
+impl std::io::Seek for Watched<'_> {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(to)
+    }
+}
+
+#[test]
+fn an_ext_filesystem_is_detected_without_its_log_being_read() {
+    // A log is as long as whoever formatted the filesystem made it, and what the image is does
+    // not rest on it. An open that applies the log reads it, and detection reads none of it.
+    use ferrosys::ext::{Profile, Reader};
+    use ferrosys::{Filesystem, detect};
+    const BLOCK: usize = 1024;
+    let image = util::unsparse(EXT4_JOURNAL);
+    let ranges = std::cell::RefCell::new(Vec::new());
+    let over = || {
+        ranges.borrow_mut().clear();
+        Watched {
+            inner: Cursor::new(&image[..]),
+            ranges: &ranges,
+        }
+    };
+    // The blocks of the log that open a transaction: the journal's magic, and a descriptor
+    // block's type.
+    let descriptors: Vec<u64> = (0..)
+        .step_by(BLOCK)
+        .zip(image.chunks(BLOCK))
+        .filter(|(_, block)| block.starts_with(&[0xc0, 0x3b, 0x39, 0x98, 0, 0, 0, 1]))
+        .map(|(at, _)| at)
+        .collect();
+    let reads_log = |ranges: &[std::ops::Range<u64>]| {
+        ranges.iter().any(|r| {
+            descriptors
+                .iter()
+                .any(|&at| r.start < at + BLOCK as u64 && at < r.end)
+        })
+    };
+
+    let reader = Reader::open(over()).expect("a strict open");
+    assert!(reader.journal_replay().expect("replayed").blocks > 0);
+    assert!(
+        reads_log(&ranges.borrow()),
+        "an open that applies the log reads it"
+    );
+
+    let what = detect(over()).expect("an ext4");
+    assert_eq!(what, Filesystem::Ext(Profile::Ext4));
+    assert!(!reads_log(&ranges.borrow()), "{:?}", ranges.borrow());
+}
+
 #[test]
 fn a_driver_that_found_errors_says_so_beside_the_fault_it_found() {
     let image = util::unsparse(EXT4_ERRORS);

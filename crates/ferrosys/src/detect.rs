@@ -598,13 +598,16 @@ pub fn detect_as<R: Read + Seek>(
 /// image, the superblock's own header answers ([`ext_signature`]): a superblock carrying the
 /// magic and a consistent header is an ext filesystem with a fault in it, and saying so is
 /// what lets the open or a scan name the fault.
+///
+/// A journal that needs recovery is left as it is. The answer is the superblock's own, and a
+/// log is as long as whoever formatted the filesystem made it.
 #[cfg(feature = "ext")]
 fn ext_claim<R: Read + Seek>(
     mut src: R,
     options: &DetectOptions,
 ) -> Result<Option<Filesystem>, DetectError> {
     use crate::policy::ReadPolicy;
-    use crate::read::{OpenOptions, ReadError, Reader};
+    use crate::read::{JournalRecovery, OpenOptions, ReadError, Reader};
 
     // The superblock's own bytes, read before the open takes the source, for the case where
     // the open refuses them.
@@ -616,7 +619,8 @@ fn ext_claim<R: Read + Seek>(
     };
     let mut open = OpenOptions::new()
         .base(options.base)
-        .policy(ReadPolicy::Lenient);
+        .policy(ReadPolicy::Lenient)
+        .recovery(JournalRecovery::AsOnDisk);
     open.common.len = options.len;
     match Reader::open_with(src, &open) {
         Ok(reader) => Ok(Some(Filesystem::Ext(reader.profile()))),

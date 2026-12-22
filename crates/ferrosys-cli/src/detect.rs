@@ -105,8 +105,7 @@ const UNREAD: &str = "unread";
 /// Asking what one region holds may take tens of thousands of reads, where the region holds a
 /// partition table of its own at a table's own bounds, and a table names as many regions as its
 /// bounds allow. So the answers for a disk are bounded together, at some hundreds of times what a
-/// disk of 128 partitions takes, which leaves room for a filesystem whose journal is read to say
-/// what it holds.
+/// disk of 128 partitions takes.
 const PARTITION_READS: u64 = 2 << 30;
 
 /// What a read counts at the least, whatever it returns, so that a region answered by many small
