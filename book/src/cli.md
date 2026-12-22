@@ -2106,6 +2106,10 @@ table met at `--offset`, since `--partition` numbers the partitions of the table
 the file. The standard error names what the disk's table holds out of the ordinary, such as a
 damaged backup header.
 
+A crafted table can name tens of thousands of regions, each holding a table as long. `detect`
+reads at most 2 GiB of what one disk's partitions hold. A partition it had not answered by then is
+`unread`, and `detect --partition N` reads it alone.
+
 `--json` gives a whole disk the family `partitioned` and the scheme as its variant. Its `table`
 holds the scheme, the block, each partition, and the table's `anomalies`. A partition carries its
 `number`, `offset` and `length`, its `type` and `name`, and the fields its scheme keeps. Beside

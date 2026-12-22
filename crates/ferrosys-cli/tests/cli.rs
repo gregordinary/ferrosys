@@ -8403,6 +8403,37 @@ fn every_verb_reads_an_mbr_in_the_block_named() {
 }
 
 #[test]
+fn a_partition_holding_a_disk_is_listed_in_the_block_named() {
+    // Partition 1 of an MBR counted in 4096-byte blocks is a disk whose GPT counts in 512-byte
+    // ones. The word for it is what `detect --partition 1` answers, which with a block named is a
+    // table found in that block or none.
+    let dir = scratch();
+    let inner = std::fs::read(partition_seed("gpt-3.img")).expect("the seed");
+    let mut disk = vec![0u8; 64 * 4096];
+    put_mbr(&mut disk, 64, (inner.len() / 4096) as u32);
+    disk.extend_from_slice(&inner);
+    let image = at(&dir, "nested.img");
+    std::fs::write(&image, &disk).expect("write");
+    let path = image.to_str().expect("a text path");
+    for block in ["512", "4096"] {
+        let listed = run(&["detect", "--block-size", block, path]).stdout;
+        let listed = String::from_utf8(listed).expect("text");
+        let line = listed.lines().nth(1).expect("partition 1");
+        let word = line.split(' ').nth(3).expect("a word");
+        assert_eq!(word, "unrecognized", "{block}: {line}");
+        let alone = run(&["detect", "--block-size", block, "--partition", "1", path]).stdout;
+        assert_eq!(
+            String::from_utf8(alone).expect("text").lines().next(),
+            Some(word),
+            "{block}: {line}"
+        );
+    }
+    // Read alone with no block named, the partition's table is found.
+    let out = run(&["detect", "--offset", "262144", path]);
+    assert_eq!(out.stdout.split(|&b| b == b'\n').next(), Some(&b"gpt"[..]));
+}
+
+#[test]
 fn a_table_met_in_a_named_region_is_hinted_at_by_its_partitions_bytes() {
     // The same ext filesystem twice: in partition 1 of the disk, and in partition 1 of a second
     // disk, which is the disk's partition 2.

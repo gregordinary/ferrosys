@@ -1990,8 +1990,9 @@ for each partition after it: its number, its offset and length in bytes, and the
 command answers for that region. It exits 8 as well, since it holds partitions rather than
 a filesystem, and --partition N names the one to read. With --json, `table` holds each
 partition in its table's own words beside what it holds, and what the table holds out of
-the ordinary. An image more than one claim is made on is answered `ambiguous`
-and exits 8: a filesystem made over another, or over a partitioned disk, can leave the first
+the ordinary. A partition is answered `unread` where the run had read 2 GiB of the disk's
+partitions before reaching it, and --partition N reads it alone. An image more than one
+claim is made on is answered `ambiguous` and exits 8: a filesystem made over another, or over a partitioned disk, can leave the first
 one's structures where the second writes nothing, and the image alone does not say which it
 holds. -t names the family to read it as. One further word, `unknown`, is the answer when
 the library classifies a family this build has no name for: something recognized the image,
