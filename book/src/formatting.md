@@ -2815,9 +2815,9 @@ let then = past.read_data(&node)?;
 `scan` holds a volume to its own account of itself. It verifies every node of its tree, and
 checks the counts its superblock keeps against the records the volume holds. It checks each
 directory's child count, each link count, each entry's type and hash, and each data stream's
-reference count the same way. Every inode a name reaches is read as a read of it would be,
-short of decoding its content. So an extent, an attribute, a chunk table, or a link target a
-read refuses is a finding.
+reference count the same way. A file no name reaches is a finding too. Every inode a name
+reaches is read as a read of it would be, short of decoding its content. So an extent, an
+attribute, a chunk table, or a link target a read refuses is a finding.
 
 ## Formatting an APFS container
 

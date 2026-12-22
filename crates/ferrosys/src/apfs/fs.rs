@@ -3556,7 +3556,10 @@ impl Held {
     }
 
     /// Hold every directory entry to naming an inode the volume holds, the ones no walk reaches
-    /// included.
+    /// included, and every inode that is no directory to being named by an entry. A file
+    /// removed while it is open is named in the private directory until it is freed, so every
+    /// one has a name (observed on every volume and snapshot of macOS 14 to 27). A directory is
+    /// held to being reached, by the walk over the namespace.
     fn check_entries(&mut self, scan: &mut Scan) {
         self.inodes.sort_unstable();
         for &(parent, file_id) in &self.named {
@@ -3569,6 +3572,27 @@ impl Held {
                     format!(
                         "an entry of directory {parent} names inode {file_id}, which the volume \
                          does not hold"
+                    ),
+                );
+            }
+        }
+        let mut named: Vec<u64> = self.named.iter().map(|&(_, file_id)| file_id).collect();
+        named.sort_unstable();
+        self.directories.sort_unstable();
+        for id in &self.inodes {
+            if named.binary_search(id).is_err()
+                && self
+                    .directories
+                    .binary_search_by_key(id, |&(directory, _)| directory)
+                    .is_err()
+            {
+                scan.at(
+                    Category::Volume,
+                    Severity::Integrity,
+                    None,
+                    Some(*id),
+                    format!(
+                        "inode {id} is in the volume and no name reaches it, so nothing reads it"
                     ),
                 );
             }
@@ -9036,6 +9060,27 @@ mod tests {
             namespace_findings(&forge),
             [(Category::Volume, Severity::Integrity, Some(63), "unnamed")]
         );
+    }
+
+    #[test]
+    fn a_file_no_entry_names_is_integrity_damage() {
+        let root = inode_number::ROOT;
+        let lost = |named_in: Option<u64>| {
+            let mut forge = Forge::populated();
+            forge.add(forge::inode(64, root, 0o100_644, 0, None, &[]));
+            if let Some(dir) = named_in {
+                forge.entry(dir, b"lost", 64, forge::DT_REG, None);
+            }
+            forge.settle();
+            namespace_findings(&forge)
+        };
+        assert_eq!(
+            lost(None),
+            [(Category::Volume, Severity::Integrity, Some(64), "unnamed")]
+        );
+        // Named, in the tree or in the private directory, where one removed while open waits.
+        assert_eq!(lost(Some(root)), []);
+        assert_eq!(lost(Some(inode_number::PRIVATE)), []);
     }
 
     #[test]
