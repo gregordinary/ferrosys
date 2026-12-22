@@ -56,7 +56,7 @@ use super::container::{
     Container, Expect, ReadError, UnreadableVolume, VolumeEntry, Xid, map_is_changing_encryption,
     map_is_reverting,
 };
-use super::decmpfs::{self, Layout};
+use super::decmpfs::{self, ChunkError, Layout};
 use super::names;
 use super::ondisk::{
     BSD_COMPRESSED, DECMPFS_XATTR, DataStream, EntryKey, EntryValue, ExtendedField, FileExtent,
@@ -1454,7 +1454,8 @@ impl<R: Read + Seek> Reader<R> {
     /// # Errors
     ///
     /// [`ReadError::UnsupportedCompression`] for a compressed file whose content this build
-    /// does not decode, [`ReadError::BadCompressed`] for one whose header, table or chunks do
+    /// does not decode, [`ReadError::UnsupportedChunk`] for one holding a chunk of a kind it
+    /// does not, [`ReadError::BadCompressed`] for one whose header, table or chunks do
     /// not decode as its type describes, and why its header could not be read where it could
     /// not; [`ReadError::BadExtent`] where an extent does not describe a run of the container;
     /// and whatever reading the blocks does.
@@ -1551,8 +1552,20 @@ impl<R: Read + Seek> Reader<R> {
                     chunk[..take].copy_from_slice(&content[..take]);
                     expect
                 }
-                None => decmpfs::decode_chunk(encoding, &stored, &mut chunk)
-                    .map_err(|e| bad(format!("chunk {i}: {e}")))?,
+                None => {
+                    decmpfs::decode_chunk(encoding, &stored, &mut chunk).map_err(|e| match e {
+                        // Well-formed as far as it was read, and past what the decoder reads: a
+                        // file beyond this build, as one of a type it does not decode is.
+                        ChunkError::Decode(crate::compress::Error::Unsupported { .. }) => {
+                            ReadError::UnsupportedChunk {
+                                inode,
+                                chunk: i,
+                                fault: e.to_string(),
+                            }
+                        }
+                        e => bad(format!("chunk {i}: {e}")),
+                    })?
+                }
             };
             if produced != expect {
                 return Err(bad(format!(
@@ -4302,7 +4315,8 @@ impl From<ReadError> for TreeError {
             | ReadError::EncryptionChanging { .. }
             | ReadError::RevertPending { .. }
             | ReadError::UnhashedNames { .. }
-            | ReadError::UnsupportedCompression { .. } => TreeError::Unsupported {
+            | ReadError::UnsupportedCompression { .. }
+            | ReadError::UnsupportedChunk { .. } => TreeError::Unsupported {
                 family: Family::Apfs,
                 detail: err.to_string(),
             },
@@ -5148,6 +5162,46 @@ mod tests {
             (Category::Record, Severity::Cosmetic)
         );
         assert!(found[0].detail.contains("type 5"), "{}", found[0].detail);
+    }
+
+    #[cfg(feature = "lzfse")]
+    #[test]
+    fn a_chunk_past_what_the_decoder_reads_is_a_file_beyond_this_build() {
+        // The one block of LZFSE its decoder leaves out, opening the chunk, against an opening
+        // that is no block at all. The first is well-formed for all this build can say, and is
+        // answered as a type it does not decode is. The second is damage.
+        for (opening, beyond) in [(b"bvx1", true), (b"bvx9", false)] {
+            for policy in [ReadPolicy::Strict, ReadPolicy::Lenient] {
+                let mut forge = Forge::populated();
+                let mut stored = opening.to_vec();
+                stored.resize(200, 0);
+                forge.inline_compressed_file(b"packed", 24, 11, 100, &stored, None);
+                let common = crate::OpenOptions::new().policy(policy);
+                let options = OpenOptions::new().common(common);
+                let mut reader = Reader::open_with(forge.cursor(), &options).expect("it opens");
+                let node = reader.lookup(b"/packed").expect("found");
+                let err = reader.read_data(&node).expect_err("no content");
+                assert_eq!(
+                    matches!(
+                        err,
+                        ReadError::UnsupportedChunk {
+                            inode: 24,
+                            chunk: 0,
+                            ..
+                        }
+                    ),
+                    beyond,
+                    "{err:?}"
+                );
+                let said = err.to_string();
+                assert_eq!(said.contains("bvx1 block"), beyond, "{said}");
+                assert_eq!(
+                    matches!(TreeError::from(err), TreeError::Unsupported { .. }),
+                    beyond,
+                    "{said}"
+                );
+            }
+        }
     }
 
     // A header claiming a terabyte over a fork of a few bytes. The table a terabyte's chunks

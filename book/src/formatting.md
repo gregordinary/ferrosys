@@ -2787,10 +2787,11 @@ zeros, and a window no extent covers is refused.
 A file macOS compressed keeps its content after its compression header or in its resource
 fork instead, and is read through that. The header is followed by one chunk, or the fork by a
 chunk table and then each 64 KiB chunk. Each chunk is a zlib, LZVN, LZFSE or LZBITMAP stream,
-read under that algorithm's feature. Or it is the content itself after the marker byte `0xCC`,
-which every build reads. A compression type this build does not decode is refused by its
-number rather than read as the file's empty data stream. Where a feature compiles its decoder,
-the refusal names that feature.
+read under that algorithm's feature. Or it is the content itself after the marker byte
+`0xCC`, which every build reads. A compression type this build does not decode is refused by
+its number rather than read as the file's empty data stream. Where a feature compiles its
+decoder, the refusal names that feature. A chunk holding an LZFSE block of a kind the decoder
+does not read is refused the same way, as `ReadError::UnsupportedChunk`.
 
 A volume's snapshots are views of it. `snapshots` lists them, and a volume opened at one
 reads as that snapshot keeps it:

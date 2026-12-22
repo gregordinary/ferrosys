@@ -2040,6 +2040,18 @@ pub enum ReadError {
         /// The compression type its header records.
         method: u32,
     },
+    /// A compressed file's data holds a part of its encoding that this build's decoder does not
+    /// read, in a type it otherwise decodes: an LZFSE stream's `bvx1` block.
+    #[error("inode {inode}'s compressed data: chunk {chunk}: {fault}")]
+    #[non_exhaustive]
+    UnsupportedChunk {
+        /// The inode.
+        inode: u64,
+        /// The chunk of the content the data decodes to.
+        chunk: u64,
+        /// What the decoder does not read.
+        fault: String,
+    },
     /// A compressed file's header or data does not decode as its type describes.
     #[error("inode {inode}'s compressed data: {fault}")]
     #[non_exhaustive]
