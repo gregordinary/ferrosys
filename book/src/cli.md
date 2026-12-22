@@ -330,6 +330,11 @@ relocating its descriptor table. It defaults to `max`, which reserves as much as
 allows within 1/64 of the filesystem for each copy. `--grow 4G` reserves exactly enough to
 reach a known target, and `--grow none` reserves nothing.
 
+A target the reservation cannot reach from the filesystem's size is refused. The blocks hold
+descriptors for a fixed number of groups past the ones there are, and at a 1024-byte block that
+is 32 GiB of growth, or 64 GiB without `64bit`. `--size auto` sizes for the contents, and refuses
+such a target as a named size does.
+
 The reservation has a copy beside the superblock and each of its backups, so it costs its
 size times the copies. At a 4096-byte block, `max` costs 1.6% of a filesystem of one group,
 which is 128 MiB or less. It costs 3.1% of one of two or three groups, 2.0% at 1 GiB and 0.8%

@@ -129,6 +129,41 @@ fn classify(e: GeometryError, inodes: InodeCount) -> Probe<Fitted, FormatError> 
     }
 }
 
+/// Whether `e` refuses a growth target the filesystem's size does not reach: one that takes
+/// more reserved descriptor blocks than the resize inode maps, or any at all where there is no
+/// resize inode.
+fn is_out_of_reach(e: &GeometryError) -> bool {
+    matches!(
+        e,
+        GeometryError::GrowTargetTooLarge { .. } | GeometryError::GrowTargetNeedsResizeInode
+    )
+}
+
+/// What a growth target `e` calls out of reach says of the size it was asked at.
+///
+/// A larger filesystem brings any target within reach, since its own descriptor table covers
+/// more of the way there, and at a 1024-byte block the first that reaches 64 GiB is 32 GiB
+/// long. That size answers the target and nothing the contents ask for. So where the contents
+/// fit without the reservation, the refusal is the answer, as it is for a size the caller
+/// names; and where they do not, they take a larger filesystem whatever it is to grow into.
+fn out_of_reach(
+    model: &FsModel,
+    options: &FormatOptions,
+    slack: Slack,
+    blocks: u64,
+    e: GeometryError,
+) -> Probe<Fitted, FormatError> {
+    let unreserved = FormatOptions {
+        grow: GrowReservation::None,
+        ..*options
+    };
+    match probe(model, &unreserved, slack, blocks) {
+        Probe::Fits(_) => Probe::Impossible(FormatError::Geometry(e)),
+        Probe::Tight | Probe::TooSmall(_) => Probe::TooSmall(FormatError::Geometry(e)),
+        settled @ (Probe::Exhausted(_) | Probe::Impossible(_)) => settled,
+    }
+}
+
 /// Plan a filesystem of `blocks` blocks and place the model into it.
 fn probe(
     model: &FsModel,
@@ -144,6 +179,9 @@ fn probe(
     let (layout, journal_blocks) = match plan_geometry(model, options, size_bytes) {
         Ok(planned) => planned,
         // Planning is the one step whose refusals say which way they point.
+        Err(FormatError::Geometry(e)) if is_out_of_reach(&e) => {
+            return out_of_reach(model, options, slack, blocks, e);
+        }
         Err(FormatError::Geometry(e)) => return classify(e, options.inodes),
         // A count the caller fixed is answered at every size by the same count, so a
         // tree with more nodes than it is refused once rather than climbed past: the
@@ -378,6 +416,19 @@ pub(crate) fn search(
         probe(model, options, slack, blocks)
     });
 
+    // The climb doubles, so it can pass over every size that holds the contents and does not
+    // reach the growth target. The size below the least that fits is then one of them, and
+    // its refusal is the answer whichever sizes the climb tried.
+    if let Ok((found, _)) = &probed
+        && let Some(below) = found.checked_sub(1).filter(|&n| n >= floor)
+        && let Err(FormatError::Geometry(e)) =
+            plan_geometry(model, options, below.saturating_mul(block_size))
+        && is_out_of_reach(&e)
+        && let Probe::Impossible(e) = out_of_reach(model, options, slack, below, e)
+    {
+        return Err(e);
+    }
+
     // Why the largest size the search may try was rejected is the whole of what there is to
     // report: a size that failed says what it failed at, and one that planned and placed
     // perfectly well and was merely too tight failed at nothing — so it gets an answer of
@@ -392,12 +443,12 @@ pub(crate) fn search(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::feature::{FeatureSet, Profile};
+    use crate::feature::{Compat, FeatureSet, Profile};
     use crate::materialize::{FormatPlan, format};
     use crate::model::{ModelConfig, build_model};
     use crate::ondisk::SuperBlock;
     use crate::read::Reader;
-    use crate::source::{Metadata, Source, TreeBuilder};
+    use crate::source::{FileContent, FileRange, Metadata, Source, TreeBuilder};
     use crate::time::Timestamp;
 
     const MIB: u64 = 1024 * 1024;
@@ -451,6 +502,62 @@ mod tests {
                 "{err:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_grow_target_out_of_reach_is_refused_and_does_not_size_the_filesystem() {
+        let feature = |block_size: u32, resize: bool| {
+            let mut o = opts();
+            o.feature.block_size = block_size;
+            if !resize {
+                o.feature.compat =
+                    Compat::from_bits(o.feature.compat.bits() & !Compat::RESIZE_INODE.bits());
+            }
+            o
+        };
+        let gib = 1024 * MIB;
+        for (mut options, target) in [
+            (feature(1024, true), 64 * gib),
+            (feature(4096, true), 16 * 1024 * gib),
+            (feature(4096, false), 64 * gib),
+        ] {
+            options.grow = GrowReservation::UpTo(target);
+            let named = FormatPlan::new(TreeBuilder::new(), 64 * MIB, options)
+                .err()
+                .expect("a named size is refused");
+            let fitted = FormatPlan::fit(TreeBuilder::new(), options, Slack::None)
+                .err()
+                .expect("and so is a search");
+            assert!(
+                matches!(&named, FormatError::Geometry(e) if is_out_of_reach(e)),
+                "{named}"
+            );
+            assert_eq!(fitted.to_string(), named.to_string());
+        }
+    }
+
+    #[test]
+    fn contents_that_bring_a_grow_target_within_reach_are_sized_for_themselves() {
+        // At a 1024-byte block the resize inode maps 32 GiB of growth, so 33 GiB is in reach
+        // from 1 GiB up. Contents of 1.5 GiB take a filesystem longer than that whatever it
+        // grows into, and contents of half as much are what the target would lengthen.
+        let sparse = |len| {
+            let content = FileContent::Range(FileRange::at_path("/big", 0, len));
+            TreeBuilder::new().file("/big", content, Metadata::new(0o644, time()))
+        };
+        let mut options = opts();
+        options.feature.block_size = 1024;
+        options.grow = GrowReservation::UpTo(33 * 1024 * MIB);
+        let plan = FormatPlan::fit(sparse(1536 * MIB), options, Slack::None).expect("fits");
+        let size = plan.size_bytes();
+        assert!(size > 1536 * MIB && size < 1800 * MIB, "{size}");
+        let refused = FormatPlan::fit(sparse(768 * MIB), options, Slack::None)
+            .err()
+            .expect("the contents do not reach the target");
+        assert!(
+            matches!(&refused, FormatError::Geometry(e) if is_out_of_reach(e)),
+            "{refused}"
+        );
     }
 
     #[test]

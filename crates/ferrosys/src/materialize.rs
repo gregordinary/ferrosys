@@ -827,7 +827,9 @@ impl FormatPlan {
     /// [`FormatError::DoesNotFit`] if no filesystem the format describes holds the source
     /// with that room, and otherwise whatever the largest size tried failed with — which
     /// for a source too large for its feature set is the failure that size met, not a bare
-    /// statement that nothing worked.
+    /// statement that nothing worked. A [`GrowReservation::UpTo`] target the filesystem that
+    /// holds the source cannot reserve for is refused as
+    /// [`new`](Self::new) refuses it at a size of the caller's.
     pub fn fit(
         source: impl Source,
         options: FormatOptions,
