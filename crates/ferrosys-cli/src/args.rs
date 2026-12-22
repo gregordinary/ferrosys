@@ -637,8 +637,10 @@ pub struct ExtractArgs {
     /// There is no spelling for "no cap", and none is needed: the cap is a size, so a caller
     /// who means to read a sparse file of a given size names that size.
     pub max_file_bytes: Option<u64>,
-    /// The arguments as given and in order, but the image's path, `--manifest` and
-    /// `--check-manifest`: what a manifest records of the request.
+    /// Replace a file already where `--manifest` writes, which is refused otherwise.
+    pub force: bool,
+    /// The arguments as given and in order, but the image's path, `--manifest`,
+    /// `--check-manifest` and `--force`: what a manifest records of the request.
     pub arguments: Vec<OsString>,
     /// The most the run writes as file content and attribute values, summed over the tree, or
     /// `None` to derive it from the image's own length.
@@ -988,6 +990,10 @@ pub enum UsageError {
     /// writes one.
     #[error("format: --force replaces the destination, and --dry-run writes none")]
     ForceWithDryRun,
+    /// `extract --force` decides whether a manifest replaces a file, and the run writes no
+    /// manifest to one.
+    #[error("extract: --force applies to --manifest FILE")]
+    ForceWithoutManifest,
     /// `format` was given `--manifest` and `--check-manifest`, which do two different things
     /// with one manifest.
     #[error(
@@ -2568,6 +2574,7 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
     let mut max_file_bytes: Option<u64> = None;
     let mut max_total_bytes: Option<u64> = None;
     let mut atomic = false;
+    let mut force = false;
     let mut strict = false;
     let mut deleted = false;
     let mut synthesis = Synthesis::new();
@@ -2595,6 +2602,11 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
                     "check-manifest" => {
                         let path = args.value(&flag, attached)?;
                         check_manifest = Some(file_alone(CMD, "--check-manifest", path)?);
+                        asks = false;
+                    }
+                    "force" => {
+                        Args::no_value(&flag, attached)?;
+                        force = true;
                         asks = false;
                     }
                     "bodyfile" => {
@@ -2848,6 +2860,16 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
     if atomic && !matches!(mode, ExtractMode::ToTar(Stream::File(_))) {
         return Err(UsageError::AtomicWithoutFile);
     }
+    // `--force` is about a file already where a manifest goes. It decides nothing of where the
+    // other modes write, and a run held to a manifest writes none.
+    if force
+        && !matches!(
+            mode,
+            ExtractMode::Manifest(ManifestRequest::Write(Stream::File(_)))
+        )
+    {
+        return Err(UsageError::ForceWithoutManifest);
+    }
     // `--deleted` reads every deleted entry the volume holds, and no path names one: the name
     // a deleted entry held is not one a path resolves.
     if deleted && matches!(mode, ExtractMode::Cat(_) | ExtractMode::Stat { .. }) {
@@ -2862,6 +2884,7 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
         family,
         mode,
         max_file_bytes,
+        force,
         arguments,
         max_total_bytes,
         atomic,
@@ -3909,6 +3932,36 @@ mod tests {
             assert_eq!(
                 line(spelling).unwrap_err(),
                 UsageError::SkipUnsupportedWithoutDir,
+                "{spelling}"
+            );
+        }
+    }
+
+    #[test]
+    fn extract_force_needs_a_manifest_to_write() {
+        for (spelling, force) in [
+            ("extract --manifest m image.img", false),
+            ("extract --manifest m --force image.img", true),
+        ] {
+            match line(spelling).expect("parses") {
+                Command::Extract(a) => {
+                    assert_eq!(a.force, force, "{spelling}");
+                    // It decides where the manifest goes and nothing of what one records.
+                    assert!(a.arguments.is_empty(), "{:?}", a.arguments);
+                }
+                other => panic!("expected extract, got {other:?}"),
+            }
+        }
+        for spelling in [
+            "extract --manifest - --force image.img",
+            "extract --check-manifest m --force image.img",
+            "extract --to-tar out.tar --force image.img",
+            "extract --to-dir out --force image.img",
+            "extract --list --force image.img",
+        ] {
+            assert_eq!(
+                line(spelling).unwrap_err(),
+                UsageError::ForceWithoutManifest,
                 "{spelling}"
             );
         }

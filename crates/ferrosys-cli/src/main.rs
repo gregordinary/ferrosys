@@ -166,10 +166,10 @@ pub enum Error {
          so every other byte of the destination must already read as zero"
     )]
     NotARegularFile(String),
-    /// Something is already at a format's destination, or at the one of its manifest, and
+    /// Something is already at a format's destination, or at the one of a manifest, and
     /// `--force` was not given.
     #[error(
-        "{0}: already exists, and a format replaces a file only where it is asked to — name \
+        "{0}: already exists, and this run replaces a file only where it is asked to — name \
          another destination, or pass --force to replace it"
     )]
     DestinationExists(String),
@@ -1804,7 +1804,7 @@ usage:
   ferrosys extract [REGION] IMAGE --list [--json|--bodyfile [--digest md5]]
   ferrosys extract [REGION] IMAGE --list-inode N [--json|--bodyfile]
   ferrosys extract [REGION] IMAGE --deleted --list|--to-tar|--to-dir ...
-  ferrosys extract [REGION] IMAGE --manifest FILE|-
+  ferrosys extract [REGION] IMAGE --manifest FILE|- [--force]
   ferrosys extract [REGION] IMAGE --check-manifest FILE
 
 REGION is --offset N [--length N], or --partition N, either with --block-size N.
@@ -1870,8 +1870,8 @@ exactly one of:
                        each property the read filled in rather than read, in the words
                        --accept-loss takes, and says where the read went on past a deviation
                        to reach or read it. `-` writes the standard output. FILE is a file
-                       of its own beside the image: a file already there is replaced once
-                       the manifest is whole, and naming the image is refused
+                       of its own beside the image: naming the image is refused, and so is
+                       a file already there without --force
   --check-manifest FILE
                        read the image as --manifest would and hold it to the manifest FILE
                        holds: each line that differs is named on the standard error, and the
@@ -1966,6 +1966,8 @@ options:
                        Mac's sealed system volume, is passed over, and the standard error
                        says so
   --snapshot NAME      (apfs) read that volume as its snapshot of this name keeps it
+  --force              with --manifest FILE, replace a file already there once the manifest
+                       is whole. A link is written through
   --deleted            (fat, exfat) read the entries the volume holds for what was deleted
                        from it, rather than the live tree. --list, --json and --bodyfile
                        name each by the path it was found at, with each entry's slot and

@@ -384,7 +384,8 @@ These are the changes a caller can see:
   its tree. Each file's SHA-256 is of what `--to-tar` writes of it. An entry a lenient read went
   on past a deviation for says so. The manifest is written as the tree is walked, in one amount of
   memory whatever the tree holds, and `--max-total-bytes` bounds its lines with the files it
-  reads. `-` writes the standard output. A FILE that is the image is refused.
+  reads. `-` writes the standard output. A file already at FILE is refused unless `--force` is
+  given, and one that is the image is refused by any name.
 - **`ferrosys extract --check-manifest FILE`** reads the image as `--manifest` would and holds it
   to FILE. It exits 4 and names each line that differs, so two snapshots of a volume read this way
   name the entries that changed between them. The version of the tool that recorded FILE is named

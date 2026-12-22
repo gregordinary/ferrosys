@@ -261,17 +261,18 @@ fn filesystem_len(image: &Path, span: Span) -> Result<u64, Error> {
 pub fn run(args: ExtractArgs) -> Result<Outcome, Error> {
     let image = crate::render::path(&args.image);
     // The manifest `--check-manifest` names is read before anything else, so one that does not
-    // read is a run that never starts, and the one `--manifest` names is refused here where it
-    // is the image, which writing it would destroy.
+    // read is a run that never starts. The one `--manifest` names is refused here where it is the
+    // image, which writing it would destroy, and where a file is at it and `--force` does not
+    // say to replace one. The image is asked of first, since `--force` answers the other alone.
     let recorded = match &args.mode {
         ExtractMode::Manifest(ManifestRequest::Check(path)) => {
             Some(crate::manifest::recorded(path)?.any_version())
         }
         ExtractMode::Manifest(ManifestRequest::Write(Stream::File(path))) => {
-            Destination::recordable(path, true)?;
             Reads::file(&args.image)?
                 .refuse(path)
                 .map_err(crate::manifest::refused)?;
+            Destination::recordable(path, args.force)?;
             None
         }
         _ => None,
@@ -1125,8 +1126,8 @@ fn record<R: FsTree, D: Describe<R>>(
             // The image is refused again as the destination is opened, which is the answer that
             // holds: a manifest written over the image would destroy what it records.
             let reads = Reads::file(&from.args.image)?;
-            let mut dest =
-                Destination::record(path, true, &reads).map_err(crate::manifest::refused)?;
+            let mut dest = Destination::record(path, from.args.force, &reads)
+                .map_err(crate::manifest::refused)?;
             write_manifest(family, reader, from, dest.file(), &render::path(path))?;
             dest.commit()
         }

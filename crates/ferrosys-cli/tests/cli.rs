@@ -10883,15 +10883,21 @@ fn an_extract_manifest_is_a_file_of_its_own_beside_the_image() {
     let other_name = dir.path().join(".").join("fs.img");
     let link = at(&dir, "link.img");
     std::os::unix::fs::symlink(&image, &link).expect("a link");
+    // `--force` replaces a file already there, and never one the run reads.
     for name in [image.clone(), other_name, link] {
         let n = name.to_str().expect("a text path");
-        let out = run(&["extract", i, "--manifest", n]);
-        assert_eq!(code(&out), OPERATIONAL, "{n}");
-        assert!(
-            String::from_utf8_lossy(&out.stderr).contains("is a file this run reads"),
-            "{n}"
-        );
-        assert_eq!(std::fs::read(&image).expect("read"), held, "{n}");
+        for argv in [
+            &["extract", i, "--manifest", n][..],
+            &["extract", i, "--manifest", n, "--force"],
+        ] {
+            let out = run(argv);
+            assert_eq!(code(&out), OPERATIONAL, "{argv:?}");
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("is a file this run reads"),
+                "{argv:?}"
+            );
+            assert_eq!(std::fs::read(&image).expect("read"), held, "{argv:?}");
+        }
     }
 
     // A manifest to be held to that does not read is a run that never starts.
@@ -11075,6 +11081,50 @@ fn a_format_manifest_replaces_a_file_only_under_force() {
 }
 
 #[test]
+fn an_extract_manifest_replaces_a_file_only_under_force() {
+    let dir = scratch();
+    let (family, options, archive) = manifest_inputs(&dir, "fat32", b"box\n");
+    let image = at(&dir, "fs.img");
+    let out = format_with(family, &options, &archive, &[], &image);
+    assert_eq!(code(&out), OK, "{}", String::from_utf8_lossy(&out.stderr));
+    let i = image.to_str().expect("a text path");
+    let manifest = at(&dir, "m");
+    let m = manifest.to_str().expect("a text path");
+    ok(&["extract", i, "--manifest", m]);
+    let baseline = std::fs::read(&manifest).expect("read");
+
+    // The recorded manifest a check was meant to be held to, named to the option that writes.
+    std::fs::write(&manifest, [&baseline[..], b"kept\n"].concat()).expect("write");
+    let link = at(&dir, "link");
+    std::os::unix::fs::symlink(&manifest, &link).expect("a link");
+    for name in [&manifest, &link] {
+        let out = run(&[
+            "extract",
+            i,
+            "--manifest",
+            name.to_str().expect("a text path"),
+        ]);
+        assert_eq!(code(&out), OPERATIONAL);
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(said.contains("already exists"), "{said}");
+        assert!(said.contains("--force"), "{said}");
+        let kept = std::fs::read(&manifest).expect("read");
+        assert!(kept.ends_with(b"kept\n"), "the file is as it was");
+    }
+
+    // Asked for, it is replaced by the manifest a first run writes: the arguments a manifest
+    // records leave `--force` out, so a check of it needs none.
+    ok(&["extract", i, "--manifest", m, "--force"]);
+    assert_eq!(std::fs::read(&manifest).expect("read"), baseline);
+    ok(&["extract", i, "--check-manifest", m]);
+    assert_eq!(
+        names_in(dir.path()),
+        ["fs.img", "link", "m", "tree.tar"],
+        "nothing is left beside it"
+    );
+}
+
+#[test]
 fn a_manifest_written_to_the_standard_output_is_the_one_a_file_holds() {
     let dir = scratch();
     let (family, options, archive) = manifest_inputs(&dir, "fat32", b"box\n");
@@ -11088,7 +11138,7 @@ fn a_manifest_written_to_the_standard_output_is_the_one_a_file_holds() {
     assert_eq!(code(&out), OK, "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(out.stdout, std::fs::read(m).expect("read"));
 
-    ok(&["extract", i, "--manifest", m]);
+    ok(&["extract", i, "--manifest", m, "--force"]);
     assert_eq!(
         ok(&["extract", i, "--manifest", "-"]),
         std::fs::read(m).expect("read")
@@ -12311,9 +12361,10 @@ fn every_read(family: &str, file: &str, out: &Path) -> Vec<Vec<String>> {
         extract(&["--to-tar", "-", "--max-total-bytes", "64M"]);
         extract(&["--to-tar", &tar, "--assume-modes", "600:700"]);
         extract(&["--to-tar", &tar, "--atomic"]);
-        extract(&["--manifest", &manifest]);
+        // Each writes where the one before it did.
+        extract(&["--manifest", &manifest, "--force"]);
         extract(&["--check-manifest", &manifest]);
-        extract(&["--digest", "md5,sha1", "--manifest", &manifest]);
+        extract(&["--digest", "md5,sha1", "--manifest", &manifest, "--force"]);
         extract(&["--digest", "md5", "--list", "--bodyfile"]);
         #[cfg(any(target_os = "linux", target_os = "android"))]
         extract(&[
@@ -12328,7 +12379,7 @@ fn every_read(family: &str, file: &str, out: &Path) -> Vec<Vec<String>> {
                 extract(&["--deleted", "--list", "--json"]);
                 extract(&["--deleted", "--list", "--bodyfile"]);
                 extract(&["--deleted", "--to-tar", &tar]);
-                extract(&["--deleted", "--manifest", &manifest]);
+                extract(&["--deleted", "--manifest", &manifest, "--force"]);
             }
             "apfs" => {
                 extract(&["--volume", "0", "--list"]);

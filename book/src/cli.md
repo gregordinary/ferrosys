@@ -1925,7 +1925,8 @@ ferrosys extract disk.img --offset 1M --length 512M --manifest disk.manifest
 {"read":{"lenient":false,"deviations":0,"more_deviations":false}}
 ```
 
-`arguments` holds the arguments as given, without the image's path and the two manifest options.
+`arguments` holds the arguments as given, without the image's path, `--force` and the two manifest
+options.
 `image` is the length and SHA-256 of the bytes the filesystem is read from. They are the region
 `--offset` and `--length` name, the partition `--partition` names, or the whole file. Each entry
 of the tree an extraction writes follows, in the order the image is walked. It has the fields
@@ -1933,8 +1934,9 @@ of the tree an extraction writes follows, in the order the image is walked. It h
 JSON listing ends by saying.
 
 Each line is written as the walk reaches its entry, so a manifest of any length costs the memory
-of a listing. `-` writes it to the standard output. A file already at FILE is replaced, once the
-manifest is whole.
+of a listing. `-` writes it to the standard output. A file already at FILE is refused, so a
+recorded manifest is not lost to a run that was to check against it. `--force` replaces it, once
+the new one is whole.
 
 A file's SHA-256 is of what `--to-tar` writes of it. Without `--strict` the read is lenient. Bytes
 that fail a checksum are taken as the image holds them, and zeros stand for what it cannot give. An entry the read went past a deviation to reach or to read carries
