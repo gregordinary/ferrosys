@@ -20,9 +20,18 @@
 //! is one of them, by any name, is refused before a byte of it changes. One written beside its
 //! destination is a new file renamed into place once everything has been read, so nothing is
 //! refused.
+//!
+//! # What a stopped run leaves
+//!
+//! A run that fails removes the file it was writing beside the destination. One stopped by a
+//! signal removes nothing, and that file stays: `.ferrosys-` and sixteen digits, ending in
+//! `.tmp`, in the destination's directory. No run removes a file it did not make, since
+//! nothing in a name says whether the run that made it is over.
 
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
+use std::hash::{BuildHasher as _, Hasher as _, RandomState};
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
@@ -214,10 +223,16 @@ impl Destination {
     /// something at the path whether or not its target is there. This is the early answer,
     /// given before anything is planned; [`commit`](Self::commit) asks again as it takes the
     /// name, which is the answer that holds.
+    ///
+    /// # Errors
+    ///
+    /// And what the system answers for a name nothing could be written at: one longer than the
+    /// filesystem takes, or one in something that is no directory.
     pub fn vacant(out: &Path) -> Result<(), Error> {
         match std::fs::symlink_metadata(out) {
             Ok(_) => Err(Error::DestinationExists(crate::render::path(out))),
-            Err(_) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(Error::io(out, e)),
         }
     }
 
@@ -254,53 +269,28 @@ impl Destination {
     /// Every way of opening one, for [`open`](Self::open) and [`beside`](Self::beside).
     fn opened(out: &Path, placing: Placing, reads: &Reads) -> Result<Self, Error> {
         let beside = placing != Placing::InPlace;
-        // The temporary file is a sibling, because a rename cannot cross filesystems: one
-        // in a scratch directory could not become this destination. The process id keeps
-        // two runs writing the same destination from writing the same temporary file; it
-        // reaches no written byte, so it costs the output's reproducibility nothing.
-        let written = if beside {
-            let name = out.file_name().unwrap_or_default();
-            let mut temp = name.to_os_string();
-            temp.push(format!(".ferrosys-{}.tmp", std::process::id()));
-            out.with_file_name(temp)
+        let (written, file) = if beside {
+            Self::temporary(out)?
         } else {
-            out.to_path_buf()
+            // Replacing what is there is the whole request, so it is opened as it stands and
+            // truncated below, once the handle shows it is not a file the run reads, rather
+            // than by the open itself.
+            let file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(out)
+                .map_err(|e| Error::io(out, e))?;
+            (out.to_path_buf(), file)
         };
-        // The temporary file must be one this run created. Its name is derivable — the
-        // destination and a process id — so opening whatever is already there would open
-        // whatever someone else put there, including a symbolic link pointing anywhere this
-        // process can write, which the truncate would then empty and the run would then fill.
-        // `create_new` is what refuses all of that: it fails if the name exists at all, and
-        // it never follows a link. The destination written in place is the opposite case —
-        // replacing what is there is the whole request — and it is truncated below, once the
-        // handle shows it is not a file the run reads, rather than by the open itself.
-        let mut options = OpenOptions::new();
-        options.write(true);
-        if beside {
-            options.create_new(true);
-        } else {
-            options.create(true);
-        }
-        let file = match options.open(&written) {
-            // The temporary name holds this process's number, which no other running process
-            // has. A file already there is what an earlier process of that number left when
-            // it was stopped before it could remove it, and nothing else's: it is removed,
-            // by its name and following no link, and the name is created again.
-            Err(e) if beside && e.kind() == std::io::ErrorKind::AlreadyExists => {
-                std::fs::remove_file(&written).map_err(|e| Error::io(&written, e))?;
-                options.open(&written)
-            }
-            opened => opened,
-        }
-        .map_err(|e| Error::io(&written, e))?;
         if !beside {
-            let meta = file.metadata().map_err(|e| Error::io(&written, e))?;
-            if reads.holds(&written, &meta) {
+            let meta = file.metadata().map_err(|e| Error::io(out, e))?;
+            if reads.holds(out, &meta) {
                 return Err(Error::DestinationIsSource(crate::render::path(out)));
             }
             // A FIFO or a terminal has no length to cut, and an open would not have cut one.
             if meta.file_type().is_file() {
-                file.set_len(0).map_err(|e| Error::io(&written, e))?;
+                file.set_len(0).map_err(|e| Error::io(out, e))?;
             }
         }
         Ok(Self {
@@ -309,6 +299,37 @@ impl Destination {
             file,
             placing,
         })
+    }
+
+    /// Create a file beside `out` for its bytes to be written to, and open it to be written and
+    /// read back.
+    ///
+    /// It is a sibling, because a rename cannot cross filesystems: one in a scratch directory
+    /// could not become this destination. It is one this run created: `create_new` fails where
+    /// the name exists at all and never follows a link, and the name is drawn at random, so a
+    /// name that exists is someone else's file, which is left as it is while another name is
+    /// drawn. The name is the same length whatever the destination's is, so every name the
+    /// filesystem takes for a destination has room beside it. It reaches no written byte, so
+    /// it costs the output's reproducibility nothing.
+    ///
+    /// A failure is the destination's, which is the path the caller named.
+    fn temporary(out: &Path) -> Result<(PathBuf, File), Error> {
+        let mut attempts = 0;
+        loop {
+            let written = out.with_file_name(temporary_name());
+            match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&written)
+            {
+                Ok(file) => return Ok((written, file)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempts < 16 => {
+                    attempts += 1;
+                }
+                Err(e) => return Err(Error::io(out, e)),
+            }
+        }
     }
 
     /// The handle the artifact is written through.
@@ -353,9 +374,7 @@ impl Destination {
         // The directory entry the rename created. A parent that cannot be opened is not a
         // failure of the run — the artifact is written and in place — so the durability of
         // the entry is best-effort where the bytes' is not.
-        if let Some(parent) = self.out.parent().filter(|p| !p.as_os_str().is_empty())
-            && let Ok(dir) = File::open(parent)
-        {
+        if let Ok(dir) = File::open(directory(&self.out)) {
             let _ = dir.sync_all();
         }
         Ok(())
@@ -385,8 +404,7 @@ impl Destination {
 impl Drop for Destination {
     /// Remove the temporary file if it never became the destination, so a failed run
     /// leaves nothing beside it. A successful `commit` renamed it away, and the
-    /// remove then finds nothing to do. A run stopped by a signal does not reach this, and
-    /// the file it leaves is removed by the next run to take its name.
+    /// remove then finds nothing to do. A run stopped by a signal does not reach this.
     fn drop(&mut self) {
         if self.placing != Placing::InPlace {
             let _ = std::fs::remove_file(&self.written);
@@ -394,43 +412,84 @@ impl Drop for Destination {
     }
 }
 
+/// A name for a temporary file, drawn at random: `.ferrosys-`, sixteen hexadecimal digits, and
+/// `.tmp`.
+///
+/// Two runs may write one destination from two hosts, or from two containers in each of which
+/// the run is process 1, so nothing a run knows of itself tells it from the other. The digits
+/// are a keyed hash of nothing, whose key the standard library draws from the system's
+/// randomness.
+fn temporary_name() -> String {
+    format!(
+        ".ferrosys-{:016x}.tmp",
+        RandomState::new().build_hasher().finish()
+    )
+}
+
+/// The directory `path`'s name is in: `.` for a name alone.
+fn directory(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if parent.as_os_str() != OsStr::new("") => parent,
+        _ => Path::new("."),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// The names in `dir`, sorted.
+    fn names(dir: &Path) -> Vec<std::ffi::OsString> {
+        let mut names: Vec<_> = std::fs::read_dir(dir)
+            .expect("list")
+            .map(|e| e.expect("entry").file_name())
+            .collect();
+        names.sort();
+        names
+    }
+
     #[test]
-    fn an_atomic_write_takes_the_name_an_earlier_process_of_its_number_left() {
-        // The temporary name holds this process's number, so a file already there is what an
-        // earlier process of that number left. It is removed by its name and the name made
-        // again: what it held is gone, and where it is a link, what it pointed at is whole.
+    fn two_runs_of_one_process_number_write_two_files() {
+        // Two containers on one volume are each process 1, and one process stands for both
+        // here: neither run takes the other's file, and what each commits is what it wrote.
         let dir = tempfile::tempdir().expect("a scratch directory");
         let out = dir.path().join("image.img");
-        let temp = dir
-            .path()
-            .join(format!("image.img.ferrosys-{}.tmp", std::process::id()));
+        let mut first = Destination::open(&out, true, &Reads::default()).expect("open");
+        first.file().write_all(b"first").expect("write");
+        let mut second = Destination::open(&out, true, &Reads::default()).expect("open");
+        assert_ne!(first.written, second.written);
+        second.file().write_all(b"sec").expect("write");
+        assert_eq!(names(dir.path()).len(), 2, "both files are there");
+        first.commit().expect("commit");
+        assert_eq!(std::fs::read(&out).expect("read"), b"first");
+        second.commit().expect("commit");
+        assert_eq!(std::fs::read(&out).expect("read"), b"sec");
+        assert_eq!(names(dir.path()), ["image.img"]);
+    }
 
-        std::fs::write(&temp, b"left behind").expect("write");
-        let mut dest = Destination::open(&out, true, &Reads::default()).expect("open");
-        dest.file().write_all(b"new").expect("write");
+    #[test]
+    fn a_temporary_name_is_one_length_and_no_two_are_alike() {
+        let drawn: BTreeSet<String> = (0..1000).map(|_| temporary_name()).collect();
+        assert_eq!(drawn.len(), 1000);
+        assert!(drawn.iter().all(|name| name.len() == 30), "{drawn:?}");
+        // So the longest name a filesystem takes is one a run can write beside.
+        let dir = tempfile::tempdir().expect("a scratch directory");
+        let out = dir.path().join("x".repeat(255));
+        let mut dest = Destination::beside(&out, false).expect("open");
+        dest.file().write_all(b"whole").expect("write");
         dest.commit().expect("commit");
-        assert_eq!(std::fs::read(&out).expect("read"), b"new");
-        assert!(!temp.exists(), "the temporary file became the destination");
+        assert_eq!(std::fs::read(&out).expect("read"), b"whole");
+        // A longer one is refused when the run begins, under the name that was given.
+        let longer = dir.path().join("x".repeat(256));
+        let refused = Destination::vacant(&longer).expect_err("too long a name");
+        assert!(refused.to_string().contains(&"x".repeat(256)), "{refused}");
+    }
 
-        #[cfg(unix)]
-        {
-            let elsewhere = dir.path().join("elsewhere");
-            std::fs::write(&elsewhere, b"another file").expect("write");
-            std::os::unix::fs::symlink(&elsewhere, &temp).expect("link");
-            let mut dest = Destination::open(&out, true, &Reads::default()).expect("open");
-            dest.file().write_all(b"newer").expect("write");
-            dest.commit().expect("commit");
-            assert_eq!(std::fs::read(&out).expect("read"), b"newer");
-            assert_eq!(
-                std::fs::read(&elsewhere).expect("read"),
-                b"another file",
-                "a link at the temporary name was written through"
-            );
-        }
+    #[test]
+    fn a_name_alone_is_in_the_working_directory() {
+        assert_eq!(directory(Path::new("image.img")), Path::new("."));
+        assert_eq!(directory(Path::new("a/image.img")), Path::new("a"));
+        assert_eq!(directory(Path::new("/image.img")), Path::new("/"));
     }
 
     #[test]
@@ -438,21 +497,17 @@ mod tests {
         // Asked when the run begins, and again as the name is taken: a file that appears at
         // the path while the run writes is left as it is, and so is a link leading nowhere.
         let dir = tempfile::tempdir().expect("a scratch directory");
-        let names = || -> Vec<_> {
-            let mut names: Vec<_> = std::fs::read_dir(dir.path())
-                .expect("list")
-                .map(|e| e.expect("entry").file_name())
-                .collect();
-            names.sort();
-            names
-        };
         let out = dir.path().join("image.img");
         let mut dest = Destination::beside(&out, false).expect("nothing holds the name");
         dest.file().write_all(b"new").expect("write");
         std::fs::write(&out, b"someone else's").expect("write");
         assert!(matches!(dest.commit(), Err(Error::DestinationExists(_))));
         assert_eq!(std::fs::read(&out).expect("read"), b"someone else's");
-        assert_eq!(names(), ["image.img"], "the temporary file is gone");
+        assert_eq!(
+            names(dir.path()),
+            ["image.img"],
+            "the temporary file is gone"
+        );
         assert!(matches!(
             Destination::beside(&out, false),
             Err(Error::DestinationExists(_))
@@ -463,7 +518,7 @@ mod tests {
         dest.file().write_all(b"newer").expect("write");
         dest.commit().expect("commit");
         assert_eq!(std::fs::read(&out).expect("read"), b"newer");
-        assert_eq!(names(), ["image.img"]);
+        assert_eq!(names(dir.path()), ["image.img"]);
 
         // A name nothing holds is taken, and the file has that one name.
         let fresh = dir.path().join("fresh.img");
@@ -471,7 +526,7 @@ mod tests {
         dest.file().write_all(b"first").expect("write");
         dest.commit().expect("commit");
         assert_eq!(std::fs::read(&fresh).expect("read"), b"first");
-        assert_eq!(names(), ["fresh.img", "image.img"]);
+        assert_eq!(names(dir.path()), ["fresh.img", "image.img"]);
 
         #[cfg(unix)]
         {

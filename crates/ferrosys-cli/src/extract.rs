@@ -1065,7 +1065,8 @@ where
             // written in place over the image would truncate what is left to read.
             let reads = Reads::file(&args.image)?;
             let mut dest = Destination::open(&path, args.atomic, &reads)?;
-            let name = render::path(dest.written());
+            // A write that fails is the destination's, whichever file beside it took the bytes.
+            let name = render::path(&path);
             let fidelity = archive(reader, dest.file(), &name, args.synthesis, budget)?;
             dest.commit()?;
             note!("{}", not_kept(&fidelity));

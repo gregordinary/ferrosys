@@ -1671,7 +1671,10 @@ The destination must be a regular file, or a name nothing holds yet. A format wr
 the blocks the filesystem uses, so every byte it does not write must already read as zero,
 which a block device does not guarantee and a new file does. The image is written to a
 temporary file beside the destination, and takes its name once the whole image is on the
-disk. A run that fails leaves the destination as it was, and nothing beside it.
+disk. A run that fails leaves the destination as it was, and nothing beside it. One a signal
+stops leaves the destination as it was too, and beside it the temporary file, whose name is
+.ferrosys-, sixteen digits and .tmp: no later run removes it, and it is safe to delete once no
+run is writing there.
 ";
 
 const INSPECT_HELP: &str = "\

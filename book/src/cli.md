@@ -197,7 +197,8 @@ ferrosys format --force --size 512M --uuid "$(uuidgen)" --time 1700000000 rootfs
 
 The replacement is a *new* file. Its mode comes from this process's umask. Any ownership,
 ACLs, or extra hard links the old file carried do not survive. A symbolic link at the path is
-replaced itself, and the file it leads to stays as it is.
+replaced itself, and the file it leads to stays as it is. The new file is made in the image's
+directory, so the run needs to be able to write there.
 
 ### A failing run leaves the destination alone
 
@@ -205,6 +206,11 @@ The source is parsed, the geometry planned, and the inode model built and checke
 image is then written to a temporary file beside the destination. It takes the destination's
 name once the whole of it is on the disk. A run that fails at any point leaves the path as it
 was, and removes the temporary file. While `--force` replaces an image, the disk holds both.
+
+A run stopped by a signal leaves the path as it was too, and the temporary file beside it. Its
+name is `.ferrosys-`, sixteen hexadecimal digits, and `.tmp`. No later run removes it, since
+another run may be writing one like it. It is yours to delete once no run is writing in that
+directory.
 
 An archive named by path and a walked tree are read while the image is written. A destination
 that is one of those files is therefore replaced only once it has been read.
