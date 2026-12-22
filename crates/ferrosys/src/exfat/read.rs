@@ -8032,6 +8032,194 @@ mod tests {
         }
     }
 
+    /// Delete the set at `at` as the pinned library does (observed): the in-use bit of each of
+    /// its entries cleared, and the clusters of its run marked free.
+    fn delete(bytes: &mut [u8], at: usize) {
+        let stream = at + DIR_ENTRY_SIZE;
+        let first = u32::from_le_bytes(bytes[stream + 20..stream + 24].try_into().expect("four"));
+        let length = u64::from_le_bytes(bytes[stream + 24..stream + 32].try_into().expect("eight"));
+        let per = u64::from(reader(bytes).layout().bytes_per_cluster);
+        for cluster in first..first + length.div_ceil(per) as u32 {
+            mark(bytes, cluster, false);
+        }
+        for slot in 0..=usize::from(bytes[at + 1]) {
+            bytes[at + slot * DIR_ENTRY_SIZE] &= !EntryType::IN_USE;
+        }
+    }
+
+    /// Give the set at `at` the consecutive run of `clusters` clusters from `first`, its
+    /// checksum with it.
+    fn run_set(bytes: &mut [u8], at: usize, first: u32, clusters: u32) {
+        let length = u64::from(clusters) * u64::from(reader(bytes).layout().bytes_per_cluster);
+        let stream = at + DIR_ENTRY_SIZE;
+        bytes[stream + 1] |= SECONDARY_NO_FAT_CHAIN;
+        bytes[stream + 8..stream + 16].copy_from_slice(&length.to_le_bytes());
+        bytes[stream + 20..stream + 24].copy_from_slice(&first.to_le_bytes());
+        bytes[stream + 24..stream + 32].copy_from_slice(&length.to_le_bytes());
+        refresh_set_checksum(bytes, at);
+    }
+
+    #[test]
+    fn a_free_count_the_bitmap_cannot_give_is_not_known_and_the_rest_are() {
+        // The bitmap's chain ends after its first cluster, which describes the heap's first
+        // 4,096. What that says of a deleted file there stands, and a deleted file past it is
+        // listed with no count.
+        let mut bytes = small_clusters(
+            TreeBuilder::new()
+                .file(b"/far.bin".to_vec(), vec![1; 700], meta(0o644))
+                .file(b"/near.bin".to_vec(), vec![2; 700], meta(0o644)),
+        );
+        let layout = *reader(&bytes).layout();
+        assert!(layout.bitmap_bytes > 512 && layout.cluster_count > 5_000);
+        let root = layout.first_cluster_of_root;
+        let (far, near) = (
+            set_at(&bytes, root, "far.bin"),
+            set_at(&bytes, root, "near.bin"),
+        );
+        delete(&mut bytes, near);
+        delete(&mut bytes, far);
+        for slot in 0..3 {
+            bytes[far + slot * DIR_ENTRY_SIZE] |= EntryType::IN_USE;
+        }
+        run_set(&mut bytes, far, 5_000, 2);
+        for slot in 0..3 {
+            bytes[far + slot * DIR_ENTRY_SIZE] &= !EntryType::IN_USE;
+        }
+        let held = |bytes: &[u8]| -> Vec<(Vec<u8>, Option<u32>)> {
+            let mut r = lenient(bytes);
+            let found = r.walk_deleted().expect("walk the deleted sets");
+            (0..found.entries().len())
+                .map(|at| {
+                    let run = found.entries()[at].entry.run.expect("a run");
+                    (found.path(at), run.free)
+                })
+                .collect()
+        };
+        let whole = [
+            (b"/far.bin".to_vec(), Some(2)),
+            (b"/near.bin".to_vec(), Some(2)),
+        ];
+        assert_eq!(held(&bytes), whole);
+
+        let link = table_at(&bytes, layout.bitmap_cluster);
+        bytes[link..link + 4].copy_from_slice(&crate::exfat::ondisk::BAD_CLUSTER.to_le_bytes());
+        assert_eq!(
+            held(&bytes),
+            [
+                (b"/far.bin".to_vec(), None),
+                (b"/near.bin".to_vec(), Some(2)),
+            ]
+        );
+        assert!(
+            reader(&bytes).walk_deleted().is_err(),
+            "a strict read says so"
+        );
+    }
+
+    #[test]
+    fn a_cluster_two_deleted_directories_hold_is_read_once() {
+        // Two deleted directories' runs overlap, as two crafted sets may say. Each set in the
+        // clusters is found once, whichever of the two is read first, and a directory whose
+        // first cluster is part of the other's run is not read.
+        let mut tree = TreeBuilder::new();
+        for dir in ["a", "b"] {
+            tree = tree.directory(format!("/{dir}").into_bytes(), meta(0o755));
+        }
+        for file in 0..40 {
+            tree = tree.file(format!("/a/{file:02}").into_bytes(), b"", meta(0o644));
+        }
+        let built = small_clusters(tree);
+        let root = reader(&built).layout().first_cluster_of_root;
+        let a = set_at(&built, root, "a");
+        let b = set_at(&built, root, "b");
+        assert!(a < b, "the writer keeps a directory's names in order");
+        let first = reader(&built)
+            .lookup(b"/a")
+            .expect("the directory")
+            .storage
+            .first_cluster()
+            .expect("it has clusters");
+
+        // Which of the two sets names the whole run of eight clusters, and which the last six.
+        for (whole, tail, read, cut) in [(a, b, [true, false], false), (b, a, [true, true], true)] {
+            let mut bytes = built.clone();
+            let start = cluster_at(&bytes, first);
+            for slot in 0..8 * 16 {
+                bytes[start + slot * DIR_ENTRY_SIZE] &= !EntryType::IN_USE;
+            }
+            run_set(&mut bytes, whole, first, 8);
+            run_set(&mut bytes, tail, first + 2, 6);
+            delete(&mut bytes, whole);
+            delete(&mut bytes, tail);
+            let mut r = lenient(&bytes);
+            let found = r.walk_deleted().expect("walk the deleted sets");
+            let mut names: Vec<Vec<u8>> = found
+                .entries()
+                .iter()
+                .map(|walked| walked.entry.name.clone())
+                .collect();
+            let total = names.len();
+            names.sort();
+            names.dedup();
+            assert_eq!(names.len(), total, "no set twice");
+            assert!(
+                total > 2 + 35,
+                "{total} of the 42 sets, less one a cut may split"
+            );
+            let contents = [0, 1].map(|at| found.entries()[at].contents.is_some());
+            assert_eq!(contents, read);
+            let last = found.directories().last().expect("the directories read");
+            assert_eq!(
+                last.cut, cut,
+                "a run that meets one already read ends there"
+            );
+        }
+    }
+
+    #[test]
+    fn the_last_of_the_names_a_deleted_directory_had_is_the_one_it_is_read_under() {
+        let mut bytes = small_clusters(
+            TreeBuilder::new()
+                .directory(b"/first".to_vec(), meta(0o755))
+                .directory(b"/second".to_vec(), meta(0o755))
+                .file(b"/second/held.txt".to_vec(), b"", meta(0o644)),
+        );
+        let root = reader(&bytes).layout().first_cluster_of_root;
+        let held = reader(&bytes)
+            .lookup(b"/second")
+            .expect("the directory")
+            .storage
+            .first_cluster()
+            .expect("it has a cluster");
+        let sets = [
+            set_at(&bytes, root, "first"),
+            set_at(&bytes, root, "second"),
+        ];
+        let inside = set_at(&bytes, held, "held.txt");
+        delete(&mut bytes, inside);
+        run_set(&mut bytes, sets[0], held, 1);
+        for set in sets {
+            delete(&mut bytes, set);
+        }
+        let mut r = lenient(&bytes);
+        let found = r.walk_deleted().expect("walk the deleted sets");
+        let paths: Vec<Vec<u8>> = (0..found.entries().len())
+            .map(|at| found.path(at))
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                b"/first".to_vec(),
+                b"/second".to_vec(),
+                b"/second/held.txt".to_vec()
+            ]
+        );
+        let read = found.entries()[1].contents.expect("the directory is read");
+        assert_eq!(found.entries()[0].contents, Some(read));
+        assert_eq!(found.directories()[read].entry, Some(1));
+        assert_eq!(found.directory_path(read), b"/second");
+    }
+
     /// A volume of six mebibytes, which convention formats at 512-byte clusters: sixteen slots
     /// a cluster, an up-case table of twelve clusters, and a bitmap of three.
     fn small_clusters(source: TreeBuilder) -> Vec<u8> {

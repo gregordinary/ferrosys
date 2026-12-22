@@ -1909,11 +1909,15 @@ options:
                        exFAT it clears the set's in-use bits. A deleted file's chain is not
                        followed, so its clusters past the first are presumed to follow it,
                        unless an exFAT file is marked contiguous and declares them. Each
-                       entry says which, and how many of its clusters are free now: one
-                       that is not holds what was written since. A deleted directory is read
-                       where its clusters are free. Where a directory holds two deleted
-                       entries of one name, the second is written with `~` and its slot
-                       after the name, and the standard error says so
+                       entry says which, and how many of its clusters are free now. One
+                       that is not free holds what was written since, or is this file still,
+                       under the name it was moved to: the live name that begins there is
+                       given. A long name whose slots show no end is said to be one that may
+                       go on. A deleted directory is read where its clusters are free, under
+                       the last entry that names it, and an earlier entry says so.
+                       Where a directory of the tree holds a name already, an entry of it is
+                       written with `~` and its slot after the name, and the standard error
+                       says so
   --strict             refuse an image the reader cannot hold to its format, rather than
                        interpreting it best-effort. Extraction writes what it read
                        somewhere, so a filesystem carrying a deviation this reader does not

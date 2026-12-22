@@ -13,6 +13,9 @@
 //! no checker accepts, which is the one failure mode this project treats as worse than
 //! any inconvenience.
 //!
+//! `DeletedEntry` is sealed as the question a walk asks of the deleted entries this crate's own
+//! readers build.
+//!
 //! [`Source`](crate::source::Source) is deliberately **not** sealed: it is the crate's
 //! extension point, and describing a tree to write is a thing a caller is meant to
 //! implement.

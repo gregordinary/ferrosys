@@ -380,20 +380,8 @@ pub fn run(args: ExtractArgs) -> Result<Outcome, Error> {
         span,
     };
     let ended = match reader {
-        FsReader::Fat(mut reader) if args.deleted => {
-            let view = deleted::Recovered::new(&mut reader)?;
-            if writes_tree(&args.mode) {
-                view.note_renamed();
-            }
-            dispatch(view, deleted::Family, args, run)
-        }
-        FsReader::ExFat(mut reader) if args.deleted => {
-            let view = deleted::Recovered::new(&mut reader)?;
-            if writes_tree(&args.mode) {
-                view.note_renamed();
-            }
-            dispatch(view, deleted::Family, args, run)
-        }
+        FsReader::Fat(mut reader) if args.deleted => recover(&mut reader, args, run),
+        FsReader::ExFat(mut reader) if args.deleted => recover(&mut reader, args, run),
         FsReader::Ext(reader) => dispatch(reader, ext::Family, args, run),
         FsReader::Fat(reader) => dispatch(reader, fat::Family, args, run),
         FsReader::ExFat(reader) => dispatch(reader, exfat::Family, args, run),
@@ -404,6 +392,20 @@ pub fn run(args: ExtractArgs) -> Result<Outcome, Error> {
         _ => Err(Error::UnsupportedFamily),
     };
     ended.map_err(|error| caps.explain(error))
+}
+
+/// Carry out the mode over what was deleted from `reader`'s volume, and say what of it the view
+/// does not show.
+fn recover<R>(reader: &mut R, args: ExtractArgs, run: Run) -> Result<Outcome, Error>
+where
+    R: deleted::Recovers<Node: Copy>,
+{
+    let view = deleted::Recovered::new(reader)?;
+    if writes_tree(&args.mode) {
+        view.note_written();
+    }
+    view.note_unlisted();
+    dispatch(view, deleted::Family, args, run)
 }
 
 /// Whether `mode` reads a file's content, which a probe of the metadata leaves unread.
@@ -716,11 +718,15 @@ pub trait Describe<R: FsTree> {
         xattrs: bool,
         visit: &mut Visit<'_, R>,
     ) -> Result<(), Error>;
+
+    /// Add to the end of a JSON listing what is true of it as a whole and of no one entry:
+    /// nothing, unless a family's listing leaves something out.
+    fn total(&self, _reader: &R, _o: &mut Object<'_>) {}
 }
 
 /// What a listing does with each name: the reader, the node the name leads to and what an
-/// extraction writes it as, and everything reported about it. A deleted entry an extraction
-/// does not reach has no node.
+/// extraction writes it as, and everything reported about it. A deleted file the volume does
+/// not hold whole has no node, since what is left of it has no digest a listing can give.
 pub type Visit<'v, R> = dyn FnMut(&mut R, Option<(&<R as FsTree>::Node, NodeKind)>, Described) -> Result<(), Error>
     + 'v;
 
@@ -1132,7 +1138,10 @@ fn list<R: FsTree, D: Describe<R>>(
     )?;
     if let Some(document) = &document {
         // Last, since it is known once the walk is over.
-        let tail = document.tail(|o| how_read(o, lenient, reader.passed_deviations()));
+        let tail = document.tail(|o| {
+            how_read(o, lenient, reader.passed_deviations());
+            family.total(reader, o);
+        });
         out.write_all(tail.as_bytes()).map_err(written)?;
     }
     note_each_damaged(&damaged, more_damaged, false);
@@ -1402,30 +1411,50 @@ fn list_row(e: &Described) -> String {
         s.push_str(&render::printable(target));
     }
     if let Some(gone) = &e.gone {
-        s.push_str(&gone_note(gone));
+        s.push_str(&gone_note(gone, e.size));
     }
     s.push('\n');
     s
 }
 
 /// What a listing row says of a deleted entry after its path: the slot it sits in, the clusters
-/// it names and how many are free, whether the run is declared or presumed, and what of the
-/// entry is known not to be what was there.
-fn gone_note(gone: &deleted::Gone) -> String {
+/// it names and how many are free, whether the run is declared or presumed, the live name that
+/// begins there, how much of the file's `size` bytes the volume holds, and what of the entry is
+/// known not to be what was there.
+fn gone_note(gone: &deleted::Gone, size: u64) -> String {
     let mut s = format!(" (deleted: slot {}", gone.slot);
     match gone.run {
-        Some(run) => s.push_str(&format!(
-            "; clusters {}-{}, {}, {} of {} free",
-            run.first,
-            run.first + run.clusters - 1,
-            if run.declared { "declared" } else { "presumed" },
-            run.free,
-            run.clusters
-        )),
+        Some(run) => {
+            s.push_str(&format!(
+                "; clusters {}-{}, {}, ",
+                run.first,
+                run.first + run.clusters - 1,
+                if run.declared { "declared" } else { "presumed" },
+            ));
+            match run.free {
+                Some(free) => s.push_str(&format!("{free} of {} free", run.clusters)),
+                None => s.push_str(&format!("{} not known to be free", run.clusters)),
+            }
+        }
         None => s.push_str("; no clusters"),
+    }
+    if let Some(live) = &gone.live {
+        s.push_str(&format!("; {} begins there", render::printable(live)));
+    }
+    if let Some(given) = gone.given.filter(|&given| given < size) {
+        s.push_str(&format!("; {given} of {size} bytes held"));
+    }
+    if let Some(contents) = &gone.contents {
+        s.push_str(&format!("; read as {}", render::printable(contents)));
+    }
+    if gone.cut {
+        s.push_str("; may have held more");
     }
     if gone.first_byte_lost == Some(true) {
         s.push_str("; first byte lost");
+    }
+    if gone.name_end_seen == Some(false) {
+        s.push_str("; name may go on");
     }
     if gone.intact == Some(false) {
         s.push_str("; set checksum fails");
@@ -1485,8 +1514,9 @@ fn list_entry(j: &mut Object<'_>, e: &Described, recorded: bool) {
 }
 
 /// A deleted entry's `deleted` object: the slot it sits in, the deleted directory it was found
-/// in by that directory's first cluster, the run it names, and what of it is known not to be
-/// what was there. A field a family has no answer for is absent.
+/// in by that directory's first cluster, the run it names, the bytes of a file the run gives, the
+/// other names that lead there, and what of it is known not to be what was there. A field a
+/// family has no answer for is absent, and so is one whose answer is not known.
 fn gone_fields(o: &mut Object<'_>, gone: &deleted::Gone) {
     let mut d = o.obj("deleted");
     d.u64("slot", u64::from(gone.slot));
@@ -1498,11 +1528,28 @@ fn gone_fields(o: &mut Object<'_>, gone: &deleted::Gone) {
         r.u64("first", u64::from(run.first));
         r.u64("clusters", u64::from(run.clusters));
         r.bool("declared", run.declared);
-        r.u64("free", u64::from(run.free));
+        if let Some(free) = run.free {
+            r.u64("free", u64::from(free));
+        }
+        if let Some(live) = &gone.live {
+            r.bytes("live", live);
+        }
         r.end();
+    }
+    if let Some(given) = gone.given {
+        d.u64("bytes", given);
+    }
+    if let Some(contents) = &gone.contents {
+        d.bytes("read_as", contents);
+    }
+    if gone.cut {
+        d.bool("cut", true);
     }
     if let Some(lost) = gone.first_byte_lost {
         d.bool("first_byte_lost", lost);
+    }
+    if let Some(seen) = gone.name_end_seen {
+        d.bool("name_end_seen", seen);
     }
     if let Some(intact) = gone.intact {
         d.bool("intact", intact);

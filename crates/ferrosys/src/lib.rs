@@ -271,7 +271,7 @@ mod cluster_set;
 #[cfg(any(feature = "fat", feature = "exfat"))]
 mod deleted;
 #[cfg(any(feature = "fat", feature = "exfat"))]
-pub use deleted::{DeletedRun, DeletedWalkEntry};
+pub use deleted::{DeletedDirectory, DeletedEntry, DeletedRun, DeletedWalk, DeletedWalkEntry};
 
 // The byte boundary, in both directions. Deciding what a byte is, and finding the structure
 // that holds it, belong to the family; seeking to an offset and moving exactly that many
@@ -536,7 +536,7 @@ mod ondisk;
 mod read;
 #[cfg(feature = "ext")]
 mod replay;
-#[cfg(feature = "ext")]
+#[cfg(any(feature = "ext", feature = "fat", feature = "exfat"))]
 mod sealed;
 
 #[cfg(feature = "ext")]

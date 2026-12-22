@@ -1964,20 +1964,61 @@ its entry says so. A fragmented file's presumed run is right up to the end of it
 fragment.
 
 Each entry says how many of its clusters the volume records as free now. A cluster that is not
-free has been allocated since, and holds what was written there. A deleted directory is read
-where its clusters are free. On FAT that is the one cluster its entry names. It is read only
-where that cluster still begins with the directory's own `.` entry.
+free is allocated to a file written since, and holds that file's bytes, or to this same file
+under another name. A rename and a move each leave a deleted entry behind, and the clusters as
+they were. So where a live file or directory begins at the entry's first cluster, the entry names
+it:
+
+```text
+-rw-r--r--   -      0      0       5500 2026-12-21T20:37:40Z /New Text Document.txt (deleted: slot 2; clusters 2-4, presumed, 0 of 3 free; /docs/Quarterly report.txt begins there)
+```
+
+An entry says as well what of it is short:
+
+- `2048 of 6144 bytes held` is a file whose clusters run past the volume's end, or begin
+  outside it.
+- `name may go on` is a FAT long name whose slots show no end. A file created after the deletion
+  takes the first of an entry's slots, which hold the end of its name, so `Quarterly
+  accounts 2025.xlsx` may be left as `Quarterly accounts 2025.xl`. A name that fills its slots
+  exactly, thirteen characters to each, is stored the same way and is said to go on too.
+- `not known to be free` is a run some of whose clusters the volume's own record does not answer
+  for, as where part of an exFAT allocation bitmap does not read. The other entries are listed as
+  they would be, and the run exits 1.
+
+A deleted directory is read where its clusters are free. On FAT that is the one cluster its entry
+names. It is read only where that cluster still begins with the directory's own `.` entry, and one
+with no end in it `may have held more`. A directory renamed and then deleted has two deleted
+entries that name one cluster. What was in it is listed under the last of them, which in one
+directory is the one in the later slot, and the earlier says what it is `read as`:
+
+```text
+drwxr-xr-x   -      0      0          0 2026-12-21T20:44:34Z /New folder (deleted: slot 1; clusters 2-2, presumed, 1 of 1 free; read as /Holiday photos 2025)
+drwxr-xr-x   -      0      0          0 2026-12-21T20:44:34Z /Holiday photos 2025 (deleted: slot 5; clusters 2-2, presumed, 1 of 1 free)
+-rw-r--r--   -      0      0         19 2026-12-21T20:44:34Z /Holiday photos 2025/beach.jpg (deleted: slot 5; clusters 4-4, presumed, 1 of 1 free)
+```
+
+This is what the mtools and `libexfat` releases the tests run leave behind. A driver that clears
+more of an entry than its mark leaves less to read.
 
 `--list --json` carries the same in a `deleted` object on each entry. It holds `slot`, and `run`
-with `first`, `clusters`, `declared` and `free`. An entry found in a deleted directory has
-`deleted_directory`. FAT adds `first_byte_lost`, and exFAT adds `intact`. `--list --bodyfile`
-writes ` (deleted)` after each name, as a timeline marks a name that is not allocated.
+with `first`, `clusters` and `declared`. `run` has `free` where the count is known, and `live`, the
+path of the live name that begins there, where there is one. A file has `bytes`, how many of its
+`size` the volume holds. An entry found in a deleted directory has `deleted_directory`. A
+directory listed under another entry has `read_as`, and one that may have held more has `cut`. FAT
+adds `first_byte_lost` and `name_end_seen`, and exFAT adds `intact`. After the entries, `unlisted`
+counts the deleted entries whose name no directory can hold, which are not among them. The
+standard error gives that count for every form.
+
+`--list --bodyfile` writes ` (deleted)` after each name, as a timeline marks a name that is not
+allocated. With `--digest md5`, a file the volume does not hold whole has `0` for its digest.
 
 `--to-tar` and `--to-dir` write each deleted file as its clusters hold it now. They write it in
 the live directories it was found in, which are written too. A directory can hold any number of
 deleted entries of one name, and a tree written out holds one node a path. So where a name is
-taken, the entry is written with `~` and its slot after the name, and the standard error names
-it. `--manifest` records the same tree, each file by the SHA-256 of what was written of it.
+taken, by another deleted entry or by a live directory, the entry is written with `~` and its slot
+after the name, and the standard error names it. The end of a long name gives way to the mark, so
+a name of up to 255 bytes stays within what a host holds. `--manifest` records the same tree, each
+file by the SHA-256 of what was written of it.
 
 The other families refuse `--deleted`. An ext directory entry names an inode, which holds the
 file's record. btrfs and APFS record a file in trees that are copied on write.

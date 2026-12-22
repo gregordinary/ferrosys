@@ -3927,14 +3927,13 @@ mod deleted {
             let mut reader = Reader::open(File::open(&image).expect("open")).expect("strict open");
             let allocated = live_clusters(&mut reader);
             let found = reader.walk_deleted().expect("walk the deleted entries");
-            let paths: Vec<String> = found
-                .iter()
-                .map(|f| String::from_utf8_lossy(&f.path).into_owned())
+            let paths: Vec<String> = (0..found.entries().len())
+                .map(|at| String::from_utf8_lossy(&found.path(at)).into_owned())
                 .collect();
-            let folder_free = found
+            let folder_free = paths
                 .iter()
-                .find(|f| f.path == b"/Photos Folder")
-                .and_then(|f| f.entry.run)
+                .position(|path| path == "/Photos Folder")
+                .and_then(|at| found.entries()[at].entry.run)
                 .is_some_and(|run| run.is_free());
             descended_anywhere |= folder_free;
             let want: BTreeSet<&str> = EXPECT
@@ -3949,16 +3948,22 @@ mod deleted {
             );
             assert_eq!(paths.len(), want.len(), "{what}: each deleted entry once");
 
-            for walked in &found {
-                let path = String::from_utf8_lossy(&walked.path).into_owned();
-                let (_, was, inside) = EXPECT.iter().find(|(p, _, _)| *p == path).unwrap();
+            for (walked, path) in found.entries().iter().zip(&paths) {
+                let (_, was, inside) = EXPECT.iter().find(|(p, _, _)| p == path).unwrap();
                 let old = &live[*was];
                 let entry = &walked.entry;
                 assert_eq!(entry.node, old.node, "{what}: {path} describes what it did");
+                let directory = &found.directories()[walked.directory];
+                assert_eq!(directory.entry.is_some(), *inside, "{what}: {path}");
+                assert!(
+                    !directory.cut,
+                    "{what}: {path}: its directory was read whole"
+                );
+                // A long name of thirteen units fills its slot, which then shows no end.
                 assert_eq!(
-                    walked.deleted_directory.is_some(),
-                    *inside,
-                    "{what}: {path}"
+                    entry.name_end_seen,
+                    !entry.has_long_name || entry.name.len() % 13 != 0,
+                    "{what}: {path}: no slot was written over"
                 );
                 assert_eq!(entry.has_long_name, old.has_long_name, "{what}: {path}");
                 if entry.has_long_name {
@@ -3982,8 +3987,8 @@ mod deleted {
                     .filter(|c| allocated.contains(c))
                     .count() as u32;
                 assert_eq!(
-                    run.clusters - run.free,
-                    reused,
+                    run.free,
+                    Some(run.clusters - reused),
                     "{what}: {path}: the clusters not free are the ones live chains hold"
                 );
                 reused_anywhere |= reused > 0;
@@ -4015,5 +4020,87 @@ mod deleted {
             "no row allocated a deleted entry's cluster again, so nothing held a run that is \
              not free to the table"
         );
+    }
+
+    /// What a rename and a file written over a name's slots leave of the entries that were
+    /// there, as mtools does both.
+    ///
+    /// The pinned `mren` marks the old entry as `mdel` does, with the clusters as they were, and
+    /// writes the new name into the first slots that hold it (observed). A longer new name with a
+    /// file after the old one goes past both.
+    #[test]
+    fn a_rename_and_a_shorter_name_leave_entries_that_say_what_they_are() {
+        if !tools_present() || !available("mren") {
+            return;
+        }
+        for row in ROWS {
+            let work = tempfile::tempdir().expect("a work directory");
+            let image = build(row, work.path());
+            let what = format!("FAT{}", row.fat);
+            let local = work.path().join("local");
+            let write = |len: usize, seed: u32, to: &str| {
+                std::fs::write(&local, payload(len, seed)).expect("write the payload");
+                let from = local.display().to_string();
+                mtools(&image, "mcopy", &[from, format!("::/{to}")]);
+            };
+            let on = |command: &str, args: &[&str]| {
+                let args: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
+                mtools(&image, command, &args);
+            };
+            // Each case in a directory of its own, so none takes another's slots, and the
+            // directory that is to be found free is removed last, so none takes its cluster.
+            on("mmd", &["::/Ren", "::/Cut", "::/Dir"]);
+            // A file renamed and still there.
+            write(3_000, 20, "Ren/first draft of it.txt");
+            write(10, 21, "Ren/after.txt");
+            let new = "final report as it was sent.txt";
+            on("mren", &["::/Ren/first draft of it.txt", new]);
+            // A name of three slots, and a name of one entry written into the first of them.
+            write(100, 22, "Cut/Quarterly accounts 2025.xlsx");
+            on("mdel", &["::/Cut/Quarterly accounts 2025.xlsx"]);
+            write(100, 23, "Cut/A.TXT");
+            // A directory renamed, given a file, and removed.
+            on("mmd", &["::/Dir/New folder"]);
+            write(10, 24, "Dir/after.txt");
+            on("mren", &["::/Dir/New folder", "Holiday photos 2025"]);
+            write(700, 25, "Dir/Holiday photos 2025/beach at noon.jpg");
+            on("mdeltree", &["::/Dir/Holiday photos 2025"]);
+
+            let mut reader = Reader::open(File::open(&image).expect("open")).expect("strict open");
+            let found = reader.walk_deleted().expect("walk the deleted entries");
+            let at = |path: &str| {
+                let held: Vec<usize> = (0..found.entries().len())
+                    .filter(|&at| found.path(at) == path.as_bytes())
+                    .collect();
+                let all: Vec<String> = (0..found.entries().len())
+                    .map(|at| String::from_utf8_lossy(&found.path(at)).into_owned())
+                    .collect();
+                assert_eq!(held.len(), 1, "{what}: {path} once in {all:?}");
+                held[0]
+            };
+
+            let renamed = &found.entries()[at("/Ren/first draft of it.txt")];
+            let run = renamed.entry.run.expect("a run");
+            assert_eq!(
+                run.free,
+                Some(0),
+                "{what}: its clusters are the live file's"
+            );
+            let live = renamed.live.expect("a live name begins there");
+            let live = String::from_utf8(found.live_path(live)).expect("text");
+            assert_eq!(live, format!("/Ren/{new}"), "{what}");
+
+            let (old, last) = (at("/Dir/New folder"), at("/Dir/Holiday photos 2025"));
+            let read = found.entries()[last]
+                .contents
+                .expect("the directory is read");
+            assert_eq!(found.directories()[read].entry, Some(last), "{what}");
+            assert_eq!(found.entries()[old].contents, Some(read), "{what}");
+            let inside = &found.entries()[at("/Dir/Holiday photos 2025/beach at noon.jpg")];
+            assert_eq!(inside.directory, read, "{what}");
+
+            let cut = &found.entries()[at("/Cut/Quarterly accounts 2025.xl")].entry;
+            assert!(cut.has_long_name && !cut.name_end_seen, "{what}: {cut:?}");
+        }
     }
 }

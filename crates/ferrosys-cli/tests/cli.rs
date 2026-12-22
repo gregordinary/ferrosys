@@ -11328,9 +11328,13 @@ fn a_fat_name_whose_first_byte_is_lost_is_written_under_one_its_directory_does_n
     assert_eq!(listed.matches(", 0 of 1 free").count(), 2, "{listed}");
 
     let out = run(&["extract", i, "--to-tar", "-", "--deleted"]);
-    assert_eq!(code(&out), OK, "{}", String::from_utf8_lossy(&out.stderr));
     let said = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(code(&out), OK, "{said}");
     assert!(said.contains("/?B.TXT is written as /?B.TXT~"), "{said}");
+    assert!(
+        said.contains("another deleted entry of that name"),
+        "{said}"
+    );
     let mut members = Vec::new();
     for entry in tar::Archive::new(&out.stdout[..])
         .entries()
@@ -11371,6 +11375,81 @@ fn a_fat_name_whose_first_byte_is_lost_is_written_under_one_its_directory_does_n
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_deleted_entries_of_a_deep_directory_cost_their_names_and_not_their_paths() {
+    // Twenty thousand deleted sets in a directory whose path is almost as long as a walk
+    // builds. Their paths come to eighty megabytes, and each mode, with the strict read that
+    // goes before it, runs in 120 megabytes of address space with the program itself in it.
+    const FILES: usize = 20_000;
+    let dir = scratch();
+    let archive = at(&dir, "deep.tar");
+    let mut b = tar::Builder::new(Vec::new());
+    let mut add = |path: &str, kind: tar::EntryType| {
+        let mut h = tar::Header::new_gnu();
+        h.set_mode(if kind.is_dir() { 0o755 } else { 0o644 });
+        h.set_uid(0);
+        h.set_gid(0);
+        h.set_mtime(1_700_000_000);
+        h.set_size(0);
+        h.set_entry_type(kind);
+        b.append_data(&mut h, path, std::io::empty())
+            .expect("append");
+    };
+    let mut deep = String::new();
+    for level in 0..16 {
+        deep.push_str(&format!("{level:0>250}/"));
+        add(&deep, tar::EntryType::Directory);
+    }
+    for file in 0..FILES {
+        add(&format!("{deep}z{file:05}"), tar::EntryType::Regular);
+    }
+    std::fs::write(&archive, b.into_inner().expect("finish")).expect("write");
+    let image = at(&dir, "deep.img");
+    let (family, options) = every_family()
+        .into_iter()
+        .find(|(family, _)| *family == "exfat")
+        .expect("the table holds exfat");
+    let out = format_with(family, &options, &archive, &[], &image);
+    assert_eq!(code(&out), OK, "{}", String::from_utf8_lossy(&out.stderr));
+
+    // Each file's set is a file entry, a stream and one name entry, and its name begins `z`.
+    let mut bytes = std::fs::read(&image).expect("read the image");
+    let mut marked = 0;
+    for at in (0..bytes.len() - 96).step_by(32) {
+        if bytes[at..at + 2] == [0x85, 2]
+            && bytes[at + 32] == 0xC0
+            && bytes[at + 64] == 0xC1
+            && bytes[at + 66..at + 68] == [b'z', 0]
+        {
+            for slot in 0..3 {
+                bytes[at + slot * 32] &= 0x7F;
+            }
+            marked += 1;
+        }
+    }
+    assert_eq!(marked, FILES, "every file's set is marked deleted");
+    std::fs::write(&image, &bytes).expect("write the image");
+    drop(bytes);
+
+    let i = image.to_str().expect("a text path");
+    for mode in ["--list", "--list --json", "--to-tar /dev/null"] {
+        let script = format!("ulimit -v 120000; exec {FERROSYS:?} extract {i:?} --deleted {mode}");
+        let out = Command::new("sh")
+            .args(["-c", &script])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("spawn sh");
+        assert_eq!(
+            out.status.code(),
+            Some(OK),
+            "{mode}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

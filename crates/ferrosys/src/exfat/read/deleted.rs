@@ -22,17 +22,18 @@
 //!
 //! [`Reader::walk_deleted`] reads a deleted directory's sets as well, where every cluster of its
 //! run is still free. It is read over the run, as a deleted file's bytes are, and each set found
-//! there is held to its own checksum.
+//! there is held to its own checksum. A cluster is read once, whichever runs hold it, so a run
+//! that reaches one already read ends there.
 
 use std::io::{Read, Seek, Write};
 use std::ops::ControlFlow;
 
-use super::super::geometry::FIRST_CLUSTER;
 use super::super::ondisk::{
     DIR_ENTRY_SIZE, EntryType, FileEntry, FileNameEntry, StreamExtensionEntry, entry_set_checksum,
 };
 use super::{Claim, Node, OnDeviation, ReadError, Reader, Storage, decode_utf16};
-use crate::deleted::{DeletedRun, DeletedWalkEntry, Dir};
+use crate::cluster_set::ClusterSet;
+use crate::deleted::{DeletedEntry, DeletedRun, DeletedWalk, Found, FreeCounts, Listed, Volume};
 use crate::finding::Findings;
 use crate::path::is_hostile_component;
 
@@ -80,60 +81,27 @@ impl<R: Read + Seek> Reader<R> {
         if !dir.is_dir() {
             return Err(ReadError::NotADirectory { path: Vec::new() });
         }
-        let mut out = Vec::new();
-        self.deleted_in(dir, false, self.deleted_cap(), &mut out)?;
-        Ok(out)
+        let mut found = Found::new(self.layout.cluster_count, self.deleted_cap());
+        self.list_deleted(dir, None, &mut found)?;
+        Ok(found.entries)
     }
 
     /// Every deleted entry set the volume holds: those of each directory a
     /// [`walk`](Self::walk) reaches, and those of each deleted directory among them, as far down
     /// as deleted directories go.
     ///
-    /// A directory's sets come in the order they sit, and a deleted directory's own come after
-    /// its directory's. A deleted directory is read where every cluster of its run is free,
-    /// once whichever sets name it, and only where its path is no longer than the 4096 bytes a
-    /// walk builds.
+    /// A deleted directory is read where every cluster of its run is free, and only where its
+    /// path is no longer than the 4096 bytes a walk builds. It is read once, under the last of
+    /// the sets that name its first cluster, and each of the others says so in
+    /// [`contents`](crate::DeletedWalkEntry::contents).
     ///
     /// # Errors
     ///
     /// The errors of [`walk`](Self::walk) and of [`deleted`](Self::deleted), and
     /// [`ReadError::WalkTooLarge`] where the volume holds more deleted sets than the bounds
     /// [`deleted`](Self::deleted) names allow in all.
-    pub fn walk_deleted(&mut self) -> Result<Vec<DeletedWalkEntry<Deleted>>, ReadError> {
-        let mut live = vec![Dir {
-            path: Vec::new(),
-            node: self.root(),
-            deleted: None,
-        }];
-        self.walk_with::<ReadError>(|_, entry| {
-            if entry.node.is_dir() {
-                live.push(Dir {
-                    path: entry.path,
-                    node: entry.node,
-                    deleted: None,
-                });
-            }
-            Ok(())
-        })?;
-        let (clusters, cap) = (self.layout.cluster_count, self.deleted_cap());
-        let per = self.layout.bytes_per_cluster;
-        crate::deleted::walk(
-            live,
-            clusters,
-            cap,
-            |dir, room| {
-                let mut found = Vec::new();
-                self.deleted_in(&dir.node, dir.deleted.is_some(), room, &mut found)?;
-                Ok::<_, ReadError>(Some(found))
-            },
-            |entry: &Deleted| &entry.name,
-            |entry| match entry.run {
-                Some(run) if entry.node.is_dir() && run.is_free() => {
-                    Some((run_node(entry, run, per), run.first))
-                }
-                _ => None,
-            },
-        )
+    pub fn walk_deleted(&mut self) -> Result<DeletedWalk<Node, Deleted>, ReadError> {
+        crate::deleted::walk(self)
     }
 
     /// Fill `buf` from `offset` in a deleted file's bytes as its run holds them, returning how
@@ -143,8 +111,7 @@ impl<R: Read + Seek> Reader<R> {
     /// the cluster heap ends inside holds what is before the end. Past the length the stream
     /// records as written, it reads as zeros, as a live file does. A directory, and a set with
     /// no run, hold no bytes here. The run is read whatever its clusters hold now, so where
-    /// [`DeletedRun::free`] is short of [`DeletedRun::clusters`], part of what this gives is
-    /// whatever was allocated there since.
+    /// [`DeletedRun::is_free`] does not hold, part of what this gives may be another file's.
     ///
     /// # Errors
     ///
@@ -189,7 +156,8 @@ impl<R: Read + Seek> Reader<R> {
 
     /// How many bytes [`read_deleted_into`](Self::read_deleted_into) gives of `entry`: the
     /// length its stream extension records, as far as its run holds it, and none for a
-    /// directory or a set with no run.
+    /// directory or a set with no run. Less than [`Node::data_length`] is a file the volume does
+    /// not hold whole.
     #[must_use]
     pub fn deleted_length(&self, entry: &Deleted) -> u64 {
         match entry.run {
@@ -200,67 +168,14 @@ impl<R: Read + Seek> Reader<R> {
         }
     }
 
-    /// The most deleted sets one listing holds: what a caller allowed a walk, and the most
-    /// names the volume's directories could hold.
-    fn deleted_cap(&self) -> usize {
-        self.limits.max_walk_entries.min(self.max_names())
-    }
-
-    /// The deleted sets of `node` onto `out`, at most `cap` of them.
-    ///
-    /// `deleted` is whether `node` is a deleted directory's run, whose storage ending is where
-    /// the run does. A live directory's storage fault answers to the policy, as a listing's
-    /// does.
-    fn deleted_in(
-        &mut self,
-        node: &Node,
-        deleted: bool,
-        cap: usize,
-        out: &mut Vec<Deleted>,
-    ) -> Result<(), ReadError> {
-        // The set being gathered: where its file entry sits, how many entries it declares
-        // behind it, and its bytes so far.
-        let mut set: Option<(u32, usize, Vec<u8>)> = None;
-        let fault = self.for_each_slot::<ReadError>(node, None, |reader, slot| {
-            let entry_type = slot.entry_type();
-            if entry_type.is_end_of_directory() {
-                return Ok(ControlFlow::Break(()));
-            }
-            if let Some((_, want, bytes)) = set.as_mut() {
-                if !entry_type.in_use() && entry_type.is_secondary() {
-                    bytes.extend_from_slice(&slot.bytes);
-                    if bytes.len() / DIR_ENTRY_SIZE > *want {
-                        let (index, _, bytes) = set.take().expect("just checked");
-                        if let Some(found) = reader.deleted_set(index, bytes)? {
-                            if out.len() >= cap {
-                                return Err(ReadError::WalkTooLarge {
-                                    limit: reader.deleted_cap(),
-                                });
-                            }
-                            out.push(found);
-                        }
-                    }
-                    return Ok(ControlFlow::Continue(()));
-                }
-                // A slot of the set holds something else now, so the set ends short.
-                set = None;
-            }
-            // A stream extension and a name entry, at the least, are what a file's set holds.
-            let behind = usize::from(slot.bytes[1]);
-            if entry_type.0 == DELETED_FILE && behind >= 2 {
-                set = Some((slot.index, behind, slot.bytes.to_vec()));
-            }
-            Ok(ControlFlow::Continue(()))
-        })?;
-        if !deleted && let Some(fault) = fault {
-            self.pass(fault)?;
-        }
-        Ok(())
-    }
-
     /// The deleted entry `bytes` hold, a set whose file entry sits at slot `index`, or `None`
     /// where they hold no name a directory can.
-    fn deleted_set(&mut self, index: u32, bytes: Vec<u8>) -> Result<Option<Deleted>, ReadError> {
+    fn deleted_set(
+        &mut self,
+        index: u32,
+        bytes: Vec<u8>,
+        free: &mut FreeCounts,
+    ) -> Result<Option<Deleted>, ReadError> {
         let mut restored = bytes;
         for entry in restored.as_chunks_mut::<DIR_ENTRY_SIZE>().0 {
             entry[0] |= EntryType::IN_USE;
@@ -298,7 +213,7 @@ impl<R: Read + Seek> Reader<R> {
             claim: Claim::Whole,
         };
         let node = self.node_of(&file, &stream, index, &mut quiet)?;
-        let run = self.deleted_run(&node)?;
+        let run = self.deleted_run(&node, free)?;
         Ok(Some(Deleted {
             name,
             node,
@@ -311,33 +226,144 @@ impl<R: Read + Seek> Reader<R> {
     /// The clusters a deleted set's node names, declared where the stream is marked
     /// consecutive and presumed so otherwise, and how many of them the allocation bitmap
     /// records as free.
-    fn deleted_run(&mut self, node: &Node) -> Result<Option<DeletedRun>, ReadError> {
+    fn deleted_run(
+        &mut self,
+        node: &Node,
+        free: &mut FreeCounts,
+    ) -> Result<Option<DeletedRun>, ReadError> {
         let (first, declared) = match node.storage {
             Storage::None => return Ok(None),
             Storage::Contiguous(first) => (first, true),
             Storage::Chain(first) => (first, false),
         };
-        let heap = self.layout.cluster_count;
-        if first < FIRST_CLUSTER || first - FIRST_CLUSTER >= heap {
+        let (per, heap) = (self.layout.bytes_per_cluster, self.layout.cluster_count);
+        let Some(clusters) = DeletedRun::clusters_of(first, node.data_length, per, heap) else {
             return Ok(None);
-        }
-        let per = u64::from(self.layout.bytes_per_cluster).max(1);
-        let length = node.data_length.div_ceil(per).max(1);
-        let left = u64::from(heap - (first - FIRST_CLUSTER));
-        // At most `left`, which is a cluster count and so a `u32`.
-        let clusters = length.min(left) as u32;
-        let mut free = 0;
-        for cluster in first..first + clusters {
-            if self.is_allocated(cluster)? == Some(false) {
-                free += 1;
+        };
+        let free = free.of_run(first, clusters, |cluster| {
+            match self.is_allocated(cluster) {
+                Ok(allocated) => Ok(allocated.map(|allocated| !allocated)),
+                Err(e @ ReadError::Io { .. }) => Err(e),
+                Err(fault) => self.pass(fault).map(|()| None),
             }
-        }
+        })?;
         Ok(Some(DeletedRun {
             first,
             clusters,
             declared,
             free,
         }))
+    }
+}
+
+impl crate::sealed::Sealed for Deleted {}
+
+impl DeletedEntry for Deleted {
+    fn name(&self) -> &[u8] {
+        &self.name
+    }
+}
+
+impl<R: Read + Seek> Volume for Reader<R> {
+    type Node = Node;
+    type Entry = Deleted;
+    type Error = ReadError;
+
+    fn cluster_count(&self) -> u32 {
+        self.layout.cluster_count
+    }
+
+    /// What a caller allowed a walk, and the most names the volume's directories could hold.
+    fn deleted_cap(&self) -> usize {
+        self.limits.max_walk_entries.min(self.max_names())
+    }
+
+    fn root_directory(&self) -> Node {
+        self.root()
+    }
+
+    fn each_live(&mut self, visit: &mut dyn FnMut(&[u8], &Node)) -> Result<(), ReadError> {
+        self.walk_with(|_, entry| {
+            visit(&entry.path, &entry.node);
+            Ok(())
+        })
+    }
+
+    fn is_directory(node: &Node) -> bool {
+        node.is_dir()
+    }
+
+    fn begins_at(node: &Node) -> Option<u32> {
+        node.storage.first_cluster()
+    }
+
+    fn run(entry: &Deleted) -> Option<DeletedRun> {
+        entry.run
+    }
+
+    /// The run, as consecutive clusters.
+    fn directory_of(&self, entry: &Deleted) -> Option<(Node, u32)> {
+        entry
+            .run
+            .filter(|run| entry.node.is_dir() && run.is_free())
+            .map(|run| {
+                let node = run_node(entry, run, self.layout.bytes_per_cluster);
+                (node, run.first)
+            })
+    }
+
+    /// A deleted directory's run ending is where it does. A live directory's storage fault
+    /// answers to the policy, as a listing's does.
+    fn list_deleted(
+        &mut self,
+        node: &Node,
+        own: Option<u32>,
+        found: &mut Found<Deleted>,
+    ) -> Result<Listed, ReadError> {
+        // The set being gathered: where its file entry sits, how many entries it declares
+        // behind it, and its bytes so far.
+        let mut set: Option<(u32, usize, Vec<u8>)> = None;
+        // A run whose first cluster was read as part of another's has nothing to read here.
+        let read = own.is_none_or(|first| !found.read.contains(first));
+        let mut reads = std::mem::replace(&mut found.read, ClusterSet::new(0));
+        let fault = self.for_each_slot::<ReadError>(node, Some(&mut reads), |reader, slot| {
+            let entry_type = slot.entry_type();
+            if entry_type.is_end_of_directory() {
+                return Ok(ControlFlow::Break(()));
+            }
+            if let Some((_, want, bytes)) = set.as_mut() {
+                if !entry_type.in_use() && entry_type.is_secondary() {
+                    bytes.extend_from_slice(&slot.bytes);
+                    if bytes.len() / DIR_ENTRY_SIZE > *want {
+                        let (index, _, bytes) = set.take().expect("just checked");
+                        let held = reader.deleted_set(index, bytes, &mut found.free)?;
+                        if !found.take(held) {
+                            return Err(ReadError::WalkTooLarge {
+                                limit: reader.deleted_cap(),
+                            });
+                        }
+                    }
+                    return Ok(ControlFlow::Continue(()));
+                }
+                // A slot of the set holds something else now, so the set ends short.
+                set = None;
+            }
+            // A stream extension and a name entry, at the least, are what a file's set holds.
+            let behind = usize::from(slot.bytes[1]);
+            if entry_type.0 == DELETED_FILE && behind >= 2 {
+                set = Some((slot.index, behind, slot.bytes.to_vec()));
+            }
+            Ok(ControlFlow::Continue(()))
+        });
+        found.read = reads;
+        let fault = fault?;
+        let cut = own.is_some() && fault.is_some();
+        if let Some(fault) = fault
+            && own.is_none()
+        {
+            self.pass(fault)?;
+        }
+        Ok(Listed { read, cut })
     }
 }
 

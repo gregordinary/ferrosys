@@ -12,56 +12,62 @@
 //! whose name its directory in the view already holds is written under its name, `~`, and its
 //! slot, which no other entry of its directory has, and the standard error names each one so
 //! written. A listing names every entry by the path it was found at.
+//!
+//! What an entry's clusters hold is what they hold now. Where that is less than the entry
+//! records, or some of the clusters are not free, a run that reads the file names it on the
+//! standard error and ends as one that read past a deviation does.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::File;
 
 use ferrosys::{
-    Attributes, Child, DeletedRun, Family as FsFamily, FsTree, NodeKind, PassedDeviations,
-    Synthesis, TreeEntry, TreeError, Usage,
+    Attributes, Child, DeletedEntry, DeletedRun, DeletedWalk, Family as FsFamily, FsTree, NodeKind,
+    PassedDeviations, Synthesis, TreeEntry, TreeError, Usage,
 };
 
-use crate::extract::{Describe, Described, Visit};
+use crate::extract::{Describe, Described, NAMED_DEVIATIONS, Visit};
+use crate::json::Object;
 use crate::{Error, from_exfat_read, from_fat_read};
 
 /// What a listing says of a deleted entry beyond what it says of a live one.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Gone {
     /// Which slot of its directory the entry is.
     pub slot: u32,
     /// The clusters it names and how many of them are free now, where it names any.
     pub run: Option<DeletedRun>,
+    /// For a file, how many bytes the run gives: fewer than the entry records where the volume
+    /// does not hold it whole.
+    pub given: Option<u64>,
     /// The first cluster of the deleted directory it was found in, where it was found in one.
     pub directory: Option<u32>,
+    /// The live file or directory that begins at the run's first cluster, where one does.
+    pub live: Option<Vec<u8>>,
+    /// For a directory whose entries are listed under another entry that names the same
+    /// cluster, that entry's path.
+    pub contents: Option<Vec<u8>>,
+    /// For a directory whose entries were read, whether it may hold more than was read.
+    pub cut: bool,
     /// On FAT, whether the short name's first byte is lost: whether the name is the short name
     /// with `?` where the deletion mark overwrote its first byte.
     pub first_byte_lost: Option<bool>,
+    /// On FAT, whether the name is known to reach its end.
+    pub name_end_seen: Option<bool>,
     /// On exFAT, whether the set's checksum holds with its in-use bits set back.
     pub intact: Option<bool>,
-}
-
-/// One deleted entry a family's walk reached: the path it was found at, the entry, and the
-/// deleted directory it was found in, by that directory's first cluster.
-pub struct Found<E> {
-    path: Vec<u8>,
-    entry: E,
-    directory: Option<u32>,
 }
 
 /// What a family answers about its deleted entries, for the view to be built from: the two
 /// whose directory entries are a file's whole record.
 pub trait Recovers: FsTree {
     /// The family's deleted entry.
-    type Entry;
+    type Entry: DeletedEntry;
 
-    /// Every deleted entry of the volume, in the order the family's walk reaches them.
-    fn found(&mut self) -> Result<Vec<Found<Self::Entry>>, Error>;
+    /// Every deleted entry of the volume, and the directories they were found in.
+    fn found(&mut self) -> Result<DeletedWalk<Self::Node, Self::Entry>, Error>;
 
     /// The node the entry describes, which the family's `stat` reads its metadata from.
     fn node(entry: &Self::Entry) -> Self::Node;
-
-    /// The name the entry held.
-    fn name(entry: &Self::Entry) -> &[u8];
 
     /// Whether the entry describes a directory.
     fn is_dir(entry: &Self::Entry) -> bool;
@@ -69,8 +75,11 @@ pub trait Recovers: FsTree {
     /// The length the entry records.
     fn recorded(entry: &Self::Entry) -> u64;
 
-    /// What a listing says of the entry beyond what it says of a live one.
-    fn gone(entry: &Self::Entry, directory: Option<u32>) -> Gone;
+    /// The clusters the entry names.
+    fn run(entry: &Self::Entry) -> Option<DeletedRun>;
+
+    /// What the family's own entry says of itself, with nothing of what is around it.
+    fn gone(entry: &Self::Entry) -> Gone;
 
     /// How many bytes [`read`](Self::read) gives of the entry.
     fn length(&self, entry: &Self::Entry) -> u64;
@@ -87,25 +96,12 @@ pub trait Recovers: FsTree {
 impl Recovers for ferrosys::fat::Reader<File> {
     type Entry = ferrosys::fat::Deleted;
 
-    fn found(&mut self) -> Result<Vec<Found<Self::Entry>>, Error> {
-        Ok(self
-            .walk_deleted()
-            .map_err(from_fat_read)?
-            .into_iter()
-            .map(|walked| Found {
-                path: walked.path,
-                entry: walked.entry,
-                directory: walked.deleted_directory,
-            })
-            .collect())
+    fn found(&mut self) -> Result<DeletedWalk<Self::Node, Self::Entry>, Error> {
+        self.walk_deleted().map_err(from_fat_read)
     }
 
     fn node(entry: &Self::Entry) -> Self::Node {
         entry.node
-    }
-
-    fn name(entry: &Self::Entry) -> &[u8] {
-        &entry.name
     }
 
     fn is_dir(entry: &Self::Entry) -> bool {
@@ -116,12 +112,21 @@ impl Recovers for ferrosys::fat::Reader<File> {
         u64::from(entry.node.size)
     }
 
-    fn gone(entry: &Self::Entry, directory: Option<u32>) -> Gone {
+    fn run(entry: &Self::Entry) -> Option<DeletedRun> {
+        entry.run
+    }
+
+    fn gone(entry: &Self::Entry) -> Gone {
         Gone {
             slot: entry.index,
             run: entry.run,
-            directory,
+            given: None,
+            directory: None,
+            live: None,
+            contents: None,
+            cut: false,
             first_byte_lost: Some(!entry.has_long_name),
+            name_end_seen: Some(entry.name_end_seen),
             intact: None,
         }
     }
@@ -143,25 +148,12 @@ impl Recovers for ferrosys::fat::Reader<File> {
 impl Recovers for ferrosys::exfat::Reader<File> {
     type Entry = ferrosys::exfat::Deleted;
 
-    fn found(&mut self) -> Result<Vec<Found<Self::Entry>>, Error> {
-        Ok(self
-            .walk_deleted()
-            .map_err(from_exfat_read)?
-            .into_iter()
-            .map(|walked| Found {
-                path: walked.path,
-                entry: walked.entry,
-                directory: walked.deleted_directory,
-            })
-            .collect())
+    fn found(&mut self) -> Result<DeletedWalk<Self::Node, Self::Entry>, Error> {
+        self.walk_deleted().map_err(from_exfat_read)
     }
 
     fn node(entry: &Self::Entry) -> Self::Node {
         entry.node
-    }
-
-    fn name(entry: &Self::Entry) -> &[u8] {
-        &entry.name
     }
 
     fn is_dir(entry: &Self::Entry) -> bool {
@@ -172,12 +164,21 @@ impl Recovers for ferrosys::exfat::Reader<File> {
         entry.node.data_length
     }
 
-    fn gone(entry: &Self::Entry, directory: Option<u32>) -> Gone {
+    fn run(entry: &Self::Entry) -> Option<DeletedRun> {
+        entry.run
+    }
+
+    fn gone(entry: &Self::Entry) -> Gone {
         Gone {
             slot: entry.index,
             run: entry.run,
-            directory,
+            given: None,
+            directory: None,
+            live: None,
+            contents: None,
+            cut: false,
             first_byte_lost: None,
+            name_end_seen: None,
             intact: Some(entry.intact),
         }
     }
@@ -196,34 +197,46 @@ impl Recovers for ferrosys::exfat::Reader<File> {
     }
 }
 
-/// What one place in the view is: a live directory, by its node, or a deleted entry, by where
-/// it is among what the family found.
+/// What one place in the view is: a live directory, by its node, or a deleted entry, by its
+/// index among what the family found.
 enum What<N> {
     Live(N),
     Gone(usize),
 }
 
-/// One place in the view: its path and name there, what it is, and what it holds.
+/// One place in the view: the place holding it and its name there, what it is, and what it
+/// holds. Its path is joined when it is asked for, so a place costs its own name however deep it
+/// sits.
 struct Place<N> {
-    path: Vec<u8>,
+    /// The root holds itself.
+    parent: usize,
     name: Vec<u8>,
     what: What<N>,
     /// The places it holds, in byte order of their names once the view is built.
     children: Vec<usize>,
-    /// Their names, which a name placed in it may not repeat.
-    names: HashSet<Vec<u8>>,
 }
 
 /// The deleted entries of a volume, and the live directories they were found in, as a tree.
 pub struct Recovered<'r, R: Recovers> {
     reader: &'r mut R,
-    found: Vec<Found<R::Entry>>,
-    /// The root first.
+    found: DeletedWalk<R::Node, R::Entry>,
+    /// The root first, then each live directory a deleted entry is below, then every deleted
+    /// entry in the order the family found them.
     places: Vec<Place<R::Node>>,
-    /// Each entry written under a name other than its own: the path it was found at, and the
-    /// one it is written at.
-    renamed: Vec<(Vec<u8>, Vec<u8>)>,
+    /// How many of the places are live directories, so the place of the entry at `index` is
+    /// this many past it.
+    live: usize,
+    /// Each entry written under a name other than its own, and whether it is a live directory
+    /// that holds its name.
+    renamed: Vec<(usize, bool)>,
 }
+
+/// The names each place holds, and whether a live directory holds the name.
+type Taken = HashMap<(usize, Vec<u8>), bool>;
+
+/// The longest name a name is made to be where it is told apart from another, in bytes: what the
+/// filesystems a tree is written to take.
+const NAME_BYTES: usize = 255;
 
 impl<'r, R: Recovers> Recovered<'r, R>
 where
@@ -236,119 +249,219 @@ where
     /// The family's own, where a directory the walk reaches cannot be read.
     pub fn new(reader: &'r mut R) -> Result<Self, Error> {
         let found = reader.found()?;
-        let root = reader.find(b"/")?.node;
+        let directories = found.directories();
         let mut view = Self {
             reader,
-            found: Vec::new(),
             places: vec![Place {
-                path: Vec::new(),
+                parent: 0,
                 name: Vec::new(),
-                what: What::Live(root),
+                what: What::Live(directories[0].node),
                 children: Vec::new(),
-                names: HashSet::new(),
             }],
+            live: 0,
             renamed: Vec::new(),
+            found,
         };
+        let mut taken = Taken::new();
+        // The place each directory is, by its index among the directories read.
+        let mut placed: Vec<Option<usize>> = vec![None; view.found.directories().len()];
+        placed[0] = Some(0);
         // Every live directory first, so no deleted entry takes a name a live path needs.
-        let mut live: HashMap<Vec<u8>, usize> = HashMap::from([(Vec::new(), 0)]);
-        for entry in &found {
-            if entry.directory.is_none() {
-                view.live(parent_of(&entry.path), &mut live)?;
+        for (index, holds) in view.holding().into_iter().enumerate().skip(1) {
+            let directory = &view.found.directories()[index];
+            if let Some(parent) = directory.parent
+                && holds
+            {
+                let parent = placed[parent].expect("a directory comes after the one holding it");
+                let (name, node) = (directory.name.clone(), directory.node);
+                placed[index] = Some(view.place(&mut taken, parent, name, What::Live(node)));
             }
         }
+        view.live = view.places.len();
         // Then each deleted entry, in the order the walk reached it, which puts a deleted
         // directory before what was found in it.
-        let mut deleted: HashMap<u32, usize> = HashMap::new();
-        for (index, entry) in found.iter().enumerate() {
-            let parent = match entry.directory {
-                None => live[parent_of(&entry.path)],
-                Some(first) => match deleted.get(&first) {
-                    Some(&parent) => parent,
-                    None => continue,
-                },
+        for index in 0..view.found.entries().len() {
+            let walked = &view.found.entries()[index];
+            let parent = placed[walked.directory].expect("an entry comes after its directory");
+            let own = walked.entry.name().to_vec();
+            let slot = R::gone(&walked.entry).slot;
+            let contents = walked.contents;
+            let holder = taken.get(&(parent, own.clone())).copied();
+            let name = match holder {
+                None => own,
+                Some(_) => told_apart(&own, slot, |name| {
+                    taken.contains_key(&(parent, name.to_vec()))
+                }),
             };
-            let gone = R::gone(&entry.entry, entry.directory);
-            let name = view.unique(parent, R::name(&entry.entry), gone.slot);
-            let at = view.place(parent, name, What::Gone(index));
-            if view.places[at].name != R::name(&entry.entry) {
-                view.renamed
-                    .push((entry.path.clone(), view.places[at].path.clone()));
+            if let Some(live) = holder {
+                view.renamed.push((index, live));
             }
-            // The directory the library read by this first cluster is the first deleted one, in
-            // walk order, whose free run begins there.
-            if R::is_dir(&entry.entry)
-                && let Some(run) = gone.run
-                && run.is_free()
+            let at = view.place(&mut taken, parent, name, What::Gone(index));
+            if let Some(directory) = contents
+                && view.found.directories()[directory].entry == Some(index)
             {
-                deleted.entry(run.first).or_insert(at);
+                placed[directory] = Some(at);
             }
         }
-        for place in &mut view.places {
-            place.names.clear();
-        }
-        let mut order: Vec<Vec<usize>> = view.places.iter().map(|p| p.children.clone()).collect();
+        let mut order: Vec<Vec<usize>> = view
+            .places
+            .iter_mut()
+            .map(|place| std::mem::take(&mut place.children))
+            .collect();
         for children in &mut order {
             children.sort_by(|&a, &b| view.places[a].name.cmp(&view.places[b].name));
         }
         for (place, children) in view.places.iter_mut().zip(order) {
             place.children = children;
         }
-        view.found = found;
         Ok(view)
     }
 
-    /// The place of the live directory at `path`, made with its ancestors where it is not yet
-    /// in the view.
-    fn live(&mut self, path: &[u8], live: &mut HashMap<Vec<u8>, usize>) -> Result<usize, Error> {
-        if let Some(&at) = live.get(path) {
-            return Ok(at);
+    /// Which of the live directories read are in the view: those a deleted entry was found in,
+    /// and those above them.
+    fn holding(&self) -> Vec<bool> {
+        let directories = self.found.directories();
+        let mut holds = vec![false; directories.len()];
+        for walked in self.found.entries() {
+            let mut at = walked.directory;
+            // A deleted directory is in the view as its entry, whose own directory this meets.
+            while directories[at].entry.is_none() && !holds[at] {
+                holds[at] = true;
+                let Some(parent) = directories[at].parent else {
+                    break;
+                };
+                at = parent;
+            }
         }
-        let parent = self.live(parent_of(path), live)?;
-        let node = self.reader.find(path)?.node;
-        let name = path[parent_of(path).len() + 1..].to_vec();
-        let at = self.place(parent, name, What::Live(node));
-        live.insert(path.to_vec(), at);
-        Ok(at)
-    }
-
-    /// A name for an entry of slot `slot` in `parent` that `parent` does not hold yet: its own,
-    /// or that with `~` and the slot after it as often as it takes.
-    fn unique(&self, parent: usize, name: &[u8], slot: u32) -> Vec<u8> {
-        let taken = &self.places[parent].names;
-        let mut name = name.to_vec();
-        while taken.contains(&name) {
-            name.extend_from_slice(format!("~{slot}").as_bytes());
-        }
-        name
+        holds
     }
 
     /// Put `what` in `parent` under `name`, answering where it is.
-    fn place(&mut self, parent: usize, name: Vec<u8>, what: What<R::Node>) -> usize {
+    fn place(
+        &mut self,
+        taken: &mut Taken,
+        parent: usize,
+        name: Vec<u8>,
+        what: What<R::Node>,
+    ) -> usize {
         let at = self.places.len();
-        let mut path = self.places[parent].path.clone();
-        path.push(b'/');
-        path.extend_from_slice(&name);
-        self.places[parent].names.insert(name.clone());
+        taken.insert((parent, name.clone()), matches!(what, What::Live(_)));
         self.places[parent].children.push(at);
         self.places.push(Place {
-            path,
+            parent,
             name,
             what,
             children: Vec::new(),
-            names: HashSet::new(),
         });
         at
     }
 
-    /// Name, on the standard error, each entry written under a name other than its own.
-    pub fn note_renamed(&self) {
-        for (found, written) in &self.renamed {
+    /// The path of the place at `at`: the names on the way down to it, and nothing for the root.
+    fn path(&self, at: usize) -> Vec<u8> {
+        let mut down = Vec::new();
+        let mut place = at;
+        while place != 0 {
+            down.push(place);
+            place = self.places[place].parent;
+        }
+        let mut path = Vec::new();
+        for &place in down.iter().rev() {
+            path.push(b'/');
+            path.extend_from_slice(&self.places[place].name);
+        }
+        path
+    }
+
+    /// Say, on the standard error, what of the deleted entries a tree written out does not show:
+    /// each one written under a name other than its own, each directory whose files are under
+    /// another entry that names the same cluster, and each that may have held more.
+    pub fn note_written(&self) {
+        named(
+            &self.renamed,
+            "written under another name",
+            |&(index, live)| {
+                format!(
+                    "{} is written as {}: its directory holds {} of that name",
+                    crate::render::printable(&self.found.path(index)),
+                    crate::render::printable(&self.path(self.live + index)),
+                    if live {
+                        "a live directory"
+                    } else {
+                        "another deleted entry"
+                    }
+                )
+            },
+        );
+        let entries = || 0..self.found.entries().len();
+        let earlier: Vec<usize> = entries()
+            .filter(|&i| self.read_under(i).is_some())
+            .collect();
+        named(&earlier, "one directory with another", |&index| {
+            let under = self.read_under(index).expect("filtered on it");
+            format!(
+                "{} names the same cluster as {}, and what was in that directory is written there",
+                crate::render::printable(&self.path(self.live + index)),
+                crate::render::printable(&self.path(self.live + under)),
+            )
+        });
+        let cut: Vec<usize> = entries().filter(|&i| self.is_cut(i)).collect();
+        named(&cut, "a directory that may have held more", |&index| {
+            format!(
+                "{} may have held more than is written: what was read of it is full, and nothing \
+                 left on the volume says whether it went on",
+                crate::render::printable(&self.path(self.live + index)),
+            )
+        });
+    }
+
+    /// Say, on the standard error, how many deleted entries are not in the view because no
+    /// directory can hold their names.
+    pub fn note_unlisted(&self) {
+        let unlisted = self.found.unlisted();
+        if unlisted > 0 {
             noteln!(
-                "{}: {} is written as {}: its directory holds another deleted entry of that name",
+                "{}: {unlisted} deleted {} a name no directory can hold, and {} not among these",
                 crate::args::TOOL,
-                crate::render::printable(found),
-                crate::render::printable(written)
+                if unlisted == 1 {
+                    "entry has"
+                } else {
+                    "entries have"
+                },
+                if unlisted == 1 { "is" } else { "are" },
             );
+        }
+    }
+
+    /// For the entry at `index`, a directory whose storage was read under another entry, that
+    /// one.
+    fn read_under(&self, index: usize) -> Option<usize> {
+        let directory = self.found.entries()[index].contents?;
+        self.found.directories()[directory]
+            .entry
+            .filter(|&under| under != index)
+    }
+
+    /// Whether the entry at `index` is a directory that was read and may hold more.
+    fn is_cut(&self, index: usize) -> bool {
+        self.found.entries()[index]
+            .contents
+            .map(|directory| &self.found.directories()[directory])
+            .is_some_and(|directory| directory.entry == Some(index) && directory.cut)
+    }
+
+    /// What a listing says of the entry at `index` beyond what it says of a live one.
+    fn gone(&self, index: usize) -> Gone {
+        let walked = &self.found.entries()[index];
+        let directory = self.found.directories()[walked.directory].entry;
+        Gone {
+            given: (!R::is_dir(&walked.entry)).then(|| self.reader.length(&walked.entry)),
+            directory: directory
+                .and_then(|entry| R::run(&self.found.entries()[entry].entry))
+                .map(|run| run.first),
+            live: walked.live.map(|live| self.found.live_path(live)),
+            contents: self.read_under(index).map(|under| self.found.path(under)),
+            cut: self.is_cut(index),
+            ..R::gone(&walked.entry)
         }
     }
 
@@ -356,7 +469,7 @@ where
         match self.places[at].what {
             What::Live(_) => NodeKind::Directory,
             What::Gone(found) => {
-                let entry = &self.found[found].entry;
+                let entry = &self.found.entries()[found].entry;
                 if R::is_dir(entry) {
                     NodeKind::Directory
                 } else {
@@ -371,7 +484,7 @@ where
     fn node_at(&self, at: usize) -> R::Node {
         match self.places[at].what {
             What::Live(node) => node,
-            What::Gone(found) => R::node(&self.found[found].entry),
+            What::Gone(found) => R::node(&self.found.entries()[found].entry),
         }
     }
 
@@ -414,7 +527,7 @@ where
         let mut stack = vec![0usize];
         while let Some(at) = stack.pop() {
             stack.extend(self.places[at].children.iter().rev());
-            let entry = TreeEntry::new(self.places[at].path.clone(), self.kind(at), at);
+            let entry = TreeEntry::new(self.path(at), self.kind(at), at);
             visit(self, entry)?;
         }
         Ok(())
@@ -432,8 +545,8 @@ where
         buf: &mut [u8],
     ) -> Result<usize, TreeError> {
         match self.places[*node].what {
-            What::Gone(found) if !R::is_dir(&self.found[found].entry) => {
-                let entry = &self.found[found].entry;
+            What::Gone(found) if !R::is_dir(&self.found.entries()[found].entry) => {
+                let entry = &self.found.entries()[found].entry;
                 self.reader.read(entry, offset, buf)
             }
             _ => Ok(0),
@@ -446,15 +559,12 @@ where
         self.reader.link_target(&node)
     }
 
-    /// The place `path` names, spelled as the view spells it: `/`, or its components each
-    /// after one `/`. Nothing that drains a tree asks this, and the two modes that resolve a
-    /// path, `--cat` and `--stat`, are refused beside `--deleted`.
+    /// The place whose path in the view is `path`, spelled as the walk spells it. Nothing that
+    /// drains a tree asks this, and the two modes that resolve a path, `--cat` and `--stat`,
+    /// are refused beside `--deleted`.
     fn find(&mut self, path: &[u8]) -> Result<Child<usize>, TreeError> {
-        let key = if path == b"/" { &[][..] } else { path };
-        let at = self
-            .places
-            .iter()
-            .position(|place| place.path == key)
+        let at = (0..self.places.len())
+            .find(|&at| self.path(at) == path)
             .ok_or_else(|| TreeError::not_found(self.reader.family(), path))?;
         Ok(self.child(at))
     }
@@ -501,35 +611,23 @@ where
         _xattrs: bool,
         visit: &mut Visit<'_, Recovered<'r, R>>,
     ) -> Result<(), Error> {
-        // Where in the view each entry is, which is where its content is read.
-        let mut placed = vec![None; view.found.len()];
-        for (at, place) in view.places.iter().enumerate() {
-            if let What::Gone(found) = place.what {
-                placed[found] = Some(at);
-            }
-        }
-        // Every deleted entry, by the path it was found at and in the order it was found,
-        // whether or not the view could place it.
-        for (index, placed) in placed.iter().enumerate() {
-            let found = &view.found[index];
-            let (path, directory) = (found.path.clone(), found.directory);
-            let node = R::node(&found.entry);
-            let gone = R::gone(&found.entry, directory);
-            let kind = if R::is_dir(&found.entry) {
-                NodeKind::Directory
+        // Every deleted entry, by the path it was found at and in the order it was found.
+        for index in 0..view.found.entries().len() {
+            let entry = &view.found.entries()[index].entry;
+            let node = R::node(entry);
+            let (kind, size) = if R::is_dir(entry) {
+                (NodeKind::Directory, 0)
             } else {
-                NodeKind::File {
-                    size: R::recorded(&found.entry),
-                }
+                let size = R::recorded(entry);
+                (NodeKind::File { size }, size)
             };
-            let size = if R::is_dir(&found.entry) {
-                0
-            } else {
-                R::recorded(&found.entry)
-            };
+            let gone = view.gone(index);
+            // A digest of less than the entry records would be the digest of no file there was,
+            // so a file the volume does not hold whole is one with no content to read here.
+            let whole = gone.given.is_none_or(|given| given == size);
             let attrs = view.reader.stat(&node, synthesis)?;
             let described = Described {
-                path,
+                path: view.found.path(index),
                 kind: Some(kind),
                 size,
                 attrs,
@@ -541,17 +639,82 @@ where
                 flags: None,
                 gone: Some(gone),
             };
-            let node = placed.as_ref().map(|at| (at, view.kind(*at)));
+            let at = view.live + index;
+            let node = whole.then(|| (&at, view.kind(at)));
             visit(view, node, described)?;
         }
         Ok(())
     }
+
+    fn total(&self, view: &Recovered<'r, R>, o: &mut Object<'_>) {
+        o.u64("unlisted", view.found.unlisted());
+    }
 }
 
-/// The directory part of `path`, empty for a name in the root.
-fn parent_of(path: &[u8]) -> &[u8] {
-    match path.iter().rposition(|&b| b == b'/') {
-        Some(at) => &path[..at],
-        None => &[],
+/// A name told apart from others: `name`, `~` and `slot`, and a count after them where that is
+/// held as well. `held` says whether a name is.
+///
+/// It is no longer than [`NAME_BYTES`], or than `name` where that is longer, so telling a name
+/// apart makes none that a host cannot hold. What gives way is the end of `name`, a character at
+/// a time.
+fn told_apart(name: &[u8], slot: u32, held: impl Fn(&[u8]) -> bool) -> Vec<u8> {
+    let most = name.len().max(NAME_BYTES);
+    let mut count = 1u64;
+    loop {
+        let mark = if count == 1 {
+            format!("~{slot}")
+        } else {
+            format!("~{slot}~{count}")
+        };
+        let mut keep = name.len().min(most - mark.len());
+        // Not inside a character: a byte of UTF-8 that continues one begins `10`.
+        while keep > 0 && name.get(keep).is_some_and(|b| b & 0xC0 == 0x80) {
+            keep -= 1;
+        }
+        let told = [&name[..keep], mark.as_bytes()].concat();
+        if !held(&told) {
+            return told;
+        }
+        count += 1;
+    }
+}
+
+/// Write a line on the standard error for each of `items`, as `line` says it, and count the
+/// rest past [`NAMED_DEVIATIONS`] of them, each being `what`.
+fn named<T>(items: &[T], what: &str, line: impl Fn(&T) -> String) {
+    for item in items.iter().take(NAMED_DEVIATIONS) {
+        noteln!("{}: {}", crate::args::TOOL, line(item));
+    }
+    let rest = items.len().saturating_sub(NAMED_DEVIATIONS);
+    if rest > 0 {
+        noteln!("{}: and {rest} more, each {what}", crate::args::TOOL);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::told_apart;
+
+    #[test]
+    fn a_name_told_apart_is_new_and_no_longer_than_a_host_holds() {
+        let held = |taken: &'static [&'static [u8]]| move |name: &[u8]| taken.contains(&name);
+        assert_eq!(told_apart(b"a.txt", 7, held(&[])), b"a.txt~7");
+        assert_eq!(told_apart(b"a.txt", 7, held(&[b"a.txt~7"])), b"a.txt~7~2");
+
+        let full = [b'r'; 255];
+        let told = told_apart(&full, 41, held(&[]));
+        assert_eq!(told.len(), 255);
+        assert!(told.ends_with(b"rrr~41"));
+        // Whatever is held, the count makes another name.
+        let twice = told_apart(&full, 41, |name| name == told);
+        assert!(twice.ends_with(b"rrr~41~2"), "{twice:?}");
+        assert_eq!(twice.len(), 255);
+
+        // A character is kept whole or not at all, and a name longer than a host holds is no
+        // longer for the mark.
+        let wide = "\u{3a9}".repeat(200);
+        let told = told_apart(wide.as_bytes(), 9, held(&[]));
+        assert!(told.len() <= wide.len());
+        assert!(std::str::from_utf8(&told).is_ok(), "{told:?}");
     }
 }

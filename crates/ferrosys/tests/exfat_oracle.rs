@@ -4683,61 +4683,52 @@ write /Fresh/over.bin 6000 99
 
         let mut reader = Reader::open(File::open(&image).expect("open")).expect("strict open");
         let found = reader.walk_deleted().expect("walk the deleted sets");
-        let paths: BTreeSet<String> = found
-            .iter()
-            .map(|f| String::from_utf8_lossy(&f.path).into_owned())
+        let paths: Vec<String> = (0..found.entries().len())
+            .map(|at| String::from_utf8_lossy(&found.path(at)).into_owned())
             .collect();
-        let folder_free = found
-            .iter()
-            .find(|f| f.path == b"/Photos_Folder")
-            .and_then(|f| f.entry.run)
-            .is_some_and(|run| run.is_free());
+        let folder = paths.iter().position(|path| path == "/Photos_Folder");
+        let folder_run = folder.and_then(|at| found.entries()[at].entry.run);
         assert!(
-            folder_free,
+            folder_run.is_some_and(|run| run.is_free()),
             "the directory's cluster is free, so its file is reached"
         );
         let mut want: BTreeSet<String> = EXPECT.iter().map(|(p, _)| (*p).to_owned()).collect();
-        if paths.contains(REMOVED_FIRST) {
+        if paths.iter().any(|path| path == REMOVED_FIRST) {
             want.insert(REMOVED_FIRST.to_owned());
         }
-        assert_eq!(paths, want, "the deleted walk");
-        assert_eq!(found.len(), want.len(), "each deleted set once");
+        assert_eq!(
+            paths.iter().cloned().collect::<BTreeSet<_>>(),
+            want,
+            "the deleted walk"
+        );
+        assert_eq!(paths.len(), want.len(), "each deleted set once");
 
         let mut reused_anywhere = false;
-        for walked in &found {
-            let path = String::from_utf8_lossy(&walked.path).into_owned();
+        for (walked, path) in found.entries().iter().zip(&paths) {
             let entry = &walked.entry;
             let run = entry.run.unwrap_or_else(|| panic!("{path} has a run"));
             let reused = (run.first..run.first + run.clusters)
                 .filter(|c| allocated.contains(c))
                 .count() as u32;
             assert_eq!(
-                run.clusters - run.free,
-                reused,
+                run.free,
+                Some(run.clusters - reused),
                 "{path}: the clusters not free are the ones live streams hold"
             );
             reused_anywhere |= reused > 0;
             if path == REMOVED_FIRST {
                 continue;
             }
-            let old = &live[&path];
+            let old = &live[path];
             assert_eq!(entry.node, old.node, "{path} describes what it did");
             assert!(entry.intact, "{path}: the set's checksum holds");
-            let folder = found
-                .iter()
-                .find(|f| f.path == b"/Photos_Folder")
-                .and_then(|f| f.entry.run)
-                .map(|run| run.first);
+            let directory = &found.directories()[walked.directory];
             let inside = path.starts_with("/Photos_Folder/");
-            assert_eq!(
-                walked.deleted_directory,
-                folder.filter(|_| inside),
-                "{path}"
-            );
+            assert_eq!(directory.entry, folder.filter(|_| inside), "{path}");
             let declared = matches!(old.node.storage, Storage::Contiguous(_));
             assert_eq!(run.declared, declared, "{path}");
 
-            let seed = EXPECT.iter().find(|(p, _)| *p == path).unwrap().1;
+            let seed = EXPECT.iter().find(|(p, _)| p == path).unwrap().1;
             if let Some(seed) = seed
                 && declared
                 && run.is_free()
