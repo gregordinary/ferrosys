@@ -383,6 +383,20 @@ impl Acl {
         self.entries.len() == 3
     }
 
+    /// The permissions the owning group has under this list: its own entry's, within the mask
+    /// where the list has one. This is what `setfacl -b` leaves the group bits of a mode at as
+    /// it takes the list off (observed, 2.3), where taking the attribute off leaves them at the
+    /// mask.
+    #[cfg(all(feature = "dir", any(target_os = "linux", target_os = "android")))]
+    pub(crate) fn owning_group(&self) -> u16 {
+        self.entries
+            .iter()
+            .filter(|e| matches!(e.who, AclQualifier::GroupObj | AclQualifier::Mask))
+            .fold(Self::READ | Self::WRITE | Self::EXEC, |held, e| {
+                held & e.perm
+            })
+    }
+
     /// The permission bits of a mode that agrees with this list: owner from the owner
     /// entry, group from the mask entry where the list has one and from the owning-group
     /// entry where it does not, other from the other entry. This is the mode `setxattr`

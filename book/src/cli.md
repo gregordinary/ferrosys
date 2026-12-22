@@ -1530,6 +1530,10 @@ Skipped:                /dev/console
 Skipped:                /dev/null
 ```
 
+A file or a directory left without its ACL keeps no more for its group than the ACL gave the
+owning group, within its mask. `setfacl -b` leaves a mode the same way. A user or a group the ACL
+named then has what the mode gives everyone.
+
 A tree written without its owners is owned by the process that wrote it. A set-user-ID or
 set-group-ID bit there would make a program run as that process. An image can also record
 the extracting user as an owner, which any process can set, and the bits there do the same.

@@ -1126,6 +1126,9 @@ By default a host that refuses any of them is `HostError::Unprivileged`, naming 
 in the `ExtractReport` rather than in silence, as `skipped`, `ownership_dropped`, and
 `dropped_xattrs`.
 
+An access ACL's mask is its mode's group bits, and bounds everyone the ACL names. A node whose ACL
+was left out has instead what the ACL gave the owning group, within the mask.
+
 A file's set-user-ID and set-group-ID bits are written by the superuser where its recorded
 owner was set. No other extraction writes them, with `skip_privileged` or without it. The report's
 `fidelity` records each drop as `Property::SpecialBits`.

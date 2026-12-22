@@ -180,6 +180,10 @@ pub struct ExtractReport {
     /// `security.selinux` on a labelled tree are the ones a root filesystem carries;
     /// `com.apple.quarantine` is the one a volume a Mac wrote carries.
     ///
+    /// An entry whose access ACL was left out has the group bits of `setfacl -b`: what the list
+    /// gave the owning group, within its mask. A user or a group the list named has what the
+    /// mode gives it.
+    ///
     /// Names rather than paths: an SELinux-labelled tree carries a reserved attribute on
     /// nearly every inode, and naming each entry would make what an extraction holds grow
     /// with the size of the tree. A name is the same however many entries carry it. The list
@@ -1118,6 +1122,9 @@ impl Extraction<'_> {
     /// POSIX access ACL, which is itself an extended attribute, so the attributes must follow
     /// the mode as well. Between the two is the only place both hold.
     ///
+    /// *The mode as it is without an access ACL*, which is [`without_list`]'s, since a host may
+    /// refuse the list. One it takes sets the mode's permission bits from its own entries.
+    ///
     /// *Times last*, because every call above them changes one.
     fn finish_fd(
         &mut self,
@@ -1135,7 +1142,7 @@ impl Extraction<'_> {
             Holder::File
         };
         self.set_xattrs_on_fd(fd, &others, path, holder)?;
-        let mode = self.applied_mode(meta, owned, directory, path);
+        let mode = without_list(self.applied_mode(meta, owned, directory, path), &acls);
         rustix::fs::fchmod(fd, mode).map_err(|e| self.io(path, e.into()))?;
         self.set_xattrs_on_fd(fd, &acls, path, holder)?;
         rustix::fs::futimens(fd, &times_of(meta)).map_err(|e| self.io(path, e.into()))?;
@@ -1164,7 +1171,7 @@ impl Extraction<'_> {
             // The node's own name in `/proc`, since no call sets the mode of what an `O_PATH`
             // handle holds before Linux 6.6. It resolves to the node the handle refers to,
             // which is not a symbolic link, so there is nothing for it to follow.
-            let mode = self.applied_mode(meta, owned, false, path);
+            let mode = without_list(self.applied_mode(meta, owned, false, path), &acls);
             rustix::fs::chmodat(rustix::fs::CWD, fd_path(&pin.fd), mode, AtFlags::empty())
                 .map_err(|e| self.io(path, e.into()))?;
         }
@@ -1632,6 +1639,28 @@ fn split_acls(xattrs: &[Xattr]) -> (Vec<&Xattr>, Vec<&Xattr>) {
     xattrs.iter().partition(|x| is_acl(&x.name))
 }
 
+/// The mode a node takes ahead of `acls`, its POSIX ACLs: `mode`, with the group bits no more
+/// than the owning group has under the access ACL, where there is one.
+///
+/// Under an access ACL a mode's group bits are the list's mask, which bounds every user and
+/// group it names, and what the owning group has is an entry of the list. A node left with the
+/// mask and no list would give its group what the list gave the ones it named. A host that takes
+/// the list makes the group bits the mask again as it does.
+fn without_list(mode: Mode, acls: &[&Xattr]) -> Mode {
+    use crate::acl::Acl;
+    let list = acls
+        .iter()
+        .find(|x| x.name == Acl::ACCESS_NAME)
+        .and_then(|x| Acl::decode(&x.value).ok().flatten());
+    match list {
+        Some(list) => {
+            let group = Mode::from_bits_retain(u32::from(list.owning_group() << 3));
+            mode.difference(Mode::RWXG.difference(group))
+        }
+        None => mode,
+    }
+}
+
 /// Whether the attribute `name` is a POSIX ACL, as this host spells one.
 fn is_acl(name: &[u8]) -> bool {
     name == crate::acl::Acl::ACCESS_NAME || name == crate::acl::Acl::DEFAULT_NAME
@@ -1963,6 +1992,104 @@ mod tests {
             assert!(set.is_ok(), "{shown}: {set:?}");
             assert_eq!(dropped, [name.to_vec()], "{shown}");
         }
+    }
+
+    #[test]
+    fn a_node_left_without_its_acl_gives_its_group_what_the_list_did() {
+        use crate::acl::{Acl, AclEntry, AclQualifier};
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        const DROPPED_LIST: &str = "FERROSYS_TEST_DROPPED_LIST";
+        let entry = |who, perm| AclEntry { who, perm };
+        // An access list naming `who`, the owning group's entry and the mask as given.
+        let list = |who, group, mask| Xattr {
+            name: Acl::ACCESS_NAME.to_vec(),
+            value: Acl::new(vec![
+                entry(AclQualifier::UserObj, 6),
+                entry(who, 7),
+                entry(AclQualifier::GroupObj, group),
+                entry(AclQualifier::Mask, mask),
+                entry(AclQualifier::Other, 0),
+            ])
+            .expect("a well-formed ACL")
+            .encode(),
+        };
+        // The owning group's entry, the mask a mode's group bits are, and what is left of them:
+        // the entry within the mask, as `setfacl -b` leaves it (observed, 2.3).
+        let rows = [(0, 7, 0), (7, 4, 4), (6, 6, 6), (5, 6, 4)];
+        let named = AclQualifier::User(4242);
+        for (group, mask, left) in rows {
+            let mode = Mode::from_bits_retain(0o3600 | (mask << 3));
+            let list = list(named, group, mask as u16);
+            assert_eq!(
+                without_list(mode, &[&list]).bits(),
+                0o3600 | (left << 3),
+                "{group:o} within {mask:o}"
+            );
+        }
+        // No list, and one that states none, are the mode as it is recorded. So is a default
+        // list, which says nothing of the directory it is on.
+        let mode = Mode::from_bits_retain(0o670);
+        assert_eq!(without_list(mode, &[]), mode);
+        assert_eq!(without_list(mode, &[&self::named(Acl::ACCESS_NAME)]), mode);
+        let mut default = list(named, 0, 7);
+        default.name = Acl::DEFAULT_NAME.to_vec();
+        assert_eq!(without_list(mode, &[&default]), mode);
+
+        // A user namespace refuses a list naming an id it does not map, for each way a node is
+        // finished, and takes one naming an id it does.
+        if std::env::var_os(DROPPED_LIST).is_none() {
+            crate::host::tests::inside_a_user_namespace(
+                "host::sink::tests::a_node_left_without_its_acl_gives_its_group_what_the_list_did",
+                DROPPED_LIST,
+                std::ffi::OsStr::new("1"),
+            );
+            return;
+        }
+        let host = tempfile::tempdir().expect("temp dir");
+        let sink = DirectorySink::new(host.path())
+            .expect("an empty destination")
+            .skip_privileged();
+        let mut run = extraction(&sink);
+        open_root(&mut run);
+        for (who, held) in [(named, false), (AclQualifier::User(0), true)] {
+            let xattrs = [list(who, 0, 7)];
+            let mut meta = Metadata::new(0o670, Timestamp::from_secs(0));
+            (meta.uid, meta.gid) = (0, 0);
+
+            let file = host.path().join(format!("file-{held}"));
+            let fd = OwnedFd::from(std::fs::File::create(&file).expect("a file"));
+            run.finish_fd(&fd, &meta, &xattrs, b"/file", false)
+                .expect("finished");
+            let dir = host.path().join(format!("dir-{held}"));
+            std::fs::create_dir(&dir).expect("a directory");
+            let fd = OwnedFd::from(std::fs::File::open(&dir).expect("the directory"));
+            run.finish_fd(&fd, &meta, &xattrs, b"/dir", true)
+                .expect("finished");
+            let name = format!("fifo-{held}");
+            let fifo = host.path().join(&name);
+            rustix::fs::mknodat(
+                rustix::fs::CWD,
+                &fifo,
+                FileType::Fifo,
+                Mode::from_bits_retain(0o600),
+                0,
+            )
+            .expect("a FIFO");
+            let pin = run
+                .pin(name.as_bytes(), FileType::Fifo, b"/fifo")
+                .expect("the FIFO made");
+            run.finish_pinned(&pin, &meta, &xattrs, b"/fifo", false)
+                .expect("finished");
+
+            for path in [&file, &dir, &fifo] {
+                let at = std::fs::symlink_metadata(path).expect("made");
+                assert_eq!((at.uid(), at.gid()), (0, 0));
+                // A list the host takes makes the group bits its mask.
+                let want = if held { 0o670 } else { 0o600 };
+                assert_eq!(at.permissions().mode() & 0o7777, want, "{}", path.display());
+            }
+        }
+        assert_eq!(run.report.dropped_xattrs, [Acl::ACCESS_NAME.to_vec()]);
     }
 
     /// The destination's own directory on a run's stack, where a walk begins.

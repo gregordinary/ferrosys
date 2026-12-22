@@ -256,6 +256,9 @@ These are the changes a caller can see:
 - In a user namespace, `--to-dir` names an ACL or a file capability that names an id the namespace
   does not map, as `HostError::Unprivileged`, and `--skip-privileged` leaves the attribute out and
   names it. Each stopped the extraction as an invalid argument with every option.
+- An entry `--to-dir` writes without its access ACL has the group bits `setfacl -b` leaves: what the
+  ACL gave the owning group, within its mask. It had the mask, which bounds everyone the ACL names,
+  so a file that gave its group nothing could be written open to it.
 - `detect` leaves the journal of an ext filesystem that needs recovery unread, since the superblock
   says what the image is. It replayed the journal, which reads as much as the log holds.
 - The file an image, or an archive under `--atomic`, is written to until it is whole is named

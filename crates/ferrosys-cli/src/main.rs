@@ -1936,7 +1936,9 @@ options:
                        what it may not: a device node it cannot create is left out, the
                        tree is owned by this process, and a security or trusted extended
                        attribute it may not set is not set, nor, in a user namespace, an
-                       ACL naming an id the namespace does not map. A file's set-user-ID and
+                       ACL naming an id the namespace does not map. A file whose ACL is not
+                       set gives its group what the ACL gave the owning group, within its
+                       mask. A file's set-user-ID and
                        set-group-ID bits are written by the superuser where its recorded
                        owner is set, and by no other extraction, with or without this
                        option: they would make it run as the process that extracted it.
@@ -1951,7 +1953,8 @@ options:
                        one attribute — a device node whose number this host makes as
                        another device is not left in place, and a time DIR holds as
                        another time, before or after its range or finer than its
-                       fraction, is kept as DIR holds it, and BSD flags are not set. Each
+                       fraction, is kept as DIR holds it, and BSD flags are not set. A file
+                       whose ACL is not set has the mode --skip-privileged gives it. Each
                        limit is DIR's own, so a destination that holds more leaves out
                        less. What was left out is named on the standard error; --to-tar
                        keeps all of it but the BSD flags, which it counts there
