@@ -27,14 +27,16 @@ These are the changes a caller can see:
 - `open_as` answers `DetectError::NotClaimed` for an image the family named does not claim, and
   the commands that take `-t` exit 8 for one. `ferrosys identity -t` takes `ext` alone.
 - `detect`, `detect_with`, `detect_all` and `open` answer a whole disk with
-  `DetectError::Partitioned`, carrying its partition table, where they answered `Unrecognized`.
-  An image a filesystem and a table both claim, or two tables, is `DetectError::Ambiguous`, whose
+  `DetectError::Partitioned`, carrying its partition table, where they answered `Unrecognized`. An
+  image a filesystem and a table both claim, or two tables, is `DetectError::Ambiguous`, whose
   `tables` lists each beside `families`. A GPT read with no MBR in sector 0, as a filesystem
   formatted over a whole partitioned disk leaves one, claims the image only where no filesystem
   does. A later copy of a btrfs superblock is asked only where no table claims the image either.
   `ferrosys detect` answers a whole disk with its table's scheme, `gpt`, `mbr` or `apm`, then a
   line for each partition: its number, offset and length, and what it holds. It exits 8. `--json`
-  names it `partitioned`, lists the table among the `claims`, and holds it under `table`.
+  names it `partitioned`, lists the table among the `claims`, and holds it under `table`. A run
+  reads at most 2 GiB of what one disk's partitions hold. A partition it had not answered by then
+  is `unread`, in the listing and as its `family` in the JSON.
 - A source that ends before its filesystem does is `TreeError::Malformed` in every family, and
   each reader names the place it ends at: `SourceEnds` in FAT, exFAT, btrfs and APFS.
 - A strict open refuses a source shorter than the filesystem it holds, in every family: as
@@ -77,6 +79,11 @@ These are the changes a caller can see:
   size leaves out a block it maps, an extent leaf of no blocks, an extent node at another depth
   than the node above puts it at, and an attribute whose value lies over another's or does not
   begin on a four-byte word.
+- **A journal of more than 10240000 blocks is refused before anything is written**, as
+  `ext::FormatError::JournalTooLarge`. A format wrote one, and its own reader refused the image
+  once it needed recovery. Reading, a longer journal on a filesystem that needs no recovery is
+  sound, as the pinned `e2fsck` holds it, and one to be replayed is
+  `ext::ReadError::JournalUnsupported`.
 - An ext scan names more at the severities `inspect` exits 4 for: bitmaps that disagree with their
   counts, inodes in use that no entry names, link counts, indexes that are not one, an attribute
   block's count of the inodes sharing it, the filesystem's own structures placed over each other
@@ -137,6 +144,21 @@ These are the changes a caller can see:
 - A strict btrfs read refuses a link target holding a NUL, as `btrfs::ReadError::BadLinkTarget`. A
   lenient read takes the target to end at the NUL, and goes on past a link with nothing before
   it.
+- A strict btrfs read refuses an entry whose two copies disagree, as
+  `btrfs::ReadError::EntryCopies`: one the directory lists and holds no copy of under its name's
+  hash, one held there and not listed, and one naming two different things. A listing and a walk
+  refuse each, and a lookup refuses one it finds that is not listed the same. A lenient read names
+  it, lists what the listed copy says and looks up what the copy found by name says. `extract`
+  exits 4 under `--strict` and 1 without it.
+- A strict btrfs read refuses a file whose extent records do not hold the bytes its inode counts
+  in extents, as `btrfs::ReadError::ExtentBytes`, and one with a run no record covers on a
+  filesystem without `no-holes`, as `ReadError::BadExtent`. The missing run read as zeros and
+  nothing said so. A lenient read still gives the zeros and names the file, and a scan reports
+  each at integrity.
+- A strict `btrfs::Reader::inode` refuses an inode recording no file type, as
+  `ReadError::BadInodeType`, so `--stat-inode` refuses what `--list` refuses.
+- A btrfs scan reports a file that records no name of itself and is not recorded as being deleted,
+  and an APFS scan a file no entry names. Both are integrity findings, so `inspect` exits 4.
 - A btrfs chunk recording another number of stripes than its profile keeps copies is refused at
   open, as `ReadError::BadChunk`.
 - `inspect` labels a btrfs subvolume no entry was found linking `<no entry found linking it>`.
@@ -208,6 +230,9 @@ These are the changes a caller can see:
   file type.
 - An APFS scan reads each snapshot's copy of the volume superblock, as a read of the snapshot
   does, and names one that does not read.
+- An APFS file with a compressed chunk of a kind the decoder does not read is
+  `apfs::ReadError::UnsupportedChunk` and `TreeError::Unsupported`, so the command exits 8 for it,
+  as for a compression type this build does not decode. It was malformed, and exited 4.
 - `inspect` of an APFS container that lists no volume reports on the container and exits 8. Where
   the snapshot `--snapshot` names does not open and its volume does, it reports on the volume as
   it is, says why the snapshot is not read, and exits as the refusal does.
@@ -220,10 +245,27 @@ These are the changes a caller can see:
   extended attributes, empty where a node has none, and no `xattrs` for a FAT or exFAT entry.
 - A usage error names what the command line gave it escaped, as every name the tool prints is. An
   option name holding a control character is not an option.
-- `ferrosys format` refuses a destination something already holds, and exits 8. `--force`
-  replaces it. Every image is written beside its destination and takes its name once it is
-  whole, so a run that fails leaves the path as it was. `format --atomic` is gone: every format
-  does what it asked for. A command that writes one image over another adds `--force`.
+- `ferrosys format` refuses a destination something already holds, and exits 8. `--force` replaces
+  it. Every image is written beside its destination and takes its name last, once it is whole and
+  its manifest and `--json` receipt are written, so a run that fails leaves the path as it was.
+  The replacement is a new file: its mode comes from the umask, so an image kept at `0600` is
+  replaced by one others may read where the umask lets them. Its directory has to be writable. A
+  symbolic link at the path is replaced itself, and the file it leads to is left as it is, so a
+  path that is a link to where images are kept names the link. `format --atomic` is gone: every
+  format does what it asked for. A command that writes one image over another adds `--force`.
+- In a user namespace, `--to-dir` names an ACL or a file capability that names an id the namespace
+  does not map, as `HostError::Unprivileged`, and `--skip-privileged` leaves the attribute out and
+  names it. Each stopped the extraction as an invalid argument with every option.
+- The file an image, or an archive under `--atomic`, is written to until it is whole is named
+  `.ferrosys-`, sixteen random digits and `.tmp`, whatever the destination's name. It was the
+  destination's name and the process's number, which two containers can share, and which left no
+  room beside a long name. A run removes only the file it made. One a signal stops leaves it.
+- `ferrosys format` refuses `--journal N` for a filesystem with no journal, and `--grow max` for
+  one without `resize_inode`. Each was taken and decided nothing.
+- `ferrosys extract` refuses `--max-file-bytes` beside `--stat`, and beside `--list` without
+  `--digest`, which read no file.
+- `ferrosys format` refuses `-` as its output, which it wrote to a file of that name. `./-` names
+  one.
 - `ext::ondisk::SuperBlock` reads `mtime`, `wtime`, `lastcheck` and `mkfs_time` whole, as the
   forty bits the format gives each, so they are `u64`.
 - `ferrosys-lzfse` 0.10.0: `decompress_lzvn` and `decompress_lzfse` return a `Decoded`, which
@@ -238,11 +280,15 @@ These are the changes a caller can see:
   offset and length `DetectOptions` and `OpenOptions` take. A GPT is found at 512, 1024, 2048 or
   4096 bytes a block, and an Apple partition map in the block its first block records, as macOS's
   own tools write them. Each extended partition of an MBR is read through its chain of logical
-  partitions, in slot order and numbered on, as the Linux kernel numbers them. What a table holds
-  out of the ordinary, a GPT's damaged or misplaced backup header, a hybrid MBR or a stale GPT
-  behind an MBR among it, is a `partition::Anomaly`. Two tables claiming one disk are
-  `LocateError::Ambiguous`, each listed with its partitions. A `Table` and an `Anomaly` display as
-  a message names them, and `AnomalyKind::as_str` and `Role::as_str` give their words.
+  partitions, in slot order and numbered on, as the Linux kernel numbers them on every arrangement
+  of an extended boot record. One holding anything but a logical partition, then a link, is an
+  anomaly of kind `AnomalyKind::ChainLayout`. A record of type 0 that counts sectors is listed
+  with one of kind `Untyped`, and a record from sector 0 beside others, as a hybrid ISO image
+  holds, with one of kind `OverTable`. Partitions that overlap are an anomaly in every scheme.
+  What a table holds out of the ordinary, a GPT's damaged or misplaced backup header, a hybrid MBR
+  or a stale GPT behind an MBR among it, is a `partition::Anomaly`. Two tables claiming one disk
+  are `LocateError::Ambiguous`, each listed with its partitions. A `Table` and an `Anomaly`
+  display as a message names them, and `AnomalyKind::as_str` and `Role::as_str` give their words.
 - **`DetectOptions::block_size` and `partition::LogicalBlock`** name the logical block a GPT or an
   MBR counts in: 512, 1024, 2048 or 4096 bytes. Named, both are read in that block alone, as a
   device of that block is read; an MBR is otherwise counted in 512-byte sectors.
@@ -255,7 +301,9 @@ These are the changes a caller can see:
 - **`--block-size N`** on the same four verbs names the logical block a GPT or an MBR in the image
   counts in, as a device of that block is read: an MBR that macOS's tools wrote on a device of
   4096 bytes a block reads with `--block-size 4096`. The hint names it where a table is one only
-  it finds.
+  it finds. Every verb that meets a whole disk lists the table in the block named. The hint for a
+  table met at `--offset`, `--length` or `--partition` names its partitions by their bytes, since
+  `--partition` numbers those of the table at the start of the file.
 - **`FsTree::passed_deviations` and `PassedDeviations`**: what a lenient read met and went on
   past, each place once and up to a bound. `FsTree::read_on_past` is how a sink asks a reader to.
 - **`write_content`** writes one file at its whole length to any writer, as the sinks do.
@@ -281,7 +329,12 @@ These are the changes a caller can see:
 - **`ext::OpenOptions::recovery` and `ext::JournalRecovery`.** Under `JournalRecovery::AsOnDisk`,
   a filesystem that needs recovery is read with its journal unreplayed, each block as its home
   holds it. A strict open refuses such a filesystem as `ext::ReadError::NeedsRecovery`. A lenient
-  one reads it, and a scan reports the unclean shutdown once, at conformance.
+  one reads it, and a scan reports the unclean shutdown once, at conformance. The scan still holds
+  the journal together: one that is missing or damaged is reported as it is under a replay.
+- **`ext::Reader::inode_allocation`** answers whether an inode is in use, free, or free with its
+  slot of the inode table never written, as `ext::InodeAllocation`.
+- **`ext::journal::MAX_JOURNAL_BLOCKS`**: the largest journal a format takes, 10240000 blocks,
+  which is what `mke2fs` documents.
 - **`ferrosys extract --no-replay` and `ferrosys inspect --no-replay`** read an ext filesystem
   that way. A manifest of a read without it, held to by a read with it, names the files the
   journal's writes change. Every other family refuses the option.
@@ -289,7 +342,11 @@ These are the changes a caller can see:
   or APFS inode by its number, whether or not a name leads to it, and list each name that does. A
   btrfs numbers its inodes in each subvolume apart: `SUBVOLUME:N` names one, and `--stat` and
   `--list --json` report the `subvolume` beside the `inode`. An entry naming a subvolume the
-  filesystem links elsewhere reports neither, since it has no inode of its own.
+  filesystem links elsewhere reports neither, since it has no inode of its own. On ext,
+  `--stat-inode` says whether the inode is in use, as `In use:` and `in_use`, and when the file
+  that last had it was deleted, as `Deleted:` and `dtime`. The blocks a free inode's record names
+  may be another file's since, so `--cat-inode` of one names it on the standard error and exits 1,
+  and under `--strict` writes nothing and exits 8.
 - **`ferrosys inspect` reports what a volume records of its own use.** For ext: the last mount's
   time and path, the mount count, the last check, the KiB written over its life, and the count of
   errors a driver recorded with the first and the last. For btrfs: when each subvolume was
@@ -297,53 +354,79 @@ These are the changes a caller can see:
   it was last modified and unmounted.
 - **`ext::ondisk::ErrorRecord`**, and `SuperBlock::error_count`, `first_error` and `last_error`.
   **`btrfs::Subvolume` has `ctime`, `stime`, `rtime` and `received_uuid`.**
-- **`Manifest`, `ManifestDifferences`, `ManifestError` and `MANIFEST_SCHEMA_VERSION`.** A
-  manifest records an image and what it was made from, one JSON object a line. It holds every
-  entry of a source with its content's SHA-256, the image's length and SHA-256, and lines of the
-  caller's own. `Manifest::compare` names each line a recorded manifest differs in.
+- **`btrfs::ondisk::objectid::ORPHAN`** is the object identifier of the records naming inodes
+  being deleted.
+- **`Manifest`, `ManifestCheck`, `ManifestDifferences`, `ManifestError` and
+  `MANIFEST_SCHEMA_VERSION`.** A manifest records an image and what it was made from, one JSON
+  object a line, to any writer. It holds every entry of a source with its metadata and its
+  content's SHA-256, any run of bytes by its length and SHA-256, and lines of the caller's own.
+  Each line is written as it is recorded. A `ManifestCheck` is a writer that holds a manifest to a
+  recorded one line by line and names each line that differs, up to
+  `ManifestDifferences::MAX_TEXT` bytes of them, counting the rest. `ManifestCheck::any_version`
+  lets another version of the crate have recorded it.
 - **`Manifest::tree`** records the tree an image holds, as an extraction writes it. Each file's
   SHA-256 is of what `write_content` gives. An entry names each property the read filled in, and
-  says where the read went on past a deviation to reach or to read it.
-- **`ferrosys format --manifest FILE`** writes a manifest once the image is written. It records
-  the arguments as given, every entry of every source, the image, and the receipt `--json`
-  prints. A FILE that is the image, or a file the run reads, is refused by any name.
+  says where the read went on past a deviation to reach or to read it. `Manifest::budget` bounds
+  the content it reads and the lines it writes, as `Bound::TotalBytes`, and
+  `Manifest::declared_bytes` answers what a tree comes to before any of it is read.
+  `Manifest::tree_with` adds a caller's own fields to each entry's line.
+- **`ferrosys format --manifest FILE`** writes a manifest of the image: the arguments as given,
+  every entry of every source, the image that run wrote, and the receipt `--json` prints. It is
+  written before the image takes its name. `-` writes the standard output. A file already at FILE
+  is refused unless `--force` is given, and one that is the image, or that the run reads, is
+  refused by any name.
 - **`ferrosys format --check-manifest FILE`** writes the image and holds the manifest this run
   would write to FILE. It exits 4 and names each line that differs.
 - **`ferrosys extract --manifest FILE`** records an image and how it was read. It holds the
   arguments, the length and SHA-256 of the bytes the filesystem is read from, and every entry of
-  its tree. Each file's SHA-256 is of what `--to-tar` writes of it. A FILE that is the image is
-  refused.
+  its tree. Each file's SHA-256 is of what `--to-tar` writes of it. An entry a lenient read went
+  on past a deviation for says so. The manifest is written as the tree is walked, in one amount of
+  memory whatever the tree holds, and `--max-total-bytes` bounds its lines with the files it
+  reads. `-` writes the standard output. A FILE that is the image is refused.
 - **`ferrosys extract --check-manifest FILE`** reads the image as `--manifest` would and holds it
-  to FILE. It exits 4 and names each line that differs, so two snapshots of a volume read this
-  way name the entries that changed between them.
+  to FILE. It exits 4 and names each line that differs, so two snapshots of a volume read this way
+  name the entries that changed between them. The version of the tool that recorded FILE is named
+  where it is another, and is no difference. A file that does not open as a manifest is refused,
+  and exits 8.
 - **`ferrosys extract --list --bodyfile`** lists a tree as the body file `mactime` and plaso build
   a timeline from. A time the image does not record, or that the read filled in, is `0`.
 - **`Digest` and `DigestAlgorithm`** take the SHA-256, SHA-1 or MD5 of the bytes written to them,
-  each written in the crate from its published specification. `Manifest::with_digests` records an
-  MD5, a SHA-1 or both beside each SHA-256.
+  each written in the crate from its published specification. `Manifest::digests` records an MD5,
+  a SHA-1 or both beside each SHA-256.
 - **`--digest LIST`** on `ferrosys format` and `ferrosys extract` names what a manifest records
   beside each SHA-256: `md5`, `sha1` or both. With `extract --list --bodyfile`, `--digest md5`
   fills the body file's first field with each file's MD5.
 - **`Property::key` and `Property::ALL`**: a property's name in a document, which
   `--accept-loss` reads, and every property there is.
-- **`fat::Reader::deleted` and `fat::Reader::walk_deleted`, and the same on `exfat::Reader`.**
-  The entries a FAT or exFAT directory holds for what was deleted from it: each one's name, its
-  node as a live entry's is built, its slot, and its `DeletedRun`. A walk reads every live
-  directory's, and each deleted directory's where its clusters are free. On FAT a deleted
-  long-name run gives back the short name's first byte, through its checksum, and without one the
-  byte is written `?`. On exFAT, `exfat::Deleted::intact` says whether the set's checksum holds
-  with its in-use bits set back.
+- **`fat::Reader::deleted` and `fat::Reader::walk_deleted`, and the same on `exfat::Reader`.** The
+  entries a FAT or exFAT directory holds for what was deleted from it: each one's name, its node
+  as a live entry's is built, its slot, and its `DeletedRun`. A walk reads every live directory's,
+  and each deleted directory's where its clusters are free. On FAT a deleted long-name run gives
+  back the short name's first byte, through its checksum, and without one the byte is written `?`.
+  `fat::Deleted::name_end_seen` says whether the long name's slots show its end, or a file created
+  since may have taken the first of them. On exFAT, `exfat::Deleted::intact` says whether the
+  set's checksum holds with its in-use bits set back.
 - **`DeletedRun`**: the clusters a deleted entry names, whether its entry declares them or the
-  reader presumes them contiguous, and how many are free now. **`DeletedWalkEntry`** is what a
-  walk reaches: the path, the family's entry, and the deleted directory it was found in, by that
-  directory's first cluster.
+  reader presumes them contiguous, and how many are free now, which is `None` where a lenient read
+  could not read what records them.
+- **`DeletedWalk`** is what a walk reaches: its `entries`, each a `DeletedWalkEntry`, and the
+  `directories` they were found in, each a `DeletedDirectory`. Each name is held once and a path
+  is joined when asked for, so a walk of 250,000 entries under a path of 4,000 bytes holds their
+  names. An entry says which live name begins at its first cluster, as the file does under the
+  name it was renamed or moved to. A directory renamed and then deleted has two entries, and what
+  was in it is listed under the last of them. `unlisted` counts the entries whose name no
+  directory can hold.
 - **`read_deleted_into`, `read_deleted_to` and `deleted_length`** on both readers read a deleted
   file's bytes from its run.
 - **`ferrosys extract --deleted`** reads a FAT or exFAT volume's deleted entries in place of its
   live tree: `--list` as text, `--json` or `--bodyfile`, with ` (deleted)` after each name in the
   body file, and `--to-tar`, `--to-dir` and `--manifest` writing each deleted file as its clusters
-  hold it now. Where a directory holds two deleted entries of one name, the second is written with
-  `~` and its slot after the name. Every other family refuses it.
+  hold it now. A name its directory already holds is written with `~` and its slot after it. A
+  file read from fewer bytes than its entry records, or from clusters not all known to be free, is
+  named on the standard error and the run exits 1. Every other family refuses the option. A
+  manifest's line for a deleted entry carries the `deleted` object a JSON listing gives it, and in
+  both `partial` marks a file read from fewer bytes than its entry records or from clusters not
+  all known to be free.
 - **`TreeError::not_found`**: what `FsTree::find` answers for a path that names nothing, for a
   tree implemented outside the crate.
 - **`ferrosys_lzfse::Decoded::consumed`** is where a stream ends in its input, so a caller can
@@ -415,6 +498,23 @@ These are the changes a caller can see:
   compressor stores a small file that does not shorten, and the short last chunk of a longer
   one, as the byte `0xFF` and the content, as it does for zlib. The reader took that form for
   zlib alone and refused every such file.
+- **`--size auto` refuses a `--grow` target the filesystem cannot reach**, with the refusal a
+  named size gives. The search climbed to a filesystem large enough to bring the target within
+  reach, 32 GiB for a few files at a 1024-byte block. Contents that take a filesystem of such a
+  size are sized as before.
+- **A scan reports a damaged ext superblock the journal holds a sound copy of.** The replayed copy
+  answered for the one on disk, so an image `e2fsck` refuses to open, or opens from a backup, was
+  reported clean. What a recovery repairs, stale counts among it, is no finding.
+- **A strict ext read opens a filesystem whose journal inode is damaged and which needs no
+  recovery**, and the scan reports the journal. A lenient read of one no longer counts it among
+  the deviations of every file.
+- **An ext filesystem is held to its length after recovery**, so one whose journal corrects a
+  block count longer than the source opens under `--strict`.
+- A byte count past 64 bits is refused as too large. It was refused as no byte count.
+- `ferrosys identity` over an image ext and another family claim hints `-t ext`, the one family
+  its `-t` takes.
+- `ferrosys extract --to-tar FILE --atomic` names FILE in a failure to write it, rather than the
+  temporary file beside it.
 - **A refusal met after an image opened names the image**, as a refusal at the open does:
   `ferrosys: disk.img: malformed fat filesystem: ...` from `extract` and `inspect`.
 - **`format -O ^has_journal` alone names the two ways to build without a journal** in a hint,

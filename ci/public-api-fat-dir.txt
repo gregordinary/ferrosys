@@ -69,6 +69,7 @@
 #[non_exhaustive] pub ferrosys::HostError::Unsupported
 #[non_exhaustive] pub ferrosys::HostError::UnsupportedAttribute
 #[non_exhaustive] pub ferrosys::ManifestError::Content
+#[non_exhaustive] pub ferrosys::ManifestError::Write
 #[non_exhaustive] pub ferrosys::OpenError::Refused
 #[non_exhaustive] pub ferrosys::RemovalError::NotHeld
 #[non_exhaustive] pub ferrosys::TreeError::Io
@@ -194,6 +195,7 @@
 #[non_exhaustive] pub struct ferrosys::CompressedFile
 #[non_exhaustive] pub struct ferrosys::CompressedForm
 #[non_exhaustive] pub struct ferrosys::Darwin
+#[non_exhaustive] pub struct ferrosys::DeletedDirectory<N> { /* private fields */ }
 #[non_exhaustive] pub struct ferrosys::DeletedRun
 #[non_exhaustive] pub struct ferrosys::DeletedWalkEntry<E>
 #[non_exhaustive] pub struct ferrosys::DetectOptions
@@ -256,7 +258,6 @@ impl Clone for ferrosys::FindingReport
 impl Clone for ferrosys::ImageFile
 impl Clone for ferrosys::LayeredSource
 impl Clone for ferrosys::Limits
-impl Clone for ferrosys::Manifest
 impl Clone for ferrosys::ManifestDifferences
 impl Clone for ferrosys::ManifestError
 impl Clone for ferrosys::Metadata
@@ -421,7 +422,6 @@ impl Debug for ferrosys::HostError
 impl Debug for ferrosys::ImageFile
 impl Debug for ferrosys::LayeredSource
 impl Debug for ferrosys::Limits
-impl Debug for ferrosys::Manifest
 impl Debug for ferrosys::ManifestDifferences
 impl Debug for ferrosys::ManifestError
 impl Debug for ferrosys::Metadata
@@ -502,7 +502,6 @@ impl Default for ferrosys::FidelityReport
 impl Default for ferrosys::FindingReport
 impl Default for ferrosys::LayeredSource
 impl Default for ferrosys::Limits
-impl Default for ferrosys::Manifest
 impl Default for ferrosys::ManifestDifferences
 impl Default for ferrosys::OpenOptions
 impl Default for ferrosys::PassedDeviations
@@ -523,6 +522,7 @@ impl Default for ferrosys::fat::RootEntries
 impl Default for ferrosys::fat::ShortNameCharset
 impl Default for ferrosys::fat::Timestamp
 impl Default for ferrosys::fat::ondisk::Attributes
+impl DeletedEntry for ferrosys::fat::Deleted
 impl Deviation for ferrosys::fat::Anomaly
 impl Display for ferrosys::AclError
 impl Display for ferrosys::Civil
@@ -575,7 +575,6 @@ impl Eq for ferrosys::Finding
 impl Eq for ferrosys::FindingReport
 impl Eq for ferrosys::ImageFile
 impl Eq for ferrosys::Limits
-impl Eq for ferrosys::Manifest
 impl Eq for ferrosys::ManifestDifferences
 impl Eq for ferrosys::ManifestError
 impl Eq for ferrosys::Metadata
@@ -664,6 +663,7 @@ impl From<&str> for ferrosys::FileContent
 impl From<DetectError> for ferrosys::DetectError
 impl From<DetectError> for ferrosys::OpenError
 impl From<Error> for ferrosys::DetectError
+impl From<Error> for ferrosys::ManifestError
 impl From<Error> for ferrosys::fat::FormatError
 impl From<Error> for ferrosys::fat::ReadError
 impl From<Error> for ferrosys::partition::LocateError
@@ -732,7 +732,6 @@ impl PartialEq for ferrosys::Finding
 impl PartialEq for ferrosys::FindingReport
 impl PartialEq for ferrosys::ImageFile
 impl PartialEq for ferrosys::Limits
-impl PartialEq for ferrosys::Manifest
 impl PartialEq for ferrosys::ManifestDifferences
 impl PartialEq for ferrosys::ManifestError
 impl PartialEq for ferrosys::Metadata
@@ -819,15 +818,26 @@ impl<E: Clone> Clone for ferrosys::DeletedWalkEntry<E>
 impl<E: Debug> Debug for ferrosys::DeletedWalkEntry<E>
 impl<E: Eq> Eq for ferrosys::DeletedWalkEntry<E>
 impl<E: PartialEq> PartialEq for ferrosys::DeletedWalkEntry<E>
+impl<N: Clone, E: Clone> Clone for ferrosys::DeletedWalk<N, E>
 impl<N: Clone> Clone for ferrosys::Child<N>
+impl<N: Clone> Clone for ferrosys::DeletedDirectory<N>
 impl<N: Clone> Clone for ferrosys::TreeEntry<N>
+impl<N: Debug, E: Debug> Debug for ferrosys::DeletedWalk<N, E>
 impl<N: Debug> Debug for ferrosys::Child<N>
+impl<N: Debug> Debug for ferrosys::DeletedDirectory<N>
 impl<N: Debug> Debug for ferrosys::TreeEntry<N>
+impl<N: Eq, E: Eq> Eq for ferrosys::DeletedWalk<N, E>
 impl<N: Eq> Eq for ferrosys::Child<N>
+impl<N: Eq> Eq for ferrosys::DeletedDirectory<N>
 impl<N: Eq> Eq for ferrosys::TreeEntry<N>
+impl<N: PartialEq, E: PartialEq> PartialEq for ferrosys::DeletedWalk<N, E>
 impl<N: PartialEq> PartialEq for ferrosys::Child<N>
+impl<N: PartialEq> PartialEq for ferrosys::DeletedDirectory<N>
 impl<N: PartialEq> PartialEq for ferrosys::TreeEntry<N>
+impl<R: BufRead> Write for ferrosys::ManifestCheck<R>
+impl<R: Debug> Debug for ferrosys::ManifestCheck<R>
 impl<R: Read + Seek> FsTree for ferrosys::fat::Reader<R>
+impl<W: Debug> Debug for ferrosys::Manifest<W>
 impl<const N: usize> From<&[u8; N]> for ferrosys::FileContent
 pub const <ferrosys::DigestAlgorithm as NamedChoice>::NAMES: &'static [Self]
 pub const <ferrosys::Severity as NamedChoice>::NAMES: &'static [Self]
@@ -852,6 +862,7 @@ pub const ferrosys::FidelityReport::MAX_RECORDS: usize
 pub const ferrosys::FindingReport::MAX_FINDINGS: usize
 pub const ferrosys::MANIFEST_SCHEMA_VERSION: u64
 pub const ferrosys::MAX_SYMLINK_HOPS: u32
+pub const ferrosys::ManifestDifferences::MAX_TEXT: usize
 pub const ferrosys::NamedChoice::NAMES: &'static [Self]
 pub const ferrosys::PassedDeviations::MAX: usize
 pub const ferrosys::Property::ALL: &'static [Property]
@@ -943,6 +954,11 @@ pub const fn ferrosys::Limits::max_file_bytes(self, max: u64) -> Self
 pub const fn ferrosys::Limits::max_findings(self, max: usize) -> Self
 pub const fn ferrosys::Limits::max_walk_entries(self, max: usize) -> Self
 pub const fn ferrosys::Limits::new() -> Self
+pub const fn ferrosys::Manifest::budget(self, bytes: u64) -> Self in impl<W: Write> ferrosys::Manifest<W>
+pub const fn ferrosys::Manifest::new(out: W) -> Self in impl<W: Write> ferrosys::Manifest<W>
+pub const fn ferrosys::ManifestCheck::any_version(self) -> Self in impl<R: BufRead> ferrosys::ManifestCheck<R>
+pub const fn ferrosys::ManifestDifferences::is_empty(&self) -> bool
+pub const fn ferrosys::ManifestDifferences::lines(&self) -> u64
 pub const fn ferrosys::OpenOptions::base(self, base: u64) -> Self
 pub const fn ferrosys::OpenOptions::len(self, len: u64) -> Self
 pub const fn ferrosys::OpenOptions::limits(self, limits: Limits) -> Self
@@ -1081,13 +1097,19 @@ pub ferrosys::CompressedForm::fork_len: Option<u64>
 pub ferrosys::CompressedForm::header: Vec<u8>
 pub ferrosys::Darwin::bsd_flags: u32
 pub ferrosys::Darwin::compressed: Option<CompressedFile>
+pub ferrosys::DeletedDirectory::cut: bool
+pub ferrosys::DeletedDirectory::entry: Option<usize>
+pub ferrosys::DeletedDirectory::name: Vec<u8>
+pub ferrosys::DeletedDirectory::node: N
+pub ferrosys::DeletedDirectory::parent: Option<usize>
 pub ferrosys::DeletedRun::clusters: u32
 pub ferrosys::DeletedRun::declared: bool
 pub ferrosys::DeletedRun::first: u32
-pub ferrosys::DeletedRun::free: u32
-pub ferrosys::DeletedWalkEntry::deleted_directory: Option<u32>
+pub ferrosys::DeletedRun::free: Option<u32>
+pub ferrosys::DeletedWalkEntry::contents: Option<usize>
+pub ferrosys::DeletedWalkEntry::directory: usize
 pub ferrosys::DeletedWalkEntry::entry: E
-pub ferrosys::DeletedWalkEntry::path: Vec<u8>
+pub ferrosys::DeletedWalkEntry::live: Option<usize>
 pub ferrosys::DetectError::Ambiguous::families: Vec<Filesystem>
 pub ferrosys::DetectError::Ambiguous::tables: Vec<crate::partition::Table>
 pub ferrosys::DetectError::Io::kind: std::io::ErrorKind
@@ -1189,10 +1211,15 @@ pub ferrosys::Limits::max_file_bytes: u64
 pub ferrosys::Limits::max_findings: usize
 pub ferrosys::Limits::max_walk_entries: usize
 pub ferrosys::ManifestDifferences::added: Vec<String>
+pub ferrosys::ManifestDifferences::more_added: u64
+pub ferrosys::ManifestDifferences::more_removed: u64
+pub ferrosys::ManifestDifferences::recorded_version: Option<String>
 pub ferrosys::ManifestDifferences::removed: Vec<String>
 pub ferrosys::ManifestError::Content::kind: std::io::ErrorKind
 pub ferrosys::ManifestError::Content::message: String
 pub ferrosys::ManifestError::Content::path: Vec<u8>
+pub ferrosys::ManifestError::Write::kind: std::io::ErrorKind
+pub ferrosys::ManifestError::Write::message: String
 pub ferrosys::Metadata::atime: crate::time::Timestamp
 pub ferrosys::Metadata::btime: Option<crate::time::Timestamp>
 pub ferrosys::Metadata::ctime: crate::time::Timestamp
@@ -1291,6 +1318,7 @@ pub ferrosys::fat::ClusterSize::Sectors(u32)
 pub ferrosys::fat::Deleted::has_long_name: bool
 pub ferrosys::fat::Deleted::index: u32
 pub ferrosys::fat::Deleted::name: Vec<u8>
+pub ferrosys::fat::Deleted::name_end_seen: bool
 pub ferrosys::fat::Deleted::node: super::Node
 pub ferrosys::fat::Deleted::run: Option<crate::deleted::DeletedRun>
 pub ferrosys::fat::Deleted::short_name: Vec<u8>
@@ -1631,11 +1659,13 @@ pub ferrosys::partition::Anomaly::severity: crate::finding::Severity
 pub ferrosys::partition::AnomalyKind::BackupHeader
 pub ferrosys::partition::AnomalyKind::BackupPlacement
 pub ferrosys::partition::AnomalyKind::Chain
+pub ferrosys::partition::AnomalyKind::ChainLayout
 pub ferrosys::partition::AnomalyKind::HeadersDisagree
 pub ferrosys::partition::AnomalyKind::HybridMbr
 pub ferrosys::partition::AnomalyKind::MapCount
 pub ferrosys::partition::AnomalyKind::MapEnd
 pub ferrosys::partition::AnomalyKind::OutOfRange
+pub ferrosys::partition::AnomalyKind::OverTable
 pub ferrosys::partition::AnomalyKind::Overlap
 pub ferrosys::partition::AnomalyKind::PastEnd
 pub ferrosys::partition::AnomalyKind::PrimaryHeader
@@ -1644,6 +1674,7 @@ pub ferrosys::partition::AnomalyKind::SecondExtended
 pub ferrosys::partition::AnomalyKind::SectorZero
 pub ferrosys::partition::AnomalyKind::StaleGpt
 pub ferrosys::partition::AnomalyKind::UnreadTable
+pub ferrosys::partition::AnomalyKind::Untyped
 pub ferrosys::partition::DiskId::Apm::block_count: u32
 pub ferrosys::partition::DiskId::Apm::block_size: u16
 pub ferrosys::partition::DiskId::Apm::device_id: u16
@@ -1696,6 +1727,13 @@ pub fn ferrosys::Acl::new(entries: Vec<AclEntry>) -> Result<Self, AclError>
 pub fn ferrosys::Attributes::read(meta: Metadata, xattrs: Vec<Xattr>) -> Self
 pub fn ferrosys::Child::new(name: Vec<u8>, kind: NodeKind, node: N) -> Self in impl<N> ferrosys::Child<N>
 pub fn ferrosys::Darwin::compressed(self, form: CompressedFile) -> Self
+pub fn ferrosys::DeletedEntry::name(&self) -> &[u8] /* required */
+pub fn ferrosys::DeletedWalk::directories(&self) -> &[DeletedDirectory<N>] in impl<N, E> ferrosys::DeletedWalk<N, E>
+pub fn ferrosys::DeletedWalk::directory_path(&self, index: usize) -> Vec<u8> in impl<N, E> ferrosys::DeletedWalk<N, E>
+pub fn ferrosys::DeletedWalk::entries(&self) -> &[DeletedWalkEntry<E>] in impl<N, E> ferrosys::DeletedWalk<N, E>
+pub fn ferrosys::DeletedWalk::live_path(&self, index: usize) -> Vec<u8> in impl<N, E> ferrosys::DeletedWalk<N, E>
+pub fn ferrosys::DeletedWalk::path(&self, index: usize) -> Vec<u8> in impl<N, E: DeletedEntry> ferrosys::DeletedWalk<N, E>
+pub fn ferrosys::DeletedWalk::unlisted(&self) -> u64 in impl<N, E> ferrosys::DeletedWalk<N, E>
 pub fn ferrosys::Deviation::is_source_failure(&self) -> bool /* required */
 pub fn ferrosys::Deviation::severity(&self) -> Severity /* required */
 pub fn ferrosys::Deviation::to_finding(&self, unit: u32) -> Finding /* required */
@@ -1768,16 +1806,17 @@ pub fn ferrosys::LayeredSource::layer(self, source: impl Source) -> Self
 pub fn ferrosys::LayeredSource::len(&self) -> usize
 pub fn ferrosys::LayeredSource::new() -> Self
 pub fn ferrosys::LayeredSource::remove(self, path: impl AsRef<[u8]>) -> Result<Self, RemovalError>
-pub fn ferrosys::Manifest::compare(&self, recorded: &str) -> ManifestDifferences
-pub fn ferrosys::Manifest::digest(&mut self, key: &str, content: impl Read) -> std::io::Result<()>
-pub fn ferrosys::Manifest::new() -> Self
-pub fn ferrosys::Manifest::record(&mut self, build: impl FnOnce(&mut Object<'_>))
-pub fn ferrosys::Manifest::source(&mut self, entries: &[SourceEntry]) -> Result<(), ManifestError>
-pub fn ferrosys::Manifest::source_named(&mut self, name: &str, entries: &[SourceEntry]) -> Result<(), ManifestError>
-pub fn ferrosys::Manifest::text(&self) -> String
-pub fn ferrosys::Manifest::tree<T: FsTree>(&mut self, tree: &mut T, synthesis: &Synthesis) -> Result<FidelityReport, TreeError>
-pub fn ferrosys::Manifest::with_digests(digests: impl IntoIterator<Item = DigestAlgorithm>) -> Self
-pub fn ferrosys::ManifestDifferences::is_empty(&self) -> bool
+pub fn ferrosys::Manifest::declared_bytes<T: FsTree>(&self, tree: &mut T, synthesis: &Synthesis) -> Result<u64, TreeError> in impl<W: Write> ferrosys::Manifest<W>
+pub fn ferrosys::Manifest::digest(&mut self, key: &str, content: impl Read) -> std::io::Result<()> in impl<W: Write> ferrosys::Manifest<W>
+pub fn ferrosys::Manifest::digests(self, digests: impl IntoIterator<Item = DigestAlgorithm>) -> Self in impl<W: Write> ferrosys::Manifest<W>
+pub fn ferrosys::Manifest::finish(self) -> std::io::Result<W> in impl<W: Write> ferrosys::Manifest<W>
+pub fn ferrosys::Manifest::record(&mut self, build: impl FnOnce(&mut Object<'_>)) -> std::io::Result<()> in impl<W: Write> ferrosys::Manifest<W>
+pub fn ferrosys::Manifest::source(&mut self, entries: &[SourceEntry]) -> Result<(), ManifestError> in impl<W: Write> ferrosys::Manifest<W>
+pub fn ferrosys::Manifest::source_named(&mut self, name: &str, entries: &[SourceEntry]) -> Result<(), ManifestError> in impl<W: Write> ferrosys::Manifest<W>
+pub fn ferrosys::Manifest::tree<T: FsTree>(&mut self, tree: &mut T, synthesis: &Synthesis) -> Result<FidelityReport, TreeError> in impl<W: Write> ferrosys::Manifest<W>
+pub fn ferrosys::Manifest::tree_with<T: FsTree>(&mut self, tree: &mut T, synthesis: &Synthesis, add: impl FnMut(&T, &T::Node, &mut Object<'_>)) -> Result<FidelityReport, TreeError> in impl<W: Write> ferrosys::Manifest<W>
+pub fn ferrosys::ManifestCheck::finish(self) -> std::io::Result<ManifestDifferences> in impl<R: BufRead> ferrosys::ManifestCheck<R>
+pub fn ferrosys::ManifestCheck::new(recorded: R) -> std::io::Result<Self> in impl<R: BufRead> ferrosys::ManifestCheck<R>
 pub fn ferrosys::Metadata::new(mode: u16, mtime: Timestamp) -> Self
 pub fn ferrosys::Metadata::owned_by(self, uid: u32, gid: u32) -> Self
 pub fn ferrosys::Metadata::with_birth_time(self, btime: Timestamp) -> Self
@@ -1853,7 +1892,7 @@ pub fn ferrosys::fat::Reader::scan(&mut self) -> ScanReport in impl<R: Read + Se
 pub fn ferrosys::fat::Reader::verify_tables(&mut self) -> Result<(), ReadError> in impl<R: Read + Seek> ferrosys::fat::Reader<R>
 pub fn ferrosys::fat::Reader::volume_label(&mut self) -> Result<Option<Vec<u8>>, ReadError> in impl<R: Read + Seek> ferrosys::fat::Reader<R>
 pub fn ferrosys::fat::Reader::walk(&mut self) -> Result<Vec<WalkEntry>, ReadError> in impl<R: Read + Seek> ferrosys::fat::Reader<R>
-pub fn ferrosys::fat::Reader::walk_deleted(&mut self) -> Result<Vec<DeletedWalkEntry<Deleted>>, ReadError> in impl<R: Read + Seek> ferrosys::fat::Reader<R>
+pub fn ferrosys::fat::Reader::walk_deleted(&mut self) -> Result<DeletedWalk<Node, Deleted>, ReadError> in impl<R: Read + Seek> ferrosys::fat::Reader<R>
 pub fn ferrosys::fat::Reader::walk_with<E: From<ReadError>>(&mut self, visit: impl FnMut(&mut Self, WalkEntry) -> Result<(), E>) -> Result<(), E> in impl<R: Read + Seek> ferrosys::fat::Reader<R>
 pub fn ferrosys::fat::ShortNameCharset::decode(self, name: &[u8]) -> Vec<u8>
 pub fn ferrosys::fat::VolumeLabel::from_bytes(name: &[u8]) -> Result<Self, LabelError>
@@ -1911,6 +1950,7 @@ pub mod ferrosys::partition
 pub struct ferrosys::AcceptedLoss(/* private */)
 pub struct ferrosys::Acl { /* private fields */ }
 pub struct ferrosys::AclEntry
+pub struct ferrosys::DeletedWalk<N, E> { /* private fields */ }
 pub struct ferrosys::Digest(/* private */)
 pub struct ferrosys::DirectorySink { /* private fields */ }
 pub struct ferrosys::DirectorySource { /* private fields */ }
@@ -1921,7 +1961,8 @@ pub struct ferrosys::FindingReport { /* private fields */ }
 pub struct ferrosys::ImageFile { /* private fields */ }
 pub struct ferrosys::ImageSource { /* private fields */ }
 pub struct ferrosys::LayeredSource { /* private fields */ }
-pub struct ferrosys::Manifest { /* private fields */ }
+pub struct ferrosys::Manifest<W> { /* private fields */ }
+pub struct ferrosys::ManifestCheck<R> { /* private fields */ }
 pub struct ferrosys::PassedDeviations { /* private fields */ }
 pub struct ferrosys::ScanReport<A> { /* private fields */ }
 pub struct ferrosys::Timestamp
@@ -1943,6 +1984,7 @@ pub struct ferrosys::fat::ondisk::VolumeInfo
 pub struct ferrosys::json::Array<'a> { /* private fields */ }
 pub struct ferrosys::json::Object<'a> { /* private fields */ }
 pub struct ferrosys::partition::Guid(/* private */)
+pub trait ferrosys::DeletedEntry: Sealed
 pub trait ferrosys::Deviation
 pub trait ferrosys::FsTree
 pub trait ferrosys::NamedChoice: Copy + Sized + 'static

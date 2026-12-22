@@ -50,6 +50,7 @@
 #[non_exhaustive] pub ferrosys::DetectError::NotClaimed
 #[non_exhaustive] pub ferrosys::DetectError::Partitioned
 #[non_exhaustive] pub ferrosys::ManifestError::Content
+#[non_exhaustive] pub ferrosys::ManifestError::Write
 #[non_exhaustive] pub ferrosys::OpenError::Refused
 #[non_exhaustive] pub ferrosys::RemovalError::NotHeld
 #[non_exhaustive] pub ferrosys::TreeError::Io
@@ -119,7 +120,9 @@
 #[non_exhaustive] pub ferrosys::btrfs::ReadError::BootstrapConflict
 #[non_exhaustive] pub ferrosys::btrfs::ReadError::ChunkOverlap
 #[non_exhaustive] pub ferrosys::btrfs::ReadError::DataChecksum
+#[non_exhaustive] pub ferrosys::btrfs::ReadError::EntryCopies
 #[non_exhaustive] pub ferrosys::btrfs::ReadError::EntryType
+#[non_exhaustive] pub ferrosys::btrfs::ReadError::ExtentBytes
 #[non_exhaustive] pub ferrosys::btrfs::ReadError::FileTooLarge
 #[non_exhaustive] pub ferrosys::btrfs::ReadError::HostileName
 #[non_exhaustive] pub ferrosys::btrfs::ReadError::Io
@@ -244,7 +247,6 @@ impl Clone for ferrosys::FindingReport
 impl Clone for ferrosys::ImageFile
 impl Clone for ferrosys::LayeredSource
 impl Clone for ferrosys::Limits
-impl Clone for ferrosys::Manifest
 impl Clone for ferrosys::ManifestDifferences
 impl Clone for ferrosys::ManifestError
 impl Clone for ferrosys::Metadata
@@ -458,7 +460,6 @@ impl Debug for ferrosys::FindingReport
 impl Debug for ferrosys::ImageFile
 impl Debug for ferrosys::LayeredSource
 impl Debug for ferrosys::Limits
-impl Debug for ferrosys::Manifest
 impl Debug for ferrosys::ManifestDifferences
 impl Debug for ferrosys::ManifestError
 impl Debug for ferrosys::Metadata
@@ -569,7 +570,6 @@ impl Default for ferrosys::FidelityReport
 impl Default for ferrosys::FindingReport
 impl Default for ferrosys::LayeredSource
 impl Default for ferrosys::Limits
-impl Default for ferrosys::Manifest
 impl Default for ferrosys::ManifestDifferences
 impl Default for ferrosys::OpenOptions
 impl Default for ferrosys::PassedDeviations
@@ -637,7 +637,6 @@ impl Eq for ferrosys::Finding
 impl Eq for ferrosys::FindingReport
 impl Eq for ferrosys::ImageFile
 impl Eq for ferrosys::Limits
-impl Eq for ferrosys::Manifest
 impl Eq for ferrosys::ManifestDifferences
 impl Eq for ferrosys::ManifestError
 impl Eq for ferrosys::Metadata
@@ -756,6 +755,7 @@ impl From<&str> for ferrosys::FileContent
 impl From<DetectError> for ferrosys::DetectError
 impl From<DetectError> for ferrosys::OpenError
 impl From<Error> for ferrosys::DetectError
+impl From<Error> for ferrosys::ManifestError
 impl From<Error> for ferrosys::btrfs::FormatError
 impl From<Error> for ferrosys::btrfs::ReadError
 impl From<Error> for ferrosys::partition::LocateError
@@ -827,7 +827,6 @@ impl PartialEq for ferrosys::Finding
 impl PartialEq for ferrosys::FindingReport
 impl PartialEq for ferrosys::ImageFile
 impl PartialEq for ferrosys::Limits
-impl PartialEq for ferrosys::Manifest
 impl PartialEq for ferrosys::ManifestDifferences
 impl PartialEq for ferrosys::ManifestError
 impl PartialEq for ferrosys::Metadata
@@ -949,7 +948,10 @@ impl<N: Eq> Eq for ferrosys::Child<N>
 impl<N: Eq> Eq for ferrosys::TreeEntry<N>
 impl<N: PartialEq> PartialEq for ferrosys::Child<N>
 impl<N: PartialEq> PartialEq for ferrosys::TreeEntry<N>
+impl<R: BufRead> Write for ferrosys::ManifestCheck<R>
+impl<R: Debug> Debug for ferrosys::ManifestCheck<R>
 impl<R: Read + Seek> FsTree for ferrosys::btrfs::Reader<R>
+impl<W: Debug> Debug for ferrosys::Manifest<W>
 impl<const N: usize> From<&[u8; N]> for ferrosys::FileContent
 pub const <ferrosys::DigestAlgorithm as NamedChoice>::NAMES: &'static [Self]
 pub const <ferrosys::Severity as NamedChoice>::NAMES: &'static [Self]
@@ -978,6 +980,7 @@ pub const ferrosys::FidelityReport::MAX_RECORDS: usize
 pub const ferrosys::FindingReport::MAX_FINDINGS: usize
 pub const ferrosys::MANIFEST_SCHEMA_VERSION: u64
 pub const ferrosys::MAX_SYMLINK_HOPS: u32
+pub const ferrosys::ManifestDifferences::MAX_TEXT: usize
 pub const ferrosys::NamedChoice::NAMES: &'static [Self]
 pub const ferrosys::PassedDeviations::MAX: usize
 pub const ferrosys::Property::ALL: &'static [Property]
@@ -1195,6 +1198,7 @@ pub const ferrosys::btrfs::ondisk::objectid::FREE_SPACE: u64
 pub const ferrosys::btrfs::ondisk::objectid::FREE_SPACE_TREE: u64
 pub const ferrosys::btrfs::ondisk::objectid::FS_TREE: u64
 pub const ferrosys::btrfs::ondisk::objectid::LAST_FREE: u64
+pub const ferrosys::btrfs::ondisk::objectid::ORPHAN: u64
 pub const ferrosys::btrfs::ondisk::objectid::QUOTA_TREE: u64
 pub const ferrosys::btrfs::ondisk::objectid::RAID_STRIPE_TREE: u64
 pub const ferrosys::btrfs::ondisk::objectid::REMAP_TREE: u64
@@ -1232,6 +1236,11 @@ pub const fn ferrosys::Limits::max_file_bytes(self, max: u64) -> Self
 pub const fn ferrosys::Limits::max_findings(self, max: usize) -> Self
 pub const fn ferrosys::Limits::max_walk_entries(self, max: usize) -> Self
 pub const fn ferrosys::Limits::new() -> Self
+pub const fn ferrosys::Manifest::budget(self, bytes: u64) -> Self in impl<W: Write> ferrosys::Manifest<W>
+pub const fn ferrosys::Manifest::new(out: W) -> Self in impl<W: Write> ferrosys::Manifest<W>
+pub const fn ferrosys::ManifestCheck::any_version(self) -> Self in impl<R: BufRead> ferrosys::ManifestCheck<R>
+pub const fn ferrosys::ManifestDifferences::is_empty(&self) -> bool
+pub const fn ferrosys::ManifestDifferences::lines(&self) -> u64
 pub const fn ferrosys::OpenOptions::base(self, base: u64) -> Self
 pub const fn ferrosys::OpenOptions::len(self, len: u64) -> Self
 pub const fn ferrosys::OpenOptions::limits(self, limits: Limits) -> Self
@@ -1456,10 +1465,15 @@ pub ferrosys::Limits::max_file_bytes: u64
 pub ferrosys::Limits::max_findings: usize
 pub ferrosys::Limits::max_walk_entries: usize
 pub ferrosys::ManifestDifferences::added: Vec<String>
+pub ferrosys::ManifestDifferences::more_added: u64
+pub ferrosys::ManifestDifferences::more_removed: u64
+pub ferrosys::ManifestDifferences::recorded_version: Option<String>
 pub ferrosys::ManifestDifferences::removed: Vec<String>
 pub ferrosys::ManifestError::Content::kind: std::io::ErrorKind
 pub ferrosys::ManifestError::Content::message: String
 pub ferrosys::ManifestError::Content::path: Vec<u8>
+pub ferrosys::ManifestError::Write::kind: std::io::ErrorKind
+pub ferrosys::ManifestError::Write::message: String
 pub ferrosys::Metadata::atime: crate::time::Timestamp
 pub ferrosys::Metadata::btime: Option<crate::time::Timestamp>
 pub ferrosys::Metadata::ctime: crate::time::Timestamp
@@ -1759,10 +1773,18 @@ pub ferrosys::btrfs::ReadError::BadXattr::tree: u64
 pub ferrosys::btrfs::ReadError::BootstrapConflict::logical: u64
 pub ferrosys::btrfs::ReadError::ChunkOverlap::logical: u64
 pub ferrosys::btrfs::ReadError::DataChecksum::logical: u64
+pub ferrosys::btrfs::ReadError::EntryCopies::directory: u64
+pub ferrosys::btrfs::ReadError::EntryCopies::fault: &'static str
+pub ferrosys::btrfs::ReadError::EntryCopies::name: Vec<u8>
+pub ferrosys::btrfs::ReadError::EntryCopies::tree: u64
 pub ferrosys::btrfs::ReadError::EntryType::directory: u64
 pub ferrosys::btrfs::ReadError::EntryType::inode: u64
 pub ferrosys::btrfs::ReadError::EntryType::name: Vec<u8>
 pub ferrosys::btrfs::ReadError::EntryType::tree: u64
+pub ferrosys::btrfs::ReadError::ExtentBytes::held: u64
+pub ferrosys::btrfs::ReadError::ExtentBytes::inode: u64
+pub ferrosys::btrfs::ReadError::ExtentBytes::recorded: u64
+pub ferrosys::btrfs::ReadError::ExtentBytes::tree: u64
 pub ferrosys::btrfs::ReadError::FileTooLarge::cap: u64
 pub ferrosys::btrfs::ReadError::FileTooLarge::inode: u64
 pub ferrosys::btrfs::ReadError::FileTooLarge::size: u64
@@ -2082,11 +2104,13 @@ pub ferrosys::partition::Anomaly::severity: crate::finding::Severity
 pub ferrosys::partition::AnomalyKind::BackupHeader
 pub ferrosys::partition::AnomalyKind::BackupPlacement
 pub ferrosys::partition::AnomalyKind::Chain
+pub ferrosys::partition::AnomalyKind::ChainLayout
 pub ferrosys::partition::AnomalyKind::HeadersDisagree
 pub ferrosys::partition::AnomalyKind::HybridMbr
 pub ferrosys::partition::AnomalyKind::MapCount
 pub ferrosys::partition::AnomalyKind::MapEnd
 pub ferrosys::partition::AnomalyKind::OutOfRange
+pub ferrosys::partition::AnomalyKind::OverTable
 pub ferrosys::partition::AnomalyKind::Overlap
 pub ferrosys::partition::AnomalyKind::PastEnd
 pub ferrosys::partition::AnomalyKind::PrimaryHeader
@@ -2095,6 +2119,7 @@ pub ferrosys::partition::AnomalyKind::SecondExtended
 pub ferrosys::partition::AnomalyKind::SectorZero
 pub ferrosys::partition::AnomalyKind::StaleGpt
 pub ferrosys::partition::AnomalyKind::UnreadTable
+pub ferrosys::partition::AnomalyKind::Untyped
 pub ferrosys::partition::DiskId::Apm::block_count: u32
 pub ferrosys::partition::DiskId::Apm::block_size: u16
 pub ferrosys::partition::DiskId::Apm::device_id: u16
@@ -2207,16 +2232,17 @@ pub fn ferrosys::LayeredSource::layer(self, source: impl Source) -> Self
 pub fn ferrosys::LayeredSource::len(&self) -> usize
 pub fn ferrosys::LayeredSource::new() -> Self
 pub fn ferrosys::LayeredSource::remove(self, path: impl AsRef<[u8]>) -> Result<Self, RemovalError>
-pub fn ferrosys::Manifest::compare(&self, recorded: &str) -> ManifestDifferences
-pub fn ferrosys::Manifest::digest(&mut self, key: &str, content: impl Read) -> std::io::Result<()>
-pub fn ferrosys::Manifest::new() -> Self
-pub fn ferrosys::Manifest::record(&mut self, build: impl FnOnce(&mut Object<'_>))
-pub fn ferrosys::Manifest::source(&mut self, entries: &[SourceEntry]) -> Result<(), ManifestError>
-pub fn ferrosys::Manifest::source_named(&mut self, name: &str, entries: &[SourceEntry]) -> Result<(), ManifestError>
-pub fn ferrosys::Manifest::text(&self) -> String
-pub fn ferrosys::Manifest::tree<T: FsTree>(&mut self, tree: &mut T, synthesis: &Synthesis) -> Result<FidelityReport, TreeError>
-pub fn ferrosys::Manifest::with_digests(digests: impl IntoIterator<Item = DigestAlgorithm>) -> Self
-pub fn ferrosys::ManifestDifferences::is_empty(&self) -> bool
+pub fn ferrosys::Manifest::declared_bytes<T: FsTree>(&self, tree: &mut T, synthesis: &Synthesis) -> Result<u64, TreeError> in impl<W: Write> ferrosys::Manifest<W>
+pub fn ferrosys::Manifest::digest(&mut self, key: &str, content: impl Read) -> std::io::Result<()> in impl<W: Write> ferrosys::Manifest<W>
+pub fn ferrosys::Manifest::digests(self, digests: impl IntoIterator<Item = DigestAlgorithm>) -> Self in impl<W: Write> ferrosys::Manifest<W>
+pub fn ferrosys::Manifest::finish(self) -> std::io::Result<W> in impl<W: Write> ferrosys::Manifest<W>
+pub fn ferrosys::Manifest::record(&mut self, build: impl FnOnce(&mut Object<'_>)) -> std::io::Result<()> in impl<W: Write> ferrosys::Manifest<W>
+pub fn ferrosys::Manifest::source(&mut self, entries: &[SourceEntry]) -> Result<(), ManifestError> in impl<W: Write> ferrosys::Manifest<W>
+pub fn ferrosys::Manifest::source_named(&mut self, name: &str, entries: &[SourceEntry]) -> Result<(), ManifestError> in impl<W: Write> ferrosys::Manifest<W>
+pub fn ferrosys::Manifest::tree<T: FsTree>(&mut self, tree: &mut T, synthesis: &Synthesis) -> Result<FidelityReport, TreeError> in impl<W: Write> ferrosys::Manifest<W>
+pub fn ferrosys::Manifest::tree_with<T: FsTree>(&mut self, tree: &mut T, synthesis: &Synthesis, add: impl FnMut(&T, &T::Node, &mut Object<'_>)) -> Result<FidelityReport, TreeError> in impl<W: Write> ferrosys::Manifest<W>
+pub fn ferrosys::ManifestCheck::finish(self) -> std::io::Result<ManifestDifferences> in impl<R: BufRead> ferrosys::ManifestCheck<R>
+pub fn ferrosys::ManifestCheck::new(recorded: R) -> std::io::Result<Self> in impl<R: BufRead> ferrosys::ManifestCheck<R>
 pub fn ferrosys::Metadata::new(mode: u16, mtime: Timestamp) -> Self
 pub fn ferrosys::Metadata::owned_by(self, uid: u32, gid: u32) -> Self
 pub fn ferrosys::Metadata::with_birth_time(self, btime: Timestamp) -> Self
@@ -2484,7 +2510,8 @@ pub struct ferrosys::FindingReport { /* private fields */ }
 pub struct ferrosys::ImageFile { /* private fields */ }
 pub struct ferrosys::ImageSource { /* private fields */ }
 pub struct ferrosys::LayeredSource { /* private fields */ }
-pub struct ferrosys::Manifest { /* private fields */ }
+pub struct ferrosys::Manifest<W> { /* private fields */ }
+pub struct ferrosys::ManifestCheck<R> { /* private fields */ }
 pub struct ferrosys::PassedDeviations { /* private fields */ }
 pub struct ferrosys::ScanReport<A> { /* private fields */ }
 pub struct ferrosys::Timestamp
