@@ -4569,12 +4569,16 @@ unlink /Frag/gap_a.bin
 write /Frag/fragmented.bin 20000 10
 ";
 
-    /// What is removed, and the file written after.
+    /// The file removed from the directory that is removed after it. Removing it sets the
+    /// directory's modify time, so what the directory's own set holds when it is removed is
+    /// read between the two.
+    const EMPTY: &str = "unlink /Photos_Folder/inner_picture.jpg\n";
+
+    /// What else is removed, and the file written after.
     const REMOVE: &str = "\
 unlink /Long_Name_Report.txt
 unlink /short.txt
 unlink /Docs/report_draft.doc
-unlink /Photos_Folder/inner_picture.jpg
 rmdir /Photos_Folder
 unlink /Frag/fragmented.bin
 write /Fresh/over.bin 6000 99
@@ -4651,7 +4655,7 @@ write /Fresh/over.bin 6000 99
         exfat_populate(&image, BUILD).expect("build the tree");
 
         let mut before = Reader::open(File::open(&image).expect("open")).expect("strict open");
-        let live = entries(&mut before);
+        let mut live = entries(&mut before);
         drop(before);
         // The premise of the chained case: the file written into the gap is a chain, and every
         // other file is declared consecutive.
@@ -4665,6 +4669,13 @@ write /Fresh/over.bin 6000 99
             );
         }
 
+        exfat_populate(&image, EMPTY).expect("empty the directory");
+        let mut emptied = Reader::open(File::open(&image).expect("open")).expect("strict open");
+        let folder = entries(&mut emptied)
+            .remove("/Photos_Folder")
+            .expect("the directory is still there");
+        drop(emptied);
+        live.insert("/Photos_Folder".to_owned(), folder);
         exfat_populate(&image, REMOVE).expect("remove from the tree");
         fsck_exfat_clean(&image).expect("the volume is sound after the removals");
         let boot = Boot::parse(&read_at(&image, 0, 512));
