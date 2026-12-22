@@ -448,7 +448,7 @@ impl<R: Read + Seek> Reader<R> {
                 let fault = "its root item names another directory as the root of its tree";
                 self.keep_fault(ReadError::BadSubvolume { tree: id, fault })?;
             }
-            let fault = match self.inode(id, root_dir) {
+            let fault = match self.inode_record(id, root_dir) {
                 Ok(node) if node.is_dir() => None,
                 Ok(_) => Some("its tree records its root directory as another kind of file"),
                 Err(ReadError::MissingInode { .. }) => Some("its tree holds no root directory"),
@@ -670,7 +670,7 @@ impl<R: Read + Seek> Reader<R> {
     /// [`ReadError::MissingInode`] where the tree holds no record of its own root directory.
     pub fn root(&mut self) -> Result<Node, ReadError> {
         let top = self.top.clone();
-        self.inode(top.id, top.root_dir)
+        self.inode_record(top.id, top.root_dir)
     }
 
     /// One inode of one subvolume.
@@ -678,8 +678,18 @@ impl<R: Read + Seek> Reader<R> {
     /// # Errors
     ///
     /// [`ReadError::MissingTree`] where the filesystem has no such subvolume, and
-    /// [`ReadError::MissingInode`] where that subvolume's tree holds no such inode.
+    /// [`ReadError::MissingInode`] where that subvolume's tree holds no such inode. Under a
+    /// strict read, [`ReadError::BadInodeType`] where the inode records no file type.
     pub fn inode(&mut self, tree: u64, inode: u64) -> Result<Node, ReadError> {
+        let node = self.inode_record(tree, inode)?;
+        if let Some(fault) = typeless(&node) {
+            self.volume.pass(fault)?;
+        }
+        Ok(node)
+    }
+
+    /// One inode of one subvolume, as its record is.
+    fn inode_record(&mut self, tree: u64, inode: u64) -> Result<Node, ReadError> {
         let root = self.tree_root(tree)?;
         let key = DiskKey::new(inode, ItemType::INODE_ITEM, 0);
         let found = self
@@ -1848,7 +1858,7 @@ impl<R: Read + Seek> Reader<R> {
     ) {
         let tree = view.tree;
         match location.kind {
-            ItemType::INODE_ITEM => match self.inode(tree, location.objectid) {
+            ItemType::INODE_ITEM => match self.inode_record(tree, location.objectid) {
                 Ok(node) => {
                     if !records_type_of(kind, &node) {
                         view.refused(
@@ -2640,14 +2650,8 @@ impl<R: Read + Seek> Reader<R> {
         let tree = dir.tree;
         match location.kind {
             ItemType::INODE_ITEM => {
-                let node = self.inode(tree, location.objectid)?;
-                let mode = node.item.mode_type();
-                if entry_type_of(mode).is_none() {
-                    let fault = ReadError::BadInodeType {
-                        tree,
-                        inode: node.inode,
-                        file_type: mode,
-                    };
+                let node = self.inode_record(tree, location.objectid)?;
+                if let Some(fault) = typeless(&node) {
                     self.pass_at(fault, at)?;
                 } else if !records_type_of(kind, &node) {
                     self.volume.pass(ReadError::EntryType {
@@ -2685,7 +2689,7 @@ impl<R: Read + Seek> Reader<R> {
                         sub.parent == Some(tree) && sub.parent_dir == dir.inode && sub.name == name;
                     let root_dir = sub.root_dir;
                     if (linked_here || self.adrift.contains(&id)) && !self.rootless.contains(&id) {
-                        return self.inode(id, root_dir);
+                        return self.inode_record(id, root_dir);
                     }
                 }
                 let mut item = dir.item;
@@ -3079,6 +3083,18 @@ fn entry_copies(dir: &Node, name: &[u8], fault: &'static str) -> ReadError {
     }
 }
 
+/// What is wrong with the file type `node` records, where it names none.
+fn typeless(node: &Node) -> Option<ReadError> {
+    let file_type = node.item.mode_type();
+    entry_type_of(file_type)
+        .is_none()
+        .then_some(ReadError::BadInodeType {
+            tree: node.tree,
+            inode: node.inode,
+            file_type,
+        })
+}
+
 /// Whether an entry recording `kind` agrees with what `node`, which it names, is. An entry that
 /// records no type says nothing to disagree with, and neither does a mode that names none.
 fn records_type_of(kind: DirEntryType, node: &Node) -> bool {
@@ -3466,7 +3482,7 @@ impl<R: Read + Seek> crate::resolve::Resolve for Reader<R> {
     }
 
     fn node_at(&mut self, (tree, inode): (u64, u64)) -> Result<Node, ReadError> {
-        self.inode(tree, inode)
+        self.inode_record(tree, inode)
     }
 
     fn is_directory(&self, node: &Node) -> bool {
@@ -5669,6 +5685,24 @@ mod tests {
             .read_into(&node, 5000, &mut buf)
             .expect("a read from the middle of an extent");
         assert!(buf.iter().all(|&b| b == DATA_BYTE));
+    }
+
+    #[test]
+    fn an_inode_asked_for_by_number_is_held_to_its_file_type() {
+        let forge = hostile("an inode of no file type");
+        assert!(matches!(
+            open(&forge).inode(objectid::FS_TREE, 257),
+            Err(ReadError::BadInodeType { inode: 257, .. })
+        ));
+        let mut lenient = open_leniently(&forge);
+        assert_eq!(
+            lenient
+                .inode(objectid::FS_TREE, 257)
+                .expect("read on")
+                .inode,
+            257
+        );
+        assert_eq!(passed(&lenient).len(), 1, "{:?}", passed(&lenient));
     }
 
     #[test]
