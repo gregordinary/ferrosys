@@ -701,11 +701,12 @@ written to it.
 A `ManifestCheck` reads the recorded manifest beside the one written into it, and holds neither.
 Its `finish` answers the lines that differ. `removed` holds the recorded lines the other lacks,
 and `added` the lines it holds that the record does not. A changed file is two lines, its entry
-before and after, beside the image's. The two lists hold a mebibyte of text between them, and
-`more_removed` and `more_added` count the lines past it. `any_version` lets another version of the
-crate have recorded it. A manifest records
-no checker's verdict and no right to redistribute the image. Those are the caller's to keep
-beside it.
+before and after, beside the image's.
+
+The two lists hold a mebibyte of text between them, and `more_removed` and `more_added` count the
+lines past it. `any_version` lets another version of the crate have recorded it. A manifest
+records no checker's verdict and no right to redistribute the image. Those are the caller's to
+keep beside it.
 
 ## Formatting a FAT volume
 
@@ -1116,8 +1117,8 @@ Five parts of a tree take privileges:
 - A device node needs `CAP_MKNOD`.
 - Setting a recorded owner needs `CAP_CHOWN`, and in a user namespace an id the namespace maps.
 - An extended attribute in the `security` or `trusted` namespace is the host's to write.
-- An ACL that names a user or a group, and a file capability that names a root user, are set
-  in a user namespace only where the namespace maps the id.
+- An ACL can name a user or a group, and a file capability a root user. In a user namespace, one
+  that does is set only where the namespace maps the id.
 - A destination filesystem with no notion of a second name for a node refuses a hard link.
 
 By default a host that refuses any of them is `HostError::Unprivileged`, naming the entry.
@@ -2464,12 +2465,13 @@ nothing said. So opening a filesystem holds each subvolume to it. A strict open 
 filesystem, and a lenient one enters the subvolume at the entry that names it. The same goes
 for a subvolume whose tree holds no root directory, which a lenient read shows as empty.
 
-The two copies of an entry say the same thing. A strict `read_dir` or walk refuses an entry
-only one of them holds, or whose copies name two different things, as
-`ReadError::EntryCopies`, and a strict `lookup` refuses one it finds that the directory does
-not list the same. A name with no `DIR_ITEM` is one `lookup` does not find. A lenient read
-records the disagreement, lists what the `DIR_INDEX` says, and looks up what the `DIR_ITEM`
-says. `scan` reports it with the name.
+The two copies of an entry say the same thing. A strict `read_dir` or walk refuses an entry only
+one of them holds, or whose copies name two different things. The refusal is
+`ReadError::EntryCopies`. A strict `lookup` refuses in the same way one it finds that the
+directory does not list the same. A name with no `DIR_ITEM` is one `lookup` does not find.
+
+A lenient read records the disagreement, lists what the `DIR_INDEX` says, and looks up what the
+`DIR_ITEM` says. `scan` reports it with the name.
 
 An entry also records what type of file it names. A strict read refuses one that disagrees
 with the inode. A lenient read takes the inode's word, and passes over a name that leads to
@@ -2530,9 +2532,9 @@ integrity severity, since one copy of the filesystem's own metadata is damaged.
 type with the count. A used filesystem carries thousands of records of a handful of types
 nothing here interprets. A report with one entry per record is a report nobody reads.
 
-**A file no name leads to**. Every inode records the names it has, and one that records none is
-a file no path reaches. An inode the filesystem lists as being deleted is not reported: it is
-what a file unlinked while open leaves until the last handle on it closes.
+**A file no name leads to**. Every inode records the names it has, and one that records none is a
+file no path reaches. An inode the filesystem lists as being deleted is not reported. A file
+unlinked while open leaves one until the last handle on it closes.
 
 A finding from this family carries no byte offset, and that is deliberate. Every address it
 reports is logical, and the byte one sits at is on the far side of the chunk map. A finding
@@ -2792,14 +2794,16 @@ case-folded on a volume whose names fold case.
 A file's content is its data stream's extents. A hole is an extent at block zero and reads as
 zeros, and a window no extent covers is refused.
 
-A file macOS compressed keeps its content after its compression header or in its resource
-fork instead, and is read through that. The header is followed by one chunk, or the fork by a
-chunk table and then each 64 KiB chunk. Each chunk is a zlib, LZVN, LZFSE or LZBITMAP stream,
-read under that algorithm's feature. Or it is the content itself after the marker byte
-`0xCC`, which every build reads. A compression type this build does not decode is refused by
-its number rather than read as the file's empty data stream. Where a feature compiles its
-decoder, the refusal names that feature. A chunk holding an LZFSE block of a kind the decoder
-does not read is refused the same way, as `ReadError::UnsupportedChunk`.
+A file macOS compressed keeps its content after its compression header or in its resource fork
+instead, and is read through that. The header is followed by one chunk, or the fork by a chunk
+table and then each 64 KiB chunk. Each chunk is a zlib, LZVN, LZFSE or LZBITMAP stream, read
+under that algorithm's feature. Or it is the content itself after the marker byte `0xCC`, which
+every build reads.
+
+A compression type this build does not decode is refused by its number rather than read as the
+file's empty data stream. Where a feature compiles its decoder, the refusal names that feature. A
+chunk holding an LZFSE block of a kind the decoder does not read is refused the same way, as
+`ReadError::UnsupportedChunk`.
 
 A volume's snapshots are views of it. `snapshots` lists them, and a volume opened at one
 reads as that snapshot keeps it:
@@ -3130,9 +3134,9 @@ offset. Where the offset is shared, its condition is the magic plus whatever the
 requires that the collision cannot satisfy.
 
 `detect` answers with one family, and refuses an image two claim as `DetectError::Ambiguous`.
-`detect_all` answers with every claim. Each asks what an image *is*, not whether it is sound,
-and classifies leniently, so an image with a quirk a strict read would refuse still answers
-here. `Reader` and `scan` are what say whether a filesystem is well-formed.
+`detect_all` answers with every claim. Each asks what an image *is*, not whether it is sound, and
+classifies leniently. So an image with a quirk a strict read would refuse still answers here.
+`Reader` and `scan` are what say whether a filesystem is well-formed.
 
 Recognizing a filesystem and reading one are separate capabilities, and a build carries
 both for every family it compiles in. `open` reaches a reader for whatever `detect` names.

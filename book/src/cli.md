@@ -59,7 +59,7 @@ filesystem could be formed at all:
 | Code | Meaning                                                              |
 | ---- | -------------------------------------------------------------------- |
 | `0`  | The command did what it was asked, and any filesystem it read is sound. |
-| `1`  | The command did what it was asked, by reading the filesystem on past what `--strict` refuses, or by reading deleted files whose clusters may not hold them whole. |
+| `1`  | The command did what it was asked, by reading the filesystem on past what `--strict` refuses, or by reading deleted files whose clusters are not known to hold them whole. |
 | `4`  | A filesystem was read, and it is bad. Or a run wrote or read an image that is not the one `--check-manifest` records. |
 | `8`  | The command could not be carried out. The host got in the way, the bytes are no filesystem, a cap stopped a read, or the request is beyond the build or family. |
 | `16` | The command line could not be understood.                              |
@@ -210,7 +210,7 @@ file. While `--force` replaces an image, the disk holds both.
 
 A run stopped by a signal leaves the path as it was too, and the temporary file beside it. Its
 name is `.ferrosys-`, sixteen hexadecimal digits, and `.tmp`. No later run removes it, since
-another run may be writing one like it. It is yours to delete once no run is writing in that
+another run can be writing one like it. It is yours to delete once no run is writing in that
 directory.
 
 An archive named by path and a walked tree are read while the image is written. A destination
@@ -340,9 +340,9 @@ reach a known target, and `--grow none` reserves nothing. What is reserved belon
 is refused.
 
 A target the reservation cannot reach from the filesystem's size is refused. The blocks hold
-descriptors for a fixed number of groups past the ones there are, and at a 1024-byte block that
-is 32 GiB of growth, or 64 GiB without `64bit`. `--size auto` sizes for the contents, and refuses
-such a target as a named size does.
+descriptors for a fixed number of groups past the ones there are. At a 1024-byte block that is 32
+GiB of growth, or 64 GiB without `64bit`. `--size auto` sizes for the contents, and refuses such
+a target as a named size does.
 
 The reservation has a copy beside the superblock and each of its backups, so it costs its
 size times the copies. At a 4096-byte block, `max` costs 1.6% of a filesystem of one group,
@@ -557,12 +557,14 @@ ferrosys: esp.manifest: the image and what it was made from are not what it reco
 + {"image":{"bytes":67108864,"sha256":"76ef8af7..."}}
 ```
 
-A line marked `-` is in FILE and not in this run's manifest, and one marked `+` is the other
-way round. Up to a mebibyte of them is named, and the rest are counted. A line that differs is a
-failing verdict, and the run exits 4. The image is written either way. The first line is one of
-them: another version of the tool may write another image. The arguments are compared as given, so a path among them is compared as typed:
-run the recipe from the same directory. A manifest records no checker's verdict and no right
-to redistribute the image. Those are yours to keep beside it.
+A line marked `-` is in FILE and not in this run's manifest, and one marked `+` is the other way
+round. Up to a mebibyte of them is named, and the rest are counted. A line that differs is a
+failing verdict, and the run exits 4. The image is written either way.
+
+The first line is one of those compared, since another version of the tool can write another
+image. The arguments are compared as given, so a path among them is compared as typed: run the
+recipe from the same directory. A manifest records no checker's verdict and no right to
+redistribute the image. Those are yours to keep beside it.
 
 ### Writing a FAT volume
 
@@ -1020,9 +1022,9 @@ A body gives what the volume records of its own use as well, which differs by fa
   newest first. Each has its version, a time, and the last transaction it wrote. The times the
   volume was last modified and last unmounted follow.
 
-A mount, a send, a receive or an unmount the volume does not record has no row in the table, and
-its time is `0` in the JSON report. The times ext was created, last written and last checked
-always have a row, and one the filesystem holds as `0` prints as 1970-01-01T00:00:00Z.
+A mount, a send, a receive or an unmount the volume does not record has no row in the table. Its
+time is `0` in the JSON report. The times ext was created, last written and last checked always
+have a row, and one the filesystem holds as `0` prints as 1970-01-01T00:00:00Z.
 
 So a tool that only wants to know what an image is, and whether it is sound, reads the head
 and stops:
@@ -1506,8 +1508,8 @@ Five parts of a tree need privileges:
 - A device node needs `CAP_MKNOD`.
 - Setting a recorded owner needs `CAP_CHOWN`, and in a user namespace an id the namespace maps.
 - An extended attribute in the `security` or `trusted` namespace is the host's to write.
-- An ACL that names a user or a group, and a file capability that names a root user, are set
-  in a user namespace only where the namespace maps the id.
+- An ACL can name a user or a group, and a file capability a root user. In a user namespace, one
+  that does is set only where the namespace maps the id.
 - A destination filesystem with no notion of a second name for a node refuses a hard link.
 
 An unprivileged run therefore stops at the first of them and names it. That is the right
@@ -1897,9 +1899,9 @@ is what the last file to have it left. The report gives the time that file was d
 `Deleted:` and `dtime`, where the record holds one. An inode whose slot of the inode table was
 never written has no record, and its report is its number and `In use: no`.
 
-The blocks such a record names may belong to another file since. So `--cat-inode` of an inode
-not in use writes what those blocks hold, names the inode on the standard error, and exits 1.
-With `--strict` it writes nothing and exits 8.
+Another file can hold the blocks such a record names. So `--cat-inode` of an inode not in use
+writes what those blocks hold, names the inode on the standard error, and exits 1. With
+`--strict` it writes nothing and exits 8.
 
 A btrfs numbers its inodes in each subvolume apart. Its reports give the subvolume beside the
 number, and `SUBVOLUME:N` names one of that subvolume. A number alone is one of the top-level
@@ -1923,12 +1925,12 @@ ferrosys extract disk.img --offset 1M --length 512M --manifest disk.manifest
 {"read":{"lenient":false,"deviations":0,"more_deviations":false}}
 ```
 
-`arguments` holds the arguments as given, without the image's path and the two manifest
-options. `image` is the length and SHA-256 of the bytes the filesystem is read from. They are
-the region `--offset` and `--length` name, the partition `--partition` names, or the whole file.
-Each entry of the tree an extraction writes follows, in the order the image is walked, with the
-fields `format --manifest` gives an entry of its source. `read` says how the filesystem was read,
-as a JSON listing ends by saying.
+`arguments` holds the arguments as given, without the image's path and the two manifest options.
+`image` is the length and SHA-256 of the bytes the filesystem is read from. They are the region
+`--offset` and `--length` name, the partition `--partition` names, or the whole file. Each entry
+of the tree an extraction writes follows, in the order the image is walked. It has the fields
+`format --manifest` gives an entry of its source. `read` says how the filesystem was read, as a
+JSON listing ends by saying.
 
 Each line is written as the walk reaches its entry, so a manifest of any length costs the memory
 of a listing. `-` writes it to the standard output. A file already at FILE is replaced, once the
@@ -1999,8 +2001,8 @@ in its place, a character no short name holds.
 On exFAT the mark clears the in-use bit of each entry of the file's set. The set's checksum
 still covers what is left. `intact` says whether it holds with the bits set back.
 
-This is what the Linux kernel and the tools this project tests with leave behind. A system that
-also clears part of an entry's first cluster as it deletes sends the recovery to another
+This is what the Linux kernel and the tools this project tests with leave behind. A system can
+also clear part of an entry's first cluster as it deletes. The recovery then reads another
 cluster, and the entry looks the same. What Windows leaves is not measured here. Check what you
 recover from a volume it wrote.
 
@@ -2011,10 +2013,10 @@ its entry says so. A fragmented file's presumed run is right up to the end of it
 fragment.
 
 Each entry says how many of its clusters the volume records as free now. A cluster that is not
-free is allocated to a file written since, and holds that file's bytes, or to this same file
-under another name. A rename and a move each leave a deleted entry behind, and the clusters as
-they were. So where a live file or directory begins at the entry's first cluster, the entry names
-it:
+free is allocated to a file written since, or to this same file under another name. In the first
+case it holds the other file's bytes. A rename and a move each leave a deleted entry behind, and
+the clusters as they were. So where a live file or directory begins at the entry's first cluster,
+the entry names it:
 
 ```text
 -rw-r--r--   -      0      0       5500 2026-12-21T20:37:40Z /New Text Document.txt (deleted: slot 2; clusters 2-4, presumed, 0 of 3 free; /docs/Quarterly report.txt begins there)
@@ -2025,18 +2027,18 @@ An entry says as well what of it is short:
 - `2048 of 6144 bytes held` is a file whose clusters run past the volume's end, or begin
   outside it.
 - `name may go on` is a FAT long name whose slots show no end. A file created after the deletion
-  takes the first of an entry's slots, which hold the end of its name, so `Quarterly
-  accounts 2025.xlsx` may be left as `Quarterly accounts 2025.xl`. A name that fills its slots
-  exactly, thirteen characters to each, is stored the same way and is said to go on too.
+  takes the first of an entry's slots, which hold the end of its name. So `Quarterly accounts
+  2025.xlsx` can be left as `Quarterly accounts 2025.xl`. A name that fills its slots exactly,
+  thirteen characters to each, is stored the same way and is said to go on too.
 - `not known to be free` is a run some of whose clusters the volume's own record does not answer
-  for, as where part of an exFAT allocation bitmap does not read. The other entries are listed as
-  they would be, and the run exits 1.
+  for. Part of an exFAT allocation bitmap that does not read is one cause. The other entries are
+  listed as they would be, and the run exits 1.
 
 A deleted directory is read where its clusters are free. On FAT that is the one cluster its entry
-names. It is read only where that cluster still begins with the directory's own `.` entry, and one
-with no end in it `may have held more`. A directory renamed and then deleted has two deleted
+names. It is read only where that cluster still begins with the directory's own `.` entry, and
+one with no end in it `may have held more`. A directory renamed and then deleted has two deleted
 entries that name one cluster. What was in it is listed under the last of them, which in one
-directory is the one in the later slot, and the earlier says what it is `read as`:
+directory is the one in the later slot. The earlier says what it is `read as`:
 
 ```text
 drwxr-xr-x   -      0      0          0 2026-12-21T20:44:34Z /New folder (deleted: slot 1; clusters 2-2, presumed, 1 of 1 free; read as /Holiday photos 2025)
@@ -2115,12 +2117,14 @@ the cap that stopped a read was the default rather than one you named, the comma
 on the standard error. It also says what raises it.
 
 Many files can each declare a length within that cap and store none of it. An image can also
-store one attribute value for any number of nodes. So an extraction is held to a second bound,
-on what its files and their attributes declare between them. A node with more than one name is
-counted once. `--list --json` writes every attribute's name and value under every name of
-the node, and is held to the same bound on what it writes. A manifest reads each file and writes a
-line under every name, and is held to it on the two together. A body file holding MD5s is held to
-it on what it reads.
+store one attribute value for any number of nodes. So an extraction is held to a second bound, on
+what its files and their attributes declare between them. A node with more than one name is
+counted once.
+
+`--list --json` writes every attribute's name and value under every name of the node, and is held
+to the same bound on what it writes. A manifest reads each file and writes a line under every
+name, and is held to it on the two together. A body file holding MD5s is held to it on what it
+reads.
 
 The default is the same sixteen times the filesystem's length, and `--max-total-bytes N` names
 another. The sum is taken before anything is written, so a run past the bound writes nothing.
@@ -2136,12 +2140,12 @@ hint: no --max-total-bytes was given, so the budget is sixteen times the length 
 image stores of it.
 
 The cap is the same cap in every mode that reads a file, and on every family. `--list` and
-`--stat` state a file's length and read none of it, so they do not take `--max-file-bytes`, and a
+`--stat` state a file's length and read none of it, so they do not take `--max-file-bytes`. A
 filesystem holding a large sparse file is listed like any other. `--cat` streams a file into the
-standard output and holds nothing, and it answers to the cap all the same. What a stream
-*writes* follows the length the image declares, so a mode that streamed without the cap
-would be the one way past it. A flag that meant something different depending on which
-family answered would be the worst of both.
+standard output and holds nothing, and it answers to the cap all the same. What a stream *writes*
+follows the length the image declares, so a mode that streamed without the cap would be the one
+way past it. A flag that meant something different depending on which family answered would be
+the worst of both.
 
 A walk holds one more bound, and this one has no flag: the longest path it builds, 4,096
 bytes, which is Linux's `PATH_MAX`. A tree nested deeper is well-formed in every format, and
@@ -2196,15 +2200,16 @@ names it by:
 
 - A GPT partition is its entry's index, from 1.
 - An MBR record is its slot, from 1 to 4, and a logical partition is its place in the chain,
-  from 5. An empty slot's number goes unused. A record of type 0 that counts sectors is numbered,
-  and so is each record of a chain laid out otherwise than the format has it. The standard error
-  names both.
+  counted on from `5`. An empty slot's number goes unused. A record of type 0 that counts sectors
+  is numbered. So is each record of a chain laid out otherwise than the format has it. The
+  standard error names both.
 - An APM partition is its entry's index in the map, from 1. The map's own entry and each entry
   for free space are numbered too.
 
-A hybrid installer image can hold an MBR whose first record covers its ISO 9660 volume, from
-sector 0, beside one for the EFI system partition. Both are listed. Where such a record is the
-only one, the sector is the boot sector of the volume it covers, and the volume is the answer.
+A hybrid installer image can hold an MBR of two records. The first covers its ISO 9660 volume,
+from sector 0, and the other the EFI system partition. Both are listed. Where such a record is
+the only one, the sector is the boot sector of the volume it covers, and the volume is the
+answer.
 
 An extended partition is listed with its slot. Its region begins with the chain's first EBR,
 which reads as an MBR of its own, so `detect` answers `mbr` for it. A table inside a partition
