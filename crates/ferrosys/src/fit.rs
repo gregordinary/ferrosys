@@ -154,9 +154,11 @@ fn probe(
         {
             return Probe::Impossible(e);
         }
-        // A journal size the caller fixed below the least a journal may be is the same
-        // refusal at every size.
-        Err(e @ FormatError::JournalTooSmall { .. }) => return Probe::Impossible(e),
+        // A journal size the caller fixed outside what a journal may be is the same refusal at
+        // every size.
+        Err(e @ (FormatError::JournalTooSmall { .. } | FormatError::JournalTooLarge { .. })) => {
+            return Probe::Impossible(e);
+        }
         Err(e) => return Probe::TooSmall(e),
     };
     // Placing refuses for want of room — the allocator running dry, or a journal with
@@ -421,6 +423,34 @@ mod tests {
             matches!(err, FormatError::JournalTooSmall { requested: 10, .. }),
             "{err}"
         );
+    }
+
+    #[test]
+    fn a_journal_past_the_largest_is_refused_whether_or_not_the_size_is_named() {
+        let mut options = opts();
+        options.journal = crate::journal::JournalSize::Blocks(crate::journal::MAX_JOURNAL_BLOCKS);
+        // The largest itself is a matter of room.
+        let refusal = |o| FormatPlan::new(TreeBuilder::new(), 64 * MIB, o).err();
+        let roomless = refusal(options).expect("no room");
+        assert!(
+            !matches!(roomless, FormatError::JournalTooLarge { .. }),
+            "{roomless}"
+        );
+        options.journal =
+            crate::journal::JournalSize::Blocks(crate::journal::MAX_JOURNAL_BLOCKS + 1);
+        let fitted = FormatPlan::fit(TreeBuilder::new(), options, Slack::None).err();
+        for err in [refusal(options), fitted] {
+            assert!(
+                matches!(
+                    err,
+                    Some(FormatError::JournalTooLarge {
+                        requested: 10_240_001,
+                        maximum: 10_240_000,
+                    })
+                ),
+                "{err:?}"
+            );
+        }
     }
 
     #[test]

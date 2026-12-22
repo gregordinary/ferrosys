@@ -83,7 +83,7 @@ pub mod hash {
 /// superblock construction behind [`JournalSize`].
 pub mod journal {
     pub use crate::journal::{
-        JBD2_MAGIC, JBD2_SUPERBLOCK_V2, MIN_JOURNAL_BLOCKS, build_superblock,
+        JBD2_MAGIC, JBD2_SUPERBLOCK_V2, MAX_JOURNAL_BLOCKS, MIN_JOURNAL_BLOCKS, build_superblock,
         default_journal_blocks,
     };
 }

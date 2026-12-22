@@ -1554,9 +1554,9 @@ geometry (ext):
                                 its own metadata
                        The format summary reports what was reserved and what is left free
   --journal auto|N     the journal's size in filesystem blocks (default: sized from the
-                       filesystem). The journal is a real file and costs its size in free
-                       space — 4 MiB of a 16 MiB filesystem — so `-t ext2` is the way to
-                       build a small filesystem without one
+                       filesystem), from 1024 to 10240000. The journal is a real file and
+                       costs its size in free space, 4 MiB of a 16 MiB filesystem, so
+                       `-t ext2` is the way to build a small filesystem without one
   --errors continue|remount-ro|panic   what the kernel does on a detected filesystem
                        error (`s_errors`): note it and carry on, remount read-only, or
                        panic. Defaults to `continue`, the kernel's own default

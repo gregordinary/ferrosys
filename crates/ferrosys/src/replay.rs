@@ -56,10 +56,6 @@ use crate::journal::{
 };
 use crate::read::ReadError;
 
-/// The most blocks a journal may span: the largest journal `mke2fs` documents creating. A
-/// superblock claiming more is refused before a block of the log is read.
-const MAX_JOURNAL_BLOCKS: u32 = 10_240_000;
-
 /// The size of a block header: magic, block type, and sequence, each a big-endian word.
 const HEADER: usize = 12;
 
@@ -282,6 +278,11 @@ fn layout(superblock: &[u8], block_size: usize, journal_blocks: u64) -> Result<L
         superblock_checksum_holds(superblock)?;
     }
     let (max_len, first) = span(superblock, block_size, journal_blocks)?;
+    // This bounds the walk of the log and says nothing of the journal: a longer one is sound,
+    // and the pinned `e2fsck` passes it (observed).
+    if max_len > journal::MAX_JOURNAL_BLOCKS {
+        return Err(unsupported("a log of more than 10240000 blocks"));
+    }
     let mut uuid = [0u8; 16];
     uuid.copy_from_slice(&superblock[offset::UUID..offset::UUID + 16]);
     Ok(Layout {
@@ -323,7 +324,7 @@ fn span(
     }
     let max_len = get_u32_be(superblock, offset::MAX_LEN);
     let first = get_u32_be(superblock, offset::FIRST);
-    if max_len > MAX_JOURNAL_BLOCKS || u64::from(max_len) > journal_blocks {
+    if u64::from(max_len) > journal_blocks {
         return Err(malformed(0, "a journal longer than the file holding it"));
     }
     if first == 0 || first >= max_len {
@@ -836,6 +837,29 @@ mod tests {
                 Err(ReadError::JournalUnsupported { feature }) => assert_eq!(feature, expected),
                 other => panic!("{expected}: {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn a_log_past_the_longest_walked_is_refused_by_name_and_sound_at_rest() {
+        // The file holds every block the record claims, so the record is right; what a longer
+        // log is past is the walk this module bounds.
+        let mut j = journal(64);
+        let most = journal::MAX_JOURNAL_BLOCKS;
+        for (claimed, refused) in [(most, false), (most + 1, true)] {
+            put_u32_be(&mut j.0[0], offset::MAX_LEN, claimed);
+            let held = u64::from(claimed);
+            let record = j.0[0].clone();
+            assert_eq!(superblock_fault(&record, BS, held), None);
+            assert!(superblock_fault(&record, BS, held - 1).is_some());
+            assert_eq!(
+                matches!(
+                    plan(&record, BS, 4096, held, &mut j),
+                    Err(ReadError::JournalUnsupported { .. })
+                ),
+                refused,
+                "{claimed}"
+            );
         }
     }
 

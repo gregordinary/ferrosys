@@ -355,6 +355,15 @@ pub enum FormatError {
         /// The minimum journal size in blocks.
         minimum: u32,
     },
+    /// An explicit [`JournalSize::Blocks`] is above the largest journal a format takes.
+    #[error("journal of {requested} blocks is above the maximum of {maximum}")]
+    #[non_exhaustive]
+    JournalTooLarge {
+        /// Journal blocks requested.
+        requested: u32,
+        /// The maximum journal size in blocks.
+        maximum: u32,
+    },
     /// The journal does not fit in the blocks left free after the filesystem's fixed
     /// metadata.
     ///
@@ -1404,13 +1413,15 @@ fn groups_digest(groups: &[GroupLayout]) -> u32 {
 /// This is decided at plan time because it is decided by the geometry and the options alone,
 /// and because both of its failures are failures of the *request* rather than of the
 /// writing: a filesystem with no room for the smallest journal jbd2 accepts, and an explicit
-/// size below that minimum or past what the feature set can describe. Discovering either
-/// after the destination was opened would mean a truncated file and no filesystem.
+/// size outside the bounds of a journal or past what the feature set can describe.
+/// Discovering either after the destination was opened would mean a truncated file and no
+/// filesystem.
 ///
 /// # Errors
 ///
 /// [`FormatError::FilesystemTooSmallForJournal`] if no journal fits;
 /// [`FormatError::JournalTooSmall`] if an explicit size is below the jbd2 minimum;
+/// [`FormatError::JournalTooLarge`] if one is above the largest journal a format takes;
 /// [`FormatError::LargeFileWithoutFeature`] if an explicit size makes the log a large file
 /// on a filesystem without `large_file`.
 fn journal_size(layout: &Layout, options: &FormatOptions) -> Result<Option<u32>, FormatError> {
@@ -1425,13 +1436,19 @@ fn journal_size(layout: &Layout, options: &FormatOptions) -> Result<Option<u32>,
                 minimum,
             },
         )?,
-        JournalSize::Blocks(n) if n >= minimum => n,
-        JournalSize::Blocks(n) => {
+        JournalSize::Blocks(n) if n < minimum => {
             return Err(FormatError::JournalTooSmall {
                 requested: n,
                 minimum,
             });
         }
+        JournalSize::Blocks(n) if n > journal::MAX_JOURNAL_BLOCKS => {
+            return Err(FormatError::JournalTooLarge {
+                requested: n,
+                maximum: journal::MAX_JOURNAL_BLOCKS,
+            });
+        }
+        JournalSize::Blocks(n) => n,
     };
     // The journal is a regular file, so a log an explicit size pushed to 2 GiB needs
     // `large_file` like any other. The heuristic never reaches that far; an explicit block
@@ -2745,7 +2762,7 @@ fn used_inodes_in_group(group: u32, ipg: u32, first_free_inode: u32) -> u32 {
 mod tests {
     use super::*;
     use crate::read::Reader;
-    use crate::source::TreeBuilder;
+    use crate::source::{FileContent, FileRange, Metadata, TreeBuilder};
 
     const MIB: u64 = 1024 * 1024;
 
@@ -3447,6 +3464,17 @@ journal_blocks 1024
         assert_eq!(classic_map_reach(4096), 1_074_791_436); // 4.004 TiB
     }
 
+    /// What refuses a file of `len` bytes on a filesystem of 64 MiB, without the entry it names.
+    fn refusal_of_a_file(len: u64, options: FormatOptions) -> FormatError {
+        let content = FileContent::Range(FileRange::at_path("/big", 0, len));
+        let tree = TreeBuilder::new().file("/big", content, Metadata::new(0o644, options.time));
+        match format(tree, 64 * MIB, options).err() {
+            Some(FormatError::EntryNotHeld { source, .. }) => *source,
+            Some(other) => other,
+            None => panic!("a file of {len} bytes fits in 64 MiB"),
+        }
+    }
+
     #[test]
     fn a_block_count_the_feature_words_cannot_record_is_refused_rather_than_wrapped() {
         // Without `huge_file` an inode's block count is `i_blocks_lo` alone — the two bytes
@@ -3456,9 +3484,9 @@ journal_blocks 1024
         // ext2 and ext3 the map genuinely outruns the field.
         //
         // Written anyway, it serializes as a wrapped low half beside a high half the feature
-        // words deny: no panic, no error, and an image every checker faults. The journal is
-        // the structure an explicit size pushes there without a filesystem large enough to
-        // hold it existing.
+        // words deny: no panic, no error, and an image every checker faults. The count is
+        // known before a block is taken or a byte is read, so no filesystem or file of that
+        // size has to exist.
         let mut o = FormatOptions::new([1u8; 16], Timestamp::from_secs(1_700_000_000), [0u8; 16])
             .profile(Profile::Ext3);
         o.grow = GrowReservation::None;
@@ -3468,30 +3496,21 @@ journal_blocks 1024
         );
         // Two tebibytes at a 4096-byte block: 536,870,912 blocks of eight sectors each is
         // exactly `u32::MAX + 1`, so this is the first count the field cannot hold.
-        o.journal = JournalSize::Blocks(536_870_912);
-        let Err(err) = format(TreeBuilder::new(), 64 * MIB, o) else {
-            panic!("expected BlockCountWithoutHugeFile");
-        };
+        let err = refusal_of_a_file(536_870_912 * 4096, o);
         assert!(
             matches!(
                 err,
-                FormatError::BlockCountWithoutHugeFile {
-                    what: "journal",
-                    limit,
-                    ..
-                } if limit == u64::from(u32::MAX)
+                FormatError::BlockCountWithoutHugeFile { limit, .. }
+                    if limit == u64::from(u32::MAX)
             ),
             "expected BlockCountWithoutHugeFile, got {err:?}"
         );
 
-        // And the bound is the field's, not a refusal of every large log: one block below it
+        // And the bound is the field's, not a refusal of every large file: one block below it
         // gets as far as running out of filesystem.
-        o.journal = JournalSize::Blocks(536_870_911);
-        let Err(err) = format(TreeBuilder::new(), 64 * MIB, o) else {
-            panic!("expected the log not to fit in 64 MiB");
-        };
+        let err = refusal_of_a_file(536_870_911 * 4096, o);
         assert!(
-            !matches!(err, FormatError::BlockCountWithoutHugeFile { .. }),
+            matches!(err, FormatError::Alloc(_)),
             "the count one below the field's reach is a count it records: {err:?}"
         );
     }
@@ -3577,19 +3596,13 @@ journal_blocks 1024
         // The block-mapped twin of the extent tree's own bound. A map that ran out of words
         // would leave the tail of a file neither mapped nor written while its size claimed
         // the whole length, so the count is checked before a block is allocated — which is
-        // what lets this fire without a filesystem large enough to hold the file existing.
-        //
-        // The journal is the structure an explicit size can push past the bound: a source
-        // entry that large would have to be read, and the resize inode is bounded far below
-        // it. A 1024-byte block puts the reach at 16,843,020 blocks.
+        // what lets this fire without a filesystem or a file of that size existing. A
+        // 1024-byte block puts the reach at 16,843,020 blocks.
         let mut o = FormatOptions::new([1u8; 16], Timestamp::from_secs(1_700_000_000), [0u8; 16])
             .profile(Profile::Ext3);
         o.feature.block_size = 1024;
         o.grow = GrowReservation::None;
-        o.journal = JournalSize::Blocks(16_843_021);
-        let Err(err) = format(TreeBuilder::new(), 64 * MIB, o) else {
-            panic!("expected FileTooLargeForBlockMap");
-        };
+        let err = refusal_of_a_file(16_843_021 * 1024, o);
         assert!(
             matches!(
                 err,
@@ -3602,15 +3615,12 @@ journal_blocks 1024
             "expected FileTooLargeForBlockMap, got {err:?}"
         );
 
-        // One block below the reach is a map the words hold, so what refuses the log above
+        // One block below the reach is a map the words hold, so what refuses the file above
         // is the bound and not the size alone: it gets as far as running out of filesystem.
-        o.journal = JournalSize::Blocks(16_843_020);
-        let Err(err) = format(TreeBuilder::new(), 64 * MIB, o) else {
-            panic!("expected the log not to fit in 64 MiB");
-        };
+        let err = refusal_of_a_file(16_843_020 * 1024, o);
         assert!(
-            matches!(err, FormatError::JournalDoesNotFit { .. }),
-            "expected JournalDoesNotFit, got {err:?}"
+            matches!(err, FormatError::Alloc(_)),
+            "expected the file not to fit in 64 MiB, got {err:?}"
         );
     }
 

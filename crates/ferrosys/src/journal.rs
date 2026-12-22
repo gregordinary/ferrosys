@@ -24,6 +24,10 @@ pub const JBD2_SUPERBLOCK_V2: u32 = 4;
 /// The smallest journal jbd2 accepts, in filesystem blocks.
 pub const MIN_JOURNAL_BLOCKS: u32 = 1024;
 
+/// The largest journal a format takes, in filesystem blocks: the most `mke2fs` creates, which
+/// it documents and which the pinned one holds a request to.
+pub const MAX_JOURNAL_BLOCKS: u32 = 10_240_000;
+
 /// The size of `journal_superblock_t`, the record at the front of the journal's first
 /// block.
 ///
@@ -164,8 +168,8 @@ pub enum JournalSize {
     /// Size the journal from the filesystem's block count.
     #[default]
     Auto,
-    /// Use an explicit journal size in filesystem blocks. Must be at least
-    /// [`MIN_JOURNAL_BLOCKS`].
+    /// Use an explicit journal size in filesystem blocks, from [`MIN_JOURNAL_BLOCKS`] to
+    /// [`MAX_JOURNAL_BLOCKS`].
     Blocks(u32),
 }
 

@@ -358,7 +358,8 @@ which writes every time as one second.
 `--journal N` sizes the journal in filesystem blocks, and `--journal auto`, the default,
 sizes it from the filesystem. The journal is a real file and costs its size in free space,
 which is four mebibytes of a sixteen-mebibyte filesystem. `-t ext2` writes none, and is the
-way to spend that space on contents instead.
+way to spend that space on contents instead. `N` is from 1024 to 10240000, the bounds `mke2fs`
+documents.
 
 #### `--errors`
 
