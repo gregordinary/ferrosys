@@ -11329,12 +11329,17 @@ fn a_fat_name_whose_first_byte_is_lost_is_written_under_one_its_directory_does_n
 
     let out = run(&["extract", i, "--to-tar", "-", "--deleted"]);
     let said = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(code(&out), OK, "{said}");
+    assert_eq!(
+        code(&out),
+        DEVIATED,
+        "neither file's cluster is free: {said}"
+    );
     assert!(said.contains("/?B.TXT is written as /?B.TXT~"), "{said}");
     assert!(
         said.contains("another deleted entry of that name"),
         "{said}"
     );
+    assert_eq!(said.matches("1 of its 1 clusters").count(), 2, "{said}");
     let mut members = Vec::new();
     for entry in tar::Archive::new(&out.stdout[..])
         .entries()
@@ -11375,6 +11380,182 @@ fn a_fat_name_whose_first_byte_is_lost_is_written_under_one_its_directory_does_n
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+/// A FAT32 volume, with where its tables and its clusters are, for a case that marks entries
+/// deleted and moves what they name.
+struct Fat32 {
+    bytes: Vec<u8>,
+    /// Where each copy of the table begins.
+    tables: Vec<usize>,
+    /// The volume's last cluster.
+    last: u32,
+}
+
+impl Fat32 {
+    /// The volume `image` holds, its geometry read from its boot sector.
+    fn read(image: &Path) -> Self {
+        let bytes = std::fs::read(image).expect("read the image");
+        let u16_at = |at: usize| usize::from(u16::from_le_bytes([bytes[at], bytes[at + 1]]));
+        let u32_at = |at: usize| {
+            u32::from_le_bytes(bytes[at..at + 4].try_into().expect("four bytes")) as usize
+        };
+        let (sector, per_cluster) = (u16_at(11), usize::from(bytes[13]));
+        let (reserved, copies) = (u16_at(14), usize::from(bytes[16]));
+        let (sectors, table) = (u32_at(32), u32_at(36));
+        let clusters = (sectors - reserved - copies * table) / per_cluster;
+        Self {
+            tables: (0..copies)
+                .map(|copy| (reserved + copy * table) * sector)
+                .collect(),
+            last: clusters as u32 + 1,
+            bytes,
+        }
+    }
+
+    /// Where the entry of the short name field `name` is.
+    fn entry(&self, name: &[u8; 11]) -> usize {
+        self.bytes
+            .windows(11)
+            .position(|w| w == name)
+            .expect("the short entry")
+    }
+
+    /// The first cluster the entry at `at` names.
+    fn first(&self, at: usize) -> u32 {
+        let half = |at: usize| u32::from(u16::from_le_bytes([self.bytes[at], self.bytes[at + 1]]));
+        half(at + 20) << 16 | half(at + 26)
+    }
+
+    /// Name `first` as the first cluster of the entry at `at`.
+    fn begin(&mut self, at: usize, first: u32) {
+        let [a, b, c, d] = first.to_le_bytes();
+        self.bytes[at + 20..at + 22].copy_from_slice(&[c, d]);
+        self.bytes[at + 26..at + 28].copy_from_slice(&[a, b]);
+    }
+
+    /// Mark the entry at `at` deleted, and free the `clusters` clusters from `first`.
+    fn delete(&mut self, at: usize, first: u32, clusters: u32) {
+        self.bytes[at] = 0xE5;
+        for table in &self.tables {
+            let from = table + first as usize * 4;
+            self.bytes[from..from + clusters as usize * 4].fill(0);
+        }
+    }
+}
+
+/// An archive of `files`, each a name and its bytes.
+fn archive_of(files: &[(&str, Vec<u8>)]) -> Vec<u8> {
+    let mut b = tar::Builder::new(Vec::new());
+    for (name, body) in files {
+        let mut h = tar::Header::new_ustar();
+        h.set_mode(0o644);
+        h.set_uid(0);
+        h.set_gid(0);
+        h.set_mtime(1_700_000_000);
+        h.set_size(body.len() as u64);
+        h.set_path(name).expect("a name");
+        h.set_cksum();
+        b.append(&h, &body[..]).expect("append");
+    }
+    b.into_inner().expect("finish")
+}
+
+#[test]
+fn a_deleted_file_its_clusters_do_not_hold_is_named_and_the_run_says_so() {
+    // One file whose clusters are all free, one whose run the end of the volume cuts, one
+    // whose first cluster the volume does not have, and one whose clusters are a live file's.
+    let dir = scratch();
+    let archive = at(&dir, "four.tar");
+    let long = |byte: u8| vec![byte; 9_000];
+    let files = [
+        ("WHOLE.BIN", long(1)),
+        ("ACROSS.BIN", long(2)),
+        ("PAST.BIN", long(3)),
+        ("TAKEN.BIN", long(4)),
+        ("LIVE.BIN", long(5)),
+    ];
+    std::fs::write(&archive, archive_of(&files)).expect("write");
+    let image = at(&dir, "fat.img");
+    let (family, options) = every_family()
+        .into_iter()
+        .find(|(family, _)| *family == "fat32")
+        .expect("the table holds fat32");
+    let out = format_with(family, &options, &archive, &[], &image);
+    assert_eq!(code(&out), OK, "{}", String::from_utf8_lossy(&out.stderr));
+
+    let mut fat = Fat32::read(&image);
+    let per = usize::from(fat.bytes[13]) * 512;
+    let clusters = 9_000usize.div_ceil(per) as u32;
+    assert!(clusters > 1, "a file of one cluster is not cut by the end");
+    let live = fat.first(fat.entry(b"LIVE    BIN"));
+    for (name, first) in [
+        (b"WHOLE   BIN", None),
+        (b"ACROSS  BIN", Some(fat.last)),
+        (b"PAST    BIN", Some(fat.last + 1)),
+        (b"TAKEN   BIN", Some(live)),
+    ] {
+        let at = fat.entry(name);
+        let own = fat.first(at);
+        fat.delete(at, own, clusters);
+        if let Some(first) = first {
+            fat.begin(at, first);
+        }
+    }
+    std::fs::write(&image, &fat.bytes).expect("write the image");
+    let i = image.to_str().expect("a text path");
+
+    // The listing reads no file, so it says what it knows and the run is a sound one.
+    let listed = String::from_utf8(ok(&["extract", i, "--list", "--deleted"])).expect("text");
+    let row = |name: &str| {
+        listed
+            .lines()
+            .find(|line| line.contains(name))
+            .unwrap_or_else(|| panic!("no {name} in\n{listed}"))
+    };
+    assert!(!row("/?HOLE.BIN").contains("held"), "{listed}");
+    assert!(row("/?CROSS.BIN").contains(&format!("; {per} of 9000 bytes held")));
+    assert!(row("/?AST.BIN").contains("; no clusters; 0 of 9000 bytes held"));
+    assert!(row("/?AKEN.BIN").contains(&format!(", 0 of {clusters} free; /LIVE.BIN begins there")));
+    let json =
+        String::from_utf8(ok(&["extract", i, "--list", "--json", "--deleted"])).expect("text");
+    assert!(
+        json.contains("\"live\":\"/LIVE.BIN\"},\"bytes\":9000"),
+        "{json}"
+    );
+    assert!(json.contains(&format!("\"bytes\":{per},")), "{json}");
+    assert!(json.ends_with("\"unlisted\":0}\n"), "{json}");
+
+    // Every mode that reads the files names the three and exits 1, strict or not.
+    let tar = at(&dir, "out.tar");
+    let to_tar = ["--to-tar", tar.to_str().expect("a text path")];
+    let modes: [&[&str]; 3] = [
+        &to_tar,
+        &["--to-tar", tar.to_str().expect("a text path"), "--strict"],
+        &["--list", "--bodyfile", "--digest", "md5"],
+    ];
+    for mode in modes {
+        let out = run(&[&["extract", i, "--deleted"], mode].concat());
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(code(&out), DEVIATED, "{mode:?}: {said}");
+        for line in [
+            format!("/?CROSS.BIN: {per} of its 9000 bytes are read"),
+            "/?AST.BIN: none of its 9000 bytes are read".to_string(),
+            format!("{clusters} of its {clusters} clusters; /LIVE.BIN begins at the first"),
+        ] {
+            assert!(said.contains(&line), "{mode:?}: no {line:?} in {said}");
+        }
+        assert!(!said.contains("/?HOLE.BIN"), "{mode:?}: {said}");
+        if mode[0] == "--list" {
+            // A digest is of a file whole, and `0` says that none was taken.
+            let body = String::from_utf8(out.stdout).expect("text");
+            let sum = |name: &str| body_sum(&body, &format!("{name} (deleted)"));
+            assert_eq!(sum("/?HOLE.BIN"), md5_hex(&long(1)));
+            assert_eq!(sum("/?CROSS.BIN"), "0");
+            assert_eq!(sum("/?AST.BIN"), "0");
+            assert_eq!(sum("/?AKEN.BIN"), md5_hex(&long(5)));
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]

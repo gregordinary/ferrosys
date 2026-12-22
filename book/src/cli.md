@@ -59,7 +59,7 @@ filesystem could be formed at all:
 | Code | Meaning                                                              |
 | ---- | -------------------------------------------------------------------- |
 | `0`  | The command did what it was asked, and any filesystem it read is sound. |
-| `1`  | The command did what it was asked, by reading the filesystem on past what `--strict` refuses. |
+| `1`  | The command did what it was asked, by reading the filesystem on past what `--strict` refuses, or by reading deleted files whose clusters may not hold them whole. |
 | `4`  | A filesystem was read, and it is bad. Or a run wrote or read an image that is not the one `--check-manifest` records. |
 | `8`  | The command could not be carried out. The host got in the way, the bytes are no filesystem, a cap stopped a read, or the request is beyond the build or family. |
 | `16` | The command line could not be understood.                              |
@@ -2019,6 +2019,15 @@ taken, by another deleted entry or by a live directory, the entry is written wit
 after the name, and the standard error names it. The end of a long name gives way to the mark, so
 a name of up to 255 bytes stays within what a host holds. `--manifest` records the same tree, each
 file by the SHA-256 of what was written of it.
+
+A file read from fewer bytes than its entry records, or from clusters not all known to be free, is
+written all the same. The standard error names it and says why, and the run exits 1, with
+`--strict` as without it:
+
+```text
+ferrosys: /?NDCROSS.BIN: 2048 of its 6144 bytes are read: the volume ends before the rest
+ferrosys: /?LLOC.BIN: not free, and maybe holding another file's bytes: 1 of its 3 clusters
+```
 
 The other families refuse `--deleted`. An ext directory entry names an inode, which holds the
 file's record. btrfs and APFS record a file in trees that are copied on write.

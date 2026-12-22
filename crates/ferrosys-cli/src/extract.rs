@@ -58,6 +58,9 @@
 //! ([`Outcome::Deviated`]), so output that departs from a strict read of the image never
 //! passes for one that does not. `--strict` refuses at the first instead.
 //!
+//! A deleted file is read from clusters nothing holds for it, so `--deleted` ends the same way,
+//! strict or not, where what it read is short of the file or may be another's.
+//!
 //! # Memory
 //!
 //! Nothing here holds a whole file, or a whole tree. `--cat` streams one file's bytes to the
@@ -394,8 +397,12 @@ pub fn run(args: ExtractArgs) -> Result<Outcome, Error> {
     ended.map_err(|error| caps.explain(error))
 }
 
-/// Carry out the mode over what was deleted from `reader`'s volume, and say what of it the view
-/// does not show.
+/// Carry out the mode over what was deleted from `reader`'s volume, and say what of it is not
+/// what its entries record.
+///
+/// A mode that reads the files' content reads what their clusters hold now. Where that is not a
+/// file whole, or may be another's, the run ends as [`Outcome::Deviated`], strict or not: the
+/// volume is sound and what was recovered from it is not to be taken as it stands.
 fn recover<R>(reader: &mut R, args: ExtractArgs, run: Run) -> Result<Outcome, Error>
 where
     R: deleted::Recovers<Node: Copy>,
@@ -405,7 +412,9 @@ where
         view.note_written();
     }
     view.note_unlisted();
-    dispatch(view, deleted::Family, args, run)
+    let partial = reads_content(&args.mode) && view.note_partial();
+    let outcome = dispatch(view, deleted::Family, args, run)?;
+    Ok(if partial { Outcome::Deviated } else { outcome })
 }
 
 /// Whether `mode` reads a file's content, which a probe of the metadata leaves unread.

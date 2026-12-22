@@ -432,6 +432,66 @@ where
         }
     }
 
+    /// Name, on the standard error, each deleted file whose clusters do not hold it for certain:
+    /// one the volume holds less of than its entry records, and one with a cluster that is not
+    /// free. Answers whether there was one.
+    pub fn note_partial(&self) -> bool {
+        let partial: Vec<usize> = (0..self.found.entries().len())
+            .filter(|&index| self.partial(index).is_some())
+            .collect();
+        named(&partial, "a file its clusters may not hold", |&index| {
+            format!(
+                "{}: {}",
+                crate::render::printable(&self.path(self.live + index)),
+                self.partial(index).expect("filtered on it")
+            )
+        });
+        !partial.is_empty()
+    }
+
+    /// Why the bytes the entry at `index` gives may not be the file it records, or [`None`]
+    /// where nothing says so. A file with no bytes recorded has none to give.
+    fn partial(&self, index: usize) -> Option<String> {
+        let walked = &self.found.entries()[index];
+        let recorded = R::recorded(&walked.entry);
+        if R::is_dir(&walked.entry) || recorded == 0 {
+            return None;
+        }
+        let given = self.reader.length(&walked.entry);
+        let Some(run) = R::run(&walked.entry) else {
+            return Some(format!(
+                "none of its {recorded} bytes are read: its entry names no cluster of the volume"
+            ));
+        };
+        let mut why = Vec::new();
+        if given < recorded {
+            why.push(format!(
+                "{given} of its {recorded} bytes are read: the volume ends before the rest"
+            ));
+        }
+        match run.free {
+            Some(free) if free == run.clusters => {}
+            Some(free) => why.push(format!(
+                "not free, and maybe holding another file's bytes: {} of its {} clusters",
+                run.clusters - free,
+                run.clusters
+            )),
+            None => why.push(
+                "whether its clusters are free is not known, and they may hold another file's \
+                 bytes"
+                    .to_string(),
+            ),
+        }
+        if let Some(live) = walked.live {
+            why.push(format!(
+                "{} begins at the first",
+                crate::render::printable(&self.found.live_path(live))
+            ));
+        }
+        // A live name alone is said where the clusters are not free, which it follows from.
+        (!run.is_free() || given < recorded).then(|| why.join("; "))
+    }
+
     /// For the entry at `index`, a directory whose storage was read under another entry, that
     /// one.
     fn read_under(&self, index: usize) -> Option<usize> {

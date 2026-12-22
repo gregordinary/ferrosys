@@ -123,8 +123,9 @@ pub mod exit {
 pub enum Outcome {
     /// Any filesystem the run read is one a strict read accepts, as far as the run read it.
     Sound,
-    /// The run was carried out in full by reading the filesystem on past what a strict read
-    /// refuses.
+    /// The run was carried out in full, and what it read may not be what the filesystem was
+    /// given: it read on past what a strict read refuses, or it read deleted files whose
+    /// clusters may not hold them.
     Deviated,
 }
 
@@ -1238,7 +1239,7 @@ filesystems:
 exit codes (as e2fsck's):
   0   the command did what it was asked, and any filesystem it read is sound
   1   the command did what it was asked, by reading the filesystem on past what --strict
-      refuses
+      refuses, or by reading deleted files whose clusters may not hold them whole
   4   a filesystem was read and it is bad, or a run wrote or read an image that is not the
       one --check-manifest records
   8   the command could not be carried out
@@ -1913,8 +1914,10 @@ options:
                        that is not free holds what was written since, or is this file still,
                        under the name it was moved to: the live name that begins there is
                        given. A long name whose slots show no end is said to be one that may
-                       go on. A deleted directory is read where its clusters are free, under
-                       the last entry that names it, and an earlier entry says so.
+                       go on. A file read from fewer bytes than its entry records, or from
+                       clusters not all known to be free, is named on the standard error and
+                       the run exits 1. A deleted directory is read where its clusters are
+                       free, under the last entry that names it, and an earlier entry says so.
                        Where a directory of the tree holds a name already, an entry of it is
                        written with `~` and its slot after the name, and the standard error
                        says so
