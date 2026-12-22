@@ -9,14 +9,16 @@
 //! that family's reader, and one a family is named for is refused or opened by that family
 //! and no other. A change of identity that is refused leaves every byte of the image as it
 //! was, and one that is carried out leaves an image that still opens and holds what was
-//! asked for.
+//! asked for. A tree recorded in a manifest comes to at least what was counted before a line of
+//! it was written, and a second read is held to the first.
 
 use std::io::Cursor;
 
 use ferrosys::ext::{rewrite_identity_at, IdentityChange, OpenOptions as ExtOptions, Reader};
 use ferrosys::{
     detect_all, detect_with, open_as, open_with, survey, ArchiveSink, DetectOptions, Family,
-    FsReader, FsTree, ImageSource, Limits, OpenOptions, ReadPolicy, Source, Synthesis,
+    FsReader, FsTree, ImageSource, Limits, Manifest, ManifestCheck, OpenOptions, ReadPolicy,
+    Source, Synthesis,
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -60,6 +62,7 @@ where
         );
     }
     let _ = tree.passed_deviations().findings().len();
+    record(&mut tree, &synthesis);
     // The tree as a source, which is the path from an image into a formatter: every entry is
     // described, and every file's bytes are read through the source's own window.
     if let Ok(source) = ImageSource::read(tree, &synthesis) {
@@ -70,6 +73,47 @@ where
                 let _ = content.read_at(0, &mut window[..n]);
             }
         }
+    }
+}
+
+/// Record `tree` in a manifest, and hold what it comes to against what it was said to.
+///
+/// What a tree comes to is counted before a line of it is written, so a caller's budget refuses
+/// one past it with nothing written: a manifest under that budget is written, and one under a
+/// byte less is not. A tree a read goes on past more of as its content is read says so in its
+/// lines, so there the first count is the least it comes to.
+fn record<T: FsTree>(tree: &mut T, synthesis: &Synthesis) {
+    let sink = || Manifest::new(std::io::sink());
+    let Ok(least) = sink().declared_bytes(tree, synthesis) else {
+        return;
+    };
+    let mut capped = Manifest::new(Vec::new()).budget(ARCHIVE_BUDGET);
+    let recorded = capped.tree(tree, synthesis);
+    let text = capped.finish().expect("a manifest held in memory writes");
+    assert!(
+        text.len() as u64 <= ARCHIVE_BUDGET + 256,
+        "a manifest is past the budget it was given"
+    );
+    match recorded {
+        Ok(fidelity) => {
+            assert!(least <= ARCHIVE_BUDGET, "{least} bytes under a budget of less");
+            assert!(tree.passed_deviations().is_empty() || !fidelity.is_faithful());
+            assert!(
+                least == 0 || sink().budget(least - 1).tree(tree, synthesis).is_err(),
+                "a tree comes to less than was counted"
+            );
+            // Read again it is the same tree. A lenient reader has met by then all that it
+            // goes on past, so the two may differ in what they say of that alone.
+            let check = ManifestCheck::new(&text[..]).expect("a manifest opens as one");
+            let mut again = Manifest::new(check);
+            let faithful = fidelity.read_past().is_empty();
+            if again.tree(tree, synthesis).is_ok() && faithful {
+                let differences = again.finish().and_then(ManifestCheck::finish);
+                assert!(differences.expect("a check in memory reads").is_empty());
+            }
+        }
+        // Stopped at the budget, or by a file that does not read.
+        Err(_) => {}
     }
 }
 

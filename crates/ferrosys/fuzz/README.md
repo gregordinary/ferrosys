@@ -30,6 +30,7 @@ cargo +nightly fuzz run image_dispatch corpus/image_dispatch \
     -- -max_len=16777216 $limits
 cargo +nightly fuzz run partition_locate corpus/partition_locate seeds/partition_locate \
     -- -max_len=1048576 $limits
+cargo +nightly fuzz run manifest_check corpus/manifest_check seeds/manifest_check
 cargo +nightly fuzz run archive_parse corpus/archive_parse seeds/archive_parse
 ```
 
@@ -66,12 +67,12 @@ archive to mutate, either run would exercise the header check and nothing past i
 ## Seeds
 
 `seeds/<target>/` holds the starting inputs, one filesystem per file for the reader targets,
-one whole disk per file for the partition target, and one tar archive per file for the archive
-target. Every one is small on purpose, so the fuzzer mutates them quickly: the ext images are
+one whole disk per file for the partition target, two manifests per file for the manifest target,
+and one tar archive per file for the archive target. Every one is small on purpose, so the fuzzer mutates them quickly: the ext images are
 2 to 16 MiB at a 1 KiB block size, the FAT and exFAT ones 2 to 16 MiB, the btrfs ones 48 to
-80 MiB, the disks 1 MiB, and the archive a few members with short bodies. The images are almost entirely zeros, so the
-repository stores them in on the order of a hundred kilobytes however many megabytes they
-occupy once checked out.
+80 MiB, the disks 1 MiB, the manifests a few lines, and the archive a few members with short
+bodies. The images are almost entirely zeros, so the repository stores them in on the order of a
+hundred kilobytes however many megabytes they occupy once checked out.
 
 - `ext4-min` — the smallest default filesystem, `metadata_csum` and `64bit` on.
 - `ext4-nocsum` — the same without `metadata_csum`, which is a separate read path:
@@ -190,6 +191,10 @@ writes them again after a change to the forge that means to move them.
   `s_inodes_count` both agreeing with that many: the crafted superblock the
   `reader_inspect` target exists to guard. It opens, and the group count it implies must
   not size an allocation.
+- `manifest_check/` — a recorded manifest, a NUL, and the one held to it, written by hand:
+  `same`, two that agree; `version-and-entry`, two versions' with an entry changed, one missing
+  and one more; and `order-repeats-crlf`, with a repeated line, another order, a carriage return
+  before each newline, bytes that are no text, and a last line nothing ends.
 - `rootfs-pax.tar` — the archive seed: a PAX tarball carrying one of each shape the parser
   resolves, so a mutation lands somewhere that matters. A `g` global header, PAX timestamps
   and ownership, a binary `SCHILY.xattr.*` value whose NUL bytes are why records are
@@ -277,7 +282,8 @@ PY
 - `image_dispatch` — what a caller reaches before it has a family's reader, and what it
   reaches through the surface every family shares: the classification and the count of
   families that claim an image, the root's open under both policies, each family opened by
-  name, a survey, a listing and its lookups, and the tree as a source for another format. It
+  name, a survey, a listing and its lookups, the tree recorded in a manifest under a budget
+  and read again against it, and the tree as a source for another format. It
   also drives `ext::rewrite_identity`, the one verb that writes into an image it was handed. A
   change it refuses must leave every byte as it was, and one it makes must leave an image that
   opens and records what was asked for.
@@ -289,6 +295,9 @@ PY
   with every offset moved, where none of its regions is clipped or out of range. Detection
   answers with the same tables. Every count a table holds is the image's own claim, so this is
   where an entry array, an EBR chain or a map that never ends would be found.
+- `manifest_check` — `ManifestCheck` over two manifests of the fuzzer's bytes. A recorded
+  manifest is a file a caller names, so any bytes may be one. What the check answers, a line at
+  a time and holding neither, is what a plain count of the two's lines gives.
 - `archive_parse` — both tar entry points: `ArchiveSource::from_reader`, which reads
   every body, and `ArchiveSource::from_path`, which locates each body and leaves it on
   disk. The seeking one computes an offset from a declared size, and a PAX `size`

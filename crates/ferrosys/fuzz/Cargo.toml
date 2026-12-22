@@ -78,6 +78,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "manifest_check"
+path = "fuzz_targets/manifest_check.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "archive_parse"
 path = "fuzz_targets/archive_parse.rs"
 test = false
