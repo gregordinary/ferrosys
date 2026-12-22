@@ -1,8 +1,9 @@
 //! `ferrosys` — pure-Rust, userspace filesystem tooling.
 //!
 //! The crate creates and reads filesystem images entirely in userspace, over ordinary byte
-//! streams, in self-contained, safe Rust. On-disk types serialize through explicit
-//! little-endian byte accessors, so the byte layout is spelled out at every field.
+//! streams, in self-contained, safe Rust. On-disk types serialize through explicit byte
+//! accessors of the order their format defines, so the byte layout is spelled out at every
+//! field.
 //!
 //! # Structure
 //!
@@ -56,6 +57,9 @@ has matched its way to one has that family's whole surface."
 //!   [`Family`] that found it, and that family's own words for the rest. Each family keeps
 //!   its own typed taxonomy and projects into this, so there is one document shape and one
 //!   severity scale however many families a build carries.
+//! - [`Manifest`] records an image and the tree it was made from or holds, one JSON object a
+//!   line, so that a later run is held to it without the image being kept. [`Digest`] takes the
+//!   SHA-256, SHA-1 or MD5 it records by, of whatever bytes are written to it.
 //! - [`printable`](fn@printable) renders a name that came off an image as text a terminal
 //!   will not act on, and [`push_json_string`] does the same into a JSON document. Every
 //!   message and every finding this crate produces has already been through them; they are
@@ -83,8 +87,10 @@ serial number and the times a directory entry carries are inputs, and the date c
 is UTC, so nothing about the machine that wrote an image reaches it. The reader reads any \
 conformant volume with one or two allocation tables, whatever wrote it, and takes one input \
 no other family has — \
-[`ShortNameCharset`](fat::ShortNameCharset), since nothing in a FAT volume records the code \
-page its short names are written in and this crate does not guess one."
+[`ShortNameCharset`](fat::ShortNameCharset), since the code page a volume's short names are \
+written in is the caller's to know. \
+[`Reader::walk_deleted`](fat::Reader::walk_deleted) reaches what the volume holds of the files \
+and directories deleted from it."
 )]
 #![cfg_attr(
     feature = "exfat",
@@ -96,7 +102,9 @@ no bytes: a different boot region, a different directory entry format, a differe
 encoding, and an allocation bitmap FAT has no equivalent of. Three of its structures carry a \
 checksum and a fourth carries a hash, and every one is recomputed rather than copied. Its \
 images are byte-reproducible, and cost one input to be so — the volume serial number, since \
-an empty exFAT volume records no time anywhere."
+an empty exFAT volume records no time anywhere. \
+[`Reader::walk_deleted`](exfat::Reader::walk_deleted) reaches what a volume holds of the files \
+and directories deleted from it."
 )]
 #![cfg_attr(
     feature = "btrfs",
@@ -119,7 +127,8 @@ checkpoint and lists the volumes it holds, and a [`Reader`](apfs::Reader) is one
 volumes read as files, or one of its snapshots. Every object's checksum is verified and every \
 object is held to the reference that reached it; a compressed file reads through its compression \
 header, its content after the header or in its resource fork. [`format`](apfs::format) writes a \
-container as `newfs_apfs` writes one into a file, its first volume populated from a source. The \
+container as `newfs_apfs` writes one into a file, each volume populated from a source of its own \
+or empty. The \
 byte-exact on-disk structures are under [`apfs::ondisk`]."
 )]
 //!
@@ -191,8 +200,8 @@ byte-exact on-disk structures are under [`apfs::ondisk`]."
 //! - **`serde`** adds `Serialize` to the findings taxonomy, each family's scan report and
 //!   planned geometry, the fidelity report, `Usage`, and the ext feature model, for embedding
 //!   them in a document of your own. It depends on `serde`.
-// The crate is safe by construction: on-disk types serialize through explicit
-// little-endian byte accessors, never transmutes or `zerocopy`.
+// The crate is safe by construction: on-disk types serialize through explicit byte accessors
+// of the order their format defines.
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 

@@ -63,8 +63,7 @@ pub enum FsType {
     Apfs,
 }
 
-/// ext4 is what naming no type at all means, which is what keeps every command line that
-/// named none writing exactly what it wrote before the value domain widened.
+/// ext4 is what naming no type at all means.
 impl Default for FsType {
     fn default() -> Self {
         FsType::Ext(Profile::default())

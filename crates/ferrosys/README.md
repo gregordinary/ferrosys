@@ -370,9 +370,9 @@ This crate reads an APFS container, and writes one from a source tree:
   using it. Every inode a name reaches is read as a read of it would be, short of decoding
   its content.
 - **A source tree written as a volume**. `format` writes a container whose first volume
-  holds every property a source states. That is owners, modes, four times, hard links,
-  device nodes, extended attributes, BSD flags, and a compressed file in its stored form. A
-  name is held to what macOS creates, and identifiers are taken as `hdiutil` takes them.
+  is made from its source and each other volume from one of its own. A volume holds every
+  property its source states. That is owners, modes, four times, hard links, device nodes,
+  extended attributes, BSD flags, and a compressed file in its stored form. A name is held to what macOS creates, and identifiers are taken as `hdiutil` takes them.
 - **An empty container, as `newfs_apfs` writes one**. `plan_layout` places every object a
   newly formatted container holds, and `format` writes them, in the same two transactions.
   For one volume, every block is the one `newfs_apfs` writes into a file of that size and
@@ -386,6 +386,18 @@ This crate reads an APFS container, and writes one from a source tree:
   source with the room asked for left free. It plans candidate sizes and places
   every volume's content into each. The size it returns places, and the block below it does
   not.
+
+### Whatever the family
+
+- **A manifest of an image**. `Manifest` records an image by its length and SHA-256, and every
+  entry it was made from or holds, one JSON object a line. A later run is held to the record.
+- **The digests a record names a file by**. `Digest` takes the SHA-256, SHA-1 or MD5 of the
+  bytes written to it.
+- **The partitions of a whole disk**. `partition::locate` reads a GPT, an MBR or an Apple
+  partition map, and each partition's offset and length open the filesystem in it.
+- **What was deleted from a FAT or exFAT volume**. Each reader's `walk_deleted` reaches the
+  entries a deletion left behind, says which of their clusters are free, and reads what they
+  hold.
 
 ## Features
 

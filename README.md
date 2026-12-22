@@ -53,9 +53,9 @@ Each family is a separate on-disk format with a reader and a writer of its own:
   through an object map, and every object carrying its own checksum. ferrosys reads a
   container's volumes and their snapshots, and refuses an encrypted or a sealed volume by name.
   It reads a file macOS compressed with zlib, LZVN, LZFSE or LZBITMAP, or stored whole behind
-  its compression header. It writes a container whose first volume holds a source tree, with
-  each entry's BSD flags and a compressed file in its stored form. With nothing in it, the
-  container is block for block what `newfs_apfs` formats in a file, with the identifiers and
+  its compression header. It writes a container whose volumes each hold a source tree of
+  their own. Each entry keeps its BSD flags, and a compressed file its stored form. With
+  nothing in it, the container is block for block what `newfs_apfs` formats in a file, with the identifiers and
   the time as inputs.
 
 ### Resize-safe ext geometry
@@ -109,6 +109,13 @@ receives any family the reader opens.
 
 Each passes a file's bytes as a handle. The peak memory of a format is the largest
 single file, not the sum of them all.
+
+### Records, partitions and deleted files
+
+- A manifest records an image and every entry it was made from or holds. It names each file by
+  its SHA-256, and by its MD5 or SHA-1 where asked. A later run is held to it.
+- A whole disk's GPT, MBR or Apple partition map is read, and its partitions listed.
+- What a FAT or exFAT volume still holds of its deleted files is listed and written out.
 
 The [crate README](crates/ferrosys/README.md) and the
 [guide](https://gregordinary.github.io/ferrosys/) carry the complete feature list.

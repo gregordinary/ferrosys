@@ -871,7 +871,7 @@ flag 0x800000 and the attribute `com.apple.fs.firmlink` holding its target. The 
 the directories marked against the lines listed.
 
 ```console
-$ ferrosys format -t apfs --size 1G --container-uuid "$(uuidgen)" \
+$ ferrosys format -t apfs --size 1G --time 1700000000 --container-uuid "$(uuidgen)" \
     --volume "$(uuidgen):System" --volume "$(uuidgen):Data" \
     --root-snapshot "$(uuidgen):root" --volume-group 0:1 --firmlinks firmlinks.txt \
     --owner 0:0 --from-dir system-tree --volume-from-dir 1:data-tree boot.img
@@ -1574,10 +1574,9 @@ destination tree is walked a second time. Nothing swapped into it while a run is
 can redirect a write. Symbolic links are written exactly as the image records them,
 absolute targets and all, which is safe precisely because nothing here ever follows one.
 
-There is no `--atomic` for a tree: no rename publishes a whole tree at once, and inventing
-one would promise something the run cannot do. The empty destination is what stands in its
-place. A failure part-way leaves a partial tree in a directory that held nothing, rather
-than mixed into one that did.
+`--atomic` applies to an archive, which one rename publishes whole. A tree is published
+entry by entry, into an empty directory. A failure part-way therefore leaves a partial tree in
+a directory that held nothing else.
 
 ### How strictly the image is held to its format
 
@@ -2158,8 +2157,8 @@ is patched where it lies, and keeps every field this change does not name, inclu
 ones this tool has no opinion about.
 
 Nothing is written until every copy has been read and every check has passed, so a refusal
-leaves the image exactly as it was. There is no `--atomic`. An image is rewritten in place,
-and a sibling temporary file would mean copying every byte of it to change sixteen.
+leaves the image exactly as it was. The image is rewritten in place, a few bytes in each
+copy.
 
 A run cut short partway through the writing is finished by running the same command again.
 That holds whichever copies reached the disk, which after a power loss is any subset of them.

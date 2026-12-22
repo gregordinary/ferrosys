@@ -1796,8 +1796,7 @@ fn format(args: &mut Args, source_date_epoch: Option<OsString>) -> Result<Comman
     }
 
     // The family, and with it which of the options above apply at all. `-t` names it and
-    // ext4 is what an unnamed one means, which is what keeps every ext command line that
-    // worked before working unchanged.
+    // ext4 is what an unnamed one means.
     let fs_type = fs_type.unwrap_or_default();
     // The time comes from the option, or from SOURCE_DATE_EPOCH, and from nowhere else:
     // the tool does not read the clock, so an absent time is a missing input rather than

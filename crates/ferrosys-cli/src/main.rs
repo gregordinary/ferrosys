@@ -2028,8 +2028,8 @@ journal's own record of the UUID, so no copy is left claiming the old identity. 
 is patched in place: it keeps every field this change does not name.
 
 Nothing is written until every copy has been read and every check has passed, so a refusal
-leaves the image exactly as it was. There is no --atomic: an image is rewritten where it
-lies, and a temporary copy would mean writing every byte of it to change sixteen.
+leaves the image exactly as it was. The image is rewritten where it lies, a few bytes in
+each copy.
 
 A run cut short partway through the writing is finished by running the same command again,
 whichever copies reached the disk. Success is reported once the writes are on the disk.
