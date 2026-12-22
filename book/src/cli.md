@@ -1957,6 +1957,11 @@ in its place, a character no short name holds.
 On exFAT the mark clears the in-use bit of each entry of the file's set. The set's checksum
 still covers what is left. `intact` says whether it holds with the bits set back.
 
+This is what the Linux kernel and the tools this project tests with leave behind. A system that
+also clears part of an entry's first cluster as it deletes sends the recovery to another
+cluster, and the entry looks the same. What Windows leaves is not measured here. Check what you
+recover from a volume it wrote.
+
 The clusters an entry names are where its bytes were. A deleted file's chain through the
 allocation table is not followed. So its clusters past the first are presumed to follow the
 first, for as many as its length takes. An exFAT file marked contiguous declares its run, and
