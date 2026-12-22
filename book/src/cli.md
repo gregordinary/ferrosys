@@ -1487,11 +1487,13 @@ set, so the tree carries the time it was written for those two alone. They are a
 **change time** and its **creation time**. Access and modification times are set to the
 nanosecond, and held to what the destination keeps.
 
-Four parts of a tree need privileges:
+Five parts of a tree need privileges:
 
 - A device node needs `CAP_MKNOD`.
 - Setting a recorded owner needs `CAP_CHOWN`, and in a user namespace an id the namespace maps.
 - An extended attribute in the `security` or `trusted` namespace is the host's to write.
+- An ACL that names a user or a group, and a file capability that names a root user, are set
+  in a user namespace only where the namespace maps the id.
 - A destination filesystem with no notion of a second name for a node refuses a hard link.
 
 An unprivileged run therefore stops at the first of them and names it. That is the right

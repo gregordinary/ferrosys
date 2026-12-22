@@ -1103,11 +1103,13 @@ and a directory that cannot be searched cannot be traversed. That is what makes 
 unprivileged extraction of such a tree succeed rather than fail part-way with a bare
 `EACCES`.
 
-Four parts of a tree take privileges:
+Five parts of a tree take privileges:
 
 - A device node needs `CAP_MKNOD`.
 - Setting a recorded owner needs `CAP_CHOWN`, and in a user namespace an id the namespace maps.
 - An extended attribute in the `security` or `trusted` namespace is the host's to write.
+- An ACL that names a user or a group, and a file capability that names a root user, are set
+  in a user namespace only where the namespace maps the id.
 - A destination filesystem with no notion of a second name for a node refuses a hard link.
 
 By default a host that refuses any of them is `HostError::Unprivileged`, naming the entry.

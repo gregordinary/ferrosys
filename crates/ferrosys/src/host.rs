@@ -1647,6 +1647,16 @@ mod tests {
             );
             return;
         }
+        inside_a_user_namespace(
+            "host::tests::an_id_a_user_namespace_does_not_map_is_named_as_that",
+            UNMAPPED_TREE,
+            dir.path().as_os_str(),
+        );
+    }
+
+    /// Run the test `named` again inside a user namespace that maps this process's own id to
+    /// root's and no other, with `variable` set to `value` so it knows where it is running.
+    pub(super) fn inside_a_user_namespace(named: &str, variable: &str, value: &OsStr) {
         let made = std::process::Command::new("unshare")
             .args(["-r", "true"])
             .output();
@@ -1658,12 +1668,8 @@ mod tests {
         let out = std::process::Command::new("unshare")
             .arg("-r")
             .arg(exe)
-            .args([
-                "--exact",
-                "host::tests::an_id_a_user_namespace_does_not_map_is_named_as_that",
-                "--nocapture",
-            ])
-            .env(UNMAPPED_TREE, dir.path())
+            .args(["--exact", named, "--nocapture"])
+            .env(variable, value)
             .output()
             .expect("spawn the test inside a user namespace");
         let said = String::from_utf8_lossy(&out.stdout);

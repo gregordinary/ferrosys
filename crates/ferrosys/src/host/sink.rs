@@ -44,10 +44,12 @@
 //!
 //! # What a process may not do
 //!
-//! Three parts of a tree take privileges: a device node needs `CAP_MKNOD`, setting a file's
-//! recorded owner needs `CAP_CHOWN` (and, in a user namespace, an id the namespace maps), and
-//! an extended attribute in the `security` or `trusted` namespace is the host's to write
-//! rather than an ordinary process's. By default a host that refuses any of them is an error
+//! Four parts of a tree take privileges: a device node needs `CAP_MKNOD`, setting a file's
+//! recorded owner needs `CAP_CHOWN` (and, in a user namespace, an id the namespace maps), an
+//! extended attribute in the `security` or `trusted` namespace is the host's to write rather
+//! than an ordinary process's, and in a user namespace a POSIX ACL naming a user or a group,
+//! or a file capability naming the root it is held to, needs the namespace to map that id
+//! as an owner does. By default a host that refuses any of them is an error
 //! naming the entry, so an extraction that cannot reproduce the tree says so instead of
 //! quietly producing a different one.
 //! [`skip_privileged`](DirectorySink::skip_privileged) is the opt-in for an unprivileged
@@ -170,7 +172,8 @@ pub struct ExtractReport {
     /// The extended attributes left out of the tree, by name, each named once.
     ///
     /// An attribute is left out when the host refuses to set it and the matching opt-in was
-    /// given: one in the `security` or `trusted` namespace under
+    /// given: one in the `security` or `trusted` namespace, or one naming an id this process's
+    /// user namespace does not map, under
     /// [`skip_privileged`](DirectorySink::skip_privileged), and one the destination will not
     /// hold under [`skip_unsupported`](DirectorySink::skip_unsupported). Without it, the first
     /// refusal is an error instead. `security.capability` on a setuid-free binary and
@@ -310,9 +313,10 @@ impl DirectorySink {
     /// Write what this process may, rather than failing on what it may not.
     ///
     /// A device node needs `CAP_MKNOD`, a recorded owner needs `CAP_CHOWN` and, in a user
-    /// namespace, an id the namespace maps, and an extended attribute in the `security` or
-    /// `trusted` namespace needs a privilege of its own, so an extraction running as an
-    /// ordinary user cannot reproduce a root filesystem exactly.
+    /// namespace, an id the namespace maps, as an ACL naming a user or a group needs one, and
+    /// an extended attribute in the `security` or `trusted` namespace needs a privilege of its
+    /// own, so an extraction running as an ordinary user cannot reproduce a root filesystem
+    /// exactly.
     /// Without this it says so and stops, which is right when the tree is meant to be
     /// faithful. With it, a node the host refuses to make is left out, the tree is owned by
     /// the process that wrote it, and an attribute the host reserves is not set — and the
@@ -1373,6 +1377,10 @@ impl Extraction<'_> {
     /// decode is the image's, whatever errno the host answered it with (`EINVAL` for a list
     /// that breaks a rule, `EOPNOTSUPP` for a version it does not know; observed, Linux 7.2
     /// on ext4), and is [`HostError::Acl`].
+    ///
+    /// `EINVAL` for a value that names an id is the answer of a user namespace that does not
+    /// map it, as it is for an owner, and goes with [`DirectorySink::skip_privileged`] as an
+    /// owner does.
     fn took_xattr(
         &mut self,
         result: rustix::io::Result<()>,
@@ -1390,22 +1398,26 @@ impl Extraction<'_> {
                 source,
             });
         }
+        let unprivileged = match result {
+            Err(e) if forbidden(e) && !holder.refuses(name) => Some(
+                "an extended attribute in the security or trusted namespace needs privilege to set",
+            ),
+            Err(rustix::io::Errno::INVAL) => unmappable(xattr),
+            _ => None,
+        };
+        if let Some(what) = unprivileged {
+            if !self.sink.skip_privileged {
+                return Err(HostError::Unprivileged {
+                    path: path.to_vec(),
+                    what,
+                });
+            }
+            self.note_dropped_xattr(name);
+            return Ok(());
+        }
         let why = match result {
             Ok(()) => return Ok(()),
-            Err(e) if forbidden(e) => {
-                if !holder.refuses(name) {
-                    if !self.sink.skip_privileged {
-                        return Err(HostError::Unprivileged {
-                            path: path.to_vec(),
-                            what: "an extended attribute in the security or trusted namespace \
-                                   needs privilege to set",
-                        });
-                    }
-                    self.note_dropped_xattr(name);
-                    return Ok(());
-                }
-                "it holds this attribute only on other kinds of node"
-            }
+            Err(e) if forbidden(e) => "it holds this attribute only on other kinds of node",
             Err(rustix::io::Errno::OPNOTSUPP) => {
                 "the destination holds no attribute in this namespace"
             }
@@ -1697,6 +1709,31 @@ impl From<TreeError> for HostError {
     }
 }
 
+/// What `xattr` names that a user namespace may map to no id, or [`None`] for one that names no
+/// id: a POSIX ACL with an entry for a user or a group, or a file capability naming the user
+/// who is root where it holds.
+///
+/// The kernel answers either with `EINVAL` where the namespace does not map the id (observed,
+/// Linux 7.2). The capability is the third revision of the value capabilities(7) describes,
+/// 24 bytes with the revision in the top byte of the first word and the user in the last word.
+fn unmappable(xattr: &Xattr) -> Option<&'static str> {
+    use crate::acl::{Acl, AclQualifier};
+    let value = &xattr.value[..];
+    if is_acl(&xattr.name) {
+        let list = Acl::decode(value).ok()??;
+        return list
+            .entries()
+            .iter()
+            .any(|entry| matches!(entry.who, AclQualifier::User(_) | AclQualifier::Group(_)))
+            .then_some(
+                "an ACL naming a user or a group this user namespace maps to no id cannot be set",
+            );
+    }
+    (xattr.name == b"security.capability" && value.len() == 24 && value[3] == 3).then_some(
+        "a file capability held to a user this user namespace maps to no id cannot be set",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1834,6 +1871,97 @@ mod tests {
             run.took_ownership(Err(refusal), b"/file")
                 .expect("left to the process that wrote it");
             assert!(run.report.ownership_dropped, "{refusal:?}");
+        }
+    }
+
+    /// The variable that tells [`an_id_in_an_attribute_the_user_namespace_does_not_map`] it is the
+    /// copy running inside the namespace.
+    const UNMAPPED_ATTRIBUTE: &str = "FERROSYS_TEST_UNMAPPED_ATTRIBUTE";
+
+    #[test]
+    fn an_id_in_an_attribute_the_user_namespace_does_not_map() {
+        use crate::acl::{Acl, AclEntry, AclQualifier};
+        if std::env::var_os(UNMAPPED_ATTRIBUTE).is_none() {
+            crate::host::tests::inside_a_user_namespace(
+                "host::sink::tests::an_id_in_an_attribute_the_user_namespace_does_not_map",
+                UNMAPPED_ATTRIBUTE,
+                std::ffi::OsStr::new("1"),
+            );
+            return;
+        }
+
+        // Inside, where one id is mapped and it is root's.
+        let entry = |who, perm| AclEntry { who, perm };
+        let list = |named: Option<AclQualifier>| {
+            let mut entries = vec![
+                entry(AclQualifier::UserObj, 7),
+                entry(AclQualifier::GroupObj, 5),
+                entry(AclQualifier::Mask, 5),
+                entry(AclQualifier::Other, 0),
+            ];
+            entries.extend(named.map(|who| entry(who, 4)));
+            Acl::new(entries).expect("a well-formed ACL").encode()
+        };
+        // Revision 3, no capability of any kind, held to user 4242.
+        let mut capability = vec![0u8; 24];
+        capability[3] = 3;
+        capability[20..].copy_from_slice(&4242u32.to_le_bytes());
+
+        let access = Acl::ACCESS_NAME;
+        let default = Acl::DEFAULT_NAME;
+        let user = AclQualifier::User(4242);
+        let group = AclQualifier::Group(4242);
+        let rows = [
+            (access, list(None), true),
+            (default, list(None), true),
+            (access, list(Some(AclQualifier::User(0))), true),
+            (default, list(Some(AclQualifier::Group(0))), true),
+            (access, list(Some(user)), false),
+            (default, list(Some(user)), false),
+            (access, list(Some(group)), false),
+            (default, list(Some(group)), false),
+            (b"security.capability", capability, false),
+        ];
+        for (name, value, held) in rows {
+            let xattr = Xattr {
+                name: name.to_vec(),
+                value,
+            };
+            let shown = String::from_utf8_lossy(name).into_owned();
+            let judge = |sink: DirectorySink| {
+                let mut run = extraction(&sink);
+                let (fd, holder) = if name == default {
+                    let dir = rustix::fs::open(
+                        sink.root_path.as_path(),
+                        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    );
+                    (dir.expect("the destination"), Holder::Directory)
+                } else {
+                    let file = std::fs::File::create(sink.root_path.join("f")).expect("a file");
+                    (OwnedFd::from(file), Holder::File)
+                };
+                let set = run.set_xattrs_on_fd(&fd, &[&xattr], b"/f", holder);
+                (set, run.report.dropped_xattrs)
+            };
+            let host = tempfile::tempdir().expect("temp dir");
+            let sink = || DirectorySink::new(host.path()).expect("an empty destination");
+            let lenient = sink().skip_privileged();
+            let (set, dropped) = judge(sink());
+            assert!(dropped.is_empty(), "{shown}: {dropped:?}");
+            if held {
+                assert!(set.is_ok(), "{shown}: {set:?}");
+                continue;
+            }
+            let said = match set {
+                Err(HostError::Unprivileged { what, .. }) => what,
+                other => panic!("{shown}: {other:?}"),
+            };
+            assert!(said.contains("user namespace"), "{shown}: {said}");
+            // The opt-in an owner no id is mapped for goes with leaves the attribute out.
+            let (set, dropped) = judge(lenient);
+            assert!(set.is_ok(), "{shown}: {set:?}");
+            assert_eq!(dropped, [name.to_vec()], "{shown}");
         }
     }
 

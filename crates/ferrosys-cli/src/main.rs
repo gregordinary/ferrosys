@@ -1882,7 +1882,8 @@ options:
   --skip-privileged    with --to-dir, write what this process may rather than failing on
                        what it may not: a device node it cannot create is left out, the
                        tree is owned by this process, and a security or trusted extended
-                       attribute it may not set is not set. A file's set-user-ID and
+                       attribute it may not set is not set, nor, in a user namespace, an
+                       ACL naming an id the namespace does not map. A file's set-user-ID and
                        set-group-ID bits are written by the superuser where its recorded
                        owner is set, and by no other extraction, with or without this
                        option: they would make it run as the process that extracted it.
