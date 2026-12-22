@@ -2,12 +2,11 @@
 //! own and the 53 zero bytes beside it that make it so.
 //!
 //! exFAT is a tier-1 family: `"EXFAT   "` at offset 3 of sector 0 is a distinctive multi-byte
-//! magic at a fixed offset, and a family with one is classified ahead of a family without.
-//! What makes this family the exception the tier's rule has to name is that the offset is not
-//! exclusively its own — a FAT boot sector keeps `BS_OEMName` there, eight bytes of arbitrary
-//! text that no FAT driver reads and no formatter is constrained in. So a FAT volume can
-//! spell this magic exactly, and claiming it would mean FAT is never tried, which is the one
-//! detection failure ordering exists to prevent.
+//! magic at a fixed offset. What makes this family the exception the tier's rule has to name is
+//! that the offset is not exclusively its own — a FAT boot sector keeps `BS_OEMName` there, eight
+//! bytes of arbitrary text that no FAT driver reads and no formatter is constrained in. So a FAT
+//! volume can spell this magic exactly. Every family is asked, so claiming one on the magic would
+//! make a sound FAT volume two families' at once.
 //!
 //! The claim is therefore the magic **and** the 53 bytes at offset 11 that the format
 //! requires to be zero — bytes a real FAT parameter block uses for its sector size, its

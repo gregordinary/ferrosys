@@ -74,9 +74,9 @@ be expanded.
 
 `default-features = false` is a real build, not a smaller version of the same one. It
 leaves the family-agnostic substrate the crate root carries. That is the `crc32c`
-primitive, the source and extraction vocabulary, and `detect`, which says which filesystem
-an image holds. It leaves no family code at all, so `detect` then recognizes nothing, and
-it depends on `thiserror` alone. It is the build a consumer starts from when it wants some
+primitive, the source and extraction vocabulary, the partition locator, and `detect`, which
+says what an image holds. It leaves no family code at all, so `detect` then names a whole
+disk's partition table and no filesystem, and it depends on `thiserror` alone. It is the build a consumer starts from when it wants some
 families and not the others:
 
 ```toml

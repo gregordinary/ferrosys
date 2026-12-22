@@ -142,7 +142,7 @@ byte-exact on-disk structures are under [`apfs::ondisk`]."
 //! the Unicode License v3 and BSD-3-Clause, so the default build compiles this project's code
 //! under MIT OR Apache-2.0 alone. A build that turns off
 //! every family compiles the root substrate and no family code at all, and
-//! [`detect`](fn@detect) then recognizes nothing. Granularity is per *family* rather than per
+//! [`detect`](fn@detect) then names a whole disk's partition table and no filesystem. Granularity is per *family* rather than per
 //! format — `ext` is ext2, ext3, and ext4 together, and `fat` is FAT12, FAT16, and FAT32
 //! together, since each set is one lineage sharing its on-disk structures.
 //!

@@ -3076,23 +3076,22 @@ which lists the tables beside the families. A filesystem made over a whole parti
 leave the GPT's backup header in its last sector. A GPT with no MBR in front of it gives way to
 a family that claims the region. Such an image detects as its filesystem.
 
-Families are tried in a fixed order, and the rule behind the order is worth knowing because
-it decides what detection can get wrong. A family whose images carry a distinctive
-multi-byte magic at a fixed offset is tried first. Two such magics do not collide, so at
-most one of those families claims any image.
+Every family is asked, so what decides an answer is what each one takes as evidence. The
+families are of two kinds. One writes a distinctive multi-byte magic at a fixed offset. Two
+such magics do not collide, so at most one of those families claims what one formatter wrote.
 
-A family whose marker is weak enough to collide, or that has none, is tried afterwards. It
-is classified only by checking a whole header for internal consistency. FAT is the second
-kind. Its only fixed marker is the boot signature at the end of sector 0, which is on every
-bootable sector ever written. That includes the master boot record of a disk whose
-partitions hold something else entirely. So a FAT volume is recognized by its whole BIOS
-parameter block agreeing with itself, and never by that signature.
+The other has a marker weak enough to collide, or none. It is classified only by checking a
+whole header for internal consistency. FAT is the second kind. Its only fixed marker is the
+boot signature at the end of sector 0, which is on every bootable sector ever written. That
+includes the master boot record of a disk whose partitions hold something else entirely. So a
+FAT volume is recognized by its whole BIOS parameter block agreeing with itself, and never by
+that signature.
 
 exFAT is the first kind, with a condition the rule has to name. `EXFAT   ` sits at offset 3
 of sector 0. That is exactly where a FAT boot sector keeps eight bytes of arbitrary OEM
 text. No FAT driver reads those bytes, and no formatter is constrained in them. A FAT
-volume can therefore spell that magic exactly. Claiming it on the magic alone would mean
-FAT is never tried.
+volume can therefore spell that magic exactly. Claimed on the magic alone, such a volume would
+be two families' at once.
 
 An exFAT volume is therefore recognized by the magic **and** by the 53 bytes at offset 11
 that the format requires to be zero. A FAT parameter block uses those bytes for its sector
@@ -3103,10 +3102,10 @@ Generally, a family joins the first kind on a magic no other family could write 
 offset. Where the offset is shared, its condition is the magic plus whatever the format
 requires that the collision cannot satisfy.
 
-Detection answers with one family rather than every family that might match. It asks what an
-image *is*, not whether it is sound. It classifies leniently, so an image with a quirk a
-strict read would refuse still answers here. `Reader` and `scan` are what say whether a
-filesystem is well-formed.
+`detect` answers with one family, and refuses an image two claim as `DetectError::Ambiguous`.
+`detect_all` answers with every claim. Each asks what an image *is*, not whether it is sound,
+and classifies leniently, so an image with a quirk a strict read would refuse still answers
+here. `Reader` and `scan` are what say whether a filesystem is well-formed.
 
 Recognizing a filesystem and reading one are separate capabilities, and a build carries
 both for every family it compiles in. `open` reaches a reader for whatever `detect` names.
