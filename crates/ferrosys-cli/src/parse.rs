@@ -323,7 +323,7 @@ fn text(v: &OsStr) -> Option<&str> {
 /// # Errors
 ///
 /// [`ValueError::NotASize`] if the text is not a number with an accepted suffix;
-/// [`ValueError::OutOfRange`] if the suffix scales it past 64 bits.
+/// [`ValueError::OutOfRange`] if it does not fit in 64 bits, by itself or scaled by the suffix.
 pub fn size(v: &OsStr) -> Result<u64, ValueError> {
     let s = text(v).ok_or_else(|| ValueError::NotASize(shown(v)))?;
     let (digits, scale) = match s.as_bytes().last() {
@@ -335,9 +335,22 @@ pub fn size(v: &OsStr) -> Result<u64, ValueError> {
     };
     // `str::parse::<u64>` accepts a leading `+` and rejects a leading `-`, whitespace,
     // and an empty string, which is exactly the set a byte count admits.
-    let n: u64 = digits.parse().map_err(|_| ValueError::NotASize(shown(v)))?;
+    let n: u64 = digits.parse().map_err(|_| {
+        // Digits alone are a byte count, and what is wrong with one is how large it is.
+        if is_whole_number(digits) {
+            ValueError::OutOfRange(shown(v))
+        } else {
+            ValueError::NotASize(shown(v))
+        }
+    })?;
     n.checked_mul(scale)
         .ok_or_else(|| ValueError::OutOfRange(shown(v)))
+}
+
+/// Whether `s` is decimal digits alone, and so a number whatever holds it: a refusal of one is
+/// about how large it is.
+fn is_whole_number(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// A whole number that fits in 32 bits.
@@ -349,7 +362,7 @@ pub fn size(v: &OsStr) -> Result<u64, ValueError> {
 pub fn count_u32(v: &OsStr) -> Result<u32, ValueError> {
     let s = text(v).ok_or_else(|| ValueError::NotANumber(shown(v)))?;
     s.parse().map_err(|_| {
-        if s.bytes().all(|b| b.is_ascii_digit()) && !s.is_empty() {
+        if is_whole_number(s) {
             ValueError::OutOfRange(shown(v))
         } else {
             ValueError::NotANumber(shown(v))
@@ -464,7 +477,7 @@ pub fn seconds(v: &OsStr) -> Result<i64, ValueError> {
         // A well-formed number the field cannot hold is a different mistake from text
         // that is not a number, and only one of them is fixed by writing digits.
         let digits = s.strip_prefix(['-', '+']).unwrap_or(s);
-        if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+        if is_whole_number(digits) {
             ValueError::OutOfRange(shown(v))
         } else {
             ValueError::NotANumber(shown(v))
@@ -1462,6 +1475,18 @@ mod tests {
             size(os("-1")).unwrap_err().to_string(),
             "-1: expected a byte count, optionally suffixed K, M, G, or T"
         );
+        // A byte count past 64 bits is one, and too large, with a suffix and without.
+        assert_eq!(size(os("18446744073709551615")).unwrap(), u64::MAX);
+        for large in [
+            "18446744073709551616",
+            "18446744073709551616K",
+            "17179869184G",
+        ] {
+            assert!(
+                matches!(size(os(large)), Err(ValueError::OutOfRange(_))),
+                "{large}"
+            );
+        }
     }
 
     #[test]
