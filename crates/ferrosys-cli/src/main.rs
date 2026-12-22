@@ -1580,12 +1580,15 @@ geometry (ext):
                                 of one of two or three, 2.0% at 1G and 0.8% at 4G, and never
                                 more than 1/32. It keeps every group `none` keeps, and
                                 reserves only what a short last group has room for beside
-                                its own metadata
+                                its own metadata. Naming it is refused where the features
+                                asked for leave resize_inode out, which holds what is
+                                reserved
                        The format summary reports what was reserved and what is left free
   --journal auto|N     the journal's size in filesystem blocks (default: sized from the
                        filesystem), from 1024 to 10240000. The journal is a real file and
                        costs its size in free space, 4 MiB of a 16 MiB filesystem, so
-                       `-t ext2` is the way to build a small filesystem without one
+                       `-t ext2` is the way to build a small filesystem without one. N is
+                       refused where the features asked for leave has_journal out
   --errors continue|remount-ro|panic   what the kernel does on a detected filesystem
                        error (`s_errors`): note it and carry on, remount read-only, or
                        panic. Defaults to `continue`, the kernel's own default
@@ -1885,8 +1888,8 @@ options:
                        which no ordinary file approaches; name a size to read one that is
                        legitimately sparser than that. Over the cap the read is an error
                        rather than a short file. --stat, and --list without --digest,
-                       state a file's length and read none of it, so the cap holds no file
-                       they name
+                       state a file's length and read none of it, so they do not take the
+                       option
   --max-total-bytes N  with --to-tar or --to-dir, refuse an extraction whose files and
                        extended attributes declare more than N bytes between them, a node
                        with more than one name counted once. Many files, each within

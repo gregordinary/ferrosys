@@ -328,7 +328,9 @@ ones past it. A tree that needs that record is refused under a list that clears 
 `--grow` sizes the reserved descriptor blocks that let the filesystem grow online without
 relocating its descriptor table. It defaults to `max`, which reserves as much as the format
 allows within 1/64 of the filesystem for each copy. `--grow 4G` reserves exactly enough to
-reach a known target, and `--grow none` reserves nothing.
+reach a known target, and `--grow none` reserves nothing. What is reserved belongs to the
+`resize_inode` feature, so with `-O ^resize_inode` nothing is, and a run that names `max` as well
+is refused.
 
 A target the reservation cannot reach from the filesystem's size is refused. The blocks hold
 descriptors for a fixed number of groups past the ones there are, and at a 1024-byte block that
@@ -364,7 +366,7 @@ which writes every time as one second.
 sizes it from the filesystem. The journal is a real file and costs its size in free space,
 which is four mebibytes of a sixteen-mebibyte filesystem. `-t ext2` writes none, and is the
 way to spend that space on contents instead. `N` is from 1024 to 10240000, the bounds `mke2fs`
-documents.
+documents. A size given for a filesystem with no journal is refused.
 
 #### `--errors`
 
@@ -2106,8 +2108,8 @@ hint: no --max-total-bytes was given, so the budget is sixteen times the length 
 image stores of it.
 
 The cap is the same cap in every mode that reads a file, and on every family. `--list` and
-`--stat` state a file's length and read none of it, so a filesystem holding a large sparse file
-is listed like any other. `--cat` streams a file into the
+`--stat` state a file's length and read none of it, so they do not take `--max-file-bytes`, and a
+filesystem holding a large sparse file is listed like any other. `--cat` streams a file into the
 standard output and holds nothing, and it answers to the cap all the same. What a stream
 *writes* follows the length the image declares, so a mode that streamed without the cap
 would be the one way past it. A flag that meant something different depending on which

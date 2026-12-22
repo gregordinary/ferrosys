@@ -5293,26 +5293,12 @@ fn an_apfs_container_is_detected_described_and_read_back_by_the_binary() {
         stderr.contains("5000") && stderr.contains("1024"),
         "the message names the size and the cap: {stderr}"
     );
-    // A listing and a description read no file, so the cap holds nothing they state: `/hello`
-    // keeps a 6000-byte attribute in a stream of its own, which both give whole. An archive
-    // writes it, and holds it to the cap as it holds a file.
+    // A listing and a description read no file: `/hello` keeps a 6000-byte attribute in a stream
+    // of its own, which both give whole. An archive writes it, and holds it to the cap as it
+    // holds a file.
     for args in [
-        &[
-            "extract",
-            path,
-            "--max-file-bytes",
-            "1K",
-            "--list",
-            "--json",
-        ][..],
-        &[
-            "extract",
-            path,
-            "--max-file-bytes",
-            "1K",
-            "--stat",
-            "/hello",
-        ][..],
+        &["extract", path, "--list", "--json"][..],
+        &["extract", path, "--stat", "/hello"][..],
     ] {
         let said = String::from_utf8(ok(args)).expect("text");
         assert!(said.contains("user.big"), "{args:?}: {said}");

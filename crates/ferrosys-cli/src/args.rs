@@ -984,6 +984,24 @@ pub enum UsageError {
     /// manifest to record.
     #[error("format: a manifest records the image a run writes, and --dry-run writes none")]
     ManifestWithDryRun,
+    /// An ext option that sizes a structure the filesystem asked for has no feature for.
+    #[error(
+        "format: {option} decides {decides}, and this filesystem is asked for without {feature}"
+    )]
+    WithoutFeature {
+        /// The option.
+        option: &'static str,
+        /// What it decides.
+        decides: &'static str,
+        /// The feature that puts it there, as `-O` names it.
+        feature: &'static str,
+    },
+    /// `--max-file-bytes` was given to an extract that reads no file.
+    #[error(
+        "extract: --max-file-bytes bounds a file that is read, and --stat and --list without \
+         --digest read none"
+    )]
+    FileBytesWithoutFile,
     /// `inspect` was given both `--json` and `--sarif`, two different output formats.
     #[error("inspect: --sarif and --json are different output formats; give one")]
     SarifWithJson,
@@ -1368,8 +1386,8 @@ fn format(args: &mut Args, source_date_epoch: Option<OsString>) -> Result<Comman
     // bytes of anything and a FAT label is eleven ASCII characters, so the same
     // argument is two different values and neither can be built before `-t` is read.
     let mut label: Option<Vec<u8>> = None;
-    let mut grow = GrowReservation::default();
-    let mut journal = JournalSize::Auto;
+    let mut grow: Option<GrowReservation> = None;
+    let mut journal: Option<JournalSize> = None;
     let mut fixed_time: Option<i64> = None;
     let mut hash_version = HashVersion::default();
     let mut hash_signedness = HashSignedness::default();
@@ -1685,13 +1703,16 @@ fn format(args: &mut Args, source_date_epoch: Option<OsString>) -> Result<Comman
                     }
                     "grow" => {
                         family_only.push(("--grow", EXT));
-                        grow =
-                            parse::grow(&args.value(&flag, attached)?).map_err(value_err(&flag))?;
+                        grow = Some(
+                            parse::grow(&args.value(&flag, attached)?).map_err(value_err(&flag))?,
+                        );
                     }
                     "journal" => {
                         family_only.push(("--journal", EXT));
-                        journal = parse::journal(&args.value(&flag, attached)?)
-                            .map_err(value_err(&flag))?;
+                        journal = Some(
+                            parse::journal(&args.value(&flag, attached)?)
+                                .map_err(value_err(&flag))?,
+                        );
                     }
                     "errors" => {
                         family_only.push(("--errors", EXT));
@@ -1911,6 +1932,22 @@ fn format(args: &mut Args, source_date_epoch: Option<OsString>) -> Result<Comman
                 feature = parse::features(feature, op).map_err(value_err("-O"))?;
             }
             feature.validate()?;
+            // Each of the two sizes a structure a feature puts there, so without the feature it
+            // would be accepted and decide nothing.
+            if matches!(journal, Some(JournalSize::Blocks(_))) && !feature.has_journal() {
+                return Err(UsageError::WithoutFeature {
+                    option: "--journal N",
+                    decides: "how large the journal is",
+                    feature: "has_journal",
+                });
+            }
+            if grow == Some(GrowReservation::Max) && !feature.has_resize_inode() {
+                return Err(UsageError::WithoutFeature {
+                    option: "--grow max",
+                    decides: "how many descriptor blocks are reserved",
+                    feature: "resize_inode",
+                });
+            }
 
             let uuid = uuid.ok_or(UsageError::MissingRequired {
                 command: CMD,
@@ -1927,8 +1964,8 @@ fn format(args: &mut Args, source_date_epoch: Option<OsString>) -> Result<Comman
                 inodes,
                 reserved,
                 volume_name,
-                grow,
-                journal,
+                grow: grow.unwrap_or_default(),
+                journal: journal.unwrap_or_default(),
                 fixed_time: fixed_time.map(Timestamp::from_secs),
                 hash_version,
                 hash_signedness,
@@ -2757,6 +2794,19 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
         )
     {
         return Err(UsageError::TotalBytesWithoutTree);
+    }
+    // The cap on a file is of a file that is read, which a listing and a description do not do.
+    if max_file_bytes.is_some()
+        && matches!(
+            mode,
+            ExtractMode::Stat { .. }
+                | ExtractMode::List {
+                    form: Listing::Text | Listing::Json | Listing::Bodyfile { md5: false },
+                    ..
+                }
+        )
+    {
+        return Err(UsageError::FileBytesWithoutFile);
     }
     // `--atomic` is about what a destination holds when a run fails part-way, so it needs
     // a destination. Every other mode writes to the standard output, which has no rename
@@ -3991,5 +4041,57 @@ mod tests {
             UsageError::ManifestWithDryRun
         );
         assert_eq!(fmt(&format!("{LINE} out.img")).manifest, None);
+    }
+
+    #[test]
+    fn an_option_that_would_decide_nothing_is_refused() {
+        const LINE: &str = "format --size 16M --uuid f0e17055-0000-4000-8000-000000000000 \
+                            --time 1700000000";
+        // A size for a journal or a reservation the features leave no place for.
+        for (options, option) in [
+            ("-t ext2 --journal 1024", "--journal N"),
+            ("--journal 1024 -O ^has_journal,^orphan_file", "--journal N"),
+            ("-O ^resize_inode --grow max", "--grow max"),
+        ] {
+            match line(&format!("{LINE} {options} out.img")) {
+                Err(UsageError::WithoutFeature { option: named, .. }) => {
+                    assert_eq!(named, option, "{options}");
+                }
+                other => panic!("{options}: {other:?}"),
+            }
+        }
+        // What asks for nothing there is given, and so is each where the feature is.
+        for options in [
+            "-t ext2",
+            "-t ext2 --journal auto",
+            "-t ext2 --grow max",
+            "-t ext3 --journal 1024",
+            "-O ^resize_inode",
+            "-O ^resize_inode --grow none",
+        ] {
+            fmt(&format!("{LINE} {options} out.img"));
+        }
+        // A cap on a file that is read, for a run that reads none.
+        for mode in [
+            "--stat /a",
+            "--list",
+            "--list --json",
+            "--list --bodyfile",
+            "--list-inode 12",
+        ] {
+            assert_eq!(
+                line(&format!("extract i.img --max-file-bytes 1K {mode}")).unwrap_err(),
+                UsageError::FileBytesWithoutFile,
+                "{mode}"
+            );
+        }
+        for mode in [
+            "--cat /a",
+            "--to-tar -",
+            "--manifest m",
+            "--list --bodyfile --digest md5",
+        ] {
+            line(&format!("extract i.img --max-file-bytes 1K {mode}")).expect(mode);
+        }
     }
 }
