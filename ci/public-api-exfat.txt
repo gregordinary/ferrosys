@@ -1,5 +1,6 @@
 #[non_exhaustive] pub enum ferrosys::AclError
 #[non_exhaustive] pub enum ferrosys::Bound
+#[non_exhaustive] pub enum ferrosys::DeletedUnread
 #[non_exhaustive] pub enum ferrosys::DetectError
 #[non_exhaustive] pub enum ferrosys::DigestAlgorithm
 #[non_exhaustive] pub enum ferrosys::Direction
@@ -227,6 +228,7 @@ impl Clone for ferrosys::CompressedFile
 impl Clone for ferrosys::CompressedForm
 impl Clone for ferrosys::Darwin
 impl Clone for ferrosys::DeletedRun
+impl Clone for ferrosys::DeletedUnread
 impl Clone for ferrosys::DetectError
 impl Clone for ferrosys::DetectOptions
 impl Clone for ferrosys::DigestAlgorithm
@@ -317,6 +319,7 @@ impl Copy for ferrosys::AclQualifier
 impl Copy for ferrosys::Bound
 impl Copy for ferrosys::Civil
 impl Copy for ferrosys::DeletedRun
+impl Copy for ferrosys::DeletedUnread
 impl Copy for ferrosys::DetectOptions
 impl Copy for ferrosys::DigestAlgorithm
 impl Copy for ferrosys::Direction
@@ -381,6 +384,7 @@ impl Debug for ferrosys::CompressedFile
 impl Debug for ferrosys::CompressedForm
 impl Debug for ferrosys::Darwin
 impl Debug for ferrosys::DeletedRun
+impl Debug for ferrosys::DeletedUnread
 impl Debug for ferrosys::DetectError
 impl Debug for ferrosys::DetectOptions
 impl Debug for ferrosys::Digest
@@ -496,6 +500,7 @@ impl DeletedEntry for ferrosys::exfat::Deleted
 impl Deviation for ferrosys::exfat::Anomaly
 impl Display for ferrosys::AclError
 impl Display for ferrosys::Civil
+impl Display for ferrosys::DeletedUnread
 impl Display for ferrosys::DetectError
 impl Display for ferrosys::Finding
 impl Display for ferrosys::ManifestError
@@ -527,6 +532,7 @@ impl Eq for ferrosys::CompressedFile
 impl Eq for ferrosys::CompressedForm
 impl Eq for ferrosys::Darwin
 impl Eq for ferrosys::DeletedRun
+impl Eq for ferrosys::DeletedUnread
 impl Eq for ferrosys::DetectError
 impl Eq for ferrosys::DetectOptions
 impl Eq for ferrosys::DigestAlgorithm
@@ -648,6 +654,7 @@ impl From<ReadError> for ferrosys::exfat::ReadError
 impl From<String> for ferrosys::FileContent
 impl From<Vec<u8>> for ferrosys::FileContent
 impl Hash for ferrosys::AcceptedLoss
+impl Hash for ferrosys::DeletedUnread
 impl Hash for ferrosys::DigestAlgorithm
 impl Hash for ferrosys::Direction
 impl Hash for ferrosys::Family
@@ -662,6 +669,7 @@ impl Hash for ferrosys::partition::Role
 impl Hash for ferrosys::partition::Scheme
 impl NamedChoice for ferrosys::DigestAlgorithm
 impl NamedChoice for ferrosys::Severity
+impl Ord for ferrosys::DeletedUnread
 impl Ord for ferrosys::DigestAlgorithm
 impl Ord for ferrosys::Severity
 impl Ord for ferrosys::exfat::ondisk::EntryType
@@ -677,6 +685,7 @@ impl PartialEq for ferrosys::CompressedFile
 impl PartialEq for ferrosys::CompressedForm
 impl PartialEq for ferrosys::Darwin
 impl PartialEq for ferrosys::DeletedRun
+impl PartialEq for ferrosys::DeletedUnread
 impl PartialEq for ferrosys::DetectError
 impl PartialEq for ferrosys::DetectOptions
 impl PartialEq for ferrosys::DigestAlgorithm
@@ -758,6 +767,7 @@ impl PartialEq for ferrosys::partition::Partition
 impl PartialEq for ferrosys::partition::Role
 impl PartialEq for ferrosys::partition::Scheme
 impl PartialEq for ferrosys::partition::Table
+impl PartialOrd for ferrosys::DeletedUnread
 impl PartialOrd for ferrosys::DigestAlgorithm
 impl PartialOrd for ferrosys::Severity
 impl PartialOrd for ferrosys::exfat::ondisk::EntryType
@@ -918,6 +928,7 @@ pub const fn ferrosys::CompressedForm::new(header: Vec<u8>, fork_len: Option<u64
 pub const fn ferrosys::Darwin::new(bsd_flags: u32) -> Self
 pub const fn ferrosys::Darwin::stated_flags(&self) -> u32
 pub const fn ferrosys::DeletedRun::is_free(&self) -> bool
+pub const fn ferrosys::DeletedUnread::as_str(self) -> &'static str
 pub const fn ferrosys::DetectOptions::base(self, base: u64) -> Self
 pub const fn ferrosys::DetectOptions::block_size(self, block: crate::partition::LogicalBlock) -> Self
 pub const fn ferrosys::DetectOptions::len(self, len: u64) -> Self
@@ -1076,10 +1087,17 @@ pub ferrosys::DeletedRun::clusters: u32
 pub ferrosys::DeletedRun::declared: bool
 pub ferrosys::DeletedRun::first: u32
 pub ferrosys::DeletedRun::free: Option<u32>
+pub ferrosys::DeletedUnread::NoCluster
+pub ferrosys::DeletedUnread::NoDirectory
+pub ferrosys::DeletedUnread::NotFree
+pub ferrosys::DeletedUnread::PartOfAnother
+pub ferrosys::DeletedUnread::PathTooLong
 pub ferrosys::DeletedWalkEntry::contents: Option<usize>
 pub ferrosys::DeletedWalkEntry::directory: usize
 pub ferrosys::DeletedWalkEntry::entry: E
 pub ferrosys::DeletedWalkEntry::live: Option<usize>
+pub ferrosys::DeletedWalkEntry::shared: Option<usize>
+pub ferrosys::DeletedWalkEntry::unread: Option<DeletedUnread>
 pub ferrosys::DetectError::Ambiguous::families: Vec<Filesystem>
 pub ferrosys::DetectError::Ambiguous::tables: Vec<crate::partition::Table>
 pub ferrosys::DetectError::Io::kind: std::io::ErrorKind

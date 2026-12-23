@@ -153,12 +153,13 @@ These are the changes a caller can see:
 - A strict btrfs read refuses a file whose extent records do not hold the bytes its inode counts
   in extents, as `btrfs::ReadError::ExtentBytes`, and one with a run no record covers on a
   filesystem without `no-holes`, as `ReadError::BadExtent`. The missing run read as zeros and
-  nothing said so. A lenient read still gives the zeros and names the file, and a scan reports
-  each at integrity.
+  nothing said so. A lenient read still gives the zeros and names the file. A scan reports a count
+  that disagrees at integrity and a run no record covers at structural.
 - A strict `btrfs::Reader::inode` refuses an inode recording no file type, as
   `ReadError::BadInodeType`, so `--stat-inode` refuses what `--list` refuses.
 - A btrfs scan reports a file that records no name of itself and is not recorded as being deleted,
-  and an APFS scan a file no entry names. Both are integrity findings, so `inspect` exits 4.
+  and an entry whose inode does not record its name. An APFS scan reports a file no entry names.
+  Each is an integrity finding, so `inspect` exits 4.
 - A btrfs chunk recording another number of stripes than its profile keeps copies is refused at
   open, as `ReadError::BadChunk`.
 - `inspect` labels a btrfs subvolume no entry was found linking `<no entry found linking it>`.
@@ -259,8 +260,9 @@ These are the changes a caller can see:
 - An entry `--to-dir` writes without its access ACL has the group bits `setfacl -b` leaves: what the
   ACL gave the owning group, within its mask. It had the mask, which bounds everyone the ACL names,
   so a file that gave its group nothing could be written open to it.
-- `detect` leaves the journal of an ext filesystem that needs recovery unread, since the superblock
-  says what the image is. It replayed the journal, which reads as much as the log holds.
+- `detect` leaves the journal of an ext filesystem that needs recovery unread, and answers with the
+  variant the superblock on disk states. It replayed the journal, which reads as much as the log
+  holds. A log that turns an ext3 into an ext4 has `detect` say `ext3` and `inspect` say `ext4`.
 - The file an image, or an archive under `--atomic`, is written to until it is whole is named
   `.ferrosys-`, sixteen random digits and `.tmp`, whatever the destination's name. It was the
   destination's name and the process's number, which two containers can share, and which left no
@@ -268,7 +270,8 @@ These are the changes a caller can see:
 - `ferrosys format` refuses `--journal N` for a filesystem with no journal, and `--grow max` for
   one without `resize_inode`. Each was taken and decided nothing.
 - `ferrosys extract` refuses `--max-file-bytes` beside `--stat`, and beside `--list` without
-  `--digest`, which read no file.
+  `--digest`, which read no file. It refuses `--assume-owner` and `--assume-modes` beside `--cat`
+  and `--cat-inode`, which write a file's bytes alone.
 - `ferrosys format` refuses `-` as its output, which it wrote to a file of that name. `./-` names
   one.
 - `ext::ondisk::SuperBlock` reads `mtime`, `wtime`, `lastcheck` and `mkfs_time` whole, as the
@@ -286,14 +289,15 @@ These are the changes a caller can see:
   4096 bytes a block, and an Apple partition map in the block its first block records, as macOS's
   own tools write them. Each extended partition of an MBR is read through its chain of logical
   partitions, in slot order and numbered on, as the Linux kernel numbers them on every arrangement
-  of an extended boot record. One holding anything but a logical partition, then a link, is an
-  anomaly of kind `AnomalyKind::ChainLayout`. A record of type 0 that counts sectors is listed
-  with one of kind `Untyped`, and a record from sector 0 beside others, as a hybrid ISO image
-  holds, with one of kind `OverTable`. Partitions that overlap are an anomaly in every scheme.
-  What a table holds out of the ordinary, a GPT's damaged or misplaced backup header, a hybrid MBR
-  or a stale GPT behind an MBR among it, is a `partition::Anomaly`. Two tables claiming one disk
-  are `LocateError::Ambiguous`, each listed with its partitions. A `Table` and an `Anomaly`
-  display as a message names them, and `AnomalyKind::as_str` and `Role::as_str` give their words.
+  of an extended boot record, up to the 255th, which is the last the kernel makes a device of. One
+  holding anything but a logical partition, then a link, is an anomaly of kind
+  `AnomalyKind::ChainLayout`. A record of type 0 that counts sectors is listed with one of kind
+  `Untyped`, and a record from sector 0 beside others, as a hybrid ISO image holds, with one of
+  kind `OverTable`. Partitions that overlap are an anomaly in every scheme. What a table holds out
+  of the ordinary, a GPT's damaged or misplaced backup header, a hybrid MBR or a stale GPT behind
+  an MBR among it, is a `partition::Anomaly`. Two tables claiming one disk are
+  `LocateError::Ambiguous`, each listed with its partitions. A `Table` and an `Anomaly` display as
+  a message names them, and `AnomalyKind::as_str` and `Role::as_str` give their words.
 - **`DetectOptions::block_size` and `partition::LogicalBlock`** name the logical block a GPT or an
   MBR counts in: 512, 1024, 2048 or 4096 bytes. Named, both are read in that block alone, as a
   device of that block is read; an MBR is otherwise counted in 512-byte sectors.
@@ -305,10 +309,11 @@ These are the changes a caller can see:
   anomalies.
 - **`--block-size N`** on the same four verbs names the logical block a GPT or an MBR in the image
   counts in, as a device of that block is read: an MBR that macOS's tools wrote on a device of
-  4096 bytes a block reads with `--block-size 4096`. The hint names it where a table is one only
-  it finds. Every verb that meets a whole disk lists the table in the block named. The hint for a
-  table met at `--offset`, `--length` or `--partition` names its partitions by their bytes, since
-  `--partition` numbers those of the table at the start of the file.
+  4096 bytes a block reads with `--block-size 4096`. The hint names it where the command line gave
+  it, and where a table is one only it finds. Every verb that meets a whole disk lists the table
+  in the block named. The hint for a table met at `--offset`, `--length` or `--partition` names
+  its partitions by their bytes, since `--partition` numbers those of the table at the start of
+  the file.
 - **`FsTree::passed_deviations` and `PassedDeviations`**: what a lenient read met and went on
   past, each place once and up to a bound. `FsTree::read_on_past` is how a sink asks a reader to.
 - **`write_content`** writes one file at its whole length to any writer, as the sinks do.
@@ -336,8 +341,14 @@ These are the changes a caller can see:
   holds it. A strict open refuses such a filesystem as `ext::ReadError::NeedsRecovery`. A lenient
   one reads it, and a scan reports the unclean shutdown once, at conformance. The scan still holds
   the journal together: one that is missing or damaged is reported as it is under a replay.
+- **An ext journal superblock is held to its own checksum and to the features the format defines**
+  before a feature in it is called one the reader does not replay. A bit flipped there read as a
+  feature. A flag nobody defines, or feature words that contradict each other, is
+  `ReadError::JournalMalformed`, at rest as well.
 - **`ext::Reader::inode_allocation`** answers whether an inode is in use, free, or free with its
-  slot of the inode table never written, as `ext::InodeAllocation`.
+  slot of the inode table never written, as `ext::InodeAllocation`. The group's descriptor and
+  bitmap are held to their checksums first. A strict read refuses one that does not hold, and a
+  lenient one answers `Unknown`.
 - **`ext::journal::MAX_JOURNAL_BLOCKS`**: the largest journal a format takes, 10240000 blocks,
   which is what `mke2fs` documents.
 - **`ferrosys extract --no-replay` and `ferrosys inspect --no-replay`** read an ext filesystem
@@ -349,7 +360,8 @@ These are the changes a caller can see:
   `--list --json` report the `subvolume` beside the `inode`. An entry naming a subvolume the
   filesystem links elsewhere reports neither, since it has no inode of its own. On ext,
   `--stat-inode` says whether the inode is in use, as `In use:` and `in_use`, and when the file
-  that last had it was deleted, as `Deleted:` and `dtime`. The blocks a free inode's record names
+  that last had it was deleted, as `Deleted:` and `dtime`. What a free inode's record names and
+  the image no longer gives is `Not read:` and `not_read`. The blocks a free inode's record names
   may be another file's since, so `--cat-inode` of one names it on the standard error and exits 1,
   and under `--strict` writes nothing and exits 8.
 - **`ferrosys inspect` reports what a volume records of its own use.** For ext: the last mount's
@@ -377,9 +389,10 @@ These are the changes a caller can see:
   `Manifest::tree_with` adds a caller's own fields to each entry's line.
 - **`ferrosys format --manifest FILE`** writes a manifest of the image: the arguments as given,
   every entry of every source, the image that run wrote, and the receipt `--json` prints. It is
-  written before the image takes its name. `-` writes the standard output. A file already at FILE
-  is refused unless `--force` is given, and one that is the image, or that the run reads, is
-  refused by any name.
+  written before the image takes its name. `-` writes the standard output, as `/dev/stdout` does.
+  A file already at FILE is refused unless `--force` is given, and one that is the image, or that
+  the run reads, is refused by any name. Where FILE is a link, the file it leads to is replaced
+  and the link stays. A run that fails leaves the manifest that was there, as it does the image.
 - **`ferrosys format --check-manifest FILE`** writes the image and holds the manifest this run
   would write to FILE. It exits 4 and names each line that differs.
 - **`ferrosys extract --manifest FILE`** records an image and how it was read. It holds the
@@ -420,8 +433,10 @@ These are the changes a caller can see:
   is joined when asked for, so a walk of 250,000 entries under a path of 4,000 bytes holds their
   names. An entry says which live name begins at its first cluster, as the file does under the
   name it was renamed or moved to. A directory renamed and then deleted has two entries, and what
-  was in it is listed under the last of them. `unlisted` counts the entries whose name no
-  directory can hold.
+  was in it is read by the longest run they record and listed under one of them, which `contents`
+  gives. `unread`, a `DeletedUnread`, is why a directory was not read, and `shared` is another
+  deleted entry whose run holds one of the same clusters. `unlisted` counts the entries whose name
+  no directory can hold.
 - **`read_deleted_into`, `read_deleted_to` and `deleted_length`** on both readers read a deleted
   file's bytes from its run.
 - **`ferrosys extract --deleted`** reads a FAT or exFAT volume's deleted entries in place of its
@@ -432,7 +447,8 @@ These are the changes a caller can see:
   named on the standard error and the run exits 1. Every other family refuses the option. A
   manifest's line for a deleted entry carries the `deleted` object a JSON listing gives it, and in
   both `partial` marks a file read from fewer bytes than its entry records or from clusters not
-  all known to be free.
+  all known to be free. `shared_with` names another deleted entry with some of a file's clusters,
+  whose bytes they may hold, and `unread` says why a directory was not read.
 - **`TreeError::not_found`**: what `FsTree::find` answers for a path that names nothing, for a
   tree implemented outside the crate.
 - **`ferrosys_lzfse::Decoded::consumed`** is where a stream ends in its input, so a caller can
@@ -510,7 +526,12 @@ These are the changes a caller can see:
   size are sized as before.
 - **A scan reports a damaged ext superblock the journal holds a sound copy of.** The replayed copy
   answered for the one on disk, so an image `e2fsck` refuses to open, or opens from a backup, was
-  reported clean. What a recovery repairs, stale counts among it, is no finding.
+  reported clean. What a recovery repairs, stale counts among it, is no finding. A journal inode
+  that is damaged on disk and sound in the journal is reported the same way.
+- **An ext filesystem that grew and then lost power is recovered**, where the log alone holds the
+  new length. The blocks it gained were called past the filesystem's end, and `--strict` refused it.
+- An ext superblock naming a checksum algorithm the format does not define is a finding, as the
+  pinned `e2fsck` refuses it.
 - **A btrfs that lost power after a file was synchronized is not reported as damaged.** Linux
   records the log tree that holds such a file in the first copy of the superblock alone, until the
   next transaction. `inspect` called each later copy `diverged`, an integrity finding, and exited
