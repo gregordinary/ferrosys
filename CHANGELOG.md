@@ -7,7 +7,13 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 While the version is below `1.0`, the minor version is the breaking axis: a
 breaking change bumps the minor, and the patch covers backward-compatible fixes.
 
-## [Unreleased]
+## [0.10.0] - 2026-12-23
+
+A whole disk is read through its GPT, MBR or Apple partition map, and each partition by its
+number. A manifest records every entry of an image or of what it was made from, with the SHA-256
+of each file, and a later run can be held to it. The entries deleted from a FAT or exFAT volume
+are listed, and read from the clusters they name. An ext, btrfs or APFS inode is read by its number,
+and an ext filesystem as its disk stands, with its journal unreplayed.
 
 An extraction reads on past damaged content unless it is told to be strict, names what it went
 past, and says so in its exit status. An image cut short is refused by `inspect` and by every
@@ -15,7 +21,7 @@ strict read, and a lenient read goes on past what is missing and exits 1, or sto
 strict read's refusal. The readers refuse or report what each family's own checker refuses, where
 a strict read returned less than the image holds and said nothing.
 
-These are the changes a caller can see:
+A breaking release, and these are the changes a caller can see:
 
 - `ferrosys extract` without `--strict` writes every file. Data that fails its checksum is written
   as the image holds it, and zeros stand for content the image cannot give. The run names each
@@ -47,9 +53,9 @@ These are the changes a caller can see:
   `identity` reports such an ext filesystem as `FilesystemPastEnd`.
 - A sink's budget, and `Survey`, count the values of extended attributes beside file content.
 - A lenient read keeps what it went past, in `FsTree::passed_deviations`. Each sink's
-  `FidelityReport::read_past` names
-  the entries it touched and each entry it reached by going on past a deviation: resolving a name
-  names the entry, and listing a directory names the directory, the root's listing the root.
+  `FidelityReport::read_past` names the entries it touched and each entry it reached by going on
+  past a deviation: resolving a name names the entry, and listing a directory names the directory,
+  the root's listing the root.
   `FidelityReport::is_faithful` is false wherever the reader went on past any deviation, one met
   opening the image or reaching a name the walk passed over among them, which no entry carries.
 - An entry a lenient extraction went past a deviation for is named on the standard error as
@@ -300,9 +306,9 @@ These are the changes a caller can see:
   still names. Two sound copies of a GPT that differ are `HeadersDisagree`, with each partition the
   backup lists and the primary does not. A GPT partition with another's GUID is `DuplicateGuid`,
   and bytes in a GPT header's block where the specification has zeros are `ReservedBytes`. Two
-  tables claiming one disk are
-  `LocateError::Ambiguous`, each listed with its partitions. A `Table` and an `Anomaly` display as
-  a message names them, and `AnomalyKind::as_str` and `Role::as_str` give their words.
+  tables claiming one disk are `LocateError::Ambiguous`, each listed with its partitions. A
+  `Table` and an `Anomaly` display as a message names them, and `AnomalyKind::as_str` and
+  `Role::as_str` give their words.
 - **`DetectOptions::block_size` and `partition::LogicalBlock`** name the logical block a GPT or an
   MBR counts in: 512, 1024, 2048 or 4096 bytes. Named, both are read in that block alone, as a
   device of that block is read; an MBR is otherwise counted in 512-byte sectors.
@@ -4183,6 +4189,7 @@ Initial release of the `ferrosys` library and the `ferrosys` command line.
   back out as a tar archive, one file's bytes, or a listing. Exit codes mirror
   `e2fsck`'s.
 
+[0.10.0]: https://github.com/gregordinary/ferrosys/releases/tag/v0.10.0
 [0.9.0]: https://github.com/gregordinary/ferrosys/releases/tag/v0.9.0
 [0.8.0]: https://github.com/gregordinary/ferrosys/releases/tag/v0.8.0
 [0.7.0]: https://github.com/gregordinary/ferrosys/releases/tag/v0.7.0
