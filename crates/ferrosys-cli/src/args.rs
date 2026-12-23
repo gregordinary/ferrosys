@@ -232,6 +232,19 @@ pub enum ManifestRequest {
     Check(PathBuf),
 }
 
+impl ManifestRequest {
+    /// This request with a file that is the standard output by another name, as `/dev/stdout`
+    /// is, taken for the standard output.
+    pub fn settled(self) -> Self {
+        match self {
+            Self::Write(Stream::File(path)) if crate::dest::is_standard_output(&path) => {
+                Self::Write(Stream::Std)
+            }
+            other => other,
+        }
+    }
+}
+
 impl FormatArgs {
     /// The instant the parser guaranteed for this family.
     ///
@@ -1036,6 +1049,12 @@ pub enum UsageError {
          --digest read none"
     )]
     FileBytesWithoutFile,
+    /// `--assume-owner` or `--assume-modes` was given to an extract that writes one file's bytes.
+    #[error(
+        "extract: --assume-owner and --assume-modes are of what a node is recorded with, and \
+         --cat and --cat-inode write a file's bytes alone"
+    )]
+    AssumedWithoutMetadata,
     /// `inspect` was given both `--json` and `--sarif`, two different output formats.
     #[error("inspect: --sarif and --json are different output formats; give one")]
     SarifWithJson,
@@ -2578,6 +2597,7 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
     let mut strict = false;
     let mut deleted = false;
     let mut synthesis = Synthesis::new();
+    let mut assumed = false;
     let mut choice = FamilyChoice::default();
     let mut digests: Vec<DigestAlgorithm> = Vec::new();
     // The arguments that ask for the read, as given, which a manifest records.
@@ -2694,11 +2714,13 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
                         let (uid, gid) = parse::owner(&args.value(&flag, attached)?)
                             .map_err(value_err(&flag))?;
                         synthesis = synthesis.owner(uid, gid);
+                        assumed = true;
                     }
                     "assume-modes" => {
                         let (file, dir) = parse::modes(&args.value(&flag, attached)?)
                             .map_err(value_err(&flag))?;
                         synthesis = synthesis.modes(file, dir);
+                        assumed = true;
                     }
                     _ => {
                         return Err(UsageError::UnknownFlag { command: CMD, flag });
@@ -2852,6 +2874,11 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
         )
     {
         return Err(UsageError::FileBytesWithoutFile);
+    }
+    // An assumed owner or mode is reported or written beside a name, and one file's bytes have
+    // neither.
+    if assumed && matches!(mode, ExtractMode::Cat(_)) {
+        return Err(UsageError::AssumedWithoutMetadata);
     }
     // `--atomic` is about what a destination holds when a run fails part-way, so it needs
     // a destination. Every other mode writes to the standard output, which has no rename
@@ -3932,6 +3959,16 @@ mod tests {
             assert_eq!(
                 line(spelling).unwrap_err(),
                 UsageError::SkipUnsupportedWithoutDir,
+                "{spelling}"
+            );
+        }
+        for spelling in [
+            "extract --cat /a --assume-owner 1:1 image.img",
+            "extract --cat-inode 12 --assume-modes 600:700 image.img",
+        ] {
+            assert_eq!(
+                line(spelling).unwrap_err(),
+                UsageError::AssumedWithoutMetadata,
                 "{spelling}"
             );
         }

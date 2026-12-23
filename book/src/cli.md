@@ -532,9 +532,10 @@ SHA-1 can be made, so the SHA-256 is what holds an image to its manifest.
 
 The manifest is a file of its own, and a FILE the run reads is refused by any name. That is the
 image, an archive the run reads, a file of a tree it walks, and the firmlink list. A file already
-at FILE is refused like one at the image's path, and `--force` replaces both. The manifest is
-written before the image takes its name. A run that cannot write one fails, and the file at the
-image's path is as it was.
+at FILE is refused like one at the image's path, and `--force` replaces both. Where FILE is a
+link, the file it leads to is the one replaced, and the link stays. The manifest is written before
+the image takes its name. A run that cannot write one fails, and the file at the image's path is
+as it was. So is the file at FILE where the image cannot take its name.
 
 `--check-manifest FILE` holds a run to a manifest. It opens FILE before anything else, and
 refuses one that does not open as a manifest does. It writes the image as the arguments say. Then
@@ -1940,7 +1941,7 @@ JSON listing ends by saying.
 Each line is written as the walk reaches its entry, so a manifest of any length costs the memory
 of a listing. `-` writes it to the standard output. A file already at FILE is refused, so a
 recorded manifest is not lost to a run that was to check against it. `--force` replaces it, once
-the new one is whole.
+the new one is whole. Where FILE is a link, the file it leads to is the one replaced.
 
 A file's SHA-256 is of what `--to-tar` writes of it. Without `--strict` the read is lenient. Bytes
 that fail a checksum are taken as the image holds them, and zeros stand for what it cannot give. An entry the read went past a deviation to reach or to read carries

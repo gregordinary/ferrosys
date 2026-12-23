@@ -132,8 +132,16 @@ impl Reads {
 }
 
 /// Whether `a` and `b` name one file: the same path as written, two names of one file that
-/// exists, or one name of one directory, which is one file once either is written.
+/// exists, or one name of one directory, which is one file once either is written. A link is
+/// also the name it leads to, so one to a file that is not there yet names that file.
 pub fn same_file(a: &Path, b: &Path) -> bool {
+    let end = |path: &Path| leads_to(path).unwrap_or_else(|_| path.to_path_buf());
+    let (end_a, end_b) = (end(a), end(b));
+    one_file(a, b) || one_file(&end_a, b) || one_file(a, &end_b) || one_file(&end_a, &end_b)
+}
+
+/// Whether `a` and `b`, taken as the names they are, name one file.
+fn one_file(a: &Path, b: &Path) -> bool {
     let one = |a: &Path, b: &Path| match (std::fs::metadata(a), std::fs::metadata(b)) {
         (Ok(at_a), Ok(at_b)) => matches!(
             (identity(a, &at_a), identity(b, &at_b)),
@@ -232,9 +240,22 @@ impl Destination {
     /// And what the system answers for a name nothing could be written at: one longer than the
     /// filesystem takes, or one in something that is no directory.
     pub fn vacant(out: &Path) -> Result<(), Error> {
+        if Self::held(out)? {
+            return Err(Error::DestinationExists(crate::render::path(out)));
+        }
+        Ok(())
+    }
+
+    /// Whether something is at `out`, asked of the name itself.
+    ///
+    /// # Errors
+    ///
+    /// What the system answers for a name nothing could be written at, which a run that
+    /// replaces what is there is refused for as one that does not.
+    pub fn held(out: &Path) -> Result<bool, Error> {
         match std::fs::symlink_metadata(out) {
-            Ok(_) => Err(Error::DestinationExists(crate::render::path(out))),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(Error::io(out, e)),
         }
     }
@@ -269,34 +290,43 @@ impl Destination {
         Self::opened(out, placing, reads)
     }
 
-    /// Refuse `out` as a manifest's destination: where its directory is not there, and where a
-    /// file is at it and `replace` does not say to replace one.
+    /// Refuse `out` as a manifest's destination: where its directory is not there, where it is a
+    /// directory itself, and where a file is at it and `replace` does not say to replace one.
     ///
     /// A pipe or a device is something to write into, and holds nothing a manifest would
     /// replace. This is the early answer, and [`record`](Self::record) and
     /// [`commit`](Self::commit) give the ones that hold.
     pub fn recordable(out: &Path, replace: bool) -> Result<(), Error> {
-        std::fs::metadata(directory(out)).map_err(|e| Error::io(out, e))?;
-        if replace || is_written_into(out) {
+        if is_written_into(out) {
             return Ok(());
         }
-        Self::vacant(out)
+        let end = leads_to(out).map_err(|e| Error::io(out, e))?;
+        std::fs::metadata(directory(&end)).map_err(|e| Error::io(out, e))?;
+        if !replace {
+            return Self::vacant(out);
+        }
+        if std::fs::metadata(out).is_ok_and(|meta| meta.is_dir()) {
+            return Err(Error::io(out, io::ErrorKind::IsADirectory.into()));
+        }
+        Self::held(&end).map(|_| ())
     }
 
-    /// Open a manifest's destination: beside `out`, taking a name something already holds only
-    /// where `replace` says so, or `out` itself where that is a pipe, a device, or a link
-    /// `replace` lets be written through.
+    /// Open a manifest's destination: `out` itself where it leads to a pipe or a device, and
+    /// otherwise beside it, taking a name something already holds only where `replace` says so.
     ///
-    /// A link is written through because `/dev/stdout` and a shell's `/dev/fd` names are links:
-    /// what a caller means by one is where it leads. It is refused where that is one of
-    /// `reads`, from the handle written through.
+    /// A link `replace` lets be replaced is the file it leads to: that file is the one replaced,
+    /// and the link leads to the new one. So what a link leads to is as whole after a run that
+    /// failed as what a name holds. It is refused where it is one of `reads`.
     pub fn record(out: &Path, replace: bool, reads: &Reads) -> Result<Self, Error> {
-        let linked = std::fs::symlink_metadata(out).is_ok_and(|m| m.file_type().is_symlink());
-        if is_written_into(out) || (replace && linked) {
+        if is_written_into(out) {
             return Self::opened(out, Placing::InPlace, reads);
         }
         reads.refuse(out)?;
-        Self::beside(out, replace)
+        if !replace {
+            return Self::beside(out, false);
+        }
+        let end = leads_to(out).map_err(|e| Error::io(out, e))?;
+        Self::beside(&end, true)
     }
 
     /// Every way of opening one.
@@ -425,10 +455,33 @@ impl Destination {
         Ok(())
     }
 
-    /// Whether [`take`](Self::take) takes a name nothing holds, and so one that can be given
-    /// back.
-    pub fn is_new(&self) -> bool {
-        self.placing == Placing::New
+    /// [`take`](Self::take) the destination's name, and keep what held it until the
+    /// [`Taken`] this answers is dropped, so a run that fails after it can put that back.
+    ///
+    /// # Errors
+    ///
+    /// As [`take`](Self::take), with what held the name still holding it.
+    pub fn take_keeping(self) -> Result<Taken, Error> {
+        if self.placing == Placing::InPlace {
+            return Ok(Taken {
+                out: None,
+                kept: None,
+            });
+        }
+        let taken = Taken {
+            out: Some(self.out.clone()),
+            kept: match self.placing {
+                Placing::Replacing => keep(&self.out)?,
+                Placing::InPlace | Placing::New => None,
+            },
+        };
+        match self.take() {
+            Ok(()) => Ok(taken),
+            Err(e) => {
+                taken.restore();
+                Err(e)
+            }
+        }
     }
 
     /// Give the bytes written the destination's name, which nothing may hold.
@@ -461,6 +514,114 @@ impl Drop for Destination {
             let _ = std::fs::remove_file(&self.written);
         }
     }
+}
+
+/// A destination's name, taken, and what held it before.
+///
+/// Dropped, it lets go of what held the name, which is then gone as a replaced file is.
+pub struct Taken {
+    /// The name, or `None` where the bytes were written into a pipe or a device, which gives
+    /// nothing back.
+    out: Option<PathBuf>,
+    /// The name what held it is kept under, or `None` where nothing did.
+    kept: Option<PathBuf>,
+}
+
+impl Taken {
+    /// Put the name back as it was: what held it holds it again, or nothing does.
+    pub fn give_back(mut self) {
+        if self.kept.is_some() {
+            self.restore();
+        } else if let Some(out) = self.out.take() {
+            let _ = std::fs::remove_file(out);
+        }
+    }
+
+    /// Give the name back to what is kept of it, where anything is.
+    ///
+    /// The two names may still be of one file, where the name was never taken: a rename then
+    /// does nothing, and dropping this removes the second of them.
+    fn restore(&self) {
+        if let (Some(out), Some(kept)) = (&self.out, &self.kept) {
+            let _ = std::fs::rename(kept, out);
+        }
+    }
+}
+
+impl Drop for Taken {
+    fn drop(&mut self) {
+        if let Some(kept) = &self.kept {
+            let _ = std::fs::remove_file(kept);
+        }
+    }
+}
+
+/// Keep what holds `out` under a second name beside it, and answer that name, or `None` where
+/// nothing holds it.
+///
+/// The second name is a hard link, so `out` holds what it did throughout. A filesystem with no
+/// second names has the file renamed instead.
+fn keep(out: &Path) -> Result<Option<PathBuf>, Error> {
+    let kept = out.with_file_name(temporary_name());
+    if std::fs::hard_link(out, &kept).is_ok() {
+        return Ok(Some(kept));
+    }
+    match std::fs::rename(out, &kept) {
+        Ok(()) => Ok(Some(kept)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(Error::io(out, e)),
+    }
+}
+
+/// The name a write to `path` reaches: `path` itself, or where the links from it end, whether or
+/// not anything is there.
+///
+/// # Errors
+///
+/// What reading a link fails with, and [`io::ErrorKind::InvalidInput`] past as many links as the
+/// system follows, as a loop of them is.
+fn leads_to(path: &Path) -> io::Result<PathBuf> {
+    /// The most links Linux follows in one path.
+    const LINKS: usize = 40;
+    let mut end = path.to_path_buf();
+    for _ in 0..=LINKS {
+        if !std::fs::symlink_metadata(&end).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Ok(end);
+        }
+        // Joined to an absolute target, a directory gives the target.
+        end = directory(&end).join(std::fs::read_link(&end)?);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "too many levels of symbolic links",
+    ))
+}
+
+/// Whether `path` is the standard output by another name, as `/dev/stdout` is, where that is a
+/// file or a pipe: what is written to it under both names is one text mixed with another.
+#[cfg(unix)]
+pub fn is_standard_output(path: &Path) -> bool {
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::FileTypeExt;
+    let Ok(out) = io::stdout().as_fd().try_clone_to_owned() else {
+        return false;
+    };
+    match (File::from(out).metadata(), std::fs::metadata(path)) {
+        (Ok(out), Ok(named)) => {
+            (out.is_file() || out.file_type().is_fifo())
+                && matches!(
+                    (identity(path, &out), identity(path, &named)),
+                    (Ok(x), Ok(y)) if x == y
+                )
+        }
+        _ => false,
+    }
+}
+
+/// Whether `path` is the standard output by another name, which no path here is.
+#[cfg(not(unix))]
+pub fn is_standard_output(_path: &Path) -> bool {
+    false
 }
 
 /// A name for a temporary file, drawn at random: `.ferrosys-`, sixteen hexadecimal digits, and

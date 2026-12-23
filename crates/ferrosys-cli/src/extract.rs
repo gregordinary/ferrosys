@@ -258,7 +258,10 @@ fn filesystem_len(image: &Path, span: Span) -> Result<u64, Error> {
 }
 
 /// Read the filesystem the arguments name.
-pub fn run(args: ExtractArgs) -> Result<Outcome, Error> {
+pub fn run(mut args: ExtractArgs) -> Result<Outcome, Error> {
+    if let ExtractMode::Manifest(request) = args.mode {
+        args.mode = ExtractMode::Manifest(request.settled());
+    }
     let image = crate::render::path(&args.image);
     // The manifest `--check-manifest` names is read before anything else, so one that does not
     // read is a run that never starts. The one `--manifest` names is refused here where it is the

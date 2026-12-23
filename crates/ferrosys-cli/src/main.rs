@@ -1688,8 +1688,8 @@ destination:
                        mode comes from this process's umask, and any ownership, ACLs, or
                        extra hard links the old file had do not survive. A symbolic link is
                        replaced itself, and the file it leads to is left as it is. A
-                       manifest's FILE is replaced the same way, but for a link, which it is
-                       written through
+                       manifest's FILE is replaced the same way, but for a link: the file
+                       it leads to is replaced, and the link stays
 
 The destination must be a regular file, or a name nothing holds yet. A format writes only
 the blocks the filesystem uses, so every byte it does not write must already read as zero,
@@ -1970,7 +1970,7 @@ options:
                        says so
   --snapshot NAME      (apfs) read that volume as its snapshot of this name keeps it
   --force              with --manifest FILE, replace a file already there once the manifest
-                       is whole. A link is written through
+                       is whole. Where FILE is a link, the file it leads to is replaced
   --deleted            (fat, exfat) read the entries the volume holds for what was deleted
                        from it, rather than the live tree. --list, --json and --bodyfile
                        name each by the path it was found at, with each entry's slot and

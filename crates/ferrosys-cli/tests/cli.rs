@@ -11080,6 +11080,147 @@ fn a_format_manifest_replaces_a_file_only_under_force() {
     assert!(!fresh.exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn a_manifest_through_a_link_is_the_file_the_link_leads_to() {
+    use std::os::unix::fs::symlink;
+    let dir = scratch();
+    let (family, options, archive) = manifest_inputs(&dir, "fat32", b"box\n");
+    let image = at(&dir, "fs.img");
+    let link = at(&dir, "link");
+    let l = link.to_str().expect("a text path");
+    let extra = ["--manifest", l, "--force"];
+
+    // A link to the image is the image, whether or not the image is there yet, and however many
+    // links lead to it.
+    let second = at(&dir, "second");
+    symlink("fs.img", &second).expect("a link");
+    for target in ["fs.img", "second"] {
+        symlink(target, &link).expect("a link");
+        let out = format_with(family, &options, &archive, &extra, &image);
+        assert_eq!(code(&out), OPERATIONAL);
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(said.contains("is the destination"), "{said}");
+        assert!(!image.exists(), "refused before anything is written");
+        std::fs::remove_file(&link).expect("remove");
+    }
+    std::fs::remove_file(&second).expect("remove");
+
+    // A link to a file that is there, and one to a file that is not: the link stays, and the
+    // file it leads to is the manifest.
+    let kept = at(&dir, "kept");
+    symlink("kept", &link).expect("a link");
+    for there in [false, true] {
+        assert_eq!(kept.exists(), there);
+        let out = format_with(family, &options, &archive, &extra, &image);
+        assert_eq!(code(&out), OK, "{}", String::from_utf8_lossy(&out.stderr));
+        let recorded = std::fs::read(&kept).expect("read");
+        assert!(recorded.starts_with(b"{\"schema\":1,"));
+        assert!(link.is_symlink());
+    }
+    let recorded = std::fs::read(&kept).expect("read");
+
+    // A run that fails leaves what the link leads to, for a format and for an extract.
+    std::fs::write(&kept, b"notes").expect("write");
+    #[cfg(target_os = "linux")]
+    {
+        let out = Command::new(FERROSYS)
+            .args(["format", "-t", family])
+            .args(&options)
+            .args(["--json", "--from-tar"])
+            .arg(&archive)
+            .args(extra)
+            .arg(&image)
+            .stdout(std::fs::File::create("/dev/full").expect("open"))
+            .output()
+            .expect("the binary runs");
+        assert_eq!(code(&out), OPERATIONAL);
+        assert_eq!(std::fs::read(&kept).expect("read"), b"notes");
+    }
+    let i = image.to_str().expect("a text path");
+    let bounded = ["extract", i, "--manifest", l, "--force"];
+    let out = run(&[&bounded[..], &["--max-file-bytes", "1"]].concat());
+    assert_ne!(code(&out), OK);
+    assert_eq!(std::fs::read(&kept).expect("read"), b"notes");
+    ok(&bounded);
+    assert_ne!(std::fs::read(&kept).expect("read"), recorded);
+
+    // Links that lead round to themselves are no destination.
+    std::fs::remove_file(&link).expect("remove");
+    symlink("link", &link).expect("a link");
+    assert_eq!(code(&run(&bounded)), OPERATIONAL);
+    assert_eq!(
+        names_in(dir.path()),
+        ["fs.img", "kept", "link", "tree.tar"],
+        "nothing is left beside them"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_format_that_cannot_name_its_image_leaves_the_manifest_there_was() {
+    let dir = scratch();
+    let (family, options, archive) = manifest_inputs(&dir, "fat32", b"box\n");
+    let manifest = at(&dir, "m");
+    let m = manifest.to_str().expect("a text path");
+    let extra = ["--manifest", m, "--force"];
+    let image = at(&dir, "fs.img");
+    std::fs::write(&image, b"the image there was").expect("write");
+    // A file named as a directory is, a name nothing takes, and one that is refused as it is
+    // taken: the last is the image's own name with nothing at it.
+    let slashed = dir.path().join("fs.img/");
+    let longer = dir.path().join("x".repeat(256));
+    let late = dir.path().join("late.img/");
+    for out_path in [&slashed, &longer, &late] {
+        for there in [true, false] {
+            if there {
+                std::fs::write(&manifest, b"notes").expect("write");
+            }
+            let out = format_with(family, &options, &archive, &extra, out_path);
+            assert_eq!(code(&out), OPERATIONAL, "{}", out_path.display());
+            if there {
+                assert_eq!(std::fs::read(&manifest).expect("read"), b"notes");
+                std::fs::remove_file(&manifest).expect("remove");
+            }
+            assert_eq!(names_in(dir.path()), ["fs.img", "tree.tar"]);
+        }
+    }
+    assert_eq!(std::fs::read(&image).expect("read"), b"the image there was");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_manifest_named_as_the_standard_output_is_written_to_it() {
+    let dir = scratch();
+    let (family, options, archive) = manifest_inputs(&dir, "fat32", b"box\n");
+    let image = at(&dir, "fs.img");
+    let to = at(&dir, "out");
+    let written = |extra: &[&str]| {
+        let out = Command::new(FERROSYS)
+            .args(["format", "-t", family])
+            .args(&options)
+            .arg("--from-tar")
+            .arg(&archive)
+            .args(extra)
+            .arg(&image)
+            .stdout(std::fs::File::create(&to).expect("create"))
+            .output()
+            .expect("the binary runs");
+        (code(&out), std::fs::read(&to).expect("read"))
+    };
+    let (status, dash) = written(&["--manifest", "-"]);
+    assert_eq!(status, OK);
+    std::fs::remove_file(&image).expect("remove");
+    let (status, named) = written(&["--manifest", "/dev/stdout"]);
+    assert_eq!(status, OK);
+    assert_eq!(named, dash);
+    std::fs::remove_file(&image).expect("remove");
+    // Its receipt is written there too, and the two would be one text.
+    let (status, held) = written(&["--manifest", "/dev/stdout", "--json"]);
+    assert_eq!((status, held.len()), (USAGE, 0));
+    assert!(!image.exists());
+}
+
 #[test]
 fn an_extract_manifest_replaces_a_file_only_under_force() {
     let dir = scratch();

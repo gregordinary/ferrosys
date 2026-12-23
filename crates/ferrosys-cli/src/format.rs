@@ -71,14 +71,18 @@ use std::path::{Path, PathBuf};
 use ferrosys::DirectorySource;
 use ferrosys::{ArchiveSource, Manifest, Slack, Source, SourceEntry, TreeBuilder};
 
-use crate::args::{Contents, FormatArgs, ManifestRequest, Size, Stream, Target, os};
+use crate::args::{Contents, FormatArgs, ManifestRequest, Size, Stream, Target, UsageError, os};
 use crate::dest::{Destination, Reads, Watched};
 use crate::manifest::Recorded;
 use crate::{Error, emit};
 
 /// Write the filesystem the arguments describe, and record it in a manifest or hold it to
 /// one where the arguments ask.
-pub fn run(args: FormatArgs) -> Result<(), Error> {
+pub fn run(mut args: FormatArgs) -> Result<(), Error> {
+    args.manifest = args.manifest.map(ManifestRequest::settled);
+    if args.json && args.manifest == Some(ManifestRequest::Write(Stream::Std)) {
+        return Err(UsageError::ManifestWithJson.into());
+    }
     let recorded = recorded(&args)?;
     // A dry run writes no destination, so what is there is nothing to it.
     if !args.dry_run {
@@ -114,7 +118,7 @@ pub fn run(args: FormatArgs) -> Result<(), Error> {
                     .write_all(&manifest)
                     .map_err(|e| Error::io(path, e))?;
                 dest.settle()?;
-                written = Some((path, dest));
+                written = Some(dest);
             }
             ManifestRequest::Check(path) => held = recorded.map(|check| (check, path, manifest)),
         }
@@ -125,19 +129,15 @@ pub fn run(args: FormatArgs) -> Result<(), Error> {
     if args.json {
         emit(receipt.as_bytes())?;
     }
-    // The manifest first, since a name it takes that nothing held can be given back.
-    let mut named = None;
-    if let Some((path, dest)) = written {
-        let is_new = dest.is_new();
-        dest.take()?;
-        named = is_new.then_some(path);
-    }
-    if let Some(image) = image {
-        image.take().inspect_err(|_| {
-            if let Some(path) = named {
-                let _ = std::fs::remove_file(path);
-            }
-        })?;
+    // The manifest first, and what held its name is kept until the image has its own.
+    let manifest = written.map(Destination::take_keeping).transpose()?;
+    if let Some(image) = image
+        && let Err(e) = image.take()
+    {
+        if let Some(manifest) = manifest {
+            manifest.give_back();
+        }
+        return Err(e);
     }
     if !args.json {
         note!("{summary}");
@@ -618,7 +618,7 @@ fn writable(out: &Path, force: bool) -> Result<(), Error> {
         Ok(meta) if !meta.file_type().is_file() => {
             Err(Error::NotARegularFile(crate::render::path(out)))
         }
-        _ if force => Ok(()),
+        _ if force => Destination::held(out).map(|_| ()),
         _ => Destination::vacant(out),
     }
 }
