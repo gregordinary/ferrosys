@@ -50,9 +50,10 @@ use crate::bytes::{get_u32_be, get_u64_be};
 use crate::crc32c::crc32c;
 use crate::journal::{
     self, BLOCKTYPE_COMMIT, BLOCKTYPE_DESCRIPTOR, BLOCKTYPE_REVOKE, COMPAT_CHECKSUM, CRC32C_CHKSUM,
-    INCOMPAT_64BIT, INCOMPAT_ASYNC_COMMIT, INCOMPAT_CSUM_V2, INCOMPAT_CSUM_V3,
-    INCOMPAT_FAST_COMMIT, INCOMPAT_REVOKE, JBD2_MAGIC, JBD2_SUPERBLOCK_V1, JBD2_SUPERBLOCK_V2,
-    TAG_DELETED, TAG_ESCAPED, TAG_LAST, TAG_SAME_UUID, offset,
+    DEFAULT_FAST_COMMIT_BLOCKS, INCOMPAT_64BIT, INCOMPAT_ASYNC_COMMIT, INCOMPAT_CSUM_V2,
+    INCOMPAT_CSUM_V3, INCOMPAT_FAST_COMMIT, INCOMPAT_REVOKE, JBD2_MAGIC, JBD2_SUPERBLOCK_V1,
+    JBD2_SUPERBLOCK_V2, MIN_JOURNAL_BLOCKS, TAG_DELETED, TAG_ESCAPED, TAG_LAST, TAG_SAME_UUID,
+    offset,
 };
 use crate::read::ReadError;
 
@@ -325,7 +326,14 @@ fn superblock_checksum_holds(superblock: &[u8]) -> Result<(), ReadError> {
 }
 
 /// The journal's length and its first log block, as its superblock records them, held to
-/// the filesystem's block size and to the `journal_blocks` the journal file maps.
+/// the filesystem's block size, to the `journal_blocks` the journal file maps, and to the least
+/// a log is.
+///
+/// Observed, at rest and with a log to recover: a Linux 7.1 kernel refuses to mount a
+/// filesystem whose journal is shorter than 1024 blocks, its fast-commit area aside, whose first
+/// log block is zero or past the journal's end, or whose first log block leaves fewer than 1023
+/// blocks after it. The pinned `e2fsck` holds the first of these to a journal with a fast-commit
+/// area and passes the others.
 fn span(
     superblock: &[u8],
     block_size: usize,
@@ -342,16 +350,45 @@ fn span(
     if u64::from(max_len) > journal_blocks {
         return Err(malformed(0, "a journal longer than the file holding it"));
     }
+    if max_len < MIN_JOURNAL_BLOCKS {
+        return Err(malformed(0, "a journal of fewer than 1024 blocks"));
+    }
+    if max_len.saturating_sub(fast_commit_blocks(superblock)) < MIN_JOURNAL_BLOCKS {
+        return Err(malformed(
+            0,
+            "a fast-commit area that leaves the log fewer than 1024 blocks",
+        ));
+    }
     if first == 0 || first >= max_len {
         return Err(malformed(0, "a first log block outside the journal"));
+    }
+    if max_len - first < MIN_JOURNAL_BLOCKS - 1 {
+        return Err(malformed(
+            0,
+            "a first log block that leaves the log fewer than 1023 blocks",
+        ));
     }
     Ok((max_len, first))
 }
 
+/// How many blocks at the journal's end are kept for fast commits, as its superblock records.
+fn fast_commit_blocks(superblock: &[u8]) -> u32 {
+    // The first version of the record has no feature words to say there is an area.
+    if journal::is_version_1(superblock)
+        || get_u32_be(superblock, offset::FEATURE_INCOMPAT) & INCOMPAT_FAST_COMMIT == 0
+    {
+        return 0;
+    }
+    match get_u32_be(superblock, offset::FAST_COMMIT_BLOCKS) {
+        0 => DEFAULT_FAST_COMMIT_BLOCKS,
+        blocks => blocks,
+    }
+}
+
 /// What is wrong with the superblock of a journal, where something is: a checksum over itself
 /// that does not hold, feature words that contradict each other or name a feature the format
-/// does not define, a block size other than the filesystem's, or a length or first block
-/// outside the journal file.
+/// does not define, a block size other than the filesystem's, a length or first block outside
+/// the journal file, or a log shorter than the least one is.
 ///
 /// These are the faults of the record itself, which a journal has whether or not it holds
 /// anything to recover. What a recovery refuses for a reason of its own, a defined feature it
@@ -706,6 +743,9 @@ mod tests {
 
     const BS: usize = 1024;
 
+    /// The least a journal is, which is what each of these is.
+    const LEN: u32 = journal::MIN_JOURNAL_BLOCKS;
+
     /// A change made to a journal superblock before it is planned.
     type Edit = fn(&mut Vec<u8>);
 
@@ -727,19 +767,24 @@ mod tests {
         }
     }
 
-    /// A journal of `len` blocks with no checksums and a log starting at block 1, expecting
+    /// A journal of [`LEN`] blocks with no checksums and a log starting at block 1, expecting
     /// transaction 7.
-    fn journal(len: u32) -> Memory {
-        let mut sb = vec![0u8; BS];
+    fn journal() -> Memory {
+        journal_of(BS)
+    }
+
+    /// [`journal`], in blocks of `bs` bytes.
+    fn journal_of(bs: usize) -> Memory {
+        let mut sb = vec![0u8; bs];
         put_u32_be(&mut sb, 0, JBD2_MAGIC);
         put_u32_be(&mut sb, 4, JBD2_SUPERBLOCK_V2);
-        put_u32_be(&mut sb, offset::BLOCK_SIZE, BS as u32);
-        put_u32_be(&mut sb, offset::MAX_LEN, len);
+        put_u32_be(&mut sb, offset::BLOCK_SIZE, bs as u32);
+        put_u32_be(&mut sb, offset::MAX_LEN, LEN);
         put_u32_be(&mut sb, offset::FIRST, 1);
         put_u32_be(&mut sb, offset::SEQUENCE, 7);
         put_u32_be(&mut sb, offset::START, 1);
         let mut blocks = vec![sb];
-        blocks.resize(len as usize, vec![0u8; BS]);
+        blocks.resize(LEN as usize, vec![0u8; bs]);
         Memory(blocks)
     }
 
@@ -752,7 +797,8 @@ mod tests {
     /// One transaction at log block `at`: a descriptor naming `homes` (32-bit tags, the first
     /// with a UUID after it), their data, and a commit.
     fn transaction(j: &mut Memory, at: usize, sequence: u32, homes: &[u32]) -> usize {
-        let mut d = vec![0u8; BS];
+        let bs = j.0[0].len();
+        let mut d = vec![0u8; bs];
         header(&mut d, BLOCKTYPE_DESCRIPTOR, sequence);
         let mut pos = HEADER;
         for (i, &home) in homes.iter().enumerate() {
@@ -766,7 +812,7 @@ mod tests {
         }
         j.0[at] = d;
         for (i, &home) in homes.iter().enumerate() {
-            j.0[at + 1 + i] = vec![home as u8; BS];
+            j.0[at + 1 + i] = vec![home as u8; bs];
         }
         let commit = at + 1 + homes.len();
         header(&mut j.0[commit], BLOCKTYPE_COMMIT, sequence);
@@ -776,12 +822,12 @@ mod tests {
     fn plan_of(j: &mut Memory) -> Result<Replay, ReadError> {
         let sb = j.0[0].clone();
         let len = j.0.len() as u64;
-        plan(&sb, BS, len, j)
+        plan(&sb, sb.len(), len, j)
     }
 
     #[test]
     fn a_hand_built_log_replays_in_order() {
-        let mut j = journal(64);
+        let mut j = journal();
         let next = transaction(&mut j, 1, 7, &[500, 501]);
         transaction(&mut j, next, 8, &[501]);
         let replay = plan_of(&mut j).expect("plan");
@@ -812,7 +858,7 @@ mod tests {
         ];
         for (checksums, wide, size, rest) in forms {
             let layout = Layout {
-                max_len: 64,
+                max_len: LEN,
                 first: 1,
                 checksums,
                 wide,
@@ -851,7 +897,7 @@ mod tests {
 
     #[test]
     fn an_empty_log_replays_nothing() {
-        let mut j = journal(64);
+        let mut j = journal();
         put_u32_be(&mut j.0[0], offset::START, 0);
         transaction(&mut j, 1, 7, &[500]);
         assert!(plan_of(&mut j).expect("plan").copies.is_empty());
@@ -868,18 +914,25 @@ mod tests {
                 put_u32_be(sb, offset::FEATURE_INCOMPAT, INCOMPAT_ASYNC_COMMIT)
             }),
             ("fast commits", |sb| {
-                put_u32_be(sb, offset::FEATURE_INCOMPAT, INCOMPAT_FAST_COMMIT)
+                put_u32_be(sb, offset::FEATURE_INCOMPAT, INCOMPAT_FAST_COMMIT);
+                put_u32_be(sb, offset::MAX_LEN, LEN + DEFAULT_FAST_COMMIT_BLOCKS);
             }),
             ("a version 1 journal superblock", |sb| {
                 put_u32_be(sb, 4, JBD2_SUPERBLOCK_V1)
             }),
         ];
         for (expected, set) in cases {
-            let mut j = journal(64);
+            let mut j = journal();
             transaction(&mut j, 1, 7, &[500]);
             set(&mut j.0[0]);
+            let held = get_u32_be(&j.0[0], offset::MAX_LEN);
+            j.0.resize(held as usize, vec![0u8; BS]);
             // The record is sound: what is refused is the replay.
-            assert_eq!(superblock_fault(&j.0[0], BS, 64), None, "{expected}");
+            assert_eq!(
+                superblock_fault(&j.0[0], BS, u64::from(held)),
+                None,
+                "{expected}"
+            );
             match plan_of(&mut j) {
                 Err(ReadError::JournalUnsupported { feature }) => assert_eq!(feature, expected),
                 other => panic!("{expected}: {other:?}"),
@@ -938,7 +991,7 @@ mod tests {
             ),
         ];
         for (expected, compat, incompat, ro_compat, kind) in cases {
-            let mut j = journal(64);
+            let mut j = journal();
             let sb = &mut j.0[0];
             put_u32_be(sb, offset::FEATURE_COMPAT, compat);
             put_u32_be(sb, offset::FEATURE_INCOMPAT, incompat);
@@ -947,7 +1000,11 @@ mod tests {
             let sealed = journal::superblock_checksum(sb);
             put_u32_be(sb, offset::CHECKSUM, sealed);
             let fault = expected.map(|detail| malformed(0, detail));
-            assert_eq!(superblock_fault(&j.0[0], BS, 64), fault, "{expected:?}");
+            assert_eq!(
+                superblock_fault(&j.0[0], BS, u64::from(LEN)),
+                fault,
+                "{expected:?}"
+            );
             // A recovery refuses it for the same reason.
             assert_eq!(plan_of(&mut j).err(), fault, "{expected:?}");
         }
@@ -963,7 +1020,7 @@ mod tests {
             (offset::FEATURE_INCOMPAT + 3, 0x20),
             (offset::FEATURE_RO_COMPAT + 3, 0x01),
         ] {
-            let mut j = journal(64);
+            let mut j = journal();
             let sb = &mut j.0[0];
             put_u32_be(sb, offset::FEATURE_INCOMPAT, INCOMPAT_CSUM_V3);
             sb[offset::CHECKSUM_TYPE] = CRC32C_CHKSUM;
@@ -987,7 +1044,7 @@ mod tests {
     fn a_log_past_the_longest_walked_is_refused_by_name_and_sound_at_rest() {
         // The file holds every block the record claims, so the record is right; what a longer
         // log is past is the walk this module bounds.
-        let mut j = journal(64);
+        let mut j = journal();
         let most = journal::MAX_JOURNAL_BLOCKS;
         for (claimed, refused) in [(most, false), (most + 1, true)] {
             put_u32_be(&mut j.0[0], offset::MAX_LEN, claimed);
@@ -1008,7 +1065,7 @@ mod tests {
 
     #[test]
     fn a_deleted_block_tag_is_refused() {
-        let mut j = journal(64);
+        let mut j = journal();
         transaction(&mut j, 1, 7, &[500]);
         put_u32_be(&mut j.0[1], HEADER + 4, TAG_LAST | TAG_DELETED);
         assert!(matches!(
@@ -1040,7 +1097,7 @@ mod tests {
             }),
         ];
         for (what, second) in faults {
-            let mut j = journal(64);
+            let mut j = journal();
             let next = transaction(&mut j, 1, 7, &[500]);
             let commit = second(&mut j, next);
             assert!(plan_of(&mut j).is_err(), "{what}: committed");
@@ -1060,20 +1117,20 @@ mod tests {
                 put_u32_be(sb, offset::BLOCK_SIZE, 4096)
             }),
             ("a journal longer than the file holding it", |sb| {
-                put_u32_be(sb, offset::MAX_LEN, 65)
+                put_u32_be(sb, offset::MAX_LEN, LEN + 1)
             }),
             ("a first log block outside the journal", |sb| {
                 put_u32_be(sb, offset::FIRST, 0)
             }),
             ("a log start outside the journal", |sb| {
-                put_u32_be(sb, offset::START, 64)
+                put_u32_be(sb, offset::START, LEN)
             }),
             ("a journal superblock without the jbd2 magic", |sb| {
                 put_u32_be(sb, 0, 0)
             }),
         ];
         for (expected, set) in cases {
-            let mut j = journal(64);
+            let mut j = journal();
             transaction(&mut j, 1, 7, &[500]);
             set(&mut j.0[0]);
             match plan_of(&mut j) {
@@ -1088,8 +1145,8 @@ mod tests {
         // Every block of the log is a revoke block of the expected sequence, so the walk meets
         // no end of its own, and the journal's span is what stops it: in a transaction that
         // never commits, which leaves nothing to replay.
-        let mut j = journal(16);
-        for at in 1..16 {
+        let mut j = journal();
+        for at in 1..LEN as usize {
             let mut b = vec![0u8; BS];
             header(&mut b, BLOCKTYPE_REVOKE, 7);
             put_u32_be(&mut b, REVOKE_COUNT, REVOKE_RECORDS as u32);
@@ -1101,11 +1158,11 @@ mod tests {
 
     #[test]
     fn a_torn_descriptor_naming_more_than_the_journal_holds_drops_its_transaction_alone() {
-        // Three committed transactions fill all but six blocks of the journal, and the fourth
-        // was being written when the log was cut: its descriptor has lost the flag that ends
-        // its tags, so it names as many copies as its block has room for, which is more than
-        // the journal has left. The three are recovered, as they are behind a shorter log.
-        let mut j = journal(64);
+        // Three committed transactions, and a fourth that was being written when the log was cut:
+        // its descriptor has lost the flag that ends its tags, so it names as many copies as its
+        // block has room for. A 32 KiB block has room for more than the shortest journal holds.
+        // The three are recovered, as they are behind a shorter log.
+        let mut j = journal_of(32768);
         let mut at = 1;
         for sequence in 7..10 {
             let homes: Vec<u32> = (0..17).map(|k| 500 + sequence * 20 + k).collect();
@@ -1117,9 +1174,9 @@ mod tests {
         let flags = get_u32_be(&j.0[torn], word);
         assert_ne!(flags & TAG_LAST, 0, "the fixture's one tag is its last");
         put_u32_be(&mut j.0[torn], word, (flags & !TAG_LAST) | TAG_SAME_UUID);
-        let described = layout(&j.0[0], BS, 64).expect("the journal's layout");
+        let described = layout(&j.0[0], 32768, u64::from(LEN)).expect("the journal's layout");
         let named = tags(&described, &j.0[torn], 0).0.len();
-        assert!(named > 64 - torn, "{named} tags from block {torn}");
+        assert!(named > LEN as usize, "{named} tags");
         j.0[torn + 2].fill(0);
 
         let replay = plan_of(&mut j).expect("the committed transactions");
@@ -1127,10 +1184,59 @@ mod tests {
     }
 
     #[test]
+    fn a_log_shorter_than_the_least_one_is_is_malformed() {
+        // Each limit from both sides, as a Linux 7.1 kernel mounts a filesystem and refuses one
+        // (observed for each): the journal's length, the length its fast-commit area leaves it,
+        // and the blocks from its first log block on.
+        let short = Some("a journal of fewer than 1024 blocks");
+        let area = Some("a fast-commit area that leaves the log fewer than 1024 blocks");
+        let late = Some("a first log block that leaves the log fewer than 1023 blocks");
+        let outside = Some("a first log block outside the journal");
+        let fast = INCOMPAT_FAST_COMMIT;
+        // The version, the length, the first log block, the incompatible features and the
+        // fast-commit blocks.
+        type Record = (u32, u32, u32, u32, u32);
+        let cases: [(Record, Option<&str>); 17] = [
+            ((4, 1024, 1, 0, 0), None),
+            ((4, 1023, 1, 0, 0), short),
+            ((4, 2, 1, 0, 0), short),
+            ((4, 0, 1, 0, 0), short),
+            ((4, 1024, 2, 0, 0), late),
+            ((4, 1025, 2, 0, 0), None),
+            ((4, 2023, 1000, 0, 0), None),
+            ((4, 2022, 1000, 0, 0), late),
+            ((4, 1024, 1024, 0, 0), outside),
+            ((4, 1280, 1, fast, 0), None),
+            ((4, 1279, 1, fast, 0), area),
+            ((4, 1025, 1, fast, 1), None),
+            ((4, 4096, 1, fast, 3072), None),
+            ((4, 4096, 1, fast, 3073), area),
+            ((4, 4096, 1, fast, u32::MAX), area),
+            // The area is nothing without its feature, and the first version has no features.
+            ((4, 1024, 1, 0, 1000), None),
+            ((3, 1024, 1, fast, 1000), None),
+        ];
+        for ((version, length, first, incompat, blocks), expected) in cases {
+            let mut j = journal();
+            let sb = &mut j.0[0];
+            put_u32_be(sb, 4, version);
+            put_u32_be(sb, offset::MAX_LEN, length);
+            put_u32_be(sb, offset::FIRST, first);
+            put_u32_be(sb, offset::FEATURE_INCOMPAT, incompat);
+            put_u32_be(sb, offset::FAST_COMMIT_BLOCKS, blocks);
+            assert_eq!(
+                superblock_fault(&j.0[0], BS, 4096),
+                expected.map(|detail| malformed(0, detail)),
+                "length {length}, first {first}, features {incompat:#x}, area {blocks}"
+            );
+        }
+    }
+
+    #[test]
     fn a_revoke_block_read_many_times_revokes_each_block_once() {
         // One revoke block the log reaches at every position names the same blocks each time,
         // so the transaction holds each of them once, not once per visit.
-        let mut j = journal(64);
+        let mut j = journal();
         let mut b = vec![0u8; BS];
         header(&mut b, BLOCKTYPE_REVOKE, 7);
         let records = (BS - REVOKE_RECORDS) / 4;
@@ -1143,7 +1249,7 @@ mod tests {
         }
         header(&mut j.0[40], BLOCKTYPE_COMMIT, 7);
         let sb = j.0[0].clone();
-        let layout = layout(&sb, BS, 64).expect("a layout");
+        let layout = layout(&sb, BS, u64::from(LEN)).expect("a layout");
         let committed = scan(&layout, 1, 7, BS, &mut j).expect("a log");
         assert_eq!(committed.len(), 1);
         assert_eq!(committed[0].revokes.len(), records);
@@ -1151,10 +1257,10 @@ mod tests {
 
     #[test]
     fn a_copy_of_a_block_past_the_filesystem_is_malformed() {
-        let mut j = journal(64);
+        let mut j = journal();
         transaction(&mut j, 1, 7, &[500]);
         let sb = j.0[0].clone();
-        let replay = plan(&sb, BS, 64, &mut j).expect("a plan");
+        let replay = plan(&sb, BS, u64::from(LEN), &mut j).expect("a plan");
         assert_eq!(replay.hold_to(501), Ok(()));
         assert!(matches!(
             replay.hold_to(500),
@@ -1168,7 +1274,7 @@ mod tests {
     #[test]
     fn a_revoke_count_past_its_block_is_malformed() {
         for count in [0u32, 15, BS as u32 + 4, 18] {
-            let mut j = journal(64);
+            let mut j = journal();
             let mut b = vec![0u8; BS];
             header(&mut b, BLOCKTYPE_REVOKE, 7);
             put_u32_be(&mut b, REVOKE_COUNT, count);

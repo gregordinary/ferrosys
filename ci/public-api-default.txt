@@ -421,6 +421,7 @@
 #[non_exhaustive] pub ferrosys::ext::ReadError::BadMmpBlock
 #[non_exhaustive] pub ferrosys::ext::ReadError::BadValueInode
 #[non_exhaustive] pub ferrosys::ext::ReadError::BitmapPadding
+#[non_exhaustive] pub ferrosys::ext::ReadError::BlockCount
 #[non_exhaustive] pub ferrosys::ext::ReadError::ChecksumMismatch
 #[non_exhaustive] pub ferrosys::ext::ReadError::DirEntryNoSuchInode
 #[non_exhaustive] pub ferrosys::ext::ReadError::DirEntryReservedInode
@@ -441,6 +442,7 @@
 #[non_exhaustive] pub ferrosys::ext::ReadError::InodeInUninitGroup
 #[non_exhaustive] pub ferrosys::ext::ReadError::Io
 #[non_exhaustive] pub ferrosys::ext::ReadError::JournalCopyChecksum
+#[non_exhaustive] pub ferrosys::ext::ReadError::JournalError
 #[non_exhaustive] pub ferrosys::ext::ReadError::JournalHoldsTransactions
 #[non_exhaustive] pub ferrosys::ext::ReadError::JournalMalformed
 #[non_exhaustive] pub ferrosys::ext::ReadError::JournalUnsupported
@@ -4849,6 +4851,9 @@ pub ferrosys::ext::ReadError::BadValueInode::fault: &'static str
 pub ferrosys::ext::ReadError::BadValueInode::inode: u32
 pub ferrosys::ext::ReadError::BitmapPadding::group: u32
 pub ferrosys::ext::ReadError::BitmapPadding::what: &'static str
+pub ferrosys::ext::ReadError::BlockCount::found: u64
+pub ferrosys::ext::ReadError::BlockCount::inode: u32
+pub ferrosys::ext::ReadError::BlockCount::recorded: u64
 pub ferrosys::ext::ReadError::ChecksumMismatch::computed: u32
 pub ferrosys::ext::ReadError::ChecksumMismatch::index: u64
 pub ferrosys::ext::ReadError::ChecksumMismatch::object: &'static str
@@ -4887,6 +4892,7 @@ pub ferrosys::ext::ReadError::JournalCopyChecksum::block: u64
 pub ferrosys::ext::ReadError::JournalCopyChecksum::computed: u32
 pub ferrosys::ext::ReadError::JournalCopyChecksum::sequence: u32
 pub ferrosys::ext::ReadError::JournalCopyChecksum::stored: u32
+pub ferrosys::ext::ReadError::JournalError::code: i32
 pub ferrosys::ext::ReadError::JournalHoldsTransactions::start: u32
 pub ferrosys::ext::ReadError::JournalMalformed::detail: &'static str
 pub ferrosys::ext::ReadError::JournalMalformed::log_block: u32

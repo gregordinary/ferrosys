@@ -981,6 +981,13 @@ impl<A> Findings<A> {
         }
     }
 
+    /// How many deviations are held, which a scan compares across a walk to know whether the
+    /// walk found one.
+    #[cfg(feature = "ext")]
+    pub(crate) fn count(&self) -> usize {
+        self.anomalies.len()
+    }
+
     /// Whether a deviation held satisfies `is`.
     #[cfg(feature = "ext")]
     pub(crate) fn any(&self, is: impl FnMut(&A) -> bool) -> bool {

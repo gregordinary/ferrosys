@@ -336,6 +336,13 @@ These are the changes a caller can see:
   reports.
 - **`apfs::Reader::kind`**: what the shared frame calls a node, which the walk, the listing, the
   lookup and the command line's descriptions ask, under the read's policy.
+- **An ext scan holds each inode's block count to what the inode holds**, as
+  `ext::ReadError::BlockCount`: its data, the blocks its map is kept in, its attribute block, and
+  the attribute values kept in inodes of their own, in whole clusters under `bigalloc`. The
+  journal's and the resize inode's counts are held too. `inspect` exits 4 for a count that is
+  wrong, as `e2fsck` corrects one. It said nothing.
+- **An ext scan reports the error a driver stopped the journal for**, as
+  `ext::ReadError::JournalError`. It is cosmetic, as `ErrorsDetected` is, and `inspect` exits 0.
 - **`ext::OpenOptions::recovery` and `ext::JournalRecovery`.** Under `JournalRecovery::AsOnDisk`,
   a filesystem that needs recovery is read with its journal unreplayed, each block as its home
   holds it. A strict open refuses such a filesystem as `ext::ReadError::NeedsRecovery`. A lenient
@@ -528,6 +535,12 @@ These are the changes a caller can see:
   answered for the one on disk, so an image `e2fsck` refuses to open, or opens from a backup, was
   reported clean. What a recovery repairs, stale counts among it, is no finding. A journal inode
   that is damaged on disk and sound in the journal is reported the same way.
+- **An ext journal too short to hold a log is damage**, as `ext::ReadError::JournalMalformed`: one
+  of fewer than 1024 blocks, one whose fast-commit area leaves fewer than 1024, and one whose first
+  log block leaves fewer than 1023. A Linux kernel refuses to mount each. The scan reports it, and
+  a strict read refuses it where the filesystem needs recovery.
+- **An ext journal file with no links, or one that does not map every block of its length, is
+  damage**, as `e2fsck` holds it. Both were passed over.
 - **An ext filesystem that grew and then lost power is recovered**, where the log alone holds the
   new length. The blocks it gained were called past the filesystem's end, and `--strict` refused it.
 - An ext superblock naming a checksum algorithm the format does not define is a finding, as the

@@ -2464,19 +2464,239 @@ fn a_filesystem_with_multiple_mount_protection_reads_and_reports_its_record() {
     );
 }
 
+/// The block counts `says` names as wrong: each inode, what it records and what it holds, where
+/// `words` are what stands between the three.
+fn block_counts(says: &str, words: [&str; 3]) -> BTreeMap<u32, (u64, u64)> {
+    let number = |text: &str| {
+        let digits: String = text.chars().take_while(char::is_ascii_digit).collect();
+        digits.parse::<u64>().expect("a number")
+    };
+    says.lines()
+        .filter_map(|line| {
+            let (_, rest) = line.split_once(words[0])?;
+            let (inode, rest) = rest.split_once(words[1])?;
+            let (recorded, found) = rest.split_once(words[2])?;
+            Some((number(inode) as u32, (number(recorded), number(found))))
+        })
+        .collect()
+}
+
+#[test]
+fn what_an_inode_holds_is_what_e2fsck_counts() {
+    // Every file of a filesystem of each layout, and the journal and the resize inode, given a
+    // block count none of them has. The checker names what each holds, and so does a scan. The
+    // files are the ones a count has a term for: a map kept in blocks of its own, a hole, blocks
+    // set aside and unwritten, an attribute block, and a target in a block. Under `bigalloc` the
+    // count is of clusters, which neighbouring runs of one file share.
+    if !available("mke2fs") || !available("e2fsck") || !available("debugfs") {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("temp dir");
+    let layouts: [(&str, &str, &[&str]); 6] = [
+        ("ext4", "1024", &[]),
+        ("ext3", "1024", &[]),
+        ("ext4", "4096", &["-O", "bigalloc", "-C", "16384"]),
+        ("ext4", "1024", &["-O", "inline_data"]),
+        ("ext4", "1024", &["-O", "ea_inode"]),
+        ("ext4", "4096", &["-O", "bigalloc,ea_inode", "-C", "65536"]),
+    ];
+    for (k, (fs, block, more)) in layouts.into_iter().enumerate() {
+        let what = format!("{fs} -b {block} {more:?}");
+        let bs: usize = block.parse().unwrap();
+        let tree = dir.path().join(format!("tree{k}"));
+        std::fs::create_dir_all(tree.join("d")).expect("create the tree");
+        let sparse = |name: &str, blocks: usize, every: usize| {
+            use std::os::unix::fs::FileExt;
+            let file = std::fs::File::create(tree.join(name)).expect("create");
+            file.set_len((blocks * bs) as u64).expect("set the length");
+            for at in (0..blocks).step_by(every) {
+                file.write_all_at(&vec![0x5a; bs], (at * bs) as u64)
+                    .expect("write");
+            }
+        };
+        sparse("runs", 1500, 2);
+        sparse("far", 1500, 11);
+        sparse("whole", 40, 1);
+        for name in ["empty", "small", "attributes", "value", "set-aside"] {
+            std::fs::write(
+                tree.join(name),
+                &b"content"[..usize::from(name != "empty") * 7],
+            )
+            .expect("write");
+        }
+        std::os::unix::fs::symlink("t".repeat(200), tree.join("link")).expect("symlink");
+        std::fs::write(dir.path().join("attribute"), [b'v'; 700]).expect("write");
+        std::fs::write(dir.path().join("large"), vec![b'w'; bs]).expect("write");
+
+        let image = dir.path().join(format!("counts{k}.img"));
+        let out = tool("mke2fs")
+            .args(["-q", "-F", "-t", fs, "-b", block])
+            .args(more)
+            .arg("-d")
+            .arg(&tree)
+            .arg(&image)
+            .arg("64M")
+            .output()
+            .expect("spawn mke2fs");
+        assert!(
+            out.status.success(),
+            "{what}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        scan_clean(&image, &what);
+
+        let mut script = format!(
+            "ea_set -f {} /attributes user.a\n",
+            dir.path().join("attribute").display()
+        );
+        if fs == "ext4" {
+            script.push_str("fallocate /set-aside 3 40\n");
+        }
+        if more.iter().any(|word| word.contains("ea_inode")) {
+            script.push_str(&format!(
+                "ea_set -f {} /value user.b\n",
+                dir.path().join("large").display()
+            ));
+        }
+        run_debugfs(&image, dir.path(), "fill", &script);
+        let held: Vec<u32> = Reader::open(std::fs::File::open(&image).expect("open"))
+            .expect("open")
+            .walk()
+            .expect("walk")
+            .iter()
+            .map(|entry| entry.number)
+            .chain([7, 8])
+            .collect();
+        let wrong: String = held
+            .iter()
+            .map(|inode| format!("sif <{inode}> blocks 7777\n"))
+            .collect();
+        run_debugfs(&image, dir.path(), "miscount", &wrong);
+
+        let out = tool("e2fsck")
+            .args(["-f", "-n"])
+            .arg(&image)
+            .output()
+            .expect("spawn e2fsck");
+        let counted = block_counts(
+            &String::from_utf8_lossy(&out.stdout),
+            ["Inode ", ", i_blocks is ", ", should be "],
+        );
+        assert!(
+            counted.len() > 10 && counted.contains_key(&8),
+            "{what}: {counted:?}"
+        );
+        let mut reader = Reader::open(std::fs::File::open(&image).expect("open")).expect("open");
+        let said: String = reader
+            .scan()
+            .anomalies()
+            .iter()
+            .filter(|a| a.severity == Severity::Integrity)
+            .map(|a| format!("{}\n", a.detail))
+            .collect();
+        let scanned = block_counts(
+            &said,
+            ["inode ", " records ", " sectors of 512 bytes and holds "],
+        );
+        assert_eq!(scanned, counted, "{what}");
+    }
+}
+
+#[test]
+fn a_journal_file_that_is_no_journals_is_named() {
+    // What the pinned `e2fsck` calls an invalid journal, or a corrupt one, each made of a
+    // filesystem it passes: an inode of no links, one longer than what it maps, one whose last
+    // block is a hole, and a fast-commit area that leaves the log too few blocks. The checker
+    // holds the last to that limit alone; the block below it is one it passes.
+    if !available("mke2fs") || !available("e2fsck") || !available("debugfs") {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("temp dir");
+    let sound = dir.path().join("sound.img");
+    let out = tool("mke2fs")
+        .args(["-q", "-F", "-t", "ext4", "-b", "1024", "-J", "size=4"])
+        .args(["-O", "^metadata_csum,^metadata_csum_seed"])
+        .arg(&sound)
+        .arg("32M")
+        .output()
+        .expect("spawn mke2fs");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut reader = scan_clean(&sound, "the fixture");
+    let inode = reader.inode(8).expect("the journal");
+    assert_eq!(inode.size, 4096 * 1024);
+    let pristine = std::fs::read(&sound).expect("read");
+    // The first block of the magic number and the type a journal's superblock has.
+    let log = (0..pristine.len())
+        .step_by(1024)
+        .find(|&at| pristine[at..at + 8] == [0xc0, 0x3b, 0x39, 0x98, 0, 0, 0, 4])
+        .expect("the journal's superblock");
+
+    // The words at 0x28 and 0x54 of the journal's superblock.
+    let area = |blocks: u32| {
+        let mut bytes = pristine.clone();
+        bytes[log + 0x28..log + 0x2c].copy_from_slice(&0x20u32.to_be_bytes());
+        bytes[log + 0x54..log + 0x58].copy_from_slice(&blocks.to_be_bytes());
+        bytes
+    };
+    let short = "a fast-commit area that leaves the log fewer than 1024 blocks";
+    let unmapped = "a journal file that does not map every block of its length";
+    let cases: [(&str, Vec<u8>, &str, Option<&str>); 6] = [
+        ("an area of 3072", area(3072), "", None),
+        ("an area of 3073", area(3073), "", Some(short)),
+        (
+            "no links",
+            pristine.clone(),
+            "sif <8> links_count 0\n",
+            Some("a journal file with no links"),
+        ),
+        (
+            "a block too long",
+            pristine.clone(),
+            "sif <8> size 4195328\n",
+            Some(unmapped),
+        ),
+        (
+            "a hole at the end",
+            pristine.clone(),
+            "punch <8> 4095 4095\n",
+            Some(unmapped),
+        ),
+        ("nothing", pristine.clone(), "", None),
+    ];
+    for (what, bytes, script, expected) in cases {
+        let image = dir.path().join("journal.img");
+        std::fs::write(&image, bytes).expect("write");
+        if !script.is_empty() {
+            run_debugfs(&image, dir.path(), "journal", script);
+        }
+        let refused = refused_by_e2fsck(&image);
+        assert_eq!(refused.is_some(), expected.is_some(), "{what}: {refused:?}");
+        // The filesystem asks for no recovery, so no read rests on its journal.
+        let mut reader =
+            Reader::open(std::fs::File::open(&image).expect("open")).expect("a strict open");
+        let report = reader.scan();
+        match expected {
+            None => assert!(report.is_clean(), "{what}: {:?}", report.anomalies()),
+            Some(detail) => assert!(
+                report
+                    .anomalies()
+                    .iter()
+                    .any(|a| a.severity == Severity::Structural && a.detail.contains(detail)),
+                "{what}: {:?}",
+                report.anomalies()
+            ),
+        }
+    }
+}
+
 /// What the pinned `e2fsck` refuses that neither a scan nor a strict read does, by the words of
 /// its first complaint, and why each is left to it. A complaint outside this list is a fault
 /// this crate reads past in silence.
 const LEFT_TO_E2FSCK: &[(&str, &str)] = &[
-    (
-        "i_blocks is",
-        "what an inode is charged is a driver's account of its blocks, and no read follows it",
-    ),
-    (
-        "has illegal block(s)",
-        "the same account, of a link whose target is in its inode: the checker takes one charged \
-         for blocks as keeping its target in them",
-    ),
     (
         "blocks claimed by more than one inode",
         "which file a block belongs to takes an account of every block every file maps, which a \

@@ -22,21 +22,21 @@
 #
 # format: <key>|<floor>
 
-# cargo test --workspace --all-features --profile ci --no-fail-fast  (3001 today)
-workspace|2880
+# cargo test --workspace --all-features --profile ci --no-fail-fast  (3008 today)
+workspace|2887
 
 # the same command inside a relatime mount namespace, less the namespace artifacts
-# preflight skips there  (2997 today)
-relatime|2877
+# preflight skips there  (3004 today)
+relatime|2883
 
 # cargo test -p ferrosys --no-default-features --lib  (173 today)
 base-lib|166
 
-# cargo test -p ferrosys --lib  (1660 today)
-default-lib|1593
+# cargo test -p ferrosys --lib  (1665 today)
+default-lib|1598
 
-# cargo test -p ferrosys --no-default-features --features ext --lib  (799 today)
-ext-only|767
+# cargo test -p ferrosys --no-default-features --features ext --lib  (804 today)
+ext-only|771
 
 # cargo test -p ferrosys --no-default-features --features fat --lib  (494 today)
 fat-only|474

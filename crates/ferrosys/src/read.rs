@@ -720,15 +720,54 @@ struct MappedBlocks<'a> {
     structures: &'a Structures,
     /// The first block named that the filesystem keeps for itself.
     met: Option<u64>,
+    /// The blocks an allocation takes at a time: a cluster's.
+    cluster: u64,
+    /// The blocks of data the map names.
+    data: u64,
+    /// The clusters what the inode holds is in.
+    clusters: u64,
+    /// The cluster the last block of data is in. Two runs of one file are in one cluster where
+    /// they are neighbours in it.
+    last: Option<u64>,
 }
 
 impl MappedBlocks<'_> {
-    /// Hold the `len` blocks from `start`, which the map names.
+    /// Hold the `len` blocks of data from `start`, which the map names.
+    fn hold_data(&mut self, start: u64, len: u64) {
+        if len == 0 {
+            return;
+        }
+        self.hold(start, len);
+        self.data = self.data.saturating_add(len);
+        let first = start / self.cluster;
+        let last = start.saturating_add(len - 1) / self.cluster;
+        let shared = self.cluster > 1 && self.last == Some(first);
+        let taken = last - first + u64::from(!shared);
+        self.clusters = self.clusters.saturating_add(taken);
+        self.last = Some(last);
+    }
+
+    /// Hold block `block`, which the map or the inode's attributes are kept in. It takes a
+    /// cluster of its own.
+    fn hold_own(&mut self, block: u64) {
+        self.hold(block, 1);
+        self.clusters = self.clusters.saturating_add(1);
+    }
+
+    /// Hold the `len` blocks from `start` to being none of the filesystem's own.
     fn hold(&mut self, start: u64, len: u64) {
         if self.met.is_none() {
             self.met = self.structures.first_in(start..start.saturating_add(len));
         }
     }
+}
+
+/// What a scan learns of an inode's attributes that what it holds the inode to next rests on.
+struct AttributesScanned {
+    /// Whether the attribute block could not be fetched.
+    block_unread: bool,
+    /// The clusters the values kept in inodes of their own take, where the attributes read.
+    value_clusters: Option<u64>,
 }
 
 /// The tree the directories of a filesystem make, as a scan reads them one by one: which
@@ -1613,6 +1652,25 @@ pub enum ReadError {
         /// The entries that name it.
         found: u32,
     },
+    /// An inode's count of the space it takes is not what it holds: the blocks its map names, the
+    /// ones the map itself is kept in, its attribute block, and the values its attributes keep in
+    /// inodes of their own, each value rounded up to whole blocks.
+    ///
+    /// Under `bigalloc` what is counted is the clusters those are in, a block of the map and an
+    /// attribute block taking one each. The pinned `e2fsck` holds each inode to the same count
+    /// (observed for each of these, for an unwritten extent, and for the journal, the resize
+    /// inode and a quota's). A driver takes the count off the free space as it deletes the file,
+    /// and `stat` reports it.
+    #[error("inode {inode} records {recorded} sectors of 512 bytes and holds {found}")]
+    #[non_exhaustive]
+    BlockCount {
+        /// The inode.
+        inode: u32,
+        /// The count it records, in sectors of 512 bytes.
+        recorded: u64,
+        /// The sectors of what it holds.
+        found: u64,
+    },
     /// An attribute block's count of the inodes sharing it is not the number that name it.
     ///
     /// A driver frees the block when its count reaches zero, so a count short of the inodes is
@@ -1977,6 +2035,19 @@ pub enum ReadError {
     /// working, so it is [`Severity::Cosmetic`].
     #[error("a driver recorded that it found errors in this filesystem")]
     ErrorsDetected,
+    /// The journal records the error a driver stopped it for. A driver that meets a failure it
+    /// cannot write past records it here, where the next mount finds it.
+    ///
+    /// It says what [`ErrorsDetected`](Self::ErrorsDetected) does, in the journal's own record:
+    /// a Linux kernel that mounts the filesystem moves it to the superblock's state, and the
+    /// pinned `e2fsck` takes the filesystem as one with errors (both observed, at rest and with
+    /// a log to recover). So it is [`Severity::Cosmetic`] as that is.
+    #[error("the journal records error {code}, which a driver stopped it for")]
+    #[non_exhaustive]
+    JournalError {
+        /// The error, as the record holds it.
+        code: i32,
+    },
     /// The multiple-mount protection block does not carry the record's magic number, so it
     /// is not the record the superblock names.
     #[error(
@@ -2558,6 +2629,9 @@ impl ReadError {
                 Category::Superblock,
                 Location::default(),
             ),
+            ReadError::JournalError { .. } => {
+                (Severity::Cosmetic, Category::Journal, Location::default())
+            }
             // An `incompat` feature the reader does not follow means it cannot vouch for
             // the whole image, so it is structural and filed against the superblock that
             // advertised it.
@@ -2622,7 +2696,9 @@ impl ReadError {
                 },
             ),
             // The tree and the inode disagree about whether the one leads to the other.
-            ReadError::UnreachedInode { inode } | ReadError::LinkCount { inode, .. } => (
+            ReadError::UnreachedInode { inode }
+            | ReadError::LinkCount { inode, .. }
+            | ReadError::BlockCount { inode, .. } => (
                 Severity::Integrity,
                 Category::Inode,
                 Location::at_inode(*inode),
@@ -3254,16 +3330,48 @@ impl<R: Read + Seek> Reader<R> {
                 Err(e) => return Some(e.into()),
             }
         };
-        let journal_blocks = match self.inode(self.sb.journal_inum) {
-            Ok(inode) => self.journal_block_bound(&inode),
+        let inode = match self.inode(self.sb.journal_inum) {
+            Ok(inode) => inode,
             Err(e) => return Some(e),
         };
+        let journal_blocks = self.journal_block_bound(&inode);
         if let Some(fault) =
             crate::replay::superblock_fault(&record, self.block_size, journal_blocks)
         {
             return Some(fault);
         }
-        (start != 0).then_some(ReadError::JournalHoldsTransactions { start })
+        if start != 0 {
+            return Some(ReadError::JournalHoldsTransactions { start });
+        }
+        Self::journal_unlinked(&inode)
+    }
+
+    /// The fault of a journal whose inode counts no links, as a deleted file's does. Observed: a
+    /// Linux 7.1 kernel finds no journal there and refuses the mount, and the pinned `e2fsck`
+    /// calls the journal invalid.
+    fn journal_unlinked(inode: &Inode) -> Option<ReadError> {
+        (inode.links_count == 0).then_some(ReadError::JournalMalformed {
+            log_block: 0,
+            detail: "a journal file with no links",
+        })
+    }
+
+    /// The error the journal records a driver stopped it for, where its superblock holds
+    /// together and records one.
+    fn journal_error(&mut self) -> Option<ReadError> {
+        let first = self.journal_superblock_block().ok()??;
+        let record = self.block(first).ok()?;
+        // Both versions of the record hold the word in one place.
+        if !crate::journal::is_version_1(&record) {
+            crate::journal::JournalSuperblock::read_from(&record).ok()?;
+        }
+        let inode = self.inode(self.sb.journal_inum).ok()?;
+        let journal_blocks = self.journal_block_bound(&inode);
+        if crate::replay::superblock_fault(&record, self.block_size, journal_blocks).is_some() {
+            return None;
+        }
+        let code = crate::bytes::get_u32_be(&record, crate::journal::offset::ERRNO) as i32;
+        (code != 0).then_some(ReadError::JournalError { code })
     }
 
     /// The most blocks the journal file `inode` can hold a log in: its length, held to the
@@ -3848,6 +3956,9 @@ impl<R: Read + Seek> Reader<R> {
             });
         }
         let inode = self.inode(self.sb.journal_inum)?;
+        if let Some(fault) = Self::journal_unlinked(&inode) {
+            self.pass(fault)?;
+        }
         // The journal is held to the blocks the image holds, not only to the length its inode
         // claims.
         let journal_blocks = self.journal_block_bound(&inode);
@@ -5057,6 +5168,9 @@ impl<R: Read + Seek> Reader<R> {
         for state in self.left_state() {
             anomalies.push(state.anomaly());
         }
+        if let Some(error) = self.journal_error() {
+            anomalies.push(error.anomaly());
+        }
 
         // Superblock checksum.
         if let Some(fault) = self.superblock_checksum_fault() {
@@ -5257,7 +5371,10 @@ impl<R: Read + Seek> Reader<R> {
                         } else if n == ROOT_INO && !is_dir(&inode) {
                             anomalies.push(ReadError::RootNotADirectory { file_type }.anomaly());
                         }
-                        let xattr_block_unread = self.scan_stored_values(n, &inode, &mut anomalies);
+                        let AttributesScanned {
+                            block_unread: xattr_block_unread,
+                            value_clusters,
+                        } = self.scan_stored_values(n, &inode, &mut anomalies);
                         if inode.file_acl != 0 && !xattr_block_unread {
                             let blocks = &mut parentage.references.attribute_blocks;
                             *blocks.entry(inode.file_acl).or_default() += 1;
@@ -5269,6 +5386,7 @@ impl<R: Read + Seek> Reader<R> {
                             has_csum,
                             &csum,
                             &structures,
+                            value_clusters,
                             &mut visited,
                             &mut anomalies,
                         );
@@ -5376,6 +5494,11 @@ impl<R: Read + Seek> Reader<R> {
         if self.needs_recovery {
             if let Err(e) = self.journal_superblock() {
                 anomalies.push(e.anomaly());
+            }
+            if let Ok(inode) = self.inode(self.sb.journal_inum)
+                && let Some(fault) = Self::journal_unlinked(&inode)
+            {
+                anomalies.push(fault.anomaly());
             }
         } else if let Some(fault) = self.journal_at_rest_fault() {
             let mut anomaly = fault.anomaly();
@@ -5953,7 +6076,9 @@ impl<R: Read + Seek> Reader<R> {
     /// clean bill of health for the whole filesystem.
     ///
     /// Every block either names is held to being none of the ones `structures` says the
-    /// filesystem keeps for itself, and the first that is one is reported.
+    /// filesystem keeps for itself, and the first that is one is reported. A map that reads
+    /// whole is held to the count the inode keeps of what it holds, which `value_clusters` is a
+    /// part of, and the journal's to every block of its length.
     #[allow(clippy::too_many_arguments)]
     fn scan_inode_map(
         &mut self,
@@ -5962,6 +6087,7 @@ impl<R: Read + Seek> Reader<R> {
         has_csum: bool,
         csum: &Crc32c,
         structures: &Structures,
+        value_clusters: Option<u64>,
         visited: &mut HashSet<u64>,
         out: &mut Findings<Anomaly>,
     ) {
@@ -5971,14 +6097,57 @@ impl<R: Read + Seek> Reader<R> {
         let mut mapped = MappedBlocks {
             structures: if ino == RESIZE_INO { &none } else { structures },
             met: None,
+            cluster: self.cluster_blocks(),
+            data: 0,
+            clusters: 0,
+            last: None,
         };
         // The attribute block is the inode's as a block its map names is.
         if inode.file_acl != 0 {
-            mapped.hold(inode.file_acl, 1);
+            mapped.hold_own(inode.file_acl);
         }
+        let before = out.count();
         self.scan_map_of(ino, inode, has_csum, csum, &mut mapped, visited, out);
+        // A map with a fault in it is reported for that, and what it adds up to says nothing.
+        let whole = out.count() == before;
         if let Some(block) = mapped.met {
             out.push(anomaly_at_inode(&ReadError::StructureMapped { block }, ino));
+        }
+        if !whole {
+            return;
+        }
+        // The format's own inodes that nothing uses record no type. The pinned `e2fsck` passes
+        // the count in all but one of them, whatever it says (observed).
+        if let Some(values) = value_clusters
+            && inode.mode & 0o170000 != 0
+        {
+            let sectors = mapped.cluster * (self.block_size as u64 / 512);
+            let found = mapped
+                .clusters
+                .saturating_add(values)
+                .saturating_mul(sectors);
+            if inode.blocks != found {
+                out.push(
+                    ReadError::BlockCount {
+                        inode: ino,
+                        recorded: inode.blocks,
+                        found,
+                    }
+                    .anomaly(),
+                );
+            }
+        }
+        if ino == self.sb.journal_inum
+            && self.feature.has_journal()
+            && mapped.data < inode.size.div_ceil(self.block_size as u64)
+        {
+            out.push(
+                ReadError::JournalMalformed {
+                    log_block: 0,
+                    detail: "a journal file that does not map every block of its length",
+                }
+                .anomaly(),
+            );
         }
     }
 
@@ -6132,10 +6301,18 @@ impl<R: Read + Seek> Reader<R> {
     ///
     /// - An extra area the inode has no room for, since its attributes begin where that ends.
     ///
-    /// Returns whether the attribute block itself could not be fetched, so the caller's
-    /// checksum pass over the same block reports nothing a second time.
-    fn scan_stored_values(&mut self, ino: u32, inode: &Inode, out: &mut Findings<Anomaly>) -> bool {
+    /// Answers whether the attribute block itself could not be fetched, so the caller's
+    /// checksum pass over the same block reports nothing a second time, and what the values kept
+    /// in inodes of their own take, which the inode's block count holds.
+    fn scan_stored_values(
+        &mut self,
+        ino: u32,
+        inode: &Inode,
+        out: &mut Findings<Anomaly>,
+    ) -> AttributesScanned {
         let mut block_unread = false;
+        let mut value_clusters = None;
+        let cluster = self.cluster_blocks() * self.block_size as u64;
         if let Some(fault) = self.extra_size_fault(inode) {
             out.push(anomaly_at_inode(&fault, ino));
         }
@@ -6151,6 +6328,15 @@ impl<R: Read + Seek> Reader<R> {
                         ));
                     }
                 }
+                value_clusters = Some(
+                    stored
+                        .iter()
+                        .map(|entry| match entry.value {
+                            XattrValue::InInode { size, .. } => u64::from(size).div_ceil(cluster),
+                            XattrValue::Here(_) => 0,
+                        })
+                        .fold(0, u64::saturating_add),
+                );
                 if let Err(e) = self.check_stored_values(stored) {
                     out.push(anomaly_in_mapping(&e, ino, Category::Xattr));
                 }
@@ -6182,7 +6368,10 @@ impl<R: Read + Seek> Reader<R> {
         {
             out.push(anomaly_at_inode(&e, ino));
         }
-        block_unread
+        AttributesScanned {
+            block_unread,
+            value_clusters,
+        }
     }
 
     /// What [`xattrs`](Self::xattrs) refuses of the values `stored` names, asked without
@@ -6487,7 +6676,7 @@ impl<R: Read + Seek> Reader<R> {
                 let first_data_block = u64::from(self.sb.first_data_block);
                 for leaf in leaves {
                     let end = leaf.start.saturating_add(u64::from(leaf.len));
-                    mapped.hold(leaf.start, u64::from(leaf.len));
+                    mapped.hold_data(leaf.start, u64::from(leaf.len));
                     if leaf.start < first_data_block || end > self.sb.blocks_count {
                         out.push(anomaly_in_mapping(
                             &ReadError::OutOfRange {
@@ -6504,7 +6693,7 @@ impl<R: Read + Seek> Reader<R> {
                 for (at, idx) in entries.iter().enumerate() {
                     // A node this tree reaches twice is a cycle or a fan-out, which a read
                     // refuses, so it is reported once and the tree is not followed further.
-                    mapped.hold(idx.leaf, 1);
+                    mapped.hold_own(idx.leaf);
                     if !own.insert(idx.leaf) {
                         out.push(anomaly_at_inode(&ReadError::BadExtentTree, ctx.ino));
                         return;
@@ -7712,7 +7901,7 @@ impl<R: Read + Seek> Reader<R> {
         for i in 0..DIRECT_BLOCKS {
             let ptr = u64::from(get_u32(&inode.block, i * 4));
             if ptr != 0 {
-                mapped.hold(ptr, 1);
+                mapped.hold_data(ptr, 1);
                 self.check_block(ptr)?;
             }
         }
@@ -7736,7 +7925,7 @@ impl<R: Read + Seek> Reader<R> {
         if block == 0 {
             return Ok(());
         }
-        mapped.hold(block, 1);
+        mapped.hold_own(block);
         // A repeated indirect block is a cycle or fan-out, not a map: validated once, it
         // is not walked again, so a crafted map cannot fan the walk out without bound. It
         // is this map's fault where it is met again, in this inode or after another.
@@ -7751,7 +7940,7 @@ impl<R: Read + Seek> Reader<R> {
             let ptr = u64::from(get_u32(&buf, i * 4));
             if level == 1 {
                 if ptr != 0 {
-                    mapped.hold(ptr, 1);
+                    mapped.hold_data(ptr, 1);
                     self.check_block(ptr)?;
                 }
             } else {
@@ -14436,6 +14625,9 @@ mod tests {
             }
             .to_bytes();
             bytes[off + EXTENT_ENTRY_SIZE..off + 2 * EXTENT_ENTRY_SIZE].copy_from_slice(&entry);
+            // The file holds its node as well as its block, of eight sectors each.
+            let inode = inode_offset(bytes, ino);
+            crate::bytes::put_u32(&mut bytes[inode..], 0x1c, 16);
         };
         let at = usize::try_from(node_block).unwrap() * 4096;
 
@@ -14483,6 +14675,9 @@ mod tests {
         for ino in [f, g] {
             let at = inode_offset(&bytes, ino) + 0x28 + 12 * 4;
             bytes[at..at + 4].copy_from_slice(&shared.to_le_bytes());
+            // The file holds that block as well as its own, of eight sectors each.
+            let inode = inode_offset(&bytes, ino);
+            crate::bytes::put_u32(&mut bytes[inode..], 0x1c, 16);
         }
         let mut r = Reader::open(std::io::Cursor::new(&bytes)).unwrap();
         let report = r.scan();
@@ -17424,6 +17619,151 @@ mod tests {
             bytes.copy_within(home * bs..(home + 1) * bs, at(2 + i));
         }
         bytes
+    }
+
+    /// Where the journal's superblock is in `bytes`, an image of 4 KiB blocks.
+    fn journal_record(bytes: &[u8]) -> usize {
+        let lenient = OpenOptions::new().policy(ReadPolicy::Lenient);
+        let mut r = Reader::open_with(std::io::Cursor::new(bytes), &lenient).unwrap();
+        let block = r.journal_superblock_block().unwrap().unwrap();
+        usize::try_from(block).unwrap() * r.block_size
+    }
+
+    #[test]
+    fn an_error_the_journal_records_is_a_note_at_rest_and_with_a_log() {
+        // A driver leaves the word as it stops. Nothing a read answers rests on it, so a strict
+        // open stands and the scan says what the driver recorded.
+        let at_rest = format(TreeBuilder::new(), 16 * MIB, opts())
+            .unwrap()
+            .into_bytes();
+        for (what, sound) in [
+            ("at rest", at_rest),
+            ("with a log", crashed_with_copies_of(&[3000])),
+        ] {
+            let errors = |bytes: &[u8]| -> Vec<(Severity, Category, String)> {
+                Reader::open(std::io::Cursor::new(bytes))
+                    .expect("a strict open")
+                    .scan()
+                    .anomalies()
+                    .iter()
+                    .filter(|a| a.detail.contains("records error"))
+                    .map(|a| (a.severity, a.category, a.detail.clone()))
+                    .collect()
+            };
+            assert_eq!(errors(&sound), [], "{what}");
+            let at = journal_record(&sound) + crate::journal::offset::ERRNO;
+            for code in [-5i32, 5] {
+                let mut bytes = sound.clone();
+                bytes[at..at + 4].copy_from_slice(&code.to_be_bytes());
+                assert_eq!(
+                    errors(&bytes),
+                    [(
+                        Severity::Cosmetic,
+                        Category::Journal,
+                        ReadError::JournalError { code }.to_string()
+                    )],
+                    "{what}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_inodes_count_is_held_to_what_it_holds() {
+        let meta = Metadata::new(0o644, Timestamp::from_secs(0));
+        let tree = TreeBuilder::new()
+            .file(b"/one".to_vec(), vec![7u8; 4096], meta)
+            .file(b"/none".to_vec(), Vec::new(), meta);
+        let sound = format(tree, 16 * MIB, opts()).unwrap().into_bytes();
+        let counts = |bytes: &[u8]| -> Vec<Anomaly> {
+            let mut r = Reader::open(std::io::Cursor::new(bytes)).unwrap();
+            r.scan().anomalies().to_vec()
+        };
+        assert_eq!(counts(&sound), []);
+        let mut r = Reader::open(std::io::Cursor::new(sound.as_slice())).unwrap();
+        let one = r.lookup(b"/one").unwrap().0;
+        let none = r.lookup(b"/none").unwrap().0;
+        let journal = r.inode(8).unwrap().blocks;
+        drop(r);
+        for (inode, found) in [(one, 8), (none, 0), (8, journal)] {
+            for recorded in [found + 8, found + 1] {
+                let mut bytes = sound.clone();
+                let at = inode_offset(&bytes, inode);
+                crate::bytes::put_u32(&mut bytes[at..], 0x1c, u32::try_from(recorded).unwrap());
+                reseal_inode(&mut bytes, inode);
+                let expected = ReadError::BlockCount {
+                    inode,
+                    recorded,
+                    found,
+                };
+                assert_eq!(counts(&bytes), [expected.anomaly()]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_journal_file_with_no_links_holds_no_log_to_apply() {
+        // At rest it is the scan's to report, and nothing else reads the journal. With a log to
+        // apply, a strict open refuses it, and a lenient one applies the log and reports it once.
+        let detail = "a journal file with no links";
+        let lenient = OpenOptions::new().policy(ReadPolicy::Lenient);
+        let unlinked = |mut bytes: Vec<u8>| {
+            let at = inode_offset(&bytes, 8);
+            bytes[at + 0x1a..at + 0x1c].fill(0);
+            reseal_inode(&mut bytes, 8);
+            bytes
+        };
+        let named = |bytes: &[u8]| {
+            let mut r = Reader::open_with(std::io::Cursor::new(bytes), &lenient).unwrap();
+            r.scan()
+                .anomalies()
+                .iter()
+                .filter(|a| a.detail.contains(detail) && a.severity == Severity::Structural)
+                .count()
+        };
+        let at_rest = unlinked(
+            format(TreeBuilder::new(), 16 * MIB, opts())
+                .unwrap()
+                .into_bytes(),
+        );
+        assert!(Reader::open(std::io::Cursor::new(at_rest.as_slice())).is_ok());
+        assert_eq!(named(&at_rest), 1);
+
+        let dirty = unlinked(crashed_with_copies_of(&[3000]));
+        let refused = Reader::open(std::io::Cursor::new(dirty.as_slice())).err();
+        assert!(
+            matches!(
+                refused,
+                Some(ReadError::JournalMalformed { detail: d, .. }) if d == detail
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(named(&dirty), 1);
+    }
+
+    #[test]
+    fn a_log_too_short_to_be_one_is_refused_and_a_lenient_open_reads_the_homes() {
+        // The log holds one block of the letter a, whose home holds zeros.
+        let detail = "a journal of fewer than 1024 blocks";
+        let mut bytes = crashed_with_copies_of(&[3000]);
+        let at = journal_record(&bytes);
+        bytes[at + 2 * 4096..at + 3 * 4096].fill(b'a');
+        let lenient = OpenOptions::new().policy(ReadPolicy::Lenient);
+        let home = |bytes: &[u8]| {
+            let mut r = Reader::open_with(std::io::Cursor::new(bytes), &lenient).unwrap();
+            r.block(3000).unwrap()[0]
+        };
+        assert_eq!(home(&bytes), b'a');
+        crate::bytes::put_u32_be(&mut bytes, at + crate::journal::offset::MAX_LEN, 1023);
+        let refused = Reader::open(std::io::Cursor::new(bytes.as_slice())).err();
+        assert!(
+            matches!(
+                refused,
+                Some(ReadError::JournalMalformed { detail: d, .. }) if d == detail
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(home(&bytes), 0);
     }
 
     #[test]

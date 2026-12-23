@@ -53,6 +53,8 @@ pub(crate) mod offset {
     pub const SEQUENCE: usize = 0x18;
     /// `s_start`: the block the log begins at, or zero for an empty log.
     pub const START: usize = 0x1c;
+    /// `s_errno`: the error a driver stopped the journal for, or zero.
+    pub const ERRNO: usize = 0x20;
     /// `s_feature_compat`.
     pub const FEATURE_COMPAT: usize = 0x24;
     /// `s_feature_incompat`.
@@ -63,6 +65,8 @@ pub(crate) mod offset {
     pub const UUID: usize = 0x30;
     /// `s_checksum_type`.
     pub const CHECKSUM_TYPE: usize = 0x50;
+    /// `s_num_fc_blks`: the blocks at the journal's end kept for fast commits.
+    pub const FAST_COMMIT_BLOCKS: usize = 0x54;
     /// `s_checksum`, which covers the whole record.
     pub const CHECKSUM: usize = 0xfc;
 }
@@ -106,6 +110,10 @@ pub(crate) const INCOMPAT_ASYNC_COMMIT: u32 = 0x0000_0004;
 
 /// `JBD2_FEATURE_INCOMPAT_FAST_COMMIT`: the log has a fast-commit area.
 pub(crate) const INCOMPAT_FAST_COMMIT: u32 = 0x0000_0020;
+
+/// The blocks of a fast-commit area whose journal records zero (observed: a Linux 7.1 kernel
+/// names 256 for one).
+pub(crate) const DEFAULT_FAST_COMMIT_BLOCKS: u32 = 256;
 
 /// The tag flag marking a data block whose first four bytes were the magic and were logged
 /// as zeroes.

@@ -1027,10 +1027,11 @@ own blocks hold.
 A journal on another device is refused by name. So are fast commits, asynchronous commits,
 and the version 1 commit checksum. Under `ReadPolicy::Strict` the open fails on any of
 these with `ReadError::JournalUnsupported`. It fails with `ReadError::JournalMalformed` on a
-log that does not describe one, and with `ReadError::JournalCopyChecksum` on a logged copy
-whose checksum fails. Under `ReadPolicy::Lenient` such a copy is skipped and its block keeps
-the copy before it. A journal that cannot be replayed is read as its homes hold it, and a scan
-reports why.
+log that does not describe one, or that is shorter than a log can be. A logged copy whose
+checksum fails is `ReadError::JournalCopyChecksum`.
+
+Under `ReadPolicy::Lenient` such a copy is skipped and its block keeps the copy before it. A
+journal that cannot be replayed is read as its homes hold it, and a scan reports why.
 
 A scan reports the unclean shutdown itself as one cosmetic finding,
 `ReadError::NotCleanlyUnmounted`. A driver records it as `needs_recovery` on a filesystem
@@ -1052,7 +1053,9 @@ assert!(reader.journal_replay().is_none());
 ```
 
 A driver that found errors records that in the state as well. A scan reports it as
-`ReadError::ErrorsDetected`, beside the fault itself where the fault is still there.
+`ReadError::ErrorsDetected`, beside the fault itself where the fault is still there. A driver
+that stopped the journal for an error records the error there, and a scan reports that as
+`ReadError::JournalError`. Both are cosmetic.
 `Reader::state_on_disk` returns the state word as the last driver left it.
 
 Recovery stops at the journal. A mount also clears the orphan list, deleting files that were
