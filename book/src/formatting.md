@@ -2540,9 +2540,11 @@ integrity severity, since one copy of the filesystem's own metadata is damaged.
 type with the count. A used filesystem carries thousands of records of a handful of types
 nothing here interprets. A report with one entry per record is a report nobody reads.
 
-**A file no name leads to**. Every inode records the names it has, and one that records none is a
-file no path reaches. An inode the filesystem lists as being deleted is not reported. A file
-unlinked while open leaves one until the last handle on it closes.
+**A name recorded on one side alone**. A directory lists the inode an entry names, and the inode
+records the directory, the place and the name. An entry whose inode does not record it is named,
+and so is a record no entry answers. An inode that records no name at all is named as well,
+unless the filesystem lists it as being deleted. A file unlinked while open leaves one of those
+until the last handle on it closes.
 
 A finding from this family carries no byte offset, and that is deliberate. Every address it
 reports is logical, and the byte one sits at is on the far side of the chunk map. A finding

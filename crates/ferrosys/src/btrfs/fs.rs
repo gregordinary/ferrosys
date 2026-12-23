@@ -248,10 +248,14 @@ pub struct Reader<R> {
     /// each thing that is wrong with it: the words of the first sector it was met at, which
     /// every later sector of the file it is met at is kept in again.
     data_said: BTreeMap<(u64, u64, DataFault), Anomaly>,
-    /// The file read last, by subvolume and inode, and what its extent records and its inode
-    /// disagree about.
-    judged: Option<((u64, u64), Vec<Uncovered>)>,
+    /// The files read last, by subvolume and inode, at most [`JUDGED`] of them with the newest at
+    /// the end, and what the extent records of each and its inode disagree about.
+    judged: Vec<((u64, u64), Vec<Uncovered>)>,
 }
+
+/// How many files a reader remembers the verdict on, so a caller reading a few of them in turn
+/// has the records of each read through once.
+const JUDGED: usize = 16;
 
 /// What the extent records of one file cover, gathered record by record in file order.
 ///
@@ -259,7 +263,9 @@ pub struct Reader<R> {
 /// hole. An inode counts the bytes of its file that extents hold: a record of data written or
 /// allocated ahead counts its length, an inline one its bytes, and a hole nothing. And without
 /// the `no-holes` feature every hole has a record, so the records cover the file to its last
-/// sector, an inline record the sector it is in. Observed of `mkfs.btrfs` 7.1 and of a Linux 7.1
+/// sector, an inline record the sector it is in. What lies past that sector is no part of the
+/// file: space allocated ahead of its end may have records there with nothing between them and
+/// it, and the pinned checker takes such a file. Observed of `mkfs.btrfs` 7.1 and of a Linux 7.1
 /// driver, over files written, appended to, truncated both ways, punched, allocated ahead,
 /// zeroed, cloned and compressed: both hold of every one, and the pinned checker rejects a file
 /// either fails for.
@@ -331,7 +337,10 @@ impl Coverage {
             recorded: item.nbytes,
             held: self.held,
         });
-        let gap = self.gap.map(|at| Uncovered::Gap { at });
+        let gap = self
+            .gap
+            .filter(|&at| at < item.size)
+            .map(|at| Uncovered::Gap { at });
         gap.into_iter().chain(bytes).collect()
     }
 }
@@ -488,7 +497,7 @@ impl<R: Read + Seek> Reader<R> {
             rootless: BTreeSet::new(),
             unverified: BTreeMap::new(),
             data_said: BTreeMap::new(),
-            judged: None,
+            judged: Vec::new(),
         };
         reader.settle_unreferenced(&links, &unreferenced)?;
         reader.settle_subvolumes(&links)?;
@@ -1046,7 +1055,7 @@ impl<R: Read + Seek> Reader<R> {
                 && listed.kind == entry.kind
         };
         if entry.location.kind == ItemType::INODE_ITEM {
-            for place in self.places_of(dir, entry)? {
+            for place in self.places_of(dir.tree, dir.inode, entry)? {
                 if self
                     .entries_at(dir.tree, dir.inode, place)?
                     .iter()
@@ -1068,16 +1077,16 @@ impl<R: Read + Seek> Reader<R> {
         Ok(fault)
     }
 
-    /// The places in directory `dir` at which the inode `entry` names records having the entry's
-    /// name. One, where the records are sound.
-    fn places_of(&mut self, dir: &Node, entry: &Entry) -> Result<Vec<u64>, ReadError> {
+    /// The places in directory `dir` of `tree` at which the inode `entry` names records having
+    /// the entry's name. One, where the records are sound.
+    fn places_of(&mut self, tree: u64, dir: u64, entry: &Entry) -> Result<Vec<u64>, ReadError> {
         let inode = entry.location.objectid;
-        let root = self.tree_root(dir.tree)?;
+        let root = self.tree_root(tree)?;
         let mut places = Vec::new();
         // The record kept beside the inode, and the extended one a full record spills into,
         // which is under a hash of the directory and the name. One that does not frame says
         // nothing here: a scan reports it, and the listing is what the entry is held to.
-        let beside = DiskKey::new(inode, ItemType::INODE_REF, dir.inode);
+        let beside = DiskKey::new(inode, ItemType::INODE_REF, dir);
         if let Some(found) = self.volume.tree(root).find_exact(beside)? {
             let _ = for_each_packed::<InodeRef, _>(&found.data, |head, name| {
                 if name == entry.name {
@@ -1087,11 +1096,11 @@ impl<R: Read + Seek> Reader<R> {
             });
         }
         if places.is_empty() {
-            let hash = extref_hash(dir.inode, &entry.name);
+            let hash = extref_hash(dir, &entry.name);
             let extended = DiskKey::new(inode, ItemType::INODE_EXTREF, hash);
             if let Some(found) = self.volume.tree(root).find_exact(extended)? {
                 let _ = for_each_packed::<InodeExtref, _>(&found.data, |head, name| {
-                    if head.parent_objectid == dir.inode && name == entry.name {
+                    if head.parent_objectid == dir && name == entry.name {
                         places.push(head.index);
                     }
                     true
@@ -1283,7 +1292,7 @@ impl<R: Read + Seek> Reader<R> {
             return Ok(());
         }
         let file = (node.tree, node.inode);
-        if self.judged.as_ref().is_none_or(|(held, _)| *held != file) {
+        if !self.judged.iter().any(|(held, _)| *held == file) {
             let root = self.tree_root(node.tree)?;
             let mut coverage = Coverage::new(&self.volume);
             let mut whole = true;
@@ -1306,11 +1315,15 @@ impl<R: Read + Seek> Reader<R> {
             } else {
                 Vec::new()
             };
-            self.judged = Some((file, faults));
+            if self.judged.len() == JUDGED {
+                self.judged.remove(0);
+            }
+            self.judged.push((file, faults));
         }
         let faults = self
             .judged
-            .as_ref()
+            .iter()
+            .find(|(held, _)| *held == file)
             .map_or_else(Vec::new, |(_, faults)| faults.clone());
         for fault in faults {
             self.volume.pass(fault.of(node.tree, node.inode))?;
@@ -1689,14 +1702,15 @@ impl<R: Read + Seek> Reader<R> {
     ///
     /// A tree is read a bounded run of items at a time, so what is held is one run and one
     /// directory's names, whatever the tree's size. A tree that does not walk was reported by
-    /// the pass over its blocks, and this pass stops where that one did.
+    /// the pass over its blocks, and this pass stops where that one did, with no verdict on the
+    /// object it was in: what it had not met of it is in the blocks that do not read.
     fn scan_filesystem_view(&mut self, scan: &mut Scan, data: bool) {
         let trees: Vec<(u64, TreeRoot, u64)> = self
             .subvolumes
             .iter()
             .map(|sub| (sub.id, sub.root, sub.root_dir))
             .collect();
-        for (tree, root, root_dir) in trees {
+        'trees: for (tree, root, root_dir) in trees {
             let mut view = ViewState::new(tree, root_dir);
             let mut from = DiskKey::MIN;
             let mut done: Option<DiskKey> = None;
@@ -1718,7 +1732,7 @@ impl<R: Read + Seek> Reader<R> {
                         held < VIEW_BATCH
                     });
                 if walked.is_err() {
-                    break;
+                    continue 'trees;
                 }
                 let Some(last) = batch.last().map(|(key, _)| *key) else {
                     break;
@@ -1876,7 +1890,13 @@ impl<R: Read + Seek> Reader<R> {
                     if let Some(err) = disagreement {
                         view.refused(scan, &err);
                     }
-                    self.view_target(view, key.objectid, &name, location, kind, scan);
+                    let entry = Entry {
+                        name,
+                        location,
+                        kind,
+                        index: key.offset,
+                    };
+                    self.view_target(view, key.objectid, &entry, scan);
                 }
             }
             ItemType::INODE_REF => {
@@ -2014,17 +2034,11 @@ impl<R: Read + Seek> Reader<R> {
     }
 
     /// Judge what one listed entry names: an inode its tree holds, of the type the entry
-    /// records and, where it is a directory, named by no other entry; or a subvolume.
-    fn view_target(
-        &mut self,
-        view: &mut ViewState,
-        dir: u64,
-        name: &[u8],
-        location: DiskKey,
-        kind: DirEntryType,
-        scan: &mut Scan,
-    ) {
+    /// records, which records the name at the place the entry has and, where it is a directory,
+    /// is named by no other entry; or a subvolume.
+    fn view_target(&mut self, view: &mut ViewState, dir: u64, entry: &Entry, scan: &mut Scan) {
         let tree = view.tree;
+        let (name, location, kind) = (&entry.name[..], entry.location, entry.kind);
         match location.kind {
             ItemType::INODE_ITEM => match self.inode_record(tree, location.objectid) {
                 Ok(node) => {
@@ -2037,6 +2051,23 @@ impl<R: Read + Seek> Reader<R> {
                                 name: name.to_vec(),
                                 inode: location.objectid,
                             },
+                        );
+                    }
+                    // Records that do not read are the pass over every block's to report.
+                    if self
+                        .places_of(tree, dir, entry)
+                        .is_ok_and(|places| !places.contains(&entry.index))
+                    {
+                        view.say(
+                            scan,
+                            Severity::Integrity,
+                            format!(
+                                "directory inode {dir} lists {} at position {}, and inode {}, \
+                                 which the entry names, does not record that name there",
+                                crate::escape::printable(name),
+                                entry.index,
+                                location.objectid
+                            ),
                         );
                     }
                     if node.is_dir() && !view.named_dirs.insert(location.objectid) {
@@ -2280,8 +2311,8 @@ impl<R: Read + Seek> Reader<R> {
                 scan,
                 Severity::Integrity,
                 format!(
-                    "inode {}, of {} bytes, records no name of itself, so no path the \
-                     filesystem vouches for leads to it, and nothing records it as being deleted",
+                    "inode {}, of {} bytes, records no name of itself, and nothing records it \
+                     as being deleted",
                     view.inode, item.size
                 ),
             );
@@ -3327,7 +3358,8 @@ fn data_anomaly(node: &Node, err: &ReadError) -> Anomaly {
 }
 
 /// How many bytes of items one run of a scan's filesystem-view pass holds before judging them.
-const VIEW_BATCH: usize = 1 << 20;
+/// A test's trees are a few items long, and a few items a run take each through several runs.
+const VIEW_BATCH: usize = if cfg!(test) { 512 } else { 1 << 20 };
 
 /// What an item costs a run beyond its data: its key, and the vector holding the data.
 const VIEW_ITEM_OVERHEAD: usize = 64;
@@ -4077,13 +4109,16 @@ mod tests {
     use crate::btrfs::forge::{
         CSUM_TREE_AT, DATA_AT, DATA_BYTE, FS_TREE_AT, Forge, NODE_SIZE, ROOT_DIR, TIME,
         addressed_extent, compressed_extent, csum_root, csum_tree, entry, fs_tree, inline_extent,
-        inode_holding, inode_item, inode_ref, leaf, root_item,
+        inode_holding, inode_item, inode_ref, leaf, node, root_item,
     };
     use crate::btrfs::ondisk::{Compression, InodeFlags};
     use crate::btrfs::scan::Anomaly;
 
     /// Where a second subvolume's tree sits in the forged image.
     const SUB_TREE_AT: u64 = FS_TREE_AT + NODE_SIZE as u64;
+
+    /// The first of the addresses past every block these gates name.
+    const SPARE_AT: u64 = FS_TREE_AT + 8 * NODE_SIZE as u64;
 
     /// The id a nested subvolume takes.
     const SUB_ID: u64 = 257;
@@ -6035,6 +6070,30 @@ mod tests {
                 vec![gap(0), bytes(8192, 0)],
             ),
             (
+                "one with space ahead of its end and nothing between them",
+                4096,
+                8192,
+                vec![(0, data(1)), (131_072, ahead())],
+                sound(),
+                sound(),
+            ),
+            (
+                "an empty one with space ahead of its end",
+                0,
+                4096,
+                vec![(8192, ahead())],
+                sound(),
+                sound(),
+            ),
+            (
+                "one with an unrecorded hole and space ahead of its end",
+                8192,
+                8192,
+                vec![(0, data(1)), (131_072, ahead())],
+                sound(),
+                vec![gap(4096)],
+            ),
+            (
                 "one holding more than its inode counts",
                 8192,
                 4096,
@@ -6082,6 +6141,113 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_scan_gives_no_verdict_on_a_file_whose_records_it_did_not_reach() {
+        // The file's inode, its name and its first record are in a leaf that reads, and its
+        // second record in one that does not.
+        let second = (
+            DiskKey::new(257, ItemType::EXTENT_DATA, 4096),
+            addressed_extent(ExtentKind::Regular, DATA_AT, 4096, 0, 4096),
+        );
+        let mut first = vec![
+            (
+                DiskKey::new(ROOT_DIR, ItemType::INODE_ITEM, 0),
+                inode_item(MODE_DIR | 0o755, 0, 1),
+            ),
+            (
+                DiskKey::new(257, ItemType::INODE_ITEM, 0),
+                inode_holding(MODE_REG | 0o644, 8192, 8192, 1),
+            ),
+            (
+                DiskKey::new(257, ItemType::EXTENT_DATA, 0),
+                addressed_extent(ExtentKind::Regular, DATA_AT, 4096, 0, 4096),
+            ),
+        ];
+        first.extend(root_entry(2, b"split", 257, DirEntryType::RegFile));
+        let lowest = DiskKey::new(ROOT_DIR, ItemType::INODE_ITEM, 0);
+        let mut forge = a_filesystem_holding(Vec::new());
+        let (near, far) = (SPARE_AT, SPARE_AT + NODE_SIZE as u64);
+        let tree = objectid::FS_TREE;
+        forge.block(near, &fs_tree(near, tree, first));
+        forge.block(far, &leaf(far, tree, std::slice::from_ref(&second)));
+        forge.block(
+            FS_TREE_AT,
+            &node(FS_TREE_AT, tree, 1, &[(lowest, near), (second.0, far)]),
+        );
+        forge.root_leaf(&[
+            (
+                DiskKey::new(tree, ItemType::ROOT_ITEM, 0),
+                root_item(FS_TREE_AT, 1, ROOT_DIR),
+            ),
+            csum_root(),
+        ]);
+        let report = open(&forge).scan();
+        assert!(report.is_clean(), "{:?}", report.anomalies());
+
+        forge.break_checksum(far);
+        let report = open(&forge).scan();
+        assert!(!report.is_clean(), "the block is reported");
+        for said in report.anomalies() {
+            assert!(!said.detail.contains("257"), "{said:?}");
+        }
+    }
+
+    #[test]
+    fn an_entry_whose_inode_does_not_record_it_is_reported() {
+        let file = |names: Vec<u8>| {
+            let mut items = vec![
+                (
+                    DiskKey::new(257, ItemType::INODE_ITEM, 0),
+                    inode_item(MODE_REG | 0o644, 0, 2),
+                ),
+                (DiskKey::new(257, ItemType::INODE_REF, ROOT_DIR), names),
+            ];
+            items.extend(root_entry(2, b"one", 257, DirEntryType::RegFile));
+            items.extend(root_entry(3, b"two", 257, DirEntryType::RegFile));
+            open(&a_filesystem_holding(items)).scan()
+        };
+        let both = [inode_ref(2, b"one"), inode_ref(3, b"two")].concat();
+        assert!(file(both).is_clean());
+        let report = file(inode_ref(2, b"one"));
+        let [said] = report.anomalies() else {
+            panic!("{:?}", report.anomalies());
+        };
+        assert_eq!(said.severity, Severity::Integrity);
+        assert!(
+            said.detail.contains(
+                "lists two at position 3, and inode 257, which the entry names, does not"
+            ),
+            "{said:?}"
+        );
+    }
+
+    #[test]
+    fn a_reader_remembers_its_verdict_on_the_files_read_last() {
+        let records = vec![(
+            0,
+            addressed_extent(ExtentKind::Regular, DATA_AT, 4096, 0, 4096),
+        )];
+        let forge = a_file_of_records(
+            inode_holding(MODE_REG | 0o644, 4096, 4096, 1),
+            records,
+            false,
+        );
+        let mut reader = open(&forge);
+        let node = reader.lookup(b"/f").expect("the file");
+        let mut byte = [0u8; 1];
+        // One of them read between reads of others is judged once, and the oldest makes room.
+        for number in 0..2 * JUDGED as u64 {
+            for inode in [node.inode, 1000 + number] {
+                let mut asked = node;
+                asked.inode = inode;
+                asked.item.nbytes = if inode == node.inode { 4096 } else { 0 };
+                reader.read_into(&asked, 0, &mut byte).expect("a read");
+            }
+            assert!(reader.judged.len() <= JUDGED);
+        }
+        assert_eq!(reader.judged.len(), JUDGED);
     }
 
     #[test]
