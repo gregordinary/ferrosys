@@ -368,6 +368,10 @@ pub fn detect<R: Read + Seek>(src: R) -> Result<Filesystem, DetectError> {
 /// answer; whether it *is one* is this, and answering "unrecognized" for a real filesystem
 /// with an unfamiliar feature bit would be the one answer that is certainly wrong.
 ///
+/// An ext filesystem's variant is the one the superblock on disk states. Where the filesystem
+/// needs recovery, its journal may hold a later superblock, with features of a later variant:
+/// a reader replays it, and answers for the filesystem the replay leaves.
+///
 /// # Errors
 ///
 /// - [`DetectError::Io`] when the source cannot be read.

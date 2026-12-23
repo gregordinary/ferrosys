@@ -8266,6 +8266,29 @@ fn disk_counted_in_4096(fs: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+fn a_hint_for_a_table_found_in_the_block_named_names_the_block() {
+    // An MBR counted in 512-byte sectors, which either spelling finds: the hint repeats the
+    // block that was given, since the table read without it may be another.
+    let dir = scratch();
+    let mut disk = vec![0u8; 4 << 20];
+    put_record(&mut disk, 1, 0x83, 2048, 2048);
+    let image = at(&dir, "disk.img");
+    std::fs::write(&image, &disk).expect("write");
+    let path = image.to_str().expect("a text path");
+    let hint = |given: &[&str]| {
+        let out = run(&[&["detect"], given, &[path]].concat());
+        assert_eq!(code(&out), OPERATIONAL);
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    assert!(hint(&[]).contains("hint: --partition N reads the partition"));
+    let named = hint(&["--block-size", "512"]);
+    assert!(
+        named.contains("hint: --partition N with --block-size 512 reads the partition"),
+        "{named}"
+    );
+}
+
+#[test]
 fn every_verb_reads_an_mbr_in_the_block_named() {
     let dir = scratch();
     let ext = at(&dir, "ext.img");

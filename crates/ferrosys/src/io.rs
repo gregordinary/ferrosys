@@ -214,6 +214,11 @@ pub(crate) fn stream<E: From<std::io::Error>>(
 ///
 /// Offsets are the source's own, not the region's: the region begins at the `base` every
 /// reader already adds, and only its end is applied here.
+///
+/// A source may refuse a seek past its end, as a Linux block device refuses any and a file one
+/// past the longest its filesystem holds (observed). A damaged record names such an offset as
+/// readily as any other, so a seek there is taken and the read after it ends at once, as it does
+/// where the source takes the seek itself.
 pub(crate) struct Bounded<R> {
     inner: R,
     /// One past the region's last byte, as an offset into `inner`, or `None` where the region
@@ -221,6 +226,8 @@ pub(crate) struct Bounded<R> {
     end: Option<u64>,
     /// Where `inner` stands, or `None` until a seek or a query has said.
     at: Option<u64>,
+    /// Where a seek past the source's end that it refused was to, until the next.
+    past: Option<u64>,
 }
 
 impl<R> Bounded<R> {
@@ -233,6 +240,25 @@ impl<R> Bounded<R> {
             inner,
             end: len.map(|len| base.saturating_add(len)),
             at: None,
+            past: None,
+        }
+    }
+
+    /// Seek the source to `to`, or note that it is past the source's end where the source refuses
+    /// it for that.
+    fn seek_to(&mut self, to: u64) -> Result<u64>
+    where
+        R: Seek,
+    {
+        match self.inner.seek(SeekFrom::Start(to)) {
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
+                if self.inner.seek(SeekFrom::End(0))? >= to {
+                    return Err(e);
+                }
+                self.past = Some(to);
+                Ok(to)
+            }
+            other => other,
         }
     }
 
@@ -241,6 +267,9 @@ impl<R> Bounded<R> {
     where
         R: Seek,
     {
+        if self.past.is_some() {
+            return Ok(0);
+        }
         let Some(end) = self.end else {
             return Ok(wanted);
         };
@@ -273,7 +302,14 @@ impl<R: Seek> Seek for Bounded<R> {
         // Unknown until the seek has answered, so a seek that fails partway leaves nothing
         // stale behind it.
         self.at = None;
+        let past = self.past.take();
         let to = match (pos, self.end) {
+            (SeekFrom::Start(to), _) => self.seek_to(to)?,
+            (SeekFrom::Current(delta), _) if past.is_some() => {
+                let to = past.and_then(|at| at.checked_add_signed(delta));
+                let to = to.ok_or(std::io::ErrorKind::InvalidInput)?;
+                self.seek_to(to)?
+            }
             (SeekFrom::End(delta), Some(end)) => {
                 let stop = self.inner.seek(SeekFrom::End(0))?.min(end);
                 let to = stop.checked_add_signed(delta).ok_or_else(|| {
@@ -282,7 +318,7 @@ impl<R: Seek> Seek for Bounded<R> {
                         "a seek from the region's end leaves the offset space",
                     )
                 })?;
-                self.inner.seek(SeekFrom::Start(to))?
+                self.seek_to(to)?
             }
             _ => self.inner.seek(pos)?,
         };
@@ -485,6 +521,53 @@ mod tests {
             );
         }
         assert_eq!(file_buffer(3).expect("three bytes"), [0; 3]);
+    }
+
+    /// A source that refuses a seek past its end, as a block device does.
+    struct Device(Cursor<Vec<u8>>);
+
+    impl Read for Device {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+            self.0.read(buf)
+        }
+    }
+
+    impl Seek for Device {
+        fn seek(&mut self, pos: SeekFrom) -> Result<u64> {
+            let to = match pos {
+                SeekFrom::Start(to) => Some(to),
+                SeekFrom::End(delta) => (self.0.get_ref().len() as u64).checked_add_signed(delta),
+                SeekFrom::Current(delta) => self.0.position().checked_add_signed(delta),
+            };
+            match to {
+                Some(to) if to <= self.0.get_ref().len() as u64 => {
+                    self.0.set_position(to);
+                    Ok(to)
+                }
+                _ => Err(std::io::ErrorKind::InvalidInput.into()),
+            }
+        }
+    }
+
+    #[test]
+    fn a_seek_past_the_end_reads_nothing_though_the_source_refuses_it() {
+        for len in [None, Some(4), Some(100)] {
+            let mut src = Bounded::new(Device(Cursor::new(vec![7; 16])), 8, len);
+            for offset in [17, 1 << 45, u64::MAX] {
+                let short = read_exact_at(&mut src, offset, 1).expect_err("nothing is there");
+                assert_eq!(short.kind(), std::io::ErrorKind::UnexpectedEof, "{offset}");
+            }
+            // And the source reads on from wherever the next seek puts it.
+            assert_eq!(src.seek(SeekFrom::Start(20)).expect("past the end"), 20);
+            assert_eq!(src.stream_position().expect("a position"), 20);
+            assert_eq!(src.seek(SeekFrom::Current(-11)).expect("within"), 9);
+            let mut two = [0; 2];
+            src.read_exact(&mut two).expect("two bytes");
+            assert_eq!(two, [7, 7]);
+        }
+        // A seek before the start is no place in a source.
+        let mut src = Bounded::new(Device(Cursor::new(vec![7; 16])), 0, None);
+        assert!(src.seek(SeekFrom::End(-17)).is_err());
     }
 
     // `ByteSink` is the write side, so these are compiled where a materializer is rather

@@ -324,8 +324,8 @@ pub enum AnomalyKind {
     /// A partition runs past the source's end, and its region ends there.
     PastEnd,
     /// An MBR's chain of logical partitions stops early: at an EBR with no signature, at one past
-    /// the source's end, or at a link to an EBR already read. A chain after one that links back is
-    /// not read.
+    /// the source's end, at a link to an EBR already read, or at the hundredth EBR in a row that
+    /// lists no partition. A chain after one that links back to list a partition again is not read.
     Chain,
     /// An EBR holds something other than a logical partition in its first record and a link to the
     /// next EBR in its second. It is read as the Linux kernel reads one (observed), so each
@@ -739,9 +739,10 @@ impl<R: Read + Seek> Disk<R> {
 
     /// The `len` bytes `at` bytes into the region, or `None` where the region ends first.
     fn read(&mut self, at: u64, len: usize) -> Result<Option<Vec<u8>>, LocateError> {
-        let Some(from) = self.base.checked_add(at) else {
+        if at.checked_add(len as u64).is_none_or(|end| end > self.len) {
             return Ok(None);
-        };
+        }
+        let from = self.base.saturating_add(at);
         match crate::io::read_exact_at(&mut self.src, from, len) {
             Ok(bytes) => Ok(Some(bytes)),
             Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => Ok(None),

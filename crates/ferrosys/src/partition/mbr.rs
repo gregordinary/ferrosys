@@ -63,19 +63,22 @@
 //!   partition and the sectors the link to its EBR counts. Outside either it takes no number. One
 //!   in the first two slots is listed wherever it lies.
 //!
-//! The chain stops, with an anomaly, at an EBR with no signature, at one past the source's end, and
-//! at a link to an EBR it has read. A link that leaves the extended partition is followed, with an
+//! The chain stops, with an anomaly, at an EBR with no signature, at one past the source's end, at
+//! a link to an EBR it has read, and at the hundredth EBR in a row that lists no partition, where
+//! the kernel stops (observed). A link that leaves the extended partition is followed, with an
 //! anomaly, as the kernel follows it (observed). At a link back, the kernel lists the loop's
 //! partitions again on each pass, until it has numbered 255 (observed), so the numbers up to the
-//! link are its own.
+//! link are its own. It makes no device of a partition past the 255th, and those are listed here
+//! with the numbers that follow.
 //!
 //! Where sector 0 holds more than one extended record, each one's chain is read, in slot order,
 //! and every record after the first is an anomaly. The kernel reads every chain so (observed),
 //! and the pinned `sfdisk` refuses to write a second extended partition (observed). A chain that
 //! links into another's reads its EBRs again, and its logical partitions take numbers of their own
 //! there, as the kernel's do (observed). One bound on how many EBRs are read serves every chain.
-//! After a chain that links back, the chains that follow are not read, with an anomaly: the kernel
-//! gives their partitions no number (observed).
+//! After a chain that links back into a loop listing a partition, the chains that follow are not
+//! read, with an anomaly: the kernel gives their partitions no number (observed). A loop that lists
+//! none is a hundred such EBRs to the kernel, and the chains after it are read (observed).
 //!
 //! # In front of a GPT
 //!
@@ -119,6 +122,9 @@ const PROTECTIVE: u8 = 0xEE;
 
 /// The number the first logical partition takes.
 const FIRST_LOGICAL: u32 = 5;
+
+/// How many EBRs in a row may list no partition before a chain stops.
+const EMPTY_EBRS: u32 = 100;
 
 /// The types of an extended partition.
 const EXTENDED: [u8; 3] = [0x05, 0x0F, 0x85];
@@ -343,7 +349,7 @@ fn untyped(entry_at: u64, named: std::fmt::Arguments<'_>) -> Anomaly {
 
 /// What one MBR's chains share as each is read in turn: the number the next logical partition
 /// takes, how many EBRs have been read, the slot of the extended partition whose chain links back
-/// into itself, and the bound on the EBRs and the logical partitions.
+/// into a loop that lists a partition, and the bound on the EBRs and the logical partitions.
 struct Chains {
     number: u32,
     reads: u32,
@@ -391,6 +397,24 @@ impl Ebr {
             && !fourth.is_sized()
     }
 
+    /// The records that are logical partitions, each with its slot from 0 and whether it is
+    /// listed, where this is the EBR at sector `ebr` of an extended partition ending at `end`, and
+    /// the record naming it counts `extent` sectors.
+    fn logicals(
+        &self,
+        ebr: u64,
+        extent: u64,
+        end: u64,
+    ) -> impl Iterator<Item = (usize, Record, bool)> {
+        let records = self.records.into_iter().enumerate();
+        records
+            .filter(|(_, record)| record.is_sized() && !record.is_extended())
+            .map(move |(at, record)| {
+                let past = u64::from(record.start) + u64::from(record.sectors);
+                (at, record, at < 2 || (ebr + past <= end && past <= extent))
+            })
+    }
+
     /// Each record in slot order, in words.
     fn words(&self) -> String {
         let words = self.records.map(|r| match (r.is_sized(), r.is_extended()) {
@@ -424,6 +448,10 @@ fn chain<R: Read + Seek>(
     let mut ebr = first;
     // The sectors the record naming this EBR counts, from the EBR.
     let mut extent = u64::from(record.sectors);
+    // How many EBRs in a row, this one's before it, list no partition.
+    let mut empty = 0;
+    // Whether the chain has linked back, and is followed to see whether the loop lists one.
+    let mut again = false;
     loop {
         let ebr_at = disk.at(ebr, block).unwrap_or(u64::MAX);
         let stop = |detail: String| {
@@ -433,14 +461,13 @@ fn chain<R: Read + Seek>(
                 format!("{detail}, and the chain stops there"),
             )
         };
-        if !read.insert(ebr) {
+        if !again && !read.insert(ebr) {
             anomalies.push(stop(format!(
                 "a link names the EBR at sector {ebr}, which has been read"
             )));
-            chains.looped = Some(slot);
-            break;
+            again = true;
         }
-        chains.reads += 1;
+        chains.reads += u32::from(!again);
         if chains.reads > chains.cap {
             return Err(chains.past("EBRs", slot));
         }
@@ -461,7 +488,12 @@ fn chain<R: Read + Seek>(
             break;
         }
         let held = Ebr::read(&bytes);
-        if !held.is_regular() {
+        let lists = held.logicals(ebr, extent, end).any(|(_, _, listed)| listed);
+        if again && lists {
+            chains.looped = Some(slot);
+            break;
+        }
+        if !again && !held.is_regular() {
             anomalies.push(Anomaly::new(
                 AnomalyKind::ChainLayout,
                 ebr_at,
@@ -472,16 +504,13 @@ fn chain<R: Read + Seek>(
                 ),
             ));
         }
-        for (at, logical) in held.records.into_iter().enumerate() {
-            if !logical.is_sized() || logical.is_extended() {
-                continue;
-            }
+        for (at, logical, listed) in held.logicals(ebr, extent, end).filter(|_| !again) {
             let entry_at = ebr_at.saturating_add((RECORDS + RECORD_BYTES * at) as u64);
             let within = u64::from(logical.start);
             let start = ebr + within;
             let sectors = u64::from(logical.sectors);
             let outside = start + sectors > end;
-            if at >= 2 && (outside || within + sectors > extent) {
+            if !listed {
                 anomalies.push(Anomaly::new(
                     AnomalyKind::OutOfRange,
                     entry_at,
@@ -548,8 +577,18 @@ fn chain<R: Read + Seek>(
         let Some(link) = held.link else {
             break;
         };
+        empty = if lists { 0 } else { empty + 1 };
+        if empty == EMPTY_EBRS {
+            if !again {
+                anomalies.push(stop(format!(
+                    "the EBR at sector {ebr} is the last of {EMPTY_EBRS} in a row that list no \
+                     partition"
+                )));
+            }
+            break;
+        }
         let next = first + u64::from(held.records[link].start);
-        if next >= end {
+        if next >= end && !again {
             anomalies.push(Anomaly::new(
                 AnomalyKind::OutOfRange,
                 ebr_at.saturating_add((RECORDS + RECORD_BYTES * link) as u64),
@@ -956,6 +995,89 @@ mod tests {
                 AnomalyKind::Overlap,
                 AnomalyKind::Overlap
             ]
+        );
+    }
+
+    #[test]
+    fn a_chain_after_a_loop_that_lists_no_partition_is_read() {
+        // Each first chain here gives the kernel no partition on a pass of its loop, and it goes
+        // on to the second chain's, numbered on (observed).
+        let second = |disk: &mut [u8]| {
+            ebr(disk, 55296, (0x83, 2048, 8000), (0, 0, 0));
+        };
+        let mut one = two_extended();
+        ebr(&mut one, 18432, (0, 0, 0), (0x05, 0, 18432));
+        second(&mut one);
+        let mut two = two_extended();
+        ebr(&mut two, 18432, (0, 0, 0), (0x05, 18432, 18432));
+        ebr(&mut two, 36864, (0, 0, 0), (0x05, 0, 18432));
+        second(&mut two);
+        for disk in [&one, &two] {
+            let table = locate(Cursor::new(disk)).expect("an MBR");
+            assert_eq!(starts(&table)[3..], [(5, 57344)]);
+            assert_eq!(
+                kinds(&table),
+                [AnomalyKind::SecondExtended, AnomalyKind::Chain]
+            );
+        }
+
+        // One that lists a partition on the way into its loop, and none in it.
+        let mut on_the_way = two_extended();
+        ebr(
+            &mut on_the_way,
+            18432,
+            (0x83, 2048, 8000),
+            (0x05, 18432, 18432),
+        );
+        ebr(&mut on_the_way, 36864, (0, 0, 0), (0x05, 18432, 18432));
+        second(&mut on_the_way);
+        let table = locate(Cursor::new(&on_the_way)).expect("an MBR");
+        assert_eq!(starts(&table)[3..], [(5, 20480), (6, 57344)]);
+    }
+
+    #[test]
+    fn a_chain_stops_at_the_hundredth_ebr_in_a_row_that_lists_no_partition() {
+        // The kernel lists the partition past 99 of them and not the one past 100, and one
+        // listed between two runs of them starts the count again (observed).
+        let chain = |runs: &[u32]| {
+            let mut disk = two_extended();
+            let mut at = 0;
+            for (nth, &run) in runs.iter().enumerate() {
+                for _ in 0..run {
+                    ebr(&mut disk, 18432 + at, (0, 0, 0), (0x05, at + 8, 8));
+                    at += 8;
+                }
+                let on = if nth + 1 == runs.len() {
+                    (0, 0, 0)
+                } else {
+                    (0x05, at + 8, 8)
+                };
+                ebr(&mut disk, 18432 + at, (0x83, 1, 7), on);
+                at += 8;
+            }
+            ebr(&mut disk, 55296, (0x83, 2048, 8000), (0, 0, 0));
+            let table = locate(Cursor::new(&disk)).expect("an MBR");
+            (starts(&table)[3..].to_vec(), kinds(&table))
+        };
+        let whole = vec![AnomalyKind::SecondExtended];
+        let stopped = vec![AnomalyKind::SecondExtended, AnomalyKind::Chain];
+        assert_eq!(
+            chain(&[99]),
+            (vec![(5, 18432 + 99 * 8 + 1), (6, 57344)], whole.clone())
+        );
+        for run in [100, 101, 120] {
+            assert_eq!(chain(&[run]), (vec![(5, 57344)], stopped.clone()), "{run}");
+        }
+        assert_eq!(
+            chain(&[90, 90]),
+            (
+                vec![
+                    (5, 18432 + 90 * 8 + 1),
+                    (6, 18432 + 181 * 8 + 1),
+                    (7, 57344)
+                ],
+                whole
+            )
         );
     }
 
