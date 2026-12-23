@@ -11773,6 +11773,73 @@ fn a_bodyfile_lists_each_name_as_a_timeline_reads_it() {
     );
 }
 
+#[test]
+fn a_bodyfile_names_each_entry_with_a_time_before_1970() {
+    let dir = scratch();
+    // Twenty files with every time before the epoch, one with its modification time alone, one at
+    // the epoch itself and one after it.
+    let mut b = tar::Builder::new(Vec::new());
+    let mut add = |name: &str, mtime: &[u8], others: &[u8]| {
+        b.append_pax_extensions([("mtime", mtime), ("atime", others), ("ctime", others)])
+            .expect("pax records");
+        let mut h = tar::Header::new_ustar();
+        h.set_uid(0);
+        h.set_gid(0);
+        h.set_mtime(0);
+        h.set_mode(0o644);
+        h.set_size(0);
+        h.set_path(name).expect("a name");
+        h.set_cksum();
+        b.append(&h, &b""[..]).expect("append");
+    };
+    add("a|forged", b"-86400", TIME.as_bytes());
+    add("at-the-epoch", b"0", b"0");
+    for n in 10..30 {
+        add(&format!("early-{n}"), b"-86400", b"-1");
+    }
+    add("sound", TIME.as_bytes(), TIME.as_bytes());
+    let archive = at(&dir, "early.tar");
+    std::fs::write(&archive, b.into_inner().expect("finish")).expect("write");
+    let image = at(&dir, "fs.img");
+    let options = ["--uuid", UUID, "--time", TIME, "--size", "64M"];
+    let out = format_with("ext4", &options, &archive, &[], &image);
+    assert_eq!(code(&out), OK, "{}", String::from_utf8_lossy(&out.stderr));
+    let i = image.to_str().expect("a text path");
+
+    let out = run(&["extract", i, "--list", "--bodyfile"]);
+    // What a timeline tool leaves out is nothing wrong with the image or the read.
+    assert_eq!(code(&out), OK);
+    let listed = String::from_utf8(out.stdout).expect("text");
+    assert!(
+        listed.contains(&format!("|{TIME}|-86400|{TIME}|")),
+        "{listed}"
+    );
+    assert_eq!(listed.matches("|-1|-86400|-1|").count(), 20, "{listed}");
+    let said = String::from_utf8(out.stderr).expect("text");
+    let named: Vec<&str> = said.lines().filter(|l| l.contains("before 1970")).collect();
+    assert_eq!(
+        named[0],
+        "ferrosys: /a|forged: mtime, crtime before 1970, which mactime leaves out of a timeline"
+    );
+    assert_eq!(
+        named[1],
+        "ferrosys: /early-10: atime, mtime, ctime, crtime before 1970, which mactime leaves out of a \
+         timeline"
+    );
+    // Sixteen are named, and the rest are counted.
+    assert_eq!(named.len(), 17, "{said}");
+    assert_eq!(
+        named[16],
+        "ferrosys: and 5 more entries with a time before 1970"
+    );
+
+    // The other forms of a listing give every time, and nothing reads them short.
+    for form in [&["--list"][..], &["--list", "--json"]] {
+        let out = run(&[&["extract", i], form].concat());
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("1970"));
+    }
+}
+
 // ---------------------------------------------------------------------------
 // --digest
 // ---------------------------------------------------------------------------

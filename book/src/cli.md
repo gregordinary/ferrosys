@@ -1820,6 +1820,19 @@ none, such as a FAT volume's change time, and where the read filled it in. A nam
 every name this tool prints is, and a `|` in one is written `\x7c`. So each line holds eleven
 fields, and its name reads back as the bytes the filesystem holds.
 
+`mactime` prints an escape as it stands, so `a|b` is `a\x7cb` in its timeline.
+
+A time before 1970 is a negative number, as the image has it. `mactime` leaves such a time out of
+its timeline and says nothing. A file whose every time was set that early is missing from it
+whole. The standard error names each entry with one, sixteen at most, and counts the rest:
+
+```text
+ferrosys: /home/user/notes.txt: mtime before 1970, which mactime leaves out of a timeline
+```
+
+A time of exactly 1970-01-01 00:00:00 is `0` in a body file, which reads as none recorded.
+`--list --json` gives every entry's times, and names those the image does not record.
+
 `--digest md5` fills the first field with each file's MD5, for a tool that looks files up by it:
 
 ```console

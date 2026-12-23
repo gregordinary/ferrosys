@@ -1873,7 +1873,9 @@ exactly one of:
                        A time is whole seconds since
                        the epoch, and 0 where the image records none: a birth time the
                        family does not keep, and a time the read filled in rather than read,
-                       such as a FAT volume's change time. A name is escaped as every name
+                       such as a FAT volume's change time. One before 1970 is negative,
+                       which mactime leaves out of a timeline, so the standard error names
+                       each entry with one. A name is escaped as every name
                        this tool prints is, and a `|` in one as \\x7c
   --cat-inode N        (ext, btrfs, apfs) what --cat writes, --stat reports and --list
   --stat-inode N       lists, for the inode numbered N, as --stat and --list --json report

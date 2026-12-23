@@ -415,7 +415,9 @@ These are the changes a caller can see:
   where it is another, and is no difference. A file that does not open as a manifest is refused,
   and exits 8.
 - **`ferrosys extract --list --bodyfile`** lists a tree as the body file `mactime` and plaso build
-  a timeline from. A time the image does not record, or that the read filled in, is `0`.
+  a timeline from. A time the image does not record, or that the read filled in, is `0`. One
+  before 1970 is a negative number, which `mactime` leaves out of its timeline, so the standard
+  error names each entry with one.
 - **`Digest` and `DigestAlgorithm`** take the SHA-256, SHA-1 or MD5 of the bytes written to them,
   each written in the crate from its published specification. `Manifest::digests` records an MD5,
   a SHA-1 or both beside each SHA-256.

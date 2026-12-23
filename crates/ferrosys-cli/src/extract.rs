@@ -1282,7 +1282,7 @@ fn to_stdout(write: impl FnOnce(&mut dyn Write) -> Result<(), Error>) -> Result<
 /// file a timeline is built from. Answers how many names it listed.
 ///
 /// A body file holding MD5s names, on the standard error, each file whose content was read by
-/// going on past a deviation.
+/// going on past a deviation, and any body file names each entry with a time before 1970.
 fn list<R: FsTree, D: Describe<R>>(
     family: &D,
     reader: &mut R,
@@ -1305,6 +1305,7 @@ fn list<R: FsTree, D: Describe<R>>(
     let mut names = 0u64;
     let mut sums = (form == Listing::Bodyfile { md5: true }).then(Sums::default);
     let (mut damaged, mut more_damaged) = (Vec::new(), 0usize);
+    let (mut early, mut more_early) = (Vec::new(), 0usize);
     each_name(
         family,
         reader,
@@ -1334,7 +1335,15 @@ fn list<R: FsTree, D: Describe<R>>(
             }
             let text = match (&mut document, form) {
                 (Some(document), _) => document.element(|j| list_entry(j, &e, recorded)),
-                (None, Listing::Bodyfile { .. }) => body_line(&e, md5.as_deref()),
+                (None, Listing::Bodyfile { .. }) => {
+                    let before = before_1970(&e);
+                    if !before.is_empty() && early.len() < NAMED_DEVIATIONS {
+                        early.push((e.path.clone(), before));
+                    } else if !before.is_empty() {
+                        more_early += 1;
+                    }
+                    body_line(&e, md5.as_deref())
+                }
                 (None, _) => list_row(&e),
             };
             out.write_all(text.as_bytes()).map_err(written)
@@ -1349,7 +1358,28 @@ fn list<R: FsTree, D: Describe<R>>(
         out.write_all(tail.as_bytes()).map_err(written)?;
     }
     note_each_damaged(&damaged, more_damaged, false);
+    note_early(&early, more_early);
     Ok(names)
+}
+
+/// Name, on the standard error, each entry of a body file with a time before 1970, given with
+/// the names of those times, and count the `rest`.
+///
+/// The body file holds such a time as the image does, a negative number, and `mactime` leaves it
+/// out of its timeline and says nothing (observed, The Sleuth Kit 4.12.1). An entry with no other
+/// time is then missing from the timeline whole.
+fn note_early(named: &[(Vec<u8>, Vec<&'static str>)], rest: usize) {
+    let tool = crate::args::TOOL;
+    for (path, times) in named {
+        noteln!(
+            "{tool}: {}: {} before 1970, which mactime leaves out of a timeline",
+            render::printable(path),
+            times.join(", ")
+        );
+    }
+    if rest > 0 {
+        noteln!("{tool}: and {rest} more entries with a time before 1970");
+    }
 }
 
 /// How the filesystem was read, as each document this command emits states it: whether a
@@ -1742,10 +1772,7 @@ fn gone_note(gone: &deleted::Gone, size: u64) -> String {
 /// it.
 fn body_line(e: &Described, md5: Option<&str>) -> String {
     let meta = &e.attrs.meta;
-    let recorded = |property: Property| !e.attrs.synthesized.contains(&property);
-    let secs = |property: Property, t: Option<Timestamp>| {
-        t.filter(|_| recorded(property)).map_or(0, |t| t.secs)
-    };
+    let [atime, mtime, ctime, crtime] = body_times(e).map(|(_, secs)| secs);
     let mode = render::mode(meta.mode | file_type_bits(e.kind));
     let kind = mode.chars().next().unwrap_or('?');
     let mut name = render::printable(&e.path).replace('|', "\\x7c");
@@ -1754,17 +1781,35 @@ fn body_line(e: &Described, md5: Option<&str>) -> String {
         name.push_str(" (deleted)");
     }
     format!(
-        "{}|{name}|{}|{kind}/{mode}|{}|{}|{}|{}|{}|{}|{}\n",
+        "{}|{name}|{}|{kind}/{mode}|{}|{}|{}|{atime}|{mtime}|{ctime}|{crtime}\n",
         md5.unwrap_or("0"),
         e.number.unwrap_or(0),
         meta.uid,
         meta.gid,
         e.size,
-        secs(Property::AccessTime, Some(meta.atime)),
-        secs(Property::ModificationTime, Some(meta.mtime)),
-        secs(Property::ChangeTime, Some(meta.ctime)),
-        secs(Property::BirthTime, meta.btime),
     )
+}
+
+/// The four times a body file's line holds, in its order, each with the format's name for it: whole
+/// seconds since the epoch, and `0` where the image records none.
+fn body_times(e: &Described) -> [(&'static str, i64); 4] {
+    let meta = &e.attrs.meta;
+    [
+        ("atime", Property::AccessTime, Some(meta.atime)),
+        ("mtime", Property::ModificationTime, Some(meta.mtime)),
+        ("ctime", Property::ChangeTime, Some(meta.ctime)),
+        ("crtime", Property::BirthTime, meta.btime),
+    ]
+    .map(|(name, property, time)| {
+        let recorded = time.filter(|_| !e.attrs.synthesized.contains(&property));
+        (name, recorded.map_or(0, |t| t.secs))
+    })
+}
+
+/// The names of `e`'s times that a body file holds as a number below zero.
+fn before_1970(e: &Described) -> Vec<&'static str> {
+    let early = body_times(e).into_iter().filter(|&(_, secs)| secs < 0);
+    early.map(|(name, _)| name).collect()
 }
 
 /// One entry of the listing a machine reads: its attributes, empty or not, where `recorded`
@@ -2059,6 +2104,7 @@ mod tests {
              1700000003|-86400\n"
         );
         assert_eq!(body_line(&e, None).trim_end().split('|').count(), 11);
+        assert_eq!(before_1970(&e), ["crtime"]);
 
         // A time the read filled in, a birth time not kept, and a node the family numbers
         // not: each is the format's zero, and the times the image does hold stand.
@@ -2070,6 +2116,9 @@ mod tests {
             body_line(&e, None),
             "0|/f|0|-/-rwsr-xr-x|1000|100|9|1700000001|1700000002|0|0\n"
         );
+        // A time the read filled in is none the image holds, whatever it was filled with.
+        e.attrs.meta.ctime = Timestamp::from_secs(-1);
+        assert!(before_1970(&e).is_empty());
 
         // The type letter stands on both sides of the slash.
         let mut d = described(NodeKind::Directory);
