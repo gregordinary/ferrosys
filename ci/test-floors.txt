@@ -22,41 +22,41 @@
 #
 # format: <key>|<floor>
 
-# cargo test --workspace --all-features --profile ci --no-fail-fast  (2970 today)
-workspace|2856
+# cargo test --workspace --all-features --profile ci --no-fail-fast  (3001 today)
+workspace|2880
 
 # the same command inside a relatime mount namespace, less the namespace artifacts
-# preflight skips there  (2966 today)
-relatime|2852
+# preflight skips there  (2997 today)
+relatime|2877
 
-# cargo test -p ferrosys --no-default-features --lib  (170 today)
-base-lib|163
+# cargo test -p ferrosys --no-default-features --lib  (173 today)
+base-lib|166
 
-# cargo test -p ferrosys --lib  (1641 today)
-default-lib|1575
+# cargo test -p ferrosys --lib  (1660 today)
+default-lib|1593
 
-# cargo test -p ferrosys --no-default-features --features ext --lib  (788 today)
-ext-only|756
+# cargo test -p ferrosys --no-default-features --features ext --lib  (799 today)
+ext-only|767
 
-# cargo test -p ferrosys --no-default-features --features fat --lib  (490 today)
-fat-only|470
+# cargo test -p ferrosys --no-default-features --features fat --lib  (494 today)
+fat-only|474
 
-# cargo test -p ferrosys --no-default-features --features fat,dir --lib  (521 today)
-fat-dir|500
+# cargo test -p ferrosys --no-default-features --features fat,dir --lib  (526 today)
+fat-dir|504
 
-# cargo test -p ferrosys --no-default-features --features exfat --lib  (457 today)
-exfat-only|438
+# cargo test -p ferrosys --no-default-features --features exfat --lib  (465 today)
+exfat-only|446
 
-# cargo test -p ferrosys --no-default-features --features btrfs --lib  (567 today)
-btrfs-only|544
+# cargo test -p ferrosys --no-default-features --features btrfs --lib  (575 today)
+btrfs-only|552
 
 # the same with every decoder, which is where the compression paths run at all
-# cargo test -p ferrosys --no-default-features --features btrfs,zlib,lzo,zstd --lib  (593 today)
-btrfs-decoders|569
+# cargo test -p ferrosys --no-default-features --features btrfs,zlib,lzo,zstd --lib  (601 today)
+btrfs-decoders|576
 
-# cargo test -p ferrosys --no-default-features --features apfs --lib  (554 today)
-apfs-only|531
+# cargo test -p ferrosys --no-default-features --features apfs --lib  (558 today)
+apfs-only|535
 
 # the same with its decoders, where a compressed file is read rather than refused
-# cargo test -p ferrosys --no-default-features --features apfs,zlib,lzvn,lzfse,lzbitmap --lib  (589 today)
-apfs-decoders|565
+# cargo test -p ferrosys --no-default-features --features apfs,zlib,lzvn,lzfse,lzbitmap --lib  (593 today)
+apfs-decoders|569
