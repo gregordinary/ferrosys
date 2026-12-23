@@ -1678,8 +1678,8 @@ fn list_row(e: &Described) -> String {
 
 /// What a listing row says of a deleted entry after its path: the slot it sits in, the clusters
 /// it names and how many are free, whether the run is declared or presumed, the live name that
-/// begins there, how much of the file's `size` bytes the volume holds, and what of the entry is
-/// known not to be what was there.
+/// begins there, how much of the file's `size` bytes the volume holds, which other deleted entry
+/// names those clusters, and what of the entry is known not to be what was there.
 fn gone_note(gone: &deleted::Gone, size: u64) -> String {
     let mut s = format!(" (deleted: slot {}", gone.slot);
     match gone.run {
@@ -1708,6 +1708,13 @@ fn gone_note(gone: &deleted::Gone, size: u64) -> String {
     }
     if gone.cut {
         s.push_str("; may have held more");
+    }
+    if let Some(why) = gone.unread {
+        s.push_str(&format!("; not read: {why}"));
+    }
+    if let Some(other) = &gone.shared {
+        let other = render::printable(other);
+        s.push_str(&format!("; {other} names some of these"));
     }
     if gone.first_byte_lost == Some(true) {
         s.push_str("; first byte lost");
@@ -1810,6 +1817,12 @@ fn gone_fields(o: &mut Object<'_>, gone: &deleted::Gone) {
     }
     if gone.cut {
         d.bool("cut", true);
+    }
+    if let Some(why) = gone.unread {
+        d.str("unread", why.as_str());
+    }
+    if let Some(other) = &gone.shared {
+        d.bytes("shared_with", other);
     }
     if let Some(lost) = gone.first_byte_lost {
         d.bool("first_byte_lost", lost);

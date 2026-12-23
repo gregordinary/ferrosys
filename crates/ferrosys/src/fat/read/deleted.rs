@@ -119,8 +119,10 @@ impl<R: Read + Seek> Reader<R> {
     ///
     /// A deleted directory is read where the cluster its entry names is free and begins with its
     /// `.` entry naming that cluster, and only where its path is no longer than the 4096 bytes a
-    /// walk builds. It is read once, under the last of the entries that name it, and each of
-    /// the others says so in [`contents`](crate::DeletedWalkEntry::contents).
+    /// walk builds. One that is not read says why in
+    /// [`unread`](crate::DeletedWalkEntry::unread). It is read once and listed under one of the
+    /// entries that name it, which [`contents`](crate::DeletedWalkEntry::contents) chooses, and
+    /// each of the others says so there.
     ///
     /// # Errors
     ///
@@ -331,11 +333,12 @@ impl<R: Read + Seek> Volume for Reader<R> {
         entry.run
     }
 
-    fn directory_of(&self, entry: &Deleted) -> Option<(Node, u32)> {
-        entry
-            .run
-            .filter(|run| entry.node.is_dir() && run.is_free())
-            .map(|run| (entry.node, run.first))
+    fn names_directory(entry: &Deleted) -> bool {
+        entry.node.is_dir()
+    }
+
+    fn directory_of(&self, entry: &Deleted, _run: DeletedRun) -> Node {
+        entry.node
     }
 
     /// A deleted directory's `.` entry must name `own`, and one whose first slot is not that

@@ -12321,7 +12321,7 @@ impl Fat32 {
     }
 }
 
-/// An archive of `files`, each a name and its bytes.
+/// An archive of `files`, each a name and its bytes, or a directory where the name ends in `/`.
 fn archive_of(files: &[(&str, Vec<u8>)]) -> Vec<u8> {
     let mut b = tar::Builder::new(Vec::new());
     for (name, body) in files {
@@ -12331,6 +12331,10 @@ fn archive_of(files: &[(&str, Vec<u8>)]) -> Vec<u8> {
         h.set_gid(0);
         h.set_mtime(1_700_000_000);
         h.set_size(body.len() as u64);
+        if name.ends_with('/') {
+            h.set_mode(0o755);
+            h.set_entry_type(tar::EntryType::Directory);
+        }
         h.set_path(name).expect("a name");
         h.set_cksum();
         b.append(&h, &body[..]).expect("append");
@@ -12468,6 +12472,83 @@ fn a_deleted_file_its_clusters_do_not_hold_is_named_and_the_run_says_so() {
     }
     // The root holds them and was not deleted.
     assert!(!line("/").contains("\"deleted\""), "{recorded}");
+}
+
+#[test]
+fn what_a_deleted_entry_shares_or_does_not_show_is_said_and_the_run_is_a_sound_one() {
+    // Two files, since deleted, of which the second was written where the first had been, and a
+    // directory whose cluster a live file has.
+    let dir = scratch();
+    let archive = at(&dir, "three.tar");
+    let files = [
+        ("FIRST.BIN", vec![1; 9_000]),
+        ("SECOND.BIN", vec![2; 9_000]),
+        ("SUB/", Vec::new()),
+        ("LIVE.BIN", vec![3; 9_000]),
+    ];
+    std::fs::write(&archive, archive_of(&files)).expect("write");
+    let image = at(&dir, "fat.img");
+    let (family, options) = every_family()
+        .into_iter()
+        .find(|(family, _)| *family == "fat32")
+        .expect("the table holds fat32");
+    let out = format_with(family, &options, &archive, &[], &image);
+    assert_eq!(code(&out), OK, "{}", String::from_utf8_lossy(&out.stderr));
+
+    let mut fat = Fat32::read(&image);
+    let per = usize::from(fat.bytes[13]) * 512;
+    let clusters = 9_000usize.div_ceil(per) as u32;
+    let second = fat.first(fat.entry(b"SECOND  BIN"));
+    let live = fat.first(fat.entry(b"LIVE    BIN"));
+    for (name, clusters, first) in [
+        (b"FIRST   BIN", clusters, second),
+        (b"SECOND  BIN", clusters, second),
+        (b"SUB        ", 1, live),
+    ] {
+        let at = fat.entry(name);
+        let own = fat.first(at);
+        fat.delete(at, own, clusters);
+        fat.begin(at, first);
+    }
+    std::fs::write(&image, &fat.bytes).expect("write the image");
+    let i = image.to_str().expect("a text path");
+
+    let listed = String::from_utf8(ok(&["extract", i, "--list", "--deleted"])).expect("text");
+    let json =
+        String::from_utf8(ok(&["extract", i, "--list", "--json", "--deleted"])).expect("text");
+    let manifest =
+        String::from_utf8(ok(&["extract", i, "--deleted", "--manifest", "-"])).expect("text");
+    let tar = at(&dir, "out.tar");
+    let out = run(&["extract", i, "--deleted", "--to-tar", tar.to_str().unwrap()]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(code(&out), OK, "{said}");
+    for (one, other) in [("/?IRST.BIN", "/?ECOND.BIN"), ("/?ECOND.BIN", "/?IRST.BIN")] {
+        let row = listed
+            .lines()
+            .find(|line| line.contains(&format!("{one} (")));
+        let row = row.expect("a row");
+        assert!(
+            row.contains(&format!("; {other} names some of these")),
+            "{row}"
+        );
+        for document in [&json, &manifest] {
+            let field = format!("\"shared_with\":\"{other}\"");
+            assert_eq!(document.matches(&field).count(), 1, "{document}");
+        }
+        let line = format!("{one} names some of the clusters {other} names");
+        assert!(said.contains(&line), "{said}");
+    }
+    assert!(
+        listed.contains("not read: its clusters are not all known to be free"),
+        "{listed}"
+    );
+    for document in [&json, &manifest] {
+        assert!(document.contains("\"unread\":\"not free\""), "{document}");
+    }
+    assert!(
+        said.contains("/?UB was not read, so it is written with nothing in it: its clusters"),
+        "{said}"
+    );
 }
 
 #[cfg(target_os = "linux")]

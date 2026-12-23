@@ -8220,6 +8220,178 @@ mod tests {
         assert_eq!(found.directory_path(read), b"/second");
     }
 
+    #[test]
+    fn a_deleted_directory_that_grew_is_read_as_far_as_the_longest_of_its_names_records() {
+        // A directory of one cluster is moved, and grows under its new name. The set the move
+        // left still records one cluster, wherever of the two the walk ends at.
+        let mut tree = TreeBuilder::new();
+        for dir in ["a", "b"] {
+            tree = tree.directory(format!("/{dir}").into_bytes(), meta(0o755));
+        }
+        for file in 0..14 {
+            tree = tree.file(format!("/a/{file:02}").into_bytes(), b"", meta(0o644));
+        }
+        let built = small_clusters(tree);
+        let root = reader(&built).layout().first_cluster_of_root;
+        let (a, b) = (set_at(&built, root, "a"), set_at(&built, root, "b"));
+        let first = reader(&built)
+            .lookup(b"/a")
+            .expect("the directory")
+            .storage
+            .first_cluster()
+            .expect("it has clusters");
+        // Three clusters: forty-two slots of sets, and an end after them.
+        for (stale, grown) in [(a, b), (b, a)] {
+            let mut bytes = built.clone();
+            let start = cluster_at(&bytes, first);
+            for slot in 0..14 * 3 {
+                bytes[start + slot * DIR_ENTRY_SIZE] &= !EntryType::IN_USE;
+            }
+            run_set(&mut bytes, stale, first, 1);
+            run_set(&mut bytes, grown, first, 3);
+            delete(&mut bytes, stale);
+            delete(&mut bytes, grown);
+            let mut r = lenient(&bytes);
+            let found = r.walk_deleted().expect("walk the deleted sets");
+            assert_eq!(found.entries().len(), 2 + 14, "every file of it");
+            let read = found.entries()[0].contents.expect("it is read");
+            assert_eq!(found.entries()[1].contents, Some(read));
+            let directory = &found.directories()[read];
+            assert_eq!(directory.entry, Some(1), "under the later slot");
+            assert_eq!(directory.node.data_length, 3 * 512);
+            assert!(!directory.cut, "its end was met");
+
+            // With the longer run in use in part, the shorter is what is read, and it says that
+            // the directory may go on.
+            mark(&mut bytes, first + 2, true);
+            let mut r = lenient(&bytes);
+            let found = r.walk_deleted().expect("walk the deleted sets");
+            assert_eq!(found.entries().len(), 2 + 5, "one cluster's whole sets");
+            let read = found.entries()[0].contents.expect("it is read");
+            assert_eq!(found.entries()[1].contents, Some(read));
+            assert!(found.directories()[read].cut);
+            assert!(found.entries().iter().all(|walked| walked.unread.is_none()));
+        }
+    }
+
+    #[test]
+    fn a_deleted_directory_that_was_not_read_says_why() {
+        let mut bytes = small_clusters(
+            TreeBuilder::new()
+                .directory(b"/none".to_vec(), meta(0o755))
+                .directory(b"/used".to_vec(), meta(0o755))
+                .file(b"/kept.txt".to_vec(), b"kept", meta(0o644)),
+        );
+        let root = reader(&bytes).layout().first_cluster_of_root;
+        let kept = reader(&bytes)
+            .lookup(b"/kept.txt")
+            .expect("the file")
+            .storage
+            .first_cluster()
+            .expect("it has a cluster");
+        let heap = reader(&bytes).layout().cluster_count;
+        let (none, used) = (set_at(&bytes, root, "none"), set_at(&bytes, root, "used"));
+        run_set(&mut bytes, none, heap + 2, 1);
+        delete(&mut bytes, none);
+        run_set(&mut bytes, used, kept, 1);
+        // The directory's marks alone go, so its cluster stays the live file's.
+        for slot in 0..3 {
+            bytes[used + slot * DIR_ENTRY_SIZE] &= !EntryType::IN_USE;
+        }
+        let mut r = lenient(&bytes);
+        let found = r.walk_deleted().expect("walk the deleted sets");
+        let mut why: Vec<_> = (0..found.entries().len())
+            .map(|at| (found.path(at), found.entries()[at].unread))
+            .collect();
+        why.sort();
+        assert_eq!(
+            why,
+            [
+                (b"/none".to_vec(), Some(crate::DeletedUnread::NoCluster)),
+                (b"/used".to_vec(), Some(crate::DeletedUnread::NotFree)),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_deleted_directory_past_the_longest_path_is_not_read_and_says_so() {
+        // Sixteen deleted directories, each in the one before it under a name of 255 bytes. The
+        // last one's path is three bytes past the longest a walk builds.
+        let name = "n".repeat(255);
+        let mut tree = TreeBuilder::new();
+        for at in 0..=16 {
+            tree = tree.directory(format!("/d{at:02}").into_bytes(), meta(0o755));
+            tree = tree.directory(format!("/d{at:02}/{name}").into_bytes(), meta(0o755));
+        }
+        let mut bytes = small_clusters(tree);
+        let dirs: Vec<(u32, u32)> = (0..=16)
+            .map(|at| {
+                let node = reader(&bytes)
+                    .lookup(format!("/d{at:02}").as_bytes())
+                    .expect("the directory");
+                let first = node.storage.first_cluster().expect("it has clusters");
+                (first, node.data_length.div_ceil(512) as u32)
+            })
+            .collect();
+        for at in 0..16 {
+            let set = set_at(&bytes, dirs[at].0, &name);
+            delete(&mut bytes, set);
+            let (first, clusters) = dirs[at + 1];
+            for slot in 0..19 {
+                bytes[set + slot * DIR_ENTRY_SIZE] |= EntryType::IN_USE;
+            }
+            run_set(&mut bytes, set, first, clusters);
+            for slot in 0..19 {
+                bytes[set + slot * DIR_ENTRY_SIZE] &= !EntryType::IN_USE;
+            }
+        }
+        // The names they had in the root go whole, so what is below the first is all that is
+        // left of the others.
+        for at in 1..=16 {
+            let mut name = vec![EntryType::FILE_NAME.0, 0];
+            name.extend(format!("d{at:02}").bytes().flat_map(|unit| [unit, 0]));
+            let entry = bytes.windows(8).position(|w| w == name);
+            let set = entry.expect("its name entry") - 2 * DIR_ENTRY_SIZE;
+            delete(&mut bytes, set);
+            for slot in 0..3 {
+                bytes[set + slot * DIR_ENTRY_SIZE] = 0x01;
+            }
+        }
+        let mut r = lenient(&bytes);
+        let found = r.walk_deleted().expect("walk the deleted sets");
+        assert_eq!(found.entries().len(), 16);
+        for (at, walked) in found.entries().iter().enumerate() {
+            let len = found.path(at).len();
+            assert_eq!(len, 4 + 256 * (at + 1));
+            let why = (len > 4096).then_some(crate::DeletedUnread::PathTooLong);
+            assert_eq!(walked.unread, why, "{len}");
+            assert_eq!(walked.contents.is_some(), why.is_none(), "{len}");
+        }
+    }
+
+    #[test]
+    fn a_deleted_entry_names_another_that_holds_one_of_its_clusters() {
+        let mut tree = TreeBuilder::new();
+        for file in ["a", "b", "c", "d"] {
+            tree = tree.file(format!("/{file}").into_bytes(), vec![7; 1536], meta(0o644));
+        }
+        let mut bytes = small_clusters(tree);
+        let root = reader(&bytes).layout().first_cluster_of_root;
+        let spare = 5_000;
+        // The first holds the second whole, the third begins at its last cluster, and the
+        // fourth begins where the third ends.
+        let runs = [("a", 0, 6), ("b", 1, 2), ("c", 5, 3), ("d", 8, 3)];
+        for (name, at, clusters) in runs {
+            let set = set_at(&bytes, root, name);
+            run_set(&mut bytes, set, spare + at, clusters);
+            delete(&mut bytes, set);
+        }
+        let mut r = lenient(&bytes);
+        let found = r.walk_deleted().expect("walk the deleted sets");
+        let shared: Vec<_> = found.entries().iter().map(|walked| walked.shared).collect();
+        assert_eq!(shared, [Some(1), Some(0), Some(0), None]);
+    }
+
     /// A volume of six mebibytes, which convention formats at 512-byte clusters: sixteen slots
     /// a cluster, an up-case table of twelve clusters, and a bitmap of three.
     fn small_clusters(source: TreeBuilder) -> Vec<u8> {

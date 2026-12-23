@@ -91,9 +91,11 @@ impl<R: Read + Seek> Reader<R> {
     /// as deleted directories go.
     ///
     /// A deleted directory is read where every cluster of its run is free, and only where its
-    /// path is no longer than the 4096 bytes a walk builds. It is read once, under the last of
-    /// the sets that name its first cluster, and each of the others says so in
-    /// [`contents`](crate::DeletedWalkEntry::contents).
+    /// path is no longer than the 4096 bytes a walk builds. One that is not read says why in
+    /// [`unread`](crate::DeletedWalkEntry::unread). It is read once, by the longest run a set
+    /// naming its first cluster records where the walk first reaches one. It is listed under one
+    /// of those sets, which [`contents`](crate::DeletedWalkEntry::contents) chooses, and each of
+    /// the others says so there.
     ///
     /// # Errors
     ///
@@ -301,19 +303,18 @@ impl<R: Read + Seek> Volume for Reader<R> {
         entry.run
     }
 
-    /// The run, as consecutive clusters.
-    fn directory_of(&self, entry: &Deleted) -> Option<(Node, u32)> {
-        entry
-            .run
-            .filter(|run| entry.node.is_dir() && run.is_free())
-            .map(|run| {
-                let node = run_node(entry, run, self.layout.bytes_per_cluster);
-                (node, run.first)
-            })
+    fn names_directory(entry: &Deleted) -> bool {
+        entry.node.is_dir()
     }
 
-    /// A deleted directory's run ending is where it does. A live directory's storage fault
-    /// answers to the policy, as a listing's does.
+    /// The run, as consecutive clusters.
+    fn directory_of(&self, entry: &Deleted, run: DeletedRun) -> Node {
+        run_node(entry, run, self.layout.bytes_per_cluster)
+    }
+
+    /// A deleted directory's run ending is where it does. A driver can shorten a directory as it
+    /// empties it, so the length its entry records is no sign that it held no more: only an end
+    /// marker is. A live directory's storage fault answers to the policy, as a listing's does.
     fn list_deleted(
         &mut self,
         node: &Node,
@@ -323,12 +324,12 @@ impl<R: Read + Seek> Volume for Reader<R> {
         // The set being gathered: where its file entry sits, how many entries it declares
         // behind it, and its bytes so far.
         let mut set: Option<(u32, usize, Vec<u8>)> = None;
-        // A run whose first cluster was read as part of another's has nothing to read here.
-        let read = own.is_none_or(|first| !found.read.contains(first));
+        let mut ended = false;
         let mut reads = std::mem::replace(&mut found.read, ClusterSet::new(0));
         let fault = self.for_each_slot::<ReadError>(node, Some(&mut reads), |reader, slot| {
             let entry_type = slot.entry_type();
             if entry_type.is_end_of_directory() {
+                ended = true;
                 return Ok(ControlFlow::Break(()));
             }
             if let Some((_, want, bytes)) = set.as_mut() {
@@ -357,13 +358,15 @@ impl<R: Read + Seek> Volume for Reader<R> {
         });
         found.read = reads;
         let fault = fault?;
-        let cut = own.is_some() && fault.is_some();
         if let Some(fault) = fault
             && own.is_none()
         {
             self.pass(fault)?;
         }
-        Ok(Listed { read, cut })
+        Ok(Listed {
+            read: true,
+            cut: own.is_some() && !ended,
+        })
     }
 }
 

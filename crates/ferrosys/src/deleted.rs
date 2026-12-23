@@ -53,7 +53,7 @@ pub struct DeletedRun {
 impl DeletedRun {
     /// Whether every cluster of the run is known to be free now, so nothing live holds any of
     /// it. A file written there since and deleted in its turn leaves its bytes in free clusters
-    /// too.
+    /// too, and where its entry is still there it is the run's [`DeletedWalkEntry::shared`].
     #[must_use]
     pub const fn is_free(&self) -> bool {
         matches!(self.free, Some(free) if free == self.clusters)
@@ -92,9 +92,10 @@ pub struct DeletedDirectory<N> {
     pub parent: Option<usize>,
     /// Its name there. Empty for the root.
     pub name: Vec<u8>,
-    /// What it is read as.
+    /// What it is read as. For a deleted directory that several entries name, the one of them
+    /// recording the longest run is what gives this.
     pub node: N,
-    /// For a deleted directory, the entry it was read under, by its index in
+    /// For a deleted directory, the entry it is listed under, by its index in
     /// [`DeletedWalk::entries`]. [`None`] for a live one.
     pub entry: Option<usize>,
     /// Whether the directory may hold entries past what was read of it: a deleted one whose
@@ -118,19 +119,72 @@ pub struct DeletedWalkEntry<E> {
     /// [`DeletedWalk::directories`]. What was in it is listed there and there alone.
     ///
     /// A rename leaves a deleted entry of the old name, so a directory renamed and then deleted
-    /// has two that name one cluster. The storage is read under the last of them, which within
-    /// one directory is the one in the later slot, and every one of them has this one index:
-    /// where that directory's [`entry`](DeletedDirectory::entry) is another, this entry is an
-    /// earlier name of it.
+    /// has two that name one cluster. The storage is read once, and every one of them has this
+    /// one index. It is listed under the last of them that the walk reaches at the first level
+    /// any is at, which within one directory is the one in the later slot. So an entry in a live
+    /// directory comes before one in a deleted directory. Where that directory's
+    /// [`entry`](DeletedDirectory::entry) is another, this entry is another name of it, and
+    /// nothing on the volume says which was the later.
     ///
-    /// [`None`] for a file, and for a directory that was not read: its run is not free, does
-    /// not show a directory, or was read as part of another's, or its path is longer than a
-    /// walk builds.
+    /// [`None`] for a file, and for a directory that was not read, which has
+    /// [`unread`](Self::unread).
     pub contents: Option<usize>,
+    /// For a directory whose storage was not read, why. [`None`] for a file and for a directory
+    /// that was read.
+    pub unread: Option<DeletedUnread>,
+    /// Another deleted entry whose run holds a cluster this one's holds, by its index in
+    /// [`DeletedWalk::entries`]. [`None`] where no other does.
+    ///
+    /// The clusters hold the bytes of one of them. That is this one's where the two are names of
+    /// one file, as a rename leaves, or where this one was written last. Otherwise it is the
+    /// other's, wherever the two meet.
+    pub shared: Option<usize>,
     /// The live file or directory whose storage begins at this entry's first cluster, by its
     /// index for [`DeletedWalk::live_path`]: the entry's own file under the name it has now, or
     /// one written there since. [`None`] where there is none.
     pub live: Option<usize>,
+}
+
+/// Why a walk did not read what a deleted directory's entry names.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[non_exhaustive]
+pub enum DeletedUnread {
+    /// The entry names no cluster of the volume.
+    NoCluster,
+    /// Some of its clusters are not known to be free, so they may be another file's.
+    NotFree,
+    /// On FAT, its cluster does not begin with the directory's own `.` entry.
+    NoDirectory,
+    /// Its first cluster was read as part of another directory, which lists what is in it.
+    PartOfAnother,
+    /// Its path is longer than a walk builds.
+    PathTooLong,
+}
+
+impl DeletedUnread {
+    /// Its name in a document.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NoCluster => "no cluster",
+            Self::NotFree => "not free",
+            Self::NoDirectory => "no directory",
+            Self::PartOfAnother => "part of another",
+            Self::PathTooLong => "path too long",
+        }
+    }
+}
+
+impl std::fmt::Display for DeletedUnread {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NoCluster => "its entry names no cluster of the volume",
+            Self::NotFree => "its clusters are not all known to be free",
+            Self::NoDirectory => "its cluster does not begin as a directory does",
+            Self::PartOfAnother => "its first cluster was read as part of another directory",
+            Self::PathTooLong => "its path is too long",
+        })
+    }
 }
 
 /// Every deleted entry a walk of a volume reached, and the directories it found them in.
@@ -257,9 +311,11 @@ pub(crate) trait Volume {
     /// The clusters `entry` names.
     fn run(entry: &Self::Entry) -> Option<DeletedRun>;
 
-    /// What `entry` is read as where it is a directory whose run is free, and its run's first
-    /// cluster.
-    fn directory_of(&self, entry: &Self::Entry) -> Option<(Self::Node, u32)>;
+    /// Whether `entry` is a directory's.
+    fn names_directory(entry: &Self::Entry) -> bool;
+
+    /// What `entry`, a directory's whose run is `run`, is read as.
+    fn directory_of(&self, entry: &Self::Entry, run: DeletedRun) -> Self::Node;
 
     /// The deleted entries of the directory `node` onto `found`. `own` is the first cluster of
     /// a deleted directory, and [`None`] for a live one.
@@ -353,9 +409,10 @@ impl Holding {
 ///
 /// The deleted directories are read a level at a time, each level being the ones the level
 /// before it listed, so every entry of a level that names one cluster is known before the
-/// cluster is read, and the last of them is the one it is read under. A cluster is read as
-/// directory storage once, and a path longer than [`MAX_PATH`] is not descended into, so the
-/// walk ends however the entries name each other.
+/// cluster is read. The longest run any of them records is what is read, since a directory grows
+/// and each of its names keeps the length it had. The last of them is the one it is listed under.
+/// A cluster is read as directory storage once, and a path longer than [`MAX_PATH`] is not
+/// descended into, so the walk ends however the entries name each other.
 pub(crate) fn walk<V: Volume>(volume: &mut V) -> Result<DeletedWalk<V::Node, V::Entry>, V::Error> {
     let mut out = DeletedWalk {
         directories: vec![DeletedDirectory {
@@ -394,32 +451,56 @@ pub(crate) fn walk<V: Volume>(volume: &mut V) -> Result<DeletedWalk<V::Node, V::
         out.gather(at, &mut found);
     }
 
-    // The directory each cluster was read as.
-    let mut read_as: HashMap<u32, usize> = HashMap::new();
+    // The directory each cluster was read as, or why none was read there.
+    let mut read_as: HashMap<u32, Result<usize, DeletedUnread>> = HashMap::new();
     let mut level = 0..out.entries.len();
     while !level.is_empty() {
-        let mut last: HashMap<u32, usize> = HashMap::new();
+        // For each cluster, the entry of this level its directory is listed under, and the one
+        // recording the longest run.
+        let mut named: HashMap<u32, (usize, usize, DeletedRun)> = HashMap::new();
         for at in level.clone() {
-            let walked = &out.entries[at];
+            let walked = &mut out.entries[at];
+            if !V::names_directory(&walked.entry) {
+                continue;
+            }
             let len = out.directories[walked.directory].path_len + 1 + walked.entry.name().len();
-            if len <= MAX_PATH
-                && let Some((_, first)) = volume.directory_of(&walked.entry)
-                && !read_as.contains_key(&first)
-            {
-                last.insert(first, at);
+            let run = match V::run(&walked.entry) {
+                None => Err(DeletedUnread::NoCluster),
+                Some(run) if !run.is_free() => Err(DeletedUnread::NotFree),
+                Some(_) if len > MAX_PATH => Err(DeletedUnread::PathTooLong),
+                Some(run) => Ok(run),
+            };
+            match run {
+                Err(why) => walked.unread = Some(why),
+                Ok(run) if read_as.contains_key(&run.first) => {}
+                Ok(run) => {
+                    named
+                        .entry(run.first)
+                        .and_modify(|(last, longest, held)| {
+                            *last = at;
+                            if run.clusters > held.clusters {
+                                (*longest, *held) = (at, run);
+                            }
+                        })
+                        .or_insert((at, at, run));
+                }
             }
         }
-        let mut under: Vec<usize> = last.into_values().collect();
-        under.sort_unstable();
-        for at in under {
-            let walked = &out.entries[at];
-            let Some((node, first)) = volume.directory_of(&walked.entry) else {
-                continue;
-            };
-            let listed = volume.list_deleted(&node, Some(first), &mut found)?;
-            if !listed.read {
+        let mut under: Vec<(usize, usize, DeletedRun)> = named.into_values().collect();
+        under.sort_unstable_by_key(|&(last, ..)| last);
+        for (at, longest, run) in under {
+            let first = run.first;
+            if found.read.contains(first) {
+                read_as.insert(first, Err(DeletedUnread::PartOfAnother));
                 continue;
             }
+            let node = volume.directory_of(&out.entries[longest].entry, run);
+            let listed = volume.list_deleted(&node, Some(first), &mut found)?;
+            if !listed.read {
+                read_as.insert(first, Err(DeletedUnread::NoDirectory));
+                continue;
+            }
+            let walked = &out.entries[at];
             let index = out.directories.len();
             let name = walked.entry.name().to_vec();
             out.directories.push(DeletedDirectory {
@@ -430,17 +511,28 @@ pub(crate) fn walk<V: Volume>(volume: &mut V) -> Result<DeletedWalk<V::Node, V::
                 entry: Some(at),
                 cut: listed.cut,
             });
-            read_as.insert(first, index);
+            read_as.insert(first, Ok(index));
             out.gather(index, &mut found);
         }
         level = level.end..out.entries.len();
     }
     out.unlisted = found.unlisted;
     for walked in &mut out.entries {
-        walked.contents = volume
-            .directory_of(&walked.entry)
-            .and_then(|(_, first)| read_as.get(&first).copied());
+        if !V::names_directory(&walked.entry) {
+            continue;
+        }
+        // An entry that was not read for a reason of its own is another name of a directory all
+        // the same where one of the others was.
+        match V::run(&walked.entry).and_then(|run| read_as.get(&run.first)) {
+            Some(&Ok(directory)) => {
+                walked.contents = Some(directory);
+                walked.unread = None;
+            }
+            Some(&Err(why)) => walked.unread = walked.unread.or(Some(why)),
+            None => {}
+        }
     }
+    out.name_shared::<V>();
     out.name_live(volume)?;
     Ok(out)
 }
@@ -453,8 +545,38 @@ impl<N, E: DeletedEntry> DeletedWalk<N, E> {
                 entry,
                 directory,
                 contents: None,
+                unread: None,
+                shared: None,
                 live: None,
             }));
+    }
+
+    /// Name, for each entry with a run, another whose run holds one of its clusters.
+    fn name_shared<V: Volume<Node = N, Entry = E>>(&mut self) {
+        let mut runs: Vec<(u64, u64, usize)> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(at, walked)| {
+                let run = V::run(&walked.entry)?;
+                let first = u64::from(run.first);
+                Some((first, first + u64::from(run.clusters), at))
+            })
+            .collect();
+        runs.sort_unstable();
+        // In the order they begin, a run meets one before it where the furthest any of those
+        // reaches is past its beginning, and one after it where the next begins before its end.
+        let mut furthest: Option<(u64, usize)> = None;
+        for (place, &(first, end, at)) in runs.iter().enumerate() {
+            self.entries[at].shared = match (furthest, runs.get(place + 1)) {
+                (Some((reached, before)), _) if reached > first => Some(before),
+                (_, Some(&(next, _, after))) if next < end => Some(after),
+                _ => None,
+            };
+            if furthest.is_none_or(|(reached, _)| end > reached) {
+                furthest = Some((end, at));
+            }
+        }
     }
 
     /// Name, for each entry whose run is not free, the live file or directory that begins where

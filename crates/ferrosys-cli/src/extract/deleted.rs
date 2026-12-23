@@ -15,14 +15,15 @@
 //!
 //! What an entry's clusters hold is what they hold now. Where that is less than the entry
 //! records, or some of the clusters are not free, a run that reads the file names it on the
-//! standard error and ends as one that read past a deviation does.
+//! standard error and ends as one that read past a deviation does. Where another deleted entry
+//! names some of the same clusters, whose bytes they hold is not known, and that is said.
 
 use std::collections::HashMap;
 use std::fs::File;
 
 use ferrosys::{
-    Attributes, Child, DeletedEntry, DeletedRun, DeletedWalk, Family as FsFamily, FsTree, NodeKind,
-    PassedDeviations, Synthesis, TreeEntry, TreeError, Usage,
+    Attributes, Child, DeletedEntry, DeletedRun, DeletedUnread, DeletedWalk, Family as FsFamily,
+    FsTree, NodeKind, PassedDeviations, Synthesis, TreeEntry, TreeError, Usage,
 };
 
 use crate::extract::{Describe, Described, NAMED_DEVIATIONS, Visit, gone_fields};
@@ -53,6 +54,10 @@ pub struct Gone {
     pub partial: bool,
     /// For a directory whose entries were read, whether it may hold more than was read.
     pub cut: bool,
+    /// For a directory whose entries were not read, why.
+    pub unread: Option<DeletedUnread>,
+    /// For a file, another deleted entry that names some of its clusters, by its path.
+    pub shared: Option<Vec<u8>>,
     /// On FAT, whether the short name's first byte is lost: whether the name is the short name
     /// with `?` where the deletion mark overwrote its first byte.
     pub first_byte_lost: Option<bool>,
@@ -132,6 +137,8 @@ impl Recovers for ferrosys::fat::Reader<File> {
             contents: None,
             partial: false,
             cut: false,
+            unread: None,
+            shared: None,
             first_byte_lost: Some(!entry.has_long_name),
             name_end_seen: Some(entry.name_end_seen),
             intact: None,
@@ -186,6 +193,8 @@ impl Recovers for ferrosys::exfat::Reader<File> {
             contents: None,
             partial: false,
             cut: false,
+            unread: None,
+            shared: None,
             first_byte_lost: None,
             name_end_seen: None,
             intact: Some(entry.intact),
@@ -383,7 +392,8 @@ where
 
     /// Say, on the standard error, what of the deleted entries a tree written out does not show:
     /// each one written under a name other than its own, each directory whose files are under
-    /// another entry that names the same cluster, and each that may have held more.
+    /// another entry that names the same cluster, each that was not read, each that may have held
+    /// more, and each file whose clusters another deleted entry names too.
     pub fn note_written(&self) {
         named(
             &self.renamed,
@@ -413,6 +423,15 @@ where
                 crate::render::printable(&self.path(self.live + under)),
             )
         });
+        let unread: Vec<(usize, DeletedUnread)> = entries()
+            .filter_map(|i| Some((i, self.found.entries()[i].unread?)))
+            .collect();
+        named(&unread, "a directory that was not read", |(index, why)| {
+            format!(
+                "{} was not read, so it is written with nothing in it: {why}",
+                crate::render::printable(&self.path(self.live + index)),
+            )
+        });
         let cut: Vec<usize> = entries().filter(|&i| self.is_cut(i)).collect();
         named(&cut, "a directory that may have held more", |&index| {
             format!(
@@ -421,6 +440,21 @@ where
                 crate::render::printable(&self.path(self.live + index)),
             )
         });
+        let shared: Vec<(usize, usize)> = entries()
+            .filter_map(|i| Some((i, self.shared(i)?)))
+            .collect();
+        named(
+            &shared,
+            "a file whose clusters another deleted entry names",
+            |&(index, other)| {
+                format!(
+                    "{} names some of the clusters {} names, and where they meet it holds what was \
+                     written last",
+                    crate::render::printable(&self.path(self.live + index)),
+                    crate::render::printable(&self.path(self.live + other)),
+                )
+            },
+        );
     }
 
     /// Say, on the standard error, how many deleted entries are not in the view because no
@@ -510,6 +544,15 @@ where
             .filter(|&under| under != index)
     }
 
+    /// For the entry at `index`, a file with bytes recorded, another deleted entry that names
+    /// some of its clusters, where one does.
+    fn shared(&self, index: usize) -> Option<usize> {
+        let walked = &self.found.entries()[index];
+        walked
+            .shared
+            .filter(|_| !R::is_dir(&walked.entry) && R::recorded(&walked.entry) > 0)
+    }
+
     /// Whether the entry at `index` is a directory that was read and may hold more.
     fn is_cut(&self, index: usize) -> bool {
         self.found.entries()[index]
@@ -533,6 +576,8 @@ where
             live: walked.live.map(|live| self.found.live_path(live)),
             contents: self.read_under(index).map(|under| self.found.path(under)),
             cut: self.is_cut(index),
+            unread: walked.unread,
+            shared: self.shared(index).map(|other| self.found.path(other)),
             ..R::gone(&walked.entry)
         }
     }
@@ -724,8 +769,9 @@ where
             return;
         };
         let gone = Gone {
-            // By the path the tree has it at, as the entry's own is.
+            // By the path the tree has each at, as the entry's own is.
             contents: view.read_under(index).map(|u| view.path(view.live + u)),
+            shared: view.shared(index).map(|u| view.path(view.live + u)),
             ..view.gone(index)
         };
         gone_fields(o, &gone);

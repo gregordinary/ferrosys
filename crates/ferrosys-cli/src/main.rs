@@ -124,8 +124,8 @@ pub enum Outcome {
     /// Any filesystem the run read is one a strict read accepts, as far as the run read it.
     Sound,
     /// The run was carried out in full, and what it read may not be what the filesystem was
-    /// given: it read on past what a strict read refuses, or it read deleted files whose
-    /// clusters may not hold them.
+    /// given: it read on past what a strict read refuses, or it read deleted files that are not
+    /// all there or whose clusters are not all known to be free.
     Deviated,
 }
 
@@ -1309,7 +1309,8 @@ filesystems:
 exit codes (as e2fsck's):
   0   the command did what it was asked, and any filesystem it read is sound
   1   the command did what it was asked, by reading the filesystem on past what --strict
-      refuses, or by reading deleted files whose clusters may not hold them whole
+      refuses, or by reading deleted files that are not all there, or whose clusters are
+      not all known to be free
   4   a filesystem was read and it is bad, or a run wrote or read an image that is not the
       one --check-manifest records
   8   the command could not be carried out
@@ -2009,8 +2010,12 @@ options:
                        given. A long name whose slots show no end is said to be one that may
                        go on. A file read from fewer bytes than its entry records, or from
                        clusters not all known to be free, is named on the standard error and
-                       the run exits 1. A deleted directory is read where its clusters are
-                       free, under the last entry that names it, and an earlier entry says so.
+                       the run exits 1. Clusters that are all free can still hold a file
+                       written later and deleted in its turn: where another deleted entry names
+                       some of the same clusters, each names the other, and nothing says whose
+                       bytes they are. A deleted directory is read where its clusters are free,
+                       and listed under one of the entries that name it. The others say so, and
+                       one that was not read says why.
                        Where a directory of the tree holds a name already, an entry of it is
                        written with `~` and its slot after the name, and the standard error
                        says so
