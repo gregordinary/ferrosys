@@ -5,9 +5,15 @@ All notable changes to ferrosys are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 While the version is below `1.0`, the minor version is the breaking axis: a
-breaking change bumps the minor, and the patch covers backward-compatible fixes.
+breaking change bumps the minor, and the patch covers backward-compatible fixes and
+additions.
 
-## [Unreleased]
+## [0.10.1] - 2026-12-23
+
+An ext filesystem whose first superblock is overwritten is read by one of the copies it holds.
+Every call and option of 0.10.0 is unchanged, and so is the minimum supported Rust version, 1.88.
+An APFS volume names the version that wrote it, `ferrosys (0.10.1)`, and what `format` writes is
+otherwise the same. `ferrosys` and `ferrosys-cli` move to `0.10.1` together.
 
 ### Added
 
@@ -4201,6 +4207,7 @@ Initial release of the `ferrosys` library and the `ferrosys` command line.
   back out as a tar archive, one file's bytes, or a listing. Exit codes mirror
   `e2fsck`'s.
 
+[0.10.1]: https://github.com/gregordinary/ferrosys/releases/tag/v0.10.1
 [0.10.0]: https://github.com/gregordinary/ferrosys/releases/tag/v0.10.0
 [0.9.0]: https://github.com/gregordinary/ferrosys/releases/tag/v0.9.0
 [0.8.0]: https://github.com/gregordinary/ferrosys/releases/tag/v0.8.0

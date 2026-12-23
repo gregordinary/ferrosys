@@ -539,7 +539,7 @@ ferrosys format -t fat32 --size 64M --volume-id 1A2B-3C4D --time 1700000000 \
 `esp.manifest` then reads:
 
 ```text
-{"schema":1,"ferrosys":"0.10.0"}
+{"schema":1,"ferrosys":"0.10.1"}
 {"arguments":["-t","fat32","--size","64M","--volume-id","1A2B-3C4D","--time","1700000000",...]}
 {"entry":{"path":"/etc","type":"directory","mode":493,"uid":0,"gid":0,...}}
 {"entry":{"path":"/etc/hostname","type":"file",...,"size":4,"sha256":"9d8f48db...",...}}
@@ -2035,7 +2035,7 @@ ferrosys extract disk.img --offset 1M --length 512M --manifest disk.manifest
 ```
 
 ```text
-{"schema":1,"ferrosys":"0.10.0"}
+{"schema":1,"ferrosys":"0.10.1"}
 {"arguments":["--offset","1M","--length","512M"]}
 {"image":{"bytes":536870912,"sha256":"5d41402a..."}}
 {"entry":{"path":"/","type":"directory","mode":493,"uid":0,"gid":0,...}}
