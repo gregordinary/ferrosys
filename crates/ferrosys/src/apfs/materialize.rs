@@ -386,7 +386,7 @@ impl ProgramName {
     /// The most bytes the name may have.
     pub const MAX_BYTES: usize = PROGRAM_NAME_FIELD - 1;
 
-    /// This crate's name and version, as `ferrosys (0.9.0)`.
+    /// This crate's name and version, as `ferrosys (0.10.0)`.
     pub const THIS_CRATE: Self = {
         let text = concat!("ferrosys (", env!("CARGO_PKG_VERSION"), ")").as_bytes();
         assert!(

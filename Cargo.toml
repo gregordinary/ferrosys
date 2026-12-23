@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/ferrosys-cli", "crates/ferrosys", "crates/ferrosys-ucd", "crates/ferrosys-lzfse"]
 
 [workspace.package]
-version = "0.9.0"
+version = "0.10.0"
 edition = "2024"
 # Minimum supported Rust version: the floor a consumer must have. Development
 # builds on the newer toolchain pinned in rust-toolchain.toml; a dedicated CI job
@@ -101,10 +101,10 @@ sha2 = { version = "0.11.1", default-features = false }
 peak_alloc = "0.3.0"
 # The version is required alongside the path so `cargo publish` accepts the
 # dependency: a published crate cannot carry a path-only dependency. At `0.x` the
-# minor is the breaking axis, so `"0.9"` resolves `>=0.9.0, <0.10.0` — the published
+# minor is the breaking axis, so `"0.10"` resolves `>=0.10.0, <0.11.0` — the published
 # `ferrosys` a released `ferrosys-cli` builds against, and it moves with every
 # version bump.
-ferrosys = { path = "crates/ferrosys", version = "0.9" }
+ferrosys = { path = "crates/ferrosys", version = "0.10" }
 # The two crates holding code under licenses of their own, each reached through a feature of
 # `ferrosys` and required at exactly one version: a table row decides which hash an APFS name is
 # stored under, and a decoder decides a file's bytes, so a `ferrosys` release reads with the
