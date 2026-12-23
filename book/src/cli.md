@@ -127,6 +127,37 @@ $ ferrosys format --size 512M --uuid "$(uuidgen)" --time 1700000000 \
       --from-dir staging/rootfs --owner 0:0 rootfs.img
 ```
 
+**A root file system provisioned in a user namespace** holds files of many owners, as a
+distribution's root does. On the host those owners are your own uid and your subordinate ids.
+The root's uid 0 is your uid, and its uid 1000 is one such as 100999. A walk from outside the
+namespace records those host ids. `--owner 0:0` gives every file to root, the ones that belong
+to another user included.
+
+Such a walk also stops at a file you cannot read, names it, and exits 8. A setuid program its
+own mode keeps private, such as Alpine's `/bin/bbsuid`, is one.
+
+Read the tree from inside the namespace and both come out right. `fcage`, from
+[ferroday-cage](https://github.com/gregordinary/ferroday-cage), archives a root it provisioned
+with the owners the root means:
+
+```sh
+fcage --export-rootfs rootfs --export-to rootfs.tar
+ferrosys format --size auto --slack 20% --uuid "$(uuidgen)" --time 1700000000 \
+      --from-tar rootfs.tar rootfs.img
+```
+
+That archive leaves out device nodes, FIFOs and sockets. To keep them, or for a root another
+tool provisioned, run the walk in a namespace that maps the same ids. `unshare` from
+util-linux makes one from your subordinate range:
+
+```sh
+unshare --map-root-user --map-auto \
+      ferrosys format --size auto --slack 20% --uuid "$(uuidgen)" --time 1700000000 \
+      --from-dir rootfs rootfs.img
+```
+
+`extract --list` shows the owner of every entry, so it says whether the ids are the root's.
+
 ### Sizing the image to its contents
 
 `--size auto` works the size out from what goes in the filesystem, instead of being told:

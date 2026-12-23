@@ -614,6 +614,9 @@ These are the changes a caller can see:
 - **The guide and the help say what each accepted loss builds on ext**: an attribute under
   `-O ^ext_attr`, a birth time and a fraction of a second at a 128-byte inode, and an attribute
   named `system.data`.
+- **The guide says how to image a root file system provisioned in a user namespace**, whose files
+  carry the host's ids outside it: from an archive `fcage --export-rootfs` writes, or with the
+  walk run inside the namespace.
 - **A hard link's own dropped attribute is in an ext format's receipt.**
 - **An ext journal torn behind a long committed log is recovered.** A descriptor naming more
   copies than the journal holds ends the walk in its own transaction.
