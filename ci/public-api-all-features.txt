@@ -598,6 +598,7 @@
 #[non_exhaustive] pub ferrosys::ext::ReadError::JournalError
 #[non_exhaustive] pub ferrosys::ext::ReadError::JournalHoldsTransactions
 #[non_exhaustive] pub ferrosys::ext::ReadError::JournalMalformed
+#[non_exhaustive] pub ferrosys::ext::ReadError::JournalUnread
 #[non_exhaustive] pub ferrosys::ext::ReadError::JournalUnsupported
 #[non_exhaustive] pub ferrosys::ext::ReadError::LargeFileWithoutFeature
 #[non_exhaustive] pub ferrosys::ext::ReadError::LinkCount
@@ -607,10 +608,12 @@
 #[non_exhaustive] pub ferrosys::ext::ReadError::MetadataOutsideGroup
 #[non_exhaustive] pub ferrosys::ext::ReadError::MmpInUse
 #[non_exhaustive] pub ferrosys::ext::ReadError::NoSuchInode
+#[non_exhaustive] pub ferrosys::ext::ReadError::NoSuperblockCopy
 #[non_exhaustive] pub ferrosys::ext::ReadError::NotADirectory
 #[non_exhaustive] pub ferrosys::ext::ReadError::NotFound
 #[non_exhaustive] pub ferrosys::ext::ReadError::OutOfRange
 #[non_exhaustive] pub ferrosys::ext::ReadError::PathTooLong
+#[non_exhaustive] pub ferrosys::ext::ReadError::ReadByCopy
 #[non_exhaustive] pub ferrosys::ext::ReadError::RepeatedDirectory
 #[non_exhaustive] pub ferrosys::ext::ReadError::RepeatedName
 #[non_exhaustive] pub ferrosys::ext::ReadError::RootNotADirectory
@@ -837,6 +840,7 @@
 #[non_exhaustive] pub struct ferrosys::ext::OpenOptions
 #[non_exhaustive] pub struct ferrosys::ext::PlanRequest
 #[non_exhaustive] pub struct ferrosys::ext::SourceEntry
+#[non_exhaustive] pub struct ferrosys::ext::SuperblockCopy
 #[non_exhaustive] pub struct ferrosys::ext::WalkEntry
 #[non_exhaustive] pub struct ferrosys::ext::extent::TreeShape
 #[non_exhaustive] pub struct ferrosys::ext::model::DirChild
@@ -1192,6 +1196,7 @@ impl Clone for ferrosys::ext::ReservedRatio
 impl Clone for ferrosys::ext::RoCompat
 impl Clone for ferrosys::ext::Severity
 impl Clone for ferrosys::ext::SourceEntry
+impl Clone for ferrosys::ext::SuperblockCopy
 impl Clone for ferrosys::ext::Timestamp
 impl Clone for ferrosys::ext::TreeBuilder
 impl Clone for ferrosys::ext::WalkEntry
@@ -1470,6 +1475,7 @@ impl Copy for ferrosys::ext::ReadPolicy
 impl Copy for ferrosys::ext::ReservedRatio
 impl Copy for ferrosys::ext::RoCompat
 impl Copy for ferrosys::ext::Severity
+impl Copy for ferrosys::ext::SuperblockCopy
 impl Copy for ferrosys::ext::Timestamp
 impl Copy for ferrosys::ext::ondisk::DxEntry
 impl Copy for ferrosys::ext::ondisk::ErrorRecord
@@ -1830,6 +1836,7 @@ impl Debug for ferrosys::ext::ReservedRatio
 impl Debug for ferrosys::ext::RoCompat
 impl Debug for ferrosys::ext::Severity
 impl Debug for ferrosys::ext::SourceEntry
+impl Debug for ferrosys::ext::SuperblockCopy
 impl Debug for ferrosys::ext::Timestamp
 impl Debug for ferrosys::ext::TreeBuilder
 impl Debug for ferrosys::ext::WalkEntry
@@ -2362,6 +2369,7 @@ impl Eq for ferrosys::ext::ReservedRatio
 impl Eq for ferrosys::ext::RoCompat
 impl Eq for ferrosys::ext::Severity
 impl Eq for ferrosys::ext::SourceEntry
+impl Eq for ferrosys::ext::SuperblockCopy
 impl Eq for ferrosys::ext::Timestamp
 impl Eq for ferrosys::ext::WalkEntry
 impl Eq for ferrosys::ext::Xattr
@@ -2911,6 +2919,7 @@ impl PartialEq for ferrosys::ext::ReservedRatio
 impl PartialEq for ferrosys::ext::RoCompat
 impl PartialEq for ferrosys::ext::Severity
 impl PartialEq for ferrosys::ext::SourceEntry
+impl PartialEq for ferrosys::ext::SuperblockCopy
 impl PartialEq for ferrosys::ext::Timestamp
 impl PartialEq for ferrosys::ext::WalkEntry
 impl PartialEq for ferrosys::ext::Xattr
@@ -4133,6 +4142,7 @@ pub const fn ferrosys::ext::OpenOptions::limits(self, limits: Limits) -> Self
 pub const fn ferrosys::ext::OpenOptions::new() -> Self
 pub const fn ferrosys::ext::OpenOptions::policy(self, policy: ReadPolicy) -> Self
 pub const fn ferrosys::ext::OpenOptions::recovery(self, recovery: JournalRecovery) -> Self
+pub const fn ferrosys::ext::OpenOptions::superblock(self, offset: u64) -> Self
 pub const fn ferrosys::ext::PlanRequest::grow(self, grow: GrowReservation) -> Self
 pub const fn ferrosys::ext::PlanRequest::inodes(self, inodes: InodeCount) -> Self
 pub const fn ferrosys::ext::PlanRequest::new(size_bytes: u64, feature: FeatureSet) -> Self
@@ -6445,6 +6455,7 @@ pub ferrosys::ext::ModelError::XattrsWithoutFeature::path: Vec<u8>
 pub ferrosys::ext::OpenOptions::common: crate::OpenOptions
 pub ferrosys::ext::OpenOptions::csum_seed: Option<u32>
 pub ferrosys::ext::OpenOptions::recovery: JournalRecovery
+pub ferrosys::ext::OpenOptions::superblock: Option<u64>
 pub ferrosys::ext::ParseError::BadMagic::expected: u32
 pub ferrosys::ext::ParseError::BadMagic::found: u32
 pub ferrosys::ext::ParseError::BadMagic::structure: &'static str
@@ -6526,6 +6537,7 @@ pub ferrosys::ext::ReadError::JournalError::code: i32
 pub ferrosys::ext::ReadError::JournalHoldsTransactions::start: u32
 pub ferrosys::ext::ReadError::JournalMalformed::detail: &'static str
 pub ferrosys::ext::ReadError::JournalMalformed::log_block: u32
+pub ferrosys::ext::ReadError::JournalUnread::fault: Box<ReadError>
 pub ferrosys::ext::ReadError::JournalUnsupported::feature: &'static str
 pub ferrosys::ext::ReadError::LargeFileWithoutFeature::inode: u32
 pub ferrosys::ext::ReadError::LargeFileWithoutFeature::size: u64
@@ -6544,6 +6556,8 @@ pub ferrosys::ext::ReadError::MetadataOutsideGroup::what: &'static str
 pub ferrosys::ext::ReadError::MmpInUse::sequence: u32
 pub ferrosys::ext::ReadError::NeedsRecovery
 pub ferrosys::ext::ReadError::NoSuchInode::inode: u32
+pub ferrosys::ext::ReadError::NoSuperblockCopy::detail: String
+pub ferrosys::ext::ReadError::NoSuperblockCopy::offset: u64
 pub ferrosys::ext::ReadError::NotADirectory::path: Vec<u8>
 pub ferrosys::ext::ReadError::NotCleanlyUnmounted
 pub ferrosys::ext::ReadError::NotFound::path: Vec<u8>
@@ -6551,6 +6565,8 @@ pub ferrosys::ext::ReadError::OutOfRange::index: u64
 pub ferrosys::ext::ReadError::OutOfRange::what: &'static str
 pub ferrosys::ext::ReadError::Parse(crate::ondisk::ParseError)
 pub ferrosys::ext::ReadError::PathTooLong::limit: usize
+pub ferrosys::ext::ReadError::ReadByCopy::group: u32
+pub ferrosys::ext::ReadError::ReadByCopy::offset: u64
 pub ferrosys::ext::ReadError::RepeatedDirectory::inode: u32
 pub ferrosys::ext::ReadError::RepeatedName::inode: u32
 pub ferrosys::ext::ReadError::RootNotADirectory::file_type: u16
@@ -6585,6 +6601,9 @@ pub ferrosys::ext::SourceEntry::kind: EntryKind
 pub ferrosys::ext::SourceEntry::meta: Metadata
 pub ferrosys::ext::SourceEntry::path: Vec<u8>
 pub ferrosys::ext::SourceEntry::xattrs: Vec<crate::xattr::Xattr>
+pub ferrosys::ext::SuperblockCopy::group: u32
+pub ferrosys::ext::SuperblockCopy::offset: u64
+pub ferrosys::ext::SuperblockCopy::replaced: bool
 pub ferrosys::ext::Timestamp::nanos: u32
 pub ferrosys::ext::Timestamp::secs: i64
 pub ferrosys::ext::WalkEntry::inode: crate::ondisk::Inode
@@ -7849,6 +7868,7 @@ pub fn ferrosys::ext::Reader::read_symlink(&mut self, inode: &Inode) -> Result<V
 pub fn ferrosys::ext::Reader::scan(&mut self) -> ScanReport in impl<R: Read + Seek> ferrosys::ext::Reader<R>
 pub fn ferrosys::ext::Reader::state_on_disk(&self) -> u16 in impl<R: Read + Seek> ferrosys::ext::Reader<R>
 pub fn ferrosys::ext::Reader::superblock(&self) -> &SuperBlock in impl<R: Read + Seek> ferrosys::ext::Reader<R>
+pub fn ferrosys::ext::Reader::superblock_copy(&self) -> Option<SuperblockCopy> in impl<R: Read + Seek> ferrosys::ext::Reader<R>
 pub fn ferrosys::ext::Reader::verify_checksums(&mut self) -> Result<(), ReadError> in impl<R: Read + Seek> ferrosys::ext::Reader<R>
 pub fn ferrosys::ext::Reader::walk(&mut self) -> Result<Vec<WalkEntry>, ReadError> in impl<R: Read + Seek> ferrosys::ext::Reader<R>
 pub fn ferrosys::ext::Reader::walk_with<E: From<ReadError>>(&mut self, visit: impl FnMut(&mut Self, WalkEntry) -> Result<(), E>) -> Result<(), E> in impl<R: Read + Seek> ferrosys::ext::Reader<R>

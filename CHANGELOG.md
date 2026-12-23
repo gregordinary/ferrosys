@@ -7,6 +7,18 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 While the version is below `1.0`, the minor version is the breaking axis: a
 breaking change bumps the minor, and the patch covers backward-compatible fixes.
 
+## [Unreleased]
+
+### Added
+
+- `inspect` and `extract` take `--superblock N`, which opens an ext filesystem by the copy of its
+  superblock at byte N of it. It reads one whose first superblock and descriptor table are
+  overwritten, whatever is there instead. `extract` names the copy and exits 1, with `--strict`
+  or without it. `inspect` says which superblock it read and what a copy does not record.
+- `ext::OpenOptions::superblock` is the same in the library, and `Reader::superblock_copy`
+  answers the `SuperblockCopy` that was used. `ReadError` gains `NoSuperblockCopy`, `ReadByCopy`
+  and `JournalUnread`.
+
 ## [0.10.0] - 2026-12-23
 
 A whole disk is read through its GPT, MBR or Apple partition map, and each partition by its

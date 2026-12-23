@@ -9815,6 +9815,212 @@ fn a_read_without_the_replay_gives_the_blocks_as_the_image_holds_them() {
     );
 }
 
+/// An ext4 of 1 KiB blocks holding `archive`, whole and with its first 3 KiB lost: the first
+/// superblock and the start of the descriptor table after it.
+fn whole_and_without_its_superblock(dir: &tempfile::TempDir, archive: &Path) -> [PathBuf; 2] {
+    let whole = at(dir, "whole.img");
+    let path = whole.to_str().expect("a text path");
+    let archive = archive.to_str().expect("a text path");
+    ok(&[
+        "format",
+        "--size",
+        "32M",
+        "--block-size",
+        "1024",
+        "--uuid",
+        UUID,
+        "--time",
+        TIME,
+        "--from-tar",
+        archive,
+        path,
+    ]);
+    let mut bytes = std::fs::read(&whole).expect("read the image");
+    bytes[..3072].fill(0xee);
+    let lost = at(dir, "lost.img");
+    std::fs::write(&lost, bytes).expect("write");
+    [whole, lost]
+}
+
+#[test]
+fn a_filesystem_without_its_first_superblock_is_read_by_the_copy_named() {
+    let dir = scratch();
+    let archive = write_archive(&dir);
+    let [whole, lost] = whole_and_without_its_superblock(&dir, &archive);
+    let (whole, lost) = (
+        whole.to_str().expect("a text path"),
+        lost.to_str().expect("a text path"),
+    );
+    let as_it_is = run(&["extract", "--list", lost]);
+    assert_eq!(code(&as_it_is), OPERATIONAL, "nothing at the start is ext");
+
+    // What each read writes is what the whole filesystem's does, and each names the copy and
+    // exits 1, a strict one too.
+    let number = number_of(whole, "/etc/hostname");
+    for mode in [
+        &["--list"][..],
+        &["--list", "--bodyfile"],
+        &["--cat", "/etc/hostname"],
+        &["--stat", "/etc/hostname"],
+        &["--cat-inode", &number],
+        &["--stat-inode", &number],
+        &["--list-inode", &number],
+        &["--to-tar", "-"],
+    ] {
+        let expected = ok(&[&["extract", "--strict"], mode, &[whole]].concat());
+        for policy in [&[][..], &["--strict"], &["-t", "ext"]] {
+            let argv = [
+                &["extract", "--superblock", EXT_COPY],
+                policy,
+                mode,
+                &[lost],
+            ]
+            .concat();
+            let out = run(&argv);
+            let said = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(code(&out), DEVIATED, "{argv:?}: {said}");
+            assert!(out.stdout == expected, "{argv:?} wrote something else");
+            assert!(
+                said.contains("read by the superblock copy at byte 8389632, in block group 1"),
+                "{argv:?}: {said}"
+            );
+            assert!(!said.contains("leniently"), "{argv:?}: {said}");
+        }
+    }
+
+    // A manifest of the whole filesystem held to the read by a copy differs in the image and in
+    // how it was read, and in no entry.
+    let manifest = at(&dir, "manifest");
+    let manifest = manifest.to_str().expect("a text path");
+    ok(&["extract", "--manifest", manifest, whole]);
+    let check = [
+        "extract",
+        "--superblock",
+        EXT_COPY,
+        "--check-manifest",
+        manifest,
+        lost,
+    ];
+    let out = run(&check);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(code(&out), IMAGE_BAD, "{said}");
+    assert!(said.contains(r#"+ {"image":"#), "{said}");
+    assert!(!said.contains(r#"{"entry""#), "{said}");
+    let stat = ["--stat", "/etc/hostname", "--json", lost];
+    let stat = run(&[&["extract", "--superblock", EXT_COPY][..], &stat].concat());
+    let stat = String::from_utf8(stat.stdout).expect("text");
+    let tail = r#""superblock_copy":{"offset":8389632,"group":1},"lenient":false,"deviations":0"#;
+    assert!(stat.contains(tail), "{stat}");
+}
+
+#[test]
+fn a_report_by_a_superblock_copy_says_which_and_what_it_does_not_record() {
+    let dir = scratch();
+    let archive = write_archive(&dir);
+    let images = whole_and_without_its_superblock(&dir, &archive);
+    // The whole filesystem read by its copy has nothing wrong with it, and the report says how
+    // it was read. The one that lost its first superblock is bad for that.
+    for (image, status) in images.iter().zip([OK, IMAGE_BAD]) {
+        let path = image.to_str().expect("a text path");
+        let out = run(&["inspect", "--superblock", EXT_COPY, path]);
+        assert_eq!(code(&out), status);
+        let table = String::from_utf8(out.stdout).expect("text");
+        for (row, value) in [
+            (
+                "Superblock read:",
+                "the copy at byte 8389632, in block group 1",
+            ),
+            ("Counts and times as of:", "when the copy was written"),
+            ("Filesystem state:", "not recorded in a superblock copy"),
+            ("Filesystem UUID:", UUID),
+        ] {
+            let line = table.lines().find(|line| line.starts_with(row));
+            assert!(line.is_some_and(|l| l.ends_with(value)), "{row}\n{table}");
+        }
+        assert!(table.contains("conformance"), "{table}");
+        let below = ["--fail-on", "conformance", path];
+        let below = [&["inspect", "--superblock", EXT_COPY][..], &below].concat();
+        assert_eq!(code(&run(&below)), IMAGE_BAD);
+        let json = run(&["inspect", "--json", "--superblock", EXT_COPY, path]).stdout;
+        let json = String::from_utf8(json).expect("text");
+        for holds in [
+            r#""superblock_copy":{"offset":8389632,"group":1,"replaced":false}"#,
+            r#""clean":null,"errors":null"#,
+        ] {
+            assert!(json.contains(holds), "{holds}\n{json}");
+        }
+    }
+    // A report by the first superblock names no copy.
+    let whole = images[0].to_str().expect("a text path");
+    let json = String::from_utf8(ok(&["inspect", "--json", whole])).expect("text");
+    assert!(!json.contains("superblock_copy"), "{json}");
+}
+
+#[test]
+fn a_byte_that_holds_no_superblock_copy_is_named_and_nothing_is_read() {
+    let dir = scratch();
+    let archive = write_archive(&dir);
+    let [_, lost] = whole_and_without_its_superblock(&dir, &archive);
+    let path = lost.to_str().expect("a text path");
+    for (byte, reason) in [
+        ("8388608", "bad magic"),
+        ("16M", "bad magic"),
+        ("1T", "the source ends before it"),
+    ] {
+        for verb in [
+            &["inspect", "--superblock", byte, path][..],
+            &["extract", "--superblock", byte, "--list", path],
+            &["extract", "--superblock", byte, "--strict", "--list", path],
+        ] {
+            let out = run(verb);
+            let said = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(code(&out), OPERATIONAL, "{verb:?}: {said}");
+            assert!(out.stdout.is_empty(), "{verb:?}");
+            assert_eq!(said.lines().count(), 1, "{verb:?}: {said}");
+            assert!(
+                said.contains("no copy of the filesystem's superblock is at byte")
+                    && said.contains(reason),
+                "{verb:?}: {said}"
+            );
+        }
+    }
+    // The option is ext's, so a family named beside it is ext or refused.
+    for family in ["fat", "exfat", "btrfs", "apfs"] {
+        let out = run(&["inspect", "-t", family, "--superblock", EXT_COPY, path]);
+        assert_eq!(code(&out), OPERATIONAL, "{family}");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(said.contains("--superblock"), "{said}");
+    }
+    // Another filesystem written over the start is what the image is without the option.
+    let fat = at(&dir, "fat.img");
+    let fat_path = fat.to_str().expect("a text path");
+    ok(&[
+        "format",
+        "-t",
+        "fat32",
+        "--size",
+        "64M",
+        "--volume-id",
+        "12345678",
+        "--time",
+        TIME,
+        fat_path,
+    ]);
+    let mut bytes = std::fs::read(&lost).expect("read");
+    bytes[..3072].copy_from_slice(&std::fs::read(&fat).expect("read")[..3072]);
+    std::fs::write(&lost, bytes).expect("write");
+    let out = run(&[
+        "extract",
+        "--superblock",
+        EXT_COPY,
+        "--strict",
+        "--list",
+        path,
+    ]);
+    assert_eq!(code(&out), DEVIATED);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("/etc/hostname"));
+}
+
 #[test]
 fn a_read_without_the_replay_is_refused_for_a_family_that_replays_none() {
     let dir = scratch();
@@ -12758,6 +12964,10 @@ impl AsItWas {
     }
 }
 
+/// Where an ext filesystem of 1 KiB blocks has the first copy of its superblock: in the first
+/// block of group 1, after the boot block and one group of 8192.
+const EXT_COPY: &str = "8389632";
+
 /// Every way the three reading commands read an image, as the arguments beside it. `out` is
 /// where a mode that writes a file or a tree writes it, `family` the image's own, and `file` a
 /// file it holds.
@@ -12787,6 +12997,7 @@ fn every_read(family: &str, file: &str, out: &Path) -> Vec<Vec<String>> {
         "ext" => {
             read(&["inspect", "--groups"]);
             read(&["inspect", "--no-replay"]);
+            read(&["inspect", "--superblock", EXT_COPY]);
         }
         "fat" => read(&["inspect", "--charset", "cp437"]),
         "apfs" => read(&["inspect", "--volume", "0", "--snapshot", "before"]),
@@ -12832,7 +13043,10 @@ fn every_read(family: &str, file: &str, out: &Path) -> Vec<Vec<String>> {
         }
         match family {
             "fat" => extract(&["--charset", "cp437", "--list"]),
-            "ext" => extract(&["--no-replay", "--to-tar", &tar]),
+            "ext" => {
+                extract(&["--no-replay", "--to-tar", &tar]);
+                extract(&["--superblock", EXT_COPY, "--to-tar", &tar]);
+            }
             _ => {}
         }
         // The root, which every family that numbers its nodes has, and `file` where the

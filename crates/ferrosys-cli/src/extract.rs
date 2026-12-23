@@ -103,6 +103,7 @@ use std::path::Path;
 use ferrosys::ArchiveSink;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use ferrosys::DirectorySink;
+use ferrosys::ext::SuperblockCopy;
 use ferrosys::{
     Attributes, Direction, Family, FidelityReport, FsReader, FsTree, Limits, Manifest, NodeKind,
     OpenOptions, PassedDeviations, Property, ReadPolicy, Synthesis, Timestamp, Xattr,
@@ -380,9 +381,24 @@ pub fn run(mut args: ExtractArgs) -> Result<Outcome, Error> {
         },
     };
 
+    // A run by a copy of the superblock says so, and its status does, strict or not: the copy
+    // was named by whoever ran it, and what it gives is for them to hold to the volume.
+    let copy = match &reader {
+        FsReader::Ext(reader) => reader.superblock_copy(),
+        _ => None,
+    };
+    if let Some(copy) = copy {
+        noteln!(
+            "{}: {image}: read by the superblock copy at byte {}, in block group {}, and not by \
+             the filesystem's first superblock",
+            crate::args::TOOL,
+            copy.offset,
+            copy.group
+        );
+    }
     let run = Run {
         budget: caps.total,
-        lenient,
+        how: How { lenient, copy },
         recorded,
         span,
     };
@@ -398,7 +414,10 @@ pub fn run(mut args: ExtractArgs) -> Result<Outcome, Error> {
         // compiles in every family the library has, so nothing in this workspace reaches it.
         _ => Err(Error::UnsupportedFamily),
     };
-    ended.map_err(|error| caps.explain(error))
+    match ended {
+        Ok(_) if copy.is_some() => Ok(Outcome::Deviated),
+        ended => ended.map_err(|error| caps.explain(error)),
+    }
 }
 
 /// Carry out the mode over what was deleted from `reader`'s volume, and say what of it is not
@@ -475,12 +494,21 @@ fn not_deleted(reader: &FsReader<File>) -> Error {
     }
 }
 
+/// How the image is read, as a report of what was read states it.
+#[derive(Clone, Copy)]
+struct How {
+    /// Whether a strict read of the image was refused before this one began.
+    lenient: bool,
+    /// The copy of its superblock an ext filesystem was opened by, where `--superblock` named
+    /// one.
+    copy: Option<SuperblockCopy>,
+}
+
 /// What a run carries out its mode under, beside the arguments.
 struct Run {
     /// The most the run writes as file content and attribute values, or reads as content.
     budget: u64,
-    /// Whether a strict read of the image was refused before this one began.
-    lenient: bool,
+    how: How,
     /// The manifest `--check-manifest` names, opened before the image was.
     recorded: Option<Recorded>,
     /// Where the filesystem is in the image.
@@ -934,7 +962,7 @@ where
     D: Describe<R>,
 {
     let image = args.image.clone();
-    let lenient = run.lenient;
+    let lenient = run.how.lenient;
     let ended = carry_out(&mut reader, family, args, run);
     // Said whether or not the run finished: what stopped it and what it had read past are
     // both about the image.
@@ -1022,7 +1050,7 @@ where
 {
     let Run {
         budget,
-        lenient,
+        how,
         recorded,
         span,
     } = run;
@@ -1047,7 +1075,7 @@ where
             let report = described_at(&family, reader, &target, &args.synthesis)?;
             let text = if json {
                 let recorded = records_xattrs(reader.family());
-                stat_json(&report, recorded, lenient, reader.passed_deviations())
+                stat_json(&report, recorded, how, reader.passed_deviations())
             } else {
                 stat_table(&report)
             };
@@ -1056,7 +1084,7 @@ where
         ExtractMode::List { form, inode } => {
             let mut names = 0u64;
             to_stdout(|out| {
-                names = list(&family, reader, &args.synthesis, form, inode, lenient, out)?;
+                names = list(&family, reader, &args.synthesis, form, inode, how, out)?;
                 Ok(())
             })?;
             if let Some(inode) = inode
@@ -1070,7 +1098,7 @@ where
             let from = Recording {
                 args: &args,
                 span,
-                lenient,
+                how,
                 budget,
             };
             record(&family, reader, &from, request, recorded)
@@ -1126,8 +1154,7 @@ const STANDARD_OUTPUT: &str = "standard output";
 struct Recording<'a> {
     args: &'a ExtractArgs,
     span: Span,
-    /// Whether a strict read of the image was refused before this one began.
-    lenient: bool,
+    how: How,
     /// The most the run reads as content and writes as the tree's lines.
     budget: u64,
 }
@@ -1204,7 +1231,7 @@ fn write_manifest<R: FsTree, D: Describe<R>>(
         manifest
             .record(|o| {
                 let mut read = o.obj("read");
-                how_read(&mut read, from.lenient, reader.passed_deviations());
+                how_read(&mut read, from.how, reader.passed_deviations());
                 read.end();
             })
             .map_err(at_image)?;
@@ -1289,7 +1316,7 @@ fn list<R: FsTree, D: Describe<R>>(
     synthesis: &Synthesis,
     form: Listing,
     inode: Option<InodeId>,
-    lenient: bool,
+    how: How,
     out: &mut dyn Write,
 ) -> Result<u64, Error> {
     let written = |e: io::Error| Error::Io {
@@ -1352,7 +1379,7 @@ fn list<R: FsTree, D: Describe<R>>(
     if let Some(document) = &document {
         // Last, since it is known once the walk is over.
         let tail = document.tail(|o| {
-            how_read(o, lenient, reader.passed_deviations());
+            how_read(o, how, reader.passed_deviations());
             family.total(reader, o);
         });
         out.write_all(tail.as_bytes()).map_err(written)?;
@@ -1384,9 +1411,15 @@ fn note_early(named: &[(Vec<u8>, Vec<&'static str>)], rest: usize) {
 
 /// How the filesystem was read, as each document this command emits states it: whether a
 /// strict read was refused, how many deviations the read went on past, and whether it met more
-/// than it counts.
-fn how_read(o: &mut Object<'_>, lenient: bool, passed: &PassedDeviations) {
-    o.bool("lenient", lenient || !passed.is_empty());
+/// than it counts. A filesystem read by a copy of its superblock has the copy named as well.
+fn how_read(o: &mut Object<'_>, how: How, passed: &PassedDeviations) {
+    if let Some(copy) = how.copy {
+        let mut at = o.obj("superblock_copy");
+        at.u64("offset", copy.offset);
+        at.u64("group", u64::from(copy.group));
+        at.end();
+    }
+    o.bool("lenient", how.lenient || !passed.is_empty());
     o.u64("deviations", passed.findings().len() as u64);
     o.bool("more_deviations", passed.has_more());
 }
@@ -1621,7 +1654,7 @@ fn stat_table(report: &Report) -> String {
 
 /// One node's metadata as a machine reads it, with its attributes where `recorded` says the
 /// family records them.
-fn stat_json(report: &Report, recorded: bool, lenient: bool, passed: &PassedDeviations) -> String {
+fn stat_json(report: &Report, recorded: bool, how: How, passed: &PassedDeviations) -> String {
     crate::json::document(|o| {
         let mut j = o.obj("entry");
         match &report.entry {
@@ -1655,7 +1688,7 @@ fn stat_json(report: &Report, recorded: bool, lenient: bool, passed: &PassedDevi
             a.end();
         }
         j.end();
-        how_read(o, lenient, passed);
+        how_read(o, how, passed);
     })
 }
 
@@ -2045,7 +2078,7 @@ mod tests {
         for e in entries {
             out.push_str(&document.element(|j| list_entry(j, e, true)));
         }
-        out.push_str(&document.tail(|o| how_read(o, false, &PassedDeviations::new())));
+        out.push_str(&document.tail(|o| how_read(o, STRICT, &PassedDeviations::new())));
         out
     }
 
@@ -2082,6 +2115,12 @@ mod tests {
             gone: None,
         }
     }
+
+    /// A strict read by the first superblock.
+    const STRICT: super::How = super::How {
+        lenient: false,
+        copy: None,
+    };
 
     #[test]
     fn a_body_line_holds_the_fields_a_timeline_reads_and_nothing_the_image_did_not() {
@@ -2162,8 +2201,8 @@ mod tests {
         assert!(entry(true).contains("\"xattrs\":[]"), "{}", entry(true));
         assert!(!entry(false).contains("xattrs"), "{}", entry(false));
         let e = by_path(e);
-        assert!(stat_json(&e, true, false, &sound).contains("\"xattrs\":[]"));
-        assert!(!stat_json(&e, false, false, &sound).contains("xattrs"));
+        assert!(stat_json(&e, true, STRICT, &sound).contains("\"xattrs\":[]"));
+        assert!(!stat_json(&e, false, STRICT, &sound).contains("xattrs"));
         for family in [Family::Fat, Family::ExFat] {
             assert!(!records_xattrs(family));
         }
@@ -2177,7 +2216,7 @@ mod tests {
         let mut e = by_path(described(NodeKind::Directory));
         assert!(!stat_table(&e).contains("BSD flags:"));
         let sound = PassedDeviations::new();
-        assert!(!stat_json(&e, true, false, &sound).contains("bsd_flags"));
+        assert!(!stat_json(&e, true, STRICT, &sound).contains("bsd_flags"));
         e.entry.as_mut().expect("an entry").flags = Some(0x8000);
         let table = stat_table(&e);
         assert!(
@@ -2186,7 +2225,7 @@ mod tests {
                 .any(|l| l.starts_with("BSD flags:") && l.ends_with(" 0x00008000")),
             "{table}"
         );
-        assert!(stat_json(&e, true, false, &sound).contains("\"bsd_flags\":32768"));
+        assert!(stat_json(&e, true, STRICT, &sound).contains("\"bsd_flags\":32768"));
     }
 
     #[test]

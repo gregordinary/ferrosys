@@ -553,6 +553,9 @@ pub struct FamilyChoice {
     /// Read an ext filesystem's blocks as the image holds them, with a journal that needs
     /// recovery left unapplied.
     pub no_replay: bool,
+    /// The byte of the superblock copy an ext filesystem is opened by, from its first byte.
+    /// `None` opens by the first superblock.
+    pub superblock: Option<u64>,
 }
 
 impl FamilyChoice {
@@ -567,7 +570,8 @@ impl FamilyChoice {
         }
     }
 
-    /// Read `--volume`, `--snapshot`, `--charset` or `--no-replay`, which `name` is.
+    /// Read `--volume`, `--snapshot`, `--charset`, `--no-replay` or `--superblock`, which `name`
+    /// is.
     fn take(
         &mut self,
         args: &mut Args,
@@ -584,6 +588,7 @@ impl FamilyChoice {
         match name {
             "volume" => self.volume = Some(os::bytes(&value).to_vec()),
             "snapshot" => self.snapshot = Some(os::bytes(&value).to_vec()),
+            "superblock" => self.superblock = Some(parse::size(&value).map_err(value_err(flag))?),
             _ => self.charset = Some(parse::charset(&value).map_err(value_err(flag))?),
         }
         Ok(())
@@ -2275,7 +2280,7 @@ fn inspect(args: &mut Args) -> Result<Command, UsageError> {
                         Args::no_value(&flag, attached)?;
                         return Ok(Command::Help(Topic::Inspect));
                     }
-                    "volume" | "snapshot" | "charset" | "no-replay" => {
+                    "volume" | "snapshot" | "charset" | "no-replay" | "superblock" => {
                         choice.take(args, &name, &flag, attached)?;
                     }
                     "offset" | "length" | "partition" | "block-size" => {
@@ -2642,7 +2647,7 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
                     "offset" | "length" | "partition" | "block-size" => {
                         region.take(args, &name, &flag, attached)?;
                     }
-                    "volume" | "snapshot" | "charset" | "no-replay" => {
+                    "volume" | "snapshot" | "charset" | "no-replay" | "superblock" => {
                         choice.take(args, &name, &flag, attached)?;
                     }
                     "to-tar" => to_tar = Some(Stream::from_value(args.value(&flag, attached)?)),

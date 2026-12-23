@@ -99,6 +99,9 @@ const SUPPORTED_INCOMPAT: u32 = Incompat::FILETYPE.bits()
     | INCOMPAT_CASEFOLD
     | INCOMPAT_MMP;
 
+/// The byte the first superblock is at, whatever the block size.
+const FIRST_SUPERBLOCK: u64 = 1024;
+
 /// `mmp`: a host with the filesystem open keeps a block current to say so. The reader opens
 /// nothing on anyone's behalf, so it follows the feature by reading the block and reporting
 /// what it records. A raw bit, as the ones above are.
@@ -1979,6 +1982,38 @@ pub enum ReadError {
         /// The log block the journal superblock says the log starts at.
         start: u32,
     },
+    /// The filesystem was opened by a copy of its superblock, and its journal does not read, so
+    /// nothing says whether the journal holds writes that have not reached their homes. A copy
+    /// does not record that a filesystem needs recovery, and the journal is what would.
+    #[error("whether the journal holds writes that are not in their place is unknown: {fault}")]
+    #[non_exhaustive]
+    JournalUnread {
+        /// What the journal did not read for.
+        fault: Box<ReadError>,
+    },
+    /// The byte [`OpenOptions::superblock`] names holds no copy of the superblock of a
+    /// filesystem that begins where this one is said to.
+    #[error("no copy of the filesystem's superblock is at byte {offset}: {detail}")]
+    #[non_exhaustive]
+    NoSuperblockCopy {
+        /// The byte named, from the filesystem's first.
+        offset: u64,
+        /// What is there instead.
+        detail: String,
+    },
+    /// The filesystem is read by a copy of its superblock and not by its first, as
+    /// [`OpenOptions::superblock`] asked. A scan reports it. See [`SuperblockCopy`].
+    #[error(
+        "the filesystem is read by the superblock copy at byte {offset}, in block group {group}, \
+         and not by its first superblock"
+    )]
+    #[non_exhaustive]
+    ReadByCopy {
+        /// The byte the copy is at, from the filesystem's first.
+        offset: u64,
+        /// The block group that holds it.
+        group: u32,
+    },
     /// A copy of a block that recovery would apply fails its checksum, so recovery skips it
     /// and the block keeps the copy before it.
     #[error(
@@ -2506,6 +2541,16 @@ impl ReadError {
                     ..Location::default()
                 },
             ),
+            // How the filesystem was read, and a copy of a superblock that is not there says
+            // nothing of the filesystem that is.
+            ReadError::ReadByCopy { .. } | ReadError::NoSuperblockCopy { .. } => (
+                Severity::Conformance,
+                Category::Superblock,
+                Location::default(),
+            ),
+            ReadError::JournalUnread { .. } => {
+                (Severity::Integrity, Category::Journal, Location::default())
+            }
             // The flag and the log disagree about whether there is anything to recover.
             ReadError::JournalHoldsTransactions { .. } => {
                 (Severity::Integrity, Category::Journal, Location::default())
@@ -2918,7 +2963,11 @@ pub struct Reader<R> {
     limits: Limits,
     csum_seed: Option<u32>,
     table_cache: TableCache,
-    /// Whether the superblock on disk carries `needs_recovery`.
+    /// The copy of the superblock the filesystem was opened by, where it was not the first. Most
+    /// were opened by the first, so one that was carries nothing for it.
+    by_copy: Option<Box<ByCopy>>,
+    /// Whether the superblock on disk carries `needs_recovery`, or the filesystem was opened by
+    /// a copy and its journal holds transactions.
     needs_recovery: bool,
     /// The superblock's state as it sits on disk, before any replay: the record of how the
     /// last driver to have the filesystem put it down.
@@ -2961,6 +3010,10 @@ struct Recovery {
     overlay: BTreeMap<u64, crate::replay::Copy>,
     outcome: Outcome,
 }
+
+/// A superblock held to every bound the reader rests on, the features it advertises, and its
+/// block size.
+type CheckedSuperblock = (SuperBlock, FeatureSet, usize);
 
 /// Whether the journal was replayed.
 enum Outcome {
@@ -3036,6 +3089,45 @@ pub enum InodeAllocation {
     Uninitialized,
 }
 
+/// The copy of its superblock a filesystem was opened by, as [`OpenOptions::superblock`] named
+/// it and [`Reader::superblock_copy`] answers.
+///
+/// A copy is written when a filesystem is made or grown, and a driver leaves it as it is
+/// between. So what [`Reader::superblock`] then says of the filesystem's shape is the
+/// filesystem's, and its free counts, times, state and mount record are the copy's.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[non_exhaustive]
+pub struct SuperblockCopy {
+    /// The byte the copy is at, from the filesystem's first.
+    pub offset: u64,
+    /// The block group that holds it.
+    pub group: u32,
+    /// Whether the journal held the first superblock, so that replaying it put that one in the
+    /// copy's place. [`Reader::superblock`] is then as current as the journal.
+    pub replaced: bool,
+}
+
+/// What a reader opened by a copy of the superblock holds for it.
+struct ByCopy {
+    copy: SuperblockCopy,
+    /// What the journal did not read for, where nothing says whether it holds transactions.
+    journal: Option<ReadError>,
+    /// The group whose descriptor was last chosen among the first table and its copies, and
+    /// what was chosen ([`chosen_descriptor`](Reader::chosen_descriptor)).
+    chosen: Option<(u32, Vec<u8>, Written)>,
+}
+
+/// When a group descriptor was written, against the filesystem as it stands.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Written {
+    /// It is the descriptor a driver keeps: the first table's, or the journal's copy of it.
+    Current,
+    /// It is a copy's, written when the filesystem was made or grown. Where it places the
+    /// group's bitmaps and inode table holds. Its flags, its counts and its bitmaps' checksums
+    /// say what they were then.
+    Earlier,
+}
+
 /// What recovering a filesystem's journal applied when the filesystem was opened.
 ///
 /// A filesystem carrying `needs_recovery` was not unmounted cleanly, and its journal holds
@@ -3092,6 +3184,9 @@ pub struct OpenOptions {
     /// What a read does with a journal the filesystem asks to have recovered. Defaults to
     /// [`JournalRecovery::Replay`].
     pub recovery: JournalRecovery,
+    /// The byte of the superblock copy to open by, counted from the filesystem's first. `None`,
+    /// the default, opens by the first superblock, which is at byte 1024.
+    pub superblock: Option<u64>,
 }
 
 impl OpenOptions {
@@ -3103,6 +3198,7 @@ impl OpenOptions {
             common: crate::OpenOptions::new(),
             csum_seed: None,
             recovery: JournalRecovery::Replay,
+            superblock: None,
         }
     }
 
@@ -3154,6 +3250,41 @@ impl OpenOptions {
         self.recovery = recovery;
         self
     }
+
+    /// Open by the superblock copy at byte `offset`, counted from the filesystem's first, for a
+    /// filesystem whose first superblock is lost.
+    ///
+    /// Where a copy lies follows from the block size and the blocks in a group, so an offset
+    /// names one copy and a group number alone does not. At the defaults of 4096-byte blocks,
+    /// the first copy is at byte 134217728.
+    ///
+    /// - The copy is held to its own account of where it lies, and refused as
+    ///   [`ReadError::NoSuperblockCopy`] where the two disagree. A copy that belongs to another
+    ///   filesystem on the same device can pass, so the identifier in what opens is for the
+    ///   caller to compare.
+    /// - A group's descriptor is the first table's where that holds to its checksum, and
+    ///   otherwise the copy's. A copy's says where the group's bitmaps and inode table are. It
+    ///   does not say what is in use, so each inode with a record is held to its checksum.
+    /// - The journal says whether it holds transactions to replay, since a copy does not record
+    ///   it. A journal that does not read is [`ReadError::JournalUnread`], which a strict open
+    ///   refuses.
+    ///
+    /// [`Reader::superblock_copy`] answers the copy that was used.
+    ///
+    /// ```
+    /// # use ferrosys::ext::{OpenOptions, ReadError, Reader};
+    /// # let image = std::io::Cursor::new(vec![0u8; 1 << 20]);
+    /// let options = OpenOptions::new().superblock(134_217_728);
+    /// # assert!(matches!(
+    /// #     Reader::open_with(image, &options),
+    /// #     Err(ReadError::NoSuperblockCopy { .. })
+    /// # ));
+    /// ```
+    #[must_use]
+    pub const fn superblock(mut self, offset: u64) -> Self {
+        self.superblock = Some(offset);
+        self
+    }
 }
 
 impl<R: Read + Seek> Reader<R> {
@@ -3188,6 +3319,10 @@ impl<R: Read + Seek> Reader<R> {
     /// block of the filesystem recovery leaves; a lenient open keeps each as a deviation and
     /// reads on.
     ///
+    /// [`ReadError::NoSuperblockCopy`] under either policy where [`OpenOptions::superblock`]
+    /// names a byte that holds no copy, and [`ReadError::JournalUnread`] under a strict one where
+    /// the filesystem is opened by a copy and its journal does not read.
+    ///
     /// Where the filesystem needs recovery and the policy is strict, also
     /// [`ReadError::JournalUnsupported`], [`ReadError::JournalMalformed`], or
     /// [`ReadError::JournalCopyChecksum`] if its journal cannot be replayed whole. A lenient
@@ -3206,18 +3341,30 @@ impl<R: Read + Seek> Reader<R> {
                 },
             csum_seed,
             recovery,
+            superblock,
         } = options;
         let mut src = Bounded::new(src, base, len);
+        // The first superblock named by its offset is the first superblock.
+        let superblock = superblock.filter(|&at| at != FIRST_SUPERBLOCK);
         // The primary superblock is 1024 bytes into the filesystem. A `base` a caller
         // pushed near the top of the 64-bit range cannot overflow into a small seek: the
         // sum is checked, and an offset that leaves no room for a superblock is reported
         // as out of range rather than wrapped.
-        let sb_offset = offset_of(base, 1, 1024).ok_or(ReadError::OutOfRange {
-            what: "bytes",
-            index: base,
-        })?;
-        let sb_bytes = read_exact_at(&mut src, sb_offset, SuperBlock::SIZE)?;
-        let (sb, feature, block_size) = Self::checked_superblock(&sb_bytes)?;
+        let (sb_bytes, (sb, feature, block_size), copy) = match superblock {
+            None => {
+                let at = offset_of(base, FIRST_SUPERBLOCK, 1).ok_or(ReadError::OutOfRange {
+                    what: "bytes",
+                    index: base,
+                })?;
+                let bytes = read_exact_at(&mut src, at, SuperBlock::SIZE)?;
+                let checked = Self::checked_superblock(&bytes)?;
+                (bytes, checked, None)
+            }
+            Some(offset) => {
+                let (bytes, checked, copy) = Self::superblock_copy_at(&mut src, base, offset)?;
+                (bytes, checked, Some(copy))
+            }
+        };
         // The `incompat` word is the one an implementation must refuse when it carries a
         // bit it does not recognize: those features change the on-disk format in ways that
         // make unaware access unsafe. A strict read refuses such an image at open; a
@@ -3247,6 +3394,13 @@ impl<R: Read + Seek> Reader<R> {
             limits,
             csum_seed,
             table_cache: table_cache(block_size),
+            by_copy: copy.map(|copy| {
+                Box::new(ByCopy {
+                    copy,
+                    journal: None,
+                    chosen: None,
+                })
+            }),
             needs_recovery,
             state_on_disk,
             journal: None,
@@ -3268,7 +3422,24 @@ impl<R: Read + Seek> Reader<R> {
         if let Some(fault) = reader.superblock_checksum_fault() {
             reader.pass(fault)?;
         }
-        if needs_recovery {
+        if reader.by_copy.is_some() {
+            // A copy does not record that the filesystem needs recovery, so the journal is
+            // asked, whatever the copy says.
+            match reader.journal_holds_transactions() {
+                Ok(holds) => reader.needs_recovery = holds,
+                Err(fault) if fault.anomaly().category == Category::Source => return Err(fault),
+                Err(fault) => {
+                    let unread = ReadError::JournalUnread {
+                        fault: Box::new(fault),
+                    };
+                    reader.pass(unread.clone())?;
+                    if let Some(by) = &mut reader.by_copy {
+                        by.journal = Some(unread);
+                    }
+                }
+            }
+        }
+        if reader.needs_recovery {
             // A log the source ends before is one no recovery reads, and where the source ends
             // is what is wrong with it. Any other refusal says what it met.
             let short = reader.source_short_fault();
@@ -3305,6 +3476,74 @@ impl<R: Read + Seek> Reader<R> {
             reader.pass(fault)?;
         }
         Ok(reader)
+    }
+
+    /// The superblock copy `offset` bytes into the filesystem that begins at `base`, held to its
+    /// own account of where it lies: the first byte of the group it names.
+    ///
+    /// `s_block_group_nr` has sixteen bits, and a copy in a group past 65535 records that
+    /// (observed: the pinned `mke2fs`, over a filesystem of 204800 groups).
+    fn superblock_copy_at(
+        src: &mut Bounded<R>,
+        base: u64,
+        offset: u64,
+    ) -> Result<(Vec<u8>, CheckedSuperblock, SuperblockCopy), ReadError> {
+        let none = |detail: String| ReadError::NoSuperblockCopy { offset, detail };
+        let past = || none("the source ends before it".to_string());
+        let at = offset_of(base, offset, 1).ok_or_else(past)?;
+        let bytes = match read_exact_at(src, at, SuperBlock::SIZE) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Err(past()),
+            Err(e) => return Err(e.into()),
+        };
+        let checked = Self::checked_superblock(&bytes).map_err(|e| match e {
+            ReadError::Parse(fault) => none(fault.to_string()),
+            other => other,
+        })?;
+        let (sb, _, block_size) = &checked;
+        let block_size = *block_size as u64;
+        let group = offset
+            .is_multiple_of(block_size)
+            .then(|| (offset / block_size).checked_sub(u64::from(sb.first_data_block)))
+            .flatten()
+            .filter(|from| from.is_multiple_of(u64::from(sb.blocks_per_group)))
+            .map(|from| from / u64::from(sb.blocks_per_group));
+        let groups = (sb.blocks_count - u64::from(sb.first_data_block))
+            .div_ceil(u64::from(sb.blocks_per_group));
+        let recorded = u64::from(sb.block_group_nr);
+        match group {
+            Some(group)
+                if (1..groups).contains(&group) && recorded == group.min(u64::from(u16::MAX)) =>
+            {
+                let copy = SuperblockCopy {
+                    offset,
+                    group: group as u32,
+                    replaced: false,
+                };
+                Ok((bytes, checked, copy))
+            }
+            _ => Err(none(format!(
+                "a superblock is there, and records that it is block group {recorded}'s, in a \
+                 filesystem of {groups} groups of {} blocks of {block_size} bytes, which puts \
+                 it elsewhere",
+                sb.blocks_per_group
+            ))),
+        }
+    }
+
+    /// Whether the journal holds transactions, for a filesystem opened by a copy of its
+    /// superblock, and the fault where the journal does not say.
+    fn journal_holds_transactions(&mut self) -> Result<bool, ReadError> {
+        if self.feature.has_journal() && self.sb.journal_inum == 0 {
+            return Err(ReadError::JournalUnsupported {
+                feature: "a journal on another device",
+            });
+        }
+        match self.journal_at_rest_fault() {
+            None => Ok(false),
+            Some(ReadError::JournalHoldsTransactions { .. }) => Ok(true),
+            Some(fault) => Err(fault),
+        }
     }
 
     /// What is wrong with the journal of a filesystem that does not ask for recovery, where
@@ -3391,7 +3630,7 @@ impl<R: Read + Seek> Reader<R> {
     /// Opening applies it to the superblock on disk, and recovery to the one a replayed
     /// journal leaves, so a transaction carrying the superblock's block is held to exactly
     /// what the home copy was.
-    fn checked_superblock(sb_bytes: &[u8]) -> Result<(SuperBlock, FeatureSet, usize), ReadError> {
+    fn checked_superblock(sb_bytes: &[u8]) -> Result<CheckedSuperblock, ReadError> {
         let mut sb = SuperBlock::read_from(sb_bytes)?;
         // A revision-0 filesystem predates the fields that describe an inode's size and
         // the first inode a file may use: the words hold zero and the values are fixed
@@ -3846,6 +4085,9 @@ impl<R: Read + Seek> Reader<R> {
         };
         // Nothing of a replay that failed is kept.
         self.journal = None;
+        if let Some(by) = &mut self.by_copy {
+            by.copy.replaced = false;
+        }
         self.forget_homes();
         self.pass(fault.clone())?;
         self.journal = Some(Box::new(Recovery {
@@ -3903,7 +4145,17 @@ impl<R: Read + Seek> Reader<R> {
             },
         }));
         self.forget_homes();
-        let sb_bytes = self.read_at(1024, SuperBlock::SIZE)?;
+        // Opened by a copy, the first superblock is what was lost, so what a replay leaves is
+        // the journal's where it holds one, and the copy where it holds none.
+        if let Some(by) = &mut self.by_copy {
+            let first = FIRST_SUPERBLOCK / self.block_size as u64;
+            let journaled = self.journal.as_ref();
+            if !journaled.is_some_and(|j| j.overlay.contains_key(&first)) {
+                return Ok(());
+            }
+            by.copy.replaced = true;
+        }
+        let sb_bytes = self.read_at(FIRST_SUPERBLOCK, SuperBlock::SIZE)?;
         if sb_bytes != self.sb_raw
             && let Some(Outcome::Replayed { home: kept, .. }) =
                 self.journal.as_deref_mut().map(|j| &mut j.outcome)
@@ -3935,6 +4187,9 @@ impl<R: Read + Seek> Reader<R> {
     /// Drop what was read and judged of the home blocks, which a replay lays other bytes over.
     fn forget_homes(&mut self) {
         self.table_cache = table_cache(self.block_size);
+        if let Some(by) = &mut self.by_copy {
+            by.chosen = None;
+        }
         self.allocation_fault = None;
     }
 
@@ -4003,6 +4258,11 @@ impl<R: Read + Seek> Reader<R> {
 
     /// Read the descriptor for group `group` from the primary descriptor table.
     ///
+    /// Of a filesystem opened by a copy of its superblock ([`OpenOptions::superblock`]), the
+    /// first table's descriptor is answered where it holds to its checksum, and otherwise the
+    /// copy's. A copy's flags and counts, and the checksums it records of the bitmaps, are those
+    /// of when it was written.
+    ///
     /// # Errors
     ///
     /// [`ReadError::Parse`] if the descriptor cannot be read; [`ReadError::OutOfRange`]
@@ -4056,27 +4316,172 @@ impl<R: Read + Seek> Reader<R> {
     /// `None` where a field the image supplies would carry the arithmetic past the 64-bit
     /// range, which the caller reports as the group being out of range.
     fn descriptor_place(&self, group: u32) -> Option<(u64, usize)> {
-        let desc_size = self.desc_size();
-        let per_block = u32::try_from(self.block_size / desc_size).ok()?.max(1);
-        let meta_group = group / per_block;
-        let within = (group % per_block) as usize * desc_size;
-        let first_data_block = u64::from(self.sb.first_data_block);
-        let block = if self.feature.incompat.contains(Incompat::META_BG)
-            && meta_group >= self.sb.first_meta_bg
-        {
-            let first = meta_group.checked_mul(per_block)?;
-            let start = offset_of(
-                first_data_block,
-                u64::from(first),
-                u64::from(self.sb.blocks_per_group),
-            )?;
-            start.checked_add(u64::from(carries_superblock(first, &self.sb)))?
+        let (meta_group, within, per_block) = self.meta_group_of(group)?;
+        let block = if self.keeps_own_descriptors(meta_group) {
+            self.meta_group_block(meta_group.checked_mul(per_block)?)?
         } else {
-            first_data_block
+            u64::from(self.sb.first_data_block)
                 .checked_add(1)?
                 .checked_add(u64::from(meta_group))?
         };
         Some((block, within))
+    }
+
+    /// The meta-group of `group`, the run of groups whose descriptors fill one block; where in
+    /// that block the group's own descriptor begins; and how many groups a meta-group has.
+    fn meta_group_of(&self, group: u32) -> Option<(u32, usize, u32)> {
+        let desc_size = self.desc_size();
+        let per_block = u32::try_from(self.block_size / desc_size).ok()?.max(1);
+        let within = (group % per_block) as usize * desc_size;
+        Some((group / per_block, within, per_block))
+    }
+
+    /// Whether `meta_group` keeps its descriptors in its own groups rather than in the table
+    /// after each superblock.
+    fn keeps_own_descriptors(&self, meta_group: u32) -> bool {
+        self.feature.incompat.contains(Incompat::META_BG) && meta_group >= self.sb.first_meta_bg
+    }
+
+    /// The first block of `group`.
+    fn group_start(&self, group: u32) -> Option<u64> {
+        offset_of(
+            u64::from(self.sb.first_data_block),
+            u64::from(group),
+            u64::from(self.sb.blocks_per_group),
+        )
+    }
+
+    /// The block of a meta-group's descriptors that `group`, one of the three groups of it that
+    /// hold one, holds.
+    fn meta_group_block(&self, group: u32) -> Option<u64> {
+        self.group_start(group)?
+            .checked_add(u64::from(carries_superblock(group, &self.sb)))
+    }
+
+    /// Where the filesystem holds group `group`'s descriptor again, `copy`'s own table first.
+    ///
+    /// A table follows each superblock copy, so the ones after `copy` and after a few others are
+    /// answered. A meta-group that keeps its own has it in its second group and its last
+    /// (documented). A filesystem that keeps both, having been grown past its first table, has
+    /// that table after the superblocks of the groups it describes and no later one (observed:
+    /// one a Linux kernel grew).
+    fn descriptor_copies(&self, group: u32, copy: SuperblockCopy) -> Vec<(u64, usize)> {
+        /// How many tables are asked for one descriptor. Every group holds one without
+        /// `sparse_super`, and a filesystem has as many groups as its superblock says.
+        const TABLES: usize = 8;
+        let Some((meta_group, within, per_block)) = self.meta_group_of(group) else {
+            return Vec::new();
+        };
+        let count = self.group_count();
+        if self.keeps_own_descriptors(meta_group) {
+            let first = meta_group.saturating_mul(per_block);
+            let mut groups = vec![first.saturating_add(1), first.saturating_add(per_block - 1)];
+            groups.dedup();
+            return groups
+                .into_iter()
+                .filter(|&g| g > first && g < count)
+                .filter_map(|g| Some((self.meta_group_block(g)?, within)))
+                .collect();
+        }
+        let named = self.sb.backup_bgs.into_iter().chain(1..128);
+        let others = named
+            .filter(|&g| g != copy.group && g != 0 && g < count && carries_superblock(g, &self.sb));
+        std::iter::once(copy.group)
+            .chain(others)
+            .filter(|&g| !self.keeps_own_descriptors(g / per_block))
+            .take(TABLES)
+            .filter_map(|g| {
+                let table = self.group_start(g)?.checked_add(1)?;
+                Some((table.checked_add(u64::from(meta_group))?, within))
+            })
+            .collect()
+    }
+
+    /// Whether the features give a group descriptor a checksum.
+    fn descriptors_have_checksums(&self) -> bool {
+        self.uninit_flags_apply()
+    }
+
+    /// The descriptor for group `group` exactly as it sits on disk, and whether it is the one a
+    /// driver keeps.
+    ///
+    /// A filesystem opened by its first superblock has its first table's. One opened by a copy
+    /// has lost the start of the device, and how much is not known. The first table's
+    /// descriptor is then taken where it holds to its checksum, which the filesystem's own
+    /// identifier seeds, or where the journal holds its block. Otherwise it is the first of the
+    /// copies that holds. Where none does, a strict read refuses the first of them for its
+    /// checksum, and a lenient one goes on with it. Where descriptors have no checksum the first table's cannot be told from
+    /// what was written over it, so the copy's is taken.
+    fn chosen_descriptor(&mut self, group: u32) -> Result<(Vec<u8>, Written), ReadError> {
+        let first = self.descriptor_place(group);
+        let Some(by) = &self.by_copy else {
+            return Ok((self.descriptor_at(group, first)?, Written::Current));
+        };
+        if let Some((held, raw, written)) = &by.chosen
+            && *held == group
+        {
+            return Ok((raw.clone(), *written));
+        }
+        let copy = by.copy;
+        let checked = self.descriptors_have_checksums();
+        let journaled = first.is_some_and(|(block, _)| {
+            let journal = self.journal.as_ref();
+            journal.is_some_and(|j| j.overlay.contains_key(&block))
+        });
+        let copies = self.descriptor_copies(group, copy);
+        let mut found = None;
+        if (checked || journaled)
+            && let Some(raw) = self.sound_descriptor(group, first)?
+        {
+            found = Some((raw, Written::Current));
+        }
+        for &place in &copies {
+            if found.is_some() {
+                break;
+            }
+            let raw = self.sound_descriptor(group, Some(place))?;
+            found = raw.map(|raw| (raw, Written::Earlier));
+        }
+        let (raw, written) = match found {
+            Some(found) => found,
+            None => {
+                let place = copies.first().copied().or(first);
+                let raw = self.descriptor_at(group, place)?;
+                let desc = GroupDescriptor::read_from(&raw, self.desc_size())?;
+                if let Some(fault) = self.descriptor_fault(group, &raw, &desc) {
+                    self.pass(fault)?;
+                }
+                (raw, Written::Earlier)
+            }
+        };
+        if let Some(by) = &mut self.by_copy {
+            by.chosen = Some((group, raw.clone(), written));
+        }
+        Ok((raw, written))
+    }
+
+    /// The descriptor of group `group` at `place`, where one reads there and holds to its
+    /// checksum, if it has one. An error is the source's own.
+    fn sound_descriptor(
+        &mut self,
+        group: u32,
+        place: Option<(u64, usize)>,
+    ) -> Result<Option<Vec<u8>>, ReadError> {
+        let raw = match self.descriptor_at(group, place) {
+            Ok(raw) => raw,
+            Err(e) if e.anomaly().category == Category::Source => return Err(e),
+            Err(_) => return Ok(None),
+        };
+        let desc = GroupDescriptor::read_from(&raw, self.desc_size())?;
+        let holds = !self.descriptors_have_checksums()
+            || self.descriptor_fault(group, &raw, &desc).is_none();
+        Ok(holds.then_some(raw))
+    }
+
+    /// Whether group `group`'s descriptor is a copy's, whose flags, counts and bitmap checksums
+    /// say what they were when it was written ([`Written::Earlier`]).
+    fn is_earlier(&mut self, group: u32) -> bool {
+        self.by_copy.is_some() && matches!(self.chosen_descriptor(group), Ok((_, Written::Earlier)))
     }
 
     /// The descriptor for group `group` exactly as it sits on disk.
@@ -4084,12 +4489,21 @@ impl<R: Read + Seek> Reader<R> {
     /// Its checksum covers these bytes, not a re-serialization of the parsed value, so
     /// the verifier works from them.
     fn group_descriptor_raw(&mut self, group: u32) -> Result<Vec<u8>, ReadError> {
+        self.chosen_descriptor(group).map(|(raw, _)| raw)
+    }
+
+    /// The descriptor of group `group` at `place`, a block and the byte within it, or out of
+    /// range where the place is none.
+    fn descriptor_at(
+        &mut self,
+        group: u32,
+        place: Option<(u64, usize)>,
+    ) -> Result<Vec<u8>, ReadError> {
         let desc_size = self.desc_size();
         // Both the block's place and the descriptor's place within it come from fields the
         // image supplies, so the products are checked. Counted from the filesystem's own
         // first byte; `read_at` is what places that in the source.
-        let off = self
-            .descriptor_place(group)
+        let off = place
             .and_then(|(block, within)| {
                 offset_of(0, block, self.block_size as u64)?.checked_add(within as u64)
             })
@@ -4193,7 +4607,12 @@ impl<R: Read + Seek> Reader<R> {
     /// read.
     fn group_in_use_inodes(&mut self, g: u32) -> Result<Vec<u32>, ReadError> {
         let desc = self.group_descriptor(g)?;
-        if desc.flags & BG_INODE_UNINIT != 0 && self.uninit_flags_apply() {
+        let unwritten = desc.flags & BG_INODE_UNINIT != 0 && self.uninit_flags_apply();
+        // A copy's flag says that no driver had used the group when it was written. One may
+        // have since, so the bitmap is read, and the inodes it marks say which: one that holds
+        // is one a driver wrote, and the bitmap is then the driver's, whose every inode is in
+        // use, sound or not. Where none holds, the block is whatever the device held.
+        if unwritten && !self.is_earlier(g) {
             return Ok(Vec::new());
         }
         let ipg = self.sb.inodes_per_group;
@@ -4214,7 +4633,35 @@ impl<R: Read + Seek> Reader<R> {
             }
             out.push(number as u32);
         }
+        if unwritten {
+            let mut used = false;
+            for &number in &out {
+                used = self.holds_a_record(number)?;
+                if used {
+                    break;
+                }
+            }
+            if !used {
+                out.clear();
+            }
+        }
         Ok(out)
+    }
+
+    /// Whether inode `number`'s slot holds an inode a driver wrote, by the slot alone: one that
+    /// holds to its checksum, or, where inodes have none, one with a name and a type of file. A
+    /// slot of zeros is one no file was given.
+    fn holds_a_record(&mut self, number: u32) -> Result<bool, ReadError> {
+        let raw = self.inode_raw(number)?;
+        if raw.iter().all(|&byte| byte == 0) {
+            return Ok(false);
+        }
+        if self.feature.has_metadata_csum() {
+            return Ok(self.inode_checksum_fault(number, &raw).is_none());
+        }
+        Ok(self
+            .parse_inode(number, &raw)
+            .is_ok_and(|inode| inode.links_count > 0 && names_a_file_type(inode.mode)))
     }
 
     /// How many bits a group's block bitmap holds: one per cluster under `bigalloc`, whose
@@ -4776,7 +5223,13 @@ impl<R: Read + Seek> Reader<R> {
         let wide = self.desc_size() >= GroupDescriptor::SIZE_64;
         let fold = |c: u32| if wide { c } else { c & 0xffff };
 
-        if desc.flags & BG_BLOCK_UNINIT == 0 {
+        if self.is_earlier(g) {
+            // A copy's checksums are of the bitmaps as they were, so what is asked is that each
+            // reads.
+            if let Err(fault) = self.block(desc.block_bitmap) {
+                faults.push(fault);
+            }
+        } else if desc.flags & BG_BLOCK_UNINIT == 0 {
             let len = recipe::block_bitmap_len(self.bitmap_bits_per_group());
             match self.block(desc.block_bitmap) {
                 Ok(bmp) => {
@@ -4799,13 +5252,17 @@ impl<R: Read + Seek> Reader<R> {
     }
 
     /// Hold the inode bitmap of group `g`, whose descriptor is `desc`, to the checksum the
-    /// descriptor records of it. One the descriptor marks uninitialized is not read.
+    /// descriptor records of it. One the descriptor marks uninitialized is not read, and one
+    /// whose descriptor is a copy's is only read, since the checksum is of the bitmap as it was.
     fn inode_bitmap_holds(
         &mut self,
         g: u32,
         desc: &GroupDescriptor,
         csum: &Crc32c,
     ) -> Result<(), ReadError> {
+        if self.is_earlier(g) {
+            return self.block(desc.inode_bitmap).map(|_| ());
+        }
         if desc.flags & BG_INODE_UNINIT != 0 {
             return Ok(());
         }
@@ -5113,6 +5570,7 @@ impl<R: Read + Seek> Reader<R> {
         for fault in self.superblock_faults() {
             anomalies.push(fault.anomaly());
         }
+        self.scan_first_superblock(&mut anomalies);
         // A journal that could not be replayed, and copies a replay skipped. Both were found
         // at open, where a strict read would have refused them.
         match self.journal.as_deref().map(|j| &j.outcome) {
@@ -5187,6 +5645,8 @@ impl<R: Read + Seek> Reader<R> {
         // The groups whose descriptors mark their inodes uninitialized, where a feature gives
         // the flag its meaning: a directory entry naming an inode in one is reported.
         let mut uninit_groups = HashSet::new();
+        // The groups read from a copy of the descriptor table.
+        let mut from_copies = 0u32;
         for g in 0..self.group_count().min(group_bound) {
             if anomalies.is_full() {
                 break;
@@ -5219,7 +5679,9 @@ impl<R: Read + Seek> Reader<R> {
                             .anomaly(),
                         );
                     }
-                    if desc.flags & BG_INODE_UNINIT != 0 && self.uninit_flags_apply() {
+                    let earlier = self.is_earlier(g);
+                    from_copies += u32::from(earlier);
+                    if desc.flags & BG_INODE_UNINIT != 0 && self.uninit_flags_apply() && !earlier {
                         uninit_groups.insert(g);
                     }
                     if let Some(fault) = self.descriptor_fault(g, &raw, &desc) {
@@ -5234,6 +5696,10 @@ impl<R: Read + Seek> Reader<R> {
                     }
                 }
             }
+        }
+
+        if from_copies > 0 {
+            anomalies.push(self.descriptors_from_copies(from_copies));
         }
 
         // What is in use, by the bitmaps, against what the descriptors count and what the
@@ -5470,6 +5936,7 @@ impl<R: Read + Seek> Reader<R> {
             }
             if let Ok(desc) = self.group_descriptor(g)
                 && desc.used_dirs_count != directories
+                && !self.is_earlier(g)
             {
                 anomalies.push(
                     ReadError::GroupCount {
@@ -5548,6 +6015,75 @@ impl<R: Read + Seek> Reader<R> {
         }
 
         anomalies.into_report(self.block_size as u32)
+    }
+
+    /// Report, of a filesystem opened by a copy of its superblock, that it was, and what is wrong
+    /// with the first one, where something is.
+    fn scan_first_superblock(&mut self, out: &mut Findings<Anomaly>) {
+        let Some(copy) = self.superblock_copy() else {
+            return;
+        };
+        let read_by = ReadError::ReadByCopy {
+            offset: copy.offset,
+            group: copy.group,
+        };
+        out.push(read_by.anomaly());
+        if let Some(unread) = self.by_copy.as_ref().and_then(|by| by.journal.as_ref()) {
+            out.push(unread.anomaly());
+        }
+        let first = self
+            .read_home(FIRST_SUPERBLOCK, SuperBlock::SIZE)
+            .and_then(|bytes| {
+                let (sb, feature, _) = Self::checked_superblock(&bytes)?;
+                if feature.has_metadata_csum() {
+                    check_checksum("superblock", 0, sb.checksum, superblock_checksum(&bytes))?;
+                }
+                Ok(sb.uuid)
+            });
+        match first {
+            Ok(uuid) if uuid == self.sb.uuid => {}
+            Ok(_) => out.push(Anomaly {
+                detail: "the first superblock is another filesystem's".to_string(),
+                ..ReadError::Parse(ParseError::InvalidField {
+                    structure: "superblock",
+                    field: "s_uuid",
+                    value: 0,
+                })
+                .anomaly()
+            }),
+            Err(fault) => {
+                let mut anomaly = fault.anomaly();
+                anomaly.detail = format!("{}, in the first superblock", anomaly.detail);
+                out.push(anomaly);
+            }
+        }
+    }
+
+    /// That `groups` groups' descriptors are read from a copy of the table: a fault of the first
+    /// table's where it has checksums and they do not hold, and how the filesystem is read where
+    /// it has none.
+    fn descriptors_from_copies(&self, groups: u32) -> Anomaly {
+        let checked = self.descriptors_have_checksums();
+        let why = if checked {
+            "the ones the first table holds do not hold to their checksum"
+        } else {
+            "a descriptor has no checksum here, so the ones the first table holds cannot be \
+             told from what was written over them"
+        };
+        Anomaly {
+            severity: if checked {
+                Severity::Integrity
+            } else {
+                Severity::Conformance
+            },
+            category: Category::GroupDescriptor,
+            location: Location::default(),
+            detail: format!(
+                "the descriptors of {groups} of {} block groups are read from a copy, whose \
+                 flags, counts and bitmap checksums are those of when it was written: {why}",
+                self.group_count()
+            ),
+        }
     }
 
     /// Where the source ends before the filesystem's last block. `e2fsck` 1.47.0 calls a block
@@ -5861,7 +6397,8 @@ impl<R: Read + Seek> Reader<R> {
             let Ok(desc) = self.group_descriptor(g) else {
                 continue;
             };
-            // A group marked uninitialized has no bitmap yet to say anything.
+            // A group marked uninitialized has no bitmap yet to say anything. A copy's mark may
+            // be out of date, and nothing beside it says whether it is.
             if desc.flags & BG_BLOCK_UNINIT != 0 && self.uninit_flags_apply() {
                 continue;
             }
@@ -5888,7 +6425,7 @@ impl<R: Read + Seek> Reader<R> {
                 byte.is_some_and(|byte| byte & (1 << (bit % 8)) != 0)
             };
             let free = (0..u64::from(bits)).filter(|&bit| !marked(bit)).count() as u32;
-            if free != desc.free_blocks_count {
+            if free != desc.free_blocks_count && !self.is_earlier(g) {
                 out.push(
                     ReadError::GroupCount {
                         group: g,
@@ -5992,7 +6529,9 @@ impl<R: Read + Seek> Reader<R> {
         };
         let per_group = self.sb.inodes_per_group;
         let counted = per_group.saturating_sub(numbers.len() as u32);
-        if desc.free_inodes_count != counted {
+        // A copy's counts are those of when it was written.
+        let earlier = self.is_earlier(g);
+        if desc.free_inodes_count != counted && !earlier {
             out.push(
                 ReadError::GroupCount {
                     group: g,
@@ -6031,7 +6570,7 @@ impl<R: Read + Seek> Reader<R> {
         let past_the_last = numbers.last().map_or(per_group, |&last| {
             (first + u64::from(per_group) - 1 - u64::from(last)) as u32
         });
-        if desc.itable_unused > if applies { past_the_last } else { 0 } {
+        if !earlier && desc.itable_unused > if applies { past_the_last } else { 0 } {
             out.push(
                 ReadError::GroupCount {
                     group: g,
@@ -6747,7 +7286,7 @@ impl<R: Read + Seek> Reader<R> {
         let raw = self.inode_raw(number)?;
         if !self.whole_pass
             && self.feature.has_metadata_csum()
-            && self.held_in_use(number)
+            && self.held_in_use(number, &raw)
             && let Some(fault) = self.inode_checksum_fault(number, &raw)
         {
             self.pass(fault)?;
@@ -6761,7 +7300,14 @@ impl<R: Read + Seek> Reader<R> {
     /// slot no file was given all zeros, checksum included. A group whose inodes are marked
     /// uninitialized holds none in use, and an allocation that does not read or hold to its
     /// checksums leaves the inode held.
-    fn held_in_use(&mut self, number: u32) -> bool {
+    ///
+    /// Where the group's descriptor is a copy's, no checksum vouches for the bitmap, so every
+    /// inode whose slot, `raw`, holds anything is held to its own.
+    fn held_in_use(&mut self, number: u32, raw: &[u8]) -> bool {
+        let group = number.saturating_sub(1) / self.sb.inodes_per_group.max(1);
+        if self.is_earlier(group) {
+            return raw.iter().any(|&byte| byte != 0);
+        }
         self.allocation(number)
             .map_or(true, |held| held == InodeAllocation::InUse)
     }
@@ -6776,6 +7322,11 @@ impl<R: Read + Seek> Reader<R> {
     /// A lenient read keeps a fault of either in
     /// [`passed_deviations`](crate::FsTree::passed_deviations) and answers
     /// [`InodeAllocation::Unknown`].
+    ///
+    /// Of a filesystem opened by a copy of its superblock ([`OpenOptions::superblock`]), a
+    /// group whose descriptor is the copy's is answered by its bitmap as it reads and by the
+    /// inode's own record, since the flags and the bitmap's checksum are those of when the copy
+    /// was written.
     ///
     /// # Errors
     ///
@@ -6831,7 +7382,8 @@ impl<R: Read + Seek> Reader<R> {
         let desc = self.group_descriptor(group)?;
         let applies = self.uninit_flags_apply();
         let empty = applies && desc.flags & BG_INODE_UNINIT != 0;
-        if !empty {
+        let earlier = self.is_earlier(group);
+        if !empty || earlier {
             self.check_block(desc.inode_bitmap)?;
             let at = offset_of(
                 u64::from(index / 8),
@@ -6843,8 +7395,27 @@ impl<R: Read + Seek> Reader<R> {
                 index: desc.inode_bitmap,
             })?;
             if self.table_bytes(at, 1)?[0] & (1 << (index % 8)) != 0 {
+                // Where the copy says no driver had used the group, the bit is either a
+                // driver's since or what the device held before the format, and the record says
+                // which. A record that is there and does not hold leaves it unsaid.
+                if empty && earlier && !self.holds_a_record(number)? {
+                    let raw = self.inode_raw(number)?;
+                    return match self.inode_checksum_fault(number, &raw) {
+                        Some(fault) if raw.iter().any(|&byte| byte != 0) => Err(fault),
+                        _ => Ok(InodeAllocation::Uninitialized),
+                    };
+                }
                 return Ok(InodeAllocation::InUse);
             }
+        }
+        if earlier && applies {
+            // The copy's count of the slots never given out is as old as its flags, so the slot
+            // is what says whether anything was written there.
+            return Ok(if self.holds_a_record(number)? {
+                InodeAllocation::Free
+            } else {
+                InodeAllocation::Uninitialized
+            });
         }
         // The descriptor counts the inodes at the end of its table that were never given out,
         // and a flag beside the count says the table was zeroed. Without the flag nothing says
@@ -8250,9 +8821,17 @@ impl<R: Read + Seek> Reader<R> {
         }
     }
 
+    /// The copy of its superblock the filesystem was opened by, where [`OpenOptions::superblock`]
+    /// named one, and `None` where it was opened by its first.
+    #[must_use]
+    pub fn superblock_copy(&self) -> Option<SuperblockCopy> {
+        self.by_copy.as_deref().map(|by| by.copy)
+    }
+
     /// Whether the filesystem was left needing recovery: its superblock on disk carries
     /// `needs_recovery`, so its journal holds committed transactions that have not reached
-    /// their homes. [`journal_replay`](Self::journal_replay) says what became of them.
+    /// their homes. Of a filesystem opened by a copy of its superblock, whether its journal holds
+    /// any, since a copy does not record it. [`journal_replay`](Self::journal_replay) says what became of them.
     #[must_use]
     pub fn needs_recovery(&self) -> bool {
         self.needs_recovery
@@ -8284,10 +8863,15 @@ impl<R: Read + Seek> Reader<R> {
             .journal
             .as_deref()
             .is_some_and(|j| matches!(j.outcome, Outcome::AsOnDisk));
-        if !as_on_disk && (self.needs_recovery || self.state_on_disk & STATE_CLEAN == 0) {
+        // A copy's state is that of when it was written, and says nothing of the last driver.
+        let state = match self.by_copy {
+            None => self.state_on_disk,
+            Some(_) => STATE_CLEAN,
+        };
+        if !as_on_disk && (self.needs_recovery || state & STATE_CLEAN == 0) {
             out.push(ReadError::NotCleanlyUnmounted);
         }
-        if self.state_on_disk & STATE_ERRORS != 0 {
+        if state & STATE_ERRORS != 0 {
             out.push(ReadError::ErrorsDetected);
         }
         out

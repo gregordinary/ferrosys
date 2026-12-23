@@ -118,6 +118,32 @@ fuzz_target!(|data: &[u8]| {
         }
     }
 
+    // By the superblock copy in block group 1, whose place the first superblock's own fields
+    // give, so an input that keeps the two in step reaches the choice between the first
+    // descriptor table and the copy's, and the reads that follow a copy's descriptor.
+    let field = |at: usize| {
+        let bytes = data.get(1024 + at..1024 + at + 4)?;
+        Some(u64::from(u32::from_le_bytes(bytes.try_into().ok()?)))
+    };
+    if let (Some(first), Some(log @ 0..=6), Some(per_group)) = (field(20), field(24), field(32)) {
+        let copy = (first + per_group) * (1024 << log);
+        for policy in [ReadPolicy::Lenient, ReadPolicy::Strict] {
+            let options = OpenOptions::new()
+                .policy(policy)
+                .limits(limits)
+                .superblock(copy);
+            let Ok(mut reader) = Reader::open_with(Cursor::new(data), &options) else {
+                continue;
+            };
+            let _ = reader.scan();
+            let _ = reader.verify_checksums();
+            let _ = reader.walk();
+            for number in 0..64 {
+                let _ = reader.inode_allocation(number);
+            }
+        }
+    }
+
     // At a nonzero base offset, exercising the base-relative accessors that read a
     // filesystem embedded inside a larger image.
     if let Ok(mut reader) = Reader::open_with(

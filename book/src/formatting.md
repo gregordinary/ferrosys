@@ -1062,6 +1062,32 @@ Recovery stops at the journal. A mount also clears the orphan list, deleting fil
 unlinked while still open. Those files are unreachable from the tree, so a walk never meets
 them.
 
+### A filesystem without its first superblock
+
+An ext filesystem keeps copies of its superblock in later block groups. Where the first one is
+lost, `OpenOptions::superblock` opens the filesystem by the copy at the byte it names, counted
+from the start of the filesystem:
+
+```rust,ignore
+# extern crate ferrosys;
+let options = OpenOptions::new().superblock(134_217_728);
+let reader = Reader::open_with(image, &options)?;
+let copy = reader.superblock_copy().expect("opened by a copy");
+println!("block group {}, uuid {:02x?}", copy.group, reader.superblock().uuid);
+```
+
+A copy is held to its own account of where it lies. A byte where the two disagree is
+`ReadError::NoSuperblockCopy` under either policy. A copy another filesystem left on the device
+can hold together, so compare the identifier with the one you expect.
+
+A copy's shape of the filesystem is right, and its counts, times and state are as old as it is.
+`SuperblockCopy::replaced` is true where the journal held the first superblock and its replay
+put that one in place. A scan reports the read as `ReadError::ReadByCopy`.
+
+A copy does not record that a journal needs replaying, so the journal is asked. One that does
+not read is `ReadError::JournalUnread`. `ReadPolicy::Strict` refuses the filesystem for it, and
+a scan reports it under `ReadPolicy::Lenient`.
+
 ### Writing the tree back out
 
 With the `dir` feature enabled, on Linux, `DirectorySink` is the same thing as a tree on

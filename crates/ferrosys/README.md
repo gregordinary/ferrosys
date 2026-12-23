@@ -192,6 +192,9 @@ print!("{}", String::from_utf8_lossy(&reader.read_data(&node)?));
   from the filesystem, so the kernel journals writes from the first mount. The reader
   replays a journal left needing recovery, in memory, and writes nothing. A filesystem off a
   machine that crashed therefore reads as a mount presents it.
+- **Reading by a superblock copy**. A filesystem whose first superblock and descriptor table
+  are overwritten opens by a copy further in. Its files are read as their inodes stand, and
+  each inode is held to its checksum.
 - **An orphan file** (`orphan_file`). The inodes awaiting deletion live in a dedicated
   file, so concurrent deletions share no list.
 - **A robust reader**. It parses an image over any `Read + Seek` source at any byte

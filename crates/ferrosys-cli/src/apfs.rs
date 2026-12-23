@@ -46,6 +46,19 @@ pub fn open_choosing(
     said: &Cell<bool>,
     family: Option<Family>,
 ) -> Result<FsReader<File>, Error> {
+    // A copy of a superblock is ext's alone, and it is named where the start of the filesystem is
+    // lost, so what the start holds is not asked: another filesystem or a table may be there.
+    let family = match (choice.superblock, family) {
+        (Some(_), Some(other)) if other != Family::Ext => {
+            return Err(Error::NotForFamily {
+                option: "--superblock",
+                family: other.as_str(),
+                reason: "the copies it names are of an ext filesystem's superblock",
+            });
+        }
+        (Some(_), _) => Some(Family::Ext),
+        (None, family) => family,
+    };
     let detect = span.detect_options();
     let not_one = |source: DetectError| Error::NotAFilesystem {
         path: path.to_string(),
@@ -104,7 +117,7 @@ pub fn open_choosing(
                 },
             });
     }
-    if choice.no_replay {
+    if choice.no_replay || choice.superblock.is_some() {
         if found != Family::Ext {
             return Err(Error::NotForFamily {
                 option: "--no-replay",
@@ -113,14 +126,23 @@ pub fn open_choosing(
                          stands",
             });
         }
-        let ext = ferrosys::ext::OpenOptions::new()
-            .common(*options)
-            .recovery(ferrosys::ext::JournalRecovery::AsOnDisk);
+        let mut ext = ferrosys::ext::OpenOptions::new().common(*options);
+        if choice.no_replay {
+            ext = ext.recovery(ferrosys::ext::JournalRecovery::AsOnDisk);
+        }
+        ext.superblock = choice.superblock;
         return ferrosys::ext::Reader::open_with(file, &ext)
             .map(FsReader::Ext)
             .map_err(|source| match &unclaimed {
-                Some(unclaimed) => not_one(unclaimed.clone()),
-                None => Error::Ext {
+                _ if matches!(source, ferrosys::ext::ReadError::NoSuperblockCopy { .. }) => {
+                    Error::NoSuperblockCopy {
+                        path: path.to_string(),
+                        source,
+                    }
+                }
+                // Whether the start of the image is ext's says nothing of a copy that is.
+                Some(unclaimed) if choice.superblock.is_none() => not_one(unclaimed.clone()),
+                _ => Error::Ext {
                     path: path.to_string(),
                     source,
                 },

@@ -59,7 +59,7 @@ filesystem could be formed at all:
 | Code | Meaning                                                              |
 | ---- | -------------------------------------------------------------------- |
 | `0`  | The command did what it was asked, and any filesystem it read is sound. |
-| `1`  | The command did what it was asked, by reading the filesystem on past what `--strict` refuses, or by reading deleted files that are not all there, or whose clusters are not all known to be free. |
+| `1`  | The command did what it was asked, by reading the filesystem on past what `--strict` refuses, or by a copy of its superblock, or by reading deleted files that are not all there, or whose clusters are not all known to be free. |
 | `4`  | A filesystem was read, and it is bad. Or a run wrote or read an image that is not the one `--check-manifest` records. |
 | `8`  | The command could not be carried out. The host got in the way, the bytes are no filesystem, a cap stopped a read, or the request is beyond the build or family. |
 | `16` | The command line could not be understood.                              |
@@ -1023,6 +1023,11 @@ The record of the shutdown is a conformance finding there, and `--fail-on confor
 The journal itself is still checked, and `inspect` reports one that is missing or damaged.
 An image of another family is refused by name.
 
+An ext filesystem keeps copies of its superblock, and `--superblock N` opens it by the copy at
+byte N. It is how `inspect` and `extract` read one whose first superblock is lost.
+[A filesystem without its first superblock](#a-filesystem-without-its-first-superblock) says
+where the copies are and what they record.
+
 A filesystem a driver had mounted and did not unmount cleanly is reported the same way in
 every family. A scan gives one cosmetic finding, and its words are the same for all five:
 `the filesystem was not cleanly unmounted, so its metadata may not describe its contents`.
@@ -1330,7 +1335,8 @@ $ ferrosys inspect --json rootfs.img
 ```
 
 The head is six fields and the findings. The body under `"ext"` carries the superblock, with
-its `clean` and `errors` state. It also carries the feature names split by word, the unknown
+its `clean` and `errors` state. Both are null for a filesystem read by a copy of the superblock,
+which `superblock_copy` then names. It also carries the feature names split by word, the unknown
 feature bits, the journal recovery, and with `--groups` every group descriptor. The unknown
 bits are reported whether or not there are any. An image carrying a feature the tool does
 not know can therefore never read as one it understood.
@@ -1702,7 +1708,8 @@ listing a directory names the directory.
 A status of 1 means every file was written. A status of 4 means the run stopped, and what it
 wrote is short.
 
-A `--list --json` or `--stat --json` document ends with three fields:
+A `--list --json` or `--stat --json` document ends with three fields. A read by a copy of the
+superblock has a `superblock_copy` before them, with its `offset` and `group`:
 
 - `lenient` is whether `--strict` would have refused the run.
 - `deviations` is how many deviations the read went on past.
@@ -1724,6 +1731,59 @@ ferrosys extract --no-replay --check-manifest replayed.manifest disk.img
 ```
 
 A run that says nothing, and exits 0, read an image it could hold to its format entirely.
+
+### A filesystem without its first superblock
+
+An ext filesystem is opened by the superblock at byte 1024. Where that is overwritten, the
+image is no filesystem to `detect`. The filesystem holds copies of the superblock further in,
+and `--superblock N` opens it by the one at byte N:
+
+```console
+ferrosys extract --superblock 134217728 damaged.img --to-tar rescued.tar
+```
+
+It names the copy on the standard error:
+
+```text
+ferrosys: damaged.img: read by the superblock copy at byte 134217728, in block group 1, and not by the filesystem's first superblock
+```
+
+N counts from the start of the filesystem. With `--partition` or `--offset`, that is where the
+partition or the offset begins. The first copy is where the second block group begins:
+
+| Block size | First copy  | Next copy    |
+| ---------- | ----------- | ------------ |
+| 1024       | `8389632`   | `25166848`   |
+| 2048       | `33554432`  | `100663296`  |
+| 4096       | `134217728` | `402653184`  |
+
+These are the places of the usual layout, with as many blocks in a group as a block has bits.
+A filesystem smaller than one group has no copy. A byte that holds none is named with what is
+there instead, and the run exits 8.
+
+The image is read as ext, whatever its start holds by then. Compare the identifier `inspect`
+prints with the one you expect. A disk formatted twice can hold copies of both filesystems, and
+each opens the filesystem it belongs to.
+
+What a read by a copy takes from where:
+
+- **The files** come from their own inodes and blocks. They are as current as they were when
+  the first superblock was lost.
+- **The journal** says whether it holds writes to replay, since a copy does not record it. Where
+  the journal does not read, `--strict` refuses the filesystem.
+- **A group's descriptor** is the first table's where that holds to its checksum. Otherwise it
+  is a copy's, which says where the group's inodes are.
+- **Each inode** is held to its checksum. An ext3 filesystem records none, so damage in one of
+  its inodes can go unseen.
+
+A copy is written when the filesystem is made or resized, and the kernel leaves it alone after
+that. So `inspect` says `Counts and times as of:` in its report, and `when the copy was written`
+where the counts are that old. It gives the state as not recorded, for the same reason. Where
+the journal held the first superblock, the counts are the journal's and the line says so.
+
+The run exits 1, with `--strict` or without it, because the first superblock was not what it
+read. `--strict` still refuses everything else it would. `inspect` reports the read by a copy as
+a conformance finding, and whatever is wrong with the first superblock as another.
 
 ### What a filesystem does not record
 

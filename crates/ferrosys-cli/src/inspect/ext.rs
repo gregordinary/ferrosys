@@ -12,8 +12,8 @@ use ferrosys::ext::ondisk::{
     STATE_ERRORS, SuperBlock, unpadded,
 };
 use ferrosys::ext::{
-    FeatureSet, HashSignedness, HashVersion, Incompat, JournalReplay, Reader, compat_name,
-    incompat_name, ro_compat_name,
+    FeatureSet, HashSignedness, HashVersion, Incompat, JournalReplay, Reader, SuperblockCopy,
+    compat_name, incompat_name, ro_compat_name,
 };
 
 use crate::args::InspectArgs;
@@ -78,6 +78,7 @@ pub fn report(
         state: reader.state_on_disk(),
         needed: reader.needs_recovery(),
         replay: reader.journal_replay().copied(),
+        copy: reader.superblock_copy(),
     };
     let sb = reader.superblock();
 
@@ -106,16 +107,20 @@ pub fn report(
 }
 
 /// How the last driver to have the filesystem left it, for the report: the state word on
-/// disk, and what became of a journal needing recovery.
+/// disk, and what became of a journal needing recovery. And the copy of its superblock it is
+/// read by, where that is not the first, since a copy says nothing of the last driver.
 #[derive(Clone, Copy)]
 struct Recovery {
     /// The superblock's state word as it sits on disk, before any replay — the word
     /// `dumpe2fs` reads.
     state: u16,
-    /// Whether the superblock on disk carries `needs_recovery`.
+    /// Whether the filesystem needs recovery, by its superblock or, read by a copy of it, by
+    /// its journal.
     needed: bool,
     /// What replaying the journal applied, where it was replayed.
     replay: Option<JournalReplay>,
+    /// The copy of the superblock the filesystem is read by.
+    copy: Option<SuperblockCopy>,
 }
 
 /// The state word in `dumpe2fs`'s words: `clean` or `not clean` for the clean bit, and
@@ -282,6 +287,25 @@ fn table(
     let mut rows = render::Rows::report();
     let mut line = |k: &str, v: String| rows.row(k, v);
 
+    if let Some(copy) = recovery.copy {
+        line(
+            "Superblock read:",
+            format!(
+                "the copy at byte {}, in block group {}",
+                copy.offset, copy.group
+            ),
+        );
+        // What a copy says of the filesystem's shape holds, and the rest is as old as it is.
+        line(
+            "Counts and times as of:",
+            if copy.replaced {
+                "the superblock the journal holds"
+            } else {
+                "when the copy was written"
+            }
+            .to_string(),
+        );
+    }
     let volume = unpadded(&sb.volume_name);
     line(
         "Filesystem volume name:",
@@ -309,7 +333,13 @@ fn table(
             .collect();
         line("Unknown feature bits:", named.join(", "));
     }
-    line("Filesystem state:", state_text(recovery.state));
+    line(
+        "Filesystem state:",
+        match recovery.copy {
+            Some(_) => "not recorded in a superblock copy".to_string(),
+            None => state_text(recovery.state),
+        },
+    );
     line(
         "Errors behavior:",
         match sb.errors {
@@ -486,8 +516,13 @@ fn json(
     s.bytes("volume_name", unpadded(&sb.volume_name));
     s.str("uuid", &render::uuid(&sb.uuid));
     s.u64("magic", u64::from(sb.magic));
-    s.bool("clean", recovery.state & STATE_CLEAN != 0);
-    s.bool("errors", recovery.state & STATE_ERRORS != 0);
+    // A copy records neither, so they are null rather than what the format left in it.
+    for (name, bit) in [("clean", STATE_CLEAN), ("errors", STATE_ERRORS)] {
+        match recovery.copy {
+            Some(_) => s.raw(name, "null"),
+            None => s.bool(name, recovery.state & bit != 0),
+        }
+    }
     s.u64("errors_behavior", u64::from(sb.errors));
     s.u64("os", u64::from(sb.creator_os));
     s.u64("block_size", u64::from(feature.block_size));
@@ -568,6 +603,13 @@ fn json(
     let (transactions, blocks, skipped) = recovery
         .replay
         .map_or((0, 0, 0), |r| (r.transactions, r.blocks, r.skipped));
+    if let Some(copy) = recovery.copy {
+        let mut c = ext.obj("superblock_copy");
+        c.u64("offset", copy.offset);
+        c.u64("group", u64::from(copy.group));
+        c.bool("replaced", copy.replaced);
+        c.end();
+    }
     let mut j = ext.obj("journal_recovery");
     j.bool("needed", recovery.needed);
     j.bool("replayed", recovery.replay.is_some());

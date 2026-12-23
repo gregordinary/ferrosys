@@ -20,8 +20,8 @@
 //!
 //! - `0` — the command did what it was asked, and any filesystem it read is sound.
 //! - `1` — the command did what it was asked, and the filesystem it read departs from its
-//!   format where a strict read stops: what was written out may not be what the filesystem
-//!   was given.
+//!   format where a strict read stops, or was read by a copy of its superblock: what was
+//!   written out may not be what the filesystem was given.
 //! - `4` — a filesystem was read and it is bad.
 //! - `8` — the command could not be carried out: the host got in the way, the bytes given
 //!   are not a filesystem any compiled-in family reads, or an option named a concept the
@@ -107,7 +107,7 @@ pub mod exit {
     /// The command did what it was asked.
     pub const OK: u8 = 0;
     /// The command did what it was asked, from a filesystem read on past what a strict read
-    /// refuses.
+    /// refuses, or by a copy of its superblock.
     pub const DEVIATED: u8 = 1;
     /// A filesystem was read, and it is bad; or a run wrote or read an image that is not the
     /// one `--check-manifest` records.
@@ -124,8 +124,9 @@ pub enum Outcome {
     /// Any filesystem the run read is one a strict read accepts, as far as the run read it.
     Sound,
     /// The run was carried out in full, and what it read may not be what the filesystem was
-    /// given: it read on past what a strict read refuses, or it read deleted files that are not
-    /// all there or whose clusters are not all known to be free.
+    /// given: it read on past what a strict read refuses, it read by a copy of the superblock,
+    /// or it read deleted files that are not all there or whose clusters are not all known to be
+    /// free.
     Deviated,
 }
 
@@ -295,6 +296,16 @@ pub enum Error {
         /// The file that was opened.
         path: String,
         /// What the filesystem refused.
+        #[source]
+        source: ReadError,
+    },
+    /// `--superblock` names a byte that holds no copy of the filesystem's superblock, which says
+    /// nothing of a filesystem the image may hold.
+    #[error("{path}: {source}")]
+    NoSuperblockCopy {
+        /// The file that was opened.
+        path: String,
+        /// What is at the byte instead.
         #[source]
         source: ReadError,
     },
@@ -853,6 +864,7 @@ impl Error {
             | Error::NotDetected { .. }
             | Error::PastBudget { .. }
             | Error::NotExt { .. }
+            | Error::NoSuperblockCopy { .. }
             | Error::IdentityNotExt { .. }
             | Error::NotAFilesystem { .. }
             | Error::NotForFamily { .. }
@@ -1309,8 +1321,8 @@ filesystems:
 exit codes (as e2fsck's):
   0   the command did what it was asked, and any filesystem it read is sound
   1   the command did what it was asked, by reading the filesystem on past what --strict
-      refuses, or by reading deleted files that are not all there, or whose clusters are
-      not all known to be free
+      refuses, or by a copy of its superblock, or by reading deleted files that are not all
+      there, or whose clusters are not all known to be free
   4   a filesystem was read and it is bad, or a run wrote or read an image that is not the
       one --check-manifest records
   8   the command could not be carried out
@@ -1761,6 +1773,10 @@ options:
                        in memory, and the read is what a mount presents. What is read
                        then may be short of the filesystem's last writes, so a strict
                        read refuses it
+  --superblock N       (ext) open the filesystem by the copy of its superblock at byte N
+                       of it, for one whose first superblock is lost. The image is read
+                       as ext, whatever else claims it. The report names the
+                       copy, whose counts, times and state may be out of date
   --json               report as JSON rather than as text
   --sarif              report the scan's findings as a SARIF 2.1.0 log, for a static-
                        analysis or forensic pipeline; reports findings alone, not the
@@ -1935,6 +1951,11 @@ options:
                        in memory, and the read is what a mount presents. What is read
                        then may be short of the filesystem's last writes, so a strict
                        read refuses it
+  --superblock N       (ext) open the filesystem by the copy of its superblock at byte N
+                       of it, for one whose first superblock is lost. The image is read
+                       as ext, whatever else claims it. A run by a copy
+                       names it on the standard error and exits 1, with --strict or
+                       without it
   --max-file-bytes N   refuse to read a file larger than N bytes. A file's size is the
                        image's own claim, and a sparse file legitimately dwarfs the
                        filesystem holding it, so nothing structural bounds one file's.
