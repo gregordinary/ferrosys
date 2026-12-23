@@ -323,12 +323,14 @@ fn put_table(o: &mut Object<'_>, table: &Table, listed: &[(&Partition, Option<Ve
         a.str("severity", anomaly.severity.as_str());
         a.u64("offset", anomaly.offset);
         a.str("detail", &anomaly.detail);
-        // The partitions another reading of the disk names: a hybrid MBR's other records, or
-        // a stale GPT's partitions.
+        // The partitions another reading of the disk names, in that reading's own words: a hybrid
+        // MBR's other records, a stale GPT's partitions, what only a GPT's backup lists, or the
+        // region an unused entry still names.
         let mut named = a.arr("partitions");
         for partition in &anomaly.partitions {
             let mut p = named.obj();
             put_region(&mut p, partition);
+            put_entry(&mut p, &partition.entry);
             p.end();
         }
         named.end();

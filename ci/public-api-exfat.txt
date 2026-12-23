@@ -1601,6 +1601,7 @@ pub ferrosys::partition::AnomalyKind::BackupHeader
 pub ferrosys::partition::AnomalyKind::BackupPlacement
 pub ferrosys::partition::AnomalyKind::Chain
 pub ferrosys::partition::AnomalyKind::ChainLayout
+pub ferrosys::partition::AnomalyKind::DuplicateGuid
 pub ferrosys::partition::AnomalyKind::HeadersDisagree
 pub ferrosys::partition::AnomalyKind::HybridMbr
 pub ferrosys::partition::AnomalyKind::MapCount
@@ -1611,6 +1612,8 @@ pub ferrosys::partition::AnomalyKind::Overlap
 pub ferrosys::partition::AnomalyKind::PastEnd
 pub ferrosys::partition::AnomalyKind::PrimaryHeader
 pub ferrosys::partition::AnomalyKind::ProtectiveMbr
+pub ferrosys::partition::AnomalyKind::ReservedBytes
+pub ferrosys::partition::AnomalyKind::ResidualEntry
 pub ferrosys::partition::AnomalyKind::SecondExtended
 pub ferrosys::partition::AnomalyKind::SectorZero
 pub ferrosys::partition::AnomalyKind::StaleGpt

@@ -69,6 +69,16 @@
 //! and the Linux kernel reads no partition from one (observed). So detection reads it as a
 //! claim only where no filesystem claims the region.
 //!
+//! # What a table leaves behind
+//!
+//! A table can hold more than the partitions it lists, and each of these is an [`Anomaly`]:
+//! - an entry marked unused that is not empty, as removing a partition may leave one, with the
+//!   region it still names ([`ResidualEntry`](AnomalyKind::ResidualEntry));
+//! - a partition only a GPT's backup lists
+//!   ([`HeadersDisagree`](AnomalyKind::HeadersDisagree));
+//! - bytes in a GPT header's block where the specification has zeros
+//!   ([`ReservedBytes`](AnomalyKind::ReservedBytes)).
+//!
 //! # Bounds
 //!
 //! Every count a table holds is the image's own claim, and each is read within a bound:
@@ -300,7 +310,7 @@ pub enum AnomalyKind {
     /// was partitioned leaves it.
     BackupPlacement,
     /// A GPT's two headers are each valid and describe different tables. The primary is the
-    /// table.
+    /// table, and the anomaly lists each partition the backup lists and the primary does not.
     HeadersDisagree,
     /// A GPT's sector 0 holds no MBR: zeros, a filesystem's boot sector, or other bytes where
     /// the specification places the protective MBR. Detection reads such a GPT as a claim only
@@ -348,6 +358,16 @@ pub enum AnomalyKind {
     MapEnd,
     /// The structures of another scheme are present and refuse to read, beside this table.
     UnreadTable,
+    /// An entry marked unused still holds something, as one a partition was removed from may: a
+    /// GPT entry whose type is zero, an MBR record that counts no sectors, or a record of type zero
+    /// in front of a GPT. The anomaly lists the region it names, where it still names one.
+    ResidualEntry,
+    /// Two of a GPT's partitions have one `UniquePartitionGUID`. The anomaly is at each entry after
+    /// the first to hold it.
+    DuplicateGuid,
+    /// A GPT header's block holds something where the specification reserves it as zero: after the
+    /// header's 92 defined bytes, or in the four at byte 20.
+    ReservedBytes,
 }
 
 impl AnomalyKind {
@@ -374,6 +394,9 @@ impl AnomalyKind {
             AnomalyKind::MapCount => "map count",
             AnomalyKind::MapEnd => "map end",
             AnomalyKind::UnreadTable => "unread table",
+            AnomalyKind::ResidualEntry => "residual entry",
+            AnomalyKind::DuplicateGuid => "duplicate guid",
+            AnomalyKind::ReservedBytes => "reserved bytes",
         }
     }
 
@@ -389,7 +412,10 @@ impl AnomalyKind {
             | AnomalyKind::ChainLayout
             | AnomalyKind::Untyped
             | AnomalyKind::OverTable
-            | AnomalyKind::SecondExtended => Severity::Conformance,
+            | AnomalyKind::SecondExtended
+            | AnomalyKind::ResidualEntry
+            | AnomalyKind::DuplicateGuid
+            | AnomalyKind::ReservedBytes => Severity::Conformance,
             AnomalyKind::PrimaryHeader
             | AnomalyKind::BackupHeader
             | AnomalyKind::HeadersDisagree
@@ -420,8 +446,14 @@ pub struct Anomaly {
     pub offset: u64,
     /// A description, naming the fields and values involved.
     pub detail: String,
-    /// The partitions another reading of the disk names, where the anomaly is one: a hybrid
-    /// MBR's other records, or a stale GPT's partitions. Empty otherwise.
+    /// The partitions another reading of the disk names, where the anomaly is one, each in that
+    /// reading's own words. Empty otherwise.
+    ///
+    /// - A hybrid MBR's other records, and a stale GPT's partitions.
+    /// - Each partition a GPT's backup lists that its primary does not list the same, by number,
+    ///   region, type, GUID, attributes and name.
+    /// - The region a residual entry still names. An MBR record whose count of sectors is gone has
+    ///   a [`len`](Partition::len) of zero, and one in an EBR has its slot there for a number.
     pub partitions: Vec<Partition>,
 }
 
@@ -439,7 +471,8 @@ impl Anomaly {
 }
 
 /// An anomaly as a message names it, in the form a [`Finding`](crate::Finding) takes: its kind,
-/// its severity, where it is and what it is, as `stale gpt (conformance) at byte 512: …`.
+/// its severity, where it is and what it is, as `stale gpt (conformance) at byte 512: …`. The
+/// partitions it lists follow, as a [`Table`] writes its own.
 impl std::fmt::Display for Anomaly {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
@@ -449,7 +482,11 @@ impl std::fmt::Display for Anomaly {
             self.severity.as_str(),
             self.offset,
             self.detail
-        )
+        )?;
+        if !self.partitions.is_empty() {
+            write!(f, ":{}", Regions(&self.partitions))?;
+        }
+        Ok(())
     }
 }
 
@@ -558,6 +595,23 @@ impl std::fmt::Display for Claims<'_> {
 /// The most partitions of one table a message names.
 const LISTED: usize = 16;
 
+/// Partitions as a message names them: a space, the number and region of each of the first
+/// [`LISTED`], and a count of the rest.
+struct Regions<'a>(&'a [Partition]);
+
+impl std::fmt::Display for Regions<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (at, p) in self.0.iter().take(LISTED).enumerate() {
+            let sep = if at == 0 { " " } else { ", " };
+            write!(f, "{sep}{} at {} for {} bytes", p.number, p.offset, p.len)?;
+        }
+        if let Some(more) = self.0.len().checked_sub(LISTED).filter(|&n| n > 0) {
+            write!(f, ", and {more} more")?;
+        }
+        Ok(())
+    }
+}
+
 /// A table as a message names it: its scheme and its block, then the number and region of each
 /// of its first sixteen partitions, as `gpt at 512 bytes a block: 1 at 1048576 for 8388608
 /// bytes`, and a count of the rest.
@@ -575,14 +629,7 @@ impl std::fmt::Display for Table {
         if self.partitions.is_empty() {
             f.write_str(" no partitions")?;
         }
-        for (at, p) in self.partitions.iter().take(LISTED).enumerate() {
-            let sep = if at == 0 { " " } else { ", " };
-            write!(f, "{sep}{} at {} for {} bytes", p.number, p.offset, p.len)?;
-        }
-        if let Some(more) = self.partitions.len().checked_sub(LISTED).filter(|&n| n > 0) {
-            write!(f, ", and {more} more")?;
-        }
-        Ok(())
+        write!(f, "{}", Regions(&self.partitions))
     }
 }
 
@@ -1041,6 +1088,12 @@ pub(crate) mod tests {
             AnomalyKind::MapCount,
             AnomalyKind::MapEnd,
             AnomalyKind::UnreadTable,
+            AnomalyKind::ChainLayout,
+            AnomalyKind::Untyped,
+            AnomalyKind::OverTable,
+            AnomalyKind::ResidualEntry,
+            AnomalyKind::DuplicateGuid,
+            AnomalyKind::ReservedBytes,
         ];
         let words: std::collections::BTreeSet<&str> = kinds.iter().map(|k| k.as_str()).collect();
         assert_eq!(words.len(), kinds.len(), "{words:?}");
@@ -1054,6 +1107,17 @@ pub(crate) mod tests {
         assert_eq!(
             anomaly.to_string(),
             "backup placement (conformance) at byte 4096: the detail"
+        );
+        // The partitions it lists follow, as a table's do.
+        let mut listing = anomaly;
+        listing.partitions = locate(Cursor::new(mbr_disk(4 << 20, &[(2, 0x83, 2048, 2048)])))
+            .expect("an MBR")
+            .partitions;
+        assert!(
+            listing
+                .to_string()
+                .ends_with(": the detail: 2 at 1048576 for 1048576 bytes"),
+            "{listing}"
         );
     }
 

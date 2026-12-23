@@ -1150,6 +1150,12 @@ fn edit_entry(built: &Built, image: &mut [u8], number: u32, field: usize, value:
     }
 }
 
+/// Zero the type and the count of the record at `at`, and leave the rest of it.
+fn blank_record(image: &mut [u8], at: usize) {
+    image[at + 4] = 0;
+    put_u32(image, at + 12, 0);
+}
+
 /// Sector 0 from byte 440 of a disk `sfdisk` writes from `script`: the disk signature, the four
 /// records and the boot signature, laid over `image` as a second tool would lay them.
 fn splice_mbr(image: &mut [u8], script: &str) {
@@ -1488,6 +1494,150 @@ const DAMAGE: &[Damage] = &[
                 let last = clipped.last_mut().expect("a partition");
                 last.len = (768 << 10) - last.offset;
                 assert_eq!(got.partitions, clipped);
+            },
+        },
+    },
+    Damage {
+        name: "gpt-residual-entry",
+        base: Base::Gpt("gpt-3"),
+        // Entry 2 with its type zeroed in both arrays, and nothing else of it.
+        damage: |clean, image| {
+            edit_entry(clean, image, 2, 0, 0);
+            edit_entry(clean, image, 2, 8, 0);
+        },
+        expect: Expect::Read {
+            scheme: Scheme::Gpt,
+            anomalies: &[(AnomalyKind::ResidualEntry, CONFORMANCE)],
+            check: |clean, got| {
+                assert_eq!(regions(&got.partitions), [(1, 100, 256), (4, 1124, 891)]);
+                assert_eq!(got.anomalies[0].offset, 2 * 512 + 128);
+                let (left, was) = (&got.anomalies[0].partitions[0], &clean.table.partitions[1]);
+                assert_eq!(
+                    (left.number, left.offset, left.len),
+                    (2, was.offset, was.len)
+                );
+                let words = |p: &partition::Partition| match &p.entry {
+                    Entry::Gpt {
+                        unique_guid,
+                        attributes,
+                        name,
+                        ..
+                    } => (*unique_guid, *attributes, name.clone()),
+                    _ => panic!("a GPT entry"),
+                };
+                assert_eq!(words(left), words(was));
+            },
+        },
+    },
+    Damage {
+        name: "gpt-backup-only",
+        base: Base::Gpt("gpt-3"),
+        // Entry 4 zeroed whole in the primary's array, and the primary sealed again.
+        damage: |clean, image| {
+            let block = clean.table.block_size as usize;
+            image[2 * block + 3 * 128..2 * block + 4 * 128].fill(0);
+            seal_array(image, headers(clean)[0], block);
+        },
+        expect: Expect::Read {
+            scheme: Scheme::Gpt,
+            anomalies: &[(AnomalyKind::HeadersDisagree, INTEGRITY)],
+            check: |clean, got| {
+                assert_eq!(got.partitions, clean.table.partitions[..2]);
+                assert_eq!(got.anomalies[0].partitions, clean.table.partitions[2..]);
+            },
+        },
+    },
+    Damage {
+        name: "gpt-duplicate-guid",
+        base: Base::Gpt("gpt-3"),
+        // Entry 2 given entry 1's UniquePartitionGUID, in both arrays.
+        damage: |clean, image| {
+            for field in [16, 24] {
+                let first = get_u64(image, 2 * 512 + field);
+                edit_entry(clean, image, 2, field, first);
+            }
+        },
+        expect: Expect::Read {
+            scheme: Scheme::Gpt,
+            anomalies: &[(AnomalyKind::DuplicateGuid, CONFORMANCE)],
+            check: |clean, got| {
+                assert_eq!(regions(&got.partitions), regions(&clean.table.partitions));
+                assert_eq!(got.anomalies[0].offset, 2 * 512 + 128);
+            },
+        },
+    },
+    Damage {
+        name: "gpt-header-reserved",
+        base: Base::Gpt("gpt-7"),
+        // Text in the primary's block past its HeaderSize, which no CRC covers.
+        damage: |clean, image| {
+            let at = headers(clean)[0] + 1000;
+            image[at..at + 6].copy_from_slice(b"hidden");
+        },
+        expect: Expect::Read {
+            scheme: Scheme::Gpt,
+            anomalies: &[(AnomalyKind::ReservedBytes, CONFORMANCE)],
+            check: |clean, got| {
+                same(clean, got);
+                assert_eq!(got.anomalies[0].offset, 4096 + 1000);
+                assert!(got.anomalies[0].detail.contains("holds 6 bytes"));
+            },
+        },
+    },
+    Damage {
+        name: "mbr-residual-record",
+        base: Base::Mbr("mbr-9"),
+        // Record 1 with its type and its count zeroed.
+        damage: |_, image| blank_record(image, 446),
+        expect: Expect::Read {
+            scheme: Scheme::Mbr,
+            anomalies: &[(AnomalyKind::ResidualEntry, CONFORMANCE)],
+            check: |clean, got| {
+                assert_eq!(got.partitions, clean.table.partitions[1..]);
+                let left = &got.anomalies[0].partitions[0];
+                assert_eq!(
+                    (left.number, left.offset, left.len),
+                    (1, clean.table.partitions[0].offset, 0)
+                );
+            },
+        },
+    },
+    Damage {
+        name: "mbr-residual-logical",
+        base: Base::Mbr("mbr-9"),
+        // The last logical partition's record with its type and its count zeroed.
+        damage: |clean, image| {
+            let extended = extended_start(clean);
+            let second = next_ebr(image, extended, extended);
+            let third = next_ebr(image, second, extended);
+            blank_record(image, third as usize * 512 + 446);
+        },
+        expect: Expect::Read {
+            scheme: Scheme::Mbr,
+            anomalies: &[(AnomalyKind::ResidualEntry, CONFORMANCE)],
+            check: |clean, got| {
+                let (last, rest) = clean.table.partitions.split_last().expect("a partition");
+                assert_eq!(got.partitions, rest);
+                let left = &got.anomalies[0].partitions[0];
+                assert_eq!((left.offset, left.len), (last.offset, 0));
+            },
+        },
+    },
+    Damage {
+        name: "mbr-residual-link",
+        base: Base::Mbr("mbr-9"),
+        // The first EBR's link with its type and its count zeroed, which ends the chain there.
+        damage: |clean, image| {
+            blank_record(image, extended_start(clean) as usize * 512 + 446 + 16);
+        },
+        expect: Expect::Read {
+            scheme: Scheme::Mbr,
+            anomalies: &[(AnomalyKind::ResidualEntry, CONFORMANCE)],
+            check: |clean, got| {
+                assert_eq!(got.partitions, clean.table.partitions[..5]);
+                let extended = extended_start(clean);
+                let second = next_ebr(&clean.image, extended, extended);
+                assert_eq!(got.anomalies[0].partitions[0].offset, second * 512);
             },
         },
     },
@@ -1886,7 +2036,7 @@ const SEED_CORPUS: &str = "partition_locate";
 
 /// The rows committed as seeds: a GPT at each block size, an MBR chain and an empty one, an APM,
 /// and the damage rows that reach each reading of two structures at once.
-const SEEDS: [&str; 10] = [
+const SEEDS: [&str; 14] = [
     "gpt-3",
     "gpt-7",
     "mbr-9",
@@ -1895,6 +2045,10 @@ const SEEDS: [&str; 10] = [
     "gpt-my-lba",
     "gpt-hybrid",
     "gpt-stale",
+    "gpt-residual-entry",
+    "gpt-backup-only",
+    "gpt-header-reserved",
+    "mbr-residual-link",
     "mbr-chain-loop",
     "apm-beside-mbr",
 ];

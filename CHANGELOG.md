@@ -295,7 +295,12 @@ These are the changes a caller can see:
   `Untyped`, and a record from sector 0 beside others, as a hybrid ISO image holds, with one of
   kind `OverTable`. Partitions that overlap are an anomaly in every scheme. What a table holds out
   of the ordinary, a GPT's damaged or misplaced backup header, a hybrid MBR or a stale GPT behind
-  an MBR among it, is a `partition::Anomaly`. Two tables claiming one disk are
+  an MBR among it, is a `partition::Anomaly`. So is what a removed or hidden partition leaves in
+  the table. An unused entry that is not empty is one of kind `ResidualEntry`, with the region it
+  still names. Two sound copies of a GPT that differ are `HeadersDisagree`, with each partition the
+  backup lists and the primary does not. A GPT partition with another's GUID is `DuplicateGuid`,
+  and bytes in a GPT header's block where the specification has zeros are `ReservedBytes`. Two
+  tables claiming one disk are
   `LocateError::Ambiguous`, each listed with its partitions. A `Table` and an `Anomaly` display as
   a message names them, and `AnomalyKind::as_str` and `Role::as_str` give their words.
 - **`DetectOptions::block_size` and `partition::LogicalBlock`** name the logical block a GPT or an
@@ -306,7 +311,7 @@ These are the changes a caller can see:
   number the table does not list is refused with the ones it does, and a manifest records the
   option and the partition's bytes. `detect --json` holds a whole disk's `table`: each partition's
   region, its type, name and the fields its scheme keeps, what it holds, and the table's
-  anomalies.
+  anomalies. A region an anomaly lists has the same fields.
 - **`--block-size N`** on the same four verbs names the logical block a GPT or an MBR in the image
   counts in, as a device of that block is read: an MBR that macOS's tools wrote on a device of
   4096 bytes a block reads with `--block-size 4096`. The hint names it where the command line gave

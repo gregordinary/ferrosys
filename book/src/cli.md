@@ -2296,12 +2296,40 @@ table met at `--offset`, since `--partition` numbers the partitions of the table
 the file. The standard error names what the disk's table holds out of the ordinary, such as a
 damaged backup header.
 
+A table can also hold traces of a partition it does not list, and the standard error names each
+with the bytes it covers:
+
+- **An unused entry that is not empty**, `residual entry`. A GPT entry whose type alone was zeroed
+  keeps its region, its GUID and its name. An MBR record whose type and count were zeroed keeps
+  its start, so its region has a length of zero. A record in the chain of an extended partition
+  can keep one as well, and there its number is its slot in its own sector.
+- **A partition only the backup lists**, under `headers disagree`. A GPT is stored twice, and
+  where the two sound copies differ the primary is the table. Each partition the backup lists
+  otherwise is named.
+- **A GUID two partitions share**, `duplicate guid`. A partition's GUID is its own, so a second
+  one is a copy or an edit.
+- **Bytes where a GPT header's block has zeros**, `reserved bytes`. No checksum covers the end of
+  that block, so data can sit there unseen by the tools that check one.
+
+Here is `detect disk.img` on a GPT whose second entry had its type zeroed:
+
+```text
+gpt
+1 51200 131072 ext4
+ferrosys: disk.img: gpt table: residual entry (conformance) at byte 1152: entry 2 is of type zero, which marks it unused, and still holds the UniquePartitionGUID 5054A102-0000-4000-8000-000000000002, LBA 612 to 867, a name: 2 at 313344 for 131072 bytes
+```
+
+`--offset 313344 --length 131072` then reads what is there. Each of these can have an ordinary
+cause. A tool can clear one field of an entry and no more, or be stopped between the primary and
+the backup.
+
 A crafted table can name tens of thousands of regions, each holding a table as long. `detect`
 reads at most 2 GiB of what one disk's partitions hold. A partition it had not answered by then is
 `unread`, and `detect --partition N` reads it alone.
 
 `--json` gives a whole disk the family `partitioned` and the scheme as its variant. Its `table`
-holds the scheme, the block, each partition, and the table's `anomalies`. A partition carries its
+holds the scheme, the block, each partition, and the table's `anomalies`. An anomaly has a `kind`,
+a `severity`, an `offset`, a `detail`, and the `partitions` it names. A partition carries its
 `number`, `offset` and `length`, its `type` and `name`, and the fields its scheme keeps. Beside
 them are `family`, `variant` and `claims`, as `detect --json` answers for that region.
 

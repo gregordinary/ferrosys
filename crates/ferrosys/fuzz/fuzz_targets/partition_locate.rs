@@ -5,7 +5,7 @@
 //!
 //! - every partition's region ends inside the region read, a clipped one included, or is empty;
 //! - no two partitions of a table share a number, and [`Table::partition`] finds each by it;
-//! - an anomaly's severity is its kind's;
+//! - an anomaly's severity is its kind's, and each region it lists is inside the 64-bit range;
 //! - a block named is the one a GPT or an MBR is read in, and every table read so keeps the rules
 //!   above;
 //! - bytes past the region named are never read, so naming the input's own length as the region
@@ -48,6 +48,15 @@ fn hold(table: &Table, end: u64) {
     }
     for a in &table.anomalies {
         assert_eq!(a.severity, a.kind.severity());
+        for p in &a.partitions {
+            assert!(
+                p.len == 0 || p.offset.checked_add(p.len).is_some(),
+                "an anomaly's partition {} at {} for {} leaves the 64-bit range",
+                p.number,
+                p.offset,
+                p.len
+            );
+        }
     }
 }
 
@@ -88,12 +97,14 @@ fn gives_way(table: &Table) -> bool {
 
 /// Whether every region of `answer` is counted without reaching the 64-bit range's end, which
 /// a region moved further along could pass: a partition the table lists in full, inside the
-/// region, and none the table leaves out for its range.
-fn inside(answer: &Result<Table, LocateError>) -> bool {
+/// region, and none the table leaves out for its range. A partition an anomaly lists is clipped
+/// at `len` with no word of it, so one that ends there is counted out too.
+fn inside(answer: &Result<Table, LocateError>, len: u64) -> bool {
     tables(answer).iter().all(|t| {
-        t.anomalies
-            .iter()
-            .all(|a| !matches!(a.kind, AnomalyKind::PastEnd | AnomalyKind::OutOfRange))
+        t.anomalies.iter().all(|a| {
+            !matches!(a.kind, AnomalyKind::PastEnd | AnomalyKind::OutOfRange)
+                && a.partitions.iter().all(|p| p.offset + p.len < len)
+        })
     })
 }
 
@@ -143,7 +154,7 @@ fuzz_target!(|data: &[u8]| {
     for table in tables(&moved) {
         hold(table, SHIFT + len);
     }
-    if inside(&answer) {
+    if inside(&answer, len) {
         match (&answer, &moved) {
             (Ok(here), Ok(there)) => assert_eq!(relative(there, SHIFT), relative(here, 0)),
             (

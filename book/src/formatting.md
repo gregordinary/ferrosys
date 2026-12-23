@@ -3115,6 +3115,10 @@ block alone, as a device of that block is read. An Apple partition map records i
 A `Table` displays as the messages write it: its scheme, its block, and each partition's number
 and region. An `Anomaly` displays as a `Finding` does, its kind named by `AnomalyKind::as_str`.
 
+An anomaly's `partitions` are regions another reading of the disk names. They are how a caller
+reaches what the table does not list. One is a partition only a GPT's backup holds, and another is
+one whose entry was marked unused and not cleared. Each carries its `offset` and `len` as a listed one does.
+
 A table and a family both claiming one region, or two tables, is `DetectError::Ambiguous`,
 which lists the tables beside the families. A filesystem made over a whole partitioned disk can
 leave the GPT's backup header in its last sector. A GPT with no MBR in front of it gives way to

@@ -8732,9 +8732,13 @@ fn detect_lists_every_committed_disk_as_its_json_does_and_names_what_the_table_h
         "gpt-hybrid.img",
         "gpt-my-lba.img",
         "gpt-stale.img",
+        "gpt-residual-entry.img",
+        "gpt-backup-only.img",
+        "gpt-header-reserved.img",
         "mbr-10.img",
         "mbr-9.img",
         "mbr-chain-loop.img",
+        "mbr-residual-link.img",
     ] {
         let seed = partition_seed(name);
         let path = seed.to_str().expect("a text path");
@@ -8776,6 +8780,15 @@ fn detect_lists_every_committed_disk_as_its_json_does_and_names_what_the_table_h
         for anomaly in &table.anomalies {
             let kind = format!("\"kind\":\"{}\"", anomaly.kind.as_str());
             assert!(json.contains(&kind), "{name}: {json}");
+            // The regions another reading names are in the message as in the document.
+            for partition in &anomaly.partitions {
+                let (number, offset, len) = (partition.number, partition.offset, partition.len);
+                let shown = format!(" {number} at {offset} for {len} bytes");
+                assert!(said.contains(&shown), "{name}: {said}");
+                let region =
+                    format!("{{\"number\":{number},\"offset\":{offset},\"length\":{len},\"type\":");
+                assert!(json.contains(&region), "{name}: {json}");
+            }
         }
     }
 
@@ -8819,7 +8832,29 @@ fn detect_lists_every_committed_disk_as_its_json_does_and_names_what_the_table_h
         "{json}"
     );
     assert!(
-        json.contains("\"partitions\":[{\"number\":1,\"offset\":51200,\"length\":131072}"),
+        json.contains(
+            "\"partitions\":[{\"number\":1,\"offset\":51200,\"length\":131072,\
+             \"type\":\"0FC63DAF-8483-4772-8E79-3D69D8477DE4\","
+        ),
+        "{json}"
+    );
+    // An entry whose type alone was zeroed is listed as an anomaly, with the GUID it keeps.
+    let json = String::from_utf8(
+        run(&[
+            "detect",
+            "--json",
+            partition_seed("gpt-residual-entry.img")
+                .to_str()
+                .expect("a text path"),
+        ])
+        .stdout,
+    )
+    .expect("text");
+    assert!(
+        json.contains(
+            "\"partitions\":[{\"number\":2,\"offset\":313344,\"length\":131072,\
+             \"type\":\"00000000-0000-0000-0000-000000000000\",\"name\":"
+        ),
         "{json}"
     );
     // An APM entry's type and name are its bytes as text.

@@ -80,6 +80,14 @@
 //! read, with an anomaly: the kernel gives their partitions no number (observed). A loop that lists
 //! none is a hundred such EBRs to the kernel, and the chains after it are read (observed).
 //!
+//! # What an unused record holds
+//!
+//! The kernel makes no device of a record that counts no sectors (observed), and it is listed as no
+//! partition. Where any of its 16 bytes is not zero it is an anomaly, in sector 0 and in every EBR
+//! read, naming where the record still begins. Its count is gone, so the region it names has a
+//! length of zero. In an EBR, what the start counts from is told by the record's type, or by its
+//! slot where the type is gone as well: the second is a link's.
+//!
 //! # In front of a GPT
 //!
 //! A record of type `0xEE` marks a GPT (UEFI 2.10, section 5.2.2). A protective MBR holds one, from
@@ -87,7 +95,8 @@
 //! are zero (section 5.2.3, documented). It counts in the GPT's block (observed: the pinned
 //! `sfdisk`'s protective record counts 4096-byte blocks on a disk of them). The `0xEE` record names
 //! no partition (observed: the kernel makes no device of it), and a hybrid MBR's other records are
-//! listed in an anomaly, in the same block.
+//! listed in an anomaly, in the same block. An unused record that is not zero is one as well, and
+//! there it is one of type zero that counts sectors too.
 
 use std::collections::HashSet;
 use std::io::{Read, Seek};
@@ -136,6 +145,8 @@ struct Record {
     system_id: u8,
     start: u32,
     sectors: u32,
+    /// Whether either CHS field holds anything. Neither is read for a place.
+    chs: bool,
 }
 
 impl Record {
@@ -147,7 +158,29 @@ impl Record {
             system_id: sector[at + 4],
             start: get_u32(sector, at + 8),
             sectors: get_u32(sector, at + 12),
+            chs: [1, 2, 3, 5, 6, 7].iter().any(|&i| sector[at + i] != 0),
         }
+    }
+
+    /// What the record holds, in words, or `None` where its 16 bytes are zero.
+    fn held(self) -> Option<String> {
+        let mut held = Vec::new();
+        if self.boot != 0 {
+            held.push(format!("the boot indicator {:#04x}", self.boot));
+        }
+        if self.system_id != 0 {
+            held.push(format!("the type {:#04x}", self.system_id));
+        }
+        if self.chs {
+            held.push("a CHS address".to_string());
+        }
+        if self.start != 0 {
+            held.push(format!("the start {}", self.start));
+        }
+        if self.sectors != 0 {
+            held.push(format!("a count of {} sectors", self.sectors));
+        }
+        (!held.is_empty()).then(|| held.join(", "))
     }
 
     fn in_use(self) -> bool {
@@ -161,6 +194,15 @@ impl Record {
 
     fn is_extended(self) -> bool {
         EXTENDED.contains(&self.system_id)
+    }
+
+    /// The part the record plays in sector 0.
+    fn role(self) -> Role {
+        if self.is_extended() {
+            Role::Extended
+        } else {
+            Role::Primary
+        }
     }
 
     fn entry(self, role: Role) -> Entry {
@@ -210,11 +252,6 @@ impl Sector {
     fn used(&self) -> impl Iterator<Item = (u32, Record)> + '_ {
         (1..).zip(self.records).filter(|(_, r)| r.in_use())
     }
-
-    /// Each record that names a region, one of type zero among them, with its slot's number.
-    fn sized(&self) -> impl Iterator<Item = (u32, Record)> + '_ {
-        (1..).zip(self.records).filter(|(_, r)| r.is_sized())
-    }
 }
 
 /// Where the record numbered `number` in sector 0 is, in bytes from the source's start.
@@ -248,9 +285,20 @@ fn read_table<R: Read + Seek>(
     let mut anomalies = Vec::new();
     let mut primaries = Vec::new();
     let mut extended: Vec<(u32, Record)> = Vec::new();
-    for (number, record) in sector.sized() {
+    for (number, record) in (1..).zip(sector.records) {
         let entry_at = record_at(disk, number);
         let start = u64::from(record.start);
+        if !record.is_sized() {
+            let place = Place {
+                number,
+                role: record.role(),
+                from: 0,
+                entry_at,
+            };
+            let why = format!("record {number} counts no sectors");
+            anomalies.extend(residual(disk, block, record, &place, &why));
+            continue;
+        }
         if record.system_id == 0 {
             anomalies.push(untyped(entry_at, format_args!("record {number}")));
         }
@@ -270,7 +318,7 @@ fn read_table<R: Read + Seek>(
             ));
             continue;
         };
-        let role = if record.is_extended() {
+        if record.is_extended() {
             if let Some(&(first, _)) = extended.first() {
                 anomalies.push(Anomaly::new(
                     AnomalyKind::SecondExtended,
@@ -282,16 +330,13 @@ fn read_table<R: Read + Seek>(
                 ));
             }
             extended.push((number, record));
-            Role::Extended
-        } else {
-            Role::Primary
-        };
+        }
         primaries.push(Listed {
             partition: Partition {
                 number,
                 offset,
                 len,
-                entry: record.entry(role),
+                entry: record.entry(record.role()),
             },
             entry_at,
         });
@@ -336,6 +381,52 @@ fn read_table<R: Read + Seek>(
         partitions,
         anomalies,
     })
+}
+
+/// Where an unused record is, and what its fields are read against.
+struct Place {
+    /// Its slot in its own sector, from 1.
+    number: u32,
+    role: Role,
+    /// The block its start counts from.
+    from: u64,
+    /// Where it is, in bytes from the source's start.
+    entry_at: u64,
+}
+
+/// The anomaly an unused record at `place` is, where any of it is not zero: `why` says which record
+/// it is and what makes it unused.
+fn residual<R>(
+    disk: &Disk<R>,
+    block: u32,
+    record: Record,
+    place: &Place,
+    why: &str,
+) -> Option<Anomaly> {
+    let mut anomaly = Anomaly::new(
+        AnomalyKind::ResidualEntry,
+        place.entry_at,
+        format!(
+            "{why}, which marks it unused, and still holds {}",
+            record.held()?
+        ),
+    );
+    // A start of zero is the sector the record is in, or none, and either way no place of its own.
+    let start = place.from + u64::from(record.start);
+    let region = super::region(disk, start, u64::from(record.sectors), block);
+    if let (Some((offset, len)), true) = (region, record.start != 0) {
+        let named = Listed {
+            partition: Partition {
+                number: place.number,
+                offset,
+                len,
+                entry: record.entry(place.role),
+            },
+            entry_at: place.entry_at,
+        };
+        anomaly.partitions = super::clipped(disk, vec![named], &mut Vec::new());
+    }
+    Some(anomaly)
 }
 
 /// A record of type zero that counts sectors, `named` as a message names it.
@@ -574,6 +665,23 @@ fn chain<R: Read + Seek>(
                 entry_at,
             });
         }
+        for (at, record) in held.records.into_iter().enumerate() {
+            if again || record.is_sized() {
+                continue;
+            }
+            let links = record.is_extended() || (record.system_id == 0 && at == 1);
+            let place = Place {
+                number: at as u32 + 1,
+                role: Role::Logical,
+                from: if links { first } else { ebr },
+                entry_at: ebr_at.saturating_add((RECORDS + RECORD_BYTES * at) as u64),
+            };
+            let why = format!(
+                "record {} of the EBR at sector {ebr} counts no sectors",
+                at + 1
+            );
+            anomalies.extend(residual(disk, block, record, &place, &why));
+        }
         let Some(link) = held.link else {
             break;
         };
@@ -609,7 +717,23 @@ pub(crate) fn stand_in_front<R>(sector: &Sector, mut table: Table, disk: &Disk<R
     let mut met = Vec::new();
     let mut others = Vec::new();
     let mut protective = 0;
-    for (number, record) in sector.used() {
+    for (number, record) in (1..).zip(sector.records) {
+        if !record.in_use() {
+            let place = Place {
+                number,
+                role: record.role(),
+                from: 0,
+                entry_at: record_at(disk, number),
+            };
+            let why = if record.is_sized() {
+                "is of type 0x00"
+            } else {
+                "counts no sectors"
+            };
+            let why = format!("record {number}, in front of a GPT, {why}");
+            met.extend(residual(disk, block, record, &place, &why));
+            continue;
+        }
         if record.system_id == PROTECTIVE {
             protective += 1;
             if record.start != 1 || record.sectors != expected {
@@ -625,18 +749,13 @@ pub(crate) fn stand_in_front<R>(sector: &Sector, mut table: Table, disk: &Disk<R
             }
             continue;
         }
-        let role = if record.is_extended() {
-            Role::Extended
-        } else {
-            Role::Primary
-        };
         let start = u64::from(record.start);
         if let Some((offset, len)) = super::region(disk, start, u64::from(record.sectors), block) {
             others.push(Partition {
                 number,
                 offset,
                 len,
-                entry: record.entry(role),
+                entry: record.entry(record.role()),
             });
         }
     }
@@ -1170,7 +1289,7 @@ mod tests {
 
     #[test]
     fn every_arrangement_of_an_ebr_takes_the_kernels_numbers() {
-        use AnomalyKind::{Chain, ChainLayout, OutOfRange, Untyped};
+        use AnomalyKind::{Chain, ChainLayout, OutOfRange, ResidualEntry, Untyped};
         const LAST: &[InSlot] = &[(1, 0x83, 2048, 8000)];
         /// What an EBR arrangement is, its extended partition's room, its EBRs, the logical
         /// partitions the kernel gives it (observed, each on a virtual disk), and the anomalies
@@ -1298,7 +1417,7 @@ mod tests {
                     (55296, LAST),
                 ],
                 &[(5, 20480), (6, 57344)],
-                &[ChainLayout],
+                &[ChainLayout, ResidualEntry],
             ),
             (
                 "a third record that ends where its extended partition does",
@@ -1402,6 +1521,78 @@ mod tests {
              order, a partition, a link, a partition, nothing, where one holds a partition, a link, \
              nothing, nothing"
         );
+    }
+
+    /// A region's number, and its start and length in sectors.
+    type Region = (u32, u64, u64);
+
+    /// Each residual entry of `table`: where its record is, and the region it names.
+    fn residue(table: &Table) -> Vec<(u64, Vec<Region>)> {
+        let residual = table.anomalies.iter();
+        residual
+            .filter(|a| a.kind == AnomalyKind::ResidualEntry)
+            .map(|a| {
+                let named = a.partitions.iter();
+                let named = named.map(|p| (p.number, p.offset / 512, p.len / 512));
+                (a.offset, named.collect())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_record_whose_type_and_count_are_gone_is_named_with_the_start_it_keeps() {
+        let mut disk = mbr_disk(4 << 20, &[(1, 0x83, 2048, 2048), (3, 0, 4096, 0)]);
+        let table = locate(Cursor::new(&disk)).expect("an MBR");
+        assert_eq!(starts(&table), [(1, 2048)]);
+        assert_eq!(kinds(&table), [AnomalyKind::ResidualEntry]);
+        assert_eq!(residue(&table), [(446 + 32, vec![(3, 4096, 0)])]);
+        assert_eq!(
+            table.anomalies[0].to_string(),
+            "residual entry (conformance) at byte 478: record 3 counts no sectors, which marks it \
+             unused, and still holds the start 4096: 3 at 2097152 for 0 bytes"
+        );
+
+        // Each other field of a record on its own is something left, and names no region.
+        put_record(&mut disk[..512], 3, 0, 0, 0, 0);
+        for (at, held) in [(0, "boot"), (4, "type 0x80"), (2, "CHS"), (7, "CHS")] {
+            let mut disk = disk.clone();
+            disk[446 + 32 + at] = 0x80;
+            let table = locate(Cursor::new(&disk)).expect("an MBR");
+            assert_eq!(residue(&table), [(446 + 32, vec![])], "{held}");
+            assert!(table.anomalies[0].detail.contains(held), "{held}");
+        }
+        let table = locate(Cursor::new(&disk)).expect("an MBR");
+        assert!(table.anomalies.is_empty(), "{:?}", table.anomalies);
+    }
+
+    #[test]
+    fn what_an_ebr_keeps_of_a_removed_partition_or_link_is_named() {
+        // The chain's last logical partition, its type and count zeroed: it counted from its own
+        // EBR, at 55296.
+        let clean = chained(0x05, 2);
+        let mut disk = clean.clone();
+        ebr(&mut disk, 55296, (0, 2048, 0), (0, 0, 0));
+        let table = locate(Cursor::new(&disk)).expect("an MBR");
+        assert_eq!(
+            starts(&table),
+            [(1, 2048), (2, 18432), (5, 20480), (6, 38912)]
+        );
+        assert_eq!(residue(&table), [(55296 * 512 + 446, vec![(1, 57344, 0)])]);
+
+        // The first EBR's link, so the rest of the chain is out of reach. A link counts from the
+        // extended partition's start, with its type or, by its slot, without.
+        for kind in [0x05, 0] {
+            let mut disk = clean.clone();
+            ebr(&mut disk, 18432, (0x83, 2048, 16384), (kind, 18432, 0));
+            let table = locate(Cursor::new(&disk)).expect("an MBR");
+            assert_eq!(starts(&table), [(1, 2048), (2, 18432), (5, 20480)]);
+            assert_eq!(kinds(&table), [AnomalyKind::ResidualEntry]);
+            assert_eq!(
+                residue(&table),
+                [(18432 * 512 + 462, vec![(2, 36864, 0)])],
+                "{kind}"
+            );
+        }
     }
 
     #[test]

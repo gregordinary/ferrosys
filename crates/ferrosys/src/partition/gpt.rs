@@ -26,7 +26,25 @@
 //! An entry whose `PartitionTypeGUID` is all zero is unused (section 5.3.3, documented), and its
 //! number goes unused with it. `EndingLBA` is inclusive (documented, and observed: the pinned
 //! `sfdisk`'s 8 MiB partition from LBA 2048 ends at 18431), and every partition lies within
-//! `FirstUsableLBA` and `LastUsableLBA` and overlaps no other (documented).
+//! `FirstUsableLBA` and `LastUsableLBA` and overlaps no other (documented). Its
+//! `UniquePartitionGUID` is "unique for every partition entry" (Table 5.6), so a second entry
+//! holding one is an anomaly.
+//!
+//! The specification does not say what the rest of an unused entry holds. One that is not all zero
+//! is listed as no partition and is an anomaly, naming the region it still gives.
+//!
+//! # Two copies
+//!
+//! Where both headers are valid and differ, the primary is the table. Each partition the backup
+//! lists that the primary does not list the same is in the anomaly, and so is each unused entry
+//! of the backup's that is not empty and differs from the primary's. The two arrays are compared
+//! by their bytes as well as by their CRCs, since bytes can be chosen to keep a CRC.
+//!
+//! # Reserved bytes
+//!
+//! A header's block is zero from byte 92 to its end, and in the four bytes at 20 (Table 5.5,
+//! documented). `HeaderSize` may take in some of the first run, which are reserved all the same. A
+//! valid header with anything there is an anomaly.
 //!
 //! An entry's name is `PartitionName`, a `CHAR16[36]` at byte 56 of the entry (Table 5.6),
 //! holding a NUL-terminated name. `CHAR16` is a 2-byte character in UCS-2 (section 2.3.1, Table
@@ -35,6 +53,7 @@
 //! is kept as stored, so what a disk records reaches a caller unchanged and rendering it is
 //! the caller's.
 
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Seek};
 
 use super::{
@@ -81,9 +100,27 @@ struct Header {
     entries: u32,
     entry_size: u32,
     array_crc: u32,
+    /// Where in the source the first byte of the block that is reserved and not zero is, and how
+    /// many there are.
+    stray: Option<(u64, usize)>,
 }
 
 impl Header {
+    /// The anomaly this header's reserved bytes are, where one is not zero.
+    fn reserved(&self) -> Option<Anomaly> {
+        let (at, count) = self.stray?;
+        Some(Anomaly::new(
+            AnomalyKind::ReservedBytes,
+            at,
+            format!(
+                "the block of the header at LBA {} holds {count} {} other than zero where the \
+                 specification reserves it, the first at byte {at}",
+                self.my_lba,
+                if count == 1 { "byte" } else { "bytes" }
+            ),
+        ))
+    }
+
     /// The fields of `other` that differ from this header's, by the specification's names,
     /// where `other` is this one's alternate.
     fn differences(&self, other: &Header) -> Vec<&'static str> {
@@ -151,7 +188,8 @@ pub(crate) fn find<R: Read + Seek>(
     let mut anomalies = Vec::new();
     let (header, array, lba) = match read_header(disk, block, 1, Which::Primary)? {
         Reading::Valid(header, array) => {
-            check_backup(disk, block, &header, last, &mut anomalies)?;
+            anomalies.extend(header.reserved());
+            check_backup(disk, block, (&header, &array), last, &mut anomalies)?;
             (header, array, 1)
         }
         primary => {
@@ -169,6 +207,7 @@ pub(crate) fn find<R: Read + Seek>(
                             "{why}, and the backup at LBA {last}, the last block, is the table"
                         ),
                     ));
+                    anomalies.extend(header.reserved());
                     (header, array, last)
                 }
                 Reading::Invalid(backup) => {
@@ -219,12 +258,12 @@ pub(crate) fn stale(found: Found) -> Anomaly {
     anomaly
 }
 
-/// Hold the backup header a valid primary names to the primary, recording what is wrong with
-/// it in `anomalies`.
+/// Hold the backup header a valid primary names to the primary, given with its array, recording
+/// what is wrong with it in `anomalies`.
 fn check_backup<R: Read + Seek>(
     disk: &mut Disk<R>,
     block: u32,
-    primary: &Header,
+    (primary, primary_array): (&Header, &[u8]),
     last: u64,
     anomalies: &mut Vec<Anomaly>,
 ) -> Result<(), LocateError> {
@@ -248,7 +287,8 @@ fn check_backup<R: Read + Seek>(
         Err(refusal) => Reading::Invalid(refusal.to_string()),
     };
     match reading {
-        Reading::Valid(backup, _) => {
+        Reading::Valid(backup, array) => {
+            anomalies.extend(backup.reserved());
             if alternate != last {
                 anomalies.push(Anomaly::new(
                     AnomalyKind::BackupPlacement,
@@ -258,16 +298,33 @@ fn check_backup<R: Read + Seek>(
                     ),
                 ));
             }
-            let differences = primary.differences(&backup);
+            let mut differences = primary.differences(&backup);
+            if primary.array_crc == backup.array_crc && primary_array != array {
+                differences.push("the bytes of an entry array of the same CRC32");
+            }
             if !differences.is_empty() {
-                anomalies.push(Anomaly::new(
+                let mut disagree = Anomaly::new(
                     AnomalyKind::HeadersDisagree,
                     at,
                     format!(
                         "the backup header at LBA {alternate} differs from the primary in {}",
                         differences.join(", ")
                     ),
-                ));
+                );
+                let (others, residual) =
+                    only_in_backup(disk, block, (primary, primary_array), (&backup, &array));
+                if !others.is_empty() {
+                    disagree.detail.push_str(&format!(
+                        ", and lists {} the primary does not",
+                        match others.len() {
+                            1 => "a partition".to_string(),
+                            n => format!("{n} partitions"),
+                        }
+                    ));
+                }
+                disagree.partitions = others;
+                anomalies.push(disagree);
+                anomalies.extend(residual);
             }
         }
         Reading::Invalid(why) => {
@@ -282,6 +339,41 @@ fn check_backup<R: Read + Seek>(
         }
     }
     Ok(())
+}
+
+/// What a valid backup's entries hold that a valid primary's do not, each header given with its
+/// array: the partitions the primary does not list the same, and an anomaly for each unused entry
+/// that is not empty and is other than the primary's.
+fn only_in_backup<R>(
+    disk: &Disk<R>,
+    block: u32,
+    (primary, primary_array): (&Header, &[u8]),
+    (backup, backup_array): (&Header, &[u8]),
+) -> (Vec<Partition>, Vec<Anomaly>) {
+    // What is irregular about the primary's partitions is said where the table is read. The
+    // backup's are another reading's, so of them only what they leave behind is.
+    let read = |header: &Header, array: &[u8]| {
+        let mut met = Vec::new();
+        let listed = listing(disk, block, header, array, &mut met);
+        (super::clipped(disk, listed, &mut Vec::new()), met)
+    };
+    let (ours, _) = read(primary, primary_array);
+    let ours: BTreeMap<u32, Partition> = ours.into_iter().map(|p| (p.number, p)).collect();
+    let (mut others, mut residual) = read(backup, backup_array);
+    others.retain(|p| ours.get(&p.number) != Some(p));
+
+    let array_at = disk.at(backup.entry_lba, block).unwrap_or(u64::MAX);
+    let size = u64::from(backup.entry_size);
+    residual.retain(|a| {
+        let index = usize::try_from(a.offset.saturating_sub(array_at) / size).unwrap_or(usize::MAX);
+        let entry = |array: &[u8], size: u32| {
+            let mut entries = array.chunks_exact(size as usize);
+            entries.nth(index).map(<[u8]>::to_vec)
+        };
+        a.kind == AnomalyKind::ResidualEntry
+            && entry(primary_array, primary.entry_size) != entry(backup_array, backup.entry_size)
+    });
+    (others, residual)
 }
 
 /// Read block `lba` of `block` bytes as the header `which` says, with its entry array.
@@ -318,6 +410,14 @@ fn read_header<R: Read + Seek>(
             "its HeaderCRC32 is {recorded:#010x}, and its bytes give {computed:#010x}"
         ));
     }
+    // The reserved bytes of the block (Table 5.5): the four at 20, and everything past the
+    // fields it defines.
+    let reserved = (20..24).chain(MIN_HEADER_SIZE as usize..bytes.len());
+    let mut stray = reserved.filter(|&i| bytes[i] != 0);
+    let stray = stray.next().map(|first| {
+        let first = disk.base.saturating_add(at).saturating_add(first as u64);
+        (first, 1 + stray.count())
+    });
     let header = Header {
         my_lba: get_u64(&bytes, 24),
         alternate_lba: get_u64(&bytes, 32),
@@ -328,6 +428,7 @@ fn read_header<R: Read + Seek>(
         entries: get_u32(&bytes, 80),
         entry_size: get_u32(&bytes, 84),
         array_crc: get_u32(&bytes, 88),
+        stray,
     };
     if header.my_lba != lba {
         return invalid(format!("its MyLBA is {}", header.my_lba));
@@ -400,16 +501,128 @@ fn table<R>(
     array: &[u8],
     mut anomalies: Vec<Anomaly>,
 ) -> Table {
+    let listed = listing(disk, block, header, array, &mut anomalies);
+    duplicates(&listed, &mut anomalies);
+    super::overlaps(&listed, &mut anomalies);
+    let partitions = super::clipped(disk, listed, &mut anomalies);
+    Table {
+        scheme: Scheme::Gpt,
+        block_size: block,
+        disk: DiskId::Gpt(header.disk_guid),
+        partitions,
+        anomalies,
+    }
+}
+
+/// Report each of `listed` that holds the `UniquePartitionGUID` of one before it, at its entry.
+fn duplicates(listed: &[Listed], anomalies: &mut Vec<Anomaly>) {
+    let mut held: HashMap<Guid, u32> = HashMap::new();
+    for l in listed {
+        let Entry::Gpt { unique_guid, .. } = &l.partition.entry else {
+            continue;
+        };
+        let number = l.partition.number;
+        let first = *held.entry(*unique_guid).or_insert(number);
+        if first != number {
+            anomalies.push(Anomaly::new(
+                AnomalyKind::DuplicateGuid,
+                l.entry_at,
+                format!(
+                    "partition {number} has the UniquePartitionGUID of partition {first}, \
+                     {unique_guid}"
+                ),
+            ));
+        }
+    }
+}
+
+/// The partition the entry `e` names, at the offset and length given.
+fn partition(number: u32, (offset, len): (u64, u64), e: &[u8]) -> Partition {
+    Partition {
+        number,
+        offset,
+        len,
+        entry: Entry::Gpt {
+            type_guid: Guid::at(e, 0),
+            unique_guid: Guid::at(e, 16),
+            attributes: get_u64(e, 48),
+            name: name_units(&e[NAME_OFFSET..NAME_OFFSET + NAME_BYTES]),
+        },
+    }
+}
+
+/// The anomaly an unused entry `e`, numbered `number` and at `entry_at`, is, where it is not empty.
+fn residual<R>(
+    disk: &Disk<R>,
+    block: u32,
+    number: u32,
+    entry_at: u64,
+    e: &[u8],
+) -> Option<Anomaly> {
+    let held = |field: std::ops::Range<usize>| e[field].iter().any(|&b| b != 0);
+    let (first, last) = (get_u64(e, 32), get_u64(e, 40));
+    let mut left = Vec::new();
+    if held(16..32) {
+        left.push(format!("the UniquePartitionGUID {}", Guid::at(e, 16)));
+    }
+    if held(32..48) {
+        left.push(format!("LBA {first} to {last}"));
+    }
+    if held(48..NAME_OFFSET) {
+        left.push("attributes".to_string());
+    }
+    if held(NAME_OFFSET..NAME_OFFSET + NAME_BYTES) {
+        left.push("a name".to_string());
+    }
+    if held(ENTRY_DEFINED as usize..e.len()) {
+        left.push("reserved bytes".to_string());
+    }
+    if left.is_empty() {
+        return None;
+    }
+    let mut anomaly = Anomaly::new(
+        AnomalyKind::ResidualEntry,
+        entry_at,
+        format!(
+            "entry {number} is of type zero, which marks it unused, and still holds {}",
+            left.join(", ")
+        ),
+    );
+    // Block 0 is the MBR's, so an entry from there names no region.
+    let extent = last.checked_sub(first).filter(|_| first != 0);
+    let region = extent
+        .and_then(|span| span.checked_add(1))
+        .and_then(|count| super::region(disk, first, count, block));
+    if let Some(region) = region {
+        let named = Listed {
+            partition: partition(number, region, e),
+            entry_at,
+        };
+        anomaly.partitions = super::clipped(disk, vec![named], &mut Vec::new());
+    }
+    Some(anomaly)
+}
+
+/// Each partition `header`'s `array` lists, in entry order, with what is irregular about one
+/// entry alone added to `anomalies`.
+fn listing<R>(
+    disk: &Disk<R>,
+    block: u32,
+    header: &Header,
+    array: &[u8],
+    anomalies: &mut Vec<Anomaly>,
+) -> Vec<Listed> {
     let array_at = disk.at(header.entry_lba, block).unwrap_or(u64::MAX);
     let size = header.entry_size as usize;
     let mut listed = Vec::new();
     for (index, e) in array.chunks_exact(size).enumerate() {
-        if e[..16].iter().all(|&b| b == 0) {
-            continue;
-        }
         // At most 65,536 entries of the smallest size fit the bound on the array.
         let number = index as u32 + 1;
         let entry_at = array_at.saturating_add((index * size) as u64);
+        if e[..16].iter().all(|&b| b == 0) {
+            anomalies.extend(residual(disk, block, number, entry_at, e));
+            continue;
+        }
         let first = get_u64(e, 32);
         let last = get_u64(e, 40);
         let out_of_range = |detail: String| Anomaly::new(AnomalyKind::OutOfRange, entry_at, detail);
@@ -419,7 +632,7 @@ fn table<R>(
             )));
             continue;
         };
-        let Some((offset, len)) = super::region(disk, first, extent, block) else {
+        let Some(region) = super::region(disk, first, extent, block) else {
             anomalies.push(out_of_range(format!(
                 "entry {number}, LBA {first} to {last}, leaves the 64-bit range and is not listed"
             )));
@@ -431,31 +644,12 @@ fn table<R>(
                 header.first_usable, header.last_usable
             )));
         }
-        let entry = Entry::Gpt {
-            type_guid: Guid::at(e, 0),
-            unique_guid: Guid::at(e, 16),
-            attributes: get_u64(e, 48),
-            name: name_units(&e[NAME_OFFSET..NAME_OFFSET + NAME_BYTES]),
-        };
         listed.push(Listed {
-            partition: Partition {
-                number,
-                offset,
-                len,
-                entry,
-            },
+            partition: partition(number, region, e),
             entry_at,
         });
     }
-    super::overlaps(&listed, &mut anomalies);
-    let partitions = super::clipped(disk, listed, &mut anomalies);
-    Table {
-        scheme: Scheme::Gpt,
-        block_size: block,
-        disk: DiskId::Gpt(header.disk_guid),
-        partitions,
-        anomalies,
-    }
+    listed
 }
 
 #[cfg(test)]
@@ -794,6 +988,207 @@ mod tests {
                 .ends_with("differs from the primary in DiskGUID")
         );
         assert_eq!(table.disk, DiskId::Gpt(Guid::from_bytes([0xD1; 16])));
+    }
+
+    /// Seal the array and the header of each copy of a disk [`two_entries`] lays out, whose arrays
+    /// are at LBA 2 and 2015.
+    fn reseal(disk: &mut [u8]) {
+        let last = disk.len() - 512;
+        for (header, array) in [(512, 1024), (last, 2015 * 512)] {
+            let crc = !crc32(!0, &disk[array..array + 128 * 128]);
+            disk[header + 88..header + 92].copy_from_slice(&crc.to_le_bytes());
+            seal(&mut disk[header..header + 512]);
+        }
+    }
+
+    /// Where entry `number` is in each of [`two_entries`]' arrays.
+    fn entries(number: usize) -> [usize; 2] {
+        [1024, 2015 * 512].map(|array| array + 128 * (number - 1))
+    }
+
+    #[test]
+    fn an_entry_whose_type_alone_is_gone_is_named_with_its_region() {
+        let mut disk = two_entries();
+        let clean = locate(Cursor::new(&disk)).expect("a GPT");
+        for at in entries(3) {
+            disk[at..at + 16].fill(0);
+        }
+        reseal(&mut disk);
+        let table = locate(Cursor::new(&disk)).expect("a GPT");
+        assert_eq!(numbers(&table), [(1, 100, 100)]);
+        // Once, though both arrays hold it.
+        assert_eq!(kinds(&table), [AnomalyKind::ResidualEntry]);
+        let residual = &table.anomalies[0];
+        assert_eq!(residual.offset, entries(3)[0] as u64);
+        let mut gone = clean.partitions[1].clone();
+        let Entry::Gpt { type_guid, .. } = &mut gone.entry else {
+            panic!("a GPT entry")
+        };
+        *type_guid = Guid::from_bytes([0; 16]);
+        assert_eq!(residual.partitions, [gone]);
+        assert_eq!(
+            residual.to_string(),
+            "residual entry (conformance) at byte 1280: entry 3 is of type zero, which marks it \
+             unused, and still holds the UniquePartitionGUID 03030303-0303-0303-0303-030303030303, \
+             LBA 200 to 2013, a name: 3 at 102400 for 928768 bytes"
+        );
+
+        // With its region gone as well, what is left names none, and an extent that runs backwards
+        // names none either.
+        for (first, last) in [(0u64, 0u64), (0, 300), (300, 200)] {
+            for at in entries(3) {
+                disk[at + 32..at + 40].copy_from_slice(&first.to_le_bytes());
+                disk[at + 40..at + 48].copy_from_slice(&last.to_le_bytes());
+            }
+            reseal(&mut disk);
+            let table = locate(Cursor::new(&disk)).expect("a GPT");
+            assert_eq!(kinds(&table), [AnomalyKind::ResidualEntry]);
+            assert!(table.anomalies[0].partitions.is_empty(), "{first} {last}");
+        }
+    }
+
+    #[test]
+    fn what_only_the_backup_holds_is_listed() {
+        // Entry 3 zeroed in the primary's array alone, which is sealed again.
+        let clean = locate(Cursor::new(two_entries())).expect("a GPT");
+        let mut disk = two_entries();
+        let [ours, theirs] = entries(3);
+        disk[ours..ours + 128].fill(0);
+        reseal(&mut disk);
+        let table = locate(Cursor::new(&disk)).expect("the primary's GPT");
+        assert_eq!(numbers(&table), [(1, 100, 100)]);
+        assert_eq!(kinds(&table), [AnomalyKind::HeadersDisagree]);
+        assert_eq!(table.anomalies[0].partitions, clean.partitions[1..]);
+        assert!(
+            table.anomalies[0].detail.ends_with(
+                "differs from the primary in PartitionEntryArrayCRC32, and lists a partition the \
+                 primary does not"
+            ),
+            "{}",
+            table.anomalies[0].detail
+        );
+
+        // A partition both list, in another place in the backup, is the backup's to list.
+        let mut disk = two_entries();
+        disk[theirs + 32..theirs + 40].copy_from_slice(&300u64.to_le_bytes());
+        reseal(&mut disk);
+        let table = locate(Cursor::new(&disk)).expect("the primary's GPT");
+        assert_eq!(numbers(&table), [(1, 100, 100), (3, 200, 1814)]);
+        let others = &table.anomalies[0].partitions;
+        assert_eq!((others.len(), others[0].offset), (1, 300 * 512));
+
+        // An unused entry only the backup keeps the rest of.
+        let mut disk = two_entries();
+        disk[ours..ours + 128].fill(0);
+        disk[theirs..theirs + 16].fill(0);
+        reseal(&mut disk);
+        let table = locate(Cursor::new(&disk)).expect("the primary's GPT");
+        assert_eq!(
+            kinds(&table),
+            [AnomalyKind::HeadersDisagree, AnomalyKind::ResidualEntry]
+        );
+        assert!(table.anomalies[0].partitions.is_empty());
+        assert_eq!(table.anomalies[1].offset, theirs as u64);
+        assert_eq!(table.anomalies[1].partitions[0].offset, 200 * 512);
+    }
+
+    #[test]
+    fn two_arrays_of_one_crc_are_told_apart_by_their_bytes() {
+        let mut disk = two_entries();
+        // Changing a byte, and the four after it by that byte's own remainder, leaves the CRC as it
+        // was. These are in the backup's third entry, at the start of its first LBA.
+        let multiple = 1 | (u64::from(crc32(0, &[1])) << 8);
+        let at = entries(3)[1] + 32;
+        let first = get_u64(&disk, at) ^ multiple;
+        disk[at..at + 8].copy_from_slice(&first.to_le_bytes());
+        let sealed = disk.clone();
+        reseal(&mut disk);
+        assert!(disk == sealed, "the array's CRC moved");
+        let table = locate(Cursor::new(&disk)).expect("the primary's GPT");
+        assert_eq!(kinds(&table), [AnomalyKind::HeadersDisagree]);
+        let detail = &table.anomalies[0].detail;
+        assert!(
+            detail.ends_with("in the bytes of an entry array of the same CRC32"),
+            "{detail}"
+        );
+    }
+
+    #[test]
+    fn partitions_of_one_unique_guid_are_each_named_after_the_first() {
+        let used = [(1, 100, 199, "a"), (2, 200, 299, "b"), (5, 300, 399, "c")];
+        let mut disk = Gpt::new(512, 1 << 20, &used).build();
+        for at in entries(1) {
+            let first = disk[at + 16..at + 32].to_vec();
+            for number in [2, 5] {
+                let at = at + 128 * (number - 1);
+                disk[at + 16..at + 32].copy_from_slice(&first);
+            }
+        }
+        reseal(&mut disk);
+        let table = locate(Cursor::new(&disk)).expect("a GPT");
+        assert_eq!(table.partitions.len(), 3);
+        assert_eq!(kinds(&table), [AnomalyKind::DuplicateGuid; 2]);
+        let at: Vec<u64> = table.anomalies.iter().map(|a| a.offset).collect();
+        assert_eq!(at, [2, 5].map(|n| entries(n)[0] as u64));
+        assert_eq!(
+            table.anomalies[1].detail,
+            "partition 5 has the UniquePartitionGUID of partition 1, \
+             01010101-0101-0101-0101-010101010101"
+        );
+    }
+
+    #[test]
+    fn bytes_where_a_headers_block_is_reserved_are_an_anomaly() {
+        let last = two_entries().len() - 512;
+        // In the primary's block and in the backup's, at each end of the two reserved runs.
+        for header in [512, last] {
+            for at in [92, 511] {
+                let mut disk = two_entries();
+                disk[header + at] = 1;
+                let table = locate(Cursor::new(&disk)).expect("a GPT");
+                assert_eq!(kinds(&table), [AnomalyKind::ReservedBytes]);
+                assert_eq!(table.anomalies[0].offset, (header + at) as u64);
+            }
+            // Under the header's CRC: the four at 20, and past 92 where HeaderSize takes them in.
+            let mut disk = two_entries();
+            disk[header + 23] = 1;
+            disk[header + 12..header + 16].copy_from_slice(&512u32.to_le_bytes());
+            disk[header + 200..header + 210].fill(b'x');
+            seal(&mut disk[header..header + 512]);
+            let table = locate(Cursor::new(&disk)).expect("a GPT");
+            assert_eq!(kinds(&table), [AnomalyKind::ReservedBytes]);
+            assert_eq!(table.anomalies[0].offset, (header + 23) as u64);
+            let detail = &table.anomalies[0].detail;
+            assert!(detail.contains("holds 11 bytes"), "{detail}");
+        }
+
+        // A backup that answers for its primary is held to it too.
+        let mut disk = two_entries();
+        disk[512..1024].fill(0);
+        disk[last + 300] = 1;
+        let table = locate(Cursor::new(&disk)).expect("the backup's GPT");
+        assert_eq!(
+            kinds(&table),
+            [AnomalyKind::PrimaryHeader, AnomalyKind::ReservedBytes]
+        );
+    }
+
+    #[test]
+    fn an_unused_record_in_front_of_a_gpt_that_is_not_zero_is_an_anomaly() {
+        let mut disk = two_entries();
+        put_record(&mut disk[..512], 2, 0, 0, 100, 0);
+        put_record(&mut disk[..512], 4, 0, 0, 200, 50);
+        let table = locate(Cursor::new(&disk)).expect("the GPT");
+        assert_eq!(kinds(&table), [AnomalyKind::ResidualEntry; 2]);
+        let regions: Vec<_> = table
+            .anomalies
+            .iter()
+            .map(|a| {
+                let p = &a.partitions[0];
+                (a.offset, p.number, p.offset / 512, p.len / 512)
+            })
+            .collect();
+        assert_eq!(regions, [(462, 2, 100, 0), (494, 4, 200, 50)]);
     }
 
     #[test]
