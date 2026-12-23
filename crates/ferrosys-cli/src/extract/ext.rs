@@ -10,10 +10,10 @@ use std::fs::File;
 use ferrosys::ext::model::ROOT_INO;
 use ferrosys::ext::ondisk::Inode;
 use ferrosys::ext::{InodeAllocation, ReadError, Reader};
-use ferrosys::{Attributes, FsTree, NodeKind, Synthesis, TreeError};
+use ferrosys::{Attributes, FsTree, NodeKind, Synthesis};
 
 use crate::args::InodeId;
-use crate::extract::{Describe, Described, Numbered, Standing, Visit, in_one_numbering};
+use crate::extract::{Describe, Described, NotRead, Numbered, Standing, Visit, in_one_numbering};
 use crate::{Error, from_read};
 
 /// The file-type bits of a mode, and the types they name.
@@ -49,7 +49,36 @@ impl Describe<Reader<File>> for Family {
         inode: &Inode,
     ) -> Result<Described, Error> {
         let xattrs = reader.xattrs(inode).map_err(from_read)?;
-        describe(reader, path, inode, xattrs)
+        let target = target_of(reader, inode).map_err(from_read)?;
+        Ok(describe(reader, path, inode, xattrs, target))
+    }
+
+    fn describe_free(
+        &self,
+        reader: &mut Reader<File>,
+        inode: &Inode,
+    ) -> Result<(Described, Vec<NotRead>), Error> {
+        let mut not_read = Vec::new();
+        // A source that failed says nothing of the record, and stops the run.
+        let mut or_not = |field, e: ReadError| {
+            let reason = e.to_string();
+            let stops = from_read(e);
+            if !stops.is_a_refusal() {
+                return Err(stops);
+            }
+            not_read.push(NotRead { field, reason });
+            Ok(())
+        };
+        let target = match target_of(reader, inode) {
+            Ok(target) => target,
+            Err(e) => or_not("target", e).map(|()| None)?,
+        };
+        let xattrs = match reader.xattrs(inode) {
+            Ok(xattrs) => xattrs,
+            Err(e) => or_not("xattrs", e).map(|()| Vec::new())?,
+        };
+        let described = describe(reader, Vec::new(), inode, xattrs, target);
+        Ok((described, not_read))
     }
 
     fn is_root(&self, _reader: &mut Reader<File>, inode: &Inode) -> Result<bool, Error> {
@@ -65,18 +94,14 @@ impl Describe<Reader<File>> for Family {
         let wide = in_one_numbering(inode, option, "ext")?;
         let number = u32::try_from(wide).map_err(|_| Error::NoSuchInode(inode))?;
         let held = match reader.inode_allocation(number) {
-            Ok(held) => Some(held),
+            Ok(held) => held,
             Err(ReadError::NoSuchInode { .. }) => return Err(Error::NoSuchInode(inode)),
-            // Where the bitmap does not read, nothing says whether the inode is in use, which
-            // a strict read stops at.
-            Err(e) => {
-                reader.read_on_past(TreeError::from(e))?;
-                None
-            }
+            Err(e) => return Err(from_read(e)),
         };
-        let in_use = held.is_none_or(|held| held == InodeAllocation::InUse);
+        let unknown = held == InodeAllocation::Unknown;
+        let in_use = unknown || held == InodeAllocation::InUse;
         let node = match held {
-            Some(InodeAllocation::Uninitialized) => None,
+            InodeAllocation::Uninitialized => None,
             _ => match reader.inode(number) {
                 Ok(node) => Some(node),
                 // A free inode's slot is held to nothing, so one that does not parse as a
@@ -85,12 +110,13 @@ impl Describe<Reader<File>> for Family {
                 Err(e) => return Err(from_read(e)),
             },
         };
-        let standing = held.map(|_| match &node {
-            _ if in_use => Standing::InUse,
-            node => Standing::Free {
+        let standing = match &node {
+            _ if unknown => None,
+            _ if in_use => Some(Standing::InUse),
+            node => Some(Standing::Free {
                 deleted: node.as_ref().map(|node| node.dtime).filter(|&t| t != 0),
-            },
-        });
+            }),
+        };
         Ok(Numbered {
             kind: node.as_ref().and_then(|node| kind_of(reader, node)),
             node,
@@ -120,30 +146,31 @@ impl Describe<Reader<File>> for Family {
             } else {
                 Vec::new()
             };
-            let described = describe(reader, entry.path, &entry.node, attrs)?;
+            let target = target_of(reader, &entry.node).map_err(from_read)?;
+            let described = describe(reader, entry.path, &entry.node, attrs, target);
             visit(reader, Some((&entry.node, entry.kind)), described)
         })
     }
 }
 
+/// Where the symbolic link `inode` leads, which is part of what a link's name means, or none
+/// for an inode that is no link.
+fn target_of(reader: &mut Reader<File>, inode: &Inode) -> Result<Option<Vec<u8>>, ReadError> {
+    (inode.mode & IFMT == IFLNK)
+        .then(|| reader.read_symlink(inode))
+        .transpose()
+}
+
 /// One inode as the shared description carries it.
-///
-/// A symbolic link's target is read here rather than left to the caller, because a link's
-/// target is part of what its name means and a listing that left it out would say less than
-/// it knows.
 fn describe(
-    reader: &mut Reader<File>,
+    reader: &Reader<File>,
     path: Vec<u8>,
     inode: &Inode,
     xattrs: Vec<ferrosys::Xattr>,
-) -> Result<Described, Error> {
+    target: Option<Vec<u8>>,
+) -> Described {
     let kind = kind_of(reader, inode);
-    let target = if inode.mode & IFMT == IFLNK {
-        Some(reader.read_symlink(inode).map_err(from_read)?)
-    } else {
-        None
-    };
-    Ok(Described {
+    Described {
         path,
         kind,
         size: inode.size,
@@ -155,7 +182,7 @@ fn describe(
         blocks: Some(inode.blocks),
         flags: None,
         gone: None,
-    })
+    }
 }
 
 /// What an inode is, as the shared vocabulary names it.

@@ -1904,6 +1904,13 @@ is what the last file to have it left. The report gives the time that file was d
 `Deleted:` and `dtime`, where the record holds one. An inode whose slot of the inode table was
 never written has no record, and its report is its number and `In use: no`.
 
+A free inode's record can name a link target or an attribute block that no longer reads. That is
+no fault of the filesystem, so the report gives the record and names what is missing as
+`Not read:`. Its document lists each in `not_read`, with the `field` and the `reason`.
+
+The filesystem's own bitmap says which inodes are in use, and it can be damaged. The report then
+has no `In use:` line and the run exits 1. With `--strict` it stops at the damage.
+
 Another file can hold the blocks such a record names. So `--cat-inode` of an inode not in use
 writes what those blocks hold, names the inode on the standard error, and exits 1. With
 `--strict` it writes nothing and exits 8.

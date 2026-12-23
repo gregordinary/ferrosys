@@ -981,6 +981,12 @@ impl<A> Findings<A> {
         }
     }
 
+    /// Whether a deviation held satisfies `is`.
+    #[cfg(feature = "ext")]
+    pub(crate) fn any(&self, is: impl FnMut(&A) -> bool) -> bool {
+        self.anomalies.iter().any(is)
+    }
+
     /// Whether the cap has been reached, so a scan may stop looking rather than keep reading
     /// a filesystem for deviations it would discard.
     ///

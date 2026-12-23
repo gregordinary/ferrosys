@@ -9537,6 +9537,26 @@ fn an_inode_not_in_use_is_reported_as_free_and_its_bytes_are_never_passed_for_a_
     assert!(said.contains(&free), "{said}");
 }
 
+/// Give the descriptor of group 0 of an ext4 with 4 KiB blocks the checksum of what it holds: the
+/// low half of a crc32c over the filesystem's UUID, the group's number, and the 64 bytes with the
+/// checksum's own as zeros.
+fn seal_first_descriptor(bytes: &mut [u8]) {
+    let at = 4096;
+    bytes[at + 0x1e..at + 0x20].fill(0);
+    let mut sum = !0u32;
+    for &byte in bytes[1024 + 0x68..][..16]
+        .iter()
+        .chain(&[0; 4])
+        .chain(&bytes[at..at + 64])
+    {
+        sum ^= u32::from(byte);
+        for _ in 0..8 {
+            sum = (sum >> 1) ^ (0x82f6_3b78 & (sum & 1).wrapping_neg());
+        }
+    }
+    bytes[at + 0x1e..at + 0x20].copy_from_slice(&(sum as u16).to_le_bytes());
+}
+
 #[test]
 fn an_inode_whose_slot_was_never_written_is_free_and_holds_no_record() {
     // A table a lazy format leaves unwritten holds what the device did, which here is no
@@ -9549,6 +9569,7 @@ fn an_inode_whose_slot_was_never_written_is_free_and_holds_no_record() {
     let slot = word(4096 + 0x08) as usize * 4096 + (900 - 1) * 256;
     bytes[4096 + 0x12] &= !0x04;
     bytes[slot..slot + 256].fill(0xa5);
+    seal_first_descriptor(&mut bytes);
     std::fs::write(path, &bytes).expect("write");
 
     let report = ok(&["extract", "--stat-inode", "900", path]);
@@ -9569,6 +9590,81 @@ fn an_inode_whose_slot_was_never_written_is_free_and_holds_no_record() {
         let out = run(&argv);
         assert_eq!(code(&out), OPERATIONAL);
         assert!(out.stdout.is_empty());
+    }
+}
+
+#[test]
+fn a_free_inodes_record_is_reported_without_what_no_longer_reads_of_it() {
+    // A deleted link whose target is gone from its record, and a deleted file whose attribute
+    // block is another's by now. Each record is there all the same.
+    if !available("debugfs") {
+        return;
+    }
+    let dir = scratch();
+    let path = &ext_image(&dir, "fs.img", &[("link", b"x"), ("file", b"content\n")]);
+    let (link, file) = (number_of(path, "/link"), number_of(path, "/file"));
+    let script = at(&dir, "script");
+    let mut lines = String::new();
+    lines += &format!("sif <{link}> mode 0120777\nsif <{link}> size 0\n");
+    lines += &format!("sif <{file}> file_acl 2000\n");
+    lines += "set_current_time @1700000123\nrm /link\nrm /file\n";
+    std::fs::write(&script, lines).expect("the script");
+    let out = tool("debugfs")
+        .args(["-w", "-f"])
+        .arg(&script)
+        .arg(path)
+        .output()
+        .expect("spawn debugfs");
+    assert!(out.status.success(), "debugfs did not run");
+
+    for (number, field, kind) in [(link, "target", "symlink"), (file, "xattrs", "file")] {
+        for policy in [&["--strict"][..], &[]] {
+            let mut argv = vec!["extract"];
+            argv.extend(policy);
+            argv.extend(["--stat-inode", &number, path]);
+            let table = String::from_utf8(ok(&argv)).expect("text");
+            for line in [
+                "In use:                 no\n".to_string(),
+                "Deleted:                2023-11-14T22:15:23Z\n".to_string(),
+                format!("Type:                   {kind}\n"),
+                format!("Not read:               {field}: "),
+            ] {
+                assert!(table.contains(&line), "{line}: {table}");
+            }
+        }
+        let json = ok(&["extract", "--stat-inode", &number, "--json", path]);
+        let json = String::from_utf8(json).expect("text");
+        let entry = format!(r#""not_read":[{{"field":"{field}","reason":""#);
+        assert!(json.contains(&entry), "{json}");
+        assert_eq!(json.contains(r#""xattrs":["#), field != "xattrs", "{json}");
+    }
+}
+
+#[test]
+fn an_inode_in_a_bitmap_whose_checksum_does_not_hold_is_neither_in_use_nor_free() {
+    let dir = scratch();
+    let path = &ext_image(&dir, "fs.img", &[("file", b"content\n")]);
+    let number = number_of(path, "/file");
+    let mut bytes = std::fs::read(path).expect("the image");
+    // Group 0's descriptor is the first of block 1: its inode bitmap's block is at 0x04.
+    let block = u32::from_le_bytes(bytes[4100..4104].try_into().expect("a word"));
+    bytes[block as usize * 4096 + 1] = 0;
+    std::fs::write(path, &bytes).expect("write");
+    for by in ["--stat-inode", "--cat-inode"] {
+        let out = run(&["extract", "--strict", by, &number, path]);
+        assert_eq!(code(&out), IMAGE_BAD, "{by}");
+        assert!(out.stdout.is_empty(), "{by}");
+        let out = run(&["extract", by, &number, path]);
+        assert_eq!(code(&out), DEVIATED, "{by}");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(said.contains("inode bitmap 0 checksum mismatch"), "{said}");
+        let given = String::from_utf8(out.stdout).expect("text");
+        if by == "--cat-inode" {
+            assert_eq!(given, "content\n");
+        } else {
+            assert!(given.contains("Size:                   8\n"), "{given}");
+            assert!(!given.contains("In use:"), "{given}");
+        }
     }
 }
 

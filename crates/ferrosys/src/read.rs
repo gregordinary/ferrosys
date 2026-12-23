@@ -1889,15 +1889,16 @@ pub enum ReadError {
     BadJournal,
     /// The filesystem needs recovery and its journal uses something this reader does not
     /// replay: an external journal, the first version of the journal superblock or of the commit
-    /// checksum, or a journal feature it does not know.
+    /// checksum, asynchronous or fast commits, or a log longer than it follows.
     #[error("the journal needs recovery and uses {feature}, which this reader does not replay")]
     #[non_exhaustive]
     JournalUnsupported {
         /// What the journal uses.
         feature: &'static str,
     },
-    /// The filesystem needs recovery and its journal's log does not describe one: a field of
-    /// the journal superblock outside the journal, or a record that runs past its block.
+    /// The journal's log does not describe one: a field of the journal superblock outside the
+    /// journal, feature words that contradict each other or name a feature the format does not
+    /// define, a record that runs past its block, or a copy of a block past the filesystem.
     #[error("the journal's log is malformed at log block {log_block}: {detail}")]
     #[non_exhaustive]
     JournalMalformed {
@@ -2849,6 +2850,11 @@ pub struct Reader<R> {
     /// What became of a journal needing recovery. Absent for a filesystem that was clean,
     /// which is most of them, so a clean one carries nothing for it.
     journal: Option<Box<Recovery>>,
+    /// The deviations gone past while a replay is planned, which is from the home blocks. None
+    /// where no replay is being planned.
+    planning: Option<Vec<Anomaly>>,
+    /// The group whose allocation was last held to its checksums, and what did not hold.
+    allocation_fault: Option<(u32, Option<Box<ReadError>>)>,
     /// The logical blocks the directories of the walk in progress claim, summed: what a
     /// walk holds to the blocks the image has
     /// ([`spend_directory_blocks`](Self::spend_directory_blocks)).
@@ -2891,6 +2897,9 @@ enum Outcome {
         /// What is wrong with the superblock on disk, where the journal carries another in its
         /// place, for a scan.
         home: Vec<ReadError>,
+        /// What reading the journal from its home went past, for a scan: the replay may lay a
+        /// sound copy over it, which is what the scan then reads.
+        planned_past: Vec<Anomaly>,
     },
     /// The log could not be replayed, and a lenient read went ahead without it.
     NotReplayed(ReadError),
@@ -2942,6 +2951,9 @@ pub enum InodeAllocation {
     /// of the deletion in [`dtime`](crate::ext::ondisk::Inode::dtime), or zeros where no file had
     /// the inode.
     Free,
+    /// Nothing says whether the inode is in use, since the group's descriptor or its inode
+    /// bitmap does not read or its checksum does not hold. A strict read refuses there instead.
+    Unknown,
     /// The inode is free, and its slot of the inode table was never written: the group's
     /// descriptor counts it past the last inode given out and does not say the table is
     /// zeroed. What the slot's bytes hold is whatever the device held before the format.
@@ -3162,6 +3174,8 @@ impl<R: Read + Seek> Reader<R> {
             needs_recovery,
             state_on_disk,
             journal: None,
+            planning: None,
+            allocation_fault: None,
             walk_dir_blocks: 0,
             passed: PassedDeviations::new(),
             whole_pass: false,
@@ -3180,10 +3194,16 @@ impl<R: Read + Seek> Reader<R> {
         }
         if needs_recovery {
             // A log the source ends before is one no recovery reads, and where the source ends
-            // is what is wrong with it.
+            // is what is wrong with it. Any other refusal says what it met.
             let short = reader.source_short_fault();
             match recovery {
-                JournalRecovery::Replay => reader.recover().map_err(|e| short.unwrap_or(e))?,
+                JournalRecovery::Replay => reader.recover().map_err(|e| match (e, short) {
+                    (
+                        ReadError::OutOfRange { .. } | ReadError::JournalMalformed { .. },
+                        Some(short),
+                    ) => short,
+                    (e, _) => e,
+                })?,
                 JournalRecovery::AsOnDisk => reader.read_as_on_disk()?,
             }
         } else {
@@ -3690,6 +3710,12 @@ impl<R: Read + Seek> Reader<R> {
             return Err(err);
         }
         self.passed.note(anomaly.to_finding(self.block_size as u32));
+        if let Some(planning) = &mut self.planning
+            && planning.len() < PassedDeviations::MAX
+            && !planning.contains(&anomaly)
+        {
+            planning.push(anomaly);
+        }
         Ok(())
     }
 
@@ -3712,7 +3738,7 @@ impl<R: Read + Seek> Reader<R> {
         };
         // Nothing of a replay that failed is kept.
         self.journal = None;
-        self.table_cache = table_cache(self.block_size);
+        self.forget_homes();
         self.pass(fault.clone())?;
         self.journal = Some(Box::new(Recovery {
             overlay: BTreeMap::new(),
@@ -3742,7 +3768,12 @@ impl<R: Read + Seek> Reader<R> {
 
     /// Plan the replay, install it, and take the superblock it leaves.
     fn replay_journal(&mut self) -> Result<(), ReadError> {
-        let replay = self.plan_replay()?;
+        // What the plan goes past is in the home blocks, and the replay it leads to can lay a
+        // sound copy over what was wrong there. So it is kept for a scan here.
+        self.planning = Some(Vec::new());
+        let planned = self.plan_replay();
+        let planned_past = self.planning.take().unwrap_or_default();
+        let replay = planned?;
         let skipped: Vec<ReadError> = replay.skipped.iter().map(|&s| ReadError::from(s)).collect();
         for fault in &skipped {
             self.pass(fault.clone())?;
@@ -3760,10 +3791,10 @@ impl<R: Read + Seek> Reader<R> {
                 report,
                 skipped,
                 home: Vec::new(),
+                planned_past,
             },
         }));
-        // Anything read while planning was read from the homes.
-        self.table_cache = table_cache(self.block_size);
+        self.forget_homes();
         let sb_bytes = self.read_at(1024, SuperBlock::SIZE)?;
         if sb_bytes != self.sb_raw
             && let Some(Outcome::Replayed { home: kept, .. }) =
@@ -3793,6 +3824,12 @@ impl<R: Read + Seek> Reader<R> {
         Ok(())
     }
 
+    /// Drop what was read and judged of the home blocks, which a replay lays other bytes over.
+    fn forget_homes(&mut self) {
+        self.table_cache = table_cache(self.block_size);
+        self.allocation_fault = None;
+    }
+
     /// Decide what recovering the journal would apply, reading the log from the homes.
     fn plan_replay(&mut self) -> Result<crate::replay::Replay, ReadError> {
         // `needs_recovery` says a journal holds what recovery applies, so a filesystem without
@@ -3815,14 +3852,34 @@ impl<R: Read + Seek> Reader<R> {
         // claims.
         let journal_blocks = self.journal_block_bound(&inode);
         let block_size = self.block_size;
-        let fs_blocks = self.sb.blocks_count;
         let mut log = JournalLog {
             reader: self,
             inode,
             window: None,
         };
         let superblock = crate::replay::Log::read(&mut log, 0)?;
-        crate::replay::plan(&superblock, block_size, fs_blocks, journal_blocks, &mut log)
+        let replay = crate::replay::plan(&superblock, block_size, journal_blocks, &mut log)?;
+        // A filesystem that grew and was not unmounted holds its new length in the log alone,
+        // beside copies of the blocks it gained. Observed: the pinned `e2fsck` recovers one,
+        // and calls what is left clean.
+        let blocks = self.blocks_count_replayed(&replay)?;
+        replay.hold_to(blocks.max(self.sb.blocks_count))?;
+        Ok(replay)
+    }
+
+    /// How many blocks the superblock `replay` leaves records, or zero where the log carries no
+    /// copy of it that parses.
+    fn blocks_count_replayed(&mut self, replay: &crate::replay::Replay) -> Result<u64, ReadError> {
+        let bs = self.block_size as u64;
+        let Some(copy) = replay.copies.get(&(1024 / bs)) else {
+            return Ok(0);
+        };
+        let at = offset_of(1024 % bs, copy.at, bs).ok_or(ReadError::OutOfRange {
+            what: "block",
+            index: copy.at,
+        })?;
+        let bytes = self.read_home(at, SuperBlock::SIZE)?;
+        Ok(SuperBlock::read_from(&bytes).map_or(0, |sb| sb.blocks_count))
     }
 
     /// This reader with a [`TableCache`] of `capacity` blocks, for the tests that compare
@@ -4075,6 +4132,28 @@ impl<R: Read + Seek> Reader<R> {
             .then(|| recipe::group_descriptor_crc16(&self.sb.uuid, group, raw))
     }
 
+    /// What is wrong with the checksum of group descriptor `group`, whose bytes are `raw` and
+    /// parse as `desc`, where the filesystem gives descriptors one and it does not hold.
+    fn descriptor_fault(
+        &self,
+        group: u32,
+        raw: &[u8],
+        desc: &GroupDescriptor,
+    ) -> Option<ReadError> {
+        let computed = if self.feature.has_metadata_csum() {
+            self.descriptor_checksum(group, raw, &self.checksummer())
+        } else {
+            self.descriptor_crc16(group, raw)?
+        };
+        check_checksum(
+            "group descriptor",
+            u64::from(group),
+            u32::from(desc.checksum),
+            u32::from(computed),
+        )
+        .err()
+    }
+
     /// The 16-bit crc32c group descriptor `group` should carry: the filesystem seed
     /// folded with the group number, then the descriptor's own bytes with the checksum
     /// field zeroed.
@@ -4244,14 +4323,9 @@ impl<R: Read + Seek> Reader<R> {
         if !self.feature.has_metadata_csum() {
             for g in 0..self.group_count() {
                 let raw = self.group_descriptor_raw(g)?;
-                if let Some(computed) = self.descriptor_crc16(g, &raw) {
-                    let desc = GroupDescriptor::read_from(&raw, self.desc_size())?;
-                    check_checksum(
-                        "group descriptor",
-                        u64::from(g),
-                        u32::from(desc.checksum),
-                        u32::from(computed),
-                    )?;
+                let desc = GroupDescriptor::read_from(&raw, self.desc_size())?;
+                if let Some(fault) = self.descriptor_fault(g, &raw, &desc) {
+                    return Err(fault);
                 }
             }
             return Ok(());
@@ -4267,13 +4341,9 @@ impl<R: Read + Seek> Reader<R> {
         for g in 0..self.group_count() {
             let raw = self.group_descriptor_raw(g)?;
             let desc = GroupDescriptor::read_from(&raw, self.desc_size())?;
-            let computed = self.descriptor_checksum(g, &raw, &csum);
-            check_checksum(
-                "group descriptor",
-                u64::from(g),
-                u32::from(desc.checksum),
-                u32::from(computed),
-            )?;
+            if let Some(fault) = self.descriptor_fault(g, &raw, &desc) {
+                return Err(fault);
+            }
             self.verify_bitmap_checksums(g, &csum)?;
         }
 
@@ -4612,23 +4682,32 @@ impl<R: Read + Seek> Reader<R> {
                 Err(e) => faults.push(e),
             }
         }
-        if desc.flags & BG_INODE_UNINIT == 0 {
-            let len = recipe::inode_bitmap_len(self.sb.inodes_per_group);
-            match self.block(desc.inode_bitmap) {
-                Ok(bmp) => {
-                    let computed = fold(recipe::bitmap(csum, &bmp[..len.min(bmp.len())]));
-                    if computed != desc.inode_bitmap_csum {
-                        faults.push(ReadError::ChecksumMismatch {
-                            object: "inode bitmap",
-                            index: u64::from(g),
-                            stored: desc.inode_bitmap_csum,
-                            computed,
-                        });
-                    }
-                }
-                Err(e) => faults.push(e),
-            }
+        if let Err(fault) = self.inode_bitmap_holds(g, &desc, csum) {
+            faults.push(fault);
         }
+    }
+
+    /// Hold the inode bitmap of group `g`, whose descriptor is `desc`, to the checksum the
+    /// descriptor records of it. One the descriptor marks uninitialized is not read.
+    fn inode_bitmap_holds(
+        &mut self,
+        g: u32,
+        desc: &GroupDescriptor,
+        csum: &Crc32c,
+    ) -> Result<(), ReadError> {
+        if desc.flags & BG_INODE_UNINIT != 0 {
+            return Ok(());
+        }
+        let bmp = self.block(desc.inode_bitmap)?;
+        let len = recipe::inode_bitmap_len(self.sb.inodes_per_group);
+        let computed = recipe::bitmap(csum, &bmp[..len.min(bmp.len())]);
+        let wide = self.desc_size() >= GroupDescriptor::SIZE_64;
+        check_checksum(
+            "inode bitmap",
+            u64::from(g),
+            desc.inode_bitmap_csum,
+            if wide { computed } else { computed & 0xffff },
+        )
     }
 
     /// Verify the tail checksum of every block of directory inode `ino`. A block of
@@ -4953,8 +5032,10 @@ impl<R: Read + Seek> Reader<R> {
             }),
         }
         // A journal left unreplayed was not read at open, so what a recovery of it would meet
-        // is asked here: whether there is one, and whether its log holds together. A form of
-        // log this reader does not replay is no fault of the image's.
+        // is asked here: whether there is one, and whether its log holds together. A record
+        // that is damaged or names what the format does not define is malformed, so what is left
+        // to be unsupported is a sound log in a form this reader does not replay, which is no
+        // fault of the image's.
         if self.reads_as_on_disk() {
             match self.plan_replay() {
                 Ok(replay) => {
@@ -5027,32 +5108,10 @@ impl<R: Read + Seek> Reader<R> {
                     if desc.flags & BG_INODE_UNINIT != 0 && self.uninit_flags_apply() {
                         uninit_groups.insert(g);
                     }
-                    if let Some(computed) = self.descriptor_crc16(g, &raw)
-                        && computed != desc.checksum
-                    {
-                        anomalies.push(
-                            ReadError::ChecksumMismatch {
-                                object: "group descriptor",
-                                index: u64::from(g),
-                                stored: u32::from(desc.checksum),
-                                computed: u32::from(computed),
-                            }
-                            .anomaly(),
-                        );
+                    if let Some(fault) = self.descriptor_fault(g, &raw, &desc) {
+                        anomalies.push(fault.anomaly());
                     }
                     if has_csum {
-                        let computed = self.descriptor_checksum(g, &raw, &csum);
-                        if computed != desc.checksum {
-                            anomalies.push(
-                                ReadError::ChecksumMismatch {
-                                    object: "group descriptor",
-                                    index: u64::from(g),
-                                    stored: u32::from(desc.checksum),
-                                    computed: u32::from(computed),
-                                }
-                                .anomaly(),
-                            );
-                        }
                         let mut faults = Vec::new();
                         self.collect_bitmap_faults(g, &csum, &mut faults);
                         for e in &faults {
@@ -5329,6 +5388,25 @@ impl<R: Read + Seek> Reader<R> {
             anomalies.push(anomaly);
         }
 
+        // What the open went past to read the journal of a filesystem it replayed. Where the
+        // replay left it as it was, the scan has met it again and it is reported above.
+        if let Some(Outcome::Replayed { planned_past, .. }) =
+            self.journal.as_deref().map(|j| &j.outcome)
+        {
+            for past in planned_past {
+                if anomalies.any(|met| met.detail == past.detail) {
+                    continue;
+                }
+                let mut anomaly = past.clone();
+                anomaly.detail = format!(
+                    "{}, in the home blocks the journal is read from, before what it holds is \
+                     applied",
+                    anomaly.detail
+                );
+                anomalies.push(anomaly);
+            }
+        }
+
         // The orphan file: its blocks' magic words always, and their checksums when the
         // image carries them. Its length is fixed by the file itself rather than by any
         // per-inode claim, so it is walked whatever the inode loop found.
@@ -5418,6 +5496,12 @@ impl<R: Read + Seek> Reader<R> {
         let faults = [
             // Two revisions are defined.
             (sb.rev_level > 1, "s_rev_level", u64::from(sb.rev_level)),
+            // One checksum algorithm is defined.
+            (
+                self.feature.has_metadata_csum() && sb.checksum_type != 1,
+                "s_checksum_type",
+                u64::from(sb.checksum_type),
+            ),
             // Half the filesystem is the most held back for the super-user.
             (
                 sb.r_blocks_count > sb.blocks_count / 2,
@@ -6486,9 +6570,10 @@ impl<R: Read + Seek> Reader<R> {
     /// bitmap marks in use. Observed: the pinned `e2fsck` passes an inode its bitmap marks free
     /// whatever its checksum, its mode, its size and its link count hold, and `mke2fs` leaves a
     /// slot no file was given all zeros, checksum included. A group whose inodes are marked
-    /// uninitialized holds none in use, and a bitmap that does not read leaves the inode held.
+    /// uninitialized holds none in use, and an allocation that does not read or hold to its
+    /// checksums leaves the inode held.
     fn held_in_use(&mut self, number: u32) -> bool {
-        self.inode_allocation(number)
+        self.allocation(number)
             .map_or(true, |held| held == InodeAllocation::InUse)
     }
 
@@ -6498,17 +6583,63 @@ impl<R: Read + Seek> Reader<R> {
     /// record that is not in use is what was left there: a deleted file's names the blocks the
     /// file had, which another file may hold since.
     ///
+    /// Where the filesystem carries checksums, the descriptor and the bitmap are held to theirs.
+    /// A lenient read keeps a fault of either in
+    /// [`passed_deviations`](crate::FsTree::passed_deviations) and answers
+    /// [`InodeAllocation::Unknown`].
+    ///
     /// # Errors
     ///
-    /// [`ReadError::NoSuchInode`] if the number is zero or past the inode count;
-    /// [`ReadError`] variants if the group's descriptor or its bitmap does not read.
+    /// [`ReadError::NoSuchInode`] if the number is zero or past the inode count; under a strict
+    /// policy, [`ReadError::ChecksumMismatch`] where a checksum does not hold, and the variant
+    /// that says so where the group's descriptor or its bitmap does not read;
+    /// [`ReadError::Io`] if the source fails.
     pub fn inode_allocation(&mut self, number: u32) -> Result<InodeAllocation, ReadError> {
+        match self.allocation(number) {
+            Err(e)
+                if !matches!(e, ReadError::NoSuchInode { .. })
+                    && e.anomaly().category != Category::Source =>
+            {
+                self.pass(e)?;
+                Ok(InodeAllocation::Unknown)
+            }
+            answered => answered,
+        }
+    }
+
+    /// Hold the descriptor and the inode bitmap of group `group` to the checksums the
+    /// filesystem gives them. The verdict on the last group asked about is held, since inodes
+    /// are read mostly a group at a time.
+    fn allocation_holds(&mut self, group: u32) -> Result<(), ReadError> {
+        if let Some((held, fault)) = &self.allocation_fault
+            && *held == group
+        {
+            return fault.as_deref().cloned().map_or(Ok(()), Err);
+        }
+        let raw = self.group_descriptor_raw(group)?;
+        let desc = GroupDescriptor::read_from(&raw, self.desc_size())?;
+        let mut fault = self.descriptor_fault(group, &raw, &desc);
+        if fault.is_none() && self.feature.has_metadata_csum() {
+            fault = match self.inode_bitmap_holds(group, &desc, &self.checksummer()) {
+                Ok(()) => None,
+                Err(e) if e.anomaly().category == Category::Source => return Err(e),
+                Err(e) => Some(e),
+            };
+        }
+        self.allocation_fault = Some((group, fault.clone().map(Box::new)));
+        fault.map_or(Ok(()), Err)
+    }
+
+    /// [`inode_allocation`](Self::inode_allocation), with every fault an error.
+    fn allocation(&mut self, number: u32) -> Result<InodeAllocation, ReadError> {
         if number == 0 || number > self.sb.inodes_count {
             return Err(ReadError::NoSuchInode { inode: number });
         }
         let per_group = self.sb.inodes_per_group.max(1);
         let index = (number - 1) % per_group;
-        let desc = self.group_descriptor((number - 1) / per_group)?;
+        let group = (number - 1) / per_group;
+        self.allocation_holds(group)?;
+        let desc = self.group_descriptor(group)?;
         let applies = self.uninit_flags_apply();
         let empty = applies && desc.flags & BG_INODE_UNINIT != 0;
         if !empty {
@@ -17250,6 +17381,189 @@ mod tests {
         (bytes, jsb)
     }
 
+    /// A sound image of 16 MiB left needing recovery, its journal holding one committed copy of
+    /// each block `logged` as the image has it. What a caller then does to the home blocks is
+    /// what the crash left there.
+    fn crashed_with_copies_of(logged: &[usize]) -> Vec<u8> {
+        use crate::bytes::put_u32_be;
+        let mut bytes = format(TreeBuilder::new(), 16 * MIB, opts())
+            .unwrap()
+            .into_bytes();
+        let mut r = Reader::open(std::io::Cursor::new(bytes.as_slice())).unwrap();
+        let jsb = usize::try_from(r.journal_superblock_block().unwrap().unwrap()).unwrap();
+        let bs = r.block_size;
+        drop(r);
+        let incompat = 1024 + SuperBlock::FEATURE_INCOMPAT_OFFSET;
+        let word = crate::bytes::get_u32(&bytes, incompat);
+        crate::bytes::put_u32(&mut bytes, incompat, word | INCOMPAT_RECOVER);
+        reseal_superblock(&mut bytes);
+
+        let at = |n: usize| (jsb + n) * bs;
+        put_u32_be(&mut bytes, at(0) + crate::journal::offset::START, 1);
+        let commit = logged.len() + 2;
+        for (n, kind) in [
+            (1, crate::journal::BLOCKTYPE_DESCRIPTOR),
+            (commit, crate::journal::BLOCKTYPE_COMMIT),
+        ] {
+            put_u32_be(&mut bytes, at(n), crate::journal::JBD2_MAGIC);
+            put_u32_be(&mut bytes, at(n) + 4, kind);
+            put_u32_be(&mut bytes, at(n) + 8, 1);
+        }
+        let mut tag = at(1) + 12;
+        for (i, &home) in logged.iter().enumerate() {
+            let mut flags = 0;
+            if i > 0 {
+                flags |= crate::journal::TAG_SAME_UUID;
+            }
+            if i + 1 == logged.len() {
+                flags |= crate::journal::TAG_LAST;
+            }
+            put_u32_be(&mut bytes, tag, u32::try_from(home).unwrap());
+            put_u32_be(&mut bytes, tag + 4, flags);
+            tag += if i == 0 { 24 } else { 8 };
+            bytes.copy_within(home * bs..(home + 1) * bs, at(2 + i));
+        }
+        bytes
+    }
+
+    #[test]
+    fn a_fault_the_journal_was_read_past_is_a_scans_to_report() {
+        // The journal's own inode does not hold to its checksum on disk, and the journal carries
+        // a sound copy of the block it is in. A scan reads the sound one.
+        let sound = format(TreeBuilder::new(), 16 * MIB, opts())
+            .unwrap()
+            .into_bytes();
+        let inode = inode_offset(&sound, 8);
+        let lenient = OpenOptions::new().policy(ReadPolicy::Lenient);
+        let faults = |bytes: &[u8]| -> Vec<String> {
+            Reader::open_with(std::io::Cursor::new(bytes), &lenient)
+                .expect("a lenient open")
+                .scan()
+                .anomalies()
+                .iter()
+                .filter(|a| a.severity > Severity::Cosmetic)
+                .map(|a| a.detail.clone())
+                .collect()
+        };
+        for carried in [true, false] {
+            let logged = if carried { inode / 4096 } else { 3000 };
+            let mut bytes = crashed_with_copies_of(&[logged]);
+            assert_eq!(faults(&bytes), [""; 0], "{carried}");
+            bytes[inode + Inode::CHECKSUM_LO_OFFSET] ^= 0xff;
+            let opened = Reader::open(std::io::Cursor::new(bytes.as_slice()));
+            assert!(
+                matches!(
+                    opened.as_ref().err(),
+                    Some(ReadError::ChecksumMismatch {
+                        object: "inode",
+                        index: 8,
+                        ..
+                    })
+                ),
+                "{carried}: {:?}",
+                opened.err()
+            );
+            // Reported once, and as the home's where the scan reads another copy.
+            let found = faults(&bytes);
+            assert_eq!(found.len(), 1, "{carried}: {found:?}");
+            assert_eq!(found[0].contains("home blocks"), carried, "{found:?}");
+        }
+    }
+
+    #[test]
+    fn a_filesystem_that_grew_before_it_crashed_is_recovered() {
+        // The superblock on disk has the length from before, and the log holds the new one and a
+        // block past the old end.
+        let grown = crashed_with_copies_of(&[0, 3600]);
+        let mut bytes = grown.clone();
+        crate::bytes::put_u32(&mut bytes, 1024 + 4, 3500);
+        reseal_superblock(&mut bytes);
+        let r = Reader::open(std::io::Cursor::new(bytes.as_slice())).expect("a strict open");
+        assert_eq!(r.superblock().blocks_count, 4096);
+        assert_eq!(r.journal_replay().map(|j| j.blocks), Some(2));
+
+        // Without the new length in the log, the copy is of a block no filesystem here has.
+        let mut alone = crashed_with_copies_of(&[3600]);
+        crate::bytes::put_u32(&mut alone, 1024 + 4, 3500);
+        reseal_superblock(&mut alone);
+        assert!(matches!(
+            Reader::open(std::io::Cursor::new(alone.as_slice())),
+            Err(ReadError::JournalMalformed {
+                detail: "a copy of a block past the filesystem",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_recovery_that_fails_over_a_short_source_says_what_it_met() {
+        // The home superblock records more blocks than the source holds, which is why no
+        // recovery reads a log past the end. A copy whose checksum does not hold is another
+        // fault, and named as itself.
+        let mut bytes = crashed_with_copies_of(&[3000]);
+        crate::bytes::put_u32(&mut bytes, 1024 + 4, 5000);
+        reseal_superblock(&mut bytes);
+        let open = |bytes: &[u8]| Reader::open(std::io::Cursor::new(bytes)).err();
+        assert!(matches!(
+            open(&bytes),
+            Some(ReadError::SourceTooShort { .. })
+        ));
+        let at = inode_offset(&bytes, 8);
+        bytes[at + Inode::CHECKSUM_LO_OFFSET] ^= 0xff;
+        assert!(matches!(
+            open(&bytes),
+            Some(ReadError::ChecksumMismatch {
+                object: "inode",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_checksum_algorithm_the_format_does_not_define_is_found() {
+        let mut bytes = format(TreeBuilder::new(), 16 * MIB, opts())
+            .unwrap()
+            .into_bytes();
+        bytes[1024 + 0x175] = 9;
+        reseal_superblock(&mut bytes);
+        let report = Reader::open(std::io::Cursor::new(bytes.as_slice()))
+            .expect("open")
+            .scan();
+        assert_eq!(report.anomalies().len(), 1, "{report:?}");
+        assert!(report.anomalies()[0].detail.contains("s_checksum_type"));
+    }
+
+    #[test]
+    fn an_inode_in_a_bitmap_that_does_not_hold_is_in_use_by_no_ones_word() {
+        let sound = format(TreeBuilder::new(), 16 * MIB, opts())
+            .unwrap()
+            .into_bytes();
+        let bitmap = 4096 * crate::bytes::get_u32(&sound, 4096 + 4) as usize;
+        // The bitmap itself, and the flags of the descriptor that says where it is.
+        for at in [bitmap, 4096 + 0x12] {
+            let mut bytes = sound.clone();
+            bytes[at] ^= 0x01;
+            let mut strict = Reader::open(std::io::Cursor::new(bytes.as_slice())).expect("open");
+            for _ in 0..2 {
+                assert!(
+                    matches!(
+                        strict.inode_allocation(ROOT_INO),
+                        Err(ReadError::ChecksumMismatch { .. })
+                    ),
+                    "{at:#x}"
+                );
+            }
+            let options = OpenOptions::new().policy(ReadPolicy::Lenient);
+            let mut lenient =
+                Reader::open_with(std::io::Cursor::new(bytes.as_slice()), &options).expect("open");
+            assert_eq!(
+                lenient.inode_allocation(ROOT_INO),
+                Ok(InodeAllocation::Unknown)
+            );
+            assert_eq!(lenient.passed_deviations().findings().len(), 1);
+        }
+    }
+
     #[test]
     fn a_journal_longer_than_the_image_holds_is_refused_before_its_log_is_walked() {
         // The journal inode and its superblock both claim a million blocks, which the inode's
@@ -17448,6 +17762,14 @@ mod tests {
         );
     }
 
+    /// Seal group 0's descriptor over what it holds.
+    fn reseal_first_descriptor(bytes: &mut [u8]) {
+        let mut r = Reader::open(std::io::Cursor::new(&*bytes)).expect("open");
+        let raw = r.group_descriptor_raw(0).expect("a descriptor");
+        let sum = r.descriptor_checksum(0, &raw, &r.checksummer());
+        put_u16(bytes, 4096 + GroupDescriptor::CHECKSUM_OFFSET, sum);
+    }
+
     #[test]
     fn an_inode_is_in_use_free_or_never_written() {
         let bytes = format(TreeBuilder::new(), 16 * MIB, opts())
@@ -17472,6 +17794,7 @@ mod tests {
         let mut unzeroed = bytes;
         let flags = 4096 + 0x12;
         unzeroed[flags] &= !(BG_INODE_ZEROED as u8);
+        reseal_first_descriptor(&mut unzeroed);
         assert_eq!(asked(&unzeroed, 500), Ok(InodeAllocation::Uninitialized));
         assert_eq!(asked(&unzeroed, ROOT_INO), Ok(InodeAllocation::InUse));
     }

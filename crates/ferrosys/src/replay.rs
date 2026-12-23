@@ -90,6 +90,24 @@ pub(crate) struct Replay {
     pub transactions: u32,
     /// Copies skipped because their checksum does not hold, in log order.
     pub skipped: Vec<Skipped>,
+    /// The last home block any copy names, skipped or not, and the log block its copy is in.
+    highest: Option<(u64, u32)>,
+}
+
+impl Replay {
+    /// Hold every home block the copies name to a filesystem of `fs_blocks` blocks.
+    ///
+    /// # Errors
+    ///
+    /// [`ReadError::JournalMalformed`] where a copy names a block past it.
+    pub(crate) fn hold_to(&self, fs_blocks: u64) -> Result<(), ReadError> {
+        match self.highest {
+            Some((home, at)) if home >= fs_blocks => {
+                Err(malformed(at, "a copy of a block past the filesystem"))
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 /// The copy a home block takes.
@@ -209,8 +227,9 @@ impl Transaction {
 
 /// Decide what recovering the log whose superblock is `superblock` would apply.
 ///
-/// `fs_blocks` bounds every home block a copy may name, and `journal_blocks` the blocks the
-/// journal file maps, which `s_maxlen` may not exceed.
+/// `journal_blocks` is how many blocks the journal file maps, which `s_maxlen` may not exceed.
+/// The home blocks the copies name are held to the filesystem's length by
+/// [`Replay::hold_to`], since a copy of the superblock in the log can be what gives that length.
 ///
 /// # Errors
 ///
@@ -221,7 +240,6 @@ impl Transaction {
 pub(crate) fn plan(
     superblock: &[u8],
     block_size: usize,
-    fs_blocks: u64,
     journal_blocks: u64,
     log: &mut impl Log,
 ) -> Result<Replay, ReadError> {
@@ -236,7 +254,7 @@ pub(crate) fn plan(
     }
     let sequence = get_u32_be(superblock, offset::SEQUENCE);
     let committed = scan(&layout, start, sequence, block_size, log)?;
-    apply(&layout, committed, fs_blocks, log)
+    apply(&layout, committed, log)
 }
 
 /// Read the journal superblock's description of the log, refusing what is not replayed.
@@ -244,14 +262,20 @@ fn layout(superblock: &[u8], block_size: usize, journal_blocks: u64) -> Result<L
     if superblock.len() < journal::SUPERBLOCK_SIZE || get_u32_be(superblock, 0) != JBD2_MAGIC {
         return Err(malformed(0, "a journal superblock without the jbd2 magic"));
     }
-    match get_u32_be(superblock, 4) {
-        JBD2_SUPERBLOCK_V2 => {}
-        JBD2_SUPERBLOCK_V1 => return Err(unsupported("a version 1 journal superblock")),
-        _ => return Err(malformed(0, "a journal superblock of an unknown version")),
+    let version = get_u32_be(superblock, 4);
+    if version != JBD2_SUPERBLOCK_V1 && version != JBD2_SUPERBLOCK_V2 {
+        return Err(malformed(0, "a journal superblock of an unknown version"));
+    }
+    // The record is held to itself before a word of it decides what this module replays, so a
+    // damaged one is damage and not a feature.
+    if let Some(fault) = superblock_fault(superblock, block_size, journal_blocks) {
+        return Err(fault);
+    }
+    if version == JBD2_SUPERBLOCK_V1 {
+        return Err(unsupported("a version 1 journal superblock"));
     }
     let compat = get_u32_be(superblock, offset::FEATURE_COMPAT);
     let incompat = get_u32_be(superblock, offset::FEATURE_INCOMPAT);
-    let ro_compat = get_u32_be(superblock, offset::FEATURE_RO_COMPAT);
     if compat & COMPAT_CHECKSUM != 0 {
         return Err(unsupported("the version 1 commit checksum"));
     }
@@ -261,33 +285,13 @@ fn layout(superblock: &[u8], block_size: usize, journal_blocks: u64) -> Result<L
     if incompat & INCOMPAT_FAST_COMMIT != 0 {
         return Err(unsupported("fast commits"));
     }
-    let known = INCOMPAT_REVOKE | INCOMPAT_64BIT | INCOMPAT_CSUM_V2 | INCOMPAT_CSUM_V3;
-    if incompat & !known != 0 {
-        return Err(unsupported(
-            "an incompatible journal feature it does not know",
-        ));
-    }
-    if ro_compat != 0 {
-        return Err(unsupported(
-            "a read-only-compatible journal feature it does not know",
-        ));
-    }
-    let checksums = match (
-        incompat & INCOMPAT_CSUM_V2 != 0,
-        incompat & INCOMPAT_CSUM_V3 != 0,
-    ) {
-        (false, false) => Checksums::None,
-        (true, false) => Checksums::V2,
-        (false, true) => Checksums::V3,
-        (true, true) => return Err(unsupported("both journal checksum versions at once")),
+    let checksums = if incompat & INCOMPAT_CSUM_V3 != 0 {
+        Checksums::V3
+    } else if incompat & INCOMPAT_CSUM_V2 != 0 {
+        Checksums::V2
+    } else {
+        Checksums::None
     };
-    if checksums != Checksums::None {
-        let kind = superblock[offset::CHECKSUM_TYPE];
-        if kind != CRC32C_CHKSUM {
-            return Err(unsupported("a journal checksum other than crc32c"));
-        }
-        superblock_checksum_holds(superblock)?;
-    }
     let (max_len, first) = span(superblock, block_size, journal_blocks)?;
     // This bounds the walk of the log and says nothing of the journal: a longer one is sound,
     // and the pinned `e2fsck` passes it (observed).
@@ -344,14 +348,14 @@ fn span(
     Ok((max_len, first))
 }
 
-/// What is wrong with the superblock of a journal that is not being recovered, where
-/// something is: a checksum over itself that does not hold, a block size other than the
-/// filesystem's, or a length or first block outside the journal file.
+/// What is wrong with the superblock of a journal, where something is: a checksum over itself
+/// that does not hold, feature words that contradict each other or name a feature the format
+/// does not define, a block size other than the filesystem's, or a length or first block
+/// outside the journal file.
 ///
 /// These are the faults of the record itself, which a journal has whether or not it holds
-/// anything to recover. What a recovery refuses for a reason of its own, a feature it does
-/// not replay, is no fault of a journal at rest and is not asked here. A record in a form
-/// whose checksum this module does not compute is held to its fields alone.
+/// anything to recover. What a recovery refuses for a reason of its own, a defined feature it
+/// does not replay, is no fault of the journal and is not asked here.
 pub(crate) fn superblock_fault(
     superblock: &[u8],
     block_size: usize,
@@ -362,19 +366,64 @@ pub(crate) fn superblock_fault(
     }
     // The first version of the record ends before the feature words, and shares every field the
     // geometry is read from.
-    let incompat = match get_u32_be(superblock, 4) {
-        JBD2_SUPERBLOCK_V2 => get_u32_be(superblock, offset::FEATURE_INCOMPAT),
-        JBD2_SUPERBLOCK_V1 => 0,
+    match get_u32_be(superblock, 4) {
+        JBD2_SUPERBLOCK_V2 => {
+            if let Err(fault) = features_hold(superblock) {
+                return Some(fault);
+            }
+        }
+        JBD2_SUPERBLOCK_V1 => {}
         _ => return None,
-    };
-    let checksummed = (incompat & INCOMPAT_CSUM_V2 != 0) != (incompat & INCOMPAT_CSUM_V3 != 0);
-    if checksummed
-        && superblock[offset::CHECKSUM_TYPE] == CRC32C_CHKSUM
-        && let Err(fault) = superblock_checksum_holds(superblock)
-    {
-        return Some(fault);
     }
     span(superblock, block_size, journal_blocks).err()
+}
+
+/// Hold the feature words of a journal superblock to the format, and the record to the checksum
+/// they say it carries.
+///
+/// Observed, each over a journal at rest: the pinned `e2fsck` calls the record corrupt where its
+/// checksum does not hold, and also where the checksum is sound and the record names both
+/// checksum versions, either beside the version 1 commit checksum, or a checksum type other than
+/// crc32c. It names a flag of the incompatible or read-only-compatible word it does not know,
+/// and passes one of the compatible word.
+fn features_hold(superblock: &[u8]) -> Result<(), ReadError> {
+    let compat = get_u32_be(superblock, offset::FEATURE_COMPAT);
+    let incompat = get_u32_be(superblock, offset::FEATURE_INCOMPAT);
+    let checksums = incompat & (INCOMPAT_CSUM_V2 | INCOMPAT_CSUM_V3);
+    if checksums != 0 {
+        if superblock[offset::CHECKSUM_TYPE] != CRC32C_CHKSUM {
+            return Err(malformed(0, "a journal checksum type other than crc32c"));
+        }
+        superblock_checksum_holds(superblock)?;
+        if checksums == INCOMPAT_CSUM_V2 | INCOMPAT_CSUM_V3 {
+            return Err(malformed(0, "both journal checksum versions at once"));
+        }
+        if compat & COMPAT_CHECKSUM != 0 {
+            return Err(malformed(
+                0,
+                "the version 1 commit checksum beside a later one",
+            ));
+        }
+    }
+    let defined = INCOMPAT_REVOKE
+        | INCOMPAT_64BIT
+        | INCOMPAT_ASYNC_COMMIT
+        | INCOMPAT_CSUM_V2
+        | INCOMPAT_CSUM_V3
+        | INCOMPAT_FAST_COMMIT;
+    if incompat & !defined != 0 {
+        return Err(malformed(
+            0,
+            "an incompatible journal feature the format does not define",
+        ));
+    }
+    if get_u32_be(superblock, offset::FEATURE_RO_COMPAT) != 0 {
+        return Err(malformed(
+            0,
+            "a read-only-compatible journal feature the format does not define",
+        ));
+    }
+    Ok(())
 }
 
 /// Walk the log from `start`, and return the transactions a sound commit record closes, in
@@ -474,7 +523,6 @@ fn scan(
 fn apply(
     layout: &Layout,
     committed: Vec<Transaction>,
-    fs_blocks: u64,
     log: &mut impl Log,
 ) -> Result<Replay, ReadError> {
     // The last transaction revoking each block. A transaction's position in the log orders
@@ -495,8 +543,8 @@ fn apply(
             if revoked.get(&tag.home).is_some_and(|&by| by >= index) {
                 continue;
             }
-            if tag.home >= fs_blocks {
-                return Err(malformed(tag.at, "a copy of a block past the filesystem"));
+            if replay.highest.is_none_or(|(home, _)| tag.home > home) {
+                replay.highest = Some((tag.home, tag.at));
             }
             if layout.checksums != Checksums::None {
                 let bytes = log.read(tag.at)?;
@@ -728,7 +776,7 @@ mod tests {
     fn plan_of(j: &mut Memory) -> Result<Replay, ReadError> {
         let sb = j.0[0].clone();
         let len = j.0.len() as u64;
-        plan(&sb, BS, 1 << 20, len, j)
+        plan(&sb, BS, len, j)
     }
 
     #[test]
@@ -812,7 +860,7 @@ mod tests {
     #[test]
     fn what_this_module_does_not_replay_is_refused_by_name() {
         // Each is a log whose replay this module does not compute.
-        let cases: [(&str, Edit); 7] = [
+        let cases: [(&str, Edit); 4] = [
             ("the version 1 commit checksum", |sb| {
                 put_u32_be(sb, offset::FEATURE_COMPAT, COMPAT_CHECKSUM)
             }),
@@ -822,20 +870,6 @@ mod tests {
             ("fast commits", |sb| {
                 put_u32_be(sb, offset::FEATURE_INCOMPAT, INCOMPAT_FAST_COMMIT)
             }),
-            ("an incompatible journal feature it does not know", |sb| {
-                put_u32_be(sb, offset::FEATURE_INCOMPAT, 0x8000_0000)
-            }),
-            (
-                "a read-only-compatible journal feature it does not know",
-                |sb| put_u32_be(sb, offset::FEATURE_RO_COMPAT, 1),
-            ),
-            ("both journal checksum versions at once", |sb| {
-                put_u32_be(
-                    sb,
-                    offset::FEATURE_INCOMPAT,
-                    INCOMPAT_CSUM_V2 | INCOMPAT_CSUM_V3,
-                )
-            }),
             ("a version 1 journal superblock", |sb| {
                 put_u32_be(sb, 4, JBD2_SUPERBLOCK_V1)
             }),
@@ -844,10 +878,108 @@ mod tests {
             let mut j = journal(64);
             transaction(&mut j, 1, 7, &[500]);
             set(&mut j.0[0]);
+            // The record is sound: what is refused is the replay.
+            assert_eq!(superblock_fault(&j.0[0], BS, 64), None, "{expected}");
             match plan_of(&mut j) {
                 Err(ReadError::JournalUnsupported { feature }) => assert_eq!(feature, expected),
                 other => panic!("{expected}: {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn feature_words_that_do_not_hold_are_the_records_own_fault() {
+        // Each record carries the checksum its features ask for, so the words are what is wrong
+        // with it. The compatible word is the one a flag nobody defines is passed in.
+        let cases: [(Option<&str>, u32, u32, u32, u8); 8] = [
+            (None, 0x8000_0000, 0, 0, 0),
+            (None, 0, INCOMPAT_CSUM_V3, 0, CRC32C_CHKSUM),
+            (
+                Some("an incompatible journal feature the format does not define"),
+                0,
+                0x40,
+                0,
+                0,
+            ),
+            (
+                Some("an incompatible journal feature the format does not define"),
+                0,
+                0x8000_0000 | INCOMPAT_CSUM_V3,
+                0,
+                CRC32C_CHKSUM,
+            ),
+            (
+                Some("a read-only-compatible journal feature the format does not define"),
+                0,
+                0,
+                1,
+                0,
+            ),
+            (
+                Some("both journal checksum versions at once"),
+                0,
+                INCOMPAT_CSUM_V2 | INCOMPAT_CSUM_V3,
+                0,
+                CRC32C_CHKSUM,
+            ),
+            (
+                Some("the version 1 commit checksum beside a later one"),
+                COMPAT_CHECKSUM,
+                INCOMPAT_CSUM_V2,
+                0,
+                CRC32C_CHKSUM,
+            ),
+            (
+                Some("a journal checksum type other than crc32c"),
+                0,
+                INCOMPAT_CSUM_V3,
+                0,
+                1,
+            ),
+        ];
+        for (expected, compat, incompat, ro_compat, kind) in cases {
+            let mut j = journal(64);
+            let sb = &mut j.0[0];
+            put_u32_be(sb, offset::FEATURE_COMPAT, compat);
+            put_u32_be(sb, offset::FEATURE_INCOMPAT, incompat);
+            put_u32_be(sb, offset::FEATURE_RO_COMPAT, ro_compat);
+            sb[offset::CHECKSUM_TYPE] = kind;
+            let sealed = journal::superblock_checksum(sb);
+            put_u32_be(sb, offset::CHECKSUM, sealed);
+            let fault = expected.map(|detail| malformed(0, detail));
+            assert_eq!(superblock_fault(&j.0[0], BS, 64), fault, "{expected:?}");
+            // A recovery refuses it for the same reason.
+            assert_eq!(plan_of(&mut j).err(), fault, "{expected:?}");
+        }
+    }
+
+    #[test]
+    fn a_damaged_feature_word_is_a_checksum_that_does_not_hold() {
+        // A flipped bit makes the word name a feature this module does not replay. The record's
+        // own checksum says it is damage.
+        for (at, bit) in [
+            (offset::FEATURE_COMPAT + 3, 0x01),
+            (offset::FEATURE_INCOMPAT + 3, 0x04),
+            (offset::FEATURE_INCOMPAT + 3, 0x20),
+            (offset::FEATURE_RO_COMPAT + 3, 0x01),
+        ] {
+            let mut j = journal(64);
+            let sb = &mut j.0[0];
+            put_u32_be(sb, offset::FEATURE_INCOMPAT, INCOMPAT_CSUM_V3);
+            sb[offset::CHECKSUM_TYPE] = CRC32C_CHKSUM;
+            let sealed = journal::superblock_checksum(sb);
+            put_u32_be(sb, offset::CHECKSUM, sealed);
+            sb[at] ^= bit;
+            assert!(
+                matches!(
+                    plan_of(&mut j),
+                    Err(ReadError::ChecksumMismatch {
+                        object: "journal superblock",
+                        ..
+                    })
+                ),
+                "{at:#x}, {bit:#x}"
+            );
         }
     }
 
@@ -865,7 +997,7 @@ mod tests {
             assert!(superblock_fault(&record, BS, held - 1).is_some());
             assert_eq!(
                 matches!(
-                    plan(&record, BS, 4096, held, &mut j),
+                    plan(&record, BS, held, &mut j),
                     Err(ReadError::JournalUnsupported { .. })
                 ),
                 refused,
@@ -1022,11 +1154,13 @@ mod tests {
         let mut j = journal(64);
         transaction(&mut j, 1, 7, &[500]);
         let sb = j.0[0].clone();
+        let replay = plan(&sb, BS, 64, &mut j).expect("a plan");
+        assert_eq!(replay.hold_to(501), Ok(()));
         assert!(matches!(
-            plan(&sb, BS, 400, 64, &mut j),
+            replay.hold_to(500),
             Err(ReadError::JournalMalformed {
+                log_block: 2,
                 detail: "a copy of a block past the filesystem",
-                ..
             })
         ));
     }

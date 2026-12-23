@@ -601,6 +601,16 @@ struct Report {
     /// The number and what the filesystem says of its use, for a node asked for by number in a
     /// family whose inodes are in use or free.
     inode: Option<(InodeId, Standing)>,
+    /// What the record of a free inode names and the image does not give.
+    not_read: Vec<NotRead>,
+}
+
+/// One thing the record of a free inode names, which the image does not give.
+pub struct NotRead {
+    /// What it is, as [`node_fields`] names the field that would hold it.
+    pub field: &'static str,
+    /// Why it does not read.
+    pub reason: String,
 }
 
 /// Everything reported about the one node `target` names.
@@ -614,23 +624,22 @@ fn described_at<R: FsTree, D: Describe<R>>(
         Asked::Path(path) => Report {
             entry: Some(family.one(reader, path, synthesis)?),
             inode: None,
+            not_read: Vec::new(),
         },
         Asked::Inode(inode) => {
             let found = family.numbered(reader, *inode, "--stat-inode")?;
-            let entry = match &found.node {
-                None => None,
-                Some(node) => match family.describe(reader, Vec::new(), node) {
-                    // What a free inode's record names is another file's by now or none's, so
-                    // a fault met there is no fault of the filesystem's.
-                    Err(e) if found.is_free() && e.is_a_refusal() => {
-                        return Err(Error::InodeNotInUse(*inode));
-                    }
-                    described => Some(described?),
-                },
+            let (entry, not_read) = match &found.node {
+                None => (None, Vec::new()),
+                Some(node) if found.is_free() => {
+                    let (entry, not_read) = family.describe_free(reader, node)?;
+                    (Some(entry), not_read)
+                }
+                Some(node) => (Some(family.describe(reader, Vec::new(), node)?), Vec::new()),
             };
             Report {
                 entry,
                 inode: found.standing.map(|standing| (*inode, standing)),
+                not_read,
             }
         }
     })
@@ -764,6 +773,17 @@ pub trait Describe<R: FsTree> {
     fn describe(&self, reader: &mut R, path: Vec<u8>, node: &R::Node) -> Result<Described, Error> {
         let _ = (path, node);
         Err(numbers_no_file(reader.family(), "--stat-inode"))
+    }
+
+    /// Everything reported about `node`, whose inode is free, and what its record names that the
+    /// image does not give. What such a record names is another file's by now or none's, so a
+    /// fault met there is no fault of the filesystem's, and the record is reported without it.
+    fn describe_free(
+        &self,
+        reader: &mut R,
+        node: &R::Node,
+    ) -> Result<(Described, Vec<NotRead>), Error> {
+        Ok((self.describe(reader, Vec::new(), node)?, Vec::new()))
     }
 
     /// Whether `node` is the filesystem's root directory, which a listing gives no name.
@@ -1558,6 +1578,9 @@ fn stat_table(report: &Report) -> String {
             rendered,
         );
     }
+    for NotRead { field, reason } in &report.not_read {
+        line("Not read:", format!("{field}: {reason}"));
+    }
     // Last, because it qualifies everything above it: whichever of those lines the image did
     // not record and this tool filled in from `--assume-owner` and `--assume-modes`.
     if !e.attrs.synthesized.is_empty() {
@@ -1572,7 +1595,10 @@ fn stat_json(report: &Report, recorded: bool, lenient: bool, passed: &PassedDevi
     crate::json::document(|o| {
         let mut j = o.obj("entry");
         match &report.entry {
-            Some(e) => node_fields(&mut j, e, recorded),
+            Some(e) => {
+                let read = report.not_read.iter().all(|n| n.field != "xattrs");
+                node_fields(&mut j, e, recorded && read);
+            }
             None => {
                 if let Some((inode, _)) = report.inode {
                     j.u64("inode", inode.number);
@@ -1587,6 +1613,16 @@ fn stat_json(report: &Report, recorded: bool, lenient: bool, passed: &PassedDevi
             {
                 j.i64("dtime", i64::from(deleted));
             }
+        }
+        if !report.not_read.is_empty() {
+            let mut a = j.arr("not_read");
+            for NotRead { field, reason } in &report.not_read {
+                let mut o = a.obj();
+                o.str("field", field);
+                o.str("reason", reason);
+                o.end();
+            }
+            a.end();
         }
         j.end();
         how_read(o, lenient, passed);
@@ -1965,6 +2001,7 @@ mod tests {
         Report {
             entry: Some(entry),
             inode: None,
+            not_read: Vec::new(),
         }
     }
 
