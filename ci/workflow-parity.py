@@ -86,7 +86,7 @@ NOT_APPLICABLE = {
     ),
     "Build e2fsprogs, put it on PATH, pin its config, assert the version": (
         "the version already on PATH is asserted",
-        {"check": "8003047a339ae3f1"},
+        {"check": "04ca6711bd5d83c8"},
     ),
     "Build dosfstools and mtools, put them on PATH, assert the versions": (
         "the versions already on PATH are asserted",

@@ -14,8 +14,8 @@
 # and point MKE2FS_CONFIG at ci/mke2fs.conf so mke2fs reads the pinned defaults.
 set -euo pipefail
 
-VERSION="1.47.0"
-TARBALL_SHA256="0b4fe723d779b0927fb83c9ae709bc7b40f66d7df36433bef143e41c54257084"
+VERSION="1.47.4"
+TARBALL_SHA256="da274408bebbfd13a5a2fc3cfc66e3ffff17c48534673aa67f88d49b99123b96"
 URL="https://mirrors.edge.kernel.org/pub/linux/kernel/people/tytso/e2fsprogs/v${VERSION}/e2fsprogs-${VERSION}.tar.gz"
 
 # Every tool a gate runs, so a cache is trusted only when all of them are present at

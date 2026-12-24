@@ -206,7 +206,7 @@ pub(crate) fn group_descriptor(csum: &dyn Checksummer, group: u32, bytes: &[u8])
 /// descriptor's own bytes with `bg_checksum` left out.
 ///
 /// Documented: `uninit_bg` checksums a descriptor with a crc16 over the UUID, the group
-/// number, and the descriptor. Observed on every descriptor the pinned `mke2fs` 1.47.0 wrote
+/// number, and the descriptor. Observed on every descriptor `mke2fs` 1.47.0 wrote
 /// under `uninit_bg`, in the 32-byte and the 64-byte form: the CRC-16 whose reflected
 /// polynomial is `0xA001`, started at `0xFFFF`, with the two checksum bytes skipped rather
 /// than zeroed and the group number four bytes little-endian.

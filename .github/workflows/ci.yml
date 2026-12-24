@@ -129,7 +129,7 @@ jobs:
           for t in mke2fs e2fsck dumpe2fs resize2fs debugfs; do
             banner="$("$prefix/sbin/$t" -V 2>&1 || true)"
             case "$banner" in
-              *"$t 1.47.0 "*) ;;
+              *"$t 1.47.4 "*) ;;
               *) echo "::error::e2fsprogs pin mismatch for $t"; exit 1 ;;
             esac
           done

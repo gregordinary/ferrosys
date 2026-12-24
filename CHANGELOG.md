@@ -8,6 +8,14 @@ While the version is below `1.0`, the minor version is the breaking axis: a
 breaking change bumps the minor, and the patch covers backward-compatible fixes and
 additions.
 
+## [Unreleased]
+
+### Changed
+
+- `format` writes ext4 images with other bytes than 0.10.1, as e2fsprogs 1.47.4, the release the
+  gates compare with, does. A block group that holds a copy of the superblock has its block bitmap
+  written, with its checksum. The group was marked `BLOCK_UNINIT` where nothing else was in it.
+
 ## [0.10.1] - 2026-12-23
 
 An ext filesystem whose first superblock is overwritten is read by one of the copies it holds.

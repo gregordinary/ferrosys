@@ -19,9 +19,9 @@ pub const BG_INODE_UNINIT: u16 = 0x0001;
 
 /// `EXT2_BG_BLOCK_UNINIT` (`0x0002`): the group's block bitmap is not initialized on
 /// disk and is derived from the group's fixed layout. Set under `metadata_csum` on a
-/// group holding no data blocks — excluding a flex-group head (which physically
-/// carries the packed tables) and the final group; the on-disk block bitmap is
-/// written zero and its checksum field is left zero.
+/// group whose every block is free, less the final one; a group holding a superblock
+/// copy, descriptors, a flex group's packed tables or data has its bitmap written. Under
+/// the flag the on-disk block bitmap is written zero and its checksum field is left zero.
 pub const BG_BLOCK_UNINIT: u16 = 0x0002;
 
 /// `EXT2_BG_INODE_ZEROED` (`0x0004`): the group's inode table has been zeroed on

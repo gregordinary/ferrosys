@@ -92,7 +92,7 @@ fn sparse_blocks(sparse: &[u8]) -> (u64, Vec<(u64, &[u8])>) {
 /// The `e2fsprogs` release the ext gates are written against: the version CI builds
 /// from source, and the one whose observed behavior pinned every expected value in
 /// these tests. `ci/build-e2fsprogs.sh` builds exactly this version.
-pub const E2FSPROGS_VERSION: &str = "1.47.0";
+pub const E2FSPROGS_VERSION: &str = "1.47.4";
 
 /// The `dosfstools` release the FAT gates are written against, supplying `mkfs.fat`
 /// as the byte-equality baseline and `fsck.fat` as the checker.

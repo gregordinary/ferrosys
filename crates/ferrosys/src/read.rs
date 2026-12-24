@@ -226,7 +226,7 @@ pub fn incompat_name(bit: u32) -> Option<&'static str> {
 }
 
 /// The `ro_compat` bits [`RoCompat`] does not model, paired with the names `dumpe2fs` prints
-/// for them (observed on the pinned 1.47.0, one bit set at a time).
+/// for them (observed on 1.47.0, one bit set at a time).
 ///
 /// An `ro_compat` bit asks nothing of a reader — the word is the one a read-only mount may
 /// ignore — so naming one here is diagnosis, as [`UNMODELLED_INCOMPAT`] is. The reader
@@ -293,7 +293,7 @@ pub fn ro_compat_name(bit: u32) -> Option<&'static str> {
 }
 
 /// The `compat` bits [`Compat`] does not model, paired with the names `dumpe2fs` prints for
-/// them (observed on the pinned 1.47.0, one bit set at a time).
+/// them (observed on 1.47.0, one bit set at a time).
 ///
 /// A `compat` bit asks nothing of a reader or of a writer that does not know it, so naming one
 /// here is diagnosis, as [`UNMODELLED_INCOMPAT`] is. The reader follows `sparse_super2` where it

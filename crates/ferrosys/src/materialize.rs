@@ -2388,7 +2388,7 @@ impl<'a, S: Sink> Writer<'a, S> {
             let block_uninit = uninit_bg
                 && !self.layout.is_flex_head(g)
                 && g != last_group
-                && self.group_is_dataless(g);
+                && self.group_is_free(g);
 
             let bbmp = if block_uninit {
                 vec![0u8; self.block_size]
@@ -2464,16 +2464,11 @@ impl<'a, S: Sink> Writer<'a, S> {
         Ok(())
     }
 
-    /// Whether group `g` holds no data blocks — only its fixed metadata — and so is
-    /// eligible for `BLOCK_UNINIT`. A non-flex-head group's only local metadata is its
-    /// superblock-and-descriptor backup, if it carries one; anything used beyond that
-    /// is data. Called only for non-flex-head groups (a flex head holds the packed
-    /// tables and is never treated as dataless).
-    fn group_is_dataless(&self, g: u32) -> bool {
-        let block_count = u64::from(self.layout.groups[g as usize].block_count);
-        let free = u64::from(self.alloc.group_free_count(g));
-        let meta = self.layout.super_overhead_region(g).map_or(0, |r| r.len);
-        block_count - free == meta
+    /// Whether every block of group `g` is free, and the group so eligible for `BLOCK_UNINIT`.
+    /// A group with a copy of the superblock or of descriptors is not: the copy's blocks are in
+    /// use, so its bitmap is written, as the pinned `mke2fs` writes it.
+    fn group_is_free(&self, g: u32) -> bool {
+        self.alloc.group_free_count(g) == self.layout.groups[g as usize].block_count
     }
 
     /// The group descriptor checksum (`bg_checksum`): the low 16 bits of a crc32c
@@ -3175,9 +3170,9 @@ journal_blocks 1024
 
     #[test]
     fn the_orphan_file_size_follows_the_block_count_between_its_floor_and_ceiling() {
-        // The curve mke2fs 1.47 realizes, in filesystem blocks: one orphan block per 4096
-        // of them, no fewer than 32 and no more than 512. It counts blocks, not bytes, so
-        // these hold at any block size.
+        // One orphan block per 4096 filesystem blocks, no fewer than 32 and no more than 512.
+        // It counts blocks, not bytes, so these hold at any block size. The pinned `mke2fs`
+        // gives the same sizes at 4 KiB blocks below 8 GiB (observed).
         assert_eq!(orphan_file_blocks(2048), 32, "below the floor");
         assert_eq!(orphan_file_blocks(131_072), 32, "exactly at the floor");
         assert_eq!(orphan_file_blocks(262_144), 64);

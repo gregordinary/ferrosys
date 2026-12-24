@@ -24,7 +24,7 @@ const TIME: &str = "1700000000";
 
 /// The `e2fsprogs` release the ext gates are written against: the version CI builds from
 /// source, and the one whose observed behavior pinned every expected value in these tests.
-const E2FSPROGS_VERSION: &str = "1.47.0";
+const E2FSPROGS_VERSION: &str = "1.47.4";
 
 /// The `dosfstools` release the FAT gates are written against, supplying `fsck.fat` as the
 /// checker for the volumes they write.

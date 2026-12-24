@@ -1892,12 +1892,14 @@ fn a_revision_zero_filesystem_reads() {
     let tree = dir.path().join("tree");
     build_tree(&tree).expect("build source tree");
 
-    // `-r 0` is the revision; 128-byte inodes and no features are what it implies.
+    // Revision 0 has no feature words, so the filesystem is made under a configuration that
+    // turns none on. (`-O none` is itself a list of features, and is refused beside it.)
+    let config = dir.path().join("mke2fs.conf");
+    std::fs::write(&config, "[defaults]\n\tblocksize = 1024\n").expect("write the configuration");
     let image = dir.path().join("rev0.img");
     let out = tool("mke2fs")
-        .args([
-            "-q", "-F", "-r", "0", "-b", "1024", "-I", "128", "-O", "none",
-        ])
+        .env("MKE2FS_CONFIG", &config)
+        .args(["-q", "-F", "-E", "revision=0", "-b", "1024", "-I", "128"])
         .arg("-d")
         .arg(&tree)
         .args(["-U", "f0e17055-0000-4000-8000-000000000000"])

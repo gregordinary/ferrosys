@@ -1,6 +1,6 @@
 //! ext features a Linux kernel wrote, read back.
 //!
-//! Each fixture is a filesystem the pinned `mke2fs` 1.47.0 formatted with one feature this
+//! Each fixture is a filesystem `mke2fs` 1.47.0 formatted with one feature this
 //! reader follows and the board kernel's ext4 driver (Linux 7.1.1, arm64, under
 //! `qemu-system-aarch64 -M virt`) then mounted read-write, filled, and unmounted cleanly. The
 //! pinned `e2fsck -fn` passes every one. What each holds, and the digest of every file the
