@@ -153,6 +153,9 @@ struct Space {
     runs: Vec<Run>,
     /// What the container holds that is not walked, so blocks it may use are not reached.
     partial: Vec<String>,
+    /// Whether the source failed a read of something that reaches blocks, so which blocks
+    /// nothing reaches is not known.
+    unread: bool,
 }
 
 impl Space {
@@ -182,6 +185,12 @@ impl Space {
         }
     }
 
+    /// Note that `what` is not walked whole, because reading it failed with `why`.
+    fn leave(&mut self, what: String, why: &ReadError) {
+        self.unread |= matches!(why, ReadError::Io { .. });
+        self.partial.push(what);
+    }
+
     /// Blocks an object of `bytes` takes.
     fn blocks(&self, bytes: u64) -> u64 {
         bytes.div_ceil(self.block_size)
@@ -197,6 +206,7 @@ pub(super) fn check<R: Read + Seek>(container: &mut Container<R>, scan: &mut Sca
         block_size: u64::from(sb.block_size),
         runs: Vec::new(),
         partial: Vec::new(),
+        unread: false,
     };
     let areas = sb.checkpoint;
     space.reach(scan, 0, 1, By::BlockZero);
@@ -1031,6 +1041,7 @@ fn read_reaper<R: Read + Seek>(
         Ok(reaper) => reaper,
         Err(e) => {
             scan.failed(None, "the reaper", &e);
+            space.unread |= matches!(e, ReadError::Io { .. });
             return;
         }
     };
@@ -1083,6 +1094,7 @@ fn read_reaper<R: Read + Seek>(
                 Ok(list) => pending |= list.count != 0,
                 Err(e) => {
                     scan.failed(None, "the reaper's list", &e);
+                    space.unread |= matches!(e, ReadError::Io { .. });
                     pending = true;
                 }
             },
@@ -1124,7 +1136,7 @@ fn reach_map<R: Read + Seek>(
         Ok(read) => read,
         Err(e) => {
             scan.failed(None, &format!("{by}"), &e);
-            space.partial.push(format!("{by}"));
+            space.leave(format!("{by}"), &e);
             return;
         }
     };
@@ -1142,7 +1154,7 @@ fn reach_map<R: Read + Seek>(
     );
     if let Err(e) = walked {
         scan.failed(None, &format!("{by}'s tree"), &e);
-        space.partial.push(format!("{by}"));
+        space.leave(format!("{by}"), &e);
     }
     for block in nodes {
         space.reach(scan, block, 1, by);
@@ -1170,7 +1182,7 @@ fn reach_map<R: Read + Seek>(
             });
         if let Err(e) = walked {
             scan.failed(None, &format!("{by}'s snapshot tree"), &e);
-            space.partial.push(format!("{by}"));
+            space.leave(format!("{by}"), &e);
         }
         for block in nodes {
             space.reach(scan, block, 1, by);
@@ -1222,7 +1234,7 @@ fn reach_volume<R: Read + Seek>(
         );
         if let Err(e) = walked {
             scan.failed(None, &format!("volume {slot}'s snapshot tree"), &e);
-            space.partial.push(format!("volume {slot}'s snapshots"));
+            space.leave(format!("volume {slot}'s snapshots"), &e);
         }
         for block in nodes {
             space.reach(scan, block, 1, By::Volume(slot, Part::Snapshots));
@@ -1254,7 +1266,7 @@ fn reach_volume<R: Read + Seek>(
         );
         if let Err(e) = walked {
             scan.failed(None, &format!("volume {slot}'s extent-reference tree"), &e);
-            space.partial.push(format!("volume {slot}'s data"));
+            space.leave(format!("volume {slot}'s data"), &e);
         }
         for block in nodes {
             space.reach(scan, block, 1, By::Volume(slot, Part::ExtentReferences));
@@ -1742,7 +1754,11 @@ fn compare_chunks<R: Read + Seek>(
             ),
         );
     }
-    if let (n, Some(block)) = unreached {
+    // A scan its source failed did not look at what the failed reads reach, so it cannot say
+    // what nothing reaches.
+    if let (n, Some(block)) = unreached
+        && !space.unread
+    {
         if space.partial.is_empty() {
             scan.at(
                 Category::Space,

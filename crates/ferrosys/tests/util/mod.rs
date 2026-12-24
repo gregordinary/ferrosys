@@ -905,6 +905,63 @@ impl<R: std::io::Seek> std::io::Seek for Failing<R> {
     }
 }
 
+/// The block a [`BadBlock`] source fails, in bytes: the sector most disks report an error for.
+pub const BAD_BLOCK: u64 = 4096;
+
+/// The blocks a [`BadBlock`] source gave bytes of, by number.
+pub type BlocksRead = std::rc::Rc<std::cell::RefCell<std::collections::BTreeSet<u64>>>;
+
+/// A source with one block no read gets a byte of, the way a disk with one bad sector has: a
+/// read that begins before it stops at it, and one that begins inside it fails, every time.
+///
+/// It also keeps which blocks were read, so a gate reads an image once with none bad and then
+/// has each block it needed fail in turn.
+pub struct BadBlock<R> {
+    inner: R,
+    bad: Option<u64>,
+    read: BlocksRead,
+}
+
+impl<R> BadBlock<R> {
+    /// A source reading `inner`, but for its block numbered `bad` where one is given.
+    pub fn new(inner: R, bad: Option<u64>) -> (Self, BlocksRead) {
+        let read = BlocksRead::default();
+        let source = Self {
+            inner,
+            bad,
+            read: std::rc::Rc::clone(&read),
+        };
+        (source, read)
+    }
+}
+
+impl<R: std::io::Read + std::io::Seek> std::io::Read for BadBlock<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let at = self.inner.stream_position()?;
+        let mut want = buf.len();
+        if let Some(bad) = self.bad {
+            if at / BAD_BLOCK == bad && want > 0 {
+                return Err(std::io::Error::other("the medium failed"));
+            }
+            if let Some(before) = (bad * BAD_BLOCK).checked_sub(at) {
+                want = want.min(usize::try_from(before).unwrap_or(usize::MAX));
+            }
+        }
+        let got = self.inner.read(&mut buf[..want])?;
+        if got > 0 {
+            let last = (at + got as u64 - 1) / BAD_BLOCK;
+            self.read.borrow_mut().extend(at / BAD_BLOCK..=last);
+        }
+        Ok(got)
+    }
+}
+
+impl<R: std::io::Seek> std::io::Seek for BadBlock<R> {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
 /// Names that leave ASCII, for a FAT or exFAT tree an outside reader reads back: every name
 /// a path under `/`, with the bytes the file holds.
 ///

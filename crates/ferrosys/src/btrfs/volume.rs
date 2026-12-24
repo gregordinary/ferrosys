@@ -433,7 +433,7 @@ impl<R: Read + Seek> Volume<R> {
         // lenient read takes the next newest: a copy that names a chunk tree or a root tree
         // that cannot be read describes no filesystem a read can reach, and an older copy
         // whose trees are all there describes one. The first refusal is the answer where no
-        // copy opens, and a strict read asks the newest alone.
+        // copy opens, unless the source fails, and a strict read asks the newest alone.
         let mut passed_over: Vec<(usize, u64)> = Vec::new();
         let mut first_refusal: Option<ReadError> = None;
         let last = order.len() - 1;
@@ -460,6 +460,11 @@ impl<R: Read + Seek> Volume<R> {
                     let retry = options.policy == ReadPolicy::Lenient
                         && nth < last
                         && names_unreadable_trees(&refusal);
+                    // The source failing is the answer whatever a newer copy was refused for:
+                    // whether this copy opens was not found out.
+                    if matches!(refusal, ReadError::Io { .. }) {
+                        return Err(refusal);
+                    }
                     first_refusal.get_or_insert(refusal);
                     if !retry {
                         break;
@@ -794,7 +799,8 @@ impl<R: Read + Seek> Volume<R> {
     /// takes the first and refuses the block where it fails. A lenient read takes the next copy
     /// where one fails its checks or lies past the end of the source, fails only where every
     /// copy does, and the filesystem's [`scan`](super::Reader::scan) names each block it read
-    /// that way.
+    /// that way. A source that fails a read any other way fails the block with
+    /// [`ReadError::Io`], whatever an earlier copy was refused for.
     pub fn read_block(&mut self, logical: u64) -> Result<TreeBlock, ReadError> {
         self.fetch(logical, None)
     }
@@ -859,6 +865,9 @@ impl<R: Read + Seek> Volume<R> {
                 Err(fault) if self.policy == ReadPolicy::Lenient && is_this_copys(&fault) => {
                     first.get_or_insert(fault);
                 }
+                // The source failing is the answer whatever an earlier copy was refused for: that
+                // refusal says the block cannot be read from any copy, and this one was not read.
+                Err(fault @ ReadError::Io { .. }) => return Err(fault),
                 Err(fault) => return Err(first.unwrap_or(fault)),
             }
         }

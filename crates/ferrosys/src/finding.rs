@@ -989,7 +989,10 @@ impl<A> Findings<A> {
     }
 
     /// Whether a deviation held satisfies `is`.
-    #[cfg(feature = "ext")]
+    ///
+    /// Compiled where a family asks it: ext and FAT, each of whether a scan has met a fault
+    /// already.
+    #[cfg(any(feature = "ext", feature = "fat"))]
     pub(crate) fn any(&self, is: impl FnMut(&A) -> bool) -> bool {
         self.anomalies.iter().any(is)
     }

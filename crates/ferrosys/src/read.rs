@@ -5786,7 +5786,9 @@ impl<R: Read + Seek> Reader<R> {
                 anomalies.push(anomaly_in_bitmap(&e, g, Category::Bitmap));
                 continue;
             }
-            let mut directories = 0u32;
+            // How many of the group's inodes are directories, and whether each one was read: one
+            // that was not may be a directory, so the count is held to nothing then.
+            let (mut directories, mut all_read) = (0u32, true);
             for n in inode_use.numbers(g) {
                 if examined >= max_inodes {
                     parentage.references.whole = false;
@@ -5804,6 +5806,7 @@ impl<R: Read + Seek> Reader<R> {
                 let raw = match self.inode_raw(n) {
                     Err(e) => {
                         parentage.references.whole = false;
+                        all_read = false;
                         anomalies.push(anomaly_at_inode(&e, n));
                         continue;
                     }
@@ -5937,7 +5940,8 @@ impl<R: Read + Seek> Reader<R> {
                     }
                 }
             }
-            if let Ok(desc) = self.group_descriptor(g)
+            if all_read
+                && let Ok(desc) = self.group_descriptor(g)
                 && desc.used_dirs_count != directories
                 && !self.is_earlier(g)
             {

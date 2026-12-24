@@ -4277,16 +4277,24 @@ impl<R: Read + Seek> Reader<R> {
     /// reached, where `reached` is the whole tree's, and the ones it marks free, against the
     /// count the information sector keeps.
     fn scan_usage(&mut self, findings: &mut Findings<Anomaly>, reached: Option<&ClusterSet>) {
-        // A table that cannot be read past where the census stopped has already been reported
-        // by whatever tried to follow a chain through it, and neither count is whole.
         let Census {
             free,
             lost,
             first_lost: first,
             failed,
         } = self.census(reached);
+        // Neither count is whole where the census stopped. A chain followed through the same
+        // sectors has reported the failure already, and so has a comparison with a second table.
+        // Where the volume has one table, the sectors no chain reaches are read here alone.
         let whole = failed.is_none();
-        if let Some(first) = first {
+        if let Some(failure) = failed.map(|e| e.anomaly())
+            && !findings.any(|met| *met == failure)
+        {
+            findings.push(failure);
+        }
+        if let Some(first) = first
+            && !findings.met_source_failure()
+        {
             findings.push(ReadError::LostClusters { count: lost, first }.anomaly());
         }
         // The information sector's count of free clusters, on the type that has one: a value

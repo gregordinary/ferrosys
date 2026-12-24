@@ -31,6 +31,20 @@ additions.
 - `btrfs::DEFAULT_INCOMPAT` holds `BIG_METADATA`, and a request that names the word beside a 4 KiB
   node is a filesystem, where it was refused as `GeometryError::FeatureIncoherent`.
 
+### Fixed
+
+- A disk that fails a read is reported as that, and not as a fault in the filesystem or as no fault
+  at all:
+  - A lenient read of a btrfs tree block whose first copy is damaged, and whose second the source
+    fails to read, is `ReadError::Io`. It was the first copy's checksum error, on which an open went
+    on to an earlier transaction's superblock.
+  - A scan of a FAT volume with one allocation table records a failed read of the part no chain
+    reaches. The report was clean.
+  - A scan of an ext filesystem holds a group's count of directories to nothing where an inode of
+    the group could not be read. It reported the count as wrong.
+  - A scan of an APFS container reports no block as unreached where a read of what reaches blocks
+    failed.
+
 ## [0.10.1] - 2026-12-23
 
 An ext filesystem whose first superblock is overwritten is read by one of the copies it holds.

@@ -807,6 +807,137 @@ fn assert_source_failures_held_apart(report: &ferrosys::FindingReport, family: F
     );
 }
 
+/// The report a lenient scan makes of what `source` holds.
+fn scan_of<R: std::io::Read + std::io::Seek>(
+    source: R,
+) -> Result<ferrosys::FindingReport, ferrosys::OpenError> {
+    let lenient = OpenOptions::new().policy(ReadPolicy::Lenient);
+    Ok(match open_with(source, &lenient)? {
+        FsReader::Ext(mut r) => r.scan().to_report(),
+        #[cfg(feature = "fat")]
+        FsReader::Fat(mut r) => r.scan().to_report(),
+        #[cfg(feature = "exfat")]
+        FsReader::ExFat(mut r) => r.scan().to_report(),
+        #[cfg(feature = "btrfs")]
+        FsReader::Btrfs(mut r) => r.scan().to_report(),
+        #[cfg(feature = "apfs")]
+        FsReader::Apfs(mut r) => r.scan().to_report(),
+        _ => panic!("no compiled-in family claimed the image"),
+    })
+}
+
+/// Every entry of what `source` holds with the SHA-256 of each file, or how reading it failed.
+fn manifest_of<R: std::io::Read + std::io::Seek>(
+    source: R,
+    policy: ReadPolicy,
+) -> Result<Vec<u8>, String> {
+    let mut manifest = ferrosys::Manifest::new(Vec::new());
+    let filled = Synthesis::default();
+    match open_with(source, &OpenOptions::new().policy(policy)).map_err(|e| e.to_string())? {
+        FsReader::Ext(mut r) => manifest.tree(&mut r, &filled),
+        #[cfg(feature = "fat")]
+        FsReader::Fat(mut r) => manifest.tree(&mut r, &filled),
+        #[cfg(feature = "exfat")]
+        FsReader::ExFat(mut r) => manifest.tree(&mut r, &filled),
+        #[cfg(feature = "btrfs")]
+        FsReader::Btrfs(mut r) => manifest.tree(&mut r, &filled),
+        #[cfg(feature = "apfs")]
+        FsReader::Apfs(mut r) => manifest.tree(&mut r, &filled),
+        _ => panic!("no compiled-in family claimed the image"),
+    }
+    .map_err(|e| e.to_string())?;
+    Ok(manifest.finish().expect("a manifest in memory"))
+}
+
+/// Read `bytes` once whole, and again with each block that read needed failing in turn, and
+/// hold every answer to being the source's failure and nothing else.
+///
+/// - A scan records the failure and is not clean, or the open refuses and says so. No finding
+///   is in its report that is not in the one over the whole image: a check that could not look
+///   has nothing to say.
+/// - An extraction fails and says so, or gives what the whole image gives, where the block was
+///   one it had no need of.
+fn assert_each_bad_block_is_the_sources(name: &str, bytes: &[u8]) {
+    let details = |report: &ferrosys::FindingReport| -> Vec<String> {
+        report.findings().iter().map(ToString::to_string).collect()
+    };
+    let is_the_sources = |refusal: &str| refusal.contains("the medium failed");
+
+    let (source, read) = util::BadBlock::new(Cursor::new(bytes), None);
+    let whole = scan_of(source).unwrap_or_else(|e| panic!("{name}: {e}"));
+    assert!(whole.source_failures().is_empty(), "{name}: read whole");
+    let met = details(&whole);
+    assert!(!read.borrow().is_empty());
+    for &bad in read.borrow().iter() {
+        let at = format!("{name}: a scan with block {bad} bad");
+        let (source, _) = util::BadBlock::new(Cursor::new(bytes), Some(bad));
+        let report = match scan_of(source) {
+            Ok(report) => report,
+            Err(e) => {
+                assert!(is_the_sources(&e.to_string()), "{at}: {e}");
+                continue;
+            }
+        };
+        assert!(
+            !report.source_failures().is_empty() && !report.is_clean(),
+            "{at}: no source failure recorded"
+        );
+        for finding in details(&report) {
+            assert!(met.contains(&finding), "{at}: reported {finding}");
+        }
+    }
+
+    for policy in [ReadPolicy::Strict, ReadPolicy::Lenient] {
+        let (source, read) = util::BadBlock::new(Cursor::new(bytes), None);
+        // An image a strict read refuses, or one holding what this build does not decode.
+        let Ok(whole) = manifest_of(source, policy) else {
+            continue;
+        };
+        for &bad in read.borrow().iter() {
+            let (source, _) = util::BadBlock::new(Cursor::new(bytes), Some(bad));
+            let at = format!("{name}: a {policy:?} extraction with block {bad} bad");
+            match manifest_of(source, policy) {
+                Ok(manifest) => assert!(manifest == whole, "{at}: gave another tree"),
+                Err(e) => assert!(is_the_sources(&e), "{at}: {e}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn one_bad_block_is_a_failure_of_the_source_and_never_a_finding() {
+    assert_each_bad_block_is_the_sources("the ext image", &image());
+}
+
+/// The same over the committed images, which hold what the small one above does not: a journal
+/// to replay, descriptors across `meta_bg`, a damaged copy of a tree block, a long directory.
+#[test]
+fn one_bad_block_in_any_committed_seed_is_a_failure_of_the_source() {
+    if !util::in_repository("the fuzz corpus") {
+        return;
+    }
+    let corpora: &[(&str, bool)] = &[
+        ("reader_scan", true),
+        ("reader_inspect", true),
+        ("fat_reader", cfg!(feature = "fat")),
+        ("exfat_reader", cfg!(feature = "exfat")),
+        ("btrfs_reader", cfg!(feature = "btrfs")),
+        ("apfs_reader", cfg!(feature = "apfs")),
+    ];
+    for &(corpus, _) in corpora.iter().filter(|(_, compiled)| *compiled) {
+        let mut images = 0usize;
+        for entry in std::fs::read_dir(format!("fuzz/seeds/{corpus}")).expect("a corpus") {
+            let path = entry.expect("read the seed directory").path();
+            if path.extension().is_some_and(|e| e == "img") {
+                let bytes = std::fs::read(&path).expect("read the seed");
+                assert_each_bad_block_is_the_sources(&path.display().to_string(), &bytes);
+                images += 1;
+            }
+        }
+        assert!(images > 0, "{corpus}: the committed corpus holds no image");
+    }
+}
+
 #[test]
 fn a_scan_whose_source_fails_holds_the_failure_apart_from_its_findings() {
     let report = scan_through_a_failing_source(&image());
@@ -822,7 +953,8 @@ fn a_scan_whose_source_fails_holds_the_failure_apart_from_its_findings() {
 #[cfg(feature = "fat")]
 mod fat {
     use super::{
-        Name, Shared, assert_source_failures_held_apart, scan_through_a_failing_source, walk,
+        Name, Shared, assert_each_bad_block_is_the_sources, assert_source_failures_held_apart,
+        scan_through_a_failing_source, walk,
     };
     use ferrosys::{
         Family, FsReader, FsTree, Metadata, NodeKind, OpenOptions, Property, ReadPolicy, Severity,
@@ -1093,6 +1225,34 @@ mod fat {
     }
 
     #[test]
+    fn one_bad_block_is_a_failure_of_the_source_and_never_a_finding() {
+        assert_each_bad_block_is_the_sources("the FAT image", &image());
+    }
+
+    #[test]
+    fn a_bad_block_in_the_only_table_is_reported_where_no_chain_reaches_it() {
+        // With one table there is no other to compare it with, so what no chain passes through
+        // is read by the count of free clusters alone.
+        use ferrosys::fat::{FatType, FatTypeRequest, FormatOptions, PlanRequest, format};
+
+        let plan = PlanRequest::new(0)
+            .fat_type(FatTypeRequest::Exactly(FatType::Fat32))
+            .fats(1);
+        let time = Timestamp::from_secs(1_700_000_000);
+        let source = TreeBuilder::new().file(
+            b"/FILE".to_vec(),
+            b"content".to_vec(),
+            Metadata::new(0o644, time),
+        );
+        let options = FormatOptions::new(0x1234_abcd, time).plan(plan);
+        let bytes = format(source, 64 << 20, options)
+            .expect("format")
+            .into_bytes();
+        assert_eq!(reader(&bytes).layout().fats, 1);
+        assert_each_bad_block_is_the_sources("a volume of one table", &bytes);
+    }
+
+    #[test]
     fn an_extraction_from_a_family_that_records_nothing_reports_what_it_invented() {
         // The mirror of the ext case, and the reason the fidelity report carries both
         // directions in one type: a caller draining a FAT image into an archive is asking
@@ -1225,7 +1385,8 @@ mod fat {
 #[cfg(feature = "exfat")]
 mod exfat {
     use super::{
-        Name, Shared, assert_source_failures_held_apart, scan_through_a_failing_source, walk,
+        Name, Shared, assert_each_bad_block_is_the_sources, assert_source_failures_held_apart,
+        scan_through_a_failing_source, walk,
     };
     use ferrosys::{
         Family, FsReader, FsTree, Metadata, NodeKind, OpenOptions, Property, ReadPolicy, Severity,
@@ -1508,6 +1669,11 @@ mod exfat {
         assert_source_failures_held_apart(&report, Family::ExFat);
     }
 
+    #[test]
+    fn one_bad_block_is_a_failure_of_the_source_and_never_a_finding() {
+        assert_each_bad_block_is_the_sources("the exFAT image", &image());
+    }
+
     #[cfg(feature = "tar")]
     #[test]
     fn a_directory_whose_listing_a_lenient_read_went_past_is_named() {
@@ -1545,7 +1711,8 @@ mod exfat {
 #[cfg(feature = "btrfs")]
 mod btrfs {
     use super::{
-        Name, Shared, assert_source_failures_held_apart, scan_through_a_failing_source, walk,
+        Name, Shared, assert_each_bad_block_is_the_sources, assert_source_failures_held_apart,
+        scan_through_a_failing_source, walk,
     };
     use ferrosys::{
         Family, FsReader, FsTree, Metadata, NodeKind, OpenOptions, ReadPolicy, Severity, Synthesis,
@@ -1794,6 +1961,79 @@ mod btrfs {
         assert_source_failures_held_apart(&report, Family::Btrfs);
     }
 
+    #[test]
+    fn one_bad_block_is_a_failure_of_the_source_and_never_a_finding() {
+        assert_each_bad_block_is_the_sources("the btrfs image", &image());
+    }
+
+    #[test]
+    fn a_failing_source_is_never_read_past_to_an_older_superblock() {
+        // The live transaction's root tree has a copy that is damaged and one the source cannot
+        // read, and an earlier transaction's superblock is still there with its own root tree.
+        // That one is for a live tree that is known not to read. Here nobody knows.
+        use ferrosys::btrfs::ondisk::{Header, MIRRORS, SUPER_INFO_SIZE, SuperBlock, checksum};
+        use ferrosys::btrfs::{OpenOptions, Volume};
+
+        let seal = |block: &mut [u8]| {
+            let digest = checksum(block);
+            block[..4].copy_from_slice(&digest.to_le_bytes());
+        };
+        let mut bytes = image();
+        let volume = Volume::open(Cursor::new(&bytes[..])).expect("healthy");
+        let node = volume.node_size() as usize;
+        let live = volume.root_tree();
+        let chunk = volume.chunk_map().chunk_at(live.bytenr).expect("mapped");
+        let places = |logical: u64| -> Vec<usize> {
+            let within = logical - chunk.logical;
+            chunk.copies.iter().map(|c| (c + within) as usize).collect()
+        };
+        let (live_at, earlier) = (places(live.bytenr), chunk.logical_end() - node as u64);
+        let earlier_at = places(earlier);
+        assert_eq!((live_at.len(), earlier_at.len()), (2, 2), "mirrored");
+        drop(volume);
+
+        // The earlier root tree: the live one's records, at another address and generation.
+        let mut block = bytes[live_at[0]..][..node].to_vec();
+        let mut header = Header::read_from(&block).expect("a header");
+        (header.bytenr, header.generation) = (earlier, live.generation - 1);
+        header.write_to(&mut block);
+        seal(&mut block);
+        for &at in &earlier_at {
+            assert!(bytes[at..][..node].iter().all(|&b| b == 0), "unused");
+            bytes[at..][..node].copy_from_slice(&block);
+        }
+        let record = &mut bytes[MIRRORS[1] as usize..][..SUPER_INFO_SIZE];
+        let mut superblock = SuperBlock::read_from(record).expect("the second copy");
+        (superblock.root, superblock.generation) = (earlier, live.generation - 1);
+        superblock.write_to(record);
+        seal(record);
+
+        let opened = |bytes: &[u8], bad: Option<usize>| {
+            let bad = bad.map(|at| at as u64 / super::util::BAD_BLOCK);
+            let (source, _) = super::util::BadBlock::new(Cursor::new(bytes), bad);
+            Volume::open_with(source, OpenOptions::new().policy(ReadPolicy::Lenient))
+                .map(|volume| volume.root_tree().generation)
+        };
+        let is_the_sources = |answer: Result<u64, ferrosys::btrfs::ReadError>| {
+            let refusal = answer.expect_err("the source failed");
+            assert!(
+                refusal.to_string().contains("the medium failed"),
+                "{refusal}"
+            );
+        };
+        bytes[live_at[0] + 200] ^= 0xff;
+        let through_the_second = opened(&bytes, None).expect("one copy is whole");
+        assert_eq!(through_the_second, live.generation);
+        is_the_sources(opened(&bytes, Some(live_at[1])));
+
+        // With both damaged the live tree is known not to read, and the earlier one is what is
+        // left. A source that fails there is still the answer.
+        bytes[live_at[1] + 200] ^= 0xff;
+        let through_the_earlier = opened(&bytes, None).expect("the earlier transaction");
+        assert_eq!(through_the_earlier, live.generation - 1);
+        is_the_sources(opened(&bytes, Some(earlier_at[0])));
+    }
+
     #[cfg(feature = "tar")]
     #[test]
     fn a_directory_whose_listing_a_lenient_read_went_past_is_named() {
@@ -1867,7 +2107,8 @@ mod btrfs {
 #[cfg(feature = "apfs")]
 mod apfs {
     use super::{
-        Name, Shared, assert_source_failures_held_apart, scan_through_a_failing_source, walk,
+        Name, Shared, assert_each_bad_block_is_the_sources, assert_source_failures_held_apart,
+        scan_through_a_failing_source, walk,
     };
     use ferrosys::{
         Family, FsReader, FsTree, Metadata, NodeKind, OpenOptions, ReadPolicy, Synthesis,
@@ -2103,6 +2344,11 @@ mod apfs {
     fn a_scan_whose_source_fails_holds_the_failure_apart_from_its_findings() {
         let report = scan_through_a_failing_source(&image());
         assert_source_failures_held_apart(&report, Family::Apfs);
+    }
+
+    #[test]
+    fn one_bad_block_is_a_failure_of_the_source_and_never_a_finding() {
+        assert_each_bad_block_is_the_sources("the APFS image", &image());
     }
 
     #[cfg(feature = "tar")]
