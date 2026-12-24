@@ -12,9 +12,14 @@ additions.
 
 ### Changed
 
-- `format` writes ext4 images with other bytes than 0.10.1, as e2fsprogs 1.47.4, the release the
-  gates compare with, does. A block group that holds a copy of the superblock has its block bitmap
-  written, with its checksum. The group was marked `BLOCK_UNINIT` where nothing else was in it.
+- `format` writes two families' images with other bytes than 0.10.1, as the releases the gates
+  compare with do: e2fsprogs 1.47.4 and btrfs-progs 7.3.
+  - An ext4 block group that holds a copy of the superblock has its block bitmap written, with its
+    checksum. The group was marked `BLOCK_UNINIT` where nothing else was in it.
+  - A btrfs filesystem carries `big-metadata` whatever its node size. One with a 4 KiB node left it
+    out.
+- `btrfs::DEFAULT_INCOMPAT` holds `BIG_METADATA`, and a request that names the word beside a 4 KiB
+  node is a filesystem, where it was refused as `GeometryError::FeatureIncoherent`.
 
 ## [0.10.1] - 2026-12-23
 

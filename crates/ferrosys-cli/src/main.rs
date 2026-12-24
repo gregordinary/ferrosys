@@ -1683,8 +1683,7 @@ geometry (btrfs):
                        is written in, so a list that leaves either cleared is refused.
                        metadata-uuid and default-subvol are set by --metadata-uuid and
                        --default-subvol; free-space-tree-valid goes with
-                       free-space-tree, and big-metadata with a tree block longer
-                       than 4 KiB
+                       free-space-tree, and big-metadata is always written
 
 determinism (ext):
   --fixed-time SECS    force every inode's times to this value, whatever the source says

@@ -106,7 +106,7 @@ NOT_APPLICABLE = {
     ),
     "Build btrfs-progs, put it on PATH, assert the version": (
         "the version already on PATH is asserted",
-        {"check": "2768889af5348680"},
+        {"check": "38fb005703a5421c"},
     ),
     "Build util-linux, put it on PATH, assert the version": (
         "the version already on PATH is asserted",

@@ -540,10 +540,11 @@ pub const WRITABLE_COMPAT_RO: CompatRoFlags = CompatRoFlags::from_bits(
 
 /// The `incompat` word a filesystem takes where a caller names none.
 ///
-/// `BIG_METADATA` is absent here and set by the planner instead, exactly where a node is larger
-/// than four kibibytes: a consequence of the node size rather than a choice.
+/// `BIG_METADATA` is on every filesystem whatever its node size, as the pinned baseline writes
+/// it, and the planner sets it where a request leaves it out.
 pub const DEFAULT_INCOMPAT: IncompatFlags = IncompatFlags::from_bits(
     IncompatFlags::MIXED_BACKREF.bits()
+        | IncompatFlags::BIG_METADATA.bits()
         | IncompatFlags::EXTENDED_IREF.bits()
         | IncompatFlags::SKINNY_METADATA.bits()
         | IncompatFlags::NO_HOLES.bits(),
@@ -737,7 +738,7 @@ pub fn plan_layout(request: &PlanRequest) -> Result<BtrfsLayout, GeometryError> 
     aligned.volume_bytes -= asked % u64::from(sector_size);
     let request = &aligned;
 
-    let (incompat, compat_ro) = validated_features(request, node_size)?;
+    let (incompat, compat_ro) = validated_features(request)?;
 
     let minimum = minimum_volume_bytes(request.metadata_profile, request.data_profile);
     if request.volume_bytes < minimum {
@@ -828,18 +829,15 @@ const fn is_block_size(bytes: u32) -> bool {
     bytes.is_power_of_two() && bytes >= MIN_BLOCK_SIZE && bytes <= MAX_BLOCK_SIZE
 }
 
-/// The feature words a filesystem will carry, with what the geometry implies folded in.
+/// The feature words a filesystem will carry, with what a request leaves unsaid folded in.
 ///
-/// Three things happen here that a caller cannot state. `BIG_METADATA` is set exactly where a
-/// tree block exceeds four kibibytes, so it follows from the node size: a request that clears
-/// it there still carries it, and one that names it at four kibibytes is refused. btrfs(5) states the bit against the page size; four kibibytes is where the pinned
-/// baseline sets it on a host of 4 KiB pages (observed), and a rule that does not depend on the
-/// host — a word written per request would be wrong on the one node size where the bit does not
-/// belong and right by transcription everywhere else. `FREE_SPACE_TREE_VALID` says the free-space tree that is there describes the
-/// filesystem, so it is carried exactly where the tree is, whichever way the request has it:
-/// the format's tooling takes one word for the pair, and the pinned baseline writes neither
-/// bit where that word is cleared (observed). And a feature whose prerequisites were not asked
-/// for is refused rather than dropped.
+/// Three things happen here that a caller cannot state. `BIG_METADATA` is on every filesystem,
+/// whichever way the request has it: the pinned baseline sets it at every node size and takes
+/// no word for it (observed). `FREE_SPACE_TREE_VALID` says the free-space tree that is there
+/// describes the filesystem, so it is carried exactly where the tree is, whichever way the
+/// request has it: the format's tooling takes one word for the pair, and the pinned baseline
+/// writes neither bit where that word is cleared (observed). And a feature whose prerequisites
+/// were not asked for is refused rather than dropped.
 ///
 /// Two words are refused here whatever else the request holds, because what each rests on is
 /// stated by a format's options and a planning request has no field for it: `metadata-uuid`
@@ -848,7 +846,6 @@ const fn is_block_size(bytes: u32) -> bool {
 /// the word out of the request it plans from where the options keep it.
 fn validated_features(
     request: &PlanRequest,
-    node_size: u32,
 ) -> Result<(IncompatFlags, CompatRoFlags), GeometryError> {
     let unsupported = request.incompat_flags.without(WRITABLE_INCOMPAT);
     if !unsupported.is_empty() {
@@ -920,20 +917,7 @@ fn validated_features(
             .without(CompatRoFlags::FREE_SPACE_TREE_VALID)
     };
 
-    // The wide-block bit is what a node size larger than four kibibytes *means* here, so it is
-    // set from the geometry rather than from
-    // the request. A caller that asked for it at the one node size where it does not belong
-    // asked for something the format does not define, and is told so — clearing it quietly
-    // would be the same silent drop this function refuses a paragraph above.
-    let mut incompat = request.incompat_flags;
-    if node_size > MIN_BLOCK_SIZE {
-        incompat |= IncompatFlags::BIG_METADATA;
-    } else if incompat.contains(IncompatFlags::BIG_METADATA) {
-        return Err(GeometryError::FeatureIncoherent {
-            feature: "big-metadata",
-            requires: "a node larger than four kibibytes",
-        });
-    }
+    let incompat = request.incompat_flags | IncompatFlags::BIG_METADATA;
     Ok((incompat, compat_ro))
 }
 
@@ -1912,14 +1896,17 @@ mod tests {
                 "{word:?}"
             );
         }
-        // The two alone are a filesystem: every other word is one a request may clear.
+        // The two alone are a filesystem, with the one word every filesystem carries.
         let layout = plan_layout(
             &PlanRequest::new(GIB)
                 .node_size(NodeSize::Bytes(4096))
                 .features(REQUIRED_INCOMPAT, CompatRoFlags::NONE),
         )
         .expect("the required words alone");
-        assert_eq!(layout.incompat_flags, REQUIRED_INCOMPAT);
+        assert_eq!(
+            layout.incompat_flags,
+            REQUIRED_INCOMPAT | IncompatFlags::BIG_METADATA
+        );
         assert!(layout.compat_ro_flags.is_empty());
     }
 
@@ -1965,43 +1952,29 @@ mod tests {
     }
 
     #[test]
-    fn asking_for_wide_blocks_at_a_four_kilobyte_node_is_refused_rather_than_cleared() {
-        // The bit *is* the node size being larger, so asking for both at once asks for
-        // something the format does not define. Clearing it quietly would be the silent drop
-        // this crate refuses the baseline for.
-        let asked = DEFAULT_INCOMPAT | IncompatFlags::BIG_METADATA;
-        assert_eq!(
-            plan_layout(
-                &PlanRequest::new(GIB)
-                    .node_size(NodeSize::Bytes(4096))
-                    .features(asked, DEFAULT_COMPAT_RO)
-            ),
-            Err(GeometryError::FeatureIncoherent {
-                feature: "big-metadata",
-                requires: "a node larger than four kibibytes",
-            })
-        );
-    }
-
-    #[test]
-    fn big_metadata_is_set_exactly_where_a_tree_block_exceeds_four_kibibytes() {
-        for (sector, node, set) in [
-            (4096u32, 4096u32, false),
-            (4096, 16384, true),
-            (4096, 8192, true),
-            (65536, 65536, true),
+    fn big_metadata_is_on_every_filesystem_whatever_its_node_size_and_whatever_was_asked() {
+        for (sector, node) in [
+            (4096u32, 4096u32),
+            (4096, 16384),
+            (4096, 8192),
+            (65536, 65536),
         ] {
-            let layout = plan_layout(
-                &PlanRequest::new(GIB)
-                    .sector_size(SectorSize::Bytes(sector))
-                    .node_size(NodeSize::Bytes(node)),
-            )
-            .expect("a gibibyte is formattable");
-            assert_eq!(
-                layout.incompat_flags.contains(IncompatFlags::BIG_METADATA),
-                set,
-                "sector {sector} node {node}"
-            );
+            for asked in [
+                DEFAULT_INCOMPAT,
+                DEFAULT_INCOMPAT.without(IncompatFlags::BIG_METADATA),
+            ] {
+                let layout = plan_layout(
+                    &PlanRequest::new(GIB)
+                        .sector_size(SectorSize::Bytes(sector))
+                        .node_size(NodeSize::Bytes(node))
+                        .features(asked, DEFAULT_COMPAT_RO),
+                )
+                .expect("a gibibyte is formattable");
+                assert_eq!(
+                    layout.incompat_flags, DEFAULT_INCOMPAT,
+                    "sector {sector} node {node}"
+                );
+            }
         }
     }
 

@@ -175,8 +175,8 @@ have() { command -v "$1" >/dev/null 2>&1; }
 #
 # btrfs-progs names the tool ahead of the suite everywhere but in the multiplexer, which
 # is the suite. Its banner *ends* at the version, so the marker carries the line break
-# after it — upstream ships point releases beside their parents, and a bare `v7.1` is a
-# prefix of `v7.1.1`. And its corruptor is the one entry here whose
+# after it — upstream ships point releases beside their parents, and a bare `v7.3` is a
+# prefix of `v7.3.1`. And its corruptor is the one entry here whose
 # marker is not a version at all: `btrfs-corrupt-block` prints none anywhere, so what this
 # establishes is that the name runs and is the right program, and what holds it to the pin
 # is the directory it resolves to — which the tier asserts against the baseline's.

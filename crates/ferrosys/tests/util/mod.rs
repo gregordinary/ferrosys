@@ -131,7 +131,7 @@ pub const RELAN_EXFAT_VERSION: &str = "1.4.0";
 /// *defaults* between releases — this one turned `block-group-tree` on by default and
 /// announces it in `mkfs.btrfs`'s own output — so what a gate compares against is a
 /// release rather than a format.
-pub const BTRFS_PROGS_VERSION: &str = "7.1";
+pub const BTRFS_PROGS_VERSION: &str = "7.3";
 
 /// The `util-linux` release whose `sfdisk` the partition gates are written against: it writes
 /// a GPT or an MBR, an extended partition's chain included, from a script, and reads the table

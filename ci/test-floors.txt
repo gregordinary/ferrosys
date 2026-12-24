@@ -47,11 +47,11 @@ fat-dir|513
 # cargo test -p ferrosys --no-default-features --features exfat --lib  (473 today)
 exfat-only|455
 
-# cargo test -p ferrosys --no-default-features --features btrfs --lib  (583 today)
+# cargo test -p ferrosys --no-default-features --features btrfs --lib  (582 today)
 btrfs-only|560
 
 # the same with every decoder, which is where the compression paths run at all
-# cargo test -p ferrosys --no-default-features --features btrfs,zlib,lzo,zstd --lib  (609 today)
+# cargo test -p ferrosys --no-default-features --features btrfs,zlib,lzo,zstd --lib  (608 today)
 btrfs-decoders|585
 
 # cargo test -p ferrosys --no-default-features --features apfs --lib  (566 today)

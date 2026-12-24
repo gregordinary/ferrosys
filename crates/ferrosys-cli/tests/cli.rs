@@ -43,7 +43,7 @@ const RELAN_EXFAT_VERSION: &str = "1.4.0";
 /// which both lays out a filesystem and fills it from a directory, so this family's foreign
 /// fixture needs one tool where exFAT's needs two. It also supplies `btrfs`, whose `check` is
 /// the foreign judge of every btrfs this tool writes.
-const BTRFS_PROGS_VERSION: &str = "7.1";
+const BTRFS_PROGS_VERSION: &str = "7.3";
 
 /// A suite whose tools are held to an exact version, and how each of them says so.
 #[derive(Clone, Copy, PartialEq, Eq)]

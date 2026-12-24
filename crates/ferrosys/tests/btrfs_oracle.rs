@@ -167,9 +167,8 @@ const DEFAULT_INCOMPAT: u64 = 0x361;
 /// The same, for the read-only-compatible word: `FREE_SPACE_TREE` (bit 0),
 /// `FREE_SPACE_TREE_VALID` (1), `BLOCK_GROUP_TREE` (3).
 ///
-/// The third is the one that moved. It arrived as an opt-in and became a default in the
-/// release before this pin, which is the drift this whole tier exists to measure rather
-/// than assume.
+/// The third arrived as an opt-in and is a default at this pin. A default moving between
+/// releases is the drift this whole tier exists to measure.
 const DEFAULT_COMPAT_RO: u64 = 0xb;
 
 // ---------------------------------------------------------------------------
@@ -3328,17 +3327,12 @@ impl ForeignRow {
 
     /// The incompatible feature word, the same way.
     ///
-    /// Two bits move with the row rather than being the pin's default. `NO_HOLES` is the one
-    /// the row asks about directly. `BIG_METADATA` is not asked about at all: it says a tree
-    /// block is larger than the four kilobytes the format originally fixed them at, so the row
-    /// whose blocks are exactly that size does not carry it, and no option turns it on or off.
+    /// `NO_HOLES` is the one bit that moves with the row; the rest are the pin's default at
+    /// every sector and node size.
     fn incompat(&self) -> u64 {
         let mut word = DEFAULT_INCOMPAT;
         if !self.no_holes {
             word &= !NO_HOLES;
-        }
-        if self.node_bytes() <= SMALL_METADATA {
-            word &= !BIG_METADATA;
         }
         word
     }
@@ -3372,16 +3366,6 @@ const NODE_CEILING: u32 = 64 << 10;
 /// The `NO_HOLES` bit of the incompatible feature word.
 #[cfg(feature = "btrfs")]
 const NO_HOLES: u64 = 1 << 9;
-
-/// Its `BIG_METADATA` bit, which says a tree block is larger than the size the format first
-/// fixed them at.
-#[cfg(feature = "btrfs")]
-const BIG_METADATA: u64 = 1 << 5;
-
-/// The node size that bit distinguishes: at this and below there is nothing big about the
-/// metadata, and the baseline leaves the bit clear.
-#[cfg(feature = "btrfs")]
-const SMALL_METADATA: u32 = 4096;
 
 /// The fixed part of an `INODE_REF` record: a directory index and a name length.
 #[cfg(feature = "btrfs")]
@@ -5150,10 +5134,8 @@ fn the_planner_refuses_the_volume_the_baseline_refuses() {
 
 /// The feature words the planner derives are the words the baseline writes.
 ///
-/// The one that has to be derived rather than requested is the wide-block bit: the format sets
-/// it exactly where a tree block exceeds the four kibibytes it was originally fixed at, so a
-/// word written per request would be wrong on the one node size where the bit does not belong
-/// and right by transcription everywhere else.
+/// Asked at the default node size and at the smallest: `BIG_METADATA` takes its name from the
+/// size of a tree block, and the baseline writes it at both.
 #[test]
 #[cfg(feature = "btrfs")]
 fn the_planner_derives_the_feature_words_the_baseline_writes() {

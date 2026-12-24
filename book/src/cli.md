@@ -352,8 +352,8 @@ A list that begins with `none` therefore names both. The option `--metadata-uuid
 `metadata-uuid` and `--default-subvol` sets `default-subvol`. Either word named without its
 option is refused.
 
-The word `free-space-tree-valid` is carried wherever `free-space-tree` is. The word `big-metadata` is carried wherever a tree block is longer than 4 KiB, and a list
-that clears it changes nothing. Naming it beside `--node-size 4096` is refused.
+The word `free-space-tree-valid` is carried wherever `free-space-tree` is. The word
+`big-metadata` is carried by every filesystem, and a list that clears it changes nothing.
 
 Clearing `extref` suits a tree whose files each have few names in one directory. The names
 of one file in one directory go in one record, and `extref` is the record that holds the

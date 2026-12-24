@@ -19,8 +19,8 @@
 # On success the tools are in $PREFIX/bin; prepend that to PATH before the tests.
 set -euo pipefail
 
-VERSION="7.1"
-TARBALL_SHA256="d1f55cc2971398c9142eaa79d203e63d586a3b4b867f956664a1d68322cd4e34"
+VERSION="7.3"
+TARBALL_SHA256="d37b63403d25fe025704c758e6a3da0979ae50c30c5f02aa78e4410e7b346e3a"
 URL="https://www.kernel.org/pub/linux/kernel/people/kdave/btrfs-progs/btrfs-progs-v${VERSION}.tar.xz"
 
 # Every tool a gate runs, so a cache is trusted only when all of them are present at the
@@ -49,8 +49,8 @@ esac
 PREFIX="${1:-${FERROSYS_BTRFS_PROGS_PREFIX:-$HOME/.cache/ferrosys/btrfs-progs/$VERSION}}"
 
 # What each tool answers its version with. Four of the five take `--version` and name
-# themselves ahead of the suite — `mkfs.btrfs, part of btrfs-progs v7.1` — except the
-# multiplexer, which is the suite and prints `btrfs-progs v7.1` alone. The substring
+# themselves ahead of the suite — `mkfs.btrfs, part of btrfs-progs v7.3` — except the
+# multiplexer, which is the suite and prints `btrfs-progs v7.3` alone. The substring
 # every one of them contains is therefore the suite and its release, which is what this
 # marker is.
 #
@@ -63,7 +63,7 @@ VERSIONED=(mkfs.btrfs btrfs btrfstune btrfs-image)
 banner() { "$1" --version 2>/dev/null | head -1 || true; }
 
 # The marker at the *end* of the line rather than anywhere in it. Upstream ships point
-# releases beside their parents and `v7.1` is a prefix of `v7.1.1`, so a substring match
+# releases beside their parents and `v7.3` is a prefix of `v7.3.1`, so a substring match
 # accepts a release this is not pinned to. Every banner here ends at the version, which
 # is what makes the anchor available.
 pinned() { case "$(banner "$1")" in *"$MARKER") return 0 ;; *) return 1 ;; esac; }

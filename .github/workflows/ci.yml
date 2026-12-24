@@ -290,20 +290,20 @@ jobs:
           # Four tools name themselves ahead of the suite and the multiplexer is the
           # suite, so the release is what every one of their banners ends at. Matched at
           # the end rather than anywhere in the line: upstream ships point releases beside
-          # their parents, and `v7.1` is a prefix of `v7.1.1`. The suite also prints the
+          # their parents, and `v7.3` is a prefix of `v7.3.1`. The suite also prints the
           # switches it was configured with on the next line, which the tier asserts -- a
           # tarball is half a pin when a tool links what it finds -- so the banner is cut
           # to its first line before the version is read off the end of it.
           for t in mkfs.btrfs btrfstune btrfs-image; do
             banner="$("$prefix/bin/$t" --version 2>/dev/null | head -1 || true)"
             case "$banner" in
-              *"$t, part of btrfs-progs v7.1") ;;
+              *"$t, part of btrfs-progs v7.3") ;;
               *) echo "::error::btrfs-progs pin mismatch for $t"; exit 1 ;;
             esac
           done
           banner="$("$prefix/bin/btrfs" --version 2>/dev/null | head -1 || true)"
           case "$banner" in
-            *"btrfs-progs v7.1") ;;
+            *"btrfs-progs v7.3") ;;
             *) echo "::error::btrfs-progs pin mismatch for btrfs"; exit 1 ;;
           esac
           # The corruptor has no version of its own to check. What is checked is that the
