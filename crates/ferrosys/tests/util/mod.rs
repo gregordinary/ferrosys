@@ -626,12 +626,37 @@ pub fn e2fsck_clean(path: &Path) -> Result<(), String> {
 /// contains and is worth having where a gate wants to assert it; a caller that does
 /// not can ignore it.
 pub fn fsck_fat_clean(path: &Path) -> Result<String, String> {
+    fsck_fat(path, is_clean_fsck_fat_line)
+}
+
+/// [`fsck_fat_clean`] for a FAT32 of fewer clusters than the type's fewest, which the pinned
+/// `fsck.fat` checks in full after a warning of three lines that says so (observed). Those
+/// lines are admitted here, and the warning is required: without it the volume is some other.
+pub fn fsck_undersized_fat32_clean(path: &Path) -> Result<String, String> {
+    let said = fsck_fat(path, |line| {
+        is_clean_fsck_fat_line(line)
+            || line.starts_with("Warning: Filesystem is FAT32 according to ")
+            || (line.starts_with("  but has only ")
+                && line.ends_with(" clusters, less than the required minimum of 65525."))
+            || line == "  This may lead to problems on some systems."
+    })?;
+    if said.contains("less than the required minimum of 65525.") {
+        Ok(said)
+    } else {
+        Err(format!(
+            "fsck.fat found clusters enough for a FAT32\n{said}"
+        ))
+    }
+}
+
+/// Run `fsck.fat -n`, clean where `clean_line` admits every line it prints.
+fn fsck_fat(path: &Path, clean_line: fn(&str) -> bool) -> Result<String, String> {
     let out = tool("fsck.fat")
         .arg("-n")
         .arg(path)
         .output()
         .map_err(|e| format!("spawn fsck.fat: {e}"))?;
-    verdict("fsck.fat", &out, is_clean_fsck_fat_line)
+    verdict("fsck.fat", &out, clean_line)
 }
 
 /// A checker's verdict from how it exited and from every line it printed: clean where the

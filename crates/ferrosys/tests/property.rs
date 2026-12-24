@@ -25,6 +25,7 @@
 
 #![cfg(feature = "ext")]
 
+mod arbitrary;
 mod util;
 
 use std::collections::{BTreeMap, HashSet};
@@ -32,7 +33,6 @@ use std::num::NonZeroU64;
 use std::path::Path;
 
 use proptest::prelude::*;
-use proptest::test_runner::FileFailurePersistence;
 
 use ferrosys::Slack;
 use ferrosys::ext::Timestamp;
@@ -1224,39 +1224,10 @@ fn check_round_trip(
 
 // --- the properties ---
 
-/// The case count to run, defaulting to `cases` and overridable by `PROPTEST_CASES`
-/// for a longer campaign.
-///
-/// The override has to be read here rather than left to `ProptestConfig::default()`:
-/// a `cases:` field set in the struct literal *replaces* the value the environment
-/// supplied, so hard-coding one silently pins the campaign to that size however large
-/// a run is asked for.
-///
-/// The failure-persistence path is named explicitly for the same reason. The default
-/// looks for the source file's crate root and, from an integration test, does not find
-/// one — it then warns and persists nothing, so the shrunk case that took a long
-/// campaign to find would be printed once and lost. Named here, a failing case is
-/// written to the file below and replayed on every subsequent run, which is what makes
-/// a rare case a permanent regression test rather than an anecdote.
-fn config(cases: u32) -> ProptestConfig {
-    let cases = std::env::var("PROPTEST_CASES")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(cases);
-    ProptestConfig {
-        cases,
-        max_shrink_iters: 4096,
-        failure_persistence: Some(Box::new(FileFailurePersistence::Direct(
-            "tests/property.proptest-regressions",
-        ))),
-        ..ProptestConfig::default()
-    }
-}
-
 proptest! {
     // The reader is in-process, so this tier is cheap enough to run a real number of
     // cases on every `cargo test`.
-    #![proptest_config(config(64))]
+    #![proptest_config(arbitrary::config(64, "tests/property.proptest-regressions"))]
 
     /// Whatever the tree and whatever the geometry, the image an accepted build
     /// produces holds exactly the tree it was given: every path, every content byte,
@@ -1289,7 +1260,7 @@ fn compact_spec() -> impl Strategy<Value = Spec> {
 }
 
 proptest! {
-    #![proptest_config(config(24))]
+    #![proptest_config(arbitrary::config(24, "tests/property.proptest-regressions"))]
 
     /// The fit contract, generatively: whatever the tree and whatever the options, the size
     /// `fit` settles on formats — and one block below it does not.
@@ -1376,7 +1347,7 @@ fn read_full(f: &mut std::fs::File, buf: &mut [u8]) -> std::io::Result<usize> {
 }
 
 proptest! {
-    #![proptest_config(config(24))]
+    #![proptest_config(arbitrary::config(24, "tests/property.proptest-regressions"))]
 
     /// The reproducibility guarantee, generatively: one spec, formatted twice, is the
     /// same bytes both times. The fixed reproducibility tests pin four known cases;
@@ -1412,7 +1383,7 @@ proptest! {
 proptest! {
     // Each case shells out to `e2fsck` over an image up to two gigabytes, so this tier
     // draws fewer cases by default. PROPTEST_CASES raises it for a longer campaign.
-    #![proptest_config(config(16))]
+    #![proptest_config(arbitrary::config(16, "tests/property.proptest-regressions"))]
 
     /// The invariant the crate exists to hold: whatever the generator asks for, an
     /// image ferrosys writes is one a foreign checker finds nothing wrong with.
@@ -1511,209 +1482,6 @@ fn the_compacted_generator_mostly_produces_filesystems_that_fit() {
     assert!(
         fitted * 2 > SAMPLES,
         "only {fitted} of {SAMPLES} generated cases reached a fitted size: the fit \
-         property is close to vacuous"
-    );
-}
-
-// ── The FAT family's fit search ──
-//
-// The ext property above draws from a generator shaped around ext's envelope. FAT's accepted
-// sizes are shaped differently — a type request bounds the cluster count from both ends, and
-// a pinned cluster size splits the domain in two — so this tier draws its own parameters and
-// carries its own yield guard, for the reason the ext one does: a generator that mostly
-// refuses makes a property that mostly returns early, and a tier that mostly returns early
-// asserts nothing.
-
-/// One FAT sizing case: the geometry knobs and the tree to fit into it.
-#[cfg(feature = "fat")]
-#[derive(Clone, Debug)]
-struct FatFitSpec {
-    bytes_per_sector: u32,
-    cluster: Option<u32>,
-    request: ferrosys::fat::FatTypeRequest,
-    fats: u32,
-    files: usize,
-    each: usize,
-    slack: Slack,
-}
-
-#[cfg(feature = "fat")]
-impl FatFitSpec {
-    fn options(&self) -> ferrosys::fat::FormatOptions {
-        use ferrosys::fat::{ClusterSize, FormatOptions, PlanRequest, Timestamp};
-        let mut plan = PlanRequest::new(0)
-            .bytes_per_sector(self.bytes_per_sector)
-            .fats(self.fats)
-            .fat_type(self.request);
-        if let Some(n) = self.cluster {
-            plan = plan.cluster_size(ClusterSize::Sectors(n));
-        }
-        FormatOptions::new(0x1A2B_3C4D, Timestamp::from_secs(1_426_325_212))
-            .accept_all_loss()
-            .plan(plan)
-    }
-
-    fn tree(&self) -> ferrosys::TreeBuilder {
-        use ferrosys::{Metadata, TreeBuilder};
-        let time = ferrosys::Timestamp::from_secs(1_426_325_212);
-        let mut b = TreeBuilder::new().directory(b"/d".to_vec(), Metadata::new(0o755, time));
-        for i in 0..self.files {
-            b = b.file(
-                format!("/d/f{i:04}").into_bytes(),
-                vec![0x5A; self.each],
-                Metadata::new(0o644, time),
-            );
-        }
-        b
-    }
-}
-
-#[cfg(feature = "fat")]
-fn fat_fit_spec() -> impl Strategy<Value = FatFitSpec> {
-    use ferrosys::fat::{FatType, FatTypeRequest};
-    (
-        prop::sample::select(vec![512u32, 1024, 2048, 4096]),
-        prop::option::of(prop::sample::select(vec![1u32, 2, 4, 8, 16, 32, 64, 128])),
-        prop::sample::select(vec![
-            FatTypeRequest::Auto,
-            FatTypeRequest::Exactly(FatType::Fat12),
-            FatTypeRequest::Exactly(FatType::Fat16),
-            FatTypeRequest::Exactly(FatType::Fat32),
-            FatTypeRequest::UndersizedFat32,
-        ]),
-        prop::sample::select(vec![1u32, 2]),
-        1usize..40,
-        0usize..20_000,
-        prop::sample::select(vec![Slack::None, Slack::Bytes(1 << 20), Slack::Share(1500)]),
-    )
-        .prop_map(
-            |(bytes_per_sector, cluster, request, fats, files, each, slack)| FatFitSpec {
-                bytes_per_sector,
-                cluster,
-                request,
-                fats,
-                files,
-                each,
-                slack,
-            },
-        )
-}
-
-/// Whether a refusal is the search reporting that this family accepts no such volume, as
-/// against a defect. A pinned cluster with a pinned type is a narrow domain, and a tree may
-/// genuinely have no volume in it.
-#[cfg(feature = "fat")]
-fn fat_refusal_is_a_capacity_answer(e: &ferrosys::fat::FormatError) -> bool {
-    use ferrosys::fat::{FormatError, GeometryError};
-    matches!(
-        e,
-        FormatError::DoesNotFit { .. }
-            | FormatError::Geometry(
-                GeometryError::ClustersAboveMaximum { .. }
-                    | GeometryError::ClustersBelowMinimum { .. }
-                    | GeometryError::NoTypeFits { .. }
-                    | GeometryError::AmbiguousClusterCount { .. }
-                    | GeometryError::VolumeTooLarge { .. }
-                    | GeometryError::ClusterTooLarge { .. }
-                    | GeometryError::ClusterSizeUnsupported { .. }
-            )
-            | FormatError::Model(_)
-    )
-}
-
-#[cfg(feature = "fat")]
-proptest! {
-    #![proptest_config(config(24))]
-
-    /// The guarantee, over the parameter space rather than the handful of cases the unit
-    /// tests pin: the volume the search returns holds the tree, and the sector below it does
-    /// not. Both ends are checked by actually planning them.
-    #[test]
-    fn a_fitted_fat_volume_is_the_smallest_that_formats(spec in fat_fit_spec()) {
-        use ferrosys::fat::FormatPlan;
-
-        let options = spec.options();
-        let plan = match FormatPlan::fit(spec.tree(), options, spec.slack) {
-            Ok(plan) => plan,
-            Err(e) if fat_refusal_is_a_capacity_answer(&e) => return Ok(()),
-            Err(e) => panic!("fit refused an in-envelope tree with a non-capacity error: {e}"),
-        };
-
-        // A fitted volume is exactly its own filesystem: the smallest volume holding a tree
-        // has its last cluster used, so it is never inside the range the planner shortens a
-        // volume out of.
-        prop_assert_eq!(plan.volume_bytes(), plan.layout().total_bytes());
-        let l = plan.layout();
-        prop_assert_eq!(
-            u64::from(l.total_sectors) - u64::from(l.first_data_sector),
-            u64::from(l.clusters) * u64::from(l.sectors_per_cluster)
-        );
-
-        let sector = u64::from(l.bytes_per_sector);
-        let bytes = plan.volume_bytes();
-        prop_assert!(FormatPlan::new(spec.tree(), bytes, options).is_ok());
-
-        // The predicate the search closed on is the tree *and* the room asked for, so that
-        // is what the sector below has to fail. `FormatPlan::new` alone would only ask
-        // whether the tree fits, which for a slack-driven size is a different question and a
-        // weaker one.
-        let required = |p: &FormatPlan| -> u64 {
-            let clusters = u64::from(p.layout().clusters);
-            match spec.slack {
-                Slack::Bytes(n) => n.div_ceil(u64::from(p.layout().bytes_per_cluster())),
-                Slack::Share(h) => (clusters * u64::from(h)).div_ceil(10_000),
-                _ => 0,
-            }
-        };
-        prop_assert!(
-            u64::from(plan.free_clusters()) >= required(&plan),
-            "the fitted volume leaves the room that was asked for"
-        );
-        match FormatPlan::new(spec.tree(), bytes - sector, options) {
-            Err(_) => {}
-            Ok(below) => prop_assert!(
-                u64::from(below.free_clusters()) < required(&below),
-                "one sector below the fitted size satisfies the search's own predicate too"
-            ),
-        }
-    }
-}
-
-/// The FAT fit property's own yield guard.
-///
-/// It needs one more than the ext tier does, not less: a pinned type bounds the cluster count
-/// from both ends and a pinned cluster size narrows every band, so this generator refuses far
-/// more often than ext's — and the property returns early on every refusal. Without this,
-/// a change that made most of the space unreachable would make the tier vacuous and green.
-#[cfg(feature = "fat")]
-#[test]
-fn the_fat_generator_mostly_produces_volumes_that_fit() {
-    use ferrosys::fat::FormatPlan;
-    use proptest::strategy::ValueTree;
-    use proptest::test_runner::TestRunner;
-
-    const SAMPLES: u32 = 120;
-    let mut runner = TestRunner::deterministic();
-    let strategy = fat_fit_spec();
-    let mut fitted = 0;
-    let mut refused = 0;
-
-    for _ in 0..SAMPLES {
-        let spec = strategy
-            .new_tree(&mut runner)
-            .expect("generate a spec")
-            .current();
-        match FormatPlan::fit(spec.tree(), spec.options(), spec.slack) {
-            Ok(_) => fitted += 1,
-            Err(e) if fat_refusal_is_a_capacity_answer(&e) => refused += 1,
-            Err(e) => panic!("fit refused an in-envelope tree with a non-capacity error: {e}"),
-        }
-    }
-
-    eprintln!("fitted {fitted} of {SAMPLES}, refused {refused}");
-    assert!(
-        fitted * 2 > SAMPLES,
-        "only {fitted} of {SAMPLES} generated cases reached a fitted volume: the FAT fit \
          property is close to vacuous"
     );
 }
