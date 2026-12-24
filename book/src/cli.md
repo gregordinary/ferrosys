@@ -59,7 +59,7 @@ filesystem could be formed at all:
 | Code | Meaning                                                              |
 | ---- | -------------------------------------------------------------------- |
 | `0`  | The command did what it was asked, and any filesystem it read is sound. |
-| `1`  | The command did what it was asked, by reading the filesystem on past what `--strict` refuses, or by a copy of its superblock, or by reading deleted files that are not all there, or whose clusters are not all known to be free. |
+| `1`  | The command did what it was asked, by reading the filesystem on past what `--strict` refuses, or by a copy of its superblock, or by reading deleted files that are not all there, or whose clusters are not all known to be free, or the content of files no path reaches. |
 | `4`  | A filesystem was read, and it is bad. Or a run wrote or read an image that is not the one `--check-manifest` records. |
 | `8`  | The command could not be carried out. The host got in the way, the bytes are no filesystem, a cap stopped a read, or the request is beyond the build or family. |
 | `16` | The command line could not be understood.                              |
@@ -1784,6 +1784,54 @@ the journal held the first superblock, the counts are the journal's and the line
 The run exits 1, with `--strict` or without it, because the first superblock was not what it
 read. `--strict` still refuses everything else it would. `inspect` reports the read by a copy as
 a conformance finding, and whatever is wrong with the first superblock as another.
+
+### Files no path reaches
+
+On an ext filesystem a directory holds names, and each name leads to an inode that holds the
+file's record. So a directory that is overwritten takes the names with it and leaves the files.
+`--unreached` reads those, in place of the filesystem's own tree:
+
+```console
+ferrosys extract damaged.img --unreached --list
+```
+
+```text
+drwxr-xr-x   3   1000   1000       4096 2026-12-23T18:07:13Z /#12 (unreached; was in the root)
+-rw-r--r--   1   1000   1000       7311 2026-12-23T18:07:13Z /#12/notes.txt
+drwxr-xr-x   2   1000   1000       4096 2026-12-23T18:07:13Z /#12/photos
+-rw-r--r--   1   1000   1000     482113 2026-12-23T18:07:13Z /#12/photos/barn.jpg
+-rw-r--r--   1   1000   1000        912 2026-12-23T18:07:13Z /#31 (unreached)
+```
+
+An inode that nothing names is in this tree's root, as `#` and its number. `e2fsck` uses the
+same names in `/lost+found`. A directory that is left still names what is in it, so the files
+below it keep their names. Its `..` still names the directory it was in, and the listing gives
+that one's inode number.
+
+The other forms read the same tree. `--cat` and `--stat` take a path as the listing gives it.
+`--to-tar`, `--to-dir` and `--manifest` take the whole of it. Keep what they write apart from
+the files that still have a path, which a run without the option gives you. Where the start of
+the filesystem is lost, add `--superblock N`.
+
+What the run believes:
+
+- **An inode is in use** where its group's bitmap says so and the bitmap holds to its checksum.
+  Otherwise the inode's own record says. The row then adds that the bitmap marks it free, or
+  that the bitmap does not hold.
+- **A name counts** where its directory block holds to its checksum. Without checksums the block
+  has to be whole, and to belong to that directory. A block that fails is passed over with every
+  name in it.
+- **A file's content** has no checksum on an ext filesystem. What overwrote the names can have
+  overwritten the content as well. So a run that reads any says that it was not checked, and
+  exits 1. Look at what you recover before you rely on it.
+
+The standard error counts what the tree leaves out. An inode whose record does not hold is one,
+and its file cannot be found this way. A file deleted while it was open is the other.
+`--stat-inode N` reads one inode by its number.
+
+In a JSON listing, an inode nothing names has an `unreached` object. It holds `parent` and
+`marked_in_use`, where each is known. The document ends with the two counts, `unread` and
+`unlinked`.
 
 ### What a filesystem does not record
 

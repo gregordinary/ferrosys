@@ -35,16 +35,16 @@ base-lib|174
 # cargo test -p ferrosys --lib  (1673 today)
 default-lib|1607
 
-# cargo test -p ferrosys --no-default-features --features ext --lib  (812 today)
+# cargo test -p ferrosys --no-default-features --features ext --lib  (814 today)
 ext-only|780
 
-# cargo test -p ferrosys --no-default-features --features fat --lib  (502 today)
+# cargo test -p ferrosys --no-default-features --features fat --lib  (503 today)
 fat-only|482
 
-# cargo test -p ferrosys --no-default-features --features fat,dir --lib  (534 today)
+# cargo test -p ferrosys --no-default-features --features fat,dir --lib  (535 today)
 fat-dir|513
 
-# cargo test -p ferrosys --no-default-features --features exfat --lib  (473 today)
+# cargo test -p ferrosys --no-default-features --features exfat --lib  (474 today)
 exfat-only|455
 
 # cargo test -p ferrosys --no-default-features --features btrfs --lib  (582 today)

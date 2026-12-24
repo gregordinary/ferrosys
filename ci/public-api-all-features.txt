@@ -841,6 +841,7 @@
 #[non_exhaustive] pub struct ferrosys::ext::PlanRequest
 #[non_exhaustive] pub struct ferrosys::ext::SourceEntry
 #[non_exhaustive] pub struct ferrosys::ext::SuperblockCopy
+#[non_exhaustive] pub struct ferrosys::ext::UnreachedTop
 #[non_exhaustive] pub struct ferrosys::ext::WalkEntry
 #[non_exhaustive] pub struct ferrosys::ext::extent::TreeShape
 #[non_exhaustive] pub struct ferrosys::ext::model::DirChild
@@ -1199,6 +1200,8 @@ impl Clone for ferrosys::ext::SourceEntry
 impl Clone for ferrosys::ext::SuperblockCopy
 impl Clone for ferrosys::ext::Timestamp
 impl Clone for ferrosys::ext::TreeBuilder
+impl Clone for ferrosys::ext::UnreachedNode
+impl Clone for ferrosys::ext::UnreachedTop
 impl Clone for ferrosys::ext::WalkEntry
 impl Clone for ferrosys::ext::Xattr
 impl Clone for ferrosys::ext::extent::ExtentNodeBlock
@@ -1477,6 +1480,7 @@ impl Copy for ferrosys::ext::RoCompat
 impl Copy for ferrosys::ext::Severity
 impl Copy for ferrosys::ext::SuperblockCopy
 impl Copy for ferrosys::ext::Timestamp
+impl Copy for ferrosys::ext::UnreachedTop
 impl Copy for ferrosys::ext::ondisk::DxEntry
 impl Copy for ferrosys::ext::ondisk::ErrorRecord
 impl Copy for ferrosys::ext::ondisk::ExtentHeader
@@ -1839,6 +1843,8 @@ impl Debug for ferrosys::ext::SourceEntry
 impl Debug for ferrosys::ext::SuperblockCopy
 impl Debug for ferrosys::ext::Timestamp
 impl Debug for ferrosys::ext::TreeBuilder
+impl Debug for ferrosys::ext::UnreachedNode
+impl Debug for ferrosys::ext::UnreachedTop
 impl Debug for ferrosys::ext::WalkEntry
 impl Debug for ferrosys::ext::Xattr
 impl Debug for ferrosys::ext::extent::ExtentNodeBlock
@@ -2371,6 +2377,8 @@ impl Eq for ferrosys::ext::Severity
 impl Eq for ferrosys::ext::SourceEntry
 impl Eq for ferrosys::ext::SuperblockCopy
 impl Eq for ferrosys::ext::Timestamp
+impl Eq for ferrosys::ext::UnreachedNode
+impl Eq for ferrosys::ext::UnreachedTop
 impl Eq for ferrosys::ext::WalkEntry
 impl Eq for ferrosys::ext::Xattr
 impl Eq for ferrosys::ext::extent::ExtentNodeBlock
@@ -2921,6 +2929,8 @@ impl PartialEq for ferrosys::ext::Severity
 impl PartialEq for ferrosys::ext::SourceEntry
 impl PartialEq for ferrosys::ext::SuperblockCopy
 impl PartialEq for ferrosys::ext::Timestamp
+impl PartialEq for ferrosys::ext::UnreachedNode
+impl PartialEq for ferrosys::ext::UnreachedTop
 impl PartialEq for ferrosys::ext::WalkEntry
 impl PartialEq for ferrosys::ext::Xattr
 impl PartialEq for ferrosys::ext::extent::ExtentNodeBlock
@@ -3130,6 +3140,7 @@ impl<R: Read + Seek> FsTree for ferrosys::apfs::Reader<R>
 impl<R: Read + Seek> FsTree for ferrosys::btrfs::Reader<R>
 impl<R: Read + Seek> FsTree for ferrosys::exfat::Reader<R>
 impl<R: Read + Seek> FsTree for ferrosys::ext::Reader<R>
+impl<R: Read + Seek> FsTree for ferrosys::ext::Unreached<'_, R>
 impl<R: Read + Seek> FsTree for ferrosys::fat::Reader<R>
 impl<W: Debug> Debug for ferrosys::Manifest<W>
 impl<const N: usize> From<&[u8; N]> for ferrosys::FileContent
@@ -4159,6 +4170,9 @@ pub const fn ferrosys::ext::RoCompat::without(self, other: Self) -> Self
 pub const fn ferrosys::ext::Severity::as_str(self) -> &'static str
 pub const fn ferrosys::ext::Timestamp::civil(self) -> Civil
 pub const fn ferrosys::ext::Timestamp::from_secs(secs: i64) -> Self
+pub const fn ferrosys::ext::Unreached::unlinked(&self) -> u64 in impl<R: Read + Seek> ferrosys::ext::Unreached<'_, R>
+pub const fn ferrosys::ext::Unreached::unread(&self) -> u64 in impl<R: Read + Seek> ferrosys::ext::Unreached<'_, R>
+pub const fn ferrosys::ext::UnreachedNode::inode(&self) -> Option<&Inode>
 pub const fn ferrosys::ext::extent::node_capacity(node_bytes: usize) -> usize
 pub const fn ferrosys::ext::extent::tail_offset(node_bytes: usize) -> usize
 pub const fn ferrosys::ext::ondisk::ErrorRecord::code_name(&self) -> Option<&'static str>
@@ -6606,6 +6620,9 @@ pub ferrosys::ext::SuperblockCopy::offset: u64
 pub ferrosys::ext::SuperblockCopy::replaced: bool
 pub ferrosys::ext::Timestamp::nanos: u32
 pub ferrosys::ext::Timestamp::secs: i64
+pub ferrosys::ext::UnreachedTop::inode: u32
+pub ferrosys::ext::UnreachedTop::marked_in_use: Option<bool>
+pub ferrosys::ext::UnreachedTop::parent: Option<u32>
 pub ferrosys::ext::WalkEntry::inode: crate::ondisk::Inode
 pub ferrosys::ext::WalkEntry::number: u32
 pub ferrosys::ext::WalkEntry::path: Vec<u8>
@@ -7869,6 +7886,7 @@ pub fn ferrosys::ext::Reader::scan(&mut self) -> ScanReport in impl<R: Read + Se
 pub fn ferrosys::ext::Reader::state_on_disk(&self) -> u16 in impl<R: Read + Seek> ferrosys::ext::Reader<R>
 pub fn ferrosys::ext::Reader::superblock(&self) -> &SuperBlock in impl<R: Read + Seek> ferrosys::ext::Reader<R>
 pub fn ferrosys::ext::Reader::superblock_copy(&self) -> Option<SuperblockCopy> in impl<R: Read + Seek> ferrosys::ext::Reader<R>
+pub fn ferrosys::ext::Reader::unreached(&mut self) -> Result<Unreached<'_, R>, ReadError> in impl<R: Read + Seek> ferrosys::ext::Reader<R>
 pub fn ferrosys::ext::Reader::verify_checksums(&mut self) -> Result<(), ReadError> in impl<R: Read + Seek> ferrosys::ext::Reader<R>
 pub fn ferrosys::ext::Reader::walk(&mut self) -> Result<Vec<WalkEntry>, ReadError> in impl<R: Read + Seek> ferrosys::ext::Reader<R>
 pub fn ferrosys::ext::Reader::walk_with<E: From<ReadError>>(&mut self, visit: impl FnMut(&mut Self, WalkEntry) -> Result<(), E>) -> Result<(), E> in impl<R: Read + Seek> ferrosys::ext::Reader<R>
@@ -7895,6 +7913,10 @@ pub fn ferrosys::ext::TreeBuilder::root(self, meta: Metadata) -> Self
 pub fn ferrosys::ext::TreeBuilder::socket(self, path: impl Into<Vec<u8>>, meta: Metadata) -> Self
 pub fn ferrosys::ext::TreeBuilder::symlink(self, path: impl Into<Vec<u8>>, target: impl Into<Vec<u8>>, meta: Metadata) -> Self
 pub fn ferrosys::ext::TreeBuilder::xattr(self, name: impl Into<Vec<u8>>, value: impl Into<Vec<u8>>) -> Self
+pub fn ferrosys::ext::Unreached::lookup_no_follow(&mut self, path: &[u8]) -> Result<UnreachedNode, ReadError> in impl<R: Read + Seek> ferrosys::ext::Unreached<'_, R>
+pub fn ferrosys::ext::Unreached::reader(&mut self) -> &mut Reader<R> in impl<R: Read + Seek> ferrosys::ext::Unreached<'_, R>
+pub fn ferrosys::ext::Unreached::top(&self, number: u32) -> Option<&UnreachedTop> in impl<R: Read + Seek> ferrosys::ext::Unreached<'_, R>
+pub fn ferrosys::ext::Unreached::tops(&self) -> &[UnreachedTop] in impl<R: Read + Seek> ferrosys::ext::Unreached<'_, R>
 pub fn ferrosys::ext::build_model(source: impl Source, config: ModelConfig) -> Result<FsModel, ModelError>
 pub fn ferrosys::ext::compat_name(bit: u32) -> Option<&'static str>
 pub fn ferrosys::ext::ext2(uuid: [u8; 16], time: Timestamp, hash_seed: [u8; 16]) -> FormatOptions
@@ -8215,6 +8237,8 @@ pub struct ferrosys::ext::ReservedRatio { /* private fields */ }
 pub struct ferrosys::ext::RoCompat(/* private */)
 pub struct ferrosys::ext::Timestamp
 pub struct ferrosys::ext::TreeBuilder { /* private fields */ }
+pub struct ferrosys::ext::Unreached<'r, R> { /* private fields */ }
+pub struct ferrosys::ext::UnreachedNode(/* private */)
 pub struct ferrosys::ext::Xattr
 pub struct ferrosys::ext::extent::ExtentNodeBlock
 pub struct ferrosys::ext::ondisk::DirEntry
@@ -8265,6 +8289,7 @@ pub type <ferrosys::ext::Compat as BitOr>::Output = Compat
 pub type <ferrosys::ext::Incompat as BitOr>::Output = Incompat
 pub type <ferrosys::ext::Reader as FsTree>::Node = Inode
 pub type <ferrosys::ext::RoCompat as BitOr>::Output = RoCompat
+pub type <ferrosys::ext::Unreached as FsTree>::Node = UnreachedNode
 pub type <ferrosys::ext::ondisk::InodeFlags as BitOr>::Output = InodeFlags
 pub type <ferrosys::fat::Reader as FsTree>::Node = Node
 pub type <ferrosys::fat::ondisk::Attributes as BitOr>::Output = Attributes

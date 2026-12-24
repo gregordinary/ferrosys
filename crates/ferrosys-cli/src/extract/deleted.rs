@@ -755,6 +755,7 @@ where
                 blocks: None,
                 flags: None,
                 gone: Some(gone),
+                unreached: None,
             };
             let at = view.live + index;
             let node = whole.then(|| (&at, view.kind(at)));

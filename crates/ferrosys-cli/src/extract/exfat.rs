@@ -89,6 +89,7 @@ fn describe(
         blocks: None,
         flags: None,
         gone: None,
+        unreached: None,
     })
 }
 

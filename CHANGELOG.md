@@ -10,6 +10,16 @@ additions.
 
 ## [Unreleased]
 
+### Added
+
+- `extract` takes `--unreached`, which reads the files of an ext filesystem that no path reaches:
+  what is left where a directory or the root was overwritten. An inode nothing names is under `#`
+  and its number, and what is below a directory that is left keeps its name. Every form that reads
+  a tree takes it, and so do `--cat`, `--stat` and `--superblock`. A run that reads a file's
+  content this way exits 1, since the filesystem keeps no checksum of it.
+- `ext::Reader::unreached` is the same in the library. It gives an `ext::Unreached`, an `FsTree`
+  that any sink takes.
+
 ### Changed
 
 - `format` writes two families' images with other bytes than 0.10.1, as the releases the gates

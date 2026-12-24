@@ -76,6 +76,9 @@ use crate::source::Metadata;
 use crate::tree::{Attributes, Bound, Child, FsTree, NodeKind, TreeEntry, TreeError, Usage};
 use crate::xattr::Xattr;
 
+mod unreached;
+pub use unreached::{Unreached, UnreachedNode, UnreachedTop};
+
 /// The `incompat` features whose on-disk layout this reader interprets: typed directory
 /// entries, extent trees, 64-bit geometry, flex block groups, a superblock-stored checksum
 /// seed, descriptors split into meta-groups, a journal needing recovery, encrypted inodes,
@@ -10552,6 +10555,23 @@ impl<R: Read + Seek> Reader<R> {
     }
 }
 
+impl<R: Read + Seek> Reader<R> {
+    /// `entry`, which a walk reached, in the shared frame, or `None` where the read goes on past
+    /// it: it is [no node a tree shows](Self::shows).
+    fn shown(&mut self, entry: WalkEntry) -> Result<Option<TreeEntry<Inode>>, TreeError> {
+        if !self.shows(entry.number, &entry.inode, Some(&entry.path))? {
+            return Ok(None);
+        }
+        // A file's content is written after its entry, so a file whose content is ciphertext is
+        // refused where the walk reaches it, before anything of it is written, as a directory
+        // whose names are is.
+        if is_regular(&entry.inode) {
+            self.refuse_ciphertext(&entry.inode)?;
+        }
+        tree_entry(self, entry).map(Some)
+    }
+}
+
 /// How a read failure classifies in the crate's family-agnostic frame.
 ///
 /// The mapping is what the crate's shared surface can say about an ext failure: a source
@@ -10674,17 +10694,10 @@ impl<R: Read + Seek> FsTree for Reader<R> {
         // the length of the walk and unwraps them at the end, so a failure of the
         // filesystem and a failure of the sink each reach the caller as itself.
         let outcome = self.walk_with::<WalkFail<E>>(|reader, entry| {
-            if !reader.shows(entry.number, &entry.inode, Some(&entry.path))? {
-                return Ok(());
+            match reader.shown(entry).map_err(WalkFail::Tree)? {
+                Some(node) => visit(reader, node).map_err(WalkFail::Visitor),
+                None => Ok(()),
             }
-            // A file's content is written after its entry, so a file whose content is
-            // ciphertext is refused where the walk reaches it, before anything of it is
-            // written, as a directory whose names are is.
-            if is_regular(&entry.inode) {
-                reader.refuse_ciphertext(&entry.inode)?;
-            }
-            let node = tree_entry(reader, entry).map_err(WalkFail::Tree)?;
-            visit(reader, node).map_err(WalkFail::Visitor)
         });
         match outcome {
             Ok(()) => Ok(()),

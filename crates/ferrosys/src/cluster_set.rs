@@ -8,28 +8,21 @@
 //! directories a scan has descended into, and the clusters a scan has claimed. A second
 //! structure over the same numbers would be a second answer to keep in step.
 
-use std::collections::HashMap;
+use crate::number_set::NumberSet;
 
 /// The number both formats give a volume's first cluster.
 const FIRST_CLUSTER: u32 = 2;
 
-/// The 64-cluster words one page holds, and the clusters they come to.
-const PAGE_WORDS: usize = 64;
-const PAGE_CLUSTERS: u32 = 64 * PAGE_WORDS as u32;
-
-/// A set over a volume's clusters, one bit each, kept a page of 4,096 clusters at a time and
-/// only for the pages holding a member.
+/// A set over a volume's clusters.
 ///
-/// It costs what is in it: a directory of one cluster is one page of 512 bytes, whatever the
-/// volume holds, where a bit for every cluster would be 32 MiB for each directory read on the
-/// largest FAT32 volume and 512 MiB on the largest exFAT one. A set holding every cluster of a
-/// volume is one bit per cluster and a thirtieth again for finding the pages. The count it is
+/// It costs what is in it, as a [`NumberSet`] does: a directory of one cluster is 512 bytes,
+/// whatever the volume holds, where a bit for every cluster would be 32 MiB for each directory
+/// read on the largest FAT32 volume and 512 MiB on the largest exFAT one. The count it is
 /// bounded by is the one the volume records, which each family's geometry has held to what the
 /// format addresses. The source may hold fewer, and a set costs no more for that: a read adds
 /// the clusters it reaches.
 pub(crate) struct ClusterSet {
-    /// The set's pages, by index: page `p` holds clusters `4096 * p` to `4096 * p + 4095`.
-    pages: HashMap<u32, Box<[u64; PAGE_WORDS]>>,
+    held: NumberSet,
     clusters: u32,
 }
 
@@ -37,47 +30,27 @@ impl ClusterSet {
     /// An empty set over a volume of `clusters` clusters.
     pub(crate) fn new(clusters: u32) -> Self {
         Self {
-            pages: HashMap::new(),
+            held: NumberSet::new(),
             clusters,
         }
     }
 
-    /// The page, the word of it and the bit of that word `cluster` is, or [`None`] where the
-    /// volume has no such cluster.
-    fn place(&self, cluster: u32) -> Option<(u32, usize, u64)> {
-        let held = cluster
+    /// Whether the volume has a cluster numbered `cluster`.
+    fn has(&self, cluster: u32) -> bool {
+        cluster
             .checked_sub(FIRST_CLUSTER)
-            .is_some_and(|index| index < self.clusters);
-        let within = cluster % PAGE_CLUSTERS;
-        held.then_some((
-            cluster / PAGE_CLUSTERS,
-            within as usize / 64,
-            1 << (within % 64),
-        ))
+            .is_some_and(|index| index < self.clusters)
     }
 
     /// Add `cluster`, answering whether it was not already there. A number the volume has no
     /// cluster for is never held, and so is never already there.
     pub(crate) fn insert(&mut self, cluster: u32) -> bool {
-        let Some((page, word, bit)) = self.place(cluster) else {
-            return true;
-        };
-        let page = self
-            .pages
-            .entry(page)
-            .or_insert_with(|| Box::new([0; PAGE_WORDS]));
-        let was = page[word] & bit != 0;
-        page[word] |= bit;
-        !was
+        !self.has(cluster) || self.held.insert(cluster)
     }
 
     /// Whether `cluster` was added.
     pub(crate) fn contains(&self, cluster: u32) -> bool {
-        self.place(cluster).is_some_and(|(page, word, bit)| {
-            self.pages
-                .get(&page)
-                .is_some_and(|page| page[word] & bit != 0)
-        })
+        self.held.contains(cluster)
     }
 }
 
@@ -243,33 +216,16 @@ mod tests {
     }
 
     #[test]
-    fn a_set_holds_what_was_added_and_answers_whether_it_was_new() {
-        // Both ends of the numbering, and both sides of every word and page boundary near
-        // them, against a set of the standard library's.
-        let clusters = 3 * PAGE_CLUSTERS + 7;
-        let last = clusters + FIRST_CLUSTER - 1;
-        let mut set = ClusterSet::new(clusters);
-        let mut want = std::collections::BTreeSet::new();
-        let edges = [
-            2,
-            3,
-            63,
-            64,
-            65,
-            4095,
-            4096,
-            4097,
-            8191,
-            8192,
-            last - 1,
-            last,
-        ];
-        for cluster in edges.into_iter().chain(edges) {
-            assert_eq!(set.insert(cluster), want.insert(cluster), "{cluster}");
+    fn a_set_holds_the_clusters_the_volume_has() {
+        // Both ends of the numbering.
+        let mut set = ClusterSet::new(u32::MAX - 12);
+        for cluster in [2, 3, 4095, u32::MAX - 11] {
+            assert!(set.insert(cluster), "{cluster}");
+            assert!(!set.insert(cluster), "{cluster}, again");
+            assert!(set.contains(cluster), "{cluster}");
         }
-        for cluster in 0..clusters + 100 {
-            assert_eq!(set.contains(cluster), want.contains(&cluster), "{cluster}");
-        }
+        assert!(!set.contains(u32::MAX - 12));
+        assert_eq!(set.held.pages(), 2);
     }
 
     #[test]
@@ -280,19 +236,8 @@ mod tests {
             assert!(set.insert(cluster), "{cluster}, again");
             assert!(!set.contains(cluster), "{cluster}");
         }
-        assert!(set.pages.is_empty());
+        assert_eq!(set.held.pages(), 0);
         let mut none = ClusterSet::new(0);
         assert!(none.insert(2) && none.insert(2) && !none.contains(2));
-    }
-
-    #[test]
-    fn a_set_costs_what_is_in_it_rather_than_what_the_volume_holds() {
-        let mut set = ClusterSet::new(u32::MAX - 12);
-        assert_eq!(set.pages.len(), 0);
-        for cluster in [2, 3, 4095, u32::MAX - 11] {
-            assert!(set.insert(cluster));
-        }
-        assert_eq!(set.pages.len(), 2);
-        assert!(set.contains(u32::MAX - 11) && !set.contains(u32::MAX - 12));
     }
 }

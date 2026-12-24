@@ -59,7 +59,9 @@
 //! passes for one that does not. `--strict` refuses at the first instead.
 //!
 //! A deleted file is read from clusters nothing holds for it, so `--deleted` ends the same way,
-//! strict or not, where what it read is short of the file or may be another's.
+//! strict or not, where what it read is short of the file or may be another's. A file no path
+//! reaches is read from blocks nothing checks, on a filesystem that was damaged, so
+//! `--unreached` does too wherever it reads one's content.
 //!
 //! # Memory
 //!
@@ -94,6 +96,7 @@ mod deleted;
 mod exfat;
 mod ext;
 mod fat;
+mod unreached;
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -154,6 +157,8 @@ pub struct Described {
     /// What is said of a deleted entry beyond what is said of a live one, for an entry
     /// `--deleted` reached.
     pub gone: Option<deleted::Gone>,
+    /// What the filesystem says of an inode no directory names, for one `--unreached` reached.
+    pub unreached: Option<ferrosys::ext::UnreachedTop>,
 }
 
 /// How far past the filesystem's own length a file's declared size may reach before the
@@ -405,6 +410,7 @@ pub fn run(mut args: ExtractArgs) -> Result<Outcome, Error> {
     let ended = match reader {
         FsReader::Fat(mut reader) if args.deleted => recover(&mut reader, args, run),
         FsReader::ExFat(mut reader) if args.deleted => recover(&mut reader, args, run),
+        FsReader::Ext(mut reader) if args.unreached => unreached(&mut reader, args, run),
         FsReader::Ext(reader) => dispatch(reader, ext::Family, args, run),
         FsReader::Fat(reader) => dispatch(reader, fat::Family, args, run),
         FsReader::ExFat(reader) => dispatch(reader, exfat::Family, args, run),
@@ -438,6 +444,27 @@ where
     let partial = reads_content(&args.mode) && view.note_partial();
     let outcome = dispatch(view, deleted::Family, args, run)?;
     Ok(if partial { Outcome::Deviated } else { outcome })
+}
+
+/// Carry out the mode over what no path reaches in `reader`'s filesystem, and say what of the
+/// inodes in use is not in it.
+///
+/// A mode that reads the files' content ends as [`Outcome::Deviated`] where there is any, strict
+/// or not: nothing holds the content to what it was, and what lost the files their names may have
+/// been written over it too.
+fn unreached(
+    reader: &mut ferrosys::ext::Reader<File>,
+    args: ExtractArgs,
+    run: Run,
+) -> Result<Outcome, Error> {
+    let tree = unreached::view(reader)?;
+    let unchecked = unreached::note(&tree, reads_content(&args.mode));
+    let outcome = dispatch(tree, unreached::Family, args, run)?;
+    Ok(if unchecked {
+        Outcome::Deviated
+    } else {
+        outcome
+    })
 }
 
 /// Whether `mode` reads a file's content, which a probe of the metadata leaves unread.
@@ -494,6 +521,43 @@ fn not_deleted(reader: &FsReader<File>) -> Error {
     }
 }
 
+/// `--unreached` asked of a family whose files are not found apart from their names: every one
+/// but ext, whose inodes are in tables of their own.
+fn not_unreached(reader: &FsReader<File>) -> Error {
+    let (family, reason) = match reader {
+        FsReader::Fat(_) => (
+            "fat",
+            "a FAT directory entry is a file's whole record, so one that is lost leaves clusters \
+             and nothing that says whose; --deleted reads the entries a deletion marked",
+        ),
+        FsReader::ExFat(_) => (
+            "exfat",
+            "an exFAT directory entry is a file's whole record, so one that is lost leaves \
+             clusters and nothing that says whose; --deleted reads the entries a deletion marked",
+        ),
+        FsReader::Btrfs(_) => (
+            "btrfs",
+            "a btrfs keeps a file's record and its name in one tree; an ext filesystem keeps its \
+             inodes in tables of their own, which hold them where a name is lost",
+        ),
+        FsReader::Apfs(_) => (
+            "apfs",
+            "an APFS volume keeps a file's record and its name in one tree; an ext filesystem \
+             keeps its inodes in tables of their own, which hold them where a name is lost",
+        ),
+        _ => (
+            "this",
+            "files are found apart from their names on an ext filesystem, whose inodes are in \
+             tables of their own",
+        ),
+    };
+    Error::NotForFamily {
+        option: "--unreached",
+        family,
+        reason,
+    }
+}
+
 /// How the image is read, as a report of what was read states it.
 #[derive(Clone, Copy)]
 struct How {
@@ -536,6 +600,15 @@ fn probe(
                 probe_with(&mut view, &deleted::Family, args, caps, policy)
             }
             other => Err(not_deleted(other)),
+        };
+    }
+    if args.unreached {
+        return match reader {
+            FsReader::Ext(reader) => {
+                let mut tree = unreached::view(reader)?;
+                probe_with(&mut tree, &unreached::Family, args, caps, policy)
+            }
+            other => Err(not_unreached(other)),
         };
     }
     match reader {
@@ -1735,6 +1808,9 @@ fn list_row(e: &Described) -> String {
     if let Some(gone) = &e.gone {
         s.push_str(&gone_note(gone, e.size));
     }
+    if let Some(top) = &e.unreached {
+        s.push_str(&unreached::row_note(top));
+    }
     s.push('\n');
     s
 }
@@ -1854,6 +1930,9 @@ fn list_entry(j: &mut Object<'_>, e: &Described, recorded: bool) {
     }
     if let Some(gone) = &e.gone {
         gone_fields(j, gone);
+    }
+    if let Some(top) = &e.unreached {
+        unreached::fields(j, top);
     }
 }
 
@@ -2113,6 +2192,7 @@ mod tests {
             blocks: None,
             flags: None,
             gone: None,
+            unreached: None,
         }
     }
 

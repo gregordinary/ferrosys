@@ -126,5 +126,6 @@ fn describe(
         blocks: None,
         flags: (node.value.bsd_flags != 0).then_some(node.value.bsd_flags),
         gone: None,
+        unreached: None,
     })
 }

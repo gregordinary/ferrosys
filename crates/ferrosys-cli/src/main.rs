@@ -126,7 +126,7 @@ pub enum Outcome {
     /// The run was carried out in full, and what it read may not be what the filesystem was
     /// given: it read on past what a strict read refuses, it read by a copy of the superblock,
     /// or it read deleted files that are not all there or whose clusters are not all known to be
-    /// free.
+    /// free, or the content of files no path reaches.
     Deviated,
 }
 
@@ -1322,7 +1322,8 @@ exit codes (as e2fsck's):
   0   the command did what it was asked, and any filesystem it read is sound
   1   the command did what it was asked, by reading the filesystem on past what --strict
       refuses, or by a copy of its superblock, or by reading deleted files that are not all
-      there, or whose clusters are not all known to be free
+      there, or whose clusters are not all known to be free, or the content of files no path
+      reaches
   4   a filesystem was read and it is bad, or a run wrote or read an image that is not the
       one --check-manifest records
   8   the command could not be carried out
@@ -1841,6 +1842,7 @@ usage:
   ferrosys extract [REGION] IMAGE --list [--json|--bodyfile [--digest md5]]
   ferrosys extract [REGION] IMAGE --list-inode N [--json|--bodyfile]
   ferrosys extract [REGION] IMAGE --deleted --list|--to-tar|--to-dir ...
+  ferrosys extract [REGION] IMAGE --unreached --list|--to-tar|--to-dir ...
   ferrosys extract [REGION] IMAGE --manifest FILE|- [--force]
   ferrosys extract [REGION] IMAGE --check-manifest FILE
 
@@ -2041,6 +2043,18 @@ options:
                        Where a directory of the tree holds a name already, an entry of it is
                        written with `~` and its slot after the name, and the standard error
                        says so
+  --unreached          (ext) read the files in use that no path reaches, rather than the
+                       filesystem's own tree: what is left where a directory or the root was
+                       overwritten. Each inode nothing names is `#` and its number in the
+                       root, and what is below a directory that is left keeps its name there.
+                       --list says of each such inode which directory a lost directory was
+                       in, and whether the bitmap marks it in use. --cat, --stat, --to-tar,
+                       --to-dir and --manifest read the same tree, and --superblock N goes
+                       with it where the start of the filesystem is lost. A name counts where
+                       its directory block holds to its checksum, or is whole where the
+                       filesystem has none. The filesystem keeps no checksum of a file's
+                       content, so whether that was overwritten is not checked, and a run
+                       that reads any exits 1
   --strict             refuse an image the reader cannot hold to its format, rather than
                        interpreting it best-effort. Extraction writes what it read
                        somewhere, so a filesystem carrying a deviation this reader does not

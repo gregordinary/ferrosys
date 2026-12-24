@@ -12567,6 +12567,163 @@ fn a_fat_name_whose_first_byte_is_lost_is_written_under_one_its_directory_does_n
     );
 }
 
+#[test]
+fn extract_unreached_reads_what_a_lost_directory_held() {
+    let dir = scratch();
+    let archive = write_archive(&dir);
+    let image = at(&dir, "whole.img");
+    assert_eq!(code(&format(&image, "32M", Some(&archive))), OK);
+    let i = image.to_str().expect("a text path");
+
+    // On a sound filesystem there is nothing to read, and that is said.
+    let out = run(&["extract", i, "--unreached", "--to-tar", "-"]);
+    assert_eq!(code(&out), OK);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("has a path that reaches it"), "{said}");
+
+    // What the whole filesystem says is in it, each by its path and by its number.
+    let whole = String::from_utf8(ok(&["extract", i, "--list"])).expect("text");
+    let whole: Vec<&str> = whole.lines().collect();
+    let mut numbers = std::collections::HashMap::new();
+    let mut number = |path: &str| {
+        if let Some(number) = numbers.get(path) {
+            return String::clone(number);
+        }
+        let json = ok(&["extract", i, "--stat", path, "--json"]);
+        let json = String::from_utf8(json).expect("text");
+        let (_, rest) = json.split_once(r#""inode":"#).expect("a number");
+        let (number, _) = rest.split_once(',').expect("a field after it");
+        numbers.insert(path.to_string(), number.to_string());
+        number.to_string()
+    };
+    let path_of = |row: &str| {
+        let at = row.find(" /").expect("a path") + 1;
+        let end = row[at..].find(" -> ").map_or(row.len(), |to| at + to);
+        row[at..end].to_string()
+    };
+
+    // The root's inode lost: every name is still there, below the number of the first one.
+    let mut bytes = std::fs::read(&image).expect("read the image");
+    let root = inode_table_offset(&bytes) + 256;
+    bytes[root..root + 256].fill(0xee);
+    let lost = at(&dir, "lost.img");
+    std::fs::write(&lost, bytes).expect("write");
+    let l = lost.to_str().expect("a text path");
+    let out = run(&["extract", l, "--unreached", "--list"]);
+    assert_eq!(code(&out), DEVIATED);
+    let listed = String::from_utf8(out.stdout).expect("text");
+    let mut expected = Vec::new();
+    for row in &whole {
+        let path = path_of(row);
+        let top = path[1..].split('/').next().expect("a name");
+        let numbered = format!("/#{}{}", number(&format!("/{top}")), &path[1 + top.len()..]);
+        let mut row = row.replacen(&path, &numbered, 1);
+        if path[1..] == *top {
+            row += " (unreached";
+            if row.starts_with('d') {
+                row += "; was in the root";
+            }
+            row.push(')');
+        }
+        expected.push(row);
+    }
+    let mut rows: Vec<&str> = listed.lines().collect();
+    rows.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(rows, expected);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("1 inode may have been in use"), "{said}");
+    assert!(
+        !said.contains("was not checked"),
+        "a listing reads none: {said}"
+    );
+
+    // One file by its path in the tree, and its record, as the whole filesystem gives them.
+    let file = whole
+        .iter()
+        .filter(|row| row.starts_with('-'))
+        .map(|row| path_of(row))
+        .find(|path| path[1..].contains('/'))
+        .expect("a file in a directory");
+    let top = file[1..].split('/').next().expect("a name");
+    let there = format!("/#{}{}", number(&format!("/{top}")), &file[1 + top.len()..]);
+    let out = run(&["extract", l, "--unreached", "--cat", &there]);
+    assert_eq!(code(&out), DEVIATED);
+    assert!(out.stdout == ok(&["extract", i, "--cat", &file]));
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        said.contains("whether these files' blocks were overwritten was not checked"),
+        "{said}"
+    );
+    let out = run(&["extract", l, "--unreached", "--stat", &there, "--json"]);
+    let stat = String::from_utf8(out.stdout).expect("text");
+    assert!(
+        stat.contains(&format!(r#""inode":{},"#, number(&file))),
+        "{stat}"
+    );
+
+    // A manifest of the tree, held to by a second run, and the document's own account.
+    let manifest = at(&dir, "unreached.jsonl");
+    let m = manifest.to_str().expect("a text path");
+    assert_eq!(
+        code(&run(&["extract", l, "--unreached", "--manifest", m])),
+        DEVIATED
+    );
+    assert_eq!(
+        code(&run(&["extract", l, "--unreached", "--check-manifest", m])),
+        DEVIATED
+    );
+    let recorded = std::fs::read_to_string(&manifest).expect("read the manifest");
+    assert!(
+        recorded.contains(r#""arguments":["--unreached"]"#),
+        "{recorded}"
+    );
+    assert!(
+        recorded.contains(r#""unreached":{"parent":2,"marked_in_use":true}"#),
+        "{recorded}"
+    );
+    let out = run(&["extract", l, "--unreached", "--list", "--json"]);
+    let json = String::from_utf8(out.stdout).expect("text");
+    assert!(json.contains(r#""unread":1,"unlinked":0"#), "{json}");
+
+    // `--strict` refuses the damage, and what the option does not go with is refused.
+    let out = run(&["extract", l, "--unreached", "--list", "--strict"]);
+    assert_eq!(code(&out), IMAGE_BAD);
+    for argv in [
+        &["--unreached", "--deleted", "--list"][..],
+        &["--unreached", "--cat-inode", "12"],
+        &["--unreached", "--stat-inode", "12"],
+        &["--unreached", "--list-inode", "12"],
+    ] {
+        assert_eq!(
+            code(&run(&[&["extract", l], argv].concat())),
+            USAGE,
+            "{argv:?}"
+        );
+    }
+    let fat = at(&dir, "fat.img");
+    let f = fat.to_str().expect("a text path");
+    ok(&[
+        "format",
+        "-t",
+        "fat16",
+        "--size",
+        "16M",
+        "--volume-id",
+        "1234-5678",
+        "--time",
+        TIME,
+        f,
+    ]);
+    let out = run(&["extract", f, "--unreached", "--list"]);
+    assert_eq!(code(&out), OPERATIONAL);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        said.contains("--unreached does not apply to a fat"),
+        "{said}"
+    );
+}
+
 /// A FAT32 volume, with where its tables and its clusters are, for a case that marks entries
 /// deleted and moves what they name.
 struct Fat32 {
@@ -13046,6 +13203,9 @@ fn every_read(family: &str, file: &str, out: &Path) -> Vec<Vec<String>> {
             "ext" => {
                 extract(&["--no-replay", "--to-tar", &tar]);
                 extract(&["--superblock", EXT_COPY, "--to-tar", &tar]);
+                extract(&["--unreached", "--list", "--json"]);
+                extract(&["--unreached", "--to-tar", &tar]);
+                extract(&["--unreached", "--manifest", &manifest, "--force"]);
             }
             _ => {}
         }

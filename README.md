@@ -116,6 +116,7 @@ single file, not the sum of them all.
   its SHA-256, and by its MD5 or SHA-1 where asked. A later run is held to it.
 - A whole disk's GPT, MBR or Apple partition map is read, and its partitions listed.
 - What a FAT or exFAT volume still holds of its deleted files is listed and written out.
+- The files of a damaged ext filesystem that no path reaches are found by their inodes.
 
 The [crate README](crates/ferrosys/README.md) and the
 [guide](https://gregordinary.github.io/ferrosys/) carry the complete feature list.

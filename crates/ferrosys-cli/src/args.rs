@@ -692,6 +692,8 @@ pub struct ExtractArgs {
     /// Read the entries a FAT or exFAT volume holds for what was deleted from it, rather than
     /// the live tree.
     pub deleted: bool,
+    /// Read the files of an ext filesystem that no path reaches, rather than its own tree.
+    pub unreached: bool,
 }
 
 /// The one thing an extract produces. Exactly one is asked for.
@@ -968,6 +970,15 @@ pub enum UsageError {
          --list, --to-tar, --to-dir, --manifest and --check-manifest"
     )]
     DeletedWithPath,
+    /// `--unreached` was given with an option that names a node by its number.
+    #[error(
+        "extract: --unreached reads a tree of the files no path reaches, by the paths --list gives \
+         them; --stat-inode and --cat-inode read any inode by its number without it"
+    )]
+    UnreachedWithInode,
+    /// `--deleted` and `--unreached` were given together.
+    #[error("extract: --deleted and --unreached each name the tree to read; give one")]
+    UnreachedWithDeleted,
     /// `--bodyfile` was given to an extract that lists nothing.
     #[error("extract: --bodyfile is a form of --list")]
     BodyfileWithoutList,
@@ -2601,6 +2612,7 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
     let mut force = false;
     let mut strict = false;
     let mut deleted = false;
+    let mut unreached = false;
     let mut synthesis = Synthesis::new();
     let mut assumed = false;
     let mut choice = FamilyChoice::default();
@@ -2711,6 +2723,10 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
                     "deleted" => {
                         Args::no_value(&flag, attached)?;
                         deleted = true;
+                    }
+                    "unreached" => {
+                        Args::no_value(&flag, attached)?;
+                        unreached = true;
                     }
                     // What to assume where the filesystem records nothing. Named "assume"
                     // rather than "set", because a value here never overrides what an image
@@ -2907,6 +2923,24 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
     if deleted && matches!(mode, ExtractMode::Cat(_) | ExtractMode::Stat { .. }) {
         return Err(UsageError::DeletedWithPath);
     }
+    if unreached && deleted {
+        return Err(UsageError::UnreachedWithDeleted);
+    }
+    // A number names an inode whether or not a path reaches it, and the filesystem's own tree
+    // answers it.
+    if unreached
+        && matches!(
+            mode,
+            ExtractMode::Cat(Asked::Inode(_))
+                | ExtractMode::Stat {
+                    target: Asked::Inode(_),
+                    ..
+                }
+                | ExtractMode::List { inode: Some(_), .. }
+        )
+    {
+        return Err(UsageError::UnreachedWithInode);
+    }
 
     Ok(Command::Extract(ExtractArgs {
         image,
@@ -2924,6 +2958,7 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
         choice,
         digests,
         deleted,
+        unreached,
     }))
 }
 

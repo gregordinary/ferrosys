@@ -534,6 +534,10 @@ mod journal;
 mod materialize;
 #[cfg(feature = "ext")]
 mod model;
+// A set of the numbers an image gives its own structures, which costs what is in it. The
+// cluster set is built on it, and so is what an ext read keeps of the inodes it has met.
+#[cfg(any(feature = "ext", feature = "fat", feature = "exfat"))]
+mod number_set;
 #[cfg(feature = "ext")]
 mod ondisk;
 #[cfg(feature = "ext")]

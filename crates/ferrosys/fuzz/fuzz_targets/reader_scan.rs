@@ -13,7 +13,7 @@
 use std::io::Cursor;
 
 use ferrosys::ext::{JournalRecovery, OpenOptions, ReadPolicy, Reader};
-use ferrosys::{ArchiveSink, Limits, TreeError};
+use ferrosys::{ArchiveSink, FsTree, Limits, TreeError};
 use libfuzzer_sys::fuzz_target;
 
 /// What one file may cost this target.
@@ -95,6 +95,15 @@ fuzz_target!(|data: &[u8]| {
     ) {
         let mut archive = Vec::new();
         let _ = ArchiveSink::new(&mut archive).write_tree(&mut reader);
+        // And the tree of what no path reaches, which judges every slot of every inode table and
+        // follows each directory no other leads to.
+        let mut archive = Vec::new();
+        if let Ok(mut unreached) = reader.unreached() {
+            let _ = ArchiveSink::new(&mut archive).write_tree(&mut unreached);
+            for path in [&b"/"[..], b"/#12", b"/#12/..", b"/#12/a"] {
+                let _ = unreached.find(path);
+            }
+        }
     }
 
     // The blocks as the image holds them, with a journal that needs recovery left unreplayed.
@@ -138,6 +147,7 @@ fuzz_target!(|data: &[u8]| {
             let _ = reader.scan();
             let _ = reader.verify_checksums();
             let _ = reader.walk();
+            let _ = reader.unreached().map(|tree| tree.tops().len());
             for number in 0..64 {
                 let _ = reader.inode_allocation(number);
             }

@@ -182,6 +182,7 @@ fn describe(
         blocks: Some(inode.blocks),
         flags: None,
         gone: None,
+        unreached: None,
     }
 }
 

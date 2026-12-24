@@ -195,6 +195,9 @@ print!("{}", String::from_utf8_lossy(&reader.read_data(&node)?));
 - **Reading by a superblock copy**. A filesystem whose first superblock and descriptor table
   are overwritten opens by a copy further in. Its files are read as their inodes stand, and
   each inode is held to its checksum.
+- **Files no path reaches**. Where a directory or the root is overwritten, `Reader::unreached`
+  gives the files it held as a tree of their own. Each keeps its content and its metadata, and
+  every name a directory that is left still gives it.
 - **An orphan file** (`orphan_file`). The inodes awaiting deletion live in a dedicated
   file, so concurrent deletions share no list.
 - **A robust reader**. It parses an image over any `Read + Seek` source at any byte
