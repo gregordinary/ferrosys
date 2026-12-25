@@ -3367,10 +3367,7 @@ impl<R: Read + Seek> Reader<R> {
                     if let Some(short) = short {
                         self.pass_contents(node, short)?;
                     }
-                    let held = bytes.len().saturating_sub(within).min(take);
-                    let out = &mut buf[done..done + take];
-                    out[..held].copy_from_slice(&bytes[within..within + held]);
-                    out[held..].fill(0);
+                    crate::io::fill_from(&mut buf[done..done + take], &bytes, within);
                     done += take;
                 }
                 // Nothing past the chain's end or a fault in it is reachable, so the rest of
@@ -4871,6 +4868,7 @@ impl<E> From<ReadError> for WalkFail<E> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::DeletedRun;
     use crate::fat::{
         BootCode, ClusterSize, DiskGeometry, FatTypeRequest, FormatOptions, Image, MEDIA_REMOVABLE,
         PlanRequest, ReservedSectors, VolumeLabel, format,
@@ -6401,12 +6399,41 @@ mod tests {
             (FatType::Fat32, image(2, FatTypeRequest::UndersizedFat32)),
         ] {
             let whole = image.as_bytes();
+            let bpc = image.layout().bytes_per_cluster();
             let contents = |r: &mut Reader<Cursor<&[u8]>>| {
                 let mut out = Vec::new();
                 r.walk_with::<ReadError>(|r, entry| {
                     let data = r.read_data(&entry.node)?;
                     if !entry.node.is_dir() {
                         assert_eq!(data.len(), entry.node.size as usize);
+                    }
+                    // A window reads what the whole read has there, wherever in a cluster it
+                    // begins.
+                    for at in (0..data.len()).step_by(777) {
+                        let mut window = [0xA5; 100];
+                        let got = r.read_into(&entry.node, at as u64, &mut window)?;
+                        assert_eq!(window[..got], data[at..data.len().min(at + 100)]);
+                        // And so does the file's run, read as a deleted file's is.
+                        let Storage::Chain(first) = entry.node.storage else {
+                            continue;
+                        };
+                        let run = Deleted {
+                            name: Vec::new(),
+                            short_name: Vec::new(),
+                            has_long_name: false,
+                            name_end_seen: true,
+                            node: entry.node,
+                            index: 0,
+                            run: Some(DeletedRun {
+                                first,
+                                clusters: entry.node.size.div_ceil(bpc),
+                                declared: false,
+                                free: None,
+                            }),
+                        };
+                        let mut deleted = [0x5A; 100];
+                        assert_eq!(r.read_deleted_into(&run, at as u64, &mut deleted)?, got);
+                        assert_eq!(deleted[..got], window[..got]);
                     }
                     out.push((entry.path, data));
                     Ok(())

@@ -174,10 +174,7 @@ impl<R: Read + Seek> Reader<R> {
             if let Some(short) = short {
                 self.pass_contents(&entry.node, short)?;
             }
-            let held = bytes.len().saturating_sub(within).min(take);
-            let out = &mut buf[done..done + take];
-            out[..held].copy_from_slice(&bytes[within..within + held]);
-            out[held..].fill(0);
+            crate::io::fill_from(&mut buf[done..done + take], &bytes, within);
             done += take;
         }
         Ok(done)

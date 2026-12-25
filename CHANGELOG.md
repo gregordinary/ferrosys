@@ -33,6 +33,10 @@ additions.
 
 ### Fixed
 
+- A read of part of a file from a FAT or exFAT image that is cut short gives zeros for what is past
+  the end, or refuses under a strict policy, wherever in a cluster it begins. `read_into` on either
+  reader, and `read_deleted_into` on FAT, panicked where the part began past the first byte of a
+  cluster or a sector the image did not hold. Reading a whole file was right.
 - A disk that fails a read is reported as that, and not as a fault in the filesystem or as no fault
   at all:
   - A lenient read of a btrfs tree block whose first copy is damaged, and whose second the source

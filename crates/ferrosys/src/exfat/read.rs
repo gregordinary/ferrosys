@@ -4074,10 +4074,7 @@ impl<R: Read + Seek> Reader<R> {
             if let Some(short) = short {
                 self.pass_contents(node, short)?;
             }
-            let held = bytes.len().saturating_sub(skip).min(take);
-            let out = &mut buf[done..done + take];
-            out[..held].copy_from_slice(&bytes[skip..skip + held]);
-            out[held..].fill(0);
+            crate::io::fill_from(&mut buf[done..done + take], &bytes, skip);
             done += take;
         }
         Ok(done)
@@ -7008,6 +7005,12 @@ mod tests {
                 let data = r.read_data(&entry.node)?;
                 if !entry.node.is_dir() {
                     assert_eq!(data.len() as u64, entry.node.data_length);
+                }
+                // A window reads what the whole read has there, wherever in a sector it begins.
+                for at in (0..data.len()).step_by(777) {
+                    let mut window = [0xA5; 100];
+                    let got = r.read_into(&entry.node, at as u64, &mut window)?;
+                    assert_eq!(window[..got], data[at..data.len().min(at + 100)]);
                 }
                 out.push((entry.path, data));
                 Ok(())

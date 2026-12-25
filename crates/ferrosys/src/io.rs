@@ -174,6 +174,18 @@ pub(crate) fn read_exact_into<R: Read + Seek>(
     src.read_exact(buf)
 }
 
+/// Fill `out` with what `held` has from `skip` on, and with zeros where it has no more.
+///
+/// `held` is as much of a cluster as a source has, which is nothing at all where the source ends
+/// before the cluster begins, so `skip` may be past its end.
+#[cfg(any(feature = "fat", feature = "exfat"))]
+pub(crate) fn fill_from(out: &mut [u8], held: &[u8], skip: usize) {
+    let held = held.get(skip..).unwrap_or_default();
+    let n = held.len().min(out.len());
+    out[..n].copy_from_slice(&held[..n]);
+    out[n..].fill(0);
+}
+
 /// Write `len` bytes to `out`, a window of at most `window` at a time, each filled by `read`
 /// from the offset it is given. Returns how many were written, which is fewer where `read`
 /// places none.
@@ -693,6 +705,21 @@ mod tests {
             "the two bytes inside the region"
         );
         assert_eq!(&bytes[12..14], &[0, 0], "nothing past it");
+    }
+
+    #[cfg(any(feature = "fat", feature = "exfat"))]
+    #[test]
+    fn what_a_source_does_not_hold_of_a_cluster_is_zeros() {
+        let filled = |held: &[u8], skip| {
+            let mut out = [0xA5; 3];
+            fill_from(&mut out, held, skip);
+            out
+        };
+        assert_eq!(filled(&[1, 2, 3, 4, 5], 1), [2, 3, 4]);
+        assert_eq!(filled(&[1, 2, 3, 4, 5], 3), [4, 5, 0]);
+        assert_eq!(filled(&[1, 2, 3, 4, 5], 5), [0; 3]);
+        assert_eq!(filled(&[1, 2, 3, 4, 5], 9), [0; 3]);
+        assert_eq!(filled(&[], 2), [0; 3]);
     }
 
     #[test]
