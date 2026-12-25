@@ -6,8 +6,8 @@
 
 use std::io::{Cursor, Read, Seek};
 
-use ferrosys::exfat::Reader;
-use ferrosys::{OpenOptions, ReadPolicy};
+use ferrosys::exfat::{OpenOptions, Reader};
+use ferrosys::ReadPolicy;
 use ferrosys_fuzz::{one_tree, seals_in_exfat};
 use libfuzzer_sys::{fuzz_mutator, fuzz_target};
 
@@ -41,7 +41,12 @@ fuzz_target!(|data: &[u8]| {
     // Each part's answer held to the others'.
     one_tree(
         data,
-        |source, options| Ok(Reader::open_with(source, &options)?),
+        |source, options| {
+            Ok(Reader::open_with(
+                source,
+                &OpenOptions::new().common(options),
+            )?)
+        },
         |reader| reader.scan().is_clean(),
         |_| false,
     );

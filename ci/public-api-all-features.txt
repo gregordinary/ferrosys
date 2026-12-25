@@ -1,5 +1,6 @@
 #[non_exhaustive] pub enum ferrosys::AclError
 #[non_exhaustive] pub enum ferrosys::ArchiveError
+#[non_exhaustive] pub enum ferrosys::BadRangesError
 #[non_exhaustive] pub enum ferrosys::Bound
 #[non_exhaustive] pub enum ferrosys::DeletedUnread
 #[non_exhaustive] pub enum ferrosys::DetectError
@@ -744,6 +745,7 @@
 #[non_exhaustive] pub ferrosys::partition::LocateError::Malformed
 #[non_exhaustive] pub ferrosys::partition::LocateError::Unsupported
 #[non_exhaustive] pub struct ferrosys::Attributes
+#[non_exhaustive] pub struct ferrosys::BadRange
 #[non_exhaustive] pub struct ferrosys::Child<N>
 #[non_exhaustive] pub struct ferrosys::Civil
 #[non_exhaustive] pub struct ferrosys::CompressedFile
@@ -815,6 +817,7 @@
 #[non_exhaustive] pub struct ferrosys::exfat::FormatOptions
 #[non_exhaustive] pub struct ferrosys::exfat::Location
 #[non_exhaustive] pub struct ferrosys::exfat::Node
+#[non_exhaustive] pub struct ferrosys::exfat::OpenOptions
 #[non_exhaustive] pub struct ferrosys::exfat::PlanRequest
 #[non_exhaustive] pub struct ferrosys::exfat::Times
 #[non_exhaustive] pub struct ferrosys::exfat::WalkEntry
@@ -902,6 +905,9 @@ impl Clone for ferrosys::AclEntry
 impl Clone for ferrosys::AclError
 impl Clone for ferrosys::AclQualifier
 impl Clone for ferrosys::Attributes
+impl Clone for ferrosys::BadRange
+impl Clone for ferrosys::BadRanges
+impl Clone for ferrosys::BadRangesError
 impl Clone for ferrosys::Bound
 impl Clone for ferrosys::Civil
 impl Clone for ferrosys::CompressedFile
@@ -1110,6 +1116,7 @@ impl Clone for ferrosys::exfat::Location
 impl Clone for ferrosys::exfat::ModelError
 impl Clone for ferrosys::exfat::NameError
 impl Clone for ferrosys::exfat::Node
+impl Clone for ferrosys::exfat::OpenOptions
 impl Clone for ferrosys::exfat::PlanRequest
 impl Clone for ferrosys::exfat::ReadError
 impl Clone for ferrosys::exfat::StageKind
@@ -1287,7 +1294,6 @@ impl Copy for ferrosys::Filesystem
 impl Copy for ferrosys::Limits
 impl Copy for ferrosys::Metadata
 impl Copy for ferrosys::NodeKind
-impl Copy for ferrosys::OpenOptions
 impl Copy for ferrosys::Property
 impl Copy for ferrosys::ReadPolicy
 impl Copy for ferrosys::Severity
@@ -1355,7 +1361,6 @@ impl Copy for ferrosys::btrfs::Limits
 impl Copy for ferrosys::btrfs::Mirror
 impl Copy for ferrosys::btrfs::Node
 impl Copy for ferrosys::btrfs::NodeSize
-impl Copy for ferrosys::btrfs::OpenOptions
 impl Copy for ferrosys::btrfs::PlanRequest
 impl Copy for ferrosys::btrfs::Pool
 impl Copy for ferrosys::btrfs::Profile
@@ -1471,7 +1476,6 @@ impl Copy for ferrosys::ext::Location
 impl Copy for ferrosys::ext::Metadata
 impl Copy for ferrosys::ext::ModelConfig
 impl Copy for ferrosys::ext::NullCsum
-impl Copy for ferrosys::ext::OpenOptions
 impl Copy for ferrosys::ext::ParseError
 impl Copy for ferrosys::ext::PlanRequest
 impl Copy for ferrosys::ext::Profile
@@ -1503,7 +1507,6 @@ impl Copy for ferrosys::fat::GeometryError
 impl Copy for ferrosys::fat::LabelError
 impl Copy for ferrosys::fat::Location
 impl Copy for ferrosys::fat::Node
-impl Copy for ferrosys::fat::OpenOptions
 impl Copy for ferrosys::fat::PlanRequest
 impl Copy for ferrosys::fat::ReservedSectors
 impl Copy for ferrosys::fat::RootEntries
@@ -1536,6 +1539,9 @@ impl Debug for ferrosys::AclError
 impl Debug for ferrosys::AclQualifier
 impl Debug for ferrosys::ArchiveError
 impl Debug for ferrosys::Attributes
+impl Debug for ferrosys::BadRange
+impl Debug for ferrosys::BadRanges
+impl Debug for ferrosys::BadRangesError
 impl Debug for ferrosys::Bound
 impl Debug for ferrosys::Civil
 impl Debug for ferrosys::CompressedFile
@@ -1750,6 +1756,7 @@ impl Debug for ferrosys::exfat::Location
 impl Debug for ferrosys::exfat::ModelError
 impl Debug for ferrosys::exfat::NameError
 impl Debug for ferrosys::exfat::Node
+impl Debug for ferrosys::exfat::OpenOptions
 impl Debug for ferrosys::exfat::Pieces<'_>
 impl Debug for ferrosys::exfat::PlanRequest
 impl Debug for ferrosys::exfat::ReadError
@@ -1918,6 +1925,7 @@ impl Debug for ferrosys::partition::Scheme
 impl Debug for ferrosys::partition::Table
 impl Default for ferrosys::AcceptedLoss
 impl Default for ferrosys::AccountNames
+impl Default for ferrosys::BadRanges
 impl Default for ferrosys::Darwin
 impl Default for ferrosys::DetectOptions
 impl Default for ferrosys::DosTimestamp
@@ -1968,6 +1976,7 @@ impl Default for ferrosys::btrfs::ondisk::RootBackup
 impl Default for ferrosys::exfat::BoundaryAlign
 impl Default for ferrosys::exfat::ClusterSize
 impl Default for ferrosys::exfat::Location
+impl Default for ferrosys::exfat::OpenOptions
 impl Default for ferrosys::exfat::Timestamp
 impl Default for ferrosys::exfat::VolumeLabel
 impl Default for ferrosys::exfat::ondisk::FileAttributes
@@ -2021,6 +2030,7 @@ impl DirLayout for ferrosys::ext::HtreeDir
 impl DirLayout for ferrosys::ext::LinearDir
 impl Display for ferrosys::AclError
 impl Display for ferrosys::ArchiveError
+impl Display for ferrosys::BadRangesError
 impl Display for ferrosys::Civil
 impl Display for ferrosys::DeletedUnread
 impl Display for ferrosys::DetectError
@@ -2094,6 +2104,9 @@ impl Eq for ferrosys::AclEntry
 impl Eq for ferrosys::AclError
 impl Eq for ferrosys::AclQualifier
 impl Eq for ferrosys::Attributes
+impl Eq for ferrosys::BadRange
+impl Eq for ferrosys::BadRanges
+impl Eq for ferrosys::BadRangesError
 impl Eq for ferrosys::Bound
 impl Eq for ferrosys::Civil
 impl Eq for ferrosys::CompressedFile
@@ -2298,6 +2311,7 @@ impl Eq for ferrosys::exfat::Location
 impl Eq for ferrosys::exfat::ModelError
 impl Eq for ferrosys::exfat::NameError
 impl Eq for ferrosys::exfat::Node
+impl Eq for ferrosys::exfat::OpenOptions
 impl Eq for ferrosys::exfat::PlanRequest
 impl Eq for ferrosys::exfat::ReadError
 impl Eq for ferrosys::exfat::StageKind
@@ -2451,6 +2465,7 @@ impl Eq for ferrosys::partition::Scheme
 impl Eq for ferrosys::partition::Table
 impl Error for ferrosys::AclError
 impl Error for ferrosys::ArchiveError
+impl Error for ferrosys::BadRangesError
 impl Error for ferrosys::DetectError
 impl Error for ferrosys::HostError
 impl Error for ferrosys::ManifestError
@@ -2512,6 +2527,7 @@ impl From<DetectError> for ferrosys::OpenError
 impl From<DirError> for ferrosys::ext::DirError
 impl From<DirError> for ferrosys::ext::FormatError
 impl From<Error> for ferrosys::ArchiveError
+impl From<Error> for ferrosys::BadRangesError
 impl From<Error> for ferrosys::DetectError
 impl From<Error> for ferrosys::ManifestError
 impl From<Error> for ferrosys::apfs::FormatError
@@ -2647,6 +2663,9 @@ impl PartialEq for ferrosys::AclEntry
 impl PartialEq for ferrosys::AclError
 impl PartialEq for ferrosys::AclQualifier
 impl PartialEq for ferrosys::Attributes
+impl PartialEq for ferrosys::BadRange
+impl PartialEq for ferrosys::BadRanges
+impl PartialEq for ferrosys::BadRangesError
 impl PartialEq for ferrosys::Bound
 impl PartialEq for ferrosys::Civil
 impl PartialEq for ferrosys::CompressedFile
@@ -2851,6 +2870,7 @@ impl PartialEq for ferrosys::exfat::Location
 impl PartialEq for ferrosys::exfat::ModelError
 impl PartialEq for ferrosys::exfat::NameError
 impl PartialEq for ferrosys::exfat::Node
+impl PartialEq for ferrosys::exfat::OpenOptions
 impl PartialEq for ferrosys::exfat::PlanRequest
 impl PartialEq for ferrosys::exfat::ReadError
 impl PartialEq for ferrosys::exfat::StageKind
@@ -3176,6 +3196,8 @@ pub const ferrosys::Acl::DEFAULT_NAME: &'static [u8]
 pub const ferrosys::Acl::EXEC: u16
 pub const ferrosys::Acl::READ: u16
 pub const ferrosys::Acl::WRITE: u16
+pub const ferrosys::BadRanges::MAX_LINE: usize
+pub const ferrosys::BadRanges::MAX_WORDS: usize
 pub const ferrosys::Darwin::COMPRESSED: u32
 pub const ferrosys::DigestAlgorithm::NAMES: &'static [Self]
 pub const ferrosys::DosTimestamp::MAX_TENTH: u8
@@ -3815,6 +3837,7 @@ pub const fn ferrosys::AcceptedLoss::and(self, property: Property) -> Self
 pub const fn ferrosys::AcceptedLoss::contains(self, property: Property) -> bool
 pub const fn ferrosys::AcceptedLoss::is_empty(self) -> bool
 pub const fn ferrosys::AcceptedLoss::without(self, property: Property) -> Self
+pub const fn ferrosys::BadRanges::new() -> Self
 pub const fn ferrosys::Civil::at_secs(secs: i64) -> Self
 pub const fn ferrosys::Civil::to_secs(self) -> i64
 pub const fn ferrosys::CompressedFile::new(header: Vec<u8>, fork: Option<FileContent>) -> Self
@@ -3892,7 +3915,6 @@ pub const fn ferrosys::apfs::Node::is_dir(&self) -> bool
 pub const fn ferrosys::apfs::Node::is_file(&self) -> bool
 pub const fn ferrosys::apfs::Node::is_symlink(&self) -> bool
 pub const fn ferrosys::apfs::Node::links(&self) -> i32
-pub const fn ferrosys::apfs::OpenOptions::common(self, common: crate::OpenOptions) -> Self
 pub const fn ferrosys::apfs::OpenOptions::new() -> Self
 pub const fn ferrosys::apfs::PlanRequest::block_size(self, size: BlockSize) -> Self
 pub const fn ferrosys::apfs::PlanRequest::new(container_bytes: u64) -> Self
@@ -4058,6 +4080,11 @@ pub const fn ferrosys::exfat::FormatPlan::free_clusters(&self) -> u32
 pub const fn ferrosys::exfat::FormatPlan::layout(&self) -> &ExfatLayout
 pub const fn ferrosys::exfat::FormatPlan::volume_bytes(&self) -> u64
 pub const fn ferrosys::exfat::Node::is_dir(&self) -> bool
+pub const fn ferrosys::exfat::OpenOptions::base(self, base: u64) -> Self
+pub const fn ferrosys::exfat::OpenOptions::len(self, len: u64) -> Self
+pub const fn ferrosys::exfat::OpenOptions::limits(self, limits: Limits) -> Self
+pub const fn ferrosys::exfat::OpenOptions::new() -> Self
+pub const fn ferrosys::exfat::OpenOptions::policy(self, policy: ReadPolicy) -> Self
 pub const fn ferrosys::exfat::Piece::offset(&self) -> u64
 pub const fn ferrosys::exfat::PlanRequest::boundary_align(self, align: BoundaryAlign) -> Self
 pub const fn ferrosys::exfat::PlanRequest::bytes_per_sector(self, bytes: u32) -> Self
@@ -4154,7 +4181,6 @@ pub const fn ferrosys::ext::Location::at_group(group: u32) -> Self
 pub const fn ferrosys::ext::Location::at_inode(inode: u32) -> Self
 pub const fn ferrosys::ext::Location::or(self, other: Self) -> Self
 pub const fn ferrosys::ext::OpenOptions::base(self, base: u64) -> Self
-pub const fn ferrosys::ext::OpenOptions::common(self, common: crate::OpenOptions) -> Self
 pub const fn ferrosys::ext::OpenOptions::csum_seed(self, seed: u32) -> Self
 pub const fn ferrosys::ext::OpenOptions::len(self, len: u64) -> Self
 pub const fn ferrosys::ext::OpenOptions::limits(self, limits: Limits) -> Self
@@ -4232,7 +4258,6 @@ pub const fn ferrosys::fat::Node::is_dir(&self) -> bool
 pub const fn ferrosys::fat::Node::is_volume_label(&self) -> bool
 pub const fn ferrosys::fat::OpenOptions::base(self, base: u64) -> Self
 pub const fn ferrosys::fat::OpenOptions::charset(self, charset: ShortNameCharset) -> Self
-pub const fn ferrosys::fat::OpenOptions::common(self, common: crate::OpenOptions) -> Self
 pub const fn ferrosys::fat::OpenOptions::len(self, len: u64) -> Self
 pub const fn ferrosys::fat::OpenOptions::limits(self, limits: Limits) -> Self
 pub const fn ferrosys::fat::OpenOptions::new() -> Self
@@ -4340,6 +4365,17 @@ pub ferrosys::ArchiveError::XattrNameUnrepresentable::path: Vec<u8>
 pub ferrosys::Attributes::meta: crate::source::Metadata
 pub ferrosys::Attributes::synthesized: Vec<crate::fidelity::Property>
 pub ferrosys::Attributes::xattrs: Vec<crate::xattr::Xattr>
+pub ferrosys::BadRange::length: u64
+pub ferrosys::BadRange::offset: u64
+pub ferrosys::BadRange::why: std::sync::Arc<str>
+pub ferrosys::BadRangesError::Io
+pub ferrosys::BadRangesError::Io::kind: std::io::ErrorKind
+pub ferrosys::BadRangesError::Io::message: String
+pub ferrosys::BadRangesError::Line
+pub ferrosys::BadRangesError::Line::fault: &'static str
+pub ferrosys::BadRangesError::Line::line: u64
+pub ferrosys::BadRangesError::TooManyWords
+pub ferrosys::BadRangesError::TooManyWords::limit: usize
 pub ferrosys::Bound::Entries
 pub ferrosys::Bound::FileBytes
 pub ferrosys::Bound::PathBytes
@@ -4523,6 +4559,7 @@ pub ferrosys::NodeKind::Symlink
 pub ferrosys::OpenError::Detect(crate::detect::DetectError)
 pub ferrosys::OpenError::Refused::family: crate::finding::Family
 pub ferrosys::OpenError::Refused::reason: crate::tree::TreeError
+pub ferrosys::OpenOptions::bad_ranges: crate::bad_ranges::BadRanges
 pub ferrosys::OpenOptions::base: u64
 pub ferrosys::OpenOptions::len: Option<u64>
 pub ferrosys::OpenOptions::limits: Limits
@@ -5373,6 +5410,7 @@ pub ferrosys::btrfs::Node::stub: bool
 pub ferrosys::btrfs::Node::tree: u64
 pub ferrosys::btrfs::NodeSize::Auto
 pub ferrosys::btrfs::NodeSize::Bytes(u32)
+pub ferrosys::btrfs::OpenOptions::bad_ranges: crate::bad_ranges::BadRanges
 pub ferrosys::btrfs::OpenOptions::base: u64
 pub ferrosys::btrfs::OpenOptions::len: Option<u64>
 pub ferrosys::btrfs::OpenOptions::limits: Limits
@@ -5882,6 +5920,7 @@ pub ferrosys::exfat::Node::data_length: u64
 pub ferrosys::exfat::Node::storage: Storage
 pub ferrosys::exfat::Node::times: Option<Times>
 pub ferrosys::exfat::Node::valid_data_length: u64
+pub ferrosys::exfat::OpenOptions::common: crate::OpenOptions
 pub ferrosys::exfat::Piece::Bytes::bytes: std::borrow::Cow<'p, [u8]>
 pub ferrosys::exfat::Piece::Bytes::offset: u64
 pub ferrosys::exfat::Piece::Declared::key: u64
@@ -7225,6 +7264,10 @@ pub fn ferrosys::ArchiveSource::from_reader_with_names<R: Read>(reader: R, names
 pub fn ferrosys::ArchiveSource::is_empty(&self) -> bool
 pub fn ferrosys::ArchiveSource::len(&self) -> usize
 pub fn ferrosys::Attributes::read(meta: Metadata, xattrs: Vec<Xattr>) -> Self
+pub fn ferrosys::BadRanges::is_empty(&self) -> bool
+pub fn ferrosys::BadRanges::iter(&self) -> impl Iterator<Item = BadRange> + '_
+pub fn ferrosys::BadRanges::parse(list: impl BufRead) -> Result<Self, BadRangesError>
+pub fn ferrosys::BadRanges::within(&self, offset: u64, length: u64) -> impl Iterator<Item = BadRange> + '_
 pub fn ferrosys::Child::new(name: Vec<u8>, kind: NodeKind, node: N) -> Self in impl<N> ferrosys::Child<N>
 pub fn ferrosys::Darwin::compressed(self, form: CompressedFile) -> Self
 pub fn ferrosys::DeletedEntry::name(&self) -> &[u8] /* required */
@@ -7323,6 +7366,7 @@ pub fn ferrosys::Metadata::with_birth_time(self, btime: Timestamp) -> Self
 pub fn ferrosys::Metadata::with_times(self, atime: Timestamp, ctime: Timestamp, mtime: Timestamp) -> Self
 pub fn ferrosys::NamedChoice::as_str(self) -> &'static str /* required */
 pub fn ferrosys::NamedChoice::from_name(name: &str) -> Option<Self> /* required */
+pub fn ferrosys::OpenOptions::bad_ranges(self, ranges: BadRanges) -> Self
 pub fn ferrosys::PassedDeviations::findings(&self) -> &[Finding]
 pub fn ferrosys::PassedDeviations::has_more(&self) -> bool
 pub fn ferrosys::PassedDeviations::is_empty(&self) -> bool
@@ -7391,6 +7435,7 @@ pub fn ferrosys::apfs::Node::change_time(&self) -> Timestamp
 pub fn ferrosys::apfs::Node::metadata(&self) -> Metadata
 pub fn ferrosys::apfs::Node::modify_time(&self) -> Timestamp
 pub fn ferrosys::apfs::Node::size(&self) -> u64
+pub fn ferrosys::apfs::OpenOptions::common(self, common: crate::OpenOptions) -> Self
 pub fn ferrosys::apfs::OpenOptions::snapshot(self, name: Vec<u8>) -> Self
 pub fn ferrosys::apfs::OpenOptions::volume(self, selector: VolumeSelector) -> Self
 pub fn ferrosys::apfs::ProgramName::as_bytes(&self) -> &[u8]
@@ -7554,6 +7599,7 @@ pub fn ferrosys::btrfs::Image::layout(&self) -> &BtrfsLayout
 pub fn ferrosys::btrfs::Image::slack(&self) -> Slack
 pub fn ferrosys::btrfs::Image::write_to(&self, w: impl Write) -> std::io::Result<()>
 pub fn ferrosys::btrfs::Node::metadata(&self) -> Metadata
+pub fn ferrosys::btrfs::OpenOptions::bad_ranges(self, ranges: BadRanges) -> Self
 pub fn ferrosys::btrfs::Profile::from_name(name: &str) -> Option<Self>
 pub fn ferrosys::btrfs::ReadPolicy::is_fatal(self, severity: Severity) -> bool
 pub fn ferrosys::btrfs::Reader::default_subvolume(&self) -> u64 in impl<R: Read + Seek> ferrosys::btrfs::Reader<R>
@@ -7610,7 +7656,7 @@ pub fn ferrosys::btrfs::Volume::limits(&self) -> Limits in impl<R: Read + Seek> 
 pub fn ferrosys::btrfs::Volume::mirrors(&self) -> &[Mirror; 3] in impl<R: Read + Seek> ferrosys::btrfs::Volume<R>
 pub fn ferrosys::btrfs::Volume::node_size(&self) -> u32 in impl<R: Read + Seek> ferrosys::btrfs::Volume<R>
 pub fn ferrosys::btrfs::Volume::open(src: R) -> Result<Self, ReadError> in impl<R: Read + Seek> ferrosys::btrfs::Volume<R>
-pub fn ferrosys::btrfs::Volume::open_with(src: R, options: OpenOptions) -> Result<Self, ReadError> in impl<R: Read + Seek> ferrosys::btrfs::Volume<R>
+pub fn ferrosys::btrfs::Volume::open_with(src: R, options: &OpenOptions) -> Result<Self, ReadError> in impl<R: Read + Seek> ferrosys::btrfs::Volume<R>
 pub fn ferrosys::btrfs::Volume::passed_deviations(&self) -> &PassedDeviations in impl<R: Read + Seek> ferrosys::btrfs::Volume<R>
 pub fn ferrosys::btrfs::Volume::policy(&self) -> ReadPolicy in impl<R: Read + Seek> ferrosys::btrfs::Volume<R>
 pub fn ferrosys::btrfs::Volume::read_at(&mut self, logical: u64, buf: &mut [u8]) -> Result<(), ReadError> in impl<R: Read + Seek> ferrosys::btrfs::Volume<R>
@@ -7721,6 +7767,8 @@ pub fn ferrosys::exfat::Image::fidelity(&self) -> &FidelityReport
 pub fn ferrosys::exfat::Image::into_bytes(self) -> Vec<u8>
 pub fn ferrosys::exfat::Image::layout(&self) -> &ExfatLayout
 pub fn ferrosys::exfat::Image::write_to(&self, w: impl Write) -> std::io::Result<()>
+pub fn ferrosys::exfat::OpenOptions::bad_ranges(self, ranges: crate::BadRanges) -> Self
+pub fn ferrosys::exfat::OpenOptions::common(self, common: crate::OpenOptions) -> Self
 pub fn ferrosys::exfat::Piece::is_empty(&self) -> bool
 pub fn ferrosys::exfat::Piece::len(&self) -> u64
 pub fn ferrosys::exfat::ReadError::anomaly(&self) -> Anomaly
@@ -7871,6 +7919,8 @@ pub fn ferrosys::ext::Metadata::owned_by(self, uid: u32, gid: u32) -> Self
 pub fn ferrosys::ext::Metadata::with_birth_time(self, btime: Timestamp) -> Self
 pub fn ferrosys::ext::Metadata::with_times(self, atime: Timestamp, ctime: Timestamp, mtime: Timestamp) -> Self
 pub fn ferrosys::ext::ModelConfig::new(feature: FeatureSet, first_user_inode: u32, default_time: Timestamp) -> Self
+pub fn ferrosys::ext::OpenOptions::bad_ranges(self, ranges: crate::BadRanges) -> Self
+pub fn ferrosys::ext::OpenOptions::common(self, common: crate::OpenOptions) -> Self
 pub fn ferrosys::ext::Profile::from_name(name: &str) -> Option<Self>
 pub fn ferrosys::ext::ReadError::anomaly(&self) -> Anomaly
 pub fn ferrosys::ext::ReadPolicy::is_fatal(self, severity: Severity) -> bool
@@ -8003,6 +8053,8 @@ pub fn ferrosys::fat::Image::fidelity(&self) -> &FidelityReport
 pub fn ferrosys::fat::Image::into_bytes(self) -> Vec<u8>
 pub fn ferrosys::fat::Image::layout(&self) -> &FatLayout
 pub fn ferrosys::fat::Image::write_to(&self, w: impl Write) -> std::io::Result<()>
+pub fn ferrosys::fat::OpenOptions::bad_ranges(self, ranges: crate::BadRanges) -> Self
+pub fn ferrosys::fat::OpenOptions::common(self, common: crate::OpenOptions) -> Self
 pub fn ferrosys::fat::ReadError::anomaly(&self) -> Anomaly
 pub fn ferrosys::fat::Reader::chain(&mut self, start: u32) -> Result<Vec<u32>, ReadError> in impl<R: Read + Seek> ferrosys::fat::Reader<R>
 pub fn ferrosys::fat::Reader::deleted(&mut self, dir: &Node) -> Result<Vec<Deleted>, ReadError> in impl<R: Read + Seek> ferrosys::fat::Reader<R>
@@ -8108,6 +8160,7 @@ pub struct ferrosys::Acl { /* private fields */ }
 pub struct ferrosys::AclEntry
 pub struct ferrosys::ArchiveSink<W: Write> { /* private fields */ }
 pub struct ferrosys::ArchiveSource { /* private fields */ }
+pub struct ferrosys::BadRanges { /* private fields */ }
 pub struct ferrosys::DeletedWalk<N, E> { /* private fields */ }
 pub struct ferrosys::Digest(/* private */)
 pub struct ferrosys::DirectorySink { /* private fields */ }

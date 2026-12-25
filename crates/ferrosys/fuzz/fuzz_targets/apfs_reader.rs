@@ -40,10 +40,10 @@ fn undecodable(refused: &str) -> bool {
 /// Open `volume` of the container at the start of `data` under `common`.
 fn reader_of<'d>(
     data: &'d [u8],
-    common: ferrosys::OpenOptions,
+    common: &ferrosys::OpenOptions,
     volume: &VolumeEntry,
 ) -> Option<Reader<Cursor<&'d [u8]>>> {
-    let container = Container::open_with(Cursor::new(data), &common).ok()?;
+    let container = Container::open_with(Cursor::new(data), common).ok()?;
     Reader::over(container, volume.clone()).ok()
 }
 
@@ -106,15 +106,15 @@ fuzz_target!(|data: &[u8]| {
     for volume in &volumes {
         let _ = volume.refusal();
         for policy in [ReadPolicy::Lenient, ReadPolicy::Strict] {
-            let common = lenient.policy(policy);
-            let Some(mut reader) = reader_of(data, common, volume) else {
+            let common = lenient.clone().policy(policy);
+            let Some(mut reader) = reader_of(data, &common, volume) else {
                 continue;
             };
             drive(&mut reader);
             // Every snapshot the volume lists, read as a view through this volume's reader.
             if let Ok(snapshots) = reader.snapshots() {
                 for snapshot in snapshots.iter().take(4) {
-                    let Some(reader) = reader_of(data, common, volume) else {
+                    let Some(reader) = reader_of(data, &common, volume) else {
                         break;
                     };
                     if let Ok(mut past) = reader.at_snapshot(&snapshot.name) {
@@ -124,8 +124,8 @@ fuzz_target!(|data: &[u8]| {
             }
         }
         // With no cap: what a read bounds by the image rather than by the caller.
-        let uncapped = lenient.limits(ferrosys::Limits::new());
-        if let Some(mut reader) = reader_of(data, uncapped, volume) {
+        let uncapped = lenient.clone().limits(ferrosys::Limits::new());
+        if let Some(mut reader) = reader_of(data, &uncapped, volume) {
             if let Ok(entries) = reader.walk() {
                 for e in &entries {
                     let _ = reader.xattrs(&e.node);

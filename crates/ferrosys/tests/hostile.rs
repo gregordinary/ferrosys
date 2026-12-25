@@ -208,7 +208,7 @@ mod btrfs {
         // bootstrap array and the chunk tree, and every tree is then walked block by block.
         if let Ok(mut volume) = Volume::open_with(
             Cursor::new(bytes),
-            OpenOptions::new()
+            &OpenOptions::new()
                 .policy(ReadPolicy::Lenient)
                 .limits(limits()),
         ) {
@@ -443,10 +443,10 @@ mod apfs {
     /// Open `volume` of the container at the start of `bytes` under `common`.
     fn reader_of<'d>(
         bytes: &'d [u8],
-        common: ferrosys::OpenOptions,
+        common: &ferrosys::OpenOptions,
         volume: &VolumeEntry,
     ) -> Option<Reader<Cursor<&'d [u8]>>> {
-        let container = Container::open_with(Cursor::new(bytes), &common).ok()?;
+        let container = Container::open_with(Cursor::new(bytes), common).ok()?;
         Reader::over(container, volume.clone()).ok()
     }
 
@@ -486,14 +486,14 @@ mod apfs {
             for volume in &volumes {
                 let _ = volume.refusal();
                 for policy in [ReadPolicy::Lenient, ReadPolicy::Strict] {
-                    let common = lenient.policy(policy);
-                    let Some(mut reader) = reader_of(bytes, common, volume) else {
+                    let common = lenient.clone().policy(policy);
+                    let Some(mut reader) = reader_of(bytes, &common, volume) else {
                         continue;
                     };
                     drive_volume(&mut reader);
                     if let Ok(snapshots) = reader.snapshots() {
                         for snapshot in snapshots.iter().take(4) {
-                            let Some(reader) = reader_of(bytes, common, volume) else {
+                            let Some(reader) = reader_of(bytes, &common, volume) else {
                                 break;
                             };
                             if let Ok(mut past) = reader.at_snapshot(&snapshot.name) {

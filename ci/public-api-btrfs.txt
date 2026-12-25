@@ -1,4 +1,5 @@
 #[non_exhaustive] pub enum ferrosys::AclError
+#[non_exhaustive] pub enum ferrosys::BadRangesError
 #[non_exhaustive] pub enum ferrosys::Bound
 #[non_exhaustive] pub enum ferrosys::DetectError
 #[non_exhaustive] pub enum ferrosys::DigestAlgorithm
@@ -165,6 +166,7 @@
 #[non_exhaustive] pub ferrosys::partition::LocateError::Malformed
 #[non_exhaustive] pub ferrosys::partition::LocateError::Unsupported
 #[non_exhaustive] pub struct ferrosys::Attributes
+#[non_exhaustive] pub struct ferrosys::BadRange
 #[non_exhaustive] pub struct ferrosys::Child<N>
 #[non_exhaustive] pub struct ferrosys::Civil
 #[non_exhaustive] pub struct ferrosys::CompressedFile
@@ -226,6 +228,9 @@ impl Clone for ferrosys::AclEntry
 impl Clone for ferrosys::AclError
 impl Clone for ferrosys::AclQualifier
 impl Clone for ferrosys::Attributes
+impl Clone for ferrosys::BadRange
+impl Clone for ferrosys::BadRanges
+impl Clone for ferrosys::BadRangesError
 impl Clone for ferrosys::Bound
 impl Clone for ferrosys::Civil
 impl Clone for ferrosys::CompressedFile
@@ -361,7 +366,6 @@ impl Copy for ferrosys::Filesystem
 impl Copy for ferrosys::Limits
 impl Copy for ferrosys::Metadata
 impl Copy for ferrosys::NodeKind
-impl Copy for ferrosys::OpenOptions
 impl Copy for ferrosys::Property
 impl Copy for ferrosys::ReadPolicy
 impl Copy for ferrosys::Severity
@@ -377,7 +381,6 @@ impl Copy for ferrosys::btrfs::Limits
 impl Copy for ferrosys::btrfs::Mirror
 impl Copy for ferrosys::btrfs::Node
 impl Copy for ferrosys::btrfs::NodeSize
-impl Copy for ferrosys::btrfs::OpenOptions
 impl Copy for ferrosys::btrfs::PlanRequest
 impl Copy for ferrosys::btrfs::Pool
 impl Copy for ferrosys::btrfs::Profile
@@ -438,6 +441,9 @@ impl Debug for ferrosys::AclEntry
 impl Debug for ferrosys::AclError
 impl Debug for ferrosys::AclQualifier
 impl Debug for ferrosys::Attributes
+impl Debug for ferrosys::BadRange
+impl Debug for ferrosys::BadRanges
+impl Debug for ferrosys::BadRangesError
 impl Debug for ferrosys::Bound
 impl Debug for ferrosys::Civil
 impl Debug for ferrosys::CompressedFile
@@ -564,6 +570,7 @@ impl Debug for ferrosys::partition::Role
 impl Debug for ferrosys::partition::Scheme
 impl Debug for ferrosys::partition::Table
 impl Default for ferrosys::AcceptedLoss
+impl Default for ferrosys::BadRanges
 impl Default for ferrosys::Darwin
 impl Default for ferrosys::DetectOptions
 impl Default for ferrosys::FidelityReport
@@ -593,6 +600,7 @@ impl Default for ferrosys::btrfs::ondisk::DevStats
 impl Default for ferrosys::btrfs::ondisk::RootBackup
 impl Deviation for ferrosys::btrfs::Anomaly
 impl Display for ferrosys::AclError
+impl Display for ferrosys::BadRangesError
 impl Display for ferrosys::Civil
 impl Display for ferrosys::DetectError
 impl Display for ferrosys::Finding
@@ -617,6 +625,9 @@ impl Eq for ferrosys::AclEntry
 impl Eq for ferrosys::AclError
 impl Eq for ferrosys::AclQualifier
 impl Eq for ferrosys::Attributes
+impl Eq for ferrosys::BadRange
+impl Eq for ferrosys::BadRanges
+impl Eq for ferrosys::BadRangesError
 impl Eq for ferrosys::Bound
 impl Eq for ferrosys::Civil
 impl Eq for ferrosys::CompressedFile
@@ -737,6 +748,7 @@ impl Eq for ferrosys::partition::Role
 impl Eq for ferrosys::partition::Scheme
 impl Eq for ferrosys::partition::Table
 impl Error for ferrosys::AclError
+impl Error for ferrosys::BadRangesError
 impl Error for ferrosys::DetectError
 impl Error for ferrosys::ManifestError
 impl Error for ferrosys::OpenError
@@ -754,6 +766,7 @@ impl From<&[u8]> for ferrosys::FileContent
 impl From<&str> for ferrosys::FileContent
 impl From<DetectError> for ferrosys::DetectError
 impl From<DetectError> for ferrosys::OpenError
+impl From<Error> for ferrosys::BadRangesError
 impl From<Error> for ferrosys::DetectError
 impl From<Error> for ferrosys::ManifestError
 impl From<Error> for ferrosys::btrfs::FormatError
@@ -807,6 +820,9 @@ impl PartialEq for ferrosys::AclEntry
 impl PartialEq for ferrosys::AclError
 impl PartialEq for ferrosys::AclQualifier
 impl PartialEq for ferrosys::Attributes
+impl PartialEq for ferrosys::BadRange
+impl PartialEq for ferrosys::BadRanges
+impl PartialEq for ferrosys::BadRangesError
 impl PartialEq for ferrosys::Bound
 impl PartialEq for ferrosys::Civil
 impl PartialEq for ferrosys::CompressedFile
@@ -972,6 +988,8 @@ pub const ferrosys::Acl::DEFAULT_NAME: &'static [u8]
 pub const ferrosys::Acl::EXEC: u16
 pub const ferrosys::Acl::READ: u16
 pub const ferrosys::Acl::WRITE: u16
+pub const ferrosys::BadRanges::MAX_LINE: usize
+pub const ferrosys::BadRanges::MAX_WORDS: usize
 pub const ferrosys::Darwin::COMPRESSED: u32
 pub const ferrosys::DigestAlgorithm::NAMES: &'static [Self]
 pub const ferrosys::FINDINGS_SCHEMA_VERSION: u32
@@ -1211,6 +1229,7 @@ pub const fn ferrosys::AcceptedLoss::and(self, property: Property) -> Self
 pub const fn ferrosys::AcceptedLoss::contains(self, property: Property) -> bool
 pub const fn ferrosys::AcceptedLoss::is_empty(self) -> bool
 pub const fn ferrosys::AcceptedLoss::without(self, property: Property) -> Self
+pub const fn ferrosys::BadRanges::new() -> Self
 pub const fn ferrosys::Civil::at_secs(secs: i64) -> Self
 pub const fn ferrosys::Civil::to_secs(self) -> i64
 pub const fn ferrosys::CompressedFile::new(header: Vec<u8>, fork: Option<FileContent>) -> Self
@@ -1396,6 +1415,17 @@ pub ferrosys::AclQualifier::UserObj
 pub ferrosys::Attributes::meta: crate::source::Metadata
 pub ferrosys::Attributes::synthesized: Vec<crate::fidelity::Property>
 pub ferrosys::Attributes::xattrs: Vec<crate::xattr::Xattr>
+pub ferrosys::BadRange::length: u64
+pub ferrosys::BadRange::offset: u64
+pub ferrosys::BadRange::why: std::sync::Arc<str>
+pub ferrosys::BadRangesError::Io
+pub ferrosys::BadRangesError::Io::kind: std::io::ErrorKind
+pub ferrosys::BadRangesError::Io::message: String
+pub ferrosys::BadRangesError::Line
+pub ferrosys::BadRangesError::Line::fault: &'static str
+pub ferrosys::BadRangesError::Line::line: u64
+pub ferrosys::BadRangesError::TooManyWords
+pub ferrosys::BadRangesError::TooManyWords::limit: usize
 pub ferrosys::Bound::Entries
 pub ferrosys::Bound::FileBytes
 pub ferrosys::Bound::PathBytes
@@ -1496,6 +1526,7 @@ pub ferrosys::NodeKind::Symlink
 pub ferrosys::OpenError::Detect(crate::detect::DetectError)
 pub ferrosys::OpenError::Refused::family: crate::finding::Family
 pub ferrosys::OpenError::Refused::reason: crate::tree::TreeError
+pub ferrosys::OpenOptions::bad_ranges: crate::bad_ranges::BadRanges
 pub ferrosys::OpenOptions::base: u64
 pub ferrosys::OpenOptions::len: Option<u64>
 pub ferrosys::OpenOptions::limits: Limits
@@ -1713,6 +1744,7 @@ pub ferrosys::btrfs::Node::stub: bool
 pub ferrosys::btrfs::Node::tree: u64
 pub ferrosys::btrfs::NodeSize::Auto
 pub ferrosys::btrfs::NodeSize::Bytes(u32)
+pub ferrosys::btrfs::OpenOptions::bad_ranges: crate::bad_ranges::BadRanges
 pub ferrosys::btrfs::OpenOptions::base: u64
 pub ferrosys::btrfs::OpenOptions::len: Option<u64>
 pub ferrosys::btrfs::OpenOptions::limits: Limits
@@ -2173,6 +2205,10 @@ pub fn ferrosys::Acl::encode(&self) -> Vec<u8>
 pub fn ferrosys::Acl::entries(&self) -> &[AclEntry]
 pub fn ferrosys::Acl::new(entries: Vec<AclEntry>) -> Result<Self, AclError>
 pub fn ferrosys::Attributes::read(meta: Metadata, xattrs: Vec<Xattr>) -> Self
+pub fn ferrosys::BadRanges::is_empty(&self) -> bool
+pub fn ferrosys::BadRanges::iter(&self) -> impl Iterator<Item = BadRange> + '_
+pub fn ferrosys::BadRanges::parse(list: impl BufRead) -> Result<Self, BadRangesError>
+pub fn ferrosys::BadRanges::within(&self, offset: u64, length: u64) -> impl Iterator<Item = BadRange> + '_
 pub fn ferrosys::Child::new(name: Vec<u8>, kind: NodeKind, node: N) -> Self in impl<N> ferrosys::Child<N>
 pub fn ferrosys::Darwin::compressed(self, form: CompressedFile) -> Self
 pub fn ferrosys::Deviation::is_source_failure(&self) -> bool /* required */
@@ -2252,6 +2288,7 @@ pub fn ferrosys::Metadata::with_birth_time(self, btime: Timestamp) -> Self
 pub fn ferrosys::Metadata::with_times(self, atime: Timestamp, ctime: Timestamp, mtime: Timestamp) -> Self
 pub fn ferrosys::NamedChoice::as_str(self) -> &'static str /* required */
 pub fn ferrosys::NamedChoice::from_name(name: &str) -> Option<Self> /* required */
+pub fn ferrosys::OpenOptions::bad_ranges(self, ranges: BadRanges) -> Self
 pub fn ferrosys::PassedDeviations::findings(&self) -> &[Finding]
 pub fn ferrosys::PassedDeviations::has_more(&self) -> bool
 pub fn ferrosys::PassedDeviations::is_empty(&self) -> bool
@@ -2315,6 +2352,7 @@ pub fn ferrosys::btrfs::Image::layout(&self) -> &BtrfsLayout
 pub fn ferrosys::btrfs::Image::slack(&self) -> Slack
 pub fn ferrosys::btrfs::Image::write_to(&self, w: impl Write) -> std::io::Result<()>
 pub fn ferrosys::btrfs::Node::metadata(&self) -> Metadata
+pub fn ferrosys::btrfs::OpenOptions::bad_ranges(self, ranges: BadRanges) -> Self
 pub fn ferrosys::btrfs::Profile::from_name(name: &str) -> Option<Self>
 pub fn ferrosys::btrfs::ReadPolicy::is_fatal(self, severity: Severity) -> bool
 pub fn ferrosys::btrfs::Reader::default_subvolume(&self) -> u64 in impl<R: Read + Seek> ferrosys::btrfs::Reader<R>
@@ -2371,7 +2409,7 @@ pub fn ferrosys::btrfs::Volume::limits(&self) -> Limits in impl<R: Read + Seek> 
 pub fn ferrosys::btrfs::Volume::mirrors(&self) -> &[Mirror; 3] in impl<R: Read + Seek> ferrosys::btrfs::Volume<R>
 pub fn ferrosys::btrfs::Volume::node_size(&self) -> u32 in impl<R: Read + Seek> ferrosys::btrfs::Volume<R>
 pub fn ferrosys::btrfs::Volume::open(src: R) -> Result<Self, ReadError> in impl<R: Read + Seek> ferrosys::btrfs::Volume<R>
-pub fn ferrosys::btrfs::Volume::open_with(src: R, options: OpenOptions) -> Result<Self, ReadError> in impl<R: Read + Seek> ferrosys::btrfs::Volume<R>
+pub fn ferrosys::btrfs::Volume::open_with(src: R, options: &OpenOptions) -> Result<Self, ReadError> in impl<R: Read + Seek> ferrosys::btrfs::Volume<R>
 pub fn ferrosys::btrfs::Volume::passed_deviations(&self) -> &PassedDeviations in impl<R: Read + Seek> ferrosys::btrfs::Volume<R>
 pub fn ferrosys::btrfs::Volume::policy(&self) -> ReadPolicy in impl<R: Read + Seek> ferrosys::btrfs::Volume<R>
 pub fn ferrosys::btrfs::Volume::read_at(&mut self, logical: u64, buf: &mut [u8]) -> Result<(), ReadError> in impl<R: Read + Seek> ferrosys::btrfs::Volume<R>
@@ -2506,6 +2544,7 @@ pub mod ferrosys::partition
 pub struct ferrosys::AcceptedLoss(/* private */)
 pub struct ferrosys::Acl { /* private fields */ }
 pub struct ferrosys::AclEntry
+pub struct ferrosys::BadRanges { /* private fields */ }
 pub struct ferrosys::Digest(/* private */)
 pub struct ferrosys::FidelityReport { /* private fields */ }
 pub struct ferrosys::FileRange { /* private fields */ }

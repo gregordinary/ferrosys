@@ -23,6 +23,9 @@ additions.
   the driver is kept in, and reports a description that does not hold: another version, a run past
   the container's end, or runs that are not the blocks the driver's length takes. It reported the
   driver's blocks as reached by nothing it walks. `apfs::ondisk::BootDriver` is the description.
+- `BadRanges` is a list of the bytes of an image that are not the medium's own, such as those an
+  imager could not read. `BadRanges::parse` reads one from a file of `OFFSET LENGTH WHY` lines, and
+  `OpenOptions::bad_ranges` carries it into an open of any family.
 - Seven proofs over arithmetic that reads or lays out an image, each for every value of its inputs:
   - what an accepted FAT or exFAT boot sector addresses is inside the volume;
   - a FAT's table has an entry for each cluster it is laid out with;
@@ -40,6 +43,12 @@ additions.
 
 ### Changed
 
+- The options an image is opened with, in the library:
+  - `OpenOptions` is `Clone` and not `Copy`, and so are `ext::OpenOptions` and `fat::OpenOptions`,
+    which hold it. The `common` builder of those two and of `apfs::OpenOptions` is not `const`.
+  - `exfat::Reader::open_with` takes `exfat::OpenOptions`, which holds an `OpenOptions` in its
+    `common` field as the other families' do.
+  - `btrfs::Volume::open_with` takes the options by reference.
 - The errors for a FAT volume of 4085 or 4086 clusters say that the count is too near the one that
   divides FAT12 from FAT16, as the format's specification warns. Which volumes are refused is
   unchanged.

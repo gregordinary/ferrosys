@@ -1431,8 +1431,8 @@ fn a_stream_holding_clusters_it_does_not_read_is_damage_to_the_checker_and_to_a_
     if !available("mkfs.exfat") || !available("fsck.exfat") {
         return;
     }
-    use ferrosys::exfat::Reader;
-    use ferrosys::{OpenOptions, ReadPolicy, Severity};
+    use ferrosys::exfat::{OpenOptions, Reader};
+    use ferrosys::{ReadPolicy, Severity};
 
     for (shape, said) in [
         ("no length", "size 0, but the first cluster"),
@@ -2672,8 +2672,8 @@ fn a_damaged_set_checksum_on_a_volume_this_crate_wrote_is_rejected() {
 /// integrity or above, which `inspect` exits on, or a strict read of the whole tree, contents
 /// included, that is refused, which `extract --strict` exits on.
 fn called_damaged(bytes: &[u8]) -> bool {
-    use ferrosys::exfat::{ReadError, Reader};
-    use ferrosys::{OpenOptions, ReadPolicy, Severity};
+    use ferrosys::exfat::{OpenOptions, ReadError, Reader};
+    use ferrosys::{ReadPolicy, Severity};
 
     let lenient = OpenOptions::new().policy(ReadPolicy::Lenient);
     let named = Reader::open_with(Cursor::new(bytes), &lenient).map_or(true, |mut r| {
@@ -4063,7 +4063,7 @@ fn the_reader_finds_only_the_remark_a_foreign_volume_earns() {
         let file = std::fs::File::open(image.path()).expect("open the image");
         let mut reader = ferrosys::exfat::Reader::open_with(
             file,
-            &ferrosys::OpenOptions::new().policy(ferrosys::ReadPolicy::Lenient),
+            &ferrosys::exfat::OpenOptions::new().policy(ferrosys::ReadPolicy::Lenient),
         )
         .expect("open leniently");
         let report = reader.scan();

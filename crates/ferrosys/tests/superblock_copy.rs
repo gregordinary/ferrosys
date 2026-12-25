@@ -363,7 +363,7 @@ fn an_offset_that_holds_no_copy_of_this_filesystem_is_refused_under_either_polic
             len,
             u64::MAX,
         ] {
-            match Reader::open_with(Cursor::new(&image[..]), &options.superblock(at)) {
+            match Reader::open_with(Cursor::new(&image[..]), &options.clone().superblock(at)) {
                 Err(ReadError::NoSuperblockCopy { offset, .. }) => assert_eq!(offset, at),
                 Err(other) => panic!("{at}: {other}"),
                 Ok(_) => panic!("{at}: opened"),
@@ -571,7 +571,7 @@ fn the_journal_says_whether_a_filesystem_opened_by_a_copy_needs_recovery() {
     // superblock.
     let unreplayed = JournalRecovery::AsOnDisk;
     assert!(matches!(
-        block(&by.recovery(unreplayed)),
+        block(&by.clone().recovery(unreplayed)),
         Err(ReadError::NeedsRecovery)
     ));
     let on_disk = lenient().superblock(copy).recovery(unreplayed);

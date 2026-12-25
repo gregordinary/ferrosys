@@ -664,9 +664,15 @@ fn every_committed_fuzz_seed_still_opens_and_walks_without_naming_a_family() {
     ];
     // Every corpus is read by some gate: these here, the archive's by its own script, the
     // partition target's disks by `tests/partition.rs`, which holds each to the bytes its row
-    // writes, and the manifests by their own target, which holds what a check answers of each
-    // to what the two hold. A corpus none of them names is one nothing reads.
-    let elsewhere = ["archive_parse", "manifest_check", "partition_locate"];
+    // writes, and the manifests and the lists of bad ranges by their own targets, which hold
+    // what is answered of each to what it holds. A corpus none of them names is one nothing
+    // reads.
+    let elsewhere = [
+        "archive_parse",
+        "bad_ranges",
+        "manifest_check",
+        "partition_locate",
+    ];
     let mut present: Vec<String> = std::fs::read_dir("fuzz/seeds")
         .expect("the fuzz corpus")
         .map(|e| {
@@ -2011,7 +2017,7 @@ mod btrfs {
         let opened = |bytes: &[u8], bad: Option<usize>| {
             let bad = bad.map(|at| at as u64 / super::util::BAD_BLOCK);
             let (source, _) = super::util::BadBlock::new(Cursor::new(bytes), bad);
-            Volume::open_with(source, OpenOptions::new().policy(ReadPolicy::Lenient))
+            Volume::open_with(source, &OpenOptions::new().policy(ReadPolicy::Lenient))
                 .map(|volume| volume.root_tree().generation)
         };
         let is_the_sources = |answer: Result<u64, ferrosys::btrfs::ReadError>| {

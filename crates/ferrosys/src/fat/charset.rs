@@ -429,7 +429,7 @@ mod tests {
         let charset = ShortNameCharset::Custom(&LATIN1);
         assert_eq!(charset.as_str(), "custom");
         assert_eq!(charset.decode(&[b'A', 0xE9]), "Aé".as_bytes());
-        // And it is `Copy`, which is what keeps `OpenOptions` `Copy` and free of a lifetime.
+        // And it is `Copy`, and leaves `OpenOptions` free of a lifetime.
         let copy = charset;
         assert_eq!(copy, charset);
     }

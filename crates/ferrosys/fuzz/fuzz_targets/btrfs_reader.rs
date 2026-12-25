@@ -41,7 +41,7 @@ fuzz_target!(|data: &[u8]| {
     // later read goes past before a caller has asked for anything.
     if let Ok(mut volume) = Volume::open_with(
         Cursor::new(data),
-        OpenOptions::new().policy(ReadPolicy::Lenient),
+        &OpenOptions::new().policy(ReadPolicy::Lenient),
     ) {
         let _ = volume.mirrors();
         let _ = volume.chunk_map().len();

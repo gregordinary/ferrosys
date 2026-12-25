@@ -2946,7 +2946,7 @@ fn a_damaged_copy_of_the_superblock_is_read_through_and_reported() {
     // Leniently, the filesystem opens through the surviving copy and names the damaged one.
     let mut volume = Volume::open_with(
         File::open(&image).expect("open"),
-        OpenOptions::new().policy(ReadPolicy::Lenient),
+        &OpenOptions::new().policy(ReadPolicy::Lenient),
     )
     .expect("the second copy is intact");
     assert_eq!(volume.mirrors()[0], Mirror::Damaged);

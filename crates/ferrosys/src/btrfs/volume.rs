@@ -290,7 +290,7 @@ impl<R: Read + Seek> Volume<R> {
     ///
     /// See [`open_with`](Self::open_with).
     pub fn open(src: R) -> Result<Self, ReadError> {
-        Self::open_with(src, OpenOptions::new())
+        Self::open_with(src, &OpenOptions::new())
     }
 
     /// Open the filesystem `options.base` bytes into `src`.
@@ -312,7 +312,7 @@ impl<R: Read + Seek> Volume<R> {
     /// and the filesystem opens. A lenient open also reads through
     /// the next newest copy where the newest names a chunk tree or a root tree that cannot be
     /// read, and records the newer one as [`Mirror::Unreadable`].
-    pub fn open_with(src: R, options: OpenOptions) -> Result<Self, ReadError> {
+    pub fn open_with(src: R, options: &OpenOptions) -> Result<Self, ReadError> {
         let base = options.base;
         let mut src = Bounded::new(src, base, options.len);
         let mut found = [Mirror::Absent; MIRRORS.len()];
@@ -441,7 +441,7 @@ impl<R: Read + Seek> Volume<R> {
             let generation = candidates[chosen]
                 .as_ref()
                 .map_or(0, |(sb, _)| sb.generation);
-            match Self::through(src, &options, chosen, found, &candidates, &records) {
+            match Self::through(src, options, chosen, found, &candidates, &records) {
                 Ok(mut volume) => {
                     for &(index, generation) in &passed_over {
                         volume.mirrors[index] = Mirror::Unreadable { generation };
@@ -2392,7 +2392,7 @@ mod tests {
         });
         let volume = Volume::open_with(
             forge.source(),
-            OpenOptions::new().policy(ReadPolicy::Lenient),
+            &OpenOptions::new().policy(ReadPolicy::Lenient),
         )
         .expect("a filesystem whose copies disagree still opens leniently");
         assert_eq!(volume.superblock().generation, 99);
@@ -2422,7 +2422,7 @@ mod tests {
         ));
         let volume = Volume::open_with(
             forge.source(),
-            OpenOptions::new().policy(ReadPolicy::Lenient),
+            &OpenOptions::new().policy(ReadPolicy::Lenient),
         )
         .expect("the first copy names a filesystem that reads");
         assert_eq!(
@@ -2436,7 +2436,7 @@ mod tests {
         forge.amend_superblock(0, |sb| sb.root = CHUNK_LOGICAL + (60 << 12));
         let refused = Volume::open_with(
             forge.source(),
-            OpenOptions::new().policy(ReadPolicy::Lenient),
+            &OpenOptions::new().policy(ReadPolicy::Lenient),
         )
         .map(|_| ())
         .expect_err("neither copy leads to a root tree");
@@ -2514,7 +2514,7 @@ mod tests {
             );
             let lenient = Volume::open_with(
                 forge.source(),
-                OpenOptions::new().policy(ReadPolicy::Lenient),
+                &OpenOptions::new().policy(ReadPolicy::Lenient),
             )
             .unwrap_or_else(|e| panic!("{what} opens leniently: {e}"));
             assert_eq!(lenient.mirrors()[1], expected, "{what}");
@@ -2566,7 +2566,7 @@ mod tests {
             let mut forge = Forge::of_size(TWO_MIRRORS);
             forge.amend_superblock(0, first).amend_superblock(1, second);
             let lenient = OpenOptions::new().policy(ReadPolicy::Lenient);
-            let volume = Volume::open_with(forge.source(), lenient)
+            let volume = Volume::open_with(forge.source(), &lenient)
                 .unwrap_or_else(|e| panic!("{what}: {e}"));
             assert_eq!(volume.mirrors()[1], expected, "{what}");
             // The two policies agree: a strict open refuses what a lenient one records.
@@ -2641,7 +2641,7 @@ mod tests {
             apply(&mut forge, &unknown);
             for policy in [ReadPolicy::Strict, ReadPolicy::Lenient] {
                 let options = OpenOptions::new().policy(policy);
-                let err = Volume::open_with(forge.source(), options).err();
+                let err = Volume::open_with(forge.source(), &options).err();
                 assert_eq!(
                     err.map(|e| format!("{e:?}")),
                     Some(format!("{expected:?}")),
@@ -2656,7 +2656,7 @@ mod tests {
         forge.amend_superblock(0, unknown);
         let volume = Volume::open_with(
             forge.source(),
-            OpenOptions::new().policy(ReadPolicy::Lenient),
+            &OpenOptions::new().policy(ReadPolicy::Lenient),
         )
         .expect("the second copy is intact");
         assert_eq!(volume.mirrors()[0], Mirror::Unverifiable { csum_type: 9 });
@@ -2671,7 +2671,7 @@ mod tests {
         forge.break_superblock(0);
         let volume = Volume::open_with(
             forge.source(),
-            OpenOptions::new().policy(ReadPolicy::Lenient),
+            &OpenOptions::new().policy(ReadPolicy::Lenient),
         )
         .expect("the second copy is intact");
         assert_eq!(volume.mirrors()[0], Mirror::Damaged);
@@ -2685,7 +2685,7 @@ mod tests {
         assert!(matches!(
             Volume::open_with(
                 forge.source(),
-                OpenOptions::new().policy(ReadPolicy::Lenient)
+                &OpenOptions::new().policy(ReadPolicy::Lenient)
             )
             .err(),
             Some(ReadError::BadChecksum {
@@ -2721,7 +2721,7 @@ mod tests {
             Some(ReadError::MirrorDisagreement { mirror: 1, .. })
         ));
         let short = forge.truncated(2 << 20);
-        let lenient = Volume::open_with(short, OpenOptions::new().policy(ReadPolicy::Lenient))
+        let lenient = Volume::open_with(short, &OpenOptions::new().policy(ReadPolicy::Lenient))
             .expect("lenient");
         assert_eq!(lenient.mirrors()[1], Mirror::Truncated);
         assert_eq!(lenient.mirrors()[1].generation(), None);
@@ -2764,7 +2764,7 @@ mod tests {
         let mut source = forge.source();
         std::io::Read::read_to_end(&mut source, &mut device).expect("the forged device");
         let mut volume =
-            Volume::open_with(std::io::Cursor::new(device), OpenOptions::new().base(BASE))
+            Volume::open_with(std::io::Cursor::new(device), &OpenOptions::new().base(BASE))
                 .expect("a filesystem a mebibyte into its source");
         assert!(matches!(volume.mirrors()[0], Mirror::Present { .. }));
         let root = volume.root_tree();
@@ -2813,7 +2813,7 @@ mod tests {
         );
         let lenient = Volume::open_with(
             forge.source(),
-            OpenOptions::new().policy(ReadPolicy::Lenient),
+            &OpenOptions::new().policy(ReadPolicy::Lenient),
         )
         .expect("a lenient open keeps the bootstrap's mapping");
         assert_eq!(lenient.bootstrap_conflicts(), [CHUNK_LOGICAL]);

@@ -187,8 +187,8 @@ pub fn one_tree<'d, T: FsTree>(
         .policy(ReadPolicy::Lenient)
         .limits(Limits::new().max_walk_entries(NAMES));
 
-    let at_start = open(placed(0), options);
-    let further = open(placed(BASE), options.base(BASE));
+    let at_start = open(placed(0), options.clone());
+    let further = open(placed(BASE), options.clone().base(BASE));
     let (mut tree, mut moved) = match (at_start, further) {
         (Ok(tree), Ok(moved)) => (tree, moved),
         (Err(_), Err(_)) => return,

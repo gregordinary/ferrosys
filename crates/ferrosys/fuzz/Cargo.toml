@@ -92,6 +92,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "bad_ranges"
+path = "fuzz_targets/bad_ranges.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "archive_parse"
 path = "fuzz_targets/archive_parse.rs"
 test = false

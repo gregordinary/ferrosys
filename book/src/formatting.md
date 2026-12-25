@@ -1397,10 +1397,11 @@ the directory holding it.
 - How many bytes from there on are the filesystem's, which is a partition's length.
 - The `ReadPolicy` to hold it to.
 - A `Limits` capping what one read can allocate.
+- The `BadRanges` of the source, which are the bytes that are not the medium's own.
 - A `metadata_csum` seed to verify against, where the image's stored seed and UUID no
   longer agree.
 
-The first four are the crate's own `OpenOptions`, held in a `common` field rather than
+The first five are the crate's own `OpenOptions`, held in a `common` field rather than
 restated. An input every family takes is therefore named in one place, and reaches every
 family at once. The builders below set through it, so a caller writes the same thing either
 way.
@@ -2221,8 +2222,8 @@ disagreed about an ordinary file would therefore pass a check on most of a volum
 
 ```rust
 # extern crate ferrosys;
-use ferrosys::exfat::{FormatOptions, Reader, format};
-use ferrosys::{OpenOptions, ReadPolicy, TreeBuilder};
+use ferrosys::exfat::{FormatOptions, OpenOptions, Reader, format};
+use ferrosys::{ReadPolicy, TreeBuilder};
 
 let image = format(TreeBuilder::new(), 64 << 20, FormatOptions::new(1))?;
 let mut reader = Reader::open_with(
@@ -3082,19 +3083,15 @@ fn names_in<T: FsTree>(tree: &mut T, path: &[u8]) -> Result<Vec<Vec<u8>>, TreeEr
 
 `open_with` takes the crate's own `OpenOptions`, which carries the inputs every family takes.
 Those are where the filesystem begins and ends, how strictly it is read, and what one read
-allocates.
+allocates. A list of the source's bytes that are not the medium's own is one more.
 
 A knob only one family has is on that family's own open, reached by opening its reader
 directly. A checksum seed to verify against is one such knob, and a code page to read short
 names under is another.
 
-A family that has no such knob takes these options as they are, and mints nothing.
-`exfat::Reader::open_with` is `OpenOptions` and no more, because a type identical to it would
-be this family declaring a knob it does not have.
-
-A family that does have one *holds* this value rather than copying its fields out. What is
-handed across is therefore the value either way, and an input added here reaches every family
-without a second edit.
+The ext, FAT, exFAT and APFS readers each take an `OpenOptions` of their own, which holds this
+value in its `common` field. The btrfs reader takes this value as it is. An input added here
+therefore reaches every family.
 
 ## Saying what an image is
 

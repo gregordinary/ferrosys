@@ -465,7 +465,7 @@ impl<R: Read + Seek> Reader<R> {
     /// not where the filesystem says it is, and whatever a read of the entry it is linked by
     /// refuses.
     pub fn open_with(src: R, options: &OpenOptions) -> Result<Self, ReadError> {
-        let mut volume = Volume::open_with(src, *options)?;
+        let mut volume = Volume::open_with(src, options)?;
         if has_live_log(&volume) {
             let log_root = volume.superblock().log_root;
             volume.pass(ReadError::LiveLogTree { log_root })?;

@@ -32,6 +32,7 @@ cargo +nightly fuzz run image_dispatch corpus/image_dispatch \
 cargo +nightly fuzz run partition_locate corpus/partition_locate seeds/partition_locate \
     -- -max_len=1048576 $limits
 cargo +nightly fuzz run manifest_check corpus/manifest_check seeds/manifest_check
+cargo +nightly fuzz run bad_ranges corpus/bad_ranges seeds/bad_ranges
 cargo +nightly fuzz run archive_parse corpus/archive_parse seeds/archive_parse
 ```
 
@@ -195,6 +196,12 @@ writes them again after a change to the forge that means to move them.
   `same`, two that agree; `version-and-entry`, two versions' with an entry changed, one missing
   and one more; and `order-repeats-crlf`, with a repeated line, another order, a carriage return
   before each newline, bytes that are no text, and a last line nothing ends.
+- `bad_ranges/` — a list of an image's bad ranges, a NUL, and the windows to ask of it, written by
+  hand: `merged`, ranges out of order that touch and overlap under three words, asked for windows
+  that hold several, part of one, and no byte; `last-byte`, ranges that reach the last byte there
+  can be, one of no bytes, and a last line nothing ends; `past-the-end`, a range that goes past
+  that byte; `long-line`, a comment as long as a line may be and one a byte longer; and `words`, a
+  range under one word more than a list may give.
 - `rootfs-pax.tar` — the archive seed: a PAX tarball carrying one of each shape the parser
   resolves, so a mutation lands somewhere that matters. A `g` global header, PAX timestamps
   and ownership, a binary `SCHILY.xattr.*` value whose NUL bytes are why records are
@@ -324,6 +331,9 @@ tree blocks under CRC-32C, and every 4096-byte APFS object. FAT has no checksum 
 - `manifest_check` — `ManifestCheck` over two manifests of the fuzzer's bytes. A recorded
   manifest is a file a caller names, so any bytes may be one. What the check answers, a line at
   a time and holding neither, is what a plain count of the two's lines gives.
+- `bad_ranges` — `BadRanges::parse` over the fuzzer's bytes. A list is a file a caller names, so
+  any bytes may be one. A line that is no range is refused by its number, and what a list that
+  reads holds is what its lines give when each is taken alone.
 - `archive_parse` — both tar entry points: `ArchiveSource::from_reader`, which reads
   every body, and `ArchiveSource::from_path`, which locates each body and leaves it on
   disk. The seeking one computes an offset from a declared size, and a PAX `size`

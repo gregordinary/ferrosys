@@ -414,8 +414,12 @@ pub use finding::{
     PassedDeviations, ScanReport, Severity,
 };
 
-// Where a filesystem begins, how strictly it is read, and what one read may allocate — the
-// same three settings whatever family answers them.
+// Which bytes of an image are not the medium's own, as whoever made the image says.
+mod bad_ranges;
+pub use bad_ranges::{BadRange, BadRanges, BadRangesError};
+
+// Where a filesystem begins, how strictly it is read, what one read may allocate, and which
+// bytes are not the medium's own — the same settings whatever family answers them.
 mod policy;
 #[cfg(any(
     feature = "ext",

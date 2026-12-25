@@ -1004,7 +1004,7 @@ mod tests {
         forge.root_leaf(&items(1..40));
         let options = OpenOptions::new().limits(Limits::new().max_walk_entries(10));
         let mut volume =
-            Volume::open_with(forge.source(), options).expect("a well-formed filesystem");
+            Volume::open_with(forge.source(), &options).expect("a well-formed filesystem");
         let root = volume.root_tree();
         assert!(matches!(
             volume.tree(root).count_items(),
@@ -1014,7 +1014,7 @@ mod tests {
         // would be off by one in the direction that refuses healthy filesystems.
         let options = OpenOptions::new().limits(Limits::new().max_walk_entries(39));
         let mut volume =
-            Volume::open_with(forge.source(), options).expect("a well-formed filesystem");
+            Volume::open_with(forge.source(), &options).expect("a well-formed filesystem");
         let root = volume.root_tree();
         assert_eq!(volume.tree(root).count_items().expect("within the cap"), 39);
         // The item that ends a range is not one the range takes: a visit that takes exactly
@@ -1022,7 +1022,7 @@ mod tests {
         // past the directory — is inside the cap, and one that takes the next is past it.
         let options = OpenOptions::new().limits(Limits::new().max_walk_entries(10));
         let mut volume =
-            Volume::open_with(forge.source(), options).expect("a well-formed filesystem");
+            Volume::open_with(forge.source(), &options).expect("a well-formed filesystem");
         let root = volume.root_tree();
         let mut taken = 0;
         volume

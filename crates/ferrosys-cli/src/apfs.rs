@@ -105,7 +105,7 @@ pub fn open_choosing(
             });
         }
         let fat = ferrosys::fat::OpenOptions::new()
-            .common(*options)
+            .common(options.clone())
             .charset(charset);
         return ferrosys::fat::Reader::open_with(file, &fat)
             .map(FsReader::Fat)
@@ -126,7 +126,7 @@ pub fn open_choosing(
                          stands",
             });
         }
-        let mut ext = ferrosys::ext::OpenOptions::new().common(*options);
+        let mut ext = ferrosys::ext::OpenOptions::new().common(options.clone());
         if choice.no_replay {
             ext = ext.recovery(ferrosys::ext::JournalRecovery::AsOnDisk);
         }

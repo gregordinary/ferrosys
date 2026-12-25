@@ -122,7 +122,7 @@ impl OpenOptions {
 
     /// Take the inputs every family takes from `common`.
     #[must_use]
-    pub const fn common(mut self, common: crate::OpenOptions) -> Self {
+    pub fn common(mut self, common: crate::OpenOptions) -> Self {
         self.common = common;
         self
     }

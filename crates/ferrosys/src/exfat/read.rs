@@ -69,7 +69,7 @@ use crate::fidelity::Synthesis;
 use crate::finding::{Family, Finding, Findings, PassedDeviations, Severity};
 use crate::io::{Bounded, offset_of, read_exact_at};
 use crate::path::{is_hostile_component, is_reserved_name_char, read_alike};
-use crate::policy::{Limits, MAX_PATH, OpenOptions, ReadPolicy};
+use crate::policy::{Limits, MAX_PATH, ReadPolicy};
 use crate::time::Timestamp;
 use crate::tree::{Attributes, Bound, Child, FsTree, NodeKind, TreeEntry, TreeError, Usage};
 
@@ -1715,16 +1715,92 @@ pub struct WalkEntry {
     pub node: Node,
 }
 
+/// How a volume is opened: where it begins, how strictly it is read, and what one read may
+/// allocate.
+///
+/// Every input to [`Reader::open_with`] is a field here rather than a parameter, so a knob
+/// the reader grows arrives as a field a caller may ignore.
+///
+/// ```
+/// # use ferrosys::exfat::OpenOptions;
+/// # use ferrosys::ReadPolicy;
+/// // A volume inside a partition, read leniently so a scan can describe what is wrong with
+/// // it rather than the open refusing it.
+/// let options = OpenOptions::new().base(1 << 20).policy(ReadPolicy::Lenient);
+/// # let _ = options;
+/// ```
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+#[non_exhaustive]
+pub struct OpenOptions {
+    /// Where the volume begins, how strictly it is read, and what one read may allocate —
+    /// the crate's [`OpenOptions`](crate::OpenOptions), which mean exactly what they mean
+    /// there.
+    ///
+    /// Held rather than flattened, so an input every family takes is added in one place and
+    /// reaches every family at once. The builders below set through it, so a caller writes
+    /// `OpenOptions::new().base(..)` either way.
+    pub common: crate::OpenOptions,
+}
+
+impl OpenOptions {
+    /// Open at the start of the source, strictly, with the default limits.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            common: crate::OpenOptions::new(),
+        }
+    }
+
+    /// Open a volume that begins `base` bytes into the source.
+    #[must_use]
+    pub const fn base(mut self, base: u64) -> Self {
+        self.common.base = base;
+        self
+    }
+
+    /// Hold the filesystem to the `len` bytes from its base on.
+    #[must_use]
+    pub const fn len(mut self, len: u64) -> Self {
+        self.common.len = Some(len);
+        self
+    }
+
+    /// Read under `policy`.
+    #[must_use]
+    pub const fn policy(mut self, policy: ReadPolicy) -> Self {
+        self.common.policy = policy;
+        self
+    }
+
+    /// Cap what one read may allocate.
+    #[must_use]
+    pub const fn limits(mut self, limits: Limits) -> Self {
+        self.common.limits = limits;
+        self
+    }
+
+    /// Take `ranges` for the bytes of the source that are not the medium's own.
+    #[must_use]
+    pub fn bad_ranges(mut self, ranges: crate::BadRanges) -> Self {
+        self.common.bad_ranges = ranges;
+        self
+    }
+
+    /// Take the shared inputs from `common`, leaving this family's own alone.
+    #[must_use]
+    pub fn common(mut self, common: crate::OpenOptions) -> Self {
+        self.common = common;
+        self
+    }
+}
+
 /// A read-only handle over an exFAT volume on any [`Read`] + [`Seek`] source.
 ///
 /// The volume may sit at an arbitrary byte offset within the source — a partition inside a
 /// whole-disk image — fixed at open time. Reads seek relative to that offset and return owned
 /// buffers, so nothing is borrowed from the source between calls.
 ///
-/// It is opened under the crate's own [`OpenOptions`] rather than options of its own: this
-/// family takes where the volume begins, how strictly it is read, and what one read may
-/// allocate, and nothing else. A knob it does not have would be a knob to keep in step for
-/// nothing.
+/// [`OpenOptions`] is how it is opened.
 pub struct Reader<R> {
     /// The source, ending where the caller's region does.
     src: Bounded<R>,
@@ -2056,10 +2132,10 @@ impl<R: Read + Seek> Reader<R> {
     ///
     /// As [`open`](Self::open).
     pub fn open_with(src: R, options: &OpenOptions) -> Result<Self, ReadError> {
-        let mut src = Bounded::new(src, options.base, options.len);
+        let mut src = Bounded::new(src, options.common.base, options.common.len);
         let end = src.seek(SeekFrom::End(0))?;
-        let available = end.saturating_sub(options.base);
-        let sector = read_exact_at(&mut src, options.base, MainBootSector::SIZE)?;
+        let available = end.saturating_sub(options.common.base);
+        let sector = read_exact_at(&mut src, options.common.base, MainBootSector::SIZE)?;
         let boot = MainBootSector::read_from(&sector)?;
         let layout = layout_from_boot(&boot).map_err(|d| ReadError::BadBootSector {
             detail: d.to_string(),
@@ -2076,11 +2152,11 @@ impl<R: Read + Seek> Reader<R> {
 
         let mut reader = Self {
             src,
-            base: options.base,
+            base: options.common.base,
             boot: Box::new(boot),
             layout,
-            policy: options.policy,
-            limits: options.limits,
+            policy: options.common.policy,
+            limits: options.common.limits,
             // Replaced below by the volume's own, once the root directory has been read and
             // where it describes one that reads.
             upcase: UpcaseTable::mandatory(),
@@ -2090,7 +2166,7 @@ impl<R: Read + Seek> Reader<R> {
             },
             label: None,
             root_bytes: 0,
-            open_anomalies: Findings::new(options.limits.max_findings),
+            open_anomalies: Findings::new(options.common.limits.max_findings),
             fat_window: None,
             bitmap_window: None,
             bitmap_chain: None,
@@ -2106,9 +2182,9 @@ impl<R: Read + Seek> Reader<R> {
         };
 
         let mut deviations = Deviations {
-            policy: options.policy,
+            policy: options.common.policy,
             refused: None,
-            kept: Findings::new(options.limits.max_findings),
+            kept: Findings::new(options.common.limits.max_findings),
             passed: PassedDeviations::new(),
             unit: layout.bytes_per_sector,
         };

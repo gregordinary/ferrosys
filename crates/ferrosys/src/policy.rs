@@ -1,13 +1,14 @@
 //! How a read runs: where the filesystem begins, how strictly it is held to its format,
 //! and what one read of an untrusted image may allocate.
 //!
-//! These are settings rather than machinery, and they are the same three whatever family
+//! These are settings rather than machinery, and they are the same whatever family
 //! answers — so they are here, and a family that grows a knob of its own puts it on its own
 //! open rather than widening these.
 //!
 //! This module is pure: it holds values and answers questions about them, and performs no
 //! I/O.
 
+use crate::bad_ranges::BadRanges;
 use crate::finding::Severity;
 
 /// The longest path any read here builds, matching Linux's `PATH_MAX`.
@@ -192,7 +193,7 @@ impl Default for Limits {
 }
 
 /// How an image is opened without naming its family: where it begins and ends, how strictly
-/// it is read, and what it may allocate.
+/// it is read, what it may allocate, and which of its bytes are not the medium's own.
 ///
 /// Every input to opening an image is a field here rather than a parameter, so a knob one
 /// grows arrives as a field a caller may ignore.
@@ -211,7 +212,7 @@ impl Default for Limits {
 ///     .policy(ReadPolicy::Lenient);
 /// # let _ = options;
 /// ```
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
 #[non_exhaustive]
 pub struct OpenOptions {
     /// Byte offset within the source at which the filesystem begins — zero for a bare
@@ -233,6 +234,9 @@ pub struct OpenOptions {
     /// Caps on what one read may allocate, over and above the structural bounds a reader
     /// always applies.
     pub limits: Limits,
+    /// The bytes that are not to be taken for the medium's own. Their offsets count from the
+    /// first byte of the source, and not from [`base`](Self::base). None, by default.
+    pub bad_ranges: BadRanges,
 }
 
 impl OpenOptions {
@@ -244,6 +248,7 @@ impl OpenOptions {
             len: None,
             policy: ReadPolicy::Strict,
             limits: Limits::new(),
+            bad_ranges: BadRanges::new(),
         }
     }
 
@@ -274,11 +279,19 @@ impl OpenOptions {
         self.limits = limits;
         self
     }
+
+    /// Take `ranges` for the bytes of the source that are not the medium's own.
+    #[must_use]
+    pub fn bad_ranges(mut self, ranges: BadRanges) -> Self {
+        self.bad_ranges = ranges;
+        self
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{Limits, OpenOptions, ReadPolicy};
+    use crate::bad_ranges::BadRanges;
     use crate::finding::Severity;
 
     #[test]
@@ -314,7 +327,9 @@ mod tests {
             .base(1 << 20)
             .len(16 << 20)
             .policy(ReadPolicy::Lenient)
-            .limits(Limits::new().max_file_bytes(4096));
+            .limits(Limits::new().max_file_bytes(4096))
+            .bad_ranges(BadRanges::parse(&b"512 512 failed"[..]).expect("a list"));
+        assert_eq!(options.bad_ranges.iter().count(), 1);
         assert_eq!(options.base, 1 << 20);
         assert_eq!(options.len, Some(16 << 20));
         assert_eq!(
@@ -324,6 +339,7 @@ mod tests {
         );
         assert_eq!(options.policy, ReadPolicy::Lenient);
         assert_eq!(options.limits.max_file_bytes, 4096);
+        assert!(OpenOptions::new().bad_ranges.is_empty());
         assert_eq!(OpenOptions::default(), OpenOptions::new());
     }
 }

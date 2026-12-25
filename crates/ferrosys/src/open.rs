@@ -210,29 +210,32 @@ fn open_family<R: Read + Seek>(
     match family {
         #[cfg(feature = "ext")]
         Family::Ext => {
-            let ext = crate::read::OpenOptions::new().common(*options);
+            let ext = crate::read::OpenOptions::new().common(options.clone());
             crate::read::Reader::open_with(src, &ext)
                 .map(FsReader::Ext)
                 .map_err(|e| refused(family, e))
         }
         #[cfg(feature = "fat")]
         Family::Fat => {
-            let fat = crate::fat::OpenOptions::new().common(*options);
+            let fat = crate::fat::OpenOptions::new().common(options.clone());
             crate::fat::Reader::open_with(src, &fat)
                 .map(FsReader::Fat)
                 .map_err(|e| refused(family, e))
         }
         #[cfg(feature = "exfat")]
-        Family::ExFat => crate::exfat::Reader::open_with(src, options)
-            .map(FsReader::ExFat)
-            .map_err(|e| refused(family, e)),
+        Family::ExFat => {
+            let exfat = crate::exfat::OpenOptions::new().common(options.clone());
+            crate::exfat::Reader::open_with(src, &exfat)
+                .map(FsReader::ExFat)
+                .map_err(|e| refused(family, e))
+        }
         #[cfg(feature = "btrfs")]
         Family::Btrfs => crate::btrfs::Reader::open_with(src, options)
             .map(FsReader::Btrfs)
             .map_err(|e| refused(family, e)),
         #[cfg(feature = "apfs")]
         Family::Apfs => {
-            let apfs = crate::apfs::OpenOptions::new().common(*options);
+            let apfs = crate::apfs::OpenOptions::new().common(options.clone());
             crate::apfs::Reader::open_with(src, &apfs)
                 .map(FsReader::Apfs)
                 .map_err(|e| refused(family, e))

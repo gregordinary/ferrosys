@@ -1712,7 +1712,7 @@ pub struct WalkEntry {
 ///     .charset(ShortNameCharset::Cp437);
 /// # let _ = options;
 /// ```
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
 #[non_exhaustive]
 pub struct OpenOptions {
     /// Where the volume begins, how strictly it is read, and what one read may allocate —
@@ -1748,34 +1748,41 @@ impl OpenOptions {
     /// Open a volume that begins `base` bytes into the source.
     #[must_use]
     pub const fn base(mut self, base: u64) -> Self {
-        self.common = self.common.base(base);
+        self.common.base = base;
         self
     }
 
     /// Hold the filesystem to the `len` bytes from its base on.
     #[must_use]
     pub const fn len(mut self, len: u64) -> Self {
-        self.common = self.common.len(len);
+        self.common.len = Some(len);
         self
     }
 
     /// Read under `policy`.
     #[must_use]
     pub const fn policy(mut self, policy: ReadPolicy) -> Self {
-        self.common = self.common.policy(policy);
+        self.common.policy = policy;
         self
     }
 
     /// Cap what one read may allocate.
     #[must_use]
     pub const fn limits(mut self, limits: Limits) -> Self {
-        self.common = self.common.limits(limits);
+        self.common.limits = limits;
+        self
+    }
+
+    /// Take `ranges` for the bytes of the source that are not the medium's own.
+    #[must_use]
+    pub fn bad_ranges(mut self, ranges: crate::BadRanges) -> Self {
+        self.common.bad_ranges = ranges;
         self
     }
 
     /// Take the shared inputs from `common`, leaving this family's own alone.
     #[must_use]
-    pub const fn common(mut self, common: crate::OpenOptions) -> Self {
+    pub fn common(mut self, common: crate::OpenOptions) -> Self {
         self.common = common;
         self
     }
