@@ -64,6 +64,10 @@ additions.
 
 ### Fixed
 
+- A scan of an APFS volume holds the uncompressed size in an inode to the flag that says it is
+  recorded, as `fsck_apfs` does. A compressed file whose inode records none, as `hfs_convert`
+  writes every one, is no finding, where it was reported as recording 0 bytes. A size held without
+  the flag is reported on an inode of any kind.
 - A read of part of a file from a FAT or exFAT image that is cut short gives zeros for what is past
   the end, or refuses under a strict policy, wherever in a cluster it begins. `read_into` on either
   reader, and `read_deleted_into` on FAT, panicked where the part began past the first byte of a

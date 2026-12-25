@@ -31,10 +31,17 @@
 //! kept in its resource fork. Each stage's volume, live and at each snapshot, scans clean, and
 //! every file reads back as macOS read it after the stage.
 //!
-//! Every container of both detects as APFS and holds no partition table, so the locator finds
-//! none in a volume macOS made.
+//! And the volumes of the `convert` probe, on macOS 15, 26 and 27: HFS+ volumes, journaled or
+//! not and case-sensitive or not, that Apple's `hfs_convert` made APFS containers of in place.
+//! Each is found through its disk's GUID partition map, opens strictly, and reads as macOS listed
+//! it, with a compressed file's size in its compression header alone. The scan reports one thing of
+//! each, which `fsck_apfs` reports too: a directory whose count of children includes the device
+//! node the converter left out.
 //!
-//! Every container of both, formatted by macOS and written to since, still records the sizing
+//! Every container of the first two detects as APFS and holds no partition table, so the locator
+//! finds none in a volume macOS made.
+//!
+//! Every container of those, formatted by macOS and written to since, still records the sizing
 //! [`plan_layout`] gives a container of its block count and block size: the two checkpoint
 //! areas, the space manager's chunks, size and arrays, the internal pool and its bitmaps, the
 //! free queues' node limits, its volume slots and its ephemeral minimum. That holds the planner
@@ -52,7 +59,7 @@
 mod apfs_listing;
 mod util;
 
-use apfs_listing::{Faults, Hashing, compare, hex, json, text};
+use apfs_listing::{Faults, Hashing, WrittenBy, compare, hex, json, text};
 use ferrosys::FsTree;
 use ferrosys::apfs::ondisk::{
     CHECKPOINT_AREA_IS_TREE, CheckpointMap, SpaceManager, kind as object_kind,
@@ -154,7 +161,13 @@ fn every_corpus_volume_reads_as_macos_listed_it() {
                 }
                 let listed = json(&live.with_file_name("snapshots.json"));
                 compare_snapshots(&mut reader, &listed, &label, &mut faults);
-                entries += compare(&mut reader, &json(&live), &label, &mut faults);
+                entries += compare(
+                    &mut reader,
+                    &json(&live),
+                    WrittenBy::MacOs,
+                    &label,
+                    &mut faults,
+                );
                 views += 1;
                 let slot = reader.volume().slot;
                 hold_nothing_passed(&dump, slot, &label, &mut faults);
@@ -170,7 +183,13 @@ fn every_corpus_volume_reads_as_macos_listed_it() {
                         faults.add(&label, b"", "scan", &format!("{anomaly:?}"), &"nothing");
                     }
                     let manifest = json(&dir.join(text(&snapshot["manifest"])));
-                    entries += compare(&mut reader, &manifest, &label, &mut faults);
+                    entries += compare(
+                        &mut reader,
+                        &manifest,
+                        WrittenBy::MacOs,
+                        &label,
+                        &mut faults,
+                    );
                     views += 1;
                 }
             }
@@ -284,6 +303,105 @@ fn every_clone_stage_scans_clean_and_reads_as_macos_read_it() {
     eprintln!("APFS clone stages: {stages} images");
     faults.assert_none();
     assert_eq!(stages, STAGES, "what the gate compared");
+}
+
+/// The releases the `convert` probe ran on, one directory each, and what each must say it is.
+const CONVERT_RELEASES: [(&str, &str); 3] = [
+    ("convert-macos-15", "15."),
+    ("convert-macos-26", "26."),
+    ("convert-xcode-27", "27."),
+];
+
+/// The volumes `hfs_convert` converted, on every release, and every entry of them.
+const CONVERTED: (usize, usize) = (12, 5_098);
+
+#[test]
+fn every_volume_hfs_convert_made_reads_as_macos_listed_it() {
+    let Some(corpus) = util::macos_corpus() else {
+        return;
+    };
+    let mut faults = Faults::default();
+    let mut compared = (0, 0);
+    for (release, version) in CONVERT_RELEASES {
+        let dir = corpus.join(release);
+        let index = json(&dir.join("convert.json"));
+        let product = text(&index["macos"]["product_version"]);
+        assert!(product.starts_with(version), "{release} is macOS {product}");
+        let rows = index["rows"].as_array().expect("the index lists its rows");
+        assert_eq!(rows.len(), 4, "{release}: every row that converts");
+        for row in rows {
+            let label = format!("macOS {product} {}", text(&row["name"]));
+            let image = std::fs::read(dir.join(text(&row["image"]))).expect("read the dump");
+            let (dump, digest) = Dump::parse(&image);
+            assert_eq!(digest, text(&row["content_sha256"]), "{label}: the dump");
+
+            // The converter wrote the partition's type, and the locator finds the container by it.
+            let table = ferrosys::partition::locate(dump.clone()).expect("the disk has a table");
+            let start = row["start"].as_u64().expect("where the container begins");
+            let base = table
+                .partitions
+                .iter()
+                .find(|p| p.offset == start)
+                .expect("a partition begins there")
+                .offset;
+
+            let options =
+                ferrosys::apfs::OpenOptions::new().common(ferrosys::OpenOptions::new().base(base));
+            let mut reader =
+                Reader::open_with(dump.clone(), &options).expect("the volume opens strictly");
+            assert_eq!(
+                (
+                    reader.container().volumes().len(),
+                    reader.container().passed_over().len()
+                ),
+                (1, 0),
+                "{label}: the volumes, and the checkpoints passed over"
+            );
+            assert_eq!(
+                reader.superblock().is_case_insensitive(),
+                !text(&row["hfs"]).ends_with('X'),
+                "{label}: the name kind"
+            );
+            let manifest = json(&dir.join(text(&row["manifest"])));
+            compared.1 += compare(
+                &mut reader,
+                &manifest,
+                WrittenBy::Converter,
+                &label,
+                &mut faults,
+            );
+            compared.0 += 1;
+
+            // The directory the converter left a device node out of.
+            let special = reader.lookup(b"/special").expect("the directory").inode;
+            let scan = reader.scan();
+            assert!(!scan.is_truncated(), "{label}: a whole scan");
+            let miscount = "records 2 children and holds 1";
+            let as_macos = matches!(scan.anomalies(), [only]
+                if only.severity == ferrosys::Severity::Conformance
+                    && only.inode == Some(special)
+                    && only.detail.contains(miscount));
+            if !as_macos {
+                let found = format!("{:?}", scan.anomalies());
+                faults.add(&label, b"/special", "scan", &found, &miscount);
+            }
+            // `fsck_apfs` finds the same directory, and exits 8 for it.
+            assert_eq!(row["fsck_apfs"], 8, "{label}");
+            let said =
+                std::fs::read_to_string(dir.join(format!("log/{}-fsck.err", text(&row["name"]))))
+                    .expect("what fsck_apfs said");
+            assert!(
+                said.contains(&format!("(oid {special:#x}): nchildren (2)")),
+                "{label}: {said}"
+            );
+        }
+    }
+    eprintln!(
+        "APFS converted volumes: {} volumes, {} entries compared",
+        compared.0, compared.1
+    );
+    faults.assert_none();
+    assert_eq!(compared, CONVERTED, "what the gate compared");
 }
 
 /// Read the volume in slot `slot` leniently: every name with its attributes and its target, and

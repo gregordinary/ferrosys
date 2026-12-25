@@ -110,7 +110,8 @@ pub const INTERNAL_WITH_SECURITY_ATTRIBUTE: u64 = 0x40;
 /// `uncompressed_size` field (`INODE_HAS_UNCOMPRESSED_SIZE`, Apple File System Reference,
 /// p. 92). macOS sets it on a compressed file, beside one of the two flags saying whether it
 /// holds a resource fork: on 4,368 of the 4,382 compressed files in the images macOS 14 to 27
-/// wrote, each with no data stream (observed).
+/// wrote, each with no data stream (observed). `hfs_convert` leaves off both the flag and the
+/// size, on every compressed file it converts (observed, macOS 15, 26 and 27).
 pub const INTERNAL_COMPRESSED: u64 = 0x40000;
 
 /// The bit of an inode's internal flags saying a truncation of it began and has not finished,
@@ -400,7 +401,8 @@ pub struct InodeValue {
     pub mode: u16,
     /// Offset 82. Padding.
     pub pad: u16,
-    /// Offset 84. A compressed file's uncompressed size.
+    /// Offset 84. A compressed file's uncompressed size, where [`INTERNAL_COMPRESSED`] says it is
+    /// recorded.
     pub uncompressed_size: u64,
 }
 

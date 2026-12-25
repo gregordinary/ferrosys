@@ -29,7 +29,7 @@ use std::io::{Cursor, Read, Seek};
 use std::path::PathBuf;
 use std::process::Command;
 
-use apfs_listing::{Faults, Hashing, compare, hex, json};
+use apfs_listing::{Faults, Hashing, WrittenBy, compare, hex, json};
 use ferrosys::apfs::{
     FormatOptions, NameKind, OpenOptions, Reader, VolumeName, VolumeRequest, format,
 };
@@ -108,7 +108,13 @@ fn apples_restore_ram_disk_reads_as_macos_listed_it() {
         .filter(|e| e.get("sha256").is_some())
         .count();
     let mut faults = Faults::default();
-    let entries = compare(&mut reader, &listing, "the restore RAM disk", &mut faults);
+    let entries = compare(
+        &mut reader,
+        &listing,
+        WrittenBy::MacOs,
+        "the restore RAM disk",
+        &mut faults,
+    );
     faults.assert_none();
     assert_eq!(
         (entries, files),

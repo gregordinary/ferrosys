@@ -20,11 +20,23 @@ use ferrosys::apfs::{Node, Reader, WalkEntry};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+/// What wrote the volume, which decides the internal flags of a compressed file's inode.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WrittenBy {
+    /// macOS's file system and the tools that make an image of a tree: the inode records the
+    /// content's size, and has the flag saying so.
+    MacOs,
+    /// `hfs_convert`, which leaves the size to the compression header: the inode has neither the
+    /// size nor the flag.
+    Converter,
+}
+
 /// Hold every entry `reader` walks to the listing `manifest`, and every entry listed to the walk,
 /// adding each disagreement to `faults` under `label`. Returns how many entries were walked.
 pub fn compare<R: Read + Seek>(
     reader: &mut Reader<R>,
     manifest: &Value,
+    by: WrittenBy,
     label: &str,
     faults: &mut Faults,
 ) -> usize {
@@ -50,7 +62,7 @@ pub fn compare<R: Read + Seek>(
     let mut seen = BTreeSet::new();
     for WalkEntry { path, node, .. } in walked {
         match listed.get(&path) {
-            Some(want) => compare_entry(reader, &path, &node, want, label, faults),
+            Some(want) => compare_entry(reader, &path, &node, want, by, label, faults),
             None => faults.add(label, &path, "path", &"walked", &"not listed"),
         }
         seen.insert(path);
@@ -67,6 +79,7 @@ fn compare_entry<R: Read + Seek>(
     path: &[u8],
     node: &Node,
     want: &Value,
+    by: WrittenBy,
     label: &str,
     faults: &mut Faults,
 ) {
@@ -140,7 +153,8 @@ fn compare_entry<R: Read + Seek>(
     }
 
     // The internal flags the writer gives an inode of this kind, which every inode macOS wrote
-    // carries: one saying whether a resource fork is present, a compressed file's beside it, and
+    // carries: one saying whether a resource fork is present, a compressed file's beside it, which
+    // says its size is recorded and which `hfs_convert` leaves off with the size, and
     // one saying the security attribute is held. A compressed file's fork is its content, which
     // the reader does not list as an attribute, so its type says where the content is.
     let forked = match &node.compression {
@@ -156,7 +170,16 @@ fn compare_entry<R: Read + Seek>(
     } else {
         INTERNAL_WITHOUT_RESOURCE_FORK
     };
-    let compressed = v.bsd_flags & Darwin::COMPRESSED != 0;
+    let compressed = v.bsd_flags & Darwin::COMPRESSED != 0 && by == WrittenBy::MacOs;
+    if compressed != (v.uncompressed_size != 0) && want["compression"]["header_size"] != 0 {
+        faults.add(
+            label,
+            path,
+            "uncompressed size in the inode",
+            &v.uncompressed_size,
+            &if compressed { "a size" } else { "none" },
+        );
+    }
     let secured = reader
         .xattrs(node)
         .expect("read the attributes")

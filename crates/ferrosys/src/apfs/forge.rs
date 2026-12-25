@@ -25,13 +25,13 @@ use super::geometry::QueueNodeLimits;
 use super::ondisk::{
     BOOT_DRIVER_VERSION, BlockRange, BootDriver, CHECKPOINT_MAP_LAST, CheckpointAreas,
     CheckpointMap, CheckpointMapping, ChunkInfo, ChunkList, ContainerSuperblock, EntryKey,
-    EntryValue, ExtendedField, FreeQueue, FreeQueueKey, INTERNAL_WITH_RESOURCE_FORK,
-    INTERNAL_WITHOUT_RESOURCE_FORK, InodeValue, MAP_VALUE_DELETED, MODIFIED_BY_ENTRIES, MapKey,
-    MapValue, ModifiedBy, NO_VALUE, NODE_DATA_START, NodeHeader, ObjectHeader, ObjectMap,
-    REAPER_ALWAYS, Reaper, SpaceDevice, SpaceManager, TREE_ALLOW_GHOSTS, TREE_EPHEMERAL,
-    TREE_INFO_SIZE, TREE_PHYSICAL, TREE_SEQUENTIAL_INSERT, TreeInfo, VOLUME_NAME_LEN,
-    VolumeSuperblock, container_incompat, extended_field_blob, inode_field, inode_number, kind,
-    node_flags, record_kind, seal, volume_flags, volume_incompat, xattr_flags,
+    EntryValue, ExtendedField, FreeQueue, FreeQueueKey, INTERNAL_COMPRESSED,
+    INTERNAL_WITH_RESOURCE_FORK, INTERNAL_WITHOUT_RESOURCE_FORK, InodeValue, MAP_VALUE_DELETED,
+    MODIFIED_BY_ENTRIES, MapKey, MapValue, ModifiedBy, NO_VALUE, NODE_DATA_START, NodeHeader,
+    ObjectHeader, ObjectMap, REAPER_ALWAYS, Reaper, SpaceDevice, SpaceManager, TREE_ALLOW_GHOSTS,
+    TREE_EPHEMERAL, TREE_INFO_SIZE, TREE_PHYSICAL, TREE_SEQUENTIAL_INSERT, TreeInfo,
+    VOLUME_NAME_LEN, VolumeSuperblock, container_incompat, extended_field_blob, inode_field,
+    inode_number, kind, node_flags, record_kind, seal, volume_flags, volume_incompat, xattr_flags,
 };
 
 /// Bytes in every block of a forged container.
@@ -1594,8 +1594,6 @@ pub(crate) fn zlib_stored(content: &[u8]) -> Vec<u8> {
 }
 
 impl Forge {
-    /// Add a compressed file of type `method` at `/name`, inode `id`, whose content is
-    /// `content` and whose resource fork is `fork`, a stream at block `at`.
     /// Give inode `id` the internal flag of an inode holding a resource fork, in place of the
     /// one of an inode without, as macOS 15 and later write one.
     pub(crate) fn held_fork(&mut self, id: u64) {
@@ -1613,6 +1611,8 @@ impl Forge {
         );
     }
 
+    /// Add a compressed file of type `method` at `/name`, inode `id`, whose content is
+    /// `content_len` bytes and whose resource fork is `fork`, a stream at block `at`.
     pub(crate) fn compressed_file(
         &mut self,
         name: &[u8],
@@ -1668,6 +1668,8 @@ impl Forge {
         self.entry(inode_number::ROOT, name, id, DT_REG, None);
         let mut record = inode(id, inode_number::ROOT, 0o100_644, id, None, &[]);
         put_u32(&mut record.1, 68, 0x20);
+        let flags = get_u64(&record.1, 48);
+        put_u64(&mut record.1, 48, flags | INTERNAL_COMPRESSED);
         put_u64(&mut record.1, 84, content_len);
         self.add(record);
         let mut header = b"fpmc".to_vec();

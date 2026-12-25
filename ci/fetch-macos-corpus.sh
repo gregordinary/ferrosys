@@ -3,16 +3,18 @@
 # read.
 #
 # Their oracle is macOS, so their ground truth is what macOS made and what macOS reported
-# about it, from GitHub's hosted macOS runners, by three probes of the public apfs-probes
+# about it, from GitHub's hosted macOS runners, by four probes of the public apfs-probes
 # repository. On macOS 14, 15, 26 and 27: ten containers per release from the `corpus` probe,
 # each beside macOS's own listing of every volume in it, live and at each snapshot; and one
 # image per stage of the eight scenes the `clonerefs` probe takes clones and their sources
 # through, each beside what macOS read back of every file in it. On macOS 15, 26 and 27: the
 # disks the `partitions` probe has Apple's tools partition, each beside the kernel's reading of
-# its map at four device block sizes and MediaKit's. A runner's macOS moves under its label and
-# Apple's tools make different bytes from the same request on every run, so the images
-# themselves are the oracle: one release asset, pinned here by its sha256, fetched once and
-# unpacked into a cache like the oracle tool tarballs.
+# its map at four device block sizes and MediaKit's; and the HFS+ volumes the `convert` probe
+# has `hfs_convert` make APFS containers of, each beside macOS's listing of it and what
+# `fsck_apfs` said. A runner's macOS moves under its label and Apple's tools make different
+# bytes from the same request on every run, so the images themselves are the oracle: one release
+# asset, pinned here by its sha256, fetched once and unpacked into a cache like the oracle tool
+# tarballs.
 #
 # The asset holds macOS's output and macOS's listings, and nothing this crate wrote.
 #
@@ -22,8 +24,8 @@
 # On success the corpus is in PREFIX, one directory per probe and macOS release.
 set -euo pipefail
 
-VERSION="3"
-ASSET_SHA256="3df5fbf930f795cf2afd9c4c36a56962e9dfec0045abe8d3495bf78ccf656f68"
+VERSION="4"
+ASSET_SHA256="3eb6ff049a67ef987eff4b4fb2bc8fb2538370fff35dc8c1433eec6687884fb8"
 URL="https://github.com/gregordinary/apfs-probes/releases/download/corpus-${VERSION}/macos-corpus-${VERSION}.tar.xz"
 
 # The query flags resolve the cache directory and the three values that *are* the pin, then

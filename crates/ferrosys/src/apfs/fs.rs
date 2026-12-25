@@ -2741,12 +2741,15 @@ impl<R: Read + Seek> Reader<R> {
                     ),
                 );
             }
-            // A compressed file records its content's size twice, in the inode and in its
-            // compression header, and a read takes the header's, the size the kernel reads
-            // (observed). The size `stat` gives, the header's and what the kernel reads agree
-            // on every type 9 file of the system volumes of macOS 14 to 27 (observed); an inode
-            // recording another size than its header is reported.
+            // A compressed file's header states its content's size, and a read takes it, the
+            // size the kernel reads (observed). The inode states it too where its internal
+            // flags say so (reference p. 92), as macOS's own compressed files do and those
+            // `hfs_convert` makes do not (observed, macOS 15, 26 and 27). The size `stat` gives,
+            // the header's and what the kernel reads agree on every type 9 file of the system
+            // volumes of macOS 14 to 27 (observed); an inode stating another size than its
+            // header is reported.
             if let Some(Ok(compression)) = &node.compression
+                && node.value.internal_flags & INTERNAL_COMPRESSED != 0
                 && node.value.uncompressed_size != compression.size
             {
                 scan.at(
@@ -3307,6 +3310,21 @@ impl Held {
                              do not say it is compressed, so a read takes its content from its \
                              data stream"
                                 .to_string(),
+                        );
+                    }
+                    // The size without the flag that says it is there, which `fsck_apfs`
+                    // reports on an inode of any kind and offers to clear (observed, macOS 14
+                    // to 27).
+                    if inode.internal_flags & INTERNAL_COMPRESSED == 0
+                        && inode.uncompressed_size != 0
+                    {
+                        fault(
+                            Severity::Conformance,
+                            format!(
+                                "the inode holds an uncompressed size of {} bytes, and its flags \
+                                 do not say it records one",
+                                inode.uncompressed_size
+                            ),
                         );
                     }
                     // A truncation a driver began and a crash cut short: the flag, or the field
@@ -7087,6 +7105,34 @@ mod tests {
         let mut reader = open(&forge);
         let packed = reader.lookup(b"/packed").expect("found");
         assert_eq!(reader.read_data(&packed).ok(), Some(content));
+    }
+
+    #[cfg(feature = "lzvn")]
+    #[test]
+    fn an_uncompressed_size_and_the_flag_saying_it_is_recorded_go_together() {
+        // The flag and the size each cleared: a compressed file as `hfs_convert` writes one,
+        // whose header alone states the size.
+        let mut forge = Forge::populated();
+        let content = pattern(5000, 9);
+        forge.compressed_file(b"packed", 70, 8, 5000, &forge::resource_fork(&content), 120);
+        let record = &mut inode_record(&mut forge, 70).1;
+        put_u64(record, 48, 0x4000);
+        put_u64(record, 84, 0);
+        assert_eq!(scanned(&forge), []);
+        let mut reader = open(&forge);
+        let packed = reader.lookup(b"/packed").expect("found");
+        assert_eq!(reader.read_data(&packed).ok(), Some(content));
+
+        // The size without the flag, right or not, on a compressed file and on a plain one.
+        for (id, size) in [(70, 5000), (70, 999_999), (18, 255)] {
+            let mut forge = forge.clone();
+            put_u64(&mut inode_record(&mut forge, id).1, 84, size);
+            assert_eq!(
+                scanned(&forge),
+                [(Category::Record, Severity::Conformance, Some(id))],
+                "inode {id} holding {size}"
+            );
+        }
     }
 
     fn inode_record(forge: &mut Forge, id: u64) -> &mut (Vec<u8>, Vec<u8>) {
