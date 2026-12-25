@@ -33,6 +33,10 @@ additions.
 - A catalog of the exFAT rules the library applies, in `ci/catalog/`. Each has the clause of the
   specification, or the tool it was observed in, with the code that applies it and the test that
   holds it. `ci/catalog.sh` fails on a row whose code or test is not in the tree.
+- `PROVENANCE.md` says what each part of the library is written from: the documentation, the
+  permissively licensed code and what was taken from it, and the tools and kernels observed.
+  `THIRD-PARTY-NOTICES` carries the notices of ext4-view and FreeBSD's ext2fs, whose rules the ext
+  hashes follow.
 
 ### Changed
 

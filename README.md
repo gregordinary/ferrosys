@@ -227,8 +227,10 @@ their own, and the library reaches each through the features that use it:
   ([LICENSE](crates/ferrosys-lzfse/LICENSE)).
 
 The library's default build compiles this project's code under MIT OR Apache-2.0 alone. The
-LZBITMAP decoder reads the layout libzbitmap decodes, and the binary carries all three. The
-notices are in [THIRD-PARTY-NOTICES](THIRD-PARTY-NOTICES).
+LZBITMAP decoder reads the layout libzbitmap decodes. The hashes of an ext filesystem follow
+ext4-view and FreeBSD's ext2fs. The binary carries all of these, and the notices are in
+[THIRD-PARTY-NOTICES](THIRD-PARTY-NOTICES).
+[PROVENANCE.md](crates/ferrosys/PROVENANCE.md) says what each part of the library is written from.
 
 ### Contribution
 

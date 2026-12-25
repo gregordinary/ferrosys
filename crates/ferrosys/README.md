@@ -533,8 +533,9 @@ The [guide](https://gregordinary.github.io/ferrosys/) is a narrative introductio
 ## License
 
 Licensed under either of Apache License, Version 2.0 or the MIT license, at your option.
-The LZBITMAP decoder reads the layout libzbitmap decodes, and carries libzbitmap's notice in
-attribution in `THIRD-PARTY-NOTICES`.
+The LZBITMAP decoder reads the layout libzbitmap decodes, and the hashes of an ext filesystem
+follow ext4-view and FreeBSD's ext2fs. `THIRD-PARTY-NOTICES` carries their notices in attribution,
+and [PROVENANCE.md](PROVENANCE.md) says what each part of the crate is written from.
 
 The `apfs` feature depends on `ferrosys-ucd`, whose tables are data from the Unicode Character
 Database, distributed under the Unicode License v3. The `lzvn` and `lzfse` features depend on
