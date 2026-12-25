@@ -7135,6 +7135,29 @@ mod tests {
     }
 
     #[test]
+    fn a_reserved_entry_of_the_table_holding_another_value_is_reported() {
+        let at = |index| {
+            reader(&image())
+                .layout()
+                .fat_entry_byte(index)
+                .expect("an entry")
+        };
+        for (index, expected) in [(0, FAT_ENTRY_MEDIA), (1, FAT_ENTRY_RESERVED)] {
+            let mut bytes = image();
+            let at = at(index) as usize;
+            bytes[at..at + 4].copy_from_slice(&(expected ^ 1).to_le_bytes());
+            let report = reader(&bytes).scan();
+            let said: Vec<_> = report.anomalies().iter().map(|a| &a.detail).collect();
+            let fault = ReadError::BadReservedEntry {
+                index,
+                found: expected ^ 1,
+                expected,
+            };
+            assert_eq!(said, [&fault.to_string()]);
+        }
+    }
+
+    #[test]
     fn a_flag_naming_a_table_the_volume_lacks_is_reported() {
         let mut bytes = image();
         bytes[106] |= VOLUME_FLAG_ACTIVE_FAT as u8;

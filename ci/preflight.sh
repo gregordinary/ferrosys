@@ -340,8 +340,8 @@ gates preflight runs, mirroring .github/workflows/ci.yml:
               library offers, the four consistency gates (one home per concept, no body
               written twice, every page that names a family naming all of them, and the
               guide asking for the version the crate is), the provenance gate, which holds
-              every file to naming no other implementation's internals, the list
-              of proofs, the workspace suite, the base library
+              every file to naming no other implementation's internals, the catalog of
+              format rules, the list of proofs, the workspace suite, the base library
               without the archive source, the library under the default features, the
               library with each family as its only one and btrfs and APFS again with their
               decoders, three fuzz gates, and rustdoc over private items. Every test tier
@@ -381,6 +381,7 @@ gate "lib lints clean in every configuration" ci/lint-features.sh
 gate "one home per concept" ci/one-home.sh
 gate "no body written twice" ci/duplicate-bodies.sh
 gate "no file names another implementation's internals" ci/provenance.sh
+gate "every format rule in the catalog has its source and test" ci/catalog.sh
 gate "every proof is listed" ci/kani.sh --inventory
 gate "every page that names a family names all of them" ci/family-coverage.sh
 gate "the guide asks for the version the crate is" ci/book-version.sh

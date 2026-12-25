@@ -66,6 +66,12 @@ jobs:
       - name: No file names another implementation's internals
         run: ci/provenance.sh
 
+      # Where each rule of a format comes from: the document and its clause, or the tool it was
+      # observed in, with the code that applies it and the test that holds it. A renamed test or
+      # a moved function leaves a row pointing at nothing while the row still reads as evidence.
+      - name: Every format rule in the catalog has its source and test
+        run: ci/catalog.sh
+
       # A proof whose assumptions exclude every value verifies, so each is listed with the cases
       # it has to reach. This holds the list to the tree; `ci/kani.sh` runs the solver.
       - name: Every proof is listed

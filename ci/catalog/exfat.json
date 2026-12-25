@@ -1,0 +1,531 @@
+[
+  {
+    "id": "EXFAT-1.00:3.1.3#must-be-zero",
+    "summary": "The bytes where a FAT boot sector keeps its parameters are zero, so a FAT driver does not take the volume for its own.",
+    "direction": "both",
+    "symbols": [
+      "src/exfat/ondisk/boot.rs::MUST_BE_ZERO_RANGE"
+    ],
+    "tests": [
+      "src/exfat/ondisk/boot.rs::a_sector_whose_must_be_zero_run_is_not_zero_is_refused_at_the_byte_that_is_not",
+      "src/exfat/ondisk/boot.rs::the_runs_the_format_requires_to_be_zero_are_written_zero"
+    ],
+    "status": "verified"
+  },
+  {
+    "id": "EXFAT-1.00:3.1.5#least-volume",
+    "summary": "A volume is at least one mebibyte, counted in its own sectors.",
+    "direction": "both",
+    "symbols": [
+      "src/exfat/geometry.rs::min_volume_sectors",
+      "src/exfat/geometry.rs::MIN_VOLUME_BYTES"
+    ],
+    "tests": [
+      "src/exfat/geometry.rs::a_volume_that_cannot_hold_a_filesystem_is_refused_rather_than_planned",
+      "tests/exfat_oracle.rs::a_mebibyte_volume_of_large_sectors_is_read_and_written"
+    ],
+    "status": "verified"
+  },
+  {
+    "id": "EXFAT-1.00:3.1.6#table-place",
+    "summary": "The allocation table begins behind the two boot regions, at sector 24 or later, and ends before the cluster heap.",
+    "direction": "both",
+    "symbols": [
+      "src/exfat/geometry.rs::layout_from_boot",
+      "src/exfat/geometry.rs::plan_layout",
+      "src/exfat/geometry.rs::RESERVED_SECTORS"
+    ],
+    "tests": [
+      "src/exfat/geometry.rs::a_boot_sector_that_does_not_agree_with_itself_is_refused_by_name",
+      "src/exfat/geometry.rs::every_planned_layout_agrees_with_itself"
+    ],
+    "status": "verified"
+  },
+  {
+    "id": "EXFAT-1.00:3.1.7#table-length",
+    "summary": "The table has an entry for every cluster and for the two numbers reserved ahead of them.",
+    "direction": "both",
+    "symbols": [
+      "src/exfat/geometry.rs::layout_from_boot",
+      "src/exfat/geometry.rs::plan_layout"
+    ],
+    "tests": [
+      "src/exfat/geometry.rs::a_boot_sector_that_does_not_agree_with_itself_is_refused_by_name",
+      "tests/exfat_oracle.rs::the_planner_derives_the_geometry_the_baseline_derives"
+    ],
+    "status": "verified"
+  },
+  {
+    "id": "EXFAT-1.00:3.1.9#cluster-count",
+    "summary": "The clusters end inside the volume, and there are no more of them than 2^32 less 11.",
+    "direction": "both",
+    "symbols": [
+      "src/exfat/geometry.rs::layout_from_boot",
+      "src/exfat/geometry.rs::MAX_CLUSTER_COUNT"
+    ],
+    "tests": [
+      "src/exfat/geometry.rs::a_boot_sector_that_does_not_agree_with_itself_is_refused_by_name",
+      "src/exfat/geometry.rs::an_input_the_format_does_not_define_is_refused_by_name"
+    ],
+    "status": "verified"
+  },
+  {
+    "id": "EXFAT-1.00:3.1.10#root-cluster",
+    "summary": "The root directory begins at a cluster the heap has.",
+    "direction": "both",
+    "symbols": [
+      "src/exfat/geometry.rs::layout_from_boot",
+      "src/exfat/geometry.rs::FIRST_CLUSTER"
+    ],
+    "tests": [
+      "src/exfat/geometry.rs::a_boot_sector_that_does_not_agree_with_itself_is_refused_by_name"
+    ],
+    "status": "verified"
+  },
+  {
+    "id": "EXFAT-1.00:3.1.12#revision",
+    "summary": "A volume of another major revision is not read. A higher minor one is, and it is remarked on.",
+    "direction": "read",
+    "symbols": [
+      "src/exfat/ondisk/boot.rs::FILE_SYSTEM_MAJOR_REVISION",
+      "src/exfat/ondisk/boot.rs::major_revision"
+    ],
+    "tests": [
+      "src/exfat/read.rs::a_major_revision_this_reader_does_not_implement_is_refused_and_a_minor_one_is_a_remark"
+    ],
+    "status": "verified"
+  },
+  {
+    "id": "EXFAT-1.00:3.1.13.2#volume-dirty",
+    "summary": "The dirty flag says the volume may be inconsistent. A driver that left it set is reported, and the volume is read.",
+    "direction": "read",
+    "symbols": [
+      "src/exfat/ondisk/boot.rs::VOLUME_FLAG_VOLUME_DIRTY",
+      "src/exfat/read.rs::check_volume_state"
+    ],
+    "tests": [
+      "src/exfat/read.rs::a_volume_a_driver_left_open_is_a_remark_and_not_a_refusal"
+    ],
+    "status": "verified"
+  },
+  {
+    "id": "EXFAT-1.00:3.1.14#sector-size",
+    "summary": "A sector is 512 to 4096 bytes, recorded as a shift of 9 to 12.",
+    "direction": "both",
+    "symbols": [
+      "src/exfat/ondisk/boot.rs::bytes_per_sector"
+    ],
+    "tests": [
+      "src/exfat/ondisk/boot.rs::the_two_shifts_answer_only_within_the_ranges_the_format_defines"
+    ],
+    "status": "verified"
+  },
+  {
+    "id": "EXFAT-1.00:3.1.15#cluster-size",
+    "summary": "A cluster is at most 32 mebibytes: its shift and the sector shift together are at most 25.",
+    "direction": "both",
+    "symbols": [
+      "src/exfat/ondisk/boot.rs::bytes_per_cluster",
+      "src/exfat/ondisk/boot.rs::MAX_CLUSTER_SHIFT"
+    ],
+    "tests": [
+      "src/exfat/ondisk/boot.rs::the_two_shifts_answer_only_within_the_ranges_the_format_defines"
+    ],
+    "status": "verified"
+  },
+  {
+    "id": "EXFAT-1.00:3.1.16#table-count",
+    "summary": "A volume has one allocation table and one bitmap. Two of each belong to TexFAT.",
+    "direction": "both",
+    "symbols": [
+      "src/exfat/materialize.rs::NUMBER_OF_FATS"
+    ],
+    "tests": [
+      "src/exfat/read.rs::a_volume_recording_two_allocation_tables_is_refused_by_name_under_either_policy"
+    ],
+    "status": "verified"
+  },
+  {
+    "id": "EXFAT-1.00:3.1.18#percent-in-use",
+    "summary": "The share of clusters in use is a whole percentage, rounded down, or 0xFF where it is not known.",
+    "direction": "both",
+    "symbols": [
+      "src/exfat/ondisk/boot.rs::percent_in_use",
+      "src/exfat/ondisk/boot.rs::PERCENT_IN_USE_UNKNOWN",
+      "src/exfat/ondisk/boot.rs::PERCENT_IN_USE_MAX"
+    ],
+    "tests": [
+      "src/exfat/read.rs::a_percentage_the_field_cannot_hold_is_a_different_remark_from_a_stale_one",
+      "src/exfat/materialize.rs::how_full_the_volume_is_is_computed_rather_than_left_at_zero"
+    ],
+    "status": "verified"
+  },
+  {
+    "id": "EXFAT-1.00:3.2.2#extended-signature",
+    "summary": "Each of the eight extended boot sectors ends with its own signature.",
+    "direction": "both",
+    "symbols": [
+      "src/exfat/ondisk/boot.rs::EXTENDED_BOOT_SIGNATURE",
+      "src/exfat/ondisk/boot.rs::write_extended_boot_sector",
+      "src/exfat/read.rs::check_extended_boot_sectors"
+    ],
+    "tests": [
+      "src/exfat/ondisk/boot.rs::an_extended_boot_sector_carries_its_signature_at_its_own_end",
+      "src/exfat/read.rs::an_extended_boot_sector_missing_its_signature_is_named"
+    ],
+    "status": "verified"
+  },
+  {
+    "id": "EXFAT-1.00:3.4#boot-checksum",
+    "summary": "A boot region ends with a sector that repeats one 32-bit rotating sum of the eleven before it. Three bytes a driver rewrites, the volume flags and the percentage in use, are stepped over and not counted as zeros.",
+    "direction": "both",
+    "symbols": [
+      "src/exfat/ondisk/csum.rs::boot_checksum",
+      "src/exfat/ondisk/csum.rs::BOOT_CHECKSUM_SKIPS",
+      "src/exfat/ondisk/boot.rs::checksum_sector_value"
+    ],
+    "tests": [
+      "src/exfat/ondisk/csum.rs::each_checksum_is_the_arithmetic_the_format_states",
+      "src/exfat/ondisk/csum.rs::the_boot_checksum_steps_over_its_three_offsets_rather_than_summing_them_as_zero",
+      "tests/exfat_oracle.rs::the_checksums_this_crate_computes_are_the_ones_the_baseline_stored"
+    ],
+    "status": "verified"
+  },
+  {
+    "id": "EXFAT-1.00:4.1.1#table-media-entry",
+    "summary": "The first entry of the table holds the media byte 0xF8 under three bytes of ones.",
+    "direction": "both",
+    "symbols": [
+      "src/exfat/ondisk/table.rs::FAT_ENTRY_MEDIA",
+      "src/exfat/read.rs::scan_table_head"
+    ],
+    "tests": [
+      "src/exfat/materialize.rs::the_allocation_table_chains_each_resident_and_stops",
+      "src/exfat/read.rs::a_reserved_entry_of_the_table_holding_another_value_is_reported"
+    ],
+    "status": "verified"
+  },
+  {
+    "id": "EXFAT-1.00:4.1.2#table-reserved-entry",
+    "summary": "The second entry of the table is all ones.",
+    "direction": "both",
+    "symbols": [
+      "src/exfat/ondisk/table.rs::FAT_ENTRY_RESERVED",
+      "src/exfat/read.rs::scan_table_head"
+    ],
+    "tests": [
+      "src/exfat/materialize.rs::the_allocation_table_chains_each_resident_and_stops",
+      "src/exfat/read.rs::a_reserved_entry_of_the_table_holding_another_value_is_reported"
+    ],
+    "status": "verified"
+  },
+  {
+    "id": "EXFAT-1.00:4.1.3#chain-marks",
+    "summary": "A chain ends at the entry 0xFFFFFFFF, and 0xFFFFFFF7 marks a cluster as bad.",
+    "direction": "both",
+    "symbols": [
+      "src/exfat/ondisk/table.rs::END_OF_CHAIN",
+      "src/exfat/ondisk/table.rs::BAD_CLUSTER",
+      "src/exfat/read.rs::next_cluster"
+    ],
+    "tests": [
+      "src/exfat/read.rs::a_chain_reaching_a_cluster_the_table_marks_bad_is_named_as_that",
+      "src/exfat/materialize.rs::the_allocation_table_chains_each_resident_and_stops"
+    ],
+    "status": "verified"
+  },
+  {
+    "id": "EXFAT-1.00:6.2.1#entry-type",
+    "summary": "A type byte holds a code of five bits, a bit for benign, a bit for secondary and a bit for in use. A byte of zero ends the directory, and one whose in-use bit is clear is stepped over.",
+    "direction": "both",
+    "symbols": [
+      "src/exfat/ondisk/dirent.rs::is_end_of_directory",
+      "src/exfat/ondisk/dirent.rs::in_use",
+      "src/exfat/ondisk/dirent.rs::is_secondary",
+      "src/exfat/ondisk/dirent.rs::is_benign",
+      "src/exfat/ondisk/dirent.rs::code"
+    ],
+    "tests": [
+      "src/exfat/ondisk/dirent.rs::the_type_byte_decodes_into_the_four_fields_it_is",
+      "src/exfat/read.rs::a_slot_whose_in_use_bit_is_clear_is_stepped_over_rather_than_read_as_the_end",
+      "tests/exfat_oracle.rs::a_directory_ends_at_a_zero_type_byte_and_not_at_a_cleared_in_use_bit"
+    ],
+    "status": "verified"
+  },
+  {
+    "id": "EXFAT-1.00:6.3.3#set-checksum",
+    "summary": "The first entry of a set holds a 16-bit rotating sum of every byte of the set but the two it is kept in.",
+    "direction": "both",
+    "symbols": [
+      "src/exfat/ondisk/csum.rs::entry_set_checksum",
+      "src/exfat/ondisk/csum.rs::SET_CHECKSUM_SKIPS"
+    ],
+    "tests": [
+      "src/exfat/ondisk/csum.rs::each_checksum_is_the_arithmetic_the_format_states",
+      "src/exfat/read.rs::a_damaged_entry_set_checksum_is_named",
+      "tests/exfat_oracle.rs::a_set_checksum_and_a_name_hash_this_crate_computed_are_ones_the_checker_accepts"
+    ],
+    "status": "verified"
+  },
+  {
+    "id": "EXFAT-1.00:6.4.2.1#allocation-possible",
+    "summary": "A secondary entry says whether it can have clusters. One that has them and says it cannot is reported.",
+    "direction": "read",
+    "symbols": [
+      "src/exfat/ondisk/dirent.rs::SECONDARY_ALLOCATION_POSSIBLE"
+    ],
+    "tests": [
+      "src/exfat/read.rs::a_stream_with_an_allocation_and_no_allocation_declared_possible_is_named"
+    ],
+    "status": "verified"
+  },
+  {
+    "id": "EXFAT-1.00:6.4.2.2#no-fat-chain",
+    "summary": "A stream marked as having no chain is one run of clusters from its first, as long as its length takes, and the table is not asked about it.",
+    "direction": "both",
+    "symbols": [
+      "src/exfat/ondisk/dirent.rs::no_fat_chain",
+      "src/exfat/ondisk/dirent.rs::SECONDARY_NO_FAT_CHAIN",
+      "src/exfat/read.rs::stream_cluster",
+      "src/exfat/materialize.rs::stream_flags"
+    ],
+    "tests": [
+      "src/exfat/read.rs::a_consecutive_run_is_read_without_consulting_the_table",
+      "src/exfat/read.rs::a_stream_chained_through_the_table_reads_the_same_as_a_consecutive_one"
+    ],
+    "status": "verified"
+  },
+  {
+    "id": "EXFAT-1.00:7.1.5#bitmap-order",
+    "summary": "The bitmap has a bit for each cluster from the first, the lowest bit of the first byte first, and a set bit is a cluster in use.",
+    "direction": "both",
+    "symbols": [
+      "src/exfat/read.rs::is_allocated",
+      "src/exfat/materialize.rs::bitmap_bytes"
+    ],
+    "tests": [
+      "src/exfat/materialize.rs::the_bitmap_sets_a_bit_for_each_resident_cluster_and_no_others",
+      "tests/exfat_oracle.rs::an_empty_volume_this_crate_writes_is_byte_identical_to_the_baseline"
+    ],
+    "status": "verified"
+  },
+  {
+    "id": "EXFAT-1.00:7.2.2#table-checksum",
+    "summary": "The entry of the up-case table holds a 32-bit rotating sum of the table as it is stored.",
+    "direction": "both",
+    "symbols": [
+      "src/exfat/ondisk/csum.rs::upcase_checksum"
+    ],
+    "tests": [
+      "src/exfat/ondisk/csum.rs::each_checksum_is_the_arithmetic_the_format_states",
+      "src/exfat/read.rs::an_up_case_table_that_is_not_the_mapping_its_entry_advertises_is_named",
+      "tests/exfat_oracle.rs::the_checksums_this_crate_computes_are_the_ones_the_baseline_stored"
+    ],
+    "status": "verified"
+  },
+  {
+    "id": "EXFAT-1.00:7.2.5#table-first-128",
+    "summary": "The first 128 characters fold as the format gives them, whatever else a table maps.",
+    "direction": "read",
+    "symbols": [
+      "src/exfat/ondisk/upcase.rs::mandatory",
+      "src/exfat/ondisk/upcase.rs::mandatory_deviation"
+    ],
+    "tests": [
+      "src/exfat/read.rs::a_table_that_folds_ascii_otherwise_than_the_format_fixes_is_refused_strictly"
+    ],
+    "status": "verified"
+  },
+  {
+    "id": "EXFAT-1.00:7.2.5#table-compression",
+    "summary": "A run of characters that map to themselves may be stored as 0xFFFF and the length of the run.",
+    "direction": "both",
+    "symbols": [
+      "src/exfat/ondisk/upcase.rs::new",
+      "src/exfat/ondisk/upcase.rs::write_upcase_table"
+    ],
+    "tests": [
+      "src/exfat/ondisk/upcase.rs::the_decoded_table_folds_every_unit_the_way_a_walk_of_the_compressed_form_does",
+      "src/exfat/ondisk/upcase.rs::the_table_covers_the_whole_basic_multilingual_plane"
+    ],
+    "status": "verified"
+  },
+  {
+    "id": "EXFAT-1.00:7.2.5.1#recommended-table",
+    "summary": "The table a format writes is the recommended one, compressed, of 5836 bytes.",
+    "direction": "write",
+    "symbols": [
+      "src/exfat/ondisk/upcase.rs::RECOMMENDED_UPCASE_TABLE",
+      "src/exfat/ondisk/upcase.rs::RECOMMENDED_UPCASE_CHECKSUM"
+    ],
+    "tests": [
+      "src/exfat/ondisk/upcase.rs::the_recommended_table_is_the_one_the_format_recommends",
+      "tests/exfat_oracle.rs::the_baseline_writes_the_recommended_up_case_table_at_every_geometry"
+    ],
+    "status": "verified"
+  },
+  {
+    "id": "EXFAT-1.00:7.3.2#label-length",
+    "summary": "A label is at most eleven UTF-16 units, so a character outside the Basic Multilingual Plane takes two of them.",
+    "direction": "both",
+    "symbols": [
+      "src/exfat/ondisk/dirent.rs::MAX_LABEL_UNITS",
+      "src/exfat/read.rs::label_of"
+    ],
+    "tests": [
+      "src/exfat/materialize.rs::a_label_is_bounded_by_the_field_and_not_by_its_characters",
+      "src/exfat/read.rs::a_label_field_the_reader_cannot_read_as_a_name_is_named_rather_than_invented"
+    ],
+    "status": "verified"
+  },
+  {
+    "id": "EXFAT-1.00:7.3.3#label-characters",
+    "summary": "A label holds none of the characters a file name may not.",
+    "direction": "both",
+    "symbols": [
+      "src/exfat/read.rs::label_of"
+    ],
+    "tests": [
+      "src/exfat/materialize.rs::a_label_reserves_the_characters_a_name_does",
+      "src/exfat/read.rs::a_label_carrying_a_character_a_name_may_not_hold_is_named_and_handed_back"
+    ],
+    "status": "verified"
+  },
+  {
+    "id": "EXFAT-1.00:7.4.8#timestamp",
+    "summary": "A timestamp packs a date from 1980 to 2107 above a time of two-second units.",
+    "direction": "both",
+    "symbols": [
+      "src/exfat/ondisk/time.rs::pack_timestamp",
+      "src/exfat/ondisk/time.rs::unpack_timestamp"
+    ],
+    "tests": [
+      "src/exfat/ondisk/time.rs::the_two_words_pack_into_one_field_with_the_date_above_the_time",
+      "src/exfat/read.rs::a_time_the_encoding_does_not_define_is_named_where_the_entry_is_read",
+      "tests/exfat_oracle.rs::the_times_an_entry_records_are_the_instant_the_source_named"
+    ],
+    "status": "verified"
+  },
+  {
+    "id": "EXFAT-1.00:7.4.10#utc-offset",
+    "summary": "An offset is a signed count of quarter hours in seven bits, and the eighth says whether it is given. Where it is not, this crate reads the time as UTC.",
+    "direction": "both",
+    "symbols": [
+      "src/exfat/ondisk/time.rs::utc_offset_minutes"
+    ],
+    "tests": [
+      "src/exfat/ondisk/time.rs::an_offset_is_a_signed_count_of_quarter_hours",
+      "src/exfat/read.rs::a_zone_offset_moves_the_instant_and_an_absent_one_reads_as_utc"
+    ],
+    "status": "verified"
+  },
+  {
+    "id": "EXFAT-1.00:7.6.4#name-hash",
+    "summary": "A set holds a 16-bit rotating sum of its name after folding, so two names that differ in case alone have one hash.",
+    "direction": "both",
+    "symbols": [
+      "src/exfat/ondisk/csum.rs::name_hash",
+      "src/exfat/name.rs::place"
+    ],
+    "tests": [
+      "src/exfat/name.rs::the_hash_is_taken_over_the_folded_name_so_two_spellings_hash_alike",
+      "src/exfat/read.rs::a_name_hash_no_name_produces_is_named_where_no_checksum_covers_it",
+      "tests/exfat_oracle.rs::a_name_hash_no_name_produces_on_a_volume_this_crate_wrote_is_rejected"
+    ],
+    "status": "verified"
+  },
+  {
+    "id": "EXFAT-1.00:7.6.5#valid-data-length",
+    "summary": "The bytes of a file past the length that was written read as zeros. The written length is never past the declared one.",
+    "direction": "read",
+    "symbols": [
+      "src/exfat/read.rs::read_into"
+    ],
+    "tests": [
+      "src/exfat/read.rs::a_written_length_behind_a_declared_one_reads_as_zeros_and_stops_no_strict_read",
+      "src/exfat/read.rs::a_written_length_past_a_declared_one_is_a_contradiction_and_is_refused"
+    ],
+    "status": "verified"
+  },
+  {
+    "id": "EXFAT-1.00:7.7.3#name-units",
+    "summary": "A name is one to 255 UTF-16 units, fifteen to an entry.",
+    "direction": "both",
+    "symbols": [
+      "src/exfat/ondisk/dirent.rs::MAX_NAME_UNITS",
+      "src/exfat/ondisk/dirent.rs::NAME_UNITS_PER_ENTRY",
+      "src/exfat/ondisk/dirent.rs::MAX_NAME_ENTRIES"
+    ],
+    "tests": [
+      "src/exfat/ondisk/dirent.rs::a_name_is_carried_fifteen_units_at_a_time_and_the_longest_needs_seventeen_entries",
+      "src/exfat/name.rs::a_name_is_bounded_by_the_field_and_not_by_its_characters",
+      "tests/exfat_oracle.rs::names_beyond_ascii_are_the_names_the_checker_reads"
+    ],
+    "status": "verified"
+  },
+  {
+    "id": "EXFAT-1.00:7.7.3#name-characters",
+    "summary": "A name holds no control character and none of the nine marks the format lists.",
+    "direction": "both",
+    "symbols": [
+      "src/exfat/name.rs::place"
+    ],
+    "tests": [
+      "src/exfat/name.rs::a_name_the_format_cannot_hold_is_refused_by_name",
+      "src/exfat/read.rs::a_name_no_directory_can_hold_is_refused_where_the_reader_resolves_it"
+    ],
+    "status": "verified"
+  },
+  {
+    "id": "EXFAT-1.00:8.2#unknown-entries",
+    "summary": "A benign entry of an unknown type is passed over with its whole set. A critical one is reported, since the volume may mean something this crate does not read.",
+    "direction": "read",
+    "symbols": [
+      "src/exfat/read.rs::finish_benign_set"
+    ],
+    "tests": [
+      "src/exfat/read.rs::an_entry_of_a_critical_type_this_reader_does_not_know_is_named_and_a_benign_one_is_not",
+      "src/exfat/read.rs::a_benign_entry_this_reader_does_not_know_heads_a_set_it_passes_over_whole"
+    ],
+    "status": "verified"
+  },
+  {
+    "id": "EXFAT-1.00:9.5#directory-size",
+    "summary": "A directory is at most 256 mebibytes.",
+    "direction": "both",
+    "symbols": [
+      "src/exfat/model.rs::MAX_DIRECTORY_BYTES"
+    ],
+    "tests": [
+      "src/exfat/model.rs::a_directory_larger_than_the_format_holds_is_refused_by_path",
+      "src/exfat/read.rs::a_directory_longer_than_the_format_allows_one_is_refused"
+    ],
+    "status": "verified"
+  },
+  {
+    "id": "EXFATPROGS#default-geometry",
+    "summary": "The table, the heap, the clusters and the root of a volume are where mkfs.exfat puts them for the same size, sector size, cluster size and alignment.",
+    "direction": "write",
+    "symbols": [
+      "src/exfat/geometry.rs::plan_layout",
+      "src/exfat/geometry.rs::conventional_cluster_size"
+    ],
+    "tests": [
+      "tests/exfat_oracle.rs::the_planner_derives_the_geometry_the_baseline_derives",
+      "tests/exfat_oracle.rs::an_empty_volume_this_crate_writes_is_byte_identical_to_the_baseline"
+    ],
+    "status": "verified"
+  },
+  {
+    "id": "EXFATPROGS#deleted-set",
+    "summary": "A deleted set is the set that was there with the in-use bit of each entry cleared and nothing else changed.",
+    "direction": "read",
+    "symbols": [
+      "src/exfat/read/deleted.rs::DELETED_FILE"
+    ],
+    "tests": [
+      "tests/exfat_oracle.rs::a_deleted_set_is_the_set_that_was_there_less_its_in_use_bits"
+    ],
+    "status": "verified"
+  }
+]

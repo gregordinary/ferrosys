@@ -30,6 +30,9 @@ additions.
     is kept from the chunk it lies in.
 
   `ci/kani.sh` runs them under Kani.
+- A catalog of the exFAT rules the library applies, in `ci/catalog/`. Each has the clause of the
+  specification, or the tool it was observed in, with the code that applies it and the test that
+  holds it. `ci/catalog.sh` fails on a row whose code or test is not in the tree.
 
 ### Changed
 

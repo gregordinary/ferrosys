@@ -1,0 +1,17 @@
+{
+  "EXFAT-1.00": {
+    "kind": "document",
+    "title": "exFAT File System Specification",
+    "edition": "revision 1.00 of the file system, seventh release (2019-08-26), page of 2025-07-30",
+    "url": "https://raw.githubusercontent.com/MicrosoftDocs/win32/docs/desktop-src/FileIO/exfat-specification.md",
+    "retrieved": "2026-12-24",
+    "sha256": "09454c9663cbd7b33c6dfe3ad37baa1351779ad5ab73034c53fcf864ccdee825",
+    "terms": "CC BY 4.0"
+  },
+  "EXFATPROGS": {
+    "kind": "tool",
+    "title": "exfatprogs: mkfs.exfat, fsck.exfat, dump.exfat",
+    "version": "1.4.3",
+    "pinned_by": "ci/build-exfatprogs.sh"
+  }
+}
