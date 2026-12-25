@@ -827,8 +827,8 @@ struct ScannedInodes<'a> {
     in_use: &'a InodeUse,
 }
 
-/// Whether an inode is a regular file (`S_IFREG`). The `large_file` feature is scoped to
-/// these alone, which is the same scope the kernel and `e2fsck` apply it in.
+/// Whether an inode is a regular file (`S_IFREG`). `large_file` is the feature of a *file*
+/// past 2 GiB (the documentation's Super Block page), so it is asked of these alone.
 fn is_regular(inode: &Inode) -> bool {
     inode.mode & 0o170000 == 0o100000
 }
@@ -1440,7 +1440,9 @@ struct ExtentScanCtx {
 /// Where an external extent node's checksum tail sits, taken from the node's own
 /// declared capacity (`eh_max`), not from the block size. The tail follows the header and
 /// every entry slot the node declares room for, so a node that does not fill its block is
-/// read where its declared entries end. A capacity too large for the block is malformed; the
+/// read where its declared entries end (observed: `e2fsck` accepts a node declaring room for
+/// one entry fewer than its block holds with its checksum there, and faults it with the
+/// checksum in the block's last word). A capacity too large for the block is malformed; the
 /// block-filling offset is used then, which stays in bounds and reads back as a
 /// mismatch, so a crafted `eh_max` can neither move the tail out of the block nor pass
 /// verification.
@@ -1515,7 +1517,7 @@ pub enum ReadError {
     /// A directory entry names an inode number the filesystem does not have. Zero is the
     /// unused slot and names nothing, so this is a *nonzero* number past
     /// `s_inodes_count`: a reference to an inode that cannot exist, which is the
-    /// corruption `e2fsck` reports as "entry 'name' in / (2) has invalid inode #".
+    /// corruption `e2fsck` reports as "Entry 'g' in / (2) has invalid inode #" (observed).
     ///
     /// The entry's own name is not carried. It is bytes the image chose, and a fault
     /// about a reference is located by the directory holding it rather than by a name a
@@ -1915,7 +1917,8 @@ pub enum ReadError {
     /// Inode `inode` is in use — a directory entry names it, or it is the root — and it
     /// lies in a group whose descriptor marks its inodes uninitialized (`BG_INODE_UNINIT`),
     /// so none of them is in use. A scan examines no inode of such a group, so this is the
-    /// evidence that the flag hides inodes the tree holds.
+    /// evidence that the flag hides inodes the tree holds. `e2fsck` calls the entry's inode a
+    /// deleted or unused one (observed).
     #[error("inode {inode} is in use, in a group its descriptor marks as holding no inode in use")]
     #[non_exhaustive]
     InodeInUninitGroup {
@@ -1925,8 +1928,8 @@ pub enum ReadError {
     /// Group `group`'s descriptor carries the uninitialized flags `flags`, and the filesystem
     /// has neither `uninit_bg` nor `metadata_csum`, the features that give them a meaning. The
     /// flags are not honoured: the group's bitmaps and inodes are read as on any group. This
-    /// is the incoherence `e2fsck` reports as a descriptor marked uninitialized without the
-    /// feature set.
+    /// is the incoherence `e2fsck` reports as "Group descriptor 0 marked uninitialized without
+    /// feature set" (observed).
     #[error(
         "group {group}'s descriptor marks it uninitialized (flags {flags:#06x}) on a filesystem \
          without a feature defining the flag"
@@ -2174,8 +2177,8 @@ pub enum ReadError {
     },
     /// An inode carries the extent-format flag, but the superblock does not enable the
     /// `extent` feature, so the two disagree about how the inode maps its blocks. This is
-    /// the incoherence `e2fsck` reports as "inode is in extent format, but superblock is
-    /// missing EXTENTS feature".
+    /// the incoherence `e2fsck` reports as "Inode 13 has EXTENTS_FL flag set on filesystem
+    /// without extents support" (observed).
     #[error(
         "inode {inode} is in extent format, but the superblock does not enable the \
          extent feature"
@@ -2188,7 +2191,8 @@ pub enum ReadError {
     /// An inode names an external extended-attribute block (`i_file_acl`), but the
     /// superblock does not enable the `ext_attr` feature, so the feature word says the
     /// filesystem holds no attributes while an inode points at a block of them. This is
-    /// the incoherence `e2fsck` reports as "i_file_acl for inode N is B, should be zero".
+    /// the incoherence `e2fsck` reports as "i_file_acl for inode 13 (/f) is 100, should be zero"
+    /// (observed).
     #[error(
         "inode {inode} names attribute block {block}, but the superblock does not enable \
          the ext_attr feature"
@@ -2219,8 +2223,8 @@ pub enum ReadError {
     },
     /// A regular file is [`LARGE_FILE_MIN_SIZE`] or
     /// larger, but the superblock does not enable the `large_file` feature that describes
-    /// such a file. This is the incoherence `e2fsck` reports as "filesystem contains large
-    /// files, but lacks LARGE_FILE flag in superblock". The bound is on regular files
+    /// such a file. This is the incoherence `e2fsck` reports as "Filesystem contains large
+    /// files, but lacks LARGE_FILE flag in superblock" (observed). The bound is on regular files
     /// alone: a directory of any size leaves the feature unneeded.
     #[error(
         "inode {inode} is a {size}-byte regular file, but the superblock does not enable \
@@ -3655,7 +3659,8 @@ impl<R: Read + Seek> Reader<R> {
             }));
         }
         let block_size = 1024usize << sb.log_block_size;
-        // The inode size is a power of two from 128 up to the block size; an odd value
+        // The inode size is a power of two from 128 up to the block size (observed: the pinned
+        // `dumpe2fs` and `e2fsck` refuse a superblock giving 192 or 384); an odd value
         // such as 33-63 would give a descriptor stride the on-disk format never uses and
         // make every inode offset wrong, so it is rejected here rather than read into
         // garbage.
@@ -3739,9 +3744,9 @@ impl<R: Read + Seek> Reader<R> {
         // the divisor: a block count that leaves nothing past the first data block makes
         // the addressable span zero — the same every-loop-runs-no-times scan, reported
         // clean, that the two per-group guards above exist to refuse. The first data block
-        // has exactly one value per block size — the block holding the superblock — and
-        // the family's own library refuses any other before its tools look further, which
-        // is the precedent both refusals follow. The block count is compared against it
+        // has exactly one value per block size — the block holding the superblock — and the
+        // pinned `e2fsck` refuses any other by naming that one: "Superblock first_data_block =
+        // 0, should have been 1" (observed). The block count is compared against it
         // rather than against zero, because at a one-kibibyte block the canonical first
         // data block is one, and a block count of one then scans exactly as little as a
         // count of zero does.
@@ -3773,9 +3778,10 @@ impl<R: Read + Seek> Reader<R> {
         // the reader resolves and every inode a scan examines. A total below that product
         // hides the inodes past it — at zero, every one, the root included, so a scan
         // examines nothing and reports a clean filesystem, the zero-work shape the guards
-        // above refuse. A total above it names inodes no group holds. The family's own
-        // library refuses a superblock whose total is anything but the product, observed
-        // with the pinned `e2fsck` one inode either side of it, so this is refused here too.
+        // above refuse. A total above it names inodes no group holds. The pinned
+        // `dumpe2fs` and `e2fsck` refuse a superblock whose total is one either side of the
+        // product, "Inode count in superblock is 2047, should be 2048" (observed), and so does
+        // this.
         // The product is taken in 64 bits and checked there, so a geometry whose product
         // passes the field's 32-bit range is refused rather than wrapped onto a small total
         // that matches, and so is one that passes 64: the block count is a 64-bit field.
@@ -5163,8 +5169,9 @@ impl<R: Read + Seek> Reader<R> {
     /// table must lie within the group's own block range; `flex_bg` is the feature that
     /// permits packing them into the flex head instead, so the check does nothing when it
     /// is set. This is geometry, so it holds on the checksumless ext2 and ext3 images too,
-    /// and it is the placement rule `e2fsck` enforces as "bitmap for group N is not in
-    /// group". The values come from the descriptor already read; no block is fetched.
+    /// and the pinned `e2fsck` calls a descriptor that places one elsewhere corrupt, "bad block
+    /// for block bitmap", and goes on to a backup (observed). The values come from the
+    /// descriptor already read; no block is fetched.
     fn collect_metadata_placement_faults(
         &self,
         g: u32,
@@ -5361,11 +5368,10 @@ impl<R: Read + Seek> Reader<R> {
     /// root, and which of its logical blocks are interior index nodes.
     ///
     /// A hash tree's blocks fall into three roles — the root (always block 0), the
-    /// interior index nodes, and the leaves — and these are not positional. `mke2fs`
-    /// and the kernel grow a tree by filling leaves and allocate an interior node only
-    /// when the level above it overflows, so a foreign tree's interior nodes sit at
-    /// high logical blocks while its low blocks are leaves; this crate's own writer
-    /// places them right after the root instead. Following the root's index pointers
+    /// interior index nodes, and the leaves — and these are not positional. In a tree a
+    /// kernel grew or `e2fsck -D` rebuilt, the interior nodes are at high logical blocks and
+    /// the low ones are leaves (observed); this crate's own writer places them right after the
+    /// root. Following the root's index pointers
     /// down its `indirect_levels` levels names the interior nodes wherever they sit, so
     /// the two layouts read the same.
     ///
@@ -6760,7 +6766,7 @@ impl<R: Read + Seek> Reader<R> {
     /// A feature word is a promise about what the filesystem's structures look like, so an
     /// inode that carries a structure the word denies makes the image self-contradictory:
     /// a reader cannot tell which of the two to believe, and a kernel that trusts the word
-    /// reads the inode wrongly. Each rule here is one `e2fsck` enforces, and each has a
+    /// reads the inode wrongly. Each rule here is one `e2fsck` faults (observed), and each has a
     /// counterpart on the writing side, where the formatter refuses to emit the pair —
     /// these are what catch the same incoherence in an image this crate did not write.
     ///
@@ -6964,9 +6970,9 @@ impl<R: Read + Seek> Reader<R> {
     /// A hostile name carries a path separator or a NUL (see [`is_hostile_entry`]) and is
     /// impossible on a kernel-checked filesystem. A reference past `s_inodes_count` names
     /// an inode that cannot exist, which is what `e2fsck` reports as an entry with an
-    /// invalid inode number. [`read_dir`](Self::read_dir) refuses both, and reporting them
-    /// here is what finds them across the whole image without resolving anything — a
-    /// directory nothing ever lists is one no read would reach.
+    /// invalid inode number (observed). [`read_dir`](Self::read_dir) refuses both, and
+    /// reporting them here is what finds them across the whole image without resolving
+    /// anything — a directory nothing ever lists is one no read would reach.
     ///
     /// The blocks are walked here rather than through [`read_dir`](Self::read_dir), which
     /// is strict: it abandons a whole directory at its first bad record, and a directory
@@ -7453,7 +7459,8 @@ impl<R: Read + Seek> Reader<R> {
     /// not have. Here it does, so this is where the gate belongs. The ext4 documentation's
     /// inode table gives the block count's high half at 0x74 under `huge_file`, and the
     /// attribute block's at 0x76 under `64bit`, whose fields exist only when it is set (the
-    /// group descriptor and superblock pages).
+    /// group descriptor and superblock pages). The pinned `e2fsck` calls either word one that
+    /// should be zero without its feature (observed).
     ///
     /// Without those features the bytes are other fields, and a filesystem another system
     /// wrote may leave them non-zero. Read as high halves they would charge an inode for
@@ -7830,8 +7837,8 @@ impl<R: Read + Seek> Reader<R> {
     /// checked against the filesystem's block count.
     ///
     /// A *directory* is the exception, and is bounded by the blocks the image physically
-    /// holds. A directory is never sparse — the kernel materializes every logical block it
-    /// declares — so one claiming more blocks than the filesystem has is malformed
+    /// holds. A directory is never sparse — the pinned `e2fsck` faults one with a block its map
+    /// leaves out (observed) — so one claiming more blocks than the filesystem has is malformed
     /// whatever its size field says, and reading it as though it might be sparse would let
     /// a two-byte edit to `i_size` drive a map of billions of entries. That bound is
     /// loss-free on any well-formed image, where a directory's blocks are blocks that
@@ -10034,7 +10041,8 @@ impl<R: Read + Seek> Reader<R> {
     }
 
     /// The most levels below its root an index of this filesystem has: two with `large_dir`,
-    /// and one without.
+    /// and one without. Observed: `e2fsck` accepts the index of two levels the Linux kernel
+    /// builds under `large_dir`, and calls its root invalid once the feature is cleared.
     fn deepest_index(&self) -> u8 {
         if self.feature.incompat.bits() & INCOMPAT_LARGEDIR != 0 {
             DX_MAX_INDIRECT_LEVELS + 1
@@ -10768,8 +10776,10 @@ impl<R: Read + Seek> FsTree for Reader<R> {
     }
 
     /// In blocks: the filesystem's block count, and the free blocks its group descriptors
-    /// count. A driver keeps each group's count current as it allocates; the superblock's
-    /// total is a summary it writes back at unmount.
+    /// count. On a mounted filesystem after a `sync`, the Linux kernel had the groups' counts on
+    /// the disk as `statfs` gave them and the superblock's total still as it was before the
+    /// writes (observed), so the groups' are the ones to add up.
+    ///
     /// The unit is the block, or under `bigalloc` the cluster, which is what a group's free
     /// count counts there (observed: `dumpe2fs` reports sixteen free blocks for each free
     /// cluster the descriptors of a sixteen-block-cluster filesystem count).

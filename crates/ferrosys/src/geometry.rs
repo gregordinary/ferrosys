@@ -497,7 +497,7 @@ impl Layout {
     }
 
     /// Total blocks the per-group metadata occupies: superblock and descriptor
-    /// copies, bitmaps, and inode tables. The `s_overhead_clusters` field the
+    /// copies, bitmaps, and inode tables. The `s_overhead_blocks` field the
     /// superblock carries adds the internal journal's blocks on top of this.
     #[must_use]
     pub fn overhead_blocks(&self) -> u64 {

@@ -544,12 +544,14 @@ impl Inode {
             }
         };
 
-        // The word at 0x6c holds the high half of a *regular file's* size. Under every
-        // other file type it is `i_dir_acl` — a directory ACL pointer in ext2, reserved
-        // since — so an inode type that is not a regular file takes its size from the
-        // low word alone. Joining unconditionally would read a foreign directory's
-        // leftover pointer as four gigabytes of size per unit, and a walk would then try
-        // to map it.
+        // The word at 0x6c holds the high half of a *regular file's* size, and of a
+        // directory's under `large_dir`, which the reader joins since it has the feature
+        // words. The documentation's Index Nodes page gives its older name, `i_dir_acl`, and
+        // says it is usually zero. Where it is not, the pinned `e2fsck` calls it a word that
+        // should be zero in a directory without `large_dir`, and the pinned `debugfs` gives a
+        // symbolic link and a device the size their low word holds (observed). Joining it
+        // everywhere would read a leftover word as four gigabytes of size per unit, and a
+        // walk would then try to map it.
         let mode = get_u16(buf, 0x00);
         let size_hi = if mode & 0o170000 == 0o100000 {
             get_u32(buf, 0x6c)
@@ -565,8 +567,8 @@ impl Inode {
             links_count: get_u16(buf, 0x1a),
             // Joined whether or not `huge_file` says the upper bytes are a high half:
             // that is a question about the feature words, which this layer does not have.
-            // Without the feature they are ext2's `l_i_frag` and `l_i_fsize`, and the
-            // reader masks them off once it knows.
+            // Without the feature they are no part of the count, and the reader masks them
+            // off once it knows.
             blocks: join64(get_u32(buf, 0x1c), u32::from(get_u16(buf, 0x74))),
             flags: InodeFlags::from_bits(get_u32(buf, 0x20)),
             atime: decode_time(get_u32(buf, 0x08), extra(0x8c)),
@@ -575,8 +577,7 @@ impl Inode {
             crtime: decode_time(extra(Self::CRTIME_OFFSET), extra(0x94)),
             dtime: get_u32(buf, 0x14),
             generation: get_u32(buf, 0x64),
-            // The same, gated on `64bit` rather than on `huge_file`: without it 0x76 is
-            // `i_pad1`.
+            // The same, gated on `64bit` rather than on `huge_file`.
             file_acl: join64(get_u32(buf, 0x68), u32::from(get_u16(buf, 0x76))),
             extra_isize,
             block,

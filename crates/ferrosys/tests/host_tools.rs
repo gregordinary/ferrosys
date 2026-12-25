@@ -1292,6 +1292,36 @@ fn e2fsck_accepts_a_xattr_set_split_between_inode_and_block() {
 }
 
 #[test]
+fn an_attribute_that_fills_the_inode_to_its_end_stays_in_it() {
+    if !available("e2fsck") || !available("debugfs") {
+        return;
+    }
+    // The end of the inline list is a word of zeros, and the documentation leaves its length
+    // open. A 256-byte inode has 96 bytes past its own fields: the region's four-byte magic,
+    // `user.x`'s entry of 20 bytes and four for the end leave 68 for the value. One byte more
+    // is the block's.
+    let time = Timestamp::from_secs(FAKE_TIME as i64);
+    for (len, inline) in [(68, true), (69, false)] {
+        let src = TreeBuilder::new()
+            .file(
+                b"/f".to_vec(),
+                b"content".to_vec(),
+                Metadata::new(0o644, time),
+            )
+            .xattr(b"user.x".to_vec(), vec![b'v'; len]);
+        let file = format_file(src, 64 * MIB, options());
+        e2fsck_clean(file.path()).unwrap_or_else(|e| panic!("{len} bytes: {e}"));
+        let stat = debugfs_out(file.path(), "stat /f");
+        assert_eq!(
+            stat.contains("File ACL: 0\n"),
+            inline,
+            "{len} bytes:\n{stat}"
+        );
+        assert!(stat.contains(&format!("user.x ({len})")), "{stat}");
+    }
+}
+
+#[test]
 fn e2fsck_faults_an_attribute_block_naming_no_namespace_which_a_format_never_writes() {
     if !available("e2fsck") {
         return;
@@ -2308,6 +2338,112 @@ fn mke2fs_baseline_with(size: u64, extra: &[&str]) -> tempfile::NamedTempFile {
         .expect("spawn mke2fs");
     assert!(status.success(), "mke2fs baseline with {extra:?} failed");
     baseline
+}
+
+/// The words of block `block` of a filesystem of `block_size`-byte blocks.
+fn block_words(path: &Path, block: u64, block_size: u64) -> Vec<u32> {
+    read_at(path, block * block_size, block_size as usize)
+        .as_chunks()
+        .0
+        .iter()
+        .map(|&w| u32::from_le_bytes(w))
+        .collect()
+}
+
+#[test]
+fn the_resize_inode_maps_a_full_reservation_as_mke2fs_maps_it() {
+    if !available("mke2fs") || !available("debugfs") {
+        return;
+    }
+    // At 256 MiB of 4 KiB blocks the whole map is reserved, 1024 blocks, so every slot of the
+    // double-indirect block is taken: which slot a reserved block goes in is the rule, and the
+    // last one wraps to slot 0.
+    let mut o = options();
+    o.grow = GrowReservation::Max;
+    let ours = format_file(TreeBuilder::new(), 256 * MIB, o);
+    let baseline = tempfile::NamedTempFile::new().expect("temp");
+    baseline.as_file().set_len(256 * MIB).expect("truncate");
+    let status = tool("mke2fs")
+        .args(["-q", "-F", "-t", "ext4", "-b", "4096"])
+        .args(["-E", "resize=4294967295"])
+        .arg(baseline.path())
+        .status()
+        .expect("spawn mke2fs");
+    assert!(status.success(), "mke2fs failed");
+
+    // The inode's size and block count, and where its double-indirect block is, which is each
+    // formatter's own allocation.
+    let read = |path: &Path| -> (Vec<String>, Vec<u32>) {
+        let stat = debugfs_out(path, "stat <7>");
+        let after = |what: &str| -> String {
+            stat.split_once(what)
+                .and_then(|(_, rest)| rest.split(|c: char| !c.is_ascii_digit()).next())
+                .unwrap_or_else(|| panic!("no {what} in:\n{stat}"))
+                .to_string()
+        };
+        let map = after("(DIND):").parse().expect("a block number");
+        (
+            vec![after("Size: "), after("Blockcount: "), after("Links: ")],
+            block_words(path, map, 4096),
+        )
+    };
+    let (our_fields, our_slots) = read(ours.path());
+    let (their_fields, their_slots) = read(baseline.path());
+    assert_eq!(our_fields, their_fields, "size, blocks, links");
+    assert_eq!(our_slots, their_slots, "the double-indirect block's slots");
+    assert!(our_slots.iter().all(|&b| b != 0), "the map is full");
+    for &reserved in &our_slots {
+        assert_eq!(
+            block_words(ours.path(), u64::from(reserved), 4096),
+            block_words(baseline.path(), u64::from(reserved), 4096),
+            "the backups reserved block {reserved} lists"
+        );
+    }
+}
+
+#[test]
+fn a_block_mapped_journal_takes_each_indirect_block_before_the_data_it_maps() {
+    if !available("mke2fs") || !available("debugfs") {
+        return;
+    }
+    let ours = format_file(
+        TreeBuilder::new(),
+        64 * MIB,
+        block_mapped_options(Profile::Ext3, 1024),
+    );
+    let baseline = tempfile::NamedTempFile::new().expect("temp");
+    baseline.as_file().set_len(64 * MIB).expect("truncate");
+    let status = tool("mke2fs")
+        .args(["-q", "-F", "-t", "ext3", "-b", "1024"])
+        .arg(baseline.path())
+        .status()
+        .expect("spawn mke2fs");
+    assert!(status.success(), "mke2fs failed");
+
+    // `debugfs stat` lists a file's blocks in the order the map is walked: `(0-11):786-797,
+    // (IND):798, (12-267):799-1054`. Where the file starts is each formatter's allocation, and
+    // so is a run cut short by a group's own blocks, so the runs are joined and what is held is
+    // the first logical block of each and the map blocks between them.
+    let order = |path: &Path| -> Vec<String> {
+        let stat = debugfs_out(path, "stat <8>");
+        let blocks = stat.split_once("BLOCKS:").expect("a block list").1;
+        let mut out: Vec<String> = Vec::new();
+        let mut in_data = false;
+        for item in blocks.lines().take_while(|l| !l.starts_with("TOTAL")) {
+            for run in item.split(", ").filter(|r| r.starts_with('(')) {
+                let label = &run[1..run.find(')').expect("a closing parenthesis")];
+                let data = label.starts_with(|c: char| c.is_ascii_digit());
+                if !(data && in_data) {
+                    out.push(label.split('-').next().unwrap_or(label).to_string());
+                }
+                in_data = data;
+            }
+        }
+        out
+    };
+    let (ours, theirs) = (order(ours.path()), order(baseline.path()));
+    assert_eq!(theirs[..6], ["0", "IND", "12", "DIND", "IND", "268"]);
+    assert_eq!(ours, theirs);
 }
 
 /// A `dumpe2fs -h` field's value as text — for the volume name and other non-numeric

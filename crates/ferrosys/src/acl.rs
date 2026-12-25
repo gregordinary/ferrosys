@@ -2,10 +2,10 @@
 //!
 //! An ACL is a set of permission entries beyond the owner/group/other mode bits. It
 //! travels as the value of the `system.posix_acl_access` or `system.posix_acl_default`
-//! extended attribute, and the bytes that value holds are the version-2
-//! `posix_acl_xattr` structure the `getxattr`/`setxattr` boundary uses: a 4-byte version
-//! header (`a_version = 2`) followed by fixed 8-byte entries, each carrying an id field
-//! even for the tags that identify nobody. [`Acl::encode`] produces that byte form and
+//! extended attribute, and the bytes that value holds are the version-2 form
+//! `getxattr` returns and `setxattr` takes (observed on Linux): a 4-byte header giving the
+//! version, 2, followed by fixed 8-byte entries, each carrying an id field even for the tags
+//! that identify nobody. [`Acl::encode`] produces that byte form and
 //! [`Acl::decode`] parses it back.
 //!
 //! That is the form an [`Acl`] takes everywhere outside a filesystem — in a host tree, in
@@ -22,12 +22,11 @@ use crate::bytes::{get_u16, get_u32};
 #[cfg(any(feature = "ext", feature = "btrfs"))]
 use crate::xattr::Xattr;
 
-/// The version of the `posix_acl_xattr` form used at the `getxattr`/`setxattr`
-/// boundary, which is what an archive carries in a binary `system.posix_acl_*`
-/// attribute.
+/// The version of the form used at the `getxattr`/`setxattr` boundary, which is what an
+/// archive carries in a binary `system.posix_acl_*` attribute.
 const XATTR_ACL_VERSION: u32 = 0x0002;
 
-/// The size of one version-2 `posix_acl_xattr_entry`: tag, permissions, and an id that
+/// The size of one version-2 entry: tag, permissions, and an id that
 /// is present even for the tags that do not use one.
 const XATTR_ENTRY_LEN: usize = 8;
 
@@ -35,7 +34,8 @@ const XATTR_ENTRY_LEN: usize = 8;
 /// the tags that identify no particular user or group.
 const ACL_UNDEFINED_ID: u32 = u32::MAX;
 
-// The tag values POSIX gives the six qualifiers (`ACL_USER_OBJ` … `ACL_OTHER`). Every
+// The numbers the six qualifiers acl(5) names (`ACL_USER_OBJ` … `ACL_OTHER`) have in an
+// encoded ACL. Linux takes these and returns them, and refuses another (observed). Every
 // encoding of an ACL writes these same numbers; they are shared with the encodings a
 // family stores rather than restated by each.
 pub(crate) const TAG_USER_OBJ: u16 = 0x01;
@@ -151,8 +151,9 @@ impl AclQualifier {
         })
     }
 
-    /// The sort key that puts entries in canonical POSIX order: by tag, then by id
-    /// within the named-user and named-group runs.
+    /// The sort key of the canonical order: by tag, and by id within the named users and
+    /// within the named groups. Linux refuses entries out of tag order and takes ids in any
+    /// order (observed), so the ascending ids are this crate's own form.
     fn sort_key(self) -> (u16, u32) {
         let (tag, id) = self.tag_and_id();
         (tag, id.unwrap_or(0))
@@ -220,8 +221,10 @@ impl Acl {
         &self.entries
     }
 
-    /// Check the required-entry and mask rules the kernel enforces, over `entries` in
-    /// canonical order, where two entries for one id are side by side.
+    /// Check `entries` against what acl(5) calls a valid ACL: one entry each for the owner, the
+    /// owning group and others, at most one mask, a mask wherever a user or group is named, and
+    /// no user or group named twice. They are in canonical order, where two entries for one id
+    /// are side by side.
     fn validate(entries: &[AclEntry]) -> Result<(), AclError> {
         let count =
             |pred: fn(&AclQualifier) -> bool| entries.iter().filter(|e| pred(&e.who)).count();
@@ -266,8 +269,8 @@ impl Acl {
             };
             named = true;
             // The encoding spells "no id" as `u32::MAX`, so a named entry carrying it is
-            // one the kernel's own parser refuses (`EINVAL`) — exactly the
-            // ACL-the-kernel-cannot-parse state this type exists to make unrepresentable.
+            // one `setxattr` refuses (`EINVAL`, observed): an ACL no host takes, which this
+            // type makes unrepresentable.
             if id == ACL_UNDEFINED_ID {
                 return Err(AclError::UndefinedId { tag });
             }
@@ -281,7 +284,7 @@ impl Acl {
         Ok(())
     }
 
-    /// Encode to the version-2 `posix_acl_xattr` bytes: the version header then one
+    /// Encode to the version-2 bytes: the version header then one
     /// fixed 8-byte entry per ACL entry, each carrying an id — a real one for a named
     /// user or group, `ACL_UNDEFINED_ID` for the four tags that identify nobody in
     /// particular.
@@ -305,7 +308,7 @@ impl Acl {
         out
     }
 
-    /// Parse the version-2 `posix_acl_xattr` form into an ACL, revalidating the result.
+    /// Parse the version-2 form into an ACL, revalidating the result.
     ///
     /// This is the form `getxattr` returns and an archive stores in a binary
     /// `system.posix_acl_access` or `system.posix_acl_default` attribute: a 4-byte
@@ -586,7 +589,7 @@ mod tests {
         // The bytes `getxattr` returns for the sample ACL: version 2, then fixed 8-byte
         // entries whose id field is `ACL_UNDEFINED_ID` on every tag but the named user.
         let v2: Vec<u8> = vec![
-            0x02, 0x00, 0x00, 0x00, // a_version = 2
+            0x02, 0x00, 0x00, 0x00, // version 2
             0x01, 0x00, 0x07, 0x00, 0xff, 0xff, 0xff, 0xff, // USER_OBJ rwx
             0x02, 0x00, 0x06, 0x00, 0xe8, 0x03, 0x00, 0x00, // USER 1000 rw-
             0x04, 0x00, 0x05, 0x00, 0xff, 0xff, 0xff, 0xff, // GROUP_OBJ r-x
@@ -604,7 +607,7 @@ mod tests {
         // The same hand-written bytes the decode test consumes: every entry eight bytes
         // wide, the four tags that identify nobody carrying ACL_UNDEFINED_ID.
         let expected: Vec<u8> = vec![
-            0x02, 0x00, 0x00, 0x00, // a_version = 2
+            0x02, 0x00, 0x00, 0x00, // version 2
             0x01, 0x00, 0x07, 0x00, 0xff, 0xff, 0xff, 0xff, // USER_OBJ rwx
             0x02, 0x00, 0x06, 0x00, 0xe8, 0x03, 0x00, 0x00, // USER 1000 rw-
             0x04, 0x00, 0x05, 0x00, 0xff, 0xff, 0xff, 0xff, // GROUP_OBJ r-x

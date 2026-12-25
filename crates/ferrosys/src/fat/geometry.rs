@@ -45,18 +45,14 @@ const DIR_ENTRY_BYTES: u64 = DIR_ENTRY_SIZE as u64;
 
 /// The most clusters a FAT12 volume may hold.
 ///
-/// The three above it up to `0xFF6` are not reserved by the format, and a count of 4085 or
-/// 4086 would be read as FAT16 by the specification and as FAT12 by Windows — see
-/// [`GeometryError::AmbiguousClusterCount`]. The largest count no driver disputes is this
-/// one.
+/// The specification's own bound: a FAT12 volume has fewer than 4085 clusters.
 pub const MAX_CLUSTERS_FAT12: u32 = 4084;
 
 /// The fewest clusters a FAT16 volume may hold.
 ///
-/// The specification's own threshold is 4085, but Windows reads anything below 4087 as
-/// FAT12, so the two counts in between are refused rather than written — a volume there is
-/// read as two different filesystems by two mainstream drivers, and nothing can be put in
-/// an image to settle it.
+/// The specification's own threshold is 4085. It asks a formatter to keep well clear of it,
+/// because drivers exist that count a cluster or more differently, and the pinned `mkfs.fat`
+/// writes nothing at 4085 or 4086 (observed). See [`GeometryError::AmbiguousClusterCount`].
 pub const MIN_CLUSTERS_FAT16: u32 = 4087;
 
 /// The most clusters a FAT16 volume may hold. Entries `0xFFF7` and above are reserved for
@@ -65,10 +61,9 @@ pub const MAX_CLUSTERS_FAT16: u32 = 65524;
 
 /// The fewest clusters a FAT32 volume holds without an explicit acknowledgement.
 ///
-/// A volume below it is read as FAT32 by every mainstream driver all the same, because they
-/// recognize FAT32 by a zero 16-bit table size before counting anything. So it is refused
-/// by default and reachable through [`FatTypeRequest::UndersizedFat32`], rather than
-/// refused outright or written silently.
+/// A volume below it, with the zero 16-bit table size of a FAT32 volume, is read as FAT32 by
+/// the Linux kernel, `fsck.fat` and mtools (observed at 4,000 and at 20,000 clusters). The
+/// planner writes one where [`FatTypeRequest::UndersizedFat32`] asks for it.
 pub const MIN_CLUSTERS_FAT32: u32 = 65525;
 
 /// The most clusters a FAT32 volume may hold. A FAT32 entry is 28 bits wide, and the top
@@ -79,9 +74,8 @@ pub const MAX_CLUSTERS_FAT32: u32 = 268_435_445;
 
 /// The largest allocation unit this crate writes, in bytes.
 ///
-/// The format's own guidance is that a cluster of 64 KiB or more misbehaves, because more
-/// than one widely deployed driver holds a cluster's byte count in sixteen bits. A reader
-/// accepts a larger cluster; a writer does not create one.
+/// The specification's bound: a cluster of more than 32 KiB does not work properly, and no
+/// volume is to be given one. A reader accepts a larger cluster; a writer does not create one.
 pub const MAX_BYTES_PER_CLUSTER: u32 = 32_768;
 
 /// The volume size at or above which [`FatTypeRequest::Auto`] selects FAT32 outright rather
@@ -89,7 +83,8 @@ pub const MAX_BYTES_PER_CLUSTER: u32 = 32_768;
 pub(crate) const FAT32_AUTO_THRESHOLD_BYTES: u64 = 512 * 1024 * 1024;
 
 /// The volume size, in sectors, at or below which the cluster alignment of the reserved,
-/// root, and table regions is skipped.
+/// root, and table regions is skipped. It is where the pinned `mkfs.fat` begins to align them:
+/// it does not at 8192 sectors and does at 8224, one track more (observed).
 const ALIGNMENT_THRESHOLD_SECTORS: u32 = 8192;
 
 /// Which reserved sector holds the FAT32 information sector. Every FAT32 volume in
@@ -175,8 +170,9 @@ impl FatType {
     ///
     /// Both thresholds are exclusive below, which is the reading a transcription from prose
     /// gets wrong, and the off-by-one at either is the canonical FAT defect. A count of 4085
-    /// or 4086 answers `Fat16` here, agreeing with the specification and with Linux; this
-    /// crate never writes one, and a reader that meets one says so
+    /// or 4086 answers `Fat16` here, as the specification has it and as the Linux kernel,
+    /// `fsck.fat` and mtools read one (observed); this crate never writes one, and a reader
+    /// that meets one says so
     /// ([`GeometryError::AmbiguousClusterCount`]).
     #[must_use]
     pub const fn of_cluster_count(clusters: u32) -> FatType {
@@ -205,16 +201,14 @@ pub enum FatTypeRequest {
     Exactly(FatType),
     /// FAT32 even where the volume holds fewer than [`MIN_CLUSTERS_FAT32`] clusters.
     ///
-    /// Such a volume is not conformant and is read as FAT32 everywhere regardless, since
-    /// every mainstream driver recognizes the type by a zero 16-bit table size before it
-    /// counts a cluster. That combination — works everywhere, satisfies nothing — is why it
-    /// is neither refused outright nor produced without being asked for.
+    /// Such a volume is outside the specification, and the Linux kernel, `fsck.fat` and mtools
+    /// read it as FAT32 (observed), by its zero 16-bit table size. So it is written where it
+    /// is asked for by name.
     ///
-    /// The acknowledgement names FAT32 rather than taking a type because FAT32 is the only
-    /// type with a readable region below its minimum. A FAT16 volume with fewer than
-    /// [`MAX_CLUSTERS_FAT12`]` + 1` clusters is not a non-conformant FAT16: it is a volume
-    /// every driver reads as FAT12, resolving every chain through a table of the wrong
-    /// entry width.
+    /// The acknowledgement names FAT32 because FAT32 is the only type with a readable region
+    /// below its minimum. A volume of [`MAX_CLUSTERS_FAT12`] clusters or fewer with a 16-bit
+    /// table size is a FAT12 one, and a table of 16-bit entries in it would have every chain
+    /// followed through entries of the wrong width.
     UndersizedFat32,
 }
 
@@ -279,9 +273,8 @@ pub enum GeometryError {
         /// The size requested, in sectors.
         sectors_per_cluster: u32,
     },
-    /// The allocation unit exceeds [`MAX_BYTES_PER_CLUSTER`]. More than one widely deployed
-    /// driver holds a cluster's byte count in sixteen bits, so a larger one is refused
-    /// rather than written for a driver to truncate.
+    /// The allocation unit exceeds [`MAX_BYTES_PER_CLUSTER`], which the specification says no
+    /// volume is to do.
     #[error("cluster of {bytes} bytes exceeds the {limit} a driver is guaranteed to handle")]
     #[non_exhaustive]
     ClusterTooLarge {
@@ -385,14 +378,15 @@ pub enum GeometryError {
         /// The largest cluster size the planner was allowed to try.
         sectors_per_cluster: u32,
     },
-    /// The parameters reach a cluster count that two mainstream drivers read as two
-    /// different filesystems, and the request left the planner nothing to move.
+    /// The parameters reach a cluster count too near the one that divides FAT12 from FAT16,
+    /// and the request left the planner nothing to move.
     ///
-    /// A count of 4085 or 4086 is FAT16 to the specification and to Linux, and FAT12 to
-    /// Windows. A file allocation table is a packed array whose entry width differs between
-    /// the two, so one of those readers resolves every chain past the second cluster to
-    /// nonsense. Nothing written into the image settles it, because no driver reads a type
-    /// from the image.
+    /// A count of 4085 or 4086 is FAT16 to the specification, which also warns that drivers
+    /// exist whose own count or threshold is off by a little, and asks a formatter to keep
+    /// clear of the dividing line. A driver that takes such a volume as FAT12 reads its table
+    /// through entries of the wrong width, and nothing in the image can tell it otherwise,
+    /// since the type is the count's alone. The pinned `mkfs.fat` refuses both counts
+    /// (observed), and so does this crate.
     ///
     /// [`FatTypeRequest::Auto`] and [`FatTypeRequest::Exactly`]`(`[`FatType::Fat12`]`)`
     /// never reach this: the planner shortens the filesystem by a cluster or two and
@@ -400,9 +394,9 @@ pub enum GeometryError {
     /// was already given. Only a request for FAT16 at this count does, because the way out
     /// of the range in that direction needs a larger volume.
     #[error(
-        "a FAT16 of {clusters} clusters is read as FAT12 by Windows and as FAT16 by Linux; \
-         {low} to {high} clusters cannot be written unambiguously, so the volume must be \
-         large enough for {high_plus_one} or the type must be FAT12"
+        "a FAT16 of {clusters} clusters is too near the count that divides it from FAT12, and \
+         some drivers may read it as either; {low} to {high} clusters are not written, so the \
+         volume must be large enough for {high_plus_one} or the type must be FAT12"
     )]
     #[non_exhaustive]
     AmbiguousClusterCount {
@@ -844,23 +838,21 @@ fn candidate(
 
 /// The cluster size convention starts from for a volume of `sectors` sectors.
 ///
-/// FAT32 follows the table Microsoft's own formatter uses, keyed on the sector count; the
-/// smaller two start at four sectors and grow from there if nothing fits. The planner
-/// doubles from here, so this is a floor rather than a choice.
+/// FAT32 starts from the specification's table for it, `DskTableFAT32`, read by the volume's own
+/// sector count at every sector size, as the pinned `mkfs.fat` reads it (observed). The table
+/// refuses a volume below 66,600 sectors, where a FAT32 is undersized, and `mkfs.fat` starts at
+/// one sector there (observed). FAT12 and FAT16 start at four sectors, as they do there
+/// (observed). The planner doubles from here, so this is the least it tries.
 const fn starting_cluster_size(fat32: bool, sectors: u64) -> u32 {
     if !fat32 {
         return 4;
     }
-    if sectors > 32 * 1024 * 1024 * 2 {
-        64
-    } else if sectors > 16 * 1024 * 1024 * 2 {
-        32
-    } else if sectors > 8 * 1024 * 1024 * 2 {
-        16
-    } else if sectors > 260 * 1024 * 2 {
-        8
-    } else {
-        1
+    match sectors {
+        0..=532_480 => 1,
+        532_481..=16_777_216 => 8,
+        16_777_217..=33_554_432 => 16,
+        33_554_433..=67_108_864 => 32,
+        _ => 64,
     }
 }
 
@@ -897,8 +889,8 @@ const fn backup_boot_sector(reserved: u32) -> Option<u16> {
 ///   the request permits.
 /// - [`GeometryError::ClustersBelowMinimum`] and [`GeometryError::ClustersAboveMaximum`]
 ///   when a requested type is not what the geometry reaches.
-/// - [`GeometryError::AmbiguousClusterCount`] when FAT16 was requested at a count two
-///   mainstream drivers read differently.
+/// - [`GeometryError::AmbiguousClusterCount`] when FAT16 was requested at a count too near
+///   the one that divides it from FAT12.
 pub fn plan_layout(request: &PlanRequest) -> Result<FatLayout, GeometryError> {
     let &PlanRequest {
         volume_bytes,
@@ -1374,22 +1366,19 @@ pub(crate) fn layout_from_boot(boot: &BootSector) -> Result<FatLayout, BootDefec
         return Err(defect("BPB_SecPerClus", u64::from(spc)));
     }
 
-    // The type. The cluster count decides it, with one exception that is not a deviation
-    // from the rule so much as the order the rule is applied in: a zero 16-bit table size is
-    // what every mainstream driver recognizes FAT32 by, and it is tested *before* anything
-    // is counted. So a FAT32 volume below the cluster minimum — which a formatter will write
-    // when asked directly — is read as FAT32 everywhere despite a count that would otherwise
-    // derive to FAT16. Classifying it by the count alone would name a filesystem no driver
-    // sees, and would read every chain through a table of the wrong entry width.
+    // The type. The cluster count decides it, except that a zero 16-bit table size is a FAT32
+    // volume whatever the count: the Linux kernel, `fsck.fat` and mtools each read one of
+    // 4,000 clusters as FAT32 (observed), and `mkfs.fat` writes one when asked for it. The
+    // count alone would derive to FAT12 or FAT16 there, and would read every chain through a
+    // table of the wrong entry width.
     //
     // The two tests meet where a 12/16 tail counts into the FAT32 band, and that shape is
     // refused rather than derived: the tail says the volume is not FAT32, so a count only
     // FAT32 addresses means the two halves of the header describe different filesystems.
     // Deriving `Fat32` there would set the entry width to 32 bits over a table the parameter
     // block sizes for 16, and would produce a layout no planner reaches — the FAT32 type
-    // beside the fixed root region only the other two have. Linux refuses the same bytes,
-    // reaching it from the other side: it takes "is it FAT32" from the table size, sets the
-    // width to sixteen, and then finds the count above what sixteen bits address.
+    // beside the fixed root region only the other two have. The Linux kernel, `fsck.fat` and
+    // mtools refuse such a volume too (observed at 70,000 clusters).
     let fat_type = match boot.tail {
         BootSectorTail::Fat32 { .. } => FatType::Fat32,
         BootSectorTail::Fat1216 { .. } => match FatType::of_cluster_count(clusters) {
@@ -1771,8 +1760,7 @@ mod tests {
 
     #[test]
     fn an_undersized_fat32_needs_the_acknowledgement() {
-        // Small enough that FAT32 is far below its cluster minimum, and every mainstream
-        // driver reads it as FAT32 all the same.
+        // Small enough that FAT32 is far below its cluster minimum.
         let base = PlanRequest::new(8 << 20)
             .cluster_size(ClusterSize::Sectors(1))
             .reserved_sectors(ReservedSectors::Count(32));
@@ -1798,8 +1786,8 @@ mod tests {
     #[test]
     fn there_is_no_acknowledgement_for_an_undersized_fat16() {
         // A FAT16 below the FAT12 ceiling is not a non-conformant FAT16: it is a volume
-        // every driver reads through a 12-bit table. There is no opt-in, and the refusal is
-        // the only answer.
+        // the specification reads through a 12-bit table. There is no opt-in, and the refusal
+        // is the only answer.
         let err = plan_layout(
             &PlanRequest::new(1 << 20)
                 .cluster_size(ClusterSize::Sectors(1))

@@ -26,6 +26,9 @@ additions.
 
 ### Changed
 
+- The errors for a FAT volume of 4085 or 4086 clusters say that the count is too near the one that
+  divides FAT12 from FAT16, as the format's specification warns. Which volumes are refused is
+  unchanged.
 - `format` writes two families' images with other bytes than 0.10.1, as the releases the gates
   compare with do: e2fsprogs 1.47.4 and btrfs-progs 7.3.
   - An ext4 block group that holds a copy of the superblock has its block bitmap written, with its

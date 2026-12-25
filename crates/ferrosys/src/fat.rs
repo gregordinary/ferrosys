@@ -17,15 +17,15 @@
 //!
 //! Two consequences are worth knowing before reading anything else here:
 //!
-//! - A count of 4085 or 4086 clusters is FAT16 to the specification and to Linux, and FAT12
-//!   to Windows. This crate never writes one — the planner shortens the filesystem by a
-//!   cluster or two and produces the largest count neither disputes — and
-//!   [`FatType::of_cluster_count`] answers `Fat16` for one it is shown, agreeing with the
-//!   specification.
-//! - A FAT32 volume below [`MIN_CLUSTERS_FAT32`] clusters is non-conformant and is read as
-//!   FAT32 by every mainstream driver all the same, since they recognize the type by a zero
-//!   16-bit table size before counting anything. It is refused by default and produced on
-//!   request through [`FatTypeRequest::UndersizedFat32`].
+//! - A count of 4085 or 4086 clusters is FAT16, and so near the count that divides it from
+//!   FAT12 that the specification asks a formatter to keep clear of it, because some drivers
+//!   count a little differently. This crate never writes one: the planner shortens the
+//!   filesystem by a cluster or two and produces the largest FAT12.
+//!   [`FatType::of_cluster_count`] answers `Fat16` for one it is shown, as the Linux kernel,
+//!   `fsck.fat` and mtools do (observed).
+//! - A FAT32 volume below [`MIN_CLUSTERS_FAT32`] clusters is outside the specification, and
+//!   those three read it as FAT32 (observed), by its zero 16-bit table size. It is refused by
+//!   default and produced on request through [`FatTypeRequest::UndersizedFat32`].
 //!
 //! # What a FAT volume cannot carry
 //!

@@ -1459,6 +1459,91 @@ mod tests {
     }
 
     #[test]
+    fn a_list_the_kernel_refuses_is_refused_and_one_it_takes_out_of_id_order_is_read() {
+        // Each value is a version-2 list, set on a file and decoded. The kernel is the oracle
+        // for what a list is: what it refuses, `Acl::decode` refuses. It answers `EOPNOTSUPP`
+        // to a version it does not know and `EINVAL` to the rest.
+        const NOBODY: u32 = u32::MAX;
+        let list = |version: u32, entries: &[(u16, u16, u32)]| {
+            let mut bytes = version.to_le_bytes().to_vec();
+            for &(tag, perm, id) in entries {
+                bytes.extend(tag.to_le_bytes());
+                bytes.extend(perm.to_le_bytes());
+                bytes.extend(id.to_le_bytes());
+            }
+            bytes
+        };
+        // The tags, as acl(5) names them: owner, user, owning group, group, mask, other.
+        let (owner, group, other) = ((1, 6, NOBODY), (4, 4, NOBODY), (0x20, 0, NOBODY));
+        let mask = (0x10, 4, NOBODY);
+        let taken = [
+            ("a minimal list", list(2, &[owner, group, other])),
+            (
+                "named users in descending id order",
+                list(2, &[owner, (2, 4, 1001), (2, 4, 1000), group, mask, other]),
+            ),
+            (
+                "named groups in descending id order",
+                list(2, &[owner, group, (8, 4, 1001), (8, 4, 1000), mask, other]),
+            ),
+        ];
+        let refused = [
+            ("another version", list(1, &[owner, group, other])),
+            ("no owner", list(2, &[group, other])),
+            ("no owning group", list(2, &[owner, other])),
+            ("no other", list(2, &[owner, group])),
+            ("two owners", list(2, &[owner, owner, group, other])),
+            ("tags out of order", list(2, &[owner, other, group])),
+            (
+                "a user ahead of the owner",
+                list(2, &[(2, 4, 1000), owner, group, mask, other]),
+            ),
+            (
+                "a named user and no mask",
+                list(2, &[owner, (2, 4, 1000), group, other]),
+            ),
+            (
+                "a named user with the undefined id",
+                list(2, &[owner, (2, 4, NOBODY), group, mask, other]),
+            ),
+            (
+                "an unknown tag",
+                list(2, &[owner, group, mask, other, (0x40, 4, NOBODY)]),
+            ),
+            (
+                "a permission bit past the three",
+                list(2, &[(1, 8, NOBODY), group, other]),
+            ),
+        ];
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let file = dir.path().join("f");
+        std::fs::write(&file, b"x").expect("write");
+        let set = |value: &[u8]| {
+            let none = rustix::fs::XattrFlags::empty();
+            rustix::fs::lsetxattr(&file, "system.posix_acl_access", value, none)
+        };
+        if let Err(e) = set(&taken[1].1) {
+            // A filesystem holding no lists, or a user namespace that maps neither id.
+            eprintln!("SKIPPED: {} holds no such list: {e}", file.display());
+            return;
+        }
+        for (what, value) in &taken {
+            set(value).unwrap_or_else(|e| panic!("{what}: the kernel answered {e}"));
+            let read = Acl::decode(value).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert!(read.is_some(), "{what}");
+        }
+        for (what, value) in &refused {
+            let answer = match *what {
+                "another version" => rustix::io::Errno::OPNOTSUPP,
+                _ => rustix::io::Errno::INVAL,
+            };
+            assert_eq!(set(value), Err(answer), "{what}");
+            assert!(Acl::decode(value).is_err(), "{what} was read");
+        }
+    }
+
+    #[test]
     fn extended_attributes_are_carried_in_name_order_and_an_acl_keeps_its_boundary_form() {
         use crate::acl::{AclEntry, AclQualifier};
 

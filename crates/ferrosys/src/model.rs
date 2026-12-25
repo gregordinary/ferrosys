@@ -391,8 +391,7 @@ pub enum ModelError {
     /// terminator, hiding every attribute after it), carrying an embedded NUL (which the
     /// syscall boundary reads as the name's end), or duplicated within one entry's set
     /// (a state `setxattr(2)` cannot produce: it replaces an attribute of the same name).
-    /// It is rejected rather than written
-    /// into a set the kernel, `e2fsck`, and this crate's own reader would each misread.
+    /// A name stands for one attribute, so such a set describes no file, and it is refused.
     #[error(
         "entry {} has an invalid extended attribute name ({reason}): {}",
         crate::escape::printable(.path),

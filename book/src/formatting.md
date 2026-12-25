@@ -840,18 +840,18 @@ A volume another tool wrote can hold a larger directory. The reader reads it who
 Linux kernel does, and reports `ReadError::DirectoryTooLong`. A strict read refuses it, and
 a scan names it.
 
-### Two cluster counts cannot be written unambiguously
+### Two cluster counts are never written
 
-A volume of 4085 or 4086 clusters is FAT16 to the specification and to Linux, and FAT12 to
-Windows. A file allocation table is a packed array whose entry width differs between the
-two. One of those readers therefore resolves every chain past the second cluster to
-nonsense. Nothing written into an image settles it, because no driver reads a type from an
-image.
+A FAT volume of 4085 clusters or more is FAT16, and one of fewer is FAT12. The specification
+warns that some drivers count a little differently, and asks a formatter to keep clear of the
+dividing line. A driver that takes a FAT16 as FAT12 reads its allocation table through entries
+of the wrong width. Every chain it follows then leads to the wrong place. Nothing in the image can tell
+it otherwise, because the type is the count's alone.
 
-So the planner never emits one. It declares the largest count no driver disputes, and
-leaves the few clusters between unused. A request for FAT16 at such a count is a typed
-error naming the range. Stepping down would produce a FAT12, and there is nothing else to
-move.
+So the planner writes neither 4085 nor 4086 clusters, and `mkfs.fat` writes neither as well. It
+declares the largest FAT12 there is, and leaves the few clusters between unused. A request for
+FAT16 at such a count is a typed error naming the range. Stepping down would produce a FAT12,
+and there is nothing else to move.
 
 ### Names, and why an unrepresentable one is refused
 

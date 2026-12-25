@@ -147,7 +147,8 @@ pub struct ExtentLeaf {
     pub len: u16,
     /// First physical block of the run (`ee_start_lo` + `ee_start_hi`).
     pub start: u64,
-    /// Whether the run holds valid data. An uninitialized run reads back as zeros
+    /// Whether the run holds valid data. An uninitialized run reads back as zeros, which is
+    /// how fallocate(2) describes one and what the Linux kernel gives (observed),
     /// and is encoded with a length past `32768`; the images this crate writes use
     /// initialized runs only.
     pub initialized: bool,

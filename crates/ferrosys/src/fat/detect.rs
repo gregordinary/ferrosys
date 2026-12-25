@@ -246,10 +246,9 @@ mod tests {
 
     #[test]
     fn an_undersized_fat32_is_classified_as_fat32_and_not_by_its_count() {
-        // A FAT32 below its cluster minimum has a count that derives to FAT16, and every
-        // mainstream driver reads it as FAT32 all the same, because a zero 16-bit table size
-        // is what they test first. Classifying it by the count would name a filesystem
-        // nothing sees.
+        // A FAT32 below its cluster minimum has a count that derives to FAT16, and its zero
+        // 16-bit table size is what the Linux kernel, `fsck.fat` and mtools read it as FAT32
+        // by (observed). Classifying it by the count would name a filesystem none of them sees.
         let (sector, _) = sector_for(
             &PlanRequest::new(8 << 20)
                 .cluster_size(ClusterSize::Sectors(1))

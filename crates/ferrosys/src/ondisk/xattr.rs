@@ -13,10 +13,11 @@
 //! block form carries. It allocates nothing and performs no I/O.
 //!
 //! One attribute value has an encoding of its own here. A POSIX ACL travels in the
-//! version-2 `posix_acl_xattr` form every boundary outside a filesystem speaks, and ext4
-//! stores it more tightly: a `a_version = 1` header, and an id field only on the two tags
-//! that name somebody. [`encode_acl`] and [`decode_acl`] are that narrowing, and they are
-//! here rather than with [`Acl`] because the compaction is this format's, not the value's.
+//! version-2 form `getxattr` returns, and ext4 stores it more tightly, as the
+//! documentation's Extended Attributes page describes: a header of version 1, and an id
+//! field only on the two tags that name somebody. [`encode_acl`] and [`decode_acl`] are
+//! that narrowing, and they are here rather than with [`Acl`] because the compaction is
+//! this format's, not the value's.
 //!
 //! Two layout details are load-bearing and differ between the forms. The value
 //! offset (`e_value_offs`) is measured from the first entry for the inline form and
@@ -35,8 +36,9 @@ use crate::xattr::Xattr;
 /// header (`h_magic`).
 pub(crate) const XATTR_MAGIC: u32 = 0xEA02_0000;
 
-/// The version ext4 writes in a stored ACL's header (`a_version`), distinct from the
-/// version-2 form the value carries at every boundary outside the filesystem.
+/// The version ext4 writes in a stored ACL's header (the Extended Attributes page),
+/// distinct from the version-2 form the value carries at every boundary outside the
+/// filesystem.
 const ACL_VERSION: u32 = 0x0001;
 
 /// Encode an ACL as ext4 stores it: the version header, then each entry as a tag and a
@@ -137,11 +139,12 @@ const fn align4(n: usize) -> usize {
 /// `system.posix_acl_access` and `system.posix_acl_default` with an empty stored
 /// name.
 ///
-/// The rarely used indices (5 Lustre, 10 Hurd) are not listed. A name this crate writes
-/// always maps to a listed prefix or to index 0 with its whole self stored; a foreign
-/// attribute carrying an unlisted index reads back by its stored name without the namespace
-/// prefix expanded. Index 9 is not listed either: its one entry, an encrypted inode's
-/// context, is not read back as an attribute at all (`Stored::is_the_formats`).
+/// These are the indices the documentation's Extended Attributes page gives a prefix. A
+/// name this crate writes always maps to a listed prefix or to index 0 with its whole self
+/// stored; a foreign attribute carrying an unlisted index reads back by its stored name
+/// without the namespace prefix expanded. Index 9 is not listed either: its one entry, an
+/// encrypted inode's context, is not read back as an attribute at all
+/// (`Stored::is_the_formats`).
 const PREFIXES: &[(u8, &[u8])] = &[
     (2, b"system.posix_acl_access"),
     (3, b"system.posix_acl_default"),
@@ -277,10 +280,11 @@ fn attr_len(x: &Xattr) -> usize {
 ///
 /// Placement is deterministic in the set: the attributes are taken in the canonical
 /// on-disk order ([`sorted`]) and each is placed inline when it still fits the
-/// region's remaining space — the region less its 4-byte magic and the 4-byte
-/// terminating entry — and spilled to the block otherwise. A later, smaller
-/// attribute may therefore go inline after a larger one has spilled. The split is
-/// exhaustive: every attribute lands in one of the two vectors, and whether the
+/// region's remaining space — the region less its 4-byte magic and the 4-byte end of
+/// its list (observed: `e2fsck` accepts a value that leaves exactly that, and the pinned
+/// `mke2fs` puts one a byte longer in the block) — and spilled to the block otherwise. A
+/// later, smaller attribute may therefore go inline after a larger one has spilled. The
+/// split is exhaustive: every attribute lands in one of the two vectors, and whether the
 /// spilled side fits a block is the caller's check, via [`block_len`].
 pub(crate) fn split_for_storage(attrs: &[Xattr], region_len: usize) -> (Vec<Xattr>, Vec<Xattr>) {
     let mut inline_free = region_len.saturating_sub(IBODY_HEADER_LEN + 4);
@@ -346,8 +350,9 @@ pub(crate) fn encode_inline(attrs: &[Xattr], region_len: usize) -> Option<Vec<u8
         let (index, stored) = split_name(&x.name);
         value_off -= align4(x.value.len());
         buf[value_off..value_off + x.value.len()].copy_from_slice(&x.value);
-        // An empty value occupies no bytes, so it records offset 0 rather than the
-        // cursor's position, matching how `mke2fs` writes `e_value_offs` for one.
+        // An empty value occupies no bytes, so it names no place among the values: its
+        // offset is 0. The pinned `mke2fs -d` records the place the next value would end at,
+        // and the pinned `e2fsck` accepts either (observed).
         let value_offs = if x.value.is_empty() {
             0
         } else {
@@ -400,8 +405,8 @@ pub(crate) fn encode_block(attrs: &[Xattr], block_size: usize) -> Vec<u8> {
         buf[value_off..value_off + x.value.len()].copy_from_slice(&x.value);
         let e_hash = hash_entry(stored, &x.value);
         hashes.push(e_hash);
-        // Block value offsets are absolute from the block start; an empty value records
-        // offset 0 rather than the cursor's position, as `mke2fs` writes it.
+        // Block value offsets are absolute from the block start, and an empty value's is 0
+        // here as it is in an inode.
         let value_offs = if x.value.is_empty() { 0 } else { value_off };
         write_entry(
             &mut buf,
@@ -880,7 +885,7 @@ mod tests {
         // Hand-computed from the ext4 on-disk format: version 1, then entries in
         // canonical order with named users carrying their id.
         let expected: Vec<u8> = vec![
-            0x01, 0x00, 0x00, 0x00, // a_version = 1
+            0x01, 0x00, 0x00, 0x00, // version 1
             0x01, 0x00, 0x07, 0x00, // USER_OBJ rwx (short)
             0x02, 0x00, 0x06, 0x00, 0xe8, 0x03, 0x00, 0x00, // USER 1000 rw- (long)
             0x04, 0x00, 0x05, 0x00, // GROUP_OBJ r-x (short)

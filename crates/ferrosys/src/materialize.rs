@@ -102,15 +102,13 @@ pub(crate) fn first_user_inode(feature: &FeatureSet) -> u32 {
 
 /// The most 512-byte sectors an inode is charged without `huge_file`.
 ///
-/// `i_blocks_lo` is 32 bits wide, and without the feature the two bytes above it are ext2's
-/// `l_i_frag` and `l_i_fsize` rather than a high half — so this is the whole field. Two
-/// tebibytes, less one sector.
+/// `i_blocks_lo` is 32 bits wide, and without the feature its high half is zero, so this is the
+/// whole field. Two tebibytes, less one sector.
 const MAX_SECTORS_WITHOUT_HUGE_FILE: u64 = u32::MAX as u64;
 
 /// The orphan file's size in blocks: one block per 4096 filesystem blocks, held between
-/// 32 and 512 blocks. The floor keeps concurrent deletions on a small filesystem from
-/// contending for the few entries a strict ratio would give them, and the ceiling stops
-/// a large one from reserving space for far more orphans than can ever exist at once.
+/// 32 and 512 blocks. That is the size `mke2fs` 1.47.0 gives it (observed at 1, 2 and 4 KiB
+/// blocks, from 16,384 blocks to 33,554,432).
 ///
 /// It is a count of blocks, not of bytes, so a filesystem of a given block count is
 /// given the same orphan file whatever its block size.
@@ -419,9 +417,8 @@ pub enum FormatError {
         size: u64,
     },
     /// An inode is charged more 512-byte sectors than a feature set without `huge_file`
-    /// records. Without the feature only `i_blocks_lo` exists — the two bytes beside it are
-    /// ext2's `l_i_frag` and `l_i_fsize` — so the count is 32 bits wide and stops at two
-    /// tebibytes.
+    /// records. Without the feature the count is `i_blocks_lo` alone, so it is 32 bits wide and
+    /// stops at two tebibytes.
     ///
     /// A classic block map reaches 4.004 TiB at a 4096-byte block, and
     /// [`FeatureSet::validate`] refuses `huge_file` on a non-extent set — so on ext2 and
@@ -1699,8 +1696,10 @@ impl<'a, S: Sink> Writer<'a, S> {
                     .iter()
                     .any(|b| matches!(b.kind, DirBlockKind::Index { .. }));
                 // /lost+found is preallocated to 16 KiB so a repair has room to reconnect
-                // orphaned inodes. One a source filled past a block is indexed, and takes no
-                // padding: every entry block of an indexed directory is one its index names.
+                // orphaned inodes, as the pinned `mke2fs` does at 2 and 4 KiB blocks; at
+                // 1 KiB it gives 12 KiB (observed). One a source filled past a block is
+                // indexed, and takes no padding: every entry block of an indexed directory
+                // is one its index names.
                 if minode.number == LOST_FOUND_INO && !indexed {
                     let min_blocks = (16 * 1024usize).div_ceil(self.block_size);
                     while blocks.len() < min_blocks {
@@ -1883,9 +1882,9 @@ impl<'a, S: Sink> Writer<'a, S> {
     ///
     /// Indirect blocks are allocated just before the first data block each maps: the map
     /// is a pre-order walk of the block tree with every node allocated the moment it is
-    /// first entered, which is the order `mke2fs` writes and the interleaving that fixes
-    /// each block's number. Sets `inode.flags` and `inode.blocks`; leaves `inode.size` to
-    /// the caller.
+    /// first entered, which is the order `mke2fs` writes (observed of its ext3 journal) and
+    /// the interleaving that fixes each block's number. Sets `inode.flags` and
+    /// `inode.blocks`; leaves `inode.size` to the caller.
     fn build_classic_map(
         &mut self,
         inode: &mut Inode,
@@ -2262,7 +2261,8 @@ impl<'a, S: Sink> Writer<'a, S> {
         // descriptor blocks. A descriptor block's slot is its absolute table slot taken
         // modulo the slots one block holds, so a reservation may fill the map: with
         // `gdt` at 1 and `block_size / 4` blocks reserved, the last slot written wraps
-        // back to 0, which the primary descriptor table's own slot never claims. The
+        // back to 0, which the primary descriptor table's own slot never claims (observed:
+        // the pinned `mke2fs` fills the map so at a full reservation). The
         // reservation is therefore bounded by the map's `block_size / 4` slots alone,
         // not by the table's slots plus the reservation's.
         let slots = u64::from(self.layout.block_size) / 4;
@@ -3475,8 +3475,7 @@ journal_blocks 1024
 
     #[test]
     fn a_block_count_the_feature_words_cannot_record_is_refused_rather_than_wrapped() {
-        // Without `huge_file` an inode's block count is `i_blocks_lo` alone — the two bytes
-        // above it are ext2's `l_i_frag` and `l_i_fsize`, not a high half. So the field
+        // Without `huge_file` an inode's block count is `i_blocks_lo` alone. So the field
         // stops at two tebibytes, while a classic map at a 4096-byte block reaches 4.004 —
         // and `FeatureSet::validate` refuses adding `huge_file` to a non-extent set, so on
         // ext2 and ext3 the map genuinely outruns the field.

@@ -240,7 +240,7 @@ pub struct SuperBlock {
     pub first_error: ErrorRecord,
     /// The most recent of them (`s_last_error_*`), all zeros for none.
     pub last_error: ErrorRecord,
-    /// Blocks the filesystem's own metadata occupies (`s_overhead_clusters`); a
+    /// Blocks the filesystem's own metadata occupies (`s_overhead_blocks`); a
     /// checker recomputes it, so it is a hint rather than an authority.
     pub overhead_clusters: u32,
     /// The two groups holding superblock copies under `sparse_super2`

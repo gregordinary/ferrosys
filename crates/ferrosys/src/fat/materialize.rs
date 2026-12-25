@@ -1616,9 +1616,9 @@ mod tests {
 
     #[test]
     fn a_zero_16_bit_table_size_marks_exactly_the_fat32_volumes() {
-        // It is how every mainstream driver recognizes FAT32, ahead of any cluster
-        // arithmetic, so a volume that is one type by count and another by this test would be
-        // read as a filesystem it is not.
+        // It is what a reader tells a FAT32 volume by whatever its cluster count, so a volume
+        // that is one type by count and another by this test would be read as a filesystem it
+        // is not.
         for (mib, request) in [
             (2u64, FatTypeRequest::Exactly(FatType::Fat12)),
             (64, FatTypeRequest::Exactly(FatType::Fat16)),

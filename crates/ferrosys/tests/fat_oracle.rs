@@ -394,16 +394,10 @@ fn the_two_ambiguous_cluster_counts_cannot_be_formatted() {
     if !available("mkfs.fat") {
         return;
     }
-    // 4085 and 4086 clusters are the one region where two mainstream drivers read the
-    // same image as two different filesystems: the specification and Linux's `vfat`
-    // make 4085 the first FAT16, while Windows' `fastfat` reads anything below 4087 as
-    // FAT12. The FAT is a packed array whose entry width differs between the two, so
-    // the disagreement is not cosmetic -- one of the two readers resolves every chain
-    // past the second cluster to nonsense.
-    //
-    // No formatter will write into that region, and the geometry planner must not
-    // either. This asserts the gap is real rather than taking the baseline's word for
-    // it, because the planner's refusal is only justified while it is.
+    // The specification makes 4085 the first FAT16 and asks a formatter to keep clear of the
+    // dividing line, since some drivers count a little differently. How clear is this
+    // crate's to choose, and it takes the baseline's answer: 4085 and 4086 are refused and
+    // 4087 is written. This holds the planner's bound to that.
     for (reserved, clusters) in [(19, 4085), (10, 4086)] {
         let edge = Edge {
             what: "an ambiguous count",
@@ -418,8 +412,7 @@ fn the_two_ambiguous_cluster_counts_cannot_be_formatted() {
         let built = mkfs(image.path(), &edge);
         assert!(
             built.is_err(),
-            "the baseline formatted a volume at {clusters} clusters, which two \
-             mainstream drivers read as different filesystems. Either the gap has \
+            "the baseline formatted a volume at {clusters} clusters. Either the gap has \
              been reconsidered upstream or these parameters no longer reach it, and \
              the planner's refusal has to be revisited either way"
         );
@@ -1522,6 +1515,25 @@ mod differential {
             "the knob sweep compared only {compared} images, which is too few to be \
              exercising the parameters it names"
         );
+    }
+
+    #[test]
+    fn the_regions_are_aligned_from_the_size_the_baseline_aligns_them_from() {
+        if !available("mkfs.fat") {
+            return;
+        }
+        // Whole tracks of 32 sectors, so neither size is rounded. The reserved region is one
+        // sector where nothing is aligned and one cluster of four where everything is.
+        for (sectors, reserved) in [(8192u64, 1), (8224, 4)] {
+            let case = Case::new(sectors * 512);
+            assert!(
+                compare_bytes(&case),
+                "{}: the baseline refused",
+                case.describe()
+            );
+            let layout = plan_layout(&PlanRequest::new(case.volume_bytes)).expect("a layout");
+            assert_eq!(layout.reserved_sectors, reserved, "{sectors} sectors");
+        }
     }
 
     #[test]

@@ -287,16 +287,16 @@ pub enum ReadError {
         /// That field's value, or the number derived from it that failed.
         value: u64,
     },
-    /// The volume's cluster count falls in the band the specification and Windows read as
-    /// different types, so the two would follow its chains through tables of different entry
-    /// widths.
+    /// The volume's cluster count is one of the two just above the count that divides FAT12
+    /// from FAT16, which the specification asks a formatter to keep clear of.
     ///
-    /// The reader agrees with the specification and with Linux, which is what the count
-    /// derivation says; the deviation is that the volume is one no formatter should have
-    /// written. This crate's planner steps down out of the band rather than emitting one.
+    /// It is read as FAT16, as the specification has it and as the Linux kernel, `fsck.fat`
+    /// and mtools read it (observed). A driver whose own threshold is a little higher takes it
+    /// as FAT12 and follows its chains through entries of the wrong width. This crate's planner
+    /// steps down out of the band.
     #[error(
-        "a count of {clusters} clusters is FAT16 to the specification and to Linux and FAT12 \
-         to Windows; the two follow its chains through tables of different entry widths"
+        "a count of {clusters} clusters is a FAT16 too near the count that divides it from \
+         FAT12, and some drivers may read its table as FAT12"
     )]
     #[non_exhaustive]
     AmbiguousClusterCount {
@@ -1107,9 +1107,8 @@ impl ReadError {
                 Category::BootSector,
                 Location::default(),
             ),
-            // Valid, and read the way the specification and Linux read it — but a volume no
-            // formatter should write, because the other mainstream driver reads it
-            // differently.
+            // Valid, and read the way the specification reads it, and a volume it asks a
+            // formatter not to write.
             ReadError::AmbiguousClusterCount { .. } => (
                 Severity::Conformance,
                 Category::BootSector,
@@ -2041,9 +2040,9 @@ impl<R: Read + Seek> Reader<R> {
         let mut passed = PassedDeviations::new();
         let held =
             u32::try_from(available / u64::from(layout.bytes_per_sector)).unwrap_or(u32::MAX);
-        // The one deviation the geometry itself carries. A count in the disputed band is
-        // read the way the specification and Linux read it, and said to be one no formatter
-        // should have written — which under a strict policy is where the open stops.
+        // The one deviation the geometry itself carries. A count in the band beside the
+        // dividing one is read as the specification reads it, and said to be one a formatter
+        // is asked to keep clear of, which under a strict policy is where the open stops.
         if layout.fat_type == FatType::Fat16
             && layout.clusters > MAX_CLUSTERS_FAT12
             && layout.clusters < MIN_CLUSTERS_FAT16
@@ -3850,11 +3849,9 @@ impl<R: Read + Seek> Reader<R> {
         let Some(fat32) = self.layout.fat32 else {
             return;
         };
-        // `BPB_FSVer` is the field a driver reads to decide whether it understands the
-        // volume at all: zero is the only version ever defined, and neither Windows nor
-        // Linux mounts anything else. A volume carrying another value is one no driver will
-        // touch, so a read that said nothing about it would open and scan clean an image
-        // that in practice does not exist — against the promise to name the deviation.
+        // `BPB_FSVer` is the version of the format. The specification defines zero alone, and
+        // says a driver must not mount a volume whose version it does not know, so another
+        // value is a deviation to name.
         if let BootSectorTail::Fat32 { params, .. } = self.boot.tail
             && params.version != 0
         {
@@ -5760,8 +5757,7 @@ mod tests {
     #[test]
     fn an_undersized_fat32_is_read_as_the_fat32_it_is_laid_out_as() {
         // The opt-in small FAT32 volume: below the format's own cluster minimum, written on
-        // request, and read as FAT32 by every mainstream driver. This crate emits it, so a
-        // strict read must accept it.
+        // request. This crate emits it, so a strict read must accept it.
         let opts = options().plan(
             PlanRequest::new(0)
                 .cluster_size(ClusterSize::Sectors(1))
@@ -7955,11 +7951,8 @@ mod tests {
 
     #[test]
     fn an_unknown_filesystem_version_is_reported_rather_than_scanned_clean() {
-        // `BPB_FSVer` is the field a driver reads to decide whether it understands the
-        // volume at all. Zero is the only version ever defined, and neither Windows nor
-        // Linux mounts anything else — so a volume carrying another value is one nothing
-        // will touch, and a read that opened and scanned it clean would be describing an
-        // image that in practice does not exist.
+        // `BPB_FSVer` is the version of the format. The specification defines zero alone, and
+        // says a driver must not mount a volume whose version it does not know.
         let report = damaged(FatTypeRequest::Exactly(FatType::Fat32), |bytes, layout| {
             // `BPB_FSVer` sits at offset 42 of the boot sector, and of its backup.
             let mut sectors = vec![0u32];

@@ -2285,6 +2285,21 @@ fn feature_incoherent_foreign_images_are_flagged() {
             detail: "hash-indexed",
             severity: Severity::Conformance,
         },
+        Incoherence {
+            what: "an extent-mapped file on a filesystem without extents",
+            without: "^extent",
+            request: "sif /etc/hostname flags 0x80000",
+            detail: "extent format",
+            severity: Severity::Structural,
+        },
+        Incoherence {
+            what: "a hash-index flag on a regular file",
+            // The feature is there: what denies the flag is the inode's own type.
+            without: "^extent",
+            request: "sif /etc/hostname flags 0x1000",
+            detail: "hash-index",
+            severity: Severity::Conformance,
+        },
     ];
 
     for case in cases {
@@ -2349,6 +2364,157 @@ fn feature_incoherent_foreign_images_are_flagged() {
             "{}: the anomaly names the inode it was found on",
             case.what
         );
+    }
+}
+
+/// The size at which a regular file needs `large_file` is the checker's: one byte short of 2 GiB
+/// needs nothing, and 2 GiB does.
+#[test]
+fn a_file_needs_large_file_from_the_byte_the_checker_says() {
+    if !available("mke2fs") || !available("e2fsck") || !available("debugfs") {
+        return;
+    }
+    for (size, needs) in [("0x7fffffff", false), ("0x80000000", true)] {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let tree = dir.path().join("tree");
+        build_tree(&tree).expect("build source tree");
+        let case = Case {
+            what: "ext2 without large_file",
+            fs_type: "ext2",
+            block_size: 1024,
+            inode_size: 256,
+            features: "^large_file",
+        };
+        let image = mke2fs(&case, &tree, dir.path());
+        let request = format!("sif /etc/hostname size {size}");
+        run_debugfs(&image, dir.path(), "size.txt", &request);
+        let checked = e2fsck_clean(&image);
+        assert_eq!(checked.is_err(), needs, "{size}: {checked:?}");
+        let file = std::fs::File::open(&image).expect("open image");
+        let mut reader = Reader::open(file).expect("open");
+        assert_eq!(reader.scan().is_clean(), !needs, "{size}");
+    }
+}
+
+/// The superblock geometry a strict open refuses is geometry the pinned tools refuse: each field
+/// set to one value the format does not give it, on an image they and this crate accept.
+#[test]
+fn a_superblock_geometry_the_tools_refuse_is_refused() {
+    if !available("mke2fs") || !available("e2fsck") {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("temp dir");
+    let tree = dir.path().join("tree");
+    build_tree(&tree).expect("build source tree");
+    let image = |block_size: u32| -> Vec<u8> {
+        let case = Case {
+            what: "ext2, whose superblock carries no checksum",
+            fs_type: "ext2",
+            block_size,
+            inode_size: 256,
+            features: "",
+        };
+        let path = mke2fs(&case, &tree, dir.path());
+        e2fsck_clean(&path).expect("sound before the edit");
+        std::fs::read(path).expect("read the image")
+    };
+    let (small, large) = (image(1024), image(4096));
+    let inodes = u32::from_le_bytes(small[1024..1028].try_into().expect("four bytes"));
+    // The field, its offset in the superblock, its width, and the value.
+    let edits: [(&str, &[u8], usize, usize, u32); 9] = [
+        ("an inode size between two powers", &small, 0x58, 2, 192),
+        ("another", &small, 0x58, 2, 384),
+        ("a first data block of 0 at 1 KiB", &small, 0x14, 4, 0),
+        ("a first data block of 2 at 1 KiB", &small, 0x14, 4, 2),
+        ("a first data block of 1 at 4 KiB", &large, 0x14, 4, 1),
+        (
+            "an inode fewer than the groups hold",
+            &small,
+            0,
+            4,
+            inodes - 1,
+        ),
+        (
+            "an inode more than the groups hold",
+            &small,
+            0,
+            4,
+            inodes + 1,
+        ),
+        ("no blocks in a group", &small, 0x20, 4, 0),
+        ("no inodes in a group", &small, 0x28, 4, 0),
+    ];
+    for (what, base, at, width, value) in edits {
+        let mut bytes = base.to_vec();
+        bytes[1024 + at..][..width].copy_from_slice(&value.to_le_bytes()[..width]);
+        let path = dir.path().join("edited.img");
+        std::fs::write(&path, &bytes).expect("write");
+        assert!(e2fsck_clean(&path).is_err(), "{what}: e2fsck accepts it");
+        let opened = Reader::open(std::io::Cursor::new(bytes));
+        assert!(opened.is_err(), "{what}: a strict open accepts it");
+    }
+}
+
+/// An extent node's checksum is after the last entry its header says it has room for, and not in
+/// the block's last word: `e2fsck` accepts a node one entry short of its block in the first place
+/// and faults it in the second, and so does a scan.
+#[test]
+fn an_extent_nodes_checksum_is_where_its_declared_capacity_ends() {
+    if !available("mke2fs") || !available("e2fsck") || !available("debugfs") {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("temp dir");
+    let tree = dir.path().join("tree");
+    std::fs::create_dir_all(&tree).expect("create the tree");
+    // Twelve runs apart, past the four an inode holds, so the entries are in a block.
+    let mut file = std::fs::File::create(tree.join("f")).expect("create the file");
+    for run in 0..12u64 {
+        file.seek(SeekFrom::Start(run * 8192)).expect("seek");
+        file.write_all(&[b'd'; 1024]).expect("write");
+    }
+    drop(file);
+    let case = Case {
+        what: "a file in twelve runs",
+        fs_type: "ext4",
+        block_size: 1024,
+        inode_size: 256,
+        features: "^metadata_csum_seed",
+    };
+    let path = mke2fs(&case, &tree, dir.path());
+    e2fsck_clean(&path).expect("sound before the edit");
+    let bytes = std::fs::read(&path).expect("read the image");
+
+    let mut reader = Reader::open(std::io::Cursor::new(bytes.clone())).expect("open");
+    let (number, inode) = reader.lookup(b"/f").expect("the file");
+    let word = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().expect("four"));
+    let node_at = word(&inode.block, 16) as usize * 1024;
+    let node = &bytes[node_at..node_at + 1024];
+    let capacity = u16::from_le_bytes([node[4], node[5]]);
+    assert_eq!(capacity, 84, "what a 1 KiB block holds beside its checksum");
+    let uuid = &bytes[1024 + 0x68..][..16];
+    let seed = ferrosys::crc32c(
+        ferrosys::crc32c(ferrosys::crc32c(!0, uuid), &number.to_le_bytes()),
+        &inode.generation.to_le_bytes(),
+    );
+    let after = |capacity: u16| 12 * (usize::from(capacity) + 1);
+    assert_eq!(
+        ferrosys::crc32c(seed, &node[..after(capacity)]),
+        word(node, after(capacity)),
+        "the checksum as it was written"
+    );
+
+    for (at, sound) in [(after(capacity - 1), true), (1020, false)] {
+        let mut node = node.to_vec();
+        node[4..6].copy_from_slice(&(capacity - 1).to_le_bytes());
+        let sum = ferrosys::crc32c(seed, &node[..at]);
+        node[at..at + 4].copy_from_slice(&sum.to_le_bytes());
+        let mut edited = bytes.clone();
+        edited[node_at..node_at + 1024].copy_from_slice(&node);
+        std::fs::write(&path, &edited).expect("write");
+        let checked = e2fsck_clean(&path);
+        assert_eq!(checked.is_ok(), sound, "a checksum at {at}: {checked:?}");
+        let mut reader = Reader::open(std::io::Cursor::new(edited)).expect("open");
+        assert_eq!(reader.scan().is_clean(), sound, "a checksum at {at}");
     }
 }
 
