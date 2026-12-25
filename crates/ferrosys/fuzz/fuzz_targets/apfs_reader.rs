@@ -20,12 +20,22 @@ use std::io::Cursor;
 
 use ferrosys::apfs::{Container, OpenOptions, Reader, VolumeEntry};
 use ferrosys::ReadPolicy;
-use libfuzzer_sys::fuzz_target;
+use ferrosys_fuzz::{one_tree, seals_in_apfs};
+use libfuzzer_sys::{fuzz_mutator, fuzz_target};
 
 /// How many bytes of one file the target reads before moving on. A file's declared length is a
 /// number the image supplied and a hole reads back as zeros, so an inode claiming a terabyte
 /// costs a terabyte of them — which is a bound the caller sets rather than a bug.
 const READ_CAP: u64 = 1 << 16;
+
+/// Whether `refused` is of a compressed file's chunk that does not decode to its share, and not
+/// of the table that finds the chunk.
+fn undecodable(refused: &str) -> bool {
+    refused
+        .split_once("compressed data: chunk ")
+        .map(|(_, rest)| rest.trim_start_matches(|c: char| c.is_ascii_digit()))
+        .is_some_and(|rest| rest.starts_with(": ") || rest.starts_with(" decodes to "))
+}
 
 /// Open `volume` of the container at the start of `data` under `common`.
 fn reader_of<'d>(
@@ -63,7 +73,26 @@ fn drive(reader: &mut Reader<Cursor<&[u8]>>) {
     let _ = report.to_report().to_table();
 }
 
+fuzz_mutator!(|data: &mut [u8], size: usize, max_size: usize, seed: u32| {
+    ferrosys_fuzz::mutate(data, size, max_size, seed, seals_in_apfs)
+});
+
 fuzz_target!(|data: &[u8]| {
+    // Each part's answer held to the others'.
+    one_tree(
+        data,
+        |source, options| {
+            Ok(Reader::open_with(
+                source,
+                &OpenOptions::new().common(options),
+            )?)
+        },
+        |reader| reader.scan().is_clean(),
+        // A scan reads a compressed file's chunk table and stops short of its content, which no
+        // checksum covers: a chunk that does not decode is a read's to find.
+        |refused| undecodable(&refused.to_string()),
+    );
+
     let capped = ferrosys::Limits::new().max_file_bytes(READ_CAP);
     let lenient = ferrosys::OpenOptions::new()
         .limits(capped)

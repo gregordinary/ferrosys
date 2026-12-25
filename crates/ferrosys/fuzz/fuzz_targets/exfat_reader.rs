@@ -8,7 +8,8 @@ use std::io::{Cursor, Read, Seek};
 
 use ferrosys::exfat::Reader;
 use ferrosys::{OpenOptions, ReadPolicy};
-use libfuzzer_sys::fuzz_target;
+use ferrosys_fuzz::{one_tree, seals_in_exfat};
+use libfuzzer_sys::{fuzz_mutator, fuzz_target};
 
 /// Everything a walk of the deleted entries hands out: each path it joins, and a window at
 /// each end of what each entry's run gives.
@@ -32,7 +33,19 @@ fn deleted<R: Read + Seek>(reader: &mut Reader<R>) {
     }
 }
 
+fuzz_mutator!(|data: &mut [u8], size: usize, max_size: usize, seed: u32| {
+    ferrosys_fuzz::mutate(data, size, max_size, seed, seals_in_exfat)
+});
+
 fuzz_target!(|data: &[u8]| {
+    // Each part's answer held to the others'.
+    one_tree(
+        data,
+        |source, options| Ok(Reader::open_with(source, &options)?),
+        |reader| reader.scan().is_clean(),
+        |_| false,
+    );
+
     // Strict, at the start of the source: the path a caller takes by default, where a
     // deviation stops the read rather than being collected. Opening alone reads the two boot
     // regions, both their checksums, the root directory's describing entries, and the up-case

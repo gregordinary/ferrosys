@@ -91,7 +91,12 @@ fuzz_target!(|data: &[u8]| {
     assert_eq!(whole.lines(), (removed.len() + added.len()) as u64);
     assert_eq!(whole.is_empty(), removed.is_empty() && added.is_empty());
     assert_eq!(whole.recorded_version, None);
-    let text: usize = whole.removed.iter().chain(&whole.added).map(String::len).sum();
+    let text: usize = whole
+        .removed
+        .iter()
+        .chain(&whole.added)
+        .map(String::len)
+        .sum();
     // A byte that is not UTF-8 is named by a character of three.
     assert!(text <= 3 * ManifestDifferences::MAX_TEXT);
 

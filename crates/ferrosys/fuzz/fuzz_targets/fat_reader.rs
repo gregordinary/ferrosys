@@ -8,6 +8,7 @@ use std::io::{Cursor, Read, Seek};
 
 use ferrosys::fat::{OpenOptions, Reader, ShortNameCharset, Storage};
 use ferrosys::ReadPolicy;
+use ferrosys_fuzz::one_tree;
 use libfuzzer_sys::fuzz_target;
 
 /// Everything a walk of the deleted entries hands out: each path it joins, and a window at
@@ -33,6 +34,19 @@ fn deleted<R: Read + Seek>(reader: &mut Reader<R>) {
 }
 
 fuzz_target!(|data: &[u8]| {
+    // Each part's answer held to the others'.
+    one_tree(
+        data,
+        |source, options| {
+            Ok(Reader::open_with(
+                source,
+                &OpenOptions::new().common(options),
+            )?)
+        },
+        |reader| reader.scan().is_clean(),
+        |_| false,
+    );
+
     // Strict, at the start of the source: the path a caller takes by default, where a
     // deviation stops the read rather than being collected.
     if let Ok(mut reader) = Reader::open(Cursor::new(data)) {

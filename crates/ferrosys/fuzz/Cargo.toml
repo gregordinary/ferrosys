@@ -21,6 +21,13 @@ libfuzzer-sys = "0.4.13"
 # set is off and each feature is named, so what the targets reach is what this line says.
 ferrosys = { path = "..", default-features = false, features = ["ext", "tar", "fat", "exfat", "btrfs", "apfs", "lzo", "zlib", "zstd", "lzvn", "lzfse", "lzbitmap"] }
 
+# What the reader targets share.
+[lib]
+name = "ferrosys_fuzz"
+test = false
+doc = false
+bench = false
+
 [[bin]]
 name = "reader_scan"
 path = "fuzz_targets/reader_scan.rs"

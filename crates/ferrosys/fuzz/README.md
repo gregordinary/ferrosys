@@ -2,9 +2,10 @@
 
 libFuzzer targets over the four surfaces that read input this crate did not produce: an
 image handed to a family's reader, an image nobody has named a family for, a whole disk whose
-partition table is read, and an archive handed to the tar source. Each asserts the same contract — every malformed input is a
-returned error, never a crash, an out-of-range read, or an allocation sized from a number
-the input claims.
+partition table is read, and an archive handed to the tar source. Each asserts the same
+contract — every malformed input is a returned error, never a crash, an out-of-range read, or
+an allocation sized from a number the input claims. The five family readers are held to their
+answers as well, by [what the parts say of each other](#held-answers).
 
 ## Run
 
@@ -152,10 +153,9 @@ hundred kilobytes however many megabytes they occupy once checked out.
   crate's own test scaffolding, which makes shapes the writer does not: a snapshot of an
   earlier state of the volume, and a hole in a file.
 - `apfs-split` — the same volume with its file-system tree split across leaves under an index
-  node, so every read descends through one. Every node carries a checksum, so a change the
-  fuzzer makes inside a node is refused at the checksum before its framing or its keys are
-  read; the descent's own checks are held by the crate's tests, over nodes resealed after
-  each change.
+  node, so every read descends through one. Every node carries a checksum, which the target's
+  mutator writes again in half its changes, so the descent's own checks are reached as well as
+  the checksum's.
 - `apfs-compressed` — the same volume holding a file of every compression type and layout
   the reader reads: zlib, LZVN, LZFSE, LZBITMAP and stored content after the header, in a
   stream of the compression attribute's own, and each again in a resource fork, behind a
@@ -250,6 +250,32 @@ with open("inspect-huge-group-count.img", "r+b") as f:
     f.write(sb)
 PY
 ```
+
+## Held answers
+
+An input has no known right answer, so `one_tree` in `src/lib.rs` holds each family's reader to
+itself. Every reader target but `reader_inspect` begins with it:
+
+- A filesystem further into a longer source is the same tree.
+- What a strict read gives, a lenient read of the same bytes gives.
+- A file is the same bytes read through a window of 4096 bytes and through one of 1021.
+- Where a scan is clean, a strict read opens and walks the filesystem, refuses nothing in it as
+  damage, and gives each file its declared length; a lenient read passes over nothing; and each
+  path the walk gives looks up to what the walk said it is.
+
+The btrfs scan that decides this is the one that reads file data, since `scan` alone does not
+hold data to its checksums. An APFS scan stops short of a compressed file's content, so a chunk
+that does not decode is allowed there. A tree is compared under limits — 2048 names, 64 KiB of a file, 1 MiB
+of content — so an input costs what a small filesystem does.
+
+## Checksums
+
+A byte changed in a checksummed structure is refused at the checksum, and nothing past it runs.
+The ext, exFAT, btrfs and APFS targets have a mutator that finds the checksums that hold in the
+input, lets libFuzzer change it, and in half the cases writes those checksums again over the
+changed bytes. The other half stay as libFuzzer left them, so the refusals are reached too. It
+covers the ext superblock, both exFAT boot regions and the entry sets, the btrfs superblock and
+tree blocks under CRC-32C, and every 4096-byte APFS object. FAT has no checksum over a structure.
 
 ## Targets
 

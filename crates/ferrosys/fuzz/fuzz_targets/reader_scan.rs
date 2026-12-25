@@ -14,7 +14,8 @@ use std::io::Cursor;
 
 use ferrosys::ext::{JournalRecovery, OpenOptions, ReadPolicy, Reader};
 use ferrosys::{ArchiveSink, FsTree, Limits, TreeError};
-use libfuzzer_sys::fuzz_target;
+use ferrosys_fuzz::{one_tree, seals_in_ext};
+use libfuzzer_sys::{fuzz_mutator, fuzz_target};
 
 /// What one file may cost this target.
 ///
@@ -24,7 +25,24 @@ use libfuzzer_sys::fuzz_target;
 /// allocating rather than reaching the parsers past the allocation.
 const READ_CAP: u64 = 64 * 1024;
 
+fuzz_mutator!(|data: &mut [u8], size: usize, max_size: usize, seed: u32| {
+    ferrosys_fuzz::mutate(data, size, max_size, seed, seals_in_ext)
+});
+
 fuzz_target!(|data: &[u8]| {
+    // Each part's answer held to the others'.
+    one_tree(
+        data,
+        |source, options| {
+            Ok(Reader::open_with(
+                source,
+                &OpenOptions::new().common(options),
+            )?)
+        },
+        |reader| reader.scan().is_clean(),
+        |_| false,
+    );
+
     let limits = Limits::new().max_file_bytes(READ_CAP);
 
     // At the start of the source: open, then drive every read path.
@@ -48,8 +66,10 @@ fuzz_target!(|data: &[u8]| {
                         );
                     }
                     Err(refused) => {
-                        let malformed =
-                            matches!(TreeError::from(refused.clone()), TreeError::Malformed { .. });
+                        let malformed = matches!(
+                            TreeError::from(refused.clone()),
+                            TreeError::Malformed { .. }
+                        );
                         assert!(
                             !(malformed && clean),
                             "a read refused for the image's bytes on an image the scan calls \

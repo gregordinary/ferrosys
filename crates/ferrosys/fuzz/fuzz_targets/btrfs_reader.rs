@@ -14,14 +14,28 @@ use std::io::Cursor;
 
 use ferrosys::btrfs::{Reader, Volume};
 use ferrosys::{OpenOptions, ReadPolicy};
-use libfuzzer_sys::fuzz_target;
+use ferrosys_fuzz::{one_tree, seals_in_btrfs};
+use libfuzzer_sys::{fuzz_mutator, fuzz_target};
 
 /// How many bytes of one file the target reads before moving on. A file's declared length is a
 /// number the image supplied and a hole reads back as zeros, so an inode claiming a terabyte
 /// costs a terabyte of them — which is a bound the caller sets rather than a bug.
 const READ_CAP: u64 = 1 << 16;
 
+fuzz_mutator!(|data: &mut [u8], size: usize, max_size: usize, seed: u32| {
+    ferrosys_fuzz::mutate(data, size, max_size, seed, seals_in_btrfs)
+});
+
 fuzz_target!(|data: &[u8]| {
+    // Each part's answer held to the others'.
+    one_tree(
+        data,
+        |source, options| Ok(Reader::open_with(source, &options)?),
+        // With every file's data held to its checksums, as each read of a file holds it.
+        |reader| reader.scan_with_data().is_clean(),
+        |_| false,
+    );
+
     // The lower layer alone, leniently: opening reads every superblock copy, the bootstrap
     // array, and the chunk tree through it, so a crafted image is driven through the map every
     // later read goes past before a caller has asked for anything.
@@ -45,10 +59,8 @@ fuzz_target!(|data: &[u8]| {
     // the cap has to be on the reader that does it — a cap built and not applied leaves
     // `read_data` trusting whatever length the input declares.
     let limits = ferrosys::Limits::new().max_file_bytes(READ_CAP);
-    if let Ok(mut reader) = Reader::open_with(
-        Cursor::new(data),
-        &OpenOptions::new().limits(limits),
-    ) {
+    if let Ok(mut reader) = Reader::open_with(Cursor::new(data), &OpenOptions::new().limits(limits))
+    {
         let _ = reader.subvolumes().len();
         let _ = reader.default_subvolume();
         if let Ok(entries) = reader.walk() {

@@ -96,7 +96,10 @@ fn record<T: FsTree>(tree: &mut T, synthesis: &Synthesis) {
     );
     match recorded {
         Ok(fidelity) => {
-            assert!(least <= ARCHIVE_BUDGET, "{least} bytes under a budget of less");
+            assert!(
+                least <= ARCHIVE_BUDGET,
+                "{least} bytes under a budget of less"
+            );
             assert!(tree.passed_deviations().is_empty() || !fidelity.is_faithful());
             assert!(
                 least == 0 || sink().budget(least - 1).tree(tree, synthesis).is_err(),
