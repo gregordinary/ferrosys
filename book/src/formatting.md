@@ -2826,6 +2826,12 @@ crate does not read is refused, a sealed volume and a Fusion container among the
 encrypted volume, one whose encryption is changing, a pending revert, and names keyed without
 a hash. Each refusal names what it would take to read it.
 
+A container keeps its last few checkpoints, and `Container` opens at the one macOS mounts. That is
+the newest whose objects all verify: the space manager, the reaper, the free queues, the object
+map and the volume superblocks.
+`Container::passed_over` names each newer one and why it is not the live one, and a scan reports
+it. Where every checkpoint reaches damage, the newest is the one that is read.
+
 A path component finds the entry whose stored name is exactly it, or else the one the volume
 takes to be the same name. Two names are the same where their canonical decompositions are,
 case-folded on a volume whose names fold case.

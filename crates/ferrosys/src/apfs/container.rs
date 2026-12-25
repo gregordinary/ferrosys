@@ -305,8 +305,9 @@ pub enum BlockZero {
         xid: u64,
     },
     /// A newer transaction than the live checkpoint's, that of a checkpoint opening passed over
-    /// because its space manager gives a free queue another node limit than a container of its
-    /// size has. macOS does not load that checkpoint either, and mounts the live one.
+    /// because an object it reaches does not verify, or because its space manager gives a free
+    /// queue another node limit than a container of its size has. macOS does not load that
+    /// checkpoint either, and mounts the live one.
     NotLoaded {
         /// The transaction block zero records.
         xid: u64,
@@ -371,6 +372,33 @@ pub(crate) const FOREIGN: &str = "it belongs to another container than block zer
 /// Why opening passes over a checkpoint whose space manager macOS does not load.
 pub(crate) const QUEUE_LIMITS: &str =
     "its space manager gives a free queue another node limit than a container of its size has";
+
+/// Why opening passes over a checkpoint an ephemeral object of which does not verify.
+pub(crate) const EPHEMERAL_DAMAGED: &str = "an object its mapping blocks name does not verify";
+
+/// Why opening passes over a checkpoint whose object map does not verify.
+pub(crate) const OBJECT_MAP_DAMAGED: &str = "its object map does not verify";
+
+/// Why opening passes over a checkpoint a volume of which has a superblock that does not verify.
+pub(crate) const VOLUME_DAMAGED: &str = "the superblock of a volume it lists does not verify";
+
+/// Whether `reason` is that an object the checkpoint reaches does not verify.
+fn reaches_damage(reason: &str) -> bool {
+    [EPHEMERAL_DAMAGED, OBJECT_MAP_DAMAGED, VOLUME_DAMAGED].contains(&reason)
+}
+
+/// Whether a checkpoint passed over for `reason` is one macOS does not load either, observed.
+fn macos_passes_over(reason: &str) -> bool {
+    reason == QUEUE_LIMITS || reaches_damage(reason)
+}
+
+/// The most bytes of ephemeral objects one open reads to choose a checkpoint: 64 MiB.
+///
+/// The checkpoints judged share it, newest first. A crafted descriptor area names thousands of
+/// checkpoints and as many objects of each as its mapping blocks hold, and this is what keeps an
+/// open from reading them all. An object past it is taken as one that verifies, and a scan
+/// reports it where it is the live checkpoint's.
+const MAX_JUDGED_BYTES: u64 = 64 << 20;
 
 /// The most bytes of one ephemeral object this crate reads: the space manager of the largest
 /// container the format describes lists a few thousand addresses.
@@ -581,7 +609,7 @@ impl<R: Read + Seek> Container<R> {
                 && container
                     .passed_over
                     .iter()
-                    .any(|passed| passed.xid == xid && passed.reason == QUEUE_LIMITS)
+                    .any(|passed| passed.xid == xid && macos_passes_over(passed.reason))
             {
                 container.block_zero = BlockZero::NotLoaded { xid };
             }
@@ -667,8 +695,9 @@ impl<R: Read + Seek> Container<R> {
 
     /// Container superblocks in the descriptor area newer than the live one that opening passed
     /// over, newest first — the record of a checkpoint a write did not finish, of another
-    /// container's, or of one whose space manager macOS does not load — and any other whole
-    /// checkpoint of the live one's transaction.
+    /// container's, or of one macOS does not load, for its space manager or for an object it
+    /// reaches that does not verify — and any other whole checkpoint of the live one's
+    /// transaction.
     #[must_use]
     pub fn passed_over(&self) -> &[PassedOver] {
         &self.passed_over
@@ -874,9 +903,9 @@ impl<R: Read + Seek> Container<R> {
                     Severity::Integrity,
                     "a read taking the newest whole checkpoint reads that container",
                 )
-            } else if passed.reason == QUEUE_LIMITS {
-                // A finished write as much as an interrupted one: it is the space manager it
-                // records, not where it stands to block zero, that macOS refuses.
+            } else if macos_passes_over(passed.reason) {
+                // A finished write as much as an interrupted one: it is what the checkpoint
+                // reaches, not where it stands to block zero, that macOS refuses.
                 (Severity::Integrity, "macOS passes it over as well")
             } else if passed.xid <= written {
                 (Severity::Integrity, "block zero records it as written")
@@ -1269,26 +1298,24 @@ impl<R: Read + Seek> Container<R> {
     /// Whether macOS loads the checkpoint `sb` ends, a whole one, as far as its space manager
     /// decides it: the space manager gives each free queue, the internal pool's and the main
     /// device's, the node limit a container of `sb`'s size is formatted with
-    /// ([`QueueNodeLimits`]). `managers` is each ring block's mappings of a space manager.
+    /// ([`QueueNodeLimits`]). `mapped` is each ring block's mappings of ephemeral objects.
     ///
     /// macOS 15, 26 and 27 load no checkpoint whose space manager gives either queue another
     /// limit, and mount the container at the checkpoint before it: every other limit tried was
     /// refused, from zero to 65,535, either side of the one given and of two mebibytes of nodes,
     /// at 4 and 64 KiB blocks, while `fsck_apfs` passed each. A container `diskutil` shrinks or
     /// grows is given the limits of its new size. A space manager this does not find, of
-    /// another size than a container of `sb`'s size has, or that does not read or verify passes
-    /// no checkpoint over; a scan reports it. That size bounds what each candidate costs to one
-    /// or two blocks.
+    /// another size than a container of `sb`'s size has, or that does not read or verify is not
+    /// judged here. That size bounds what each candidate costs to one or two blocks.
     fn space_manager_loads(
         &mut self,
         sb: &ContainerSuperblock,
-        managers: &[Vec<CheckpointMapping>],
+        mapped: &[Vec<CheckpointMapping>],
     ) -> Result<(), &'static str> {
-        let ring = managers.len() as u64;
-        let c = &sb.checkpoint;
-        let found = (0..u64::from(c.desc_len.saturating_sub(1)))
-            .flat_map(|k| &managers[((u64::from(c.desc_index) + k) % ring) as usize])
-            .find(|mapping| mapping.oid == sb.space_manager_oid)
+        let found = mappings_of(sb, mapped)
+            .find(|mapping| {
+                mapping.kind() == kind::SPACE_MANAGER && mapping.oid == sb.space_manager_oid
+            })
             .copied();
         let bs = u64::from(sb.block_size);
         let size = ChunkGeometry::of(sb.block_count, sb.block_size)
@@ -1318,14 +1345,96 @@ impl<R: Read + Seek> Container<R> {
         }
     }
 
+    /// Whether every object the checkpoint `sb` ends reaches verifies, a whole checkpoint: each
+    /// ephemeral object its mapping blocks name, its object map, and the superblock of each
+    /// volume it lists, with the map's nodes on the way to it. `mapped` is each ring block's
+    /// mappings, and `budget` the bytes of ephemeral objects this open may still read.
+    ///
+    /// macOS 15, 26 and 27 load no checkpoint one of these fails for, and mount the container at
+    /// the newest one before it none fails for (observed). One byte was inverted in the space
+    /// manager, the reaper, a free queue's root, the object map, the map's root or the volume
+    /// superblock of the newest checkpoint, and in an object of the one before it as well, which
+    /// macOS then passed over too. `fsck_apfs` reads the newest one where the free queue is what
+    /// fails, and the kernel does not.
+    ///
+    /// Only a checksum is judged. An object recorded as another than the one asked for, one this
+    /// crate does not read, and one the source does not give are for the read that needs it.
+    fn reached_verifies(
+        &mut self,
+        sb: &ContainerSuperblock,
+        mapped: &[Vec<CheckpointMapping>],
+        budget: &mut u64,
+    ) -> Result<(), &'static str> {
+        for mapping in mappings_of(sb, mapped) {
+            if !self.ephemeral_verifies(mapping, budget) {
+                return Err(EPHEMERAL_DAMAGED);
+            }
+        }
+        let xid = sb.header.xid;
+        let tree = match self.object_map_at(sb.object_map_oid, xid) {
+            Ok((_, tree)) => tree,
+            Err(ReadError::BadChecksum { .. }) => return Err(OBJECT_MAP_DAMAGED),
+            Err(_) => return Ok(()),
+        };
+        for (_, oid) in sb.volumes() {
+            let found = match self.resolve(&tree, oid, xid) {
+                Ok(found) => found,
+                Err(ReadError::BadChecksum { .. }) => return Err(OBJECT_MAP_DAMAGED),
+                Err(_) => continue,
+            };
+            if let Err(ReadError::BadChecksum { .. }) =
+                self.read_resolved(found, &[kind::VOLUME_SUPERBLOCK], None)
+            {
+                return Err(VOLUME_DAMAGED);
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the checksum of the ephemeral object `mapping` names covers it, reading no more
+    /// than `budget` bytes and taking what it reads from it. An object the format gives no
+    /// checksum, one of a size this crate does not read, one past the budget, and one the source
+    /// does not give are taken as ones that verify.
+    pub(crate) fn ephemeral_verifies(
+        &mut self,
+        mapping: &CheckpointMapping,
+        budget: &mut u64,
+    ) -> bool {
+        let size = u64::from(mapping.size);
+        let plain = ObjectHeader {
+            checksum: 0,
+            oid: mapping.oid,
+            xid: 0,
+            type_word: mapping.type_word,
+            subtype: mapping.subtype,
+        }
+        .other_flags()
+            == 0;
+        if !plain
+            || size == 0
+            || size % u64::from(self.block_size()) != 0
+            || size > MAX_EPHEMERAL_BYTES
+            || size > *budget
+        {
+            return true;
+        }
+        *budget -= size;
+        let mut bytes = vec![0u8; size as usize];
+        self.read_blocks(mapping.address, &mut bytes).is_err() || verify(&bytes)
+    }
+
     /// The container's own object map's mapping tree.
     pub(crate) fn container_map(&self) -> TreeRoot {
         TreeRoot::object_map(self.object_map.tree_oid, self.object_map.header.xid)
     }
 
     /// Steps 2 and 3 of opening: the descriptor area block zero names, held to the container
-    /// and to [`MAX_DESCRIPTOR_BYTES`], and the newest whole checkpoint in it, with the bytes of
-    /// its superblock.
+    /// and to [`MAX_DESCRIPTOR_BYTES`], and the newest whole checkpoint in it everything the
+    /// checkpoint reaches verifies for, with the bytes of its superblock.
+    ///
+    /// Where each whole checkpoint reaches an object that does not verify, there is no earlier
+    /// state to read, and the newest whole one is taken: what reads through it meets the damage,
+    /// and a lenient read gets what the damage leaves.
     fn find_checkpoint(&mut self) -> Result<Vec<u8>, ReadError> {
         let first = self.superblock.as_ref().clone();
         let area = &first.checkpoint;
@@ -1355,12 +1464,11 @@ impl<R: Read + Seek> Container<R> {
         }
         // One pass over the area: each block's type and transaction where its checksum covers
         // it, and whether it records the identity a checkpoint-mapping block is written with,
-        // which is all wholeness asks of a mapping block, and of a mapping block its mappings of
-        // a space manager, which are all a candidate's space manager is found by, so no block is
-        // read twice.
+        // which is all wholeness asks of a mapping block, and of a mapping block its mappings,
+        // which are all a candidate's ephemeral objects are found by, so no block is read twice.
         let bs = self.block_size() as usize;
         let mut slots: Vec<Option<Slot>> = Vec::with_capacity(ring as usize);
-        let mut managers: Vec<Vec<CheckpointMapping>> = Vec::with_capacity(ring as usize);
+        let mut mapped: Vec<Vec<CheckpointMapping>> = Vec::with_capacity(ring as usize);
         let mut candidates = Vec::new();
         let mut bytes = vec![0u8; bs];
         for i in 0..ring {
@@ -1373,14 +1481,9 @@ impl<R: Read + Seek> Container<R> {
                 xid: h.xid,
                 mapping: written_as(&h, Storage::Physical, area.desc_base + i),
             }));
-            managers.push(match header {
+            mapped.push(match header {
                 Some(h) if h.kind() == kind::CHECKPOINT_MAP => CheckpointMap::read_from(&bytes)
-                    .map(|(_, mappings)| {
-                        mappings
-                            .into_iter()
-                            .filter(|m| m.kind() == kind::SPACE_MANAGER)
-                            .collect()
-                    })
+                    .map(|(_, mappings)| mappings)
                     .unwrap_or_default(),
                 _ => Vec::new(),
             });
@@ -1391,31 +1494,57 @@ impl<R: Read + Seek> Container<R> {
             }
         }
         candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.0));
-        // The newest whole checkpoint, the lower slot of two at one transaction, and the other
-        // of those two recorded beside the ones passed over: which one the container is at is
-        // not known.
+        // The newest whole checkpoint that loads, the lower slot of two at one transaction, and
+        // the other of those two recorded beside the ones passed over: which one the container
+        // is at is not known. The newest whole one a damaged object keeps from loading is kept
+        // beside how many were passed over before it, and is the live one where none loads.
         let mut live: Option<(u64, u64, ContainerSuperblock, Vec<u8>)> = None;
+        let mut damaged = None;
+        let mut budget = MAX_JUDGED_BYTES;
         for (xid, index, sb, bytes) in candidates {
             if live.as_ref().is_some_and(|found| xid < found.0) {
                 break;
             }
             let whole = self
                 .checkpoint_is_whole(&sb, index, &slots)
-                .and_then(|()| self.space_manager_loads(&sb, &managers));
-            match (whole, &live) {
-                (Ok(()), None) => live = Some((xid, index, sb, bytes)),
-                (Ok(()), Some(_)) => self.passed_over.push(PassedOver {
-                    address: area.desc_base + index,
-                    xid,
+                .and_then(|()| self.space_manager_loads(&sb, &mapped));
+            let reason = match (whole, &live) {
+                (Ok(()), Some(_)) => SAME_TRANSACTION,
+                (Err(reason), None) => reason,
+                (Err(_), Some(_)) => continue,
+                (Ok(()), None) => match self.reached_verifies(&sb, &mapped, &mut budget) {
+                    Ok(()) => {
+                        live = Some((xid, index, sb, bytes));
+                        continue;
+                    }
+                    Err(reason) => {
+                        let before = self.passed_over.len();
+                        damaged.get_or_insert((before, (xid, index, sb, bytes)));
+                        reason
+                    }
+                },
+            };
+            self.passed_over.push(PassedOver {
+                address: area.desc_base + index,
+                xid,
+                reason,
+            });
+        }
+        if live.is_none()
+            && let Some((before, newest)) = damaged
+        {
+            let twins: Vec<PassedOver> = self
+                .passed_over
+                .drain(before..)
+                .skip(1)
+                .filter(|p| p.xid == newest.0 && reaches_damage(p.reason))
+                .map(|p| PassedOver {
                     reason: SAME_TRANSACTION,
-                }),
-                (Err(reason), None) => self.passed_over.push(PassedOver {
-                    address: area.desc_base + index,
-                    xid,
-                    reason,
-                }),
-                (Err(_), Some(_)) => {}
-            }
+                    ..p
+                })
+                .collect();
+            self.passed_over.extend(twins);
+            live = Some(newest);
         }
         let (_, index, sb, bytes) = live.ok_or(ReadError::NoCheckpoint)?;
         self.checkpoint_address = area.desc_base + index;
@@ -1598,6 +1727,20 @@ impl<R: Read + Seek> Container<R> {
             superblock,
         })
     }
+}
+
+/// The mappings of the checkpoint `sb` ends, in order: those of each block before its superblock
+/// in the ring, where `mapped` is each ring block's.
+fn mappings_of<'a>(
+    sb: &ContainerSuperblock,
+    mapped: &'a [Vec<CheckpointMapping>],
+) -> impl Iterator<Item = &'a CheckpointMapping> + use<'a> {
+    let ring = mapped.len() as u64;
+    let (start, len) = (
+        u64::from(sb.checkpoint.desc_index),
+        u64::from(sb.checkpoint.desc_len),
+    );
+    (0..len.saturating_sub(1)).flat_map(move |k| &mapped[((start + k) % ring) as usize])
 }
 
 /// What one block of the checkpoint descriptor area holds, where its checksum covers it.

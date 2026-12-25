@@ -1770,7 +1770,7 @@ pub(crate) fn node(
 }
 
 /// An object map's mapping tree, one leaf at block `at`, mapping each `(oid, xid, block)`.
-fn map_tree(at: u64, mappings: &[(u64, u64, u64)]) -> Vec<u8> {
+pub(crate) fn map_tree(at: u64, mappings: &[(u64, u64, u64)]) -> Vec<u8> {
     let flagged: Vec<_> = mappings
         .iter()
         .map(|(oid, xid, block)| (*oid, *xid, *block, 0))
@@ -1826,7 +1826,7 @@ fn map_tree_flagged(at: u64, mappings: &[(u64, u64, u64, u32)]) -> Vec<u8> {
 }
 
 /// An object map header at block `at` whose mapping tree is at `tree`.
-fn map_header(at: u64, tree: u64, flags: u32) -> Vec<u8> {
+pub(crate) fn map_header(at: u64, tree: u64, flags: u32) -> Vec<u8> {
     let mut block = vec![0u8; BLOCK];
     ObjectMap {
         header: ObjectHeader {

@@ -53,6 +53,14 @@ additions.
     out.
 - `btrfs::DEFAULT_INCOMPAT` holds `BIG_METADATA`, and a request that names the word beside a 4 KiB
   node is a filesystem, where it was refused as `GeometryError::FeatureIncoherent`.
+- An APFS container is read at the checkpoint macOS mounts where the newest one reaches damage:
+  - A checkpoint is passed over where the checksum fails for an object its mapping blocks name (the
+    space manager, the reaper or a free queue), for its object map, or for the superblock of a
+    volume it lists. The container opens at the newest one before it that has no such damage, under
+    either policy. A read of it was refused where the object map or the volume was damaged, and was
+    at the newest checkpoint where the rest was.
+  - `Container::passed_over` names the checkpoint, and a scan reports it as damage.
+  - Where no checkpoint is free of it, the newest is read, as before.
 
 ### Fixed
 

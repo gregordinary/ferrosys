@@ -54,9 +54,9 @@ btrfs-only|560
 # cargo test -p ferrosys --no-default-features --features btrfs,zlib,lzo,zstd --lib  (608 today)
 btrfs-decoders|585
 
-# cargo test -p ferrosys --no-default-features --features apfs --lib  (566 today)
-apfs-only|544
+# cargo test -p ferrosys --no-default-features --features apfs --lib  (577 today)
+apfs-only|554
 
 # the same with its decoders, where a compressed file is read rather than refused
-# cargo test -p ferrosys --no-default-features --features apfs,zlib,lzvn,lzfse,lzbitmap --lib  (601 today)
-apfs-decoders|577
+# cargo test -p ferrosys --no-default-features --features apfs,zlib,lzvn,lzfse,lzbitmap --lib  (612 today)
+apfs-decoders|588

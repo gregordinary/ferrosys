@@ -5163,8 +5163,8 @@ mod tests {
     }
 
     /// The reader opens each image sent at the checkpoint macOS mounted it at: the newest, but
-    /// where a free queue's node limit was changed, which macOS mounts at the checkpoint before,
-    /// holding no volume, as the reader does.
+    /// where a free queue's node limit or a byte of a volume superblock was changed, which macOS
+    /// mounts at the checkpoint before, holding no volume, as the reader does.
     #[test]
     fn every_image_sent_to_macos_opens_at_the_checkpoint_macos_mounts() {
         let sent = written_here(sent_images());
@@ -5180,16 +5180,16 @@ mod tests {
             .unwrap_or_else(|e| panic!("{}: {e}", image.name));
             let [first, newest] = &layout.checkpoints;
             let passed: Vec<_> = container.passed_over().iter().map(|p| p.reason).collect();
-            if let Change::Limit { .. } = image.change {
+            let refused = match image.change {
+                Change::None => None,
+                Change::Checksum => Some(super::super::container::VOLUME_DAMAGED),
+                Change::Limit { .. } => Some(super::super::container::QUEUE_LIMITS),
+            };
+            if let Some(reason) = refused {
                 assert_eq!(image.expect, Expect::Refuse, "{}", image.name);
                 assert_eq!(container.xid(), first.xid, "{}", image.name);
                 assert!(container.volumes().is_empty(), "{}", image.name);
-                assert_eq!(
-                    passed,
-                    [super::super::container::QUEUE_LIMITS],
-                    "{}",
-                    image.name
-                );
+                assert_eq!(passed, [reason], "{}", image.name);
                 assert_eq!(
                     container.block_zero(),
                     BlockZero::NotLoaded { xid: newest.xid },

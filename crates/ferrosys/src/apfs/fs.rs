@@ -7287,6 +7287,191 @@ mod tests {
         );
     }
 
+    /// Where [`with_its_own_objects`] keeps the later checkpoint's space manager, object map,
+    /// that map's root, and volume superblock.
+    const LATER: [u64; 4] = [200, 201, 202, 203];
+
+    /// The forged container with a second whole checkpoint, at transaction `xid`, in the ring's
+    /// next two slots, which reaches copies of its own of the space manager, the container's
+    /// object map, that map's root and the volume superblock.
+    fn with_its_own_objects(xid: u64) -> Vec<u8> {
+        use crate::apfs::ondisk::CheckpointMap;
+        let forge = Forge::populated();
+        let mut image = forge.image();
+        let block =
+            |image: &[u8], at: u64| image[at as usize * BLOCK..(at as usize + 1) * BLOCK].to_vec();
+        let [manager_at, map_at, tree_at, volume_at] = LATER;
+        let ring_at = DESC_BASE + 2;
+        let (mut maps, mut mappings) =
+            CheckpointMap::read_from(&block(&image, DESC_BASE)).expect("the mapping block");
+        maps.header.oid = ring_at;
+        maps.header.xid = xid;
+        mappings
+            .iter_mut()
+            .find(|m| m.oid == forge.container.space_manager_oid)
+            .expect("the space manager's mapping")
+            .address = manager_at;
+        let mut mapped = vec![0u8; BLOCK];
+        maps.write_to(&mappings, &mut mapped);
+        let mut superblock = block(&image, DESC_BASE + 1);
+        let mut newer = ContainerSuperblock::read_from(&superblock).expect("the superblock");
+        newer.checkpoint.desc_index = 2;
+        newer.checkpoint.desc_len = 2;
+        newer.object_map_oid = map_at;
+        newer.write_to(&mut superblock);
+        let later = [
+            (manager_at, block(&image, forge::SPACE_MANAGER_AT)),
+            (map_at, forge::map_header(map_at, tree_at, 1)),
+            (
+                tree_at,
+                forge::map_tree(tree_at, &[(forge::VOLUME_OID, xid, volume_at)]),
+            ),
+            (volume_at, block(&image, VOLUME_AT)),
+            (ring_at, mapped),
+            (DESC_BASE + 3, superblock),
+        ];
+        for (at, mut bytes) in later {
+            put_u64(&mut bytes, 16, xid);
+            image[at as usize * BLOCK..(at as usize + 1) * BLOCK].copy_from_slice(&sealed(bytes));
+        }
+        image
+    }
+
+    /// Invert one byte of the block at `at`, past every field a read of it uses.
+    fn damage(image: &mut [u8], at: u64) {
+        image[at as usize * BLOCK + 3000] ^= 0xFF;
+    }
+
+    #[test]
+    fn a_newer_checkpoint_reaching_an_object_that_does_not_verify_is_passed_over() {
+        use crate::apfs::container::{EPHEMERAL_DAMAGED, OBJECT_MAP_DAMAGED, VOLUME_DAMAGED};
+        // Sound, the newer one is live, and what it reaches is its own.
+        let sound = with_its_own_objects(XID + 1);
+        let reader = Reader::open(Cursor::new(sound.clone())).expect("opens");
+        assert_eq!(reader.container().xid(), XID + 1);
+        assert_eq!(reader.container().volumes()[0].address, LATER[3]);
+        assert_eq!(reader.container().passed_over(), []);
+
+        let reasons = [
+            EPHEMERAL_DAMAGED,
+            OBJECT_MAP_DAMAGED,
+            OBJECT_MAP_DAMAGED,
+            VOLUME_DAMAGED,
+        ];
+        for (at, reason) in LATER.into_iter().zip(reasons) {
+            let mut image = sound.clone();
+            damage(&mut image, at);
+            let newest = (
+                Category::Checkpoint,
+                Severity::Integrity,
+                Some(DESC_BASE + 3),
+            );
+            let strict = Reader::open(Cursor::new(image.clone())).expect("opens at the older");
+            for mut reader in [strict, lenient(image.clone())] {
+                assert_eq!(reader.container().xid(), XID, "block {at}");
+                let passed: Vec<_> = reader.container().passed_over().to_vec();
+                assert_eq!(passed.len(), 1);
+                assert_eq!((passed[0].xid, passed[0].reason), (XID + 1, reason));
+                assert!(reader.lookup(b"/hello").is_ok());
+                let report = reader.scan();
+                assert!(
+                    report.anomalies()[0]
+                        .detail
+                        .contains("macOS passes it over")
+                );
+                assert_eq!(at_blocks(&mut reader), [newest]);
+            }
+            // Block zero written after it: a strict open opens the older one all the same.
+            let superblock = (DESC_BASE + 3) as usize * BLOCK;
+            image.copy_within(superblock..superblock + BLOCK, 0);
+            let mut reader = Reader::open(Cursor::new(image)).expect("opens strictly");
+            assert_eq!(
+                reader.container().block_zero(),
+                BlockZero::NotLoaded { xid: XID + 1 }
+            );
+            assert_eq!(
+                at_blocks(&mut reader),
+                [(Category::Checkpoint, Severity::Integrity, Some(0)), newest]
+            );
+        }
+
+        // Damage only the older one reaches leaves the newer one live.
+        let mut image = sound;
+        damage(&mut image, forge::CONTAINER_MAP_AT);
+        let reader = Reader::open(Cursor::new(image)).expect("opens");
+        assert_eq!(reader.container().xid(), XID + 1);
+        assert_eq!(reader.container().passed_over(), []);
+    }
+
+    #[test]
+    fn judging_a_checkpoint_reads_no_more_ephemeral_bytes_than_it_may() {
+        let mut image = Forge::populated().image();
+        damage(&mut image, forge::SPACE_MANAGER_AT);
+        let mut container = lenient(image).into_container();
+        let manager = container.superblock().space_manager_oid;
+        let mappings = container.checkpoint_mappings().expect("the mappings");
+        let mapping = *mappings.iter().find(|m| m.oid == manager).expect("one");
+        let size = u64::from(mapping.size);
+        let mut budget = 2 * size - 1;
+        assert!(!container.ephemeral_verifies(&mapping, &mut budget));
+        assert_eq!(budget, size - 1);
+        // What is left is less than the object, so it is not read.
+        assert!(container.ephemeral_verifies(&mapping, &mut budget));
+        assert_eq!(budget, size - 1);
+        // An object stored without a header has no checksum to fail.
+        let mut headerless = mapping;
+        headerless.type_word |= 0x2000_0000;
+        assert!(container.ephemeral_verifies(&headerless, &mut (2 * size)));
+    }
+
+    #[test]
+    fn where_every_checkpoint_reaches_damage_the_newest_whole_one_is_read() {
+        // The damage is the read's to meet: a strict open names the block, and a lenient one
+        // gets what the damage leaves, at the newest state.
+        let mut image = with_its_own_objects(XID + 1);
+        damage(&mut image, LATER[1]);
+        damage(&mut image, forge::CONTAINER_MAP_AT);
+        assert_eq!(
+            Reader::open(Cursor::new(image)).err(),
+            Some(ReadError::BadChecksum {
+                object: "object map",
+                block: LATER[1]
+            })
+        );
+        let mut image = with_its_own_objects(XID + 1);
+        damage(&mut image, LATER[0]);
+        damage(&mut image, forge::SPACE_MANAGER_AT);
+        let mut reader = lenient(image);
+        assert_eq!(reader.container().xid(), XID + 1);
+        assert_eq!(reader.container().passed_over(), []);
+        assert!(reader.lookup(b"/hello").is_ok());
+
+        // Two at one transaction, each reaching damage: the lower slot's is read, and the other
+        // is recorded as the second of the two.
+        let mut image = with_its_own_objects(XID);
+        damage(&mut image, LATER[0]);
+        damage(&mut image, forge::SPACE_MANAGER_AT);
+        let reader = lenient(image);
+        assert_eq!(reader.container().checkpoint_address(), DESC_BASE + 1);
+        let passed: Vec<_> = reader.container().passed_over().to_vec();
+        assert_eq!(passed.len(), 1);
+        assert_eq!(passed[0].address, DESC_BASE + 3);
+        assert!(passed[0].reason.contains("same transaction"));
+    }
+
+    #[test]
+    fn a_newer_checkpoint_reaching_an_object_of_another_identity_is_not_passed_over() {
+        // Verified and not what was asked for is the read's to refuse: only a checksum passes a
+        // checkpoint over.
+        let mut image = with_its_own_objects(XID + 1);
+        put_u32(&mut image[LATER[3] as usize * BLOCK..], 36, 7);
+        reseal(&mut image, LATER[3]);
+        assert!(matches!(
+            Reader::open(Cursor::new(image)),
+            Err(ReadError::WrongObject { block, .. }) if block == LATER[3]
+        ));
+    }
+
     #[test]
     fn a_block_zero_that_does_not_verify_is_damage_a_lenient_read_reports() {
         let mut image = Forge::populated().image();
