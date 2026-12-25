@@ -1695,13 +1695,15 @@ impl<'a, S: Sink> Writer<'a, S> {
                 let indexed = blocks
                     .iter()
                     .any(|b| matches!(b.kind, DirBlockKind::Index { .. }));
-                // /lost+found is preallocated to 16 KiB so a repair has room to reconnect
-                // orphaned inodes, as the pinned `mke2fs` does at 2 and 4 KiB blocks; at
-                // 1 KiB it gives 12 KiB (observed). One a source filled past a block is
-                // indexed, and takes no padding: every entry block of an indexed directory
-                // is one its index names.
+                // An empty /lost+found is given 16 KiB, so a repair has room to reconnect
+                // orphaned inodes, and at most the blocks an inode names directly: 12 KiB at
+                // 1 KiB blocks, as the pinned `mke2fs` gives it (observed). One a source
+                // filled past a block is indexed, and takes no padding: every entry block of
+                // an indexed directory is one its index names.
                 if minode.number == LOST_FOUND_INO && !indexed {
-                    let min_blocks = (16 * 1024usize).div_ceil(self.block_size);
+                    let min_blocks = (16 * 1024usize)
+                        .div_ceil(self.block_size)
+                        .min(DIRECT_BLOCKS);
                     while blocks.len() < min_blocks {
                         blocks.push(DirBlock {
                             bytes: self.empty_dir_block(),
@@ -3875,7 +3877,7 @@ mod headroom {
         for (block_size, inode_size, ratio, size_bytes, planned, written) in [
             (4096u32, 4096u16, None, 402_640_896u64, 4u32, 2u32),
             (4096, 4096, Some(4160u64), 16 * MIB, 59, 54),
-            (1024, 1024, Some(1040), 16 * MIB, 122, 114),
+            (1024, 1024, Some(1040), 16 * MIB, 122, 116),
             // And where the filesystem has the room, the two are one layout.
             (4096, 256, None, 64 * MIB, 256, 256),
         ] {

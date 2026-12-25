@@ -176,6 +176,35 @@ fn format_file(
 }
 
 #[test]
+fn an_empty_lost_and_found_is_the_size_mke2fs_gives_it() {
+    if !available("mke2fs") || !available("e2fsck") {
+        return;
+    }
+    for (kind, profile) in [("ext2", Profile::Ext2), ("ext4", Profile::Ext4)] {
+        for block_size in [1024u32, 2048, 4096] {
+            let theirs = tempfile::NamedTempFile::new().expect("temp file");
+            let status = tool("mke2fs")
+                .args(["-q", "-F", "-t", kind, "-b", &block_size.to_string()])
+                .arg(theirs.path())
+                .arg("64m")
+                .status()
+                .expect("spawn mke2fs");
+            assert!(status.success(), "mke2fs failed at {block_size}");
+            let o = block_mapped_options(profile, block_size);
+            let ours = format_file(TreeBuilder::new(), 64 * MIB, o);
+            e2fsck_clean(ours.path()).unwrap_or_else(|e| panic!("{kind}, {block_size}: {e}"));
+            let [theirs, ours] = [theirs.path(), ours.path()].map(|image| {
+                let file = std::fs::File::open(image).expect("open the image");
+                let mut reader = Reader::open(file).expect("it opens");
+                let inode = reader.inode(11).expect("inode 11");
+                (inode.size, inode.blocks)
+            });
+            assert_eq!(ours, theirs, "{kind}, {block_size}-byte blocks");
+        }
+    }
+}
+
+#[test]
 fn a_lost_and_found_a_source_fills_is_the_one_mke2fs_makes_of_it() {
     if !available("e2fsck") || !available("mke2fs") {
         return;
