@@ -77,6 +77,11 @@ pub struct ChunkMap {
     chunks: Vec<MappedChunk>,
 }
 
+/// Whether the `len` bytes at `at` end within the first `size`.
+const fn fits(at: u64, len: u64, size: u64) -> bool {
+    matches!(at.checked_add(len), Some(end) if end <= size)
+}
+
 impl ChunkMap {
     /// An empty map.
     #[must_use]
@@ -220,15 +225,13 @@ impl ChunkMap {
                 // chunk refused — and a chunk with no copy at all here is caught below.
                 continue;
             }
-            match offset.checked_add(chunk.length) {
-                Some(end) if end <= device_bytes => copies.push(offset),
-                _ => {
-                    return Err(ReadError::BadChunk {
-                        logical,
-                        fault: "a copy of a chunk is placed past the end of the device",
-                    });
-                }
+            if !fits(offset, chunk.length, device_bytes) {
+                return Err(ReadError::BadChunk {
+                    logical,
+                    fault: "a copy of a chunk is placed past the end of the device",
+                });
             }
+            copies.push(offset);
         }
         if copies.is_empty() {
             return Err(ReadError::BadChunk {
@@ -330,9 +333,8 @@ impl ChunkMap {
             .chunk_at(logical)
             .ok_or(ReadError::UnmappedLogical { logical, len })?;
         let within = logical - chunk.logical;
-        match within.checked_add(len) {
-            Some(end) if end <= chunk.length => {}
-            _ => return Err(ReadError::UnmappedLogical { logical, len }),
+        if !fits(within, len, chunk.length) {
+            return Err(ReadError::UnmappedLogical { logical, len });
         }
         // Each sum is bounded: `insert` established that every copy plus the chunk's whole
         // length is within the device, and `within + len` is no larger than that length.
@@ -716,5 +718,21 @@ mod tests {
             ChunkMap::from_bootstrap(&[], DEVID, DEVICE_BYTES),
             Err(ReadError::BadBootstrap { .. })
         ));
+    }
+}
+
+/// Proofs, over every value and not a sample of them.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// A run inside a chunk whose copy is inside the device is, in that copy, inside the device.
+    #[kani::proof]
+    fn a_run_in_a_chunk_is_in_the_device_in_each_copy() {
+        let (copy, length, device_bytes): (u64, u64, u64) = (kani::any(), kani::any(), kani::any());
+        let (within, len): (u64, u64) = (kani::any(), kani::any());
+        kani::assume(fits(copy, length, device_bytes) && fits(within, len, length));
+        kani::cover!(within > 0 && len > 0);
+        assert!(fits(copy + within, len, device_bytes));
     }
 }

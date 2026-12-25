@@ -785,6 +785,46 @@ fn table_sectors(clusters: u32, bits: u32, bytes_per_sector: u32, spc: u32, alig
     align(u32::try_from(sectors).unwrap_or(u32::MAX), spc, aligning)
 }
 
+/// The space a FAT volume's tables and data region share, and what is laid down in it.
+#[derive(Clone, Copy)]
+struct Shared {
+    /// The sectors shared.
+    space: u32,
+    /// Bits in a table entry.
+    bits: u32,
+    bytes_per_sector: u32,
+    /// Sectors in a cluster.
+    spc: u32,
+    fats: u32,
+    /// The sectors a table is a whole number of: a cluster's where the volume is aligned, and
+    /// one where it is not.
+    unit: u32,
+}
+
+impl Shared {
+    /// The whole clusters left beyond tables of `units` units each, or `None` where the tables
+    /// alone are longer than the space.
+    fn clusters_beyond(&self, units: u32) -> Option<u32> {
+        let tables = u64::from(self.fats) * u64::from(units) * u64::from(self.unit);
+        let data = u64::from(self.space).checked_sub(tables)?;
+        Some((data / u64::from(self.spc)) as u32)
+    }
+
+    /// Whether a table of `units` units has an entry for each cluster it leaves and for the two
+    /// the format reserves. Tables that fill the space leave nothing to address.
+    fn holds(&self, units: u32) -> bool {
+        self.clusters_beyond(units).is_none_or(|clusters| {
+            table_bytes(u64::from(clusters) + 2, self.bits)
+                <= u64::from(units) * u64::from(self.unit) * u64::from(self.bytes_per_sector)
+        })
+    }
+
+    /// Units enough that a table of them [`holds`](Self::holds): as many as the space has.
+    fn most_units(&self) -> u32 {
+        self.space.div_ceil(self.unit).max(1)
+    }
+}
+
 /// The tables and the clusters one type reaches in `space` sectors, the sectors its tables
 /// and its data region share.
 ///
@@ -801,37 +841,30 @@ fn candidate(
     fats: u32,
     aligning: bool,
 ) -> Option<Candidate> {
-    let unit = if aligning { spc } else { 1 };
-    let left = |units: u32| -> Option<u32> {
-        let tables = u64::from(fats) * u64::from(units) * u64::from(unit);
-        let data = u64::from(space).checked_sub(tables)?;
-        Some((data / u64::from(spc)) as u32)
+    let shared = Shared {
+        space,
+        bits,
+        bytes_per_sector,
+        spc,
+        fats,
+        unit: if aligning { spc } else { 1 },
     };
-    let holds = |units: u32| -> bool {
-        match left(units) {
-            Some(clusters) => {
-                table_bytes(u64::from(clusters) + 2, bits)
-                    <= u64::from(units) * u64::from(unit) * u64::from(bytes_per_sector)
-            }
-            // Tables that fill the space leave nothing to address.
-            None => true,
-        }
-    };
-    let (mut low, mut high) = (1u32, space.div_ceil(unit).max(1));
+    // `high` holds at every step: it begins at a size that does, and moves only to another.
+    let (mut low, mut high) = (1u32, shared.most_units());
     while low < high {
         let mid = low + (high - low) / 2;
-        if holds(mid) {
+        if shared.holds(mid) {
             high = mid;
         } else {
             low = mid + 1;
         }
     }
-    let clusters = left(low)?;
+    let clusters = shared.clusters_beyond(high)?;
     if clusters == 0 {
         return None;
     }
     Some(Candidate {
-        fat_sectors: low * unit,
+        fat_sectors: high * shared.unit,
         clusters,
     })
 }
@@ -2474,5 +2507,128 @@ mod tests {
                 "{kind}: {err}"
             );
         }
+    }
+}
+
+/// Proofs, over every value and not a sample of them.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+    use crate::fat::ondisk::{Fat32Params, VolumeInfo};
+
+    /// Any space, of any of the shapes the planner lays a volume out in.
+    fn any_shared() -> Shared {
+        let spc = 1u32 << kani::any_where(|&shift: &u32| shift <= 7);
+        Shared {
+            space: kani::any(),
+            bits: kani::any_where(|&bits: &u32| bits == 12 || bits == 16 || bits == 32),
+            bytes_per_sector: 512 << kani::any_where(|&shift: &u32| shift <= 3),
+            spc,
+            fats: kani::any_where(|&fats: &u32| fats == 1 || fats == 2),
+            unit: if kani::any() { spc } else { 1 },
+        }
+    }
+
+    /// The bisection begins from a table that holds its clusters.
+    #[kani::proof]
+    fn a_table_as_long_as_the_space_holds_what_it_leaves() {
+        let shared = any_shared();
+        kani::cover!(shared.space > 1 << 31);
+        kani::cover!(shared.clusters_beyond(shared.most_units()).is_some());
+        assert!(shared.holds(shared.most_units()));
+    }
+
+    /// A table that holds its clusters has an entry for each, and with them is in the space.
+    #[kani::proof]
+    fn a_table_that_holds_its_clusters_is_in_the_space_with_them() {
+        let shared = any_shared();
+        let units = kani::any_where(|&units: &u32| units >= 1 && units <= shared.most_units());
+        kani::assume(shared.holds(units));
+        if let Some(clusters) = shared.clusters_beyond(units) {
+            kani::cover!(clusters > 1 << 28);
+            let sectors = units.checked_mul(shared.unit).expect("a sector count");
+            let table_bits = u64::from(sectors) * u64::from(shared.bytes_per_sector) * 8;
+            assert!((u64::from(clusters) + 2) * u64::from(shared.bits) <= table_bits);
+            let used = u64::from(shared.fats) * u64::from(sectors)
+                + u64::from(clusters) * u64::from(shared.spc);
+            assert!(used <= u64::from(shared.space));
+        }
+    }
+
+    fn volume() -> VolumeInfo {
+        VolumeInfo {
+            drive_number: 0,
+            reserved: 0,
+            ext_boot_signature: 0x29,
+            volume_id: 0,
+            label: [0; 11],
+            fs_type: [0; 8],
+        }
+    }
+
+    fn sector(tail: BootSectorTail) -> BootSector {
+        BootSector {
+            jump: kani::any(),
+            oem_name: [0; 8],
+            bytes_per_sector: kani::any(),
+            sectors_per_cluster: kani::any(),
+            reserved_sectors: kani::any(),
+            fats: kani::any(),
+            root_entries: kani::any(),
+            total_sectors_16: kani::any(),
+            media: kani::any(),
+            fat_sectors_16: kani::any(),
+            sectors_per_track: kani::any(),
+            heads: kani::any(),
+            hidden_sectors: kani::any(),
+            total_sectors_32: kani::any(),
+            tail,
+        }
+    }
+
+    /// For any boot sector accepted, the tables and every cluster are inside the volume, and the
+    /// tables have an entry for every cluster.
+    fn addressed(tail: BootSectorTail) {
+        let boot = sector(tail);
+        let Ok(layout) = layout_from_boot(&boot) else {
+            kani::cover!();
+            return;
+        };
+        let last = layout.fat_start_sector(layout.fats - 1).expect("a table");
+        let tables_end = u64::from(last) + u64::from(layout.fat_sectors);
+        assert!(tables_end <= u64::from(layout.first_data_sector));
+        let n: u32 = kani::any();
+        if let Some(at) = layout.cluster_start_sector(n) {
+            kani::cover!(n > 100);
+            assert!(at >= layout.first_data_sector);
+            assert!(
+                u64::from(at) + u64::from(layout.sectors_per_cluster)
+                    <= u64::from(boot.total_sectors())
+            );
+            let entry_end = (u64::from(n) + 1) * u64::from(layout.fat_type.entry_bits());
+            assert!(
+                entry_end <= u64::from(layout.fat_sectors) * u64::from(layout.bytes_per_sector) * 8
+            );
+        }
+    }
+
+    #[kani::proof]
+    fn an_accepted_fat16_sector_addresses_the_volume() {
+        addressed(BootSectorTail::Fat1216 { volume: volume() });
+    }
+
+    #[kani::proof]
+    fn an_accepted_fat32_sector_addresses_the_volume() {
+        addressed(BootSectorTail::Fat32 {
+            params: Fat32Params {
+                fat_sectors: kani::any(),
+                ext_flags: kani::any(),
+                version: kani::any(),
+                root_cluster: kani::any(),
+                fs_info_sector: kani::any(),
+                backup_boot_sector: kani::any(),
+            },
+            volume: volume(),
+        });
     }
 }

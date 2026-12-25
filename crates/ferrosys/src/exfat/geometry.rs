@@ -1394,3 +1394,50 @@ mod tests {
         assert_eq!(layout.boot_region_sector(2), None);
     }
 }
+
+/// Proofs, over every value and not a sample of them.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+    use crate::exfat::ondisk::BOOT_CODE_LEN;
+
+    /// For any boot sector accepted, every cluster and every table entry is inside the volume.
+    #[kani::proof]
+    fn what_an_accepted_boot_sector_addresses_is_in_the_volume() {
+        let boot = MainBootSector {
+            jump_boot: kani::any(),
+            file_system_name: kani::any(),
+            partition_offset: kani::any(),
+            volume_length: kani::any(),
+            fat_offset: kani::any(),
+            fat_length: kani::any(),
+            cluster_heap_offset: kani::any(),
+            cluster_count: kani::any(),
+            first_cluster_of_root: kani::any(),
+            volume_serial: kani::any(),
+            file_system_revision: kani::any(),
+            volume_flags: kani::any(),
+            bytes_per_sector_shift: kani::any(),
+            sectors_per_cluster_shift: kani::any(),
+            number_of_fats: kani::any(),
+            drive_select: kani::any(),
+            percent_in_use: kani::any(),
+            boot_code: [0; BOOT_CODE_LEN],
+        };
+        let Ok(layout) = layout_from_boot(&boot) else {
+            kani::cover!();
+            return;
+        };
+        let volume = u128::from(boot.volume_length) << boot.bytes_per_sector_shift;
+        let n: u32 = kani::any();
+        if let Some(at) = layout.cluster_start_byte(n) {
+            kani::cover!(n > 1 << 20);
+            assert!(u128::from(at) + u128::from(layout.bytes_per_cluster) <= volume);
+            let entry = layout.fat_entry_byte(n).expect("a cluster has an entry");
+            assert!(
+                entry + 4 <= u64::from(boot.cluster_heap_offset) << boot.bytes_per_sector_shift
+            );
+            assert!(entry >= u64::from(boot.fat_offset) << boot.bytes_per_sector_shift);
+        }
+    }
+}

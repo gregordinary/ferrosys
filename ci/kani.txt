@@ -1,0 +1,18 @@
+# The proofs, one a line: the library's features it is built with, its path in the library, and
+# how many `kani::cover!` points it reaches.
+#
+# A proof holds a property for every value of its inputs, over a machine-sized domain a test can
+# only sample. It narrows its inputs with assumptions, and one whose assumptions exclude every
+# value holds of nothing and passes. The cover points are what tells the two apart: each names a
+# case the proof has to reach, so a run that satisfies fewer than the number here fails.
+#
+#   ci/kani.sh --inventory    hold this list to the proofs in the tree, with no solver
+#   ci/kani.sh                run every proof, with the release of Kani ci/kani.py pins
+#
+fat    fat::geometry::proofs::a_table_as_long_as_the_space_holds_what_it_leaves             2
+fat    fat::geometry::proofs::a_table_that_holds_its_clusters_is_in_the_space_with_them     1
+fat    fat::geometry::proofs::an_accepted_fat16_sector_addresses_the_volume                 2
+fat    fat::geometry::proofs::an_accepted_fat32_sector_addresses_the_volume                 2
+exfat  exfat::geometry::proofs::what_an_accepted_boot_sector_addresses_is_in_the_volume     2
+btrfs  btrfs::chunk::proofs::a_run_in_a_chunk_is_in_the_device_in_each_copy                 1
+btrfs  btrfs::geometry::proofs::every_superblock_byte_in_a_chunk_is_in_a_stripe_kept_from_it  2

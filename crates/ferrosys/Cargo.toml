@@ -165,6 +165,10 @@ lzokay = { workspace = true }
 # Digests of what the macOS corpus gates read, held to the ones macOS recorded. Never shipped.
 sha2 = { workspace = true }
 
+# The proofs are compiled by Kani, which sets `kani`.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+
 [package.metadata.docs.rs]
 # Document every family on docs.rs, APFS included, with the archive and directory sources and
 # `serde`.

@@ -134,6 +134,7 @@ MIRRORED = {
     "No body written twice": "no body written twice",
     "No file names another implementation's internals":
         "no file names another implementation's internals",
+    "Every proof is listed": "every proof is listed",
     "Every page that names a family names all of them":
         "every page that names a family names all of them",
     "The guide asks for the version the crate is":

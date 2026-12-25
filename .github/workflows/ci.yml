@@ -66,6 +66,11 @@ jobs:
       - name: No file names another implementation's internals
         run: ci/provenance.sh
 
+      # A proof whose assumptions exclude every value verifies, so each is listed with the cases
+      # it has to reach. This holds the list to the tree; `ci/kani.sh` runs the solver.
+      - name: Every proof is listed
+        run: ci/kani.sh --inventory
+
       # Adding a family fails loudly in the code and silently in the prose: a landing page
       # that stops at the families it had when it was written keeps rendering, and a reader
       # has no way to tell the newest one is there. This holds every page a stranger reads

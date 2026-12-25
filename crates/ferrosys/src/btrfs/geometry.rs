@@ -60,6 +60,8 @@ use super::ondisk::{
     MIRRORS, RootItem, SUPER_INFO_SIZE, Stripe, holds_mirror,
 };
 
+use std::ops::Range;
+
 #[cfg(feature = "serde")]
 use serde::Serialize;
 
@@ -1256,20 +1258,27 @@ fn held_mirrors(volume_bytes: u64) -> Vec<u64> {
 pub(crate) fn mirror_windows(chunk: &MappedChunk, mirrors: &[u64]) -> Vec<u64> {
     let mut windows = Vec::new();
     for &copy in &chunk.copies {
-        let copy_end = copy + chunk.length;
         for &at in mirrors {
-            let end = at + SUPER_INFO_SIZE as u64;
-            if end <= copy || at >= copy_end {
-                continue;
-            }
-            let first = (at.max(copy) - copy) / MIRROR_WINDOW;
-            let last = (end.min(copy_end) - 1 - copy) / MIRROR_WINDOW;
-            windows.extend((first..=last).map(|stripe| chunk.logical + stripe * MIRROR_WINDOW));
+            let stripes = stripes_under(copy, chunk.length, at);
+            windows.extend(stripes.map(|stripe| chunk.logical + stripe * MIRROR_WINDOW));
         }
     }
     windows.sort_unstable();
     windows.dedup();
     windows
+}
+
+/// The stripes of a chunk's copy, `length` bytes from `copy` on the device, that the superblock
+/// copy at `at` lies over any of: empty where it lies outside.
+fn stripes_under(copy: u64, length: u64, at: u64) -> Range<u64> {
+    let copy_end = copy + length;
+    let end = at + SUPER_INFO_SIZE as u64;
+    if end <= copy || at >= copy_end {
+        return 0..0;
+    }
+    let first = (at.max(copy) - copy) / MIRROR_WINDOW;
+    let last = (end.min(copy_end) - 1 - copy) / MIRROR_WINDOW;
+    first..last + 1
 }
 
 /// Bytes of `chunk` its mirror windows take.
@@ -2468,5 +2477,32 @@ mod tests {
         );
         assert_eq!(reservation.metadata_bytes(), 40 * 16384);
         assert_eq!(reservation.system_bytes(), 2 * 16384);
+    }
+}
+
+/// Proofs, over every value and not a sample of them.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// Each byte of a superblock copy that lies in a chunk's copy is in one of its stripes, and
+    /// each stripe is inside a chunk that is a whole number of them.
+    #[kani::proof]
+    fn every_superblock_byte_in_a_chunk_is_in_a_stripe_kept_from_it() {
+        let (length, copy): (u64, u64) = (kani::any(), kani::any());
+        kani::assume(length > 0 && copy.checked_add(length).is_some());
+        let at = MIRRORS[kani::any_where(|&i: &usize| i < MIRRORS.len())];
+        let stripes = stripes_under(copy, length, at);
+        kani::cover!(stripes.end - stripes.start == 2);
+        let byte: u64 = kani::any();
+        kani::assume(byte >= at && byte < at + SUPER_INFO_SIZE as u64);
+        if byte >= copy && byte < copy + length {
+            kani::cover!(byte > at);
+            assert!(stripes.contains(&((byte - copy) / MIRROR_WINDOW)));
+        }
+        let stripe: u64 = kani::any();
+        if length % MIRROR_WINDOW == 0 && stripes.contains(&stripe) {
+            assert!(stripe * MIRROR_WINDOW + MIRROR_WINDOW <= length);
+        }
     }
 }

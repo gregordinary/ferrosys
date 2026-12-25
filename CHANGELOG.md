@@ -23,6 +23,13 @@ additions.
   the driver is kept in, and reports a description that does not hold: another version, a run past
   the container's end, or runs that are not the blocks the driver's length takes. It reported the
   driver's blocks as reached by nothing it walks. `apfs::ondisk::BootDriver` is the description.
+- Seven proofs over arithmetic that reads or lays out an image, each for every value of its inputs:
+  - what an accepted FAT or exFAT boot sector addresses is inside the volume;
+  - a FAT's table has an entry for each cluster it is laid out with;
+  - a run inside a btrfs chunk is inside the device in each copy, and each byte of a superblock copy
+    is kept from the chunk it lies in.
+
+  `ci/kani.sh` runs them under Kani.
 
 ### Changed
 

@@ -139,6 +139,36 @@ mod tests {
     }
 
     #[test]
+    fn a_step_of_either_length_is_the_division_from_every_state_over_every_byte() {
+        // The division and a step of the engine are each linear over exclusive-or in the state
+        // and the bytes: the division by what it is, and a step because its tables are, which
+        // is held to every pair of indices here. Two linear functions that agree on each single
+        // bit agree on every input, and a message is a run of steps, so this holds the engine
+        // to the definition over every message from every seed.
+        for (name, poly, tables) in CRCS {
+            for (k, table) in tables.iter().enumerate() {
+                for a in 0..256 {
+                    for b in 0..256 {
+                        assert_eq!(table[a ^ b], table[a] ^ table[b], "{name} table {k}");
+                    }
+                }
+            }
+            for len in [1, 8] {
+                let zeros = vec![0u8; len];
+                for bit in 0..32 {
+                    let seed = 1 << bit;
+                    assert_eq!(update(tables, seed, &zeros), bitwise(poly, seed, &zeros));
+                }
+                for bit in 0..8 * len {
+                    let mut data = zeros.clone();
+                    data[bit / 8] = 1 << (bit % 8);
+                    assert_eq!(update(tables, 0, &data), bitwise(poly, 0, &data), "{name}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn every_length_and_alignment_matches_the_bitwise_definition() {
         // Every length across several eight-byte steps, so each count of tail bytes meets each
         // count of whole steps, and every starting offset inside a word, so a slice that does
