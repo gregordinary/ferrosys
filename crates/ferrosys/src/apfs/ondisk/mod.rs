@@ -11,7 +11,7 @@
 //! every field it fills is found at that offset, holding what the writer puts there, on the
 //! containers macOS writes, and the writer's own constants say what each was observed as.
 //!
-//! The layer has seven parts, and they stack:
+//! The layer has eight parts, and they stack:
 //!
 //! - **[`ObjectHeader`], [`checksum`], [`verify`], [`seal`]**: the 32 bytes every object
 //!   begins with, and the checksum covering the rest.
@@ -30,6 +30,7 @@
 //! - **[`CheckpointMap`]**, **[`SpaceManager`]**, **[`ChunkList`]**, **[`FreeQueueKey`]** and
 //!   **[`Reaper`]**: a checkpoint's ephemeral objects, and what the container keeps about which
 //!   of its blocks are in use.
+//! - **[`BootDriver`]**: where the driver a machine's firmware starts from lies.
 //!
 //! # What is not here
 //!
@@ -41,6 +42,7 @@
 //!
 //! This module is pure: it moves bytes to and from values and performs no I/O.
 
+mod boot;
 mod container;
 mod node;
 mod object;
@@ -50,6 +52,7 @@ mod snapshot;
 mod space;
 mod volume;
 
+pub use boot::{BOOT_DRIVER_MAGIC, BOOT_DRIVER_VERSION, BootDriver};
 pub use container::{
     BlockRange, CHECKPOINT_AREA_IS_TREE, CONTAINER_MAGIC, COUNTERS, CheckpointAreas,
     ContainerSuperblock, MAX_BLOCK_SIZE, MAX_VOLUMES, MIN_BLOCK_SIZE,

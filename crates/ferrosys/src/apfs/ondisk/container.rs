@@ -54,14 +54,17 @@ pub struct BlockRange {
 }
 
 impl BlockRange {
-    fn read(buf: &[u8], off: usize) -> Self {
+    /// Bytes on disk.
+    pub(super) const SIZE: usize = 16;
+
+    pub(super) fn read(buf: &[u8], off: usize) -> Self {
         Self {
             start: get_u64(buf, off),
             count: get_u64(buf, off + 8),
         }
     }
 
-    fn write(&self, buf: &mut [u8], off: usize) {
+    pub(super) fn write(&self, buf: &mut [u8], off: usize) {
         put_u64(buf, off, self.start);
         put_u64(buf, off + 8, self.count);
     }

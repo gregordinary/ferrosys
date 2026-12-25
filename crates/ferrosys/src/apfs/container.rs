@@ -1656,6 +1656,7 @@ fn object_name(kinds: &[u16]) -> &'static str {
         Some(kind::OBJECT_MAP) => "object map",
         Some(kind::VOLUME_SUPERBLOCK) => "volume superblock",
         Some(kind::SNAPSHOT_EXTENSION) => "snapshot extension",
+        Some(kind::BOOT_DRIVER) => "boot driver description",
         _ => "object",
     }
 }

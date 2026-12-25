@@ -63,6 +63,8 @@ pub mod kind {
     pub const REAP_LIST: u16 = 0x12;
     /// As a subtype: an object map's tree of the snapshots it keeps versions for.
     pub const OBJECT_MAP_SNAPSHOT: u16 = 0x13;
+    /// The embedded boot driver's description.
+    pub const BOOT_DRIVER: u16 = 0x14;
     /// The extension object holding each snapshot's identifier.
     pub const SNAPSHOT_EXTENSION: u16 = 0x1D;
     /// A sealed volume's integrity metadata.

@@ -23,14 +23,15 @@ use crate::bytes::{get_u16, get_u32, get_u64, put_u16, put_u32, put_u32_be, put_
 
 use super::geometry::QueueNodeLimits;
 use super::ondisk::{
-    BlockRange, CHECKPOINT_MAP_LAST, CheckpointAreas, CheckpointMap, CheckpointMapping, ChunkInfo,
-    ChunkList, ContainerSuperblock, EntryKey, EntryValue, ExtendedField, FreeQueue, FreeQueueKey,
-    INTERNAL_WITH_RESOURCE_FORK, INTERNAL_WITHOUT_RESOURCE_FORK, InodeValue, MAP_VALUE_DELETED,
-    MODIFIED_BY_ENTRIES, MapKey, MapValue, ModifiedBy, NO_VALUE, NODE_DATA_START, NodeHeader,
-    ObjectHeader, ObjectMap, REAPER_ALWAYS, Reaper, SpaceDevice, SpaceManager, TREE_ALLOW_GHOSTS,
-    TREE_EPHEMERAL, TREE_INFO_SIZE, TREE_PHYSICAL, TREE_SEQUENTIAL_INSERT, TreeInfo,
-    VOLUME_NAME_LEN, VolumeSuperblock, container_incompat, extended_field_blob, inode_field,
-    inode_number, kind, node_flags, record_kind, seal, volume_flags, volume_incompat, xattr_flags,
+    BOOT_DRIVER_VERSION, BlockRange, BootDriver, CHECKPOINT_MAP_LAST, CheckpointAreas,
+    CheckpointMap, CheckpointMapping, ChunkInfo, ChunkList, ContainerSuperblock, EntryKey,
+    EntryValue, ExtendedField, FreeQueue, FreeQueueKey, INTERNAL_WITH_RESOURCE_FORK,
+    INTERNAL_WITHOUT_RESOURCE_FORK, InodeValue, MAP_VALUE_DELETED, MODIFIED_BY_ENTRIES, MapKey,
+    MapValue, ModifiedBy, NO_VALUE, NODE_DATA_START, NodeHeader, ObjectHeader, ObjectMap,
+    REAPER_ALWAYS, Reaper, SpaceDevice, SpaceManager, TREE_ALLOW_GHOSTS, TREE_EPHEMERAL,
+    TREE_INFO_SIZE, TREE_PHYSICAL, TREE_SEQUENTIAL_INSERT, TreeInfo, VOLUME_NAME_LEN,
+    VolumeSuperblock, container_incompat, extended_field_blob, inode_field, inode_number, kind,
+    node_flags, record_kind, seal, volume_flags, volume_incompat, xattr_flags,
 };
 
 /// Bytes in every block of a forged container.
@@ -134,6 +135,9 @@ pub(crate) struct Forge {
     /// Records of the volume's object map standing for a deleted object, each as its
     /// identifier, its transaction and the block its last version was at.
     pub deleted: Vec<(u64, u64, u64)>,
+    /// The embedded boot driver's description, where the container holds one. It is laid out at
+    /// the block its header records, and the runs it gives are marked in use.
+    pub boot_driver: Option<BootDriver>,
 }
 
 /// One record of an extent-reference tree.
@@ -194,6 +198,11 @@ pub const SNAPSHOT_EXTENT_REF_AT: u64 = 44;
 /// The block holding the volume's object map's tree of the snapshots it keeps versions for.
 pub const MAP_SNAPSHOTS_AT: u64 = 45;
 
+/// The block a forged boot driver's description is at, and the blocks its two runs begin at.
+pub const BOOT_DRIVER_AT: u64 = 240;
+/// The runs a forged boot driver is kept in.
+pub const BOOT_DRIVER_RUNS: [(u64, u64); 2] = [(241, 3), (246, 2)];
+
 /// The second volume's superblock, where the forge holds one, and its virtual identifier.
 pub const SECOND_VOLUME_AT: u64 = 230;
 /// The second volume superblock's virtual identifier.
@@ -228,6 +237,7 @@ impl Forge {
             main_queue: Vec::new(),
             pool_queue: Vec::new(),
             deleted: Vec::new(),
+            boot_driver: None,
         };
         forge.add(inode(
             inode_number::ROOT,
@@ -245,6 +255,27 @@ impl Forge {
             None,
             &[],
         ));
+        forge
+    }
+
+    /// [`populated`](Self::populated), and an embedded boot driver of five blocks, the last
+    /// holding one byte of it.
+    pub(crate) fn with_boot_driver() -> Self {
+        let mut forge = Self::populated();
+        forge.boot_driver = Some(BootDriver {
+            header: ObjectHeader {
+                checksum: 0,
+                oid: BOOT_DRIVER_AT,
+                xid: XID,
+                type_word: 0x4000_0000 | u32::from(kind::BOOT_DRIVER),
+                subtype: 0,
+            },
+            version: BOOT_DRIVER_VERSION,
+            length: 4 * BLOCK as u32 + 1,
+            extents: BOOT_DRIVER_RUNS
+                .map(|(start, count)| BlockRange { start, count })
+                .to_vec(),
+        });
         forge
     }
 
@@ -625,8 +656,20 @@ impl Forge {
             CONTAINER_MAP_AT,
             &sealed(map_header(CONTAINER_MAP_AT, CONTAINER_MAP_TREE_AT, 1)),
         );
+        if let Some(driver) = &self.boot_driver {
+            let mut block = vec![0u8; BLOCK];
+            driver.write_to(&mut block);
+            canvas.put(driver.header.oid, &sealed(block));
+            container.efi_jumpstart = driver.header.oid;
+        }
         let mut used: Vec<(u64, u64)> = canvas.written.iter().map(|at| (*at, at + 1)).collect();
         used.extend(data);
+        used.extend(
+            self.boot_driver
+                .iter()
+                .flat_map(|driver| &driver.extents)
+                .map(|run| (run.start, run.start.saturating_add(run.count))),
+        );
         lay_out_space(
             &mut canvas,
             &mut container,

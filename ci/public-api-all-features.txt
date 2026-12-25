@@ -991,6 +991,7 @@ impl Clone for ferrosys::apfs::VolumeRequest
 impl Clone for ferrosys::apfs::VolumeSelector
 impl Clone for ferrosys::apfs::WalkEntry
 impl Clone for ferrosys::apfs::ondisk::BlockRange
+impl Clone for ferrosys::apfs::ondisk::BootDriver
 impl Clone for ferrosys::apfs::ondisk::CheckpointAreas
 impl Clone for ferrosys::apfs::ondisk::CheckpointMap
 impl Clone for ferrosys::apfs::ondisk::CheckpointMapping
@@ -1627,6 +1628,7 @@ impl Debug for ferrosys::apfs::VolumeRequest
 impl Debug for ferrosys::apfs::VolumeSelector
 impl Debug for ferrosys::apfs::WalkEntry
 impl Debug for ferrosys::apfs::ondisk::BlockRange
+impl Debug for ferrosys::apfs::ondisk::BootDriver
 impl Debug for ferrosys::apfs::ondisk::CheckpointAreas
 impl Debug for ferrosys::apfs::ondisk::CheckpointMap
 impl Debug for ferrosys::apfs::ondisk::CheckpointMapping
@@ -2179,6 +2181,7 @@ impl Eq for ferrosys::apfs::VolumeRequest
 impl Eq for ferrosys::apfs::VolumeSelector
 impl Eq for ferrosys::apfs::WalkEntry
 impl Eq for ferrosys::apfs::ondisk::BlockRange
+impl Eq for ferrosys::apfs::ondisk::BootDriver
 impl Eq for ferrosys::apfs::ondisk::CheckpointAreas
 impl Eq for ferrosys::apfs::ondisk::CheckpointMap
 impl Eq for ferrosys::apfs::ondisk::CheckpointMapping
@@ -2731,6 +2734,7 @@ impl PartialEq for ferrosys::apfs::VolumeRequest
 impl PartialEq for ferrosys::apfs::VolumeSelector
 impl PartialEq for ferrosys::apfs::WalkEntry
 impl PartialEq for ferrosys::apfs::ondisk::BlockRange
+impl PartialEq for ferrosys::apfs::ondisk::BootDriver
 impl PartialEq for ferrosys::apfs::ondisk::CheckpointAreas
 impl PartialEq for ferrosys::apfs::ondisk::CheckpointMap
 impl PartialEq for ferrosys::apfs::ondisk::CheckpointMapping
@@ -3212,7 +3216,10 @@ pub const ferrosys::apfs::SUPPORTED_CONTAINER_INCOMPAT: u64
 pub const ferrosys::apfs::SUPPORTED_VOLUME_INCOMPAT: u64
 pub const ferrosys::apfs::Timestamp::NANOS_PER_SEC: u32
 pub const ferrosys::apfs::VolumeName::MAX_BYTES: usize
+pub const ferrosys::apfs::ondisk::BOOT_DRIVER_MAGIC: [u8; 4]
+pub const ferrosys::apfs::ondisk::BOOT_DRIVER_VERSION: u32
 pub const ferrosys::apfs::ondisk::BSD_COMPRESSED: u32
+pub const ferrosys::apfs::ondisk::BootDriver::SIZE: usize
 pub const ferrosys::apfs::ondisk::CHECKPOINT_AREA_IS_TREE: u32
 pub const ferrosys::apfs::ondisk::CHECKPOINT_MAP_LAST: u32
 pub const ferrosys::apfs::ondisk::CHILD_POINTER_SIZE: usize
@@ -3301,6 +3308,7 @@ pub const ferrosys::apfs::ondisk::inode_number::FIRST_USER: u64
 pub const ferrosys::apfs::ondisk::inode_number::PRIVATE: u64
 pub const ferrosys::apfs::ondisk::inode_number::ROOT: u64
 pub const ferrosys::apfs::ondisk::inode_number::ROOT_PARENT: u64
+pub const ferrosys::apfs::ondisk::kind::BOOT_DRIVER: u16
 pub const ferrosys::apfs::ondisk::kind::BTREE_NODE: u16
 pub const ferrosys::apfs::ondisk::kind::BTREE_ROOT: u16
 pub const ferrosys::apfs::ondisk::kind::CHECKPOINT_MAP: u16
@@ -4905,6 +4913,10 @@ pub ferrosys::apfs::WalkEntry::node: Node
 pub ferrosys::apfs::WalkEntry::path: Vec<u8>
 pub ferrosys::apfs::ondisk::BlockRange::count: u64
 pub ferrosys::apfs::ondisk::BlockRange::start: u64
+pub ferrosys::apfs::ondisk::BootDriver::extents: Vec<super::BlockRange>
+pub ferrosys::apfs::ondisk::BootDriver::header: super::ObjectHeader
+pub ferrosys::apfs::ondisk::BootDriver::length: u32
+pub ferrosys::apfs::ondisk::BootDriver::version: u32
 pub ferrosys::apfs::ondisk::CheckpointAreas::data_base: u64
 pub ferrosys::apfs::ondisk::CheckpointAreas::data_blocks: u32
 pub ferrosys::apfs::ondisk::CheckpointAreas::data_index: u32
@@ -7426,6 +7438,8 @@ pub fn ferrosys::apfs::VolumeRequest::firmlinks(self, links: Firmlinks) -> Self
 pub fn ferrosys::apfs::VolumeRequest::root_snapshot(self, snapshot: RootSnapshot) -> Self
 pub fn ferrosys::apfs::format(source: impl Source, container_bytes: u64, options: FormatOptions) -> Result<Image, FormatError>
 pub fn ferrosys::apfs::format_to<W: Write + Seek>(sink: W, source: impl Source, container_bytes: u64, options: FormatOptions) -> Result<super::geometry::ApfsLayout, FormatError>
+pub fn ferrosys::apfs::ondisk::BootDriver::read_from(buf: &[u8]) -> Result<Self, ParseError>
+pub fn ferrosys::apfs::ondisk::BootDriver::write_to(&self, buf: &mut [u8])
 pub fn ferrosys::apfs::ondisk::CheckpointMap::read_from(block: &[u8]) -> Result<(Self, Vec<CheckpointMapping>), ParseError>
 pub fn ferrosys::apfs::ondisk::CheckpointMap::write_to(&self, mappings: &[CheckpointMapping], block: &mut [u8])
 pub fn ferrosys::apfs::ondisk::CheckpointMapping::read_from(buf: &[u8]) -> Result<Self, ParseError>
@@ -8122,6 +8136,7 @@ pub struct ferrosys::apfs::RootSnapshot { /* private fields */ }
 pub struct ferrosys::apfs::Timestamp
 pub struct ferrosys::apfs::VolumeName(/* private */)
 pub struct ferrosys::apfs::ondisk::BlockRange
+pub struct ferrosys::apfs::ondisk::BootDriver
 pub struct ferrosys::apfs::ondisk::CheckpointAreas
 pub struct ferrosys::apfs::ondisk::CheckpointMap
 pub struct ferrosys::apfs::ondisk::CheckpointMapping

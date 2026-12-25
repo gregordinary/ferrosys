@@ -19,6 +19,10 @@ additions.
   content this way exits 1, since the filesystem keeps no checksum of it.
 - `ext::Reader::unreached` is the same in the library. It gives an `ext::Unreached`, an `FsTree`
   that any sink takes.
+- A scan of an APFS container reads the description of its embedded boot driver, reaches the blocks
+  the driver is kept in, and reports a description that does not hold: another version, a run past
+  the container's end, or runs that are not the blocks the driver's length takes. It reported the
+  driver's blocks as reached by nothing it walks. `apfs::ondisk::BootDriver` is the description.
 
 ### Changed
 

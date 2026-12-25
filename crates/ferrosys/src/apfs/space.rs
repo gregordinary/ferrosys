@@ -7,11 +7,11 @@
 //! space manager records as free is a block the next write may take.
 //!
 //! So a scan gathers every block the container reaches and holds the records to them:
-//! block zero, the two checkpoint areas, the internal pool and its bitmaps, the container's
-//! object map with every version it maps, and for each volume its object map with every
-//! version it maps and its tree of snapshots, its extent-reference and snapshot trees, each
-//! snapshot's copy of the superblock and extent-reference tree, and every run of data those
-//! trees record.
+//! block zero, the two checkpoint areas, the internal pool and its bitmaps, the embedded boot
+//! driver, the container's object map with every version it maps, and for each volume its
+//! object map with every version it maps and its tree of snapshots, its extent-reference
+//! and snapshot trees, each snapshot's copy of the superblock and extent-reference tree,
+//! and every run of data those trees record.
 //!
 //! # What it holds the container to
 //!
@@ -74,9 +74,10 @@ use super::container::{Container, Expect, ReadError, Xid};
 use super::fs::merge_runs;
 use super::geometry::{ChunkGeometry, chunk_span, manager_arrays, second_list_offset};
 use super::ondisk::{
-    CHECKPOINT_AREA_IS_TREE, CHECKPOINT_MAP_LAST, CheckpointMapping, ChunkInfo, ChunkList,
-    FreeQueue, FreeQueueKey, KeyHeader, MapValue, PhysicalExtent, REAPER_ALWAYS, REAPER_CONTINUE,
-    ReapList, Reaper, SnapshotMeta, SpaceDevice, SpaceManager, Storage, kind, record_kind,
+    BOOT_DRIVER_VERSION, BootDriver, CHECKPOINT_AREA_IS_TREE, CHECKPOINT_MAP_LAST,
+    CheckpointMapping, ChunkInfo, ChunkList, FreeQueue, FreeQueueKey, KeyHeader, MapValue,
+    PhysicalExtent, REAPER_ALWAYS, REAPER_CONTINUE, ReapList, Reaper, SnapshotMeta, SpaceDevice,
+    SpaceManager, Storage, kind, record_kind,
 };
 use super::scan::{Category, Scan};
 
@@ -92,7 +93,8 @@ enum By {
     ContainerMapped,
     Keybag,
     MediaKeybag,
-    Jumpstart,
+    BootDescription,
+    BootDriver,
     MainQueue,
     /// A part of the volume in a slot.
     Volume(usize, Part),
@@ -121,7 +123,8 @@ impl fmt::Display for By {
             By::ContainerMapped => f.write_str("an object the container's object map maps"),
             By::Keybag => f.write_str("the container's keybag"),
             By::MediaKeybag => f.write_str("the container's media keybag"),
-            By::Jumpstart => f.write_str("the embedded boot driver's description"),
+            By::BootDescription => f.write_str("the embedded boot driver's description"),
+            By::BootDriver => f.write_str("the embedded boot driver"),
             By::MainQueue => f.write_str("the main free queue"),
             By::Volume(slot, part) => {
                 let what = match part {
@@ -233,10 +236,7 @@ pub(super) fn check<R: Read + Seek>(container: &mut Container<R>, scan: &mut Sca
         By::MediaKeybag,
     );
     if sb.efi_jumpstart != 0 {
-        space.reach(scan, sb.efi_jumpstart, 1, By::Jumpstart);
-        space
-            .partial
-            .push("the embedded boot driver's extents".to_string());
+        reach_boot_driver(container, &mut space, scan, sb.efi_jumpstart);
     }
     if sb.evict_mapping_tree_oid != 0 || sb.blocked_out.count != 0 {
         space.partial.push("a shrink in progress".to_string());
@@ -1121,6 +1121,92 @@ fn read_reaper<R: Read + Seek>(
     }
 }
 
+/// Reach the embedded boot driver: its description at `address`, and the runs of blocks that
+/// gives.
+///
+/// The runs are reached where the description holds: its version is the one the reference lays
+/// out, every run is inside the container, and together they are the blocks the driver's length
+/// takes. One that does not hold is a finding, and what it leads to is left as not walked. The
+/// length rounding up to whole blocks is observed, on a volume Apple's converter wrote. The
+/// driver itself is reached and never read: the description keeps no digest to hold it to.
+fn reach_boot_driver<R: Read + Seek>(
+    container: &mut Container<R>,
+    space: &mut Space,
+    scan: &mut Scan,
+    address: u64,
+) {
+    const EXTENTS: &str = "the embedded boot driver's extents";
+    let expect = Expect {
+        kinds: &[kind::BOOT_DRIVER],
+        subtype: None,
+        storage: Storage::Physical,
+        oid: address,
+        xid: Xid::AtMost(container.xid()),
+    };
+    let read = container
+        .read_object(address, &expect)
+        .and_then(|object| Ok(BootDriver::read_from(&object)?));
+    let driver = match read {
+        Ok(driver) => driver,
+        Err(e) => {
+            scan.failed(None, "the embedded boot driver's description", &e);
+            // A block past the container's end is what the read said, and is reached by nothing.
+            if address < space.block_count {
+                space.reach(scan, address, 1, By::BootDescription);
+            }
+            space.leave(EXTENTS.to_string(), &e);
+            return;
+        }
+    };
+    space.reach(scan, address, 1, By::BootDescription);
+    let past = driver.extents.iter().find(|run| {
+        run.start
+            .checked_add(run.count)
+            .is_none_or(|end| end > space.block_count)
+    });
+    let fault = if driver.version != BOOT_DRIVER_VERSION {
+        Some((
+            Severity::Structural,
+            format!(
+                "the embedded boot driver's description is version {}, and the format has \
+                 version {BOOT_DRIVER_VERSION} alone",
+                driver.version
+            ),
+        ))
+    } else if let Some(run) = past {
+        Some((
+            Severity::Structural,
+            format!(
+                "the embedded boot driver has {} blocks from block {}, past the container's {} \
+                 blocks",
+                run.count, run.start, space.block_count
+            ),
+        ))
+    } else {
+        // Each run is inside the container and a block holds a few thousand at the most.
+        let blocks: u128 = driver.extents.iter().map(|run| u128::from(run.count)).sum();
+        let need = space.blocks(u64::from(driver.length));
+        (blocks != u128::from(need)).then(|| {
+            (
+                Severity::Conformance,
+                format!(
+                    "the embedded boot driver is {} bytes long, which is {need} blocks, and its \
+                     extents hold {blocks}",
+                    driver.length
+                ),
+            )
+        })
+    };
+    if let Some((severity, detail)) = fault {
+        scan.at(Category::Space, severity, Some(address), None, detail);
+        space.partial.push(EXTENTS.to_string());
+        return;
+    }
+    for run in &driver.extents {
+        space.reach(scan, run.start, run.count, By::BootDriver);
+    }
+}
+
 /// Reach the object map at `address`: its header object, every node of its mapping tree and of
 /// its snapshot tree, and every version it maps.
 fn reach_map<R: Read + Seek>(
@@ -1959,8 +2045,8 @@ fn compare_pool<R: Read + Seek>(
 #[cfg(test)]
 mod tests {
     use super::super::forge::{
-        self, BLOCK, BLOCKS, CHUNK_BITMAP_AT, CHUNK_INFO_AT, DESC_BASE, FS_ROOT_AT, Forge,
-        POOL_BITMAP_AT, SPACE_MANAGER_AT, VOLUME_AT, XID,
+        self, BLOCK, BLOCKS, BOOT_DRIVER_AT, BOOT_DRIVER_RUNS, CHUNK_BITMAP_AT, CHUNK_INFO_AT,
+        DESC_BASE, FS_ROOT_AT, Forge, POOL_BITMAP_AT, SPACE_MANAGER_AT, VOLUME_AT, XID,
     };
     use super::super::ondisk::seal;
     use super::super::{OpenOptions, Reader};
@@ -2042,10 +2128,149 @@ mod tests {
         kept.snapshot_references = Some(vec![forge::Reference::run(220, 2, 99, 1)]);
         assert_eq!(space(kept.image()), []);
         assert_eq!(space(queued().image()), []);
+        assert_eq!(space(Forge::with_boot_driver().image()), []);
         let mut two = Forge::populated();
         two.second = Some(forge::second_volume(b"Other", 1));
         two.container.max_volumes = 2;
         assert_eq!(space(two.image()), []);
+    }
+
+    #[test]
+    fn a_boot_drivers_blocks_are_reached_and_nothing_else_is_for_it() {
+        // Each block of it, the description's among them, is in use and marked free.
+        let blocks = BOOT_DRIVER_RUNS
+            .iter()
+            .flat_map(|(start, count)| *start..start + count)
+            .chain([BOOT_DRIVER_AT]);
+        for block in blocks {
+            let mut image = Forge::with_boot_driver().image();
+            flip_bit(&mut image, block);
+            let found = space(image);
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert_eq!((found[0].0, found[0].1), (Severity::Integrity, Some(block)));
+            assert!(found[0].2.contains("the embedded boot driver"), "{found:?}");
+        }
+        // One beside it is reached by nothing, which a driver walked whole lets the scan say.
+        let mut image = Forge::with_boot_driver().image();
+        flip_bit(&mut image, 244);
+        assert_eq!(graded(image), [(Severity::Conformance, Some(244))]);
+    }
+
+    #[test]
+    fn a_boot_drivers_description_that_does_not_hold_reaches_none_of_its_blocks() {
+        // The driver's five blocks are then marked in use and reached by nothing walked.
+        let left = (Severity::Cosmetic, Some(BOOT_DRIVER_RUNS[0].0));
+        let at = Some(BOOT_DRIVER_AT);
+        type Edit = fn(&mut super::super::ondisk::BootDriver);
+        let cases: [(&str, Severity, &str, Edit); 6] = [
+            ("another version", Severity::Structural, "version 2", |d| {
+                d.version = 2;
+            }),
+            (
+                "a run past the end",
+                Severity::Structural,
+                "past the container's",
+                |d| d.extents[1].count = BLOCKS,
+            ),
+            (
+                "a run past every block number",
+                Severity::Structural,
+                "past the container's",
+                |d| d.extents[1].start = u64::MAX,
+            ),
+            (
+                "a driver of more blocks than its runs",
+                Severity::Conformance,
+                "is 6 blocks, and its extents hold 5",
+                |d| d.length = 5 * BLOCK as u32 + 1,
+            ),
+            (
+                "a driver of fewer",
+                Severity::Conformance,
+                "is 4 blocks, and its extents hold 5",
+                |d| d.length = 4 * BLOCK as u32,
+            ),
+            (
+                "a driver of no length",
+                Severity::Conformance,
+                "is 0 blocks, and its extents hold 5",
+                |d| d.length = 0,
+            ),
+        ];
+        for (name, severity, says, edit) in cases {
+            // The bitmap is the sound container's, so only the description differs.
+            let mut image = Forge::with_boot_driver().image();
+            change(&mut image, BOOT_DRIVER_AT, |b| {
+                let mut driver =
+                    super::super::ondisk::BootDriver::read_from(b).expect("a description");
+                edit(&mut driver);
+                driver.write_to(b);
+            });
+            let found = space(image);
+            assert_eq!(
+                found.iter().map(|f| (f.0, f.1)).collect::<Vec<_>>(),
+                [(severity, at), left],
+                "{name}: {found:?}"
+            );
+            assert!(found[0].2.contains(says), "{name}: {found:?}");
+            assert!(
+                found[1].2.contains("the embedded boot driver's extents"),
+                "{name}: {found:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_boot_drivers_description_that_does_not_read_is_named_as_that() {
+        let scan = |image: Vec<u8>| {
+            let options =
+                OpenOptions::new().common(crate::OpenOptions::new().policy(ReadPolicy::Lenient));
+            Reader::open_with(std::io::Cursor::new(image), &options)
+                .expect("it opens")
+                .scan()
+                .anomalies()
+                .iter()
+                .map(|a| (a.severity, a.detail.clone()))
+                .collect::<Vec<_>>()
+        };
+        type Edit = fn(&mut [u8]);
+        let cases: [(&str, Edit); 4] = [
+            ("not an APFS signature", |b| b[32] = b'X'),
+            ("need", |b| put_u32(b, 44, 246)),
+            ("an object of another type", |b| {
+                put_u32(b, 24, 0x4000_0002);
+            }),
+            ("an object recording another identifier", |b| {
+                put_u64(b, 8, BOOT_DRIVER_AT + 1);
+            }),
+        ];
+        for (says, edit) in cases {
+            let mut image = Forge::with_boot_driver().image();
+            change(&mut image, BOOT_DRIVER_AT, edit);
+            let found = scan(image);
+            assert_eq!(found.len(), 2, "{says}: {found:?}");
+            assert!(
+                found[0]
+                    .1
+                    .starts_with("the embedded boot driver's description: "),
+                "{found:?}"
+            );
+            assert!(found[0].1.contains(says), "{found:?}");
+            assert_eq!(found[1].0, Severity::Cosmetic, "{found:?}");
+        }
+        // One whose checksum does not hold, and one past the container's end: one finding for
+        // the description each time.
+        let mut image = Forge::with_boot_driver().image();
+        image[BOOT_DRIVER_AT as usize * BLOCK + 40] ^= 1;
+        let found = scan(image);
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert_eq!(found[0].0, Severity::Integrity, "{found:?}");
+
+        let mut forge = Forge::populated();
+        forge.container.efi_jumpstart = BLOCKS;
+        let found = scan(forge.image());
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].0, Severity::Structural, "{found:?}");
     }
 
     #[test]
