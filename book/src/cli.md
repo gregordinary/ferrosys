@@ -1705,8 +1705,16 @@ none it does.
 A deviation met reaching an entry names that entry too: resolving a name names the entry, and
 listing a directory names the directory.
 
-A status of 1 means every file was written. A status of 4 means the run stopped, and what it
-wrote is short.
+A directory of an ext filesystem can hold a block that does not read, or whose records break off.
+The names past the damage are lost with it, and the run goes on to the rest of the tree. Its
+standard error names the directory as one that files can be missing from:
+
+```text
+ferrosys: read past directory (structural) at inode 12 block 264: /srv: DirEntry: field rec_len has invalid value 0, so files may be missing from this directory
+```
+
+A status of 1 means every file the read reached was written. A status of 4 means the run stopped,
+and what it wrote is short.
 
 A `--list --json` or `--stat --json` document ends with three fields. A read by a copy of the
 superblock has a `superblock_copy` before them, with its `offset` and `group`:

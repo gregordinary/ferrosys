@@ -1306,6 +1306,10 @@ superblock is checked at open. Each inode, extent node, directory block and attr
 is checked where a walk, a lookup or a read of a file reaches it. A strict read refuses one
 that does not hold, and a lenient one keeps it among the deviations it went on past.
 
+A directory block can also break off where a record does not frame, or not be in the image at
+all. A strict read refuses the directory. A lenient one lists the names before the damage and
+those in the directory's other blocks. The deviation it keeps says that files can be missing.
+
 `scan` is the path to point at an image you have no reason to trust. Every allocation it
 makes is bounded by the bytes the source holds, rather than by a count the image claims.
 The groups and inodes it walks are capped at what the source can physically hold. Each

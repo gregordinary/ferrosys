@@ -3037,6 +3037,89 @@ fn a_file_whose_content_does_not_read_is_written_as_zeros_and_named() {
     assert_eq!(run(&["extract", path, "--cat", "/b"]).stdout, [0]);
 }
 
+/// A directory whose block is lost costs the names in it and no others: the rest of the tree is
+/// written, and the run names the directory and says so in its status.
+#[test]
+fn a_directory_whose_block_is_lost_is_named_and_the_rest_is_written() {
+    let dir = scratch();
+    let archive = at(&dir, "tree.tar");
+    let mut b = tar::Builder::new(Vec::new());
+    for name in [
+        "lost/",
+        "lost/named-in-the-block",
+        "whole/",
+        "whole/kept",
+        "z",
+    ] {
+        let folder = name.ends_with('/');
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(if folder {
+            tar::EntryType::Directory
+        } else {
+            tar::EntryType::Regular
+        });
+        h.set_size(u64::from(!folder));
+        h.set_mode(0o755);
+        h.set_uid(0);
+        h.set_gid(0);
+        h.set_mtime(1_700_000_000);
+        h.set_cksum();
+        let body = if folder { &b""[..] } else { b"x" };
+        b.append_data(&mut h, name, body).expect("a member");
+    }
+    std::fs::write(&archive, b.into_inner().expect("an archive")).expect("write");
+    for family in ["ext4", "ext3"] {
+        let image = at(&dir, &format!("{family}.img"));
+        let path = image.to_str().expect("a text path");
+        let out = run(&[
+            "format",
+            "-t",
+            family,
+            "--size",
+            "16M",
+            "--uuid",
+            UUID,
+            "--time",
+            TIME,
+            "--from-tar",
+            archive.to_str().expect("a text path"),
+            path,
+        ]);
+        assert_eq!(code(&out), 0, "{}", String::from_utf8_lossy(&out.stderr));
+        let mut bytes = std::fs::read(&image).expect("read");
+        let name = b"named-in-the-block";
+        let at = bytes
+            .windows(name.len())
+            .position(|w| w == name)
+            .expect("the name is in the directory's block");
+        bytes[at / 4096 * 4096..][..4096].fill(0);
+        std::fs::write(&image, &bytes).expect("write");
+
+        assert_eq!(
+            code(&run(&["extract", "--strict", path, "--list"])),
+            IMAGE_BAD
+        );
+        let out = run(&["extract", path, "--to-tar", "-"]);
+        assert_eq!(code(&out), DEVIATED, "{family}");
+        let members: Vec<String> = tar::Archive::new(out.stdout.as_slice())
+            .entries()
+            .expect("entries")
+            .map(|m| String::from_utf8_lossy(&m.expect("a member").path_bytes()).into_owned())
+            .collect();
+        for kept in ["./lost/", "./whole/", "./whole/kept", "./z"] {
+            assert!(members.iter().any(|m| m == kept), "{family}: {members:?}");
+        }
+        assert!(!members.iter().any(|m| m.contains("named-in")), "{family}");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            said.lines().any(|line| line.contains("/lost: ")
+                && line.ends_with("files may be missing from this directory")),
+            "{family}: {said}"
+        );
+        assert_eq!(run(&["extract", path, "--cat", "/whole/kept"]).stdout, b"x");
+    }
+}
+
 #[test]
 fn a_file_reached_past_a_deviation_is_named_whatever_its_content_holds() {
     // A short name beside the file's carries a byte above ASCII, and the volume names no code

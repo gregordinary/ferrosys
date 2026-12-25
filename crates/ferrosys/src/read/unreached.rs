@@ -240,13 +240,12 @@ impl<R: Read + Seek> Reader<R> {
         };
         if is_inline(inode) {
             listed.parent = Some(inline_parent(inode));
-            match inline_dir_regions(inode) {
-                Ok(regions) => {
-                    for region in regions {
-                        self.held_records(inode, &region, Place::Later, &mut listed)?;
-                    }
-                }
-                Err(e) => self.pass_at(e, inode.number)?,
+            let (regions, fault) = inline_dir_regions(inode);
+            if let Some(fault) = fault {
+                self.pass_at(fault, inode.number)?;
+            }
+            for region in regions {
+                self.held_records(inode, &region, Place::Later, &mut listed)?;
             }
             return Ok(listed);
         }

@@ -49,6 +49,13 @@ additions.
   - `exfat::Reader::open_with` takes `exfat::OpenOptions`, which holds an `OpenOptions` in its
     `common` field as the other families' do.
   - `btrfs::Volume::open_with` takes the options by reference.
+- A lenient read of an ext directory goes on past a block that does not read, and past one whose
+  records break off. It lists every other name the directory holds, and the rest of the tree. The
+  deviation it keeps names the directory and says that files may be missing from it. Such a block
+  ended the read, so one lost sector of one directory left `extract` with no file at all. The run
+  exits 1, where it exited 4. A strict read refuses the directory, as before.
+- A lenient lookup in an ext directory finds every name the directory lists, whatever is wrong with
+  the directory's index.
 - The errors for a FAT volume of 4085 or 4086 clusters say that the count is too near the one that
   divides FAT12 from FAT16, as the format's specification warns. Which volumes are refused is
   unchanged.
