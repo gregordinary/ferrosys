@@ -2126,6 +2126,10 @@ The answer is one word on the standard output — ext2, ext3, ext4, fat12, fat16
 exfat, btrfs, apfs, or `unrecognized` — so it reads well in a shell test. For every family
 this tool writes, it is the same word `format -t` takes.
 An unrecognized image exits 8, since there is no filesystem to have an opinion about.
+Where nothing claims the image, a line after the word names each ext filesystem that left
+copies of its superblock in it, with the offsets --superblock of inspect and extract takes.
+Where another family or a partition table claims it, the standard error names them, and a
+partition's with its number. With --json they are under `superblock_copies`.
 A whole disk is answered with its partition table's scheme, gpt, mbr or apm, and a line
 for each partition after it: its number, its offset and length in bytes, and the word this
 command answers for that region. It exits 8 as well, since it holds partitions rather than

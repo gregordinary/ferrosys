@@ -822,6 +822,7 @@
 #[non_exhaustive] pub struct ferrosys::exfat::Times
 #[non_exhaustive] pub struct ferrosys::exfat::WalkEntry
 #[non_exhaustive] pub struct ferrosys::ext::Anomaly
+#[non_exhaustive] pub struct ferrosys::ext::CopiedFilesystem
 #[non_exhaustive] pub struct ferrosys::ext::DirBlock
 #[non_exhaustive] pub struct ferrosys::ext::Entry
 #[non_exhaustive] pub struct ferrosys::ext::ExtentTree
@@ -843,6 +844,7 @@
 #[non_exhaustive] pub struct ferrosys::ext::OpenOptions
 #[non_exhaustive] pub struct ferrosys::ext::PlanRequest
 #[non_exhaustive] pub struct ferrosys::ext::SourceEntry
+#[non_exhaustive] pub struct ferrosys::ext::SuperblockCopies
 #[non_exhaustive] pub struct ferrosys::ext::SuperblockCopy
 #[non_exhaustive] pub struct ferrosys::ext::UnreachedTop
 #[non_exhaustive] pub struct ferrosys::ext::WalkEntry
@@ -1148,6 +1150,7 @@ impl Clone for ferrosys::ext::Anomaly
 impl Clone for ferrosys::ext::BlockRange
 impl Clone for ferrosys::ext::Category
 impl Clone for ferrosys::ext::Compat
+impl Clone for ferrosys::ext::CopiedFilesystem
 impl Clone for ferrosys::ext::Crc32c
 impl Clone for ferrosys::ext::CsumScheme
 impl Clone for ferrosys::ext::DirBlock
@@ -1205,6 +1208,7 @@ impl Clone for ferrosys::ext::ReservedRatio
 impl Clone for ferrosys::ext::RoCompat
 impl Clone for ferrosys::ext::Severity
 impl Clone for ferrosys::ext::SourceEntry
+impl Clone for ferrosys::ext::SuperblockCopies
 impl Clone for ferrosys::ext::SuperblockCopy
 impl Clone for ferrosys::ext::Timestamp
 impl Clone for ferrosys::ext::TreeBuilder
@@ -1790,6 +1794,7 @@ impl Debug for ferrosys::ext::Anomaly
 impl Debug for ferrosys::ext::BlockRange
 impl Debug for ferrosys::ext::Category
 impl Debug for ferrosys::ext::Compat
+impl Debug for ferrosys::ext::CopiedFilesystem
 impl Debug for ferrosys::ext::Crc32c
 impl Debug for ferrosys::ext::CsumScheme
 impl Debug for ferrosys::ext::DirBlock
@@ -1849,6 +1854,7 @@ impl Debug for ferrosys::ext::ReservedRatio
 impl Debug for ferrosys::ext::RoCompat
 impl Debug for ferrosys::ext::Severity
 impl Debug for ferrosys::ext::SourceEntry
+impl Debug for ferrosys::ext::SuperblockCopies
 impl Debug for ferrosys::ext::SuperblockCopy
 impl Debug for ferrosys::ext::Timestamp
 impl Debug for ferrosys::ext::TreeBuilder
@@ -2002,6 +2008,7 @@ impl Default for ferrosys::ext::Profile
 impl Default for ferrosys::ext::ReadPolicy
 impl Default for ferrosys::ext::ReservedRatio
 impl Default for ferrosys::ext::RoCompat
+impl Default for ferrosys::ext::SuperblockCopies
 impl Default for ferrosys::ext::Timestamp
 impl Default for ferrosys::ext::TreeBuilder
 impl Default for ferrosys::ext::ondisk::ErrorRecord
@@ -2342,6 +2349,7 @@ impl Eq for ferrosys::ext::Anomaly
 impl Eq for ferrosys::ext::BlockRange
 impl Eq for ferrosys::ext::Category
 impl Eq for ferrosys::ext::Compat
+impl Eq for ferrosys::ext::CopiedFilesystem
 impl Eq for ferrosys::ext::CsumScheme
 impl Eq for ferrosys::ext::DirBlock
 impl Eq for ferrosys::ext::DirBlockKind
@@ -2392,6 +2400,7 @@ impl Eq for ferrosys::ext::ReservedRatio
 impl Eq for ferrosys::ext::RoCompat
 impl Eq for ferrosys::ext::Severity
 impl Eq for ferrosys::ext::SourceEntry
+impl Eq for ferrosys::ext::SuperblockCopies
 impl Eq for ferrosys::ext::SuperblockCopy
 impl Eq for ferrosys::ext::Timestamp
 impl Eq for ferrosys::ext::UnreachedNode
@@ -2901,6 +2910,7 @@ impl PartialEq for ferrosys::ext::Anomaly
 impl PartialEq for ferrosys::ext::BlockRange
 impl PartialEq for ferrosys::ext::Category
 impl PartialEq for ferrosys::ext::Compat
+impl PartialEq for ferrosys::ext::CopiedFilesystem
 impl PartialEq for ferrosys::ext::CsumScheme
 impl PartialEq for ferrosys::ext::DirBlock
 impl PartialEq for ferrosys::ext::DirBlockKind
@@ -2951,6 +2961,7 @@ impl PartialEq for ferrosys::ext::ReservedRatio
 impl PartialEq for ferrosys::ext::RoCompat
 impl PartialEq for ferrosys::ext::Severity
 impl PartialEq for ferrosys::ext::SourceEntry
+impl PartialEq for ferrosys::ext::SuperblockCopies
 impl PartialEq for ferrosys::ext::SuperblockCopy
 impl PartialEq for ferrosys::ext::Timestamp
 impl PartialEq for ferrosys::ext::UnreachedNode
@@ -4132,6 +4143,7 @@ pub const fn ferrosys::ext::Compat::from_bits(bits: u32) -> Self
 pub const fn ferrosys::ext::Compat::is_empty(self) -> bool
 pub const fn ferrosys::ext::Compat::unknown_bits(self) -> u32
 pub const fn ferrosys::ext::Compat::without(self, other: Self) -> Self
+pub const fn ferrosys::ext::CopiedFilesystem::block_size(&self) -> u32
 pub const fn ferrosys::ext::CsumScheme::uninit_bg_semantics(self) -> bool
 pub const fn ferrosys::ext::CsumScheme::writes_object_checksums(self) -> bool
 pub const fn ferrosys::ext::ErrorBehavior::as_str(self) -> &'static str
@@ -6179,6 +6191,9 @@ pub ferrosys::ext::Category::Orphan
 pub ferrosys::ext::Category::Source
 pub ferrosys::ext::Category::Superblock
 pub ferrosys::ext::Category::Xattr
+pub ferrosys::ext::CopiedFilesystem::copies: Vec<super::SuperblockCopy>
+pub ferrosys::ext::CopiedFilesystem::profile: crate::feature::Profile
+pub ferrosys::ext::CopiedFilesystem::superblock: crate::ondisk::SuperBlock
 pub ferrosys::ext::CsumScheme::Crc32c
 pub ferrosys::ext::CsumScheme::None
 pub ferrosys::ext::DirBlock::bytes: Vec<u8>
@@ -6666,6 +6681,8 @@ pub ferrosys::ext::SourceEntry::kind: EntryKind
 pub ferrosys::ext::SourceEntry::meta: Metadata
 pub ferrosys::ext::SourceEntry::path: Vec<u8>
 pub ferrosys::ext::SourceEntry::xattrs: Vec<crate::xattr::Xattr>
+pub ferrosys::ext::SuperblockCopies::filesystems: Vec<CopiedFilesystem>
+pub ferrosys::ext::SuperblockCopies::unread: Vec<u64>
 pub ferrosys::ext::SuperblockCopy::group: u32
 pub ferrosys::ext::SuperblockCopy::offset: u64
 pub ferrosys::ext::SuperblockCopy::replaced: bool
@@ -7847,6 +7864,7 @@ pub fn ferrosys::ext::Checksummer::scheme(&self) -> CsumScheme /* required */
 pub fn ferrosys::ext::Compat::describe(self, out: &mut String)
 pub fn ferrosys::ext::Compat::from_name(name: &str) -> Option<Self>
 pub fn ferrosys::ext::Compat::names(self) -> Vec<&'static str>
+pub fn ferrosys::ext::CopiedFilesystem::len_bytes(&self) -> Option<u64>
 pub fn ferrosys::ext::Crc32c::new(uuid: &[u8; 16]) -> Self
 pub fn ferrosys::ext::Crc32c::with_seed(base_seed: u32) -> Self
 pub fn ferrosys::ext::DirLayout::build_blocks(&self, entries: &[DirEntry], block_size: usize) -> Result<Vec<DirBlock>, DirError> /* required */
@@ -8040,6 +8058,7 @@ pub fn ferrosys::ext::plan_layout(request: &PlanRequest) -> Result<Layout, Geome
 pub fn ferrosys::ext::rewrite_identity<F: Read + Write + Seek>(image: &mut F, change: &IdentityChange) -> Result<IdentityReport, IdentityError>
 pub fn ferrosys::ext::rewrite_identity_at<F: Read + Write + Seek>(image: &mut F, change: &IdentityChange, base: u64, len: Option<u64>) -> Result<IdentityReport, IdentityError>
 pub fn ferrosys::ext::ro_compat_name(bit: u32) -> Option<&'static str>
+pub fn ferrosys::ext::superblock_copies<R: Read + Seek>(src: R, options: &crate::detect::DetectOptions) -> Result<SuperblockCopies, super::ReadError>
 pub fn ferrosys::fat::Anomaly::to_finding(&self, bytes_per_sector: u32) -> Finding
 pub fn ferrosys::fat::BootCode::as_bytes(&self) -> &[u8]
 pub fn ferrosys::fat::BootCode::new(code: &[u8]) -> Result<Self, FormatError>

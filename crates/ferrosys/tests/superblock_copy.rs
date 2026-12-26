@@ -14,12 +14,13 @@ use std::collections::BTreeMap;
 use std::io::{Cursor, Read, Seek};
 use std::path::Path;
 
-use ferrosys::Metadata;
 use ferrosys::ext::ondisk::SuperBlock;
 use ferrosys::ext::{
-    Category, FormatOptions, InodeAllocation, JournalRecovery, OpenOptions, ReadError, ReadPolicy,
-    Reader, Severity, Timestamp, TreeBuilder, format,
+    Category, FormatOptions, InodeAllocation, JournalRecovery, OpenOptions, Profile, ReadError,
+    ReadPolicy, Reader, Severity, SuperblockCopies, Timestamp, TreeBuilder, format,
+    superblock_copies,
 };
+use ferrosys::{DetectOptions, Metadata};
 use util::{available, tool};
 
 const FIRST: u64 = 1024;
@@ -801,4 +802,251 @@ fn a_damaged_copy_is_an_answer_or_an_error_and_never_a_panic() {
         }
     }
     assert!(opened > 500 && refused > 50, "{opened} and {refused}");
+}
+
+/// What [`superblock_copies`] finds in the whole of `src`.
+fn found<R: Read + Seek>(src: R) -> SuperblockCopies {
+    superblock_copies(src, &DetectOptions::new()).expect("the source has a length")
+}
+
+/// The copies of each filesystem found, by its label, as the byte and the group of each.
+fn places(found: &SuperblockCopies) -> Vec<(String, Vec<(u64, u32)>)> {
+    found
+        .filesystems
+        .iter()
+        .map(|filesystem| {
+            let name = ferrosys::ext::ondisk::unpadded(&filesystem.superblock.volume_name);
+            let at = filesystem.copies.iter().map(|c| (c.offset, c.group));
+            (String::from_utf8_lossy(name).into_owned(), at.collect())
+        })
+        .collect()
+}
+
+#[test]
+fn every_copy_the_usual_layouts_place_is_found_and_opens_its_filesystem() {
+    if !available("mke2fs") {
+        return;
+    }
+    // One size of block to a case, long enough for several copies, and `bigalloc`, whose groups
+    // are sixteen times as long. Each image is sparse, and only its metadata is written.
+    let cases: &[(&str, &[&str], u64)] = &[
+        ("1 KiB", &["-t", "ext4", "-b", "1024"], 1 << 30),
+        ("2 KiB", &["-t", "ext4", "-b", "2048"], 2 << 30),
+        ("4 KiB", &["-t", "ext4", "-b", "4096"], 8 << 30),
+        ("ext3", &["-t", "ext3", "-b", "4096"], 8 << 30),
+        ("ext2", &["-t", "ext2", "-b", "1024"], 1 << 30),
+        (
+            "bigalloc",
+            &["-t", "ext4", "-b", "4096", "-O", "bigalloc"],
+            24 << 30,
+        ),
+    ];
+    let dir = tempfile::tempdir().expect("temp dir");
+    std::thread::scope(|scope| {
+        for (i, (what, options, size)) in cases.iter().enumerate() {
+            let path = dir.path().join(format!("{i}.img"));
+            scope.spawn(move || {
+                std::fs::File::create(&path)
+                    .and_then(|file| file.set_len(*size))
+                    .expect("a sparse file");
+                let out = tool("mke2fs")
+                    .args(["-q", "-F", "-N", "2048", "-L", what])
+                    .args(["-E", "lazy_itable_init=1,lazy_journal_init=1"])
+                    .args(*options)
+                    .arg(&path)
+                    .output()
+                    .expect("spawn mke2fs");
+                let said = String::from_utf8_lossy(&out.stderr);
+                assert!(out.status.success(), "{what}: {said}");
+                let mut file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&path)
+                    .expect("open");
+                let reader = Reader::open(&file).expect("open");
+                let (sb, profile) = (reader.superblock().clone(), reader.profile());
+                // Every group is looked at for the control, which goes by the magic alone.
+                let expected = copies(&mut file, &sb);
+                assert!(expected.len() >= 4, "{what}: {expected:?}");
+                let whole = found(&file);
+                assert_eq!(places(&whole), [(what.to_string(), expected.clone())]);
+
+                // The same with the start lost, and each opens the filesystem.
+                file.seek(std::io::SeekFrom::Start(0)).expect("seek");
+                std::io::Write::write_all(&mut file, &[LOST; 8192]).expect("write");
+                let lost = found(&file);
+                assert_eq!(lost, whole, "{what}");
+                let [filesystem] = &lost.filesystems[..] else {
+                    panic!("{what}: one filesystem")
+                };
+                assert_eq!(filesystem.profile, profile, "{what}");
+                assert_eq!(filesystem.len_bytes(), Some(*size), "{what}");
+                for copy in &filesystem.copies {
+                    let options = lenient().superblock(copy.offset);
+                    let reader = Reader::open_with(&file, &options).expect("open");
+                    assert_eq!(reader.superblock_copy(), Some(*copy), "{what}");
+                    assert_eq!(reader.superblock().uuid, sb.uuid, "{what}");
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn a_filesystem_a_kernel_grew_is_one_filesystem_by_every_copy() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("grown.img");
+    util::unsparse_to(KERNEL_META_BG, &path);
+    let mut file = std::fs::File::open(&path).expect("open");
+    let sb = Reader::open(&file).expect("open").superblock().clone();
+    let expected = copies(&mut file, &sb);
+    assert_eq!(expected.len(), 10);
+    let found = found(&file);
+    assert_eq!(found.filesystems.len(), 1);
+    assert_eq!(places(&found)[0].1, expected);
+}
+
+/// A medium formatted twice, whose start was then lost, with the older filesystem's copies among
+/// the newer's.
+#[test]
+fn the_copies_of_two_filesystems_are_told_apart() {
+    if !available("mke2fs") {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("volume.img");
+    std::fs::File::create(&path)
+        .and_then(|file| file.set_len(1 << 30))
+        .expect("a sparse file");
+    let mut expected = Vec::new();
+    for (label, block) in [("older", "1024"), ("newer", "4096")] {
+        let out = tool("mke2fs")
+            .args(["-q", "-F", "-t", "ext4", "-E", "nodiscard", "-N", "2048"])
+            .args(["-L", label, "-b", block])
+            .arg(&path)
+            .output()
+            .expect("spawn mke2fs");
+        assert!(out.status.success());
+        let mut file = std::fs::File::open(&path).expect("open");
+        let sb = Reader::open(&file).expect("open").superblock().clone();
+        expected.push((label.to_string(), copies(&mut file, &sb)));
+    }
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .expect("open");
+    std::io::Write::write_all(&mut (&file), &[LOST; 1 << 16]).expect("write");
+    let found = found(std::fs::File::open(&path).expect("open"));
+    let places = places(&found);
+    // The newer one wrote where some of the older's were, and what is left of it is named.
+    assert_eq!(places.len(), 2, "{places:?}");
+    assert_eq!(places[1], expected[1]);
+    assert_eq!(places[0].0, "older");
+    assert!(!places[0].1.is_empty());
+    assert!(places[0].1.iter().all(|at| expected[0].1.contains(at)));
+}
+
+#[test]
+fn what_is_no_copy_of_a_filesystem_that_begins_in_the_region_is_not_found() {
+    let mut o = FormatOptions::new([0x42; 16], Timestamp::from_secs(1_700_000_000), [0u8; 16]);
+    o.feature = o.feature.with_block_size(1024);
+    let whole = format(TreeBuilder::new(), 32 << 20, o)
+        .expect("format")
+        .into_bytes();
+    let (one, three) = ((1 + 8192) * 1024usize, (1 + 3 * 8192) * 1024usize);
+    let expected = [(one as u64, 1), (three as u64, 3)];
+    assert_eq!(places(&found(Cursor::new(&whole[..])))[0].1, expected);
+
+    // A copy that does not hold to its checksum, and one whose own fields put it elsewhere.
+    let mut image = whole.clone();
+    image[one + 0x78] ^= 1;
+    image.copy_within(1024..2048, three);
+    assert_eq!(found(Cursor::new(&image[..])).filesystems, []);
+
+    // A copy the region ends inside of, one byte short of all of it.
+    let options = DetectOptions::new().len(one as u64 + 1023);
+    let short = superblock_copies(Cursor::new(&whole[..]), &options).expect("a length");
+    assert_eq!(short, SuperblockCopies::default());
+    let options = DetectOptions::new().len(one as u64 + 1024);
+    let held = superblock_copies(Cursor::new(&whole[..]), &options).expect("a length");
+    assert_eq!(places(&held)[0].1, expected[..1]);
+
+    // A filesystem stored in the region is not one that begins there, wherever its copies fall:
+    // at the byte another layout has one, here. From where it does begin its copies are found.
+    for begins in [3usize << 20, three - one] {
+        let mut device = vec![0u8; begins];
+        device.extend_from_slice(&whole);
+        assert_eq!(found(Cursor::new(&device[..])).filesystems, [], "{begins}");
+        let options = DetectOptions::new().base(begins as u64);
+        let held = superblock_copies(Cursor::new(&device[..]), &options).expect("a length");
+        assert_eq!(places(&held)[0].1, expected, "{begins}");
+    }
+}
+
+/// A source whose reads fail over one range of bytes, as a disk's over a bad sector do.
+struct BadSector<'a> {
+    inner: Cursor<&'a [u8]>,
+    bad: std::ops::Range<u64>,
+}
+
+impl Read for BadSector<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let at = self.inner.position();
+        if at < self.bad.end && at + buf.len() as u64 > self.bad.start {
+            return Err(std::io::Error::other("a bad sector"));
+        }
+        self.inner.read(buf)
+    }
+}
+
+impl Seek for BadSector<'_> {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(to)
+    }
+}
+
+#[test]
+fn a_place_whose_read_fails_is_named_and_the_rest_are_read() {
+    let mut o = FormatOptions::new([0x42; 16], Timestamp::from_secs(1_700_000_000), [0u8; 16]);
+    o.feature = o.feature.with_block_size(1024);
+    let image = format(TreeBuilder::new(), 32 << 20, o)
+        .expect("format")
+        .into_bytes();
+    let (one, three) = ((1 + 8192) * 1024u64, (1 + 3 * 8192) * 1024u64);
+    let source = BadSector {
+        inner: Cursor::new(&image),
+        bad: one + 512..one + 1024,
+    };
+    let found = found(source);
+    assert_eq!(found.unread, [one]);
+    assert_eq!(places(&found)[0].1, [(three, 3)]);
+}
+
+/// A copy with any one field wrong is found where it still opens its filesystem, and nowhere
+/// else: what is offered to a caller is what an open takes.
+#[test]
+fn a_copy_that_is_found_is_one_that_opens() {
+    let mut o = FormatOptions::new([0x42; 16], Timestamp::from_secs(1_700_000_000), [0u8; 16]);
+    o.feature = Profile::Ext2.feature_set().with_block_size(1024);
+    let mut image = format(TreeBuilder::new(), 16 << 20, o)
+        .expect("format")
+        .into_bytes();
+    let copy = (1 + 8192) * 1024usize;
+    let (mut held, mut refused) = (0, 0);
+    for at in copy..copy + 0x280 {
+        for turn in [0xff, 0x01] {
+            image[at] ^= turn;
+            let found = found(Cursor::new(&image[..]));
+            let options = lenient().superblock(copy as u64);
+            let opened = Reader::open_with(Cursor::new(&image[..]), &options).is_ok();
+            assert_eq!(!found.filesystems.is_empty(), opened, "{:#x}", at - copy);
+            if opened {
+                held += 1
+            } else {
+                refused += 1
+            }
+            image[at] ^= turn;
+        }
+    }
+    assert!(held > 500 && refused > 20, "{held} and {refused}");
 }

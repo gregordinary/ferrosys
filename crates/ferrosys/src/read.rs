@@ -76,6 +76,8 @@ use crate::source::Metadata;
 use crate::tree::{Attributes, Bound, Child, FsTree, NodeKind, TreeEntry, TreeError, Usage};
 use crate::xattr::Xattr;
 
+mod copies;
+pub use copies::{CopiedFilesystem, SuperblockCopies, superblock_copies};
 mod unreached;
 pub use unreached::{Unreached, UnreachedNode, UnreachedTop};
 
@@ -1345,6 +1347,15 @@ impl Anomaly {
             detail,
         )
     }
+}
+
+/// What is wrong with the checksum of the superblock `sb`, whose record is `raw`, where it has
+/// one and it does not hold.
+fn superblock_fault(raw: &[u8], sb: &SuperBlock, feature: FeatureSet) -> Option<ReadError> {
+    if !feature.has_metadata_csum() {
+        return None;
+    }
+    check_checksum("superblock", 0, sb.checksum, superblock_checksum(raw)).err()
 }
 
 /// Hold one checksummed object to the word it stores.
@@ -3113,8 +3124,9 @@ pub enum InodeAllocation {
     Uninitialized,
 }
 
-/// The copy of its superblock a filesystem was opened by, as [`OpenOptions::superblock`] named
-/// it and [`Reader::superblock_copy`] answers.
+/// A copy of an ext filesystem's superblock: the one a filesystem was opened by, as
+/// [`OpenOptions::superblock`] named it and [`Reader::superblock_copy`] answers, or one that
+/// [`superblock_copies`] found.
 ///
 /// A copy is written when a filesystem is made or grown, and a driver leaves it as it is
 /// between. So what [`Reader::superblock`] then says of the filesystem's shape is the
@@ -3127,7 +3139,8 @@ pub struct SuperblockCopy {
     /// The block group that holds it.
     pub group: u32,
     /// Whether the journal held the first superblock, so that replaying it put that one in the
-    /// copy's place. [`Reader::superblock`] is then as current as the journal.
+    /// copy's place. [`Reader::superblock`] is then as current as the journal. A copy that
+    /// [`superblock_copies`] found has replaced nothing.
     pub replaced: bool,
 }
 
@@ -4809,11 +4822,7 @@ impl<R: Read + Seek> Reader<R> {
     /// one the superblock stores does not hold. It covers the bytes on disk, which
     /// [`sb_raw`](Self::sb_raw) keeps.
     fn superblock_checksum_fault(&self) -> Option<ReadError> {
-        if !self.feature.has_metadata_csum() {
-            return None;
-        }
-        let computed = superblock_checksum(&self.sb_raw);
-        check_checksum("superblock", 0, self.sb.checksum, computed).err()
+        superblock_fault(&self.sb_raw, &self.sb, self.feature)
     }
 
     /// What is wrong with the checksum of the external extent node `node`, read from block

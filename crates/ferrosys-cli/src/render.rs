@@ -172,6 +172,12 @@ pub use ferrosys::printable;
 /// writes and one the library writes state the same bytes the same way.
 pub use ferrosys::hex;
 
+/// A superblock's time as every time here is rendered. It has forty bits, so it always fits.
+#[must_use]
+pub fn seconds(time: u64) -> i64 {
+    i64::try_from(time).unwrap_or(i64::MAX)
+}
+
 /// The mode as `ls` writes it: the type letter, then the owner, group, and other
 /// permission triples, with the `setuid`, `setgid`, and sticky bits folded into the
 /// execute positions as they are on a terminal.

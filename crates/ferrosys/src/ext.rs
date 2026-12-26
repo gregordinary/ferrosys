@@ -162,9 +162,10 @@ pub use crate::materialize::{
 pub use crate::model::{FsModel, ModelConfig, ModelError, build_model};
 pub use crate::ondisk::ParseError;
 pub use crate::read::{
-    Anomaly, Category, Entry, InodeAllocation, JournalRecovery, JournalReplay, Location,
-    OpenOptions, ReadError, Reader, ScanReport, SuperblockCopy, Unreached, UnreachedNode,
-    UnreachedTop, WalkEntry, compat_name, incompat_name, ro_compat_name,
+    Anomaly, Category, CopiedFilesystem, Entry, InodeAllocation, JournalRecovery, JournalReplay,
+    Location, OpenOptions, ReadError, Reader, ScanReport, SuperblockCopies, SuperblockCopy,
+    Unreached, UnreachedNode, UnreachedTop, WalkEntry, compat_name, incompat_name, ro_compat_name,
+    superblock_copies,
 };
 
 // The crate root's family-agnostic vocabulary, reached from here as well — see the note on

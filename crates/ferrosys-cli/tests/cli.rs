@@ -8236,11 +8236,13 @@ fn a_whole_disk_is_answered_with_its_table_and_a_partition_read_through_its_regi
     assert!(
         json.contains(
             "\"family\":\"partitioned\",\"variant\":\"mbr\",\"offset\":0,\"claims\":[\
-             {\"family\":\"partitioned\",\"variant\":\"mbr\"}],\"table\":{\"scheme\":\"mbr\",\
+             {\"family\":\"partitioned\",\"variant\":\"mbr\"}],\"superblock_copies\":{\
+             \"filesystems\":[],\"unread\":[]},\"table\":{\"scheme\":\"mbr\",\
              \"block_size\":512,\"partitions\":[{\"number\":1,\"offset\":1048576,\
              \"length\":16777216,\"type\":\"0x83\",\"name\":null,\"bootable\":false,\
              \"role\":\"primary\",\"family\":\"ext\",\"variant\":\"ext4\",\"claims\":[\
-             {\"family\":\"ext\",\"variant\":\"ext4\"}]}],\"anomalies\":[]}}"
+             {\"family\":\"ext\",\"variant\":\"ext4\"}],\"superblock_copies\":{\
+             \"filesystems\":[],\"unread\":[]}}],\"anomalies\":[]}}"
         ),
         "{json}"
     );
@@ -8290,7 +8292,8 @@ fn a_whole_disk_is_answered_with_its_table_and_a_partition_read_through_its_regi
     assert!(
         json.contains(
             "\"claims\":[{\"family\":\"ext\",\"variant\":\"ext4\"},\
-             {\"family\":\"partitioned\",\"variant\":\"mbr\"}],\"table\":null"
+             {\"family\":\"partitioned\",\"variant\":\"mbr\"}],\"superblock_copies\":{\
+             \"filesystems\":[],\"unread\":[]},\"table\":null"
         ),
         "{json}"
     );
@@ -9994,6 +9997,160 @@ fn a_filesystem_without_its_first_superblock_is_read_by_the_copy_named() {
     let stat = String::from_utf8(stat.stdout).expect("text");
     let tail = r#""superblock_copy":{"offset":8389632,"group":1},"lenient":false,"deviations":0"#;
     assert!(stat.contains(tail), "{stat}");
+}
+
+/// What `detect` says of an ext filesystem that lost its first superblock: the word is the same
+/// and the exit status is, and the copies it can be opened by are beside them.
+#[test]
+fn detect_names_the_superblock_copies_an_ext_filesystem_left() {
+    let dir = scratch();
+    let archive = write_archive(&dir);
+    let [whole, lost] = whole_and_without_its_superblock(&dir, &archive);
+    let (w, l) = (
+        whole.to_str().expect("a text path"),
+        lost.to_str().expect("a text path"),
+    );
+    let line = format!(
+        "ext4 superblock copies at 8389632, 25166848: 33554432 bytes, made 2023-11-14T22:13:20Z, \
+         uuid {UUID}, no label"
+    );
+    let object = format!(
+        "\"superblock_copies\":{{\"filesystems\":[{{\"variant\":\"ext4\",\"uuid\":\"{UUID}\",\
+         \"volume_name\":\"\",\"created\":1700000000,\"block_size\":1024,\"blocks\":32768,\
+         \"copies\":[{{\"offset\":8389632,\"group\":1}},{{\"offset\":25166848,\"group\":3}}]}}],\
+         \"unread\":[]}}"
+    );
+    let text = |out: &Output| String::from_utf8_lossy(&out.stdout).into_owned();
+    let said = |out: &Output| String::from_utf8_lossy(&out.stderr).into_owned();
+    for argv in [&["detect", l][..], &["detect", "-t", "ext", l]] {
+        let out = run(argv);
+        assert_eq!(code(&out), OPERATIONAL, "{argv:?}");
+        assert_eq!(text(&out), format!("unrecognized\n{line}\n"), "{argv:?}");
+        assert!(said(&out).contains("by --superblock and"), "{argv:?}");
+    }
+    // Each offset it gives is one the readers take.
+    for offset in ["8389632", "25166848"] {
+        let out = run(&["extract", "--superblock", offset, "--list", l]);
+        assert_eq!(code(&out), DEVIATED, "{offset}");
+        assert!(!out.stdout.is_empty(), "{offset}");
+    }
+    let json = text(&run(&["detect", "--json", l]));
+    assert!(json.contains(&object), "{json}");
+    // Another family asked for alone is not asked about ext's copies.
+    let out = run(&["detect", "-t", "fat", l]);
+    assert_eq!(text(&out), "unrecognized\n");
+    assert!(!said(&out).contains("superblock"), "{}", said(&out));
+    let json = text(&run(&["detect", "-t", "fat", "--json", l]));
+    assert!(json.contains(r#""superblock_copies":null"#), "{json}");
+
+    // A sound filesystem has copies too. Its answer is its name alone, and the document has them.
+    let out = run(&["detect", w]);
+    assert_eq!((code(&out), text(&out)), (OK, "ext4\n".to_string()));
+    assert_eq!(said(&out), "");
+    let json = text(&run(&["detect", "--json", w]));
+    assert!(json.contains(&object), "{json}");
+
+    // Under another family's filesystem the answer is that family's, and the standard error has
+    // the copies.
+    let fat = at(&dir, "fat.img");
+    let f = fat.to_str().expect("a text path");
+    let size = [
+        "--size",
+        "16M",
+        "--volume-id",
+        "1234-5678",
+        "--time",
+        TIME,
+        f,
+    ];
+    ok(&[&["format", "-t", "fat16"][..], &size].concat());
+    let mut bytes = std::fs::read(&lost).expect("read");
+    bytes[..1 << 20].copy_from_slice(&std::fs::read(&fat).expect("read")[..1 << 20]);
+    let both = at(&dir, "both.img");
+    std::fs::write(&both, bytes).expect("write");
+    let out = run(&["detect", both.to_str().expect("a text path")]);
+    assert_eq!((code(&out), text(&out)), (OK, "fat16\n".to_string()));
+    assert!(
+        said(&out).contains(&format!("both.img: {line}\n")),
+        "{}",
+        said(&out)
+    );
+}
+
+/// In a whole disk each partition's copies are named with its number, at offsets counted from
+/// the partition's start, and the lines of the listing are what they are without them.
+#[test]
+fn detect_names_the_superblock_copies_in_each_partition() {
+    let dir = scratch();
+    let ext = at(&dir, "ext.img");
+    let e = ext.to_str().expect("a text path");
+    let known = ["--block-size", "1024", "--uuid", UUID, "--time", TIME, e];
+    ok(&[&["format", "--size", "16M"][..], &known].concat());
+    let mut fs = std::fs::read(&ext).expect("the ext");
+    fs[..3072].fill(0xee);
+    let image = at(&dir, "disk.img");
+    std::fs::write(&image, disk_with_logical_partitions(&fs)).expect("write");
+    let path = image.to_str().expect("a text path");
+    let out = run(&["detect", path]);
+    assert_eq!(code(&out), OPERATIONAL);
+    let listed = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(listed.lines().count(), 5, "{listed}");
+    let said = String::from_utf8_lossy(&out.stderr);
+    for (number, held) in [("1", true), ("2", false), ("5", false), ("6", true)] {
+        let named = said.contains(&format!(
+            "partition {number}: ext4 superblock copy at 8389632: 16777216 bytes"
+        ));
+        assert_eq!(named, held, "{number}: {said}");
+    }
+    assert!(said.contains("with --partition N"), "{said}");
+    let named = [
+        "--partition",
+        "6",
+        "--superblock",
+        "8389632",
+        "--list",
+        path,
+    ];
+    let out = run(&[&["extract"][..], &named].concat());
+    assert_eq!(code(&out), DEVIATED);
+    let json = run(&["detect", "--json", path]).stdout;
+    let json = String::from_utf8(json).expect("text");
+    let copy = r#""copies":[{"offset":8389632,"group":1}]"#;
+    assert_eq!(json.matches(copy).count(), 2, "{json}");
+    assert_eq!(
+        json.matches(r#""superblock_copies":{"#).count(),
+        5,
+        "{json}"
+    );
+}
+
+/// No other family's filesystem has anything in it that reads as an ext superblock copy.
+#[test]
+fn no_other_family_holds_an_ext_superblock_copy() {
+    let dir = scratch();
+    for family in ["fat32", "exfat", "btrfs", "apfs"] {
+        let image = at(&dir, &format!("{family}.img"));
+        let path = image.to_str().expect("a text path");
+        let id: &[&str] = match family {
+            "fat32" => &["--volume-id", "1234-5678", "--time", TIME],
+            "exfat" => &["--volume-serial", EXFAT_SERIAL],
+            "btrfs" => &["--fsid", UUID, "--time", TIME],
+            _ => &[
+                "--container-uuid",
+                UUID,
+                "--volume",
+                APFS_VOLUME,
+                "--time",
+                TIME,
+            ],
+        };
+        let sized = ["format", "-t", family, "--size", "512M"];
+        ok(&[&sized[..], id, &[path]].concat());
+        let out = run(&["detect", "--json", path]);
+        let json = String::from_utf8(out.stdout).expect("text");
+        let none = r#""superblock_copies":{"filesystems":[],"unread":[]}"#;
+        assert!(json.contains(none), "{family}: {json}");
+    }
 }
 
 #[test]

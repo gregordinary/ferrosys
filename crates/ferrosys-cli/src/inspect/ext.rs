@@ -239,15 +239,10 @@ fn group_flags(desc: &GroupDescriptor) -> Vec<&'static str> {
     out
 }
 
-/// A superblock's time as every time here is rendered. It has forty bits, so it always fits.
-fn seconds(time: u64) -> i64 {
-    i64::try_from(time).unwrap_or(i64::MAX)
-}
-
 /// One error a driver recorded, on one line: when, what, where in the filesystem, and which
 /// line of the driver reported it. The inode and the block are left out where it names none.
 fn error_text(error: &ErrorRecord) -> String {
-    let mut text = render::iso8601(seconds(error.time));
+    let mut text = render::iso8601(render::seconds(error.time));
     match (error.code_name(), error.code) {
         (Some(name), _) => text += &format!(", {name}"),
         (None, 0) => {}
@@ -437,7 +432,7 @@ fn table(
     }
     line(
         "Filesystem created:",
-        render::iso8601(seconds(sb.mkfs_time)),
+        render::iso8601(render::seconds(sb.mkfs_time)),
     );
     // What the filesystem records of its own use. A row a filesystem no driver has mounted, or
     // found an error in, has nothing to say in is left out.
@@ -446,11 +441,20 @@ fn table(
         line("Last mounted on:", render::printable(mounted_on));
     }
     if sb.mtime != 0 {
-        line("Last mount time:", render::iso8601(seconds(sb.mtime)));
+        line(
+            "Last mount time:",
+            render::iso8601(render::seconds(sb.mtime)),
+        );
     }
-    line("Last write time:", render::iso8601(seconds(sb.wtime)));
+    line(
+        "Last write time:",
+        render::iso8601(render::seconds(sb.wtime)),
+    );
     line("Mount count:", sb.mnt_count.to_string());
-    line("Last checked:", render::iso8601(seconds(sb.lastcheck)));
+    line(
+        "Last checked:",
+        render::iso8601(render::seconds(sb.lastcheck)),
+    );
     if sb.kbytes_written != 0 {
         line("Lifetime writes:", format!("{} KiB", sb.kbytes_written));
     }
@@ -558,11 +562,11 @@ fn json(
     s.u64("checksum_seed", u64::from(sb.checksum_seed));
     // Times are seconds since the epoch: an integer a consumer can compare, rather than a
     // rendering it would have to parse. They are signed because ext4's reach back past it.
-    s.i64("created", seconds(sb.mkfs_time));
-    s.i64("written", seconds(sb.wtime));
-    s.i64("last_checked", seconds(sb.lastcheck));
+    s.i64("created", render::seconds(sb.mkfs_time));
+    s.i64("written", render::seconds(sb.wtime));
+    s.i64("last_checked", render::seconds(sb.lastcheck));
     s.bytes("last_mounted_on", unpadded(&sb.last_mounted));
-    s.i64("last_mounted", seconds(sb.mtime));
+    s.i64("last_mounted", render::seconds(sb.mtime));
     s.u64("mount_count", u64::from(sb.mnt_count));
     s.u64("kib_written", sb.kbytes_written);
     s.u64("error_count", u64::from(sb.error_count));
@@ -571,7 +575,7 @@ fn json(
         ("last_error", &sb.last_error),
     ] {
         let mut e = s.obj(key);
-        e.i64("time", seconds(error.time));
+        e.i64("time", render::seconds(error.time));
         e.bytes("function", error.function_name());
         e.u64("line", u64::from(error.line));
         e.u64("inode", u64::from(error.inode));

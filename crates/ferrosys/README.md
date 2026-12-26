@@ -194,7 +194,7 @@ print!("{}", String::from_utf8_lossy(&reader.read_data(&node)?));
   machine that crashed therefore reads as a mount presents it.
 - **Reading by a superblock copy**. A filesystem whose first superblock and descriptor table
   are overwritten opens by a copy further in. Its files are read as their inodes stand, and
-  each inode is held to its checksum.
+  each inode is held to its checksum. `superblock_copies` finds the copies a region holds.
 - **Files no path reaches**. Where a directory or the root is overwritten, `Reader::unreached`
   gives the files it held as a tree of their own. Each keeps its content and its metadata, and
   every name a directory that is left still gives it.

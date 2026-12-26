@@ -1743,8 +1743,9 @@ A run that says nothing, and exits 0, read an image it could hold to its format 
 ### A filesystem without its first superblock
 
 An ext filesystem is opened by the superblock at byte 1024. Where that is overwritten, the
-image is no filesystem to `detect`. The filesystem holds copies of the superblock further in,
-and `--superblock N` opens it by the one at byte N:
+image is no filesystem to `detect`. The filesystem holds copies of the superblock further in.
+`detect` names the offset of each one it finds, and `--superblock N` opens the filesystem by the
+one at byte N:
 
 ```console
 ferrosys extract --superblock 134217728 damaged.img --to-tar rescued.tar
@@ -2378,6 +2379,34 @@ wrong word for it.
 
 Every family is asked, and an image one family claims is that family's. An image two
 families claim is answered `ambiguous`, and exits 8 as an unrecognized one does.
+
+An ext filesystem whose first superblock is lost is claimed by no family, and copies of the
+superblock can be further in. `detect` looks for them where nothing claims the image, and names
+each filesystem that left some on a line after `unrecognized`:
+
+```text
+unrecognized
+ext4 superblock copies at 8389632, 25166848: 33554432 bytes, made 2023-11-14T22:13:20Z, uuid 6f1c0a5e-3b1d-4c9e-8a55-2f1f0a7d9c11, label rootfs
+```
+
+`--superblock` of `inspect` and `extract` takes any of the offsets, which count from the start of
+the filesystem ([below its own heading](#a-filesystem-without-its-first-superblock)). What to
+know about the lines:
+
+- **Each filesystem has a line of its own.** A medium formatted twice can hold copies of both, and
+  nothing in them says which was the last. The time each was made and its label help to tell.
+- **A copy outlives its filesystem.** Where another family or a partition table claims the image,
+  the answer is that claim, and the standard error names the copies. In a whole disk it names each
+  partition's, with the partition's number. A sound ext filesystem's are not named.
+- **Only the usual places are looked at**, a few hundred of them, for blocks of 1 KiB to 64 KiB. A
+  filesystem made with groups of another length (`mke2fs -g`) can have its copies elsewhere.
+- **A copy is named where it holds**: where its fields say that it lies where it does, and its
+  checksum holds if it has one.
+
+`--json` always has them under `superblock_copies`, a sound filesystem's too. Its `filesystems` give
+the `variant`, `uuid`, `volume_name`, `created`, `block_size`, `blocks` and `copies` of each. Its
+`unread` gives the offsets a read failed at. A partition has the same field. It is `null` where
+`-t` names another family.
 
 A partition table is asked as well: GPT, MBR, or the Apple partition map. A whole disk is
 answered with its table's scheme, `gpt`, `mbr` or `apm`, then a line for each partition. A line

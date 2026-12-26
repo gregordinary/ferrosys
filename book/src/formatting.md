@@ -1076,6 +1076,10 @@ let copy = reader.superblock_copy().expect("opened by a copy");
 println!("block group {}, uuid {:02x?}", copy.group, reader.superblock().uuid);
 ```
 
+`ext::superblock_copies` finds the offsets. It looks where a formatter puts a copy, for every
+block size, and gives each filesystem that left some with the copies it left. A device formatted
+twice can hold copies of both.
+
 A copy is held to its own account of where it lies. A byte where the two disagree is
 `ReadError::NoSuperblockCopy` under either policy. A copy another filesystem left on the device
 can hold together, so compare the identifier with the one you expect.

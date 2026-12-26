@@ -21,6 +21,13 @@ additions.
   that any sink takes. `Unreached::held` counts the inodes in use whose record holds, so a
   filesystem with nothing unreached is told from one whose inodes are all lost, and `extract` says
   which it is.
+- `detect` names the superblock copies of an ext filesystem whose first superblock is lost, with the
+  offsets `--superblock` takes. Each filesystem that left some has a line after `unrecognized`, and
+  a disk formatted twice shows both. Where another family or a partition table claims the image, the
+  standard error names them, a partition's with its number. The first word and the exit status are
+  what they were. `--json` always has them, under `superblock_copies`.
+- `ext::superblock_copies` is the same in the library. It looks where a formatter puts a copy, for
+  every block size, and gives each filesystem with its copies.
 - A scan of an APFS container reads the description of its embedded boot driver, reaches the blocks
   the driver is kept in, and reports a description that does not hold: another version, a run past
   the container's end, or runs that are not the blocks the driver's length takes. It reported the
