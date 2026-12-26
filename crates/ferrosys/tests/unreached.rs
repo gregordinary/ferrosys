@@ -323,6 +323,7 @@ fn a_lost_root_leaves_each_of_its_entries_under_its_number_and_all_below_under_t
             let mut tree = reader.unreached().expect("a lenient read");
             assert!(view(&mut tree) == expected, "{what}: the root's {lost}");
             assert_eq!(tree.unread(), unread, "{what}: the root's {lost}");
+            assert_eq!(tree.held(), was.len() as u64 - unread, "{what}: {lost}");
             for top in tree.tops() {
                 let is_dir = was[&top.inode].1.starts_with("Directory");
                 assert_eq!(top.parent, is_dir.then_some(2), "{what}: {top:?}");
@@ -333,6 +334,29 @@ fn a_lost_root_leaves_each_of_its_entries_under_its_number_and_all_below_under_t
             // A strict read refuses what a lenient one went past.
             let mut reader = strict(&damaged).expect("open");
             assert!(reader.unreached().is_err(), "{what}: the root's {lost}");
+        }
+    }
+}
+
+#[test]
+fn a_filesystem_whose_inode_tables_are_lost_holds_no_record() {
+    for (what, image) in layouts() {
+        let mut reader = strict(&image).expect("open");
+        let sb = reader.superblock().clone();
+        let block = 1024usize << sb.log_block_size;
+        let table = sb.inodes_per_group as usize * usize::from(sb.inode_size);
+        for fill in [LOST, 0] {
+            let mut damaged = image.clone();
+            for group in 0..reader.group_count() {
+                let desc = reader.group_descriptor(group).expect("a descriptor");
+                let at = desc.inode_table as usize * block;
+                damaged[at..at + table].fill(fill);
+            }
+            let mut reader = lenient(&damaged).expect("the superblock is whole");
+            let tree = reader.unreached().expect("a lenient read");
+            assert_eq!((tree.tops(), tree.held()), (&[][..], 0), "{what}");
+            assert!(tree.unread() > 0, "{what}");
+            assert!(!tree.passed_deviations().is_empty(), "{what}");
         }
     }
 }

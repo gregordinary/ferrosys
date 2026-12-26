@@ -688,6 +688,14 @@ impl<R: Read + Seek> Unreached<'_, R> {
         Some(&tops[at])
     }
 
+    /// How many inodes are in use and have a record that holds, whether or not a path reaches
+    /// them. The root is one where its record holds, so zero says that no file of the filesystem
+    /// can be found by its inode.
+    #[must_use]
+    pub fn held(&self) -> u64 {
+        self.survey.held.len()
+    }
+
     /// How many inodes may have been in use and have no record that holds, so that what they
     /// were is not known: those the bitmap marks in use, and, where the bitmap does not hold
     /// either, each slot with bytes that are no inode. Where nothing answers for the bitmap, what

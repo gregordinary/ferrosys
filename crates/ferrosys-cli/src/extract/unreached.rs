@@ -51,7 +51,18 @@ pub fn note(tree: &Unreached<'_, File>, content: bool) -> bool {
     }
     let found = !tree.tops().is_empty();
     if !found {
-        noteln!("{tool}: every file whose record holds has a path that reaches it");
+        match tree.held() {
+            0 => noteln!(
+                "{tool}: no inode in use has a record that holds, so no file can be found this way"
+            ),
+            1 => noteln!(
+                "{tool}: the one inode in use whose record holds has a path that reaches it"
+            ),
+            held => noteln!(
+                "{tool}: each of the {held} inodes in use whose record holds has a path that \
+                 reaches it"
+            ),
+        }
     } else if content {
         noteln!(
             "{tool}: an ext filesystem keeps no checksum of a file's content, so whether these \
@@ -132,6 +143,7 @@ impl<'r> Describe<Unreached<'r, File>> for Family {
     }
 
     fn total(&self, tree: &Unreached<'r, File>, o: &mut Object<'_>) {
+        o.u64("held", tree.held());
         o.u64("unread", tree.unread());
         o.u64("unlinked", tree.unlinked());
     }

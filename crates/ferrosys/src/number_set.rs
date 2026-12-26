@@ -60,6 +60,13 @@ impl NumberSet {
             .is_some_and(|page| page[word] & bit != 0)
     }
 
+    /// How many numbers were added.
+    #[cfg(any(test, feature = "ext"))]
+    pub(crate) fn len(&self) -> u64 {
+        let words = self.pages.values().flat_map(|words| words.iter());
+        words.map(|word| u64::from(word.count_ones())).sum()
+    }
+
     /// Every number added, ascending.
     #[cfg(any(test, feature = "ext"))]
     pub(crate) fn iter(&self) -> impl Iterator<Item = u32> + '_ {
@@ -110,6 +117,7 @@ mod tests {
         for number in (0..13_000).chain([u32::MAX - 1, u32::MAX]) {
             assert_eq!(set.contains(number), want.contains(&number), "{number}");
         }
+        assert_eq!(set.len(), want.len() as u64);
         assert!(set.iter().eq(want));
     }
 

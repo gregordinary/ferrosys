@@ -7977,6 +7977,7 @@ pub fn ferrosys::ext::TreeBuilder::root(self, meta: Metadata) -> Self
 pub fn ferrosys::ext::TreeBuilder::socket(self, path: impl Into<Vec<u8>>, meta: Metadata) -> Self
 pub fn ferrosys::ext::TreeBuilder::symlink(self, path: impl Into<Vec<u8>>, target: impl Into<Vec<u8>>, meta: Metadata) -> Self
 pub fn ferrosys::ext::TreeBuilder::xattr(self, name: impl Into<Vec<u8>>, value: impl Into<Vec<u8>>) -> Self
+pub fn ferrosys::ext::Unreached::held(&self) -> u64 in impl<R: Read + Seek> ferrosys::ext::Unreached<'_, R>
 pub fn ferrosys::ext::Unreached::lookup_no_follow(&mut self, path: &[u8]) -> Result<UnreachedNode, ReadError> in impl<R: Read + Seek> ferrosys::ext::Unreached<'_, R>
 pub fn ferrosys::ext::Unreached::reader(&mut self) -> &mut Reader<R> in impl<R: Read + Seek> ferrosys::ext::Unreached<'_, R>
 pub fn ferrosys::ext::Unreached::top(&self, number: u32) -> Option<&UnreachedTop> in impl<R: Read + Seek> ferrosys::ext::Unreached<'_, R>

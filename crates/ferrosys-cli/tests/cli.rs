@@ -12662,7 +12662,40 @@ fn extract_unreached_reads_what_a_lost_directory_held() {
     let out = run(&["extract", i, "--unreached", "--to-tar", "-"]);
     assert_eq!(code(&out), OK);
     let said = String::from_utf8_lossy(&out.stderr);
-    assert!(said.contains("has a path that reaches it"), "{said}");
+    // The root, and each inode a path leads to, a hard link's names leading to one.
+    let whole = String::from_utf8(ok(&["extract", i, "--list", "--json"])).expect("text");
+    let numbers: std::collections::HashSet<&str> = whole
+        .split(r#""inode":"#)
+        .skip(1)
+        .filter_map(|rest| rest.split(',').next())
+        .collect();
+    let inodes = 1 + numbers.len();
+    assert!(
+        said.contains(&format!(
+            "each of the {inodes} inodes in use whose record holds has a path that reaches it"
+        )),
+        "{said}"
+    );
+
+    // With every inode lost there is nothing to read either, and that is said as what it is.
+    let mut bytes = std::fs::read(&image).expect("read the image");
+    let table = inode_table_offset(&bytes);
+    let count = u32::from_le_bytes(bytes[1024..1028].try_into().expect("four bytes"));
+    bytes[table..table + count as usize * 256].fill(0xee);
+    let none = at(&dir, "none.img");
+    std::fs::write(&none, bytes).expect("write");
+    let n = none.to_str().expect("a text path");
+    let out = run(&["extract", n, "--unreached", "--list"]);
+    assert_eq!(code(&out), DEVIATED);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        said.contains("no inode in use has a record that holds, so no file can be found this way"),
+        "{said}"
+    );
+    assert!(!said.contains("has a path"), "{said}");
+    let out = run(&["extract", n, "--unreached", "--list", "--json"]);
+    let json = String::from_utf8(out.stdout).expect("text");
+    assert!(json.contains(r#""held":0,"unread":"#), "{json}");
 
     // What the whole filesystem says is in it, each by its path and by its number.
     let whole = String::from_utf8(ok(&["extract", i, "--list"])).expect("text");

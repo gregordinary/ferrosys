@@ -1838,8 +1838,12 @@ and its file cannot be found this way. A file deleted while it was open is the o
 `--stat-inode N` reads one inode by its number.
 
 In a JSON listing, an inode nothing names has an `unreached` object. It holds `parent` and
-`marked_in_use`, where each is known. The document ends with the two counts, `unread` and
-`unlinked`.
+`marked_in_use`, where each is known. The document ends with three counts: `held`, `unread` and
+`unlinked`. `held` is the inodes in use whose record holds, those a path reaches among them.
+
+A tree with nothing in it has two causes, and the standard error says which. Every inode whose
+record holds can have a path, as on a sound filesystem. Or no record holds, as where the inode
+tables are overwritten, and then no file can be found this way.
 
 ### What a filesystem does not record
 

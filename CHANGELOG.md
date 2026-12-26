@@ -18,7 +18,9 @@ additions.
   a tree takes it, and so do `--cat`, `--stat` and `--superblock`. A run that reads a file's
   content this way exits 1, since the filesystem keeps no checksum of it.
 - `ext::Reader::unreached` is the same in the library. It gives an `ext::Unreached`, an `FsTree`
-  that any sink takes.
+  that any sink takes. `Unreached::held` counts the inodes in use whose record holds, so a
+  filesystem with nothing unreached is told from one whose inodes are all lost, and `extract` says
+  which it is.
 - A scan of an APFS container reads the description of its embedded boot driver, reaches the blocks
   the driver is kept in, and reports a description that does not hold: another version, a run past
   the container's end, or runs that are not the blocks the driver's length takes. It reported the
