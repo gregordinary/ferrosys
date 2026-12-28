@@ -1,7 +1,8 @@
 # ferrosys
 
-ferrosys is pure-Rust filesystem tooling. It builds and reads filesystem images in
-userspace, over ordinary byte streams, in safe Rust. It has five filesystem families:
+ferrosys is a pure-Rust library and command-line tool for building and reading filesystem
+images. It works on ordinary files and byte streams in userspace, in safe Rust. It has five
+filesystem families:
 
 - ext2, ext3, and ext4
 - FAT12, FAT16, and FAT32
@@ -9,118 +10,118 @@ userspace, over ordinary byte streams, in safe Rust. It has five filesystem fami
 - btrfs
 - APFS
 
-Each family is a Cargo feature. The default build carries the first four, and a build that
-turns the default off takes only the families you name. APFS is named with the decoders its
-compressed files use, as `--features apfs,lzvn,lzfse,lzbitmap`.
+Each family is a Cargo feature. The default build includes the first four. If you only need
+one, turn the default features off and name it. To add APFS, enable it along with the decoders
+for its compressed files: `--features apfs,lzvn,lzfse,lzbitmap`.
 
 This Cargo workspace has four crates:
 
-- [`ferrosys`](crates/ferrosys) is the library. It has a reader per family, each behind a
-  feature of its own, and a writer for each. The writers' on-disk geometry is
-  byte-reproducible.
-- [`ferrosys-cli`](crates/ferrosys-cli) is the `ferrosys` binary. It puts the library on
-  the command line and carries all five families.
-- [`ferrosys-ucd`](crates/ferrosys-ucd) is the Unicode Character Database tables APFS names
-  are compared with, under the Unicode License v3. The library's `apfs` feature depends on it.
-- [`ferrosys-lzfse`](crates/ferrosys-lzfse) is the LZVN and LZFSE decoders, derived from
-  Apple's lzfse project and under its BSD-3-Clause license. The library's `lzvn` and `lzfse`
+- [`ferrosys`](crates/ferrosys) is the library. Every family has a reader and a writer.
+- [`ferrosys-cli`](crates/ferrosys-cli) is the `ferrosys` command. It includes all five
+  families.
+- [`ferrosys-ucd`](crates/ferrosys-ucd) has the Unicode Character Database tables used to
+  compare APFS names, under the Unicode License v3. The library's `apfs` feature depends on it.
+- [`ferrosys-lzfse`](crates/ferrosys-lzfse) has the LZVN and LZFSE decoders. They are derived
+  from Apple's lzfse project, under its BSD-3-Clause license. The library's `lzvn` and `lzfse`
   features depend on it.
 
 Every crate in the workspace builds on Rust 1.88 or newer.
 
-> **Status:** ferrosys is under active development. The version numbers follow the `0.x`
-> semantics of Cargo. A breaking change increases the minor version, and a `0.x`
-> requirement resolves only within that minor. A breaking release reaches only the users
-> who ask for it.
+> **Status:** ferrosys is under active development, and its version numbers follow Cargo's
+> `0.x` rules. A breaking change increases the minor version, and a `0.x` requirement only
+> resolves within that minor version. You only get a breaking release if you ask for it.
 
 ## Capabilities
 
 ### Filesystem families
 
-Each family is a separate on-disk format with a reader and a writer of its own:
+Each family is a separate on-disk format with its own reader and writer:
 
 - **ext2, ext3, ext4.** One lineage, from the classic direct/indirect block map to
   extent trees of any depth.
-- **FAT12, FAT16, FAT32.** One lineage, where the cluster count derives the type.
-- **exFAT.** A separate format that shares only the name. It carries an allocation
-  bitmap of its own, and each volume carries an up-case table that the reader folds
-  names through.
-- **btrfs.** A copy-on-write filesystem of B-trees over a logical address space. A chunk
-  tree maps that space onto the device, and every metadata block carries its own
-  checksum. ferrosys reads a btrfs volume in full, and writes one whole from a source
-  tree with its subvolumes.
-- **APFS.** A container of volumes under a checkpoint, each volume a tree of records found
-  through an object map, and every object carrying its own checksum. ferrosys reads a
-  container's volumes and their snapshots, and refuses an encrypted or a sealed volume by name.
-  It reads a file macOS compressed with zlib, LZVN, LZFSE or LZBITMAP, or stored whole behind
-  its compression header. It writes a container whose volumes each hold a source tree of
-  their own. Each entry keeps its BSD flags, and a compressed file its stored form. With
-  nothing in it, the container is block for block what `newfs_apfs` formats in a file, with the identifiers and
-  the time as inputs.
+- **FAT12, FAT16, FAT32.** One lineage. The number of clusters decides which of the three a
+  volume is.
+- **exFAT.** A separate format that only shares part of its name with FAT. Each volume has an
+  allocation bitmap, and an up-case table that the reader uses to match names.
+- **btrfs.** A copy-on-write filesystem made of B-trees over a logical address space. A chunk
+  tree maps that space onto the device, and every metadata block has its own checksum. ferrosys
+  reads a whole btrfs volume, and writes a complete one, subvolumes included, from a source tree.
+- **APFS.** A container of volumes under a checkpoint. Each volume is a tree of records found
+  through an object map, and every object has its own checksum.
+
+ferrosys reads the volumes of an APFS container and their snapshots. It refuses an encrypted or
+a sealed volume, and the error says which. It also reads the files macOS compresses with zlib,
+LZVN, LZFSE or LZBITMAP, and the ones stored whole behind a compression header.
+
+It writes APFS containers too, with a source tree for each volume. Each entry keeps its BSD
+flags, and a compressed file keeps its stored form. With the same identifiers and time, an
+empty container matches what `newfs_apfs` writes to a file, block for block.
 
 ### Resize-safe ext geometry
 
-The ext writer places descriptor backups and reserved GDT blocks, sized by a grow
-reservation. The image grows in place, and its descriptor table stays where it is.
+You can grow an ext image in place later, and its descriptor table stays where it is. The writer
+places backup descriptors and reserves GDT blocks for this, and you choose how much growth to
+reserve for.
 
 ### Byte-reproducible images
 
-The identifiers and timestamps an image carries are inputs. The writer produces the same
-image from the same inputs, every time, and puts only those inputs into it.
+The same inputs always give the same image. The identifiers and timestamps in an image are
+inputs too, and the writer adds nothing else of its own.
 
-The guarantee holds for one ferrosys version. `ext::FeatureSet::DEFAULT` names the same
-feature words in every version, and `ext::FeatureSet::LATEST` tracks current `mke2fs`. The
-bytes written under either can differ from one version to the next.
+This guarantee is for one ferrosys version. `ext::FeatureSet::DEFAULT` means the same feature
+words in every version, and `ext::FeatureSet::LATEST` tracks current `mke2fs`. With either one,
+the bytes written can differ from one version to the next.
 
 ### Fidelity and accepted loss
 
-ext records the whole of a source tree:
+An ext image keeps everything in a source tree:
 
 - Every file type, with ownership and mode bits
 - Nanosecond timestamps
 - Extended attributes and POSIX ACLs
-- Metadata checksums, a jbd2 journal, and an orphan file
 
-If a format holds less than the tree you give it, ferrosys names each property it cannot
-keep.
+The filesystem has metadata checksums, a jbd2 journal, and an orphan file.
+
+Some formats can't store everything in your tree. In that case, ferrosys lists each property that
+the format can't keep.
 
 ### Reader robustness
 
-The reader bounds-checks every field into a typed error, and reads foreign images other
-tools wrote. It also scans a whole image into typed findings, rendered as JSON, SARIF, or
-a table.
+The reader bounds-checks every field, and a bad one is a typed error. It also reads images that
+other tools wrote. You can scan a whole image for problems, and get the findings as JSON, SARIF,
+or a table.
 
-A scan allocates in proportion to the bytes an image holds, not to the count the image
+A scan allocates memory in proportion to the bytes in the image, not to a count that the image
 declares.
 
 ### Streaming and sparse images
 
-ferrosys streams in both directions. A format writes only the blocks the filesystem uses,
-so an image stays sparse and can be larger than memory. The reader moves a window through
-a file rather than holding it, so a multi-gigabyte extraction costs one working set.
+ferrosys streams in both directions. The writer only writes the blocks the filesystem uses, so
+an image stays sparse and can be larger than memory. The reader goes through a file one window
+at a time, so extracting many gigabytes takes no more memory than extracting a few.
 
-The 64-bit block addressing of ext reaches past 16 TiB.
+ext images use 64-bit block addressing, so they can be larger than 16 TiB.
 
 ### Sources and sinks
 
-A source and a sink belong to no family. A programmatic tree, a tar archive, or a
-directory on this machine feeds any family the writer makes. An archive or a directory
-receives any family the reader opens.
+You can build any family's image from a tree you describe in code, a tar archive, or a
+directory on your machine. You can extract any family's image to an archive or a directory.
 
-Each passes a file's bytes as a handle. The peak memory of a format is the largest
-single file, not the sum of them all.
+File contents are passed as handles, so formatting needs memory for the largest single file at
+most, not for all of them together.
 
 ### Records, partitions and deleted files
 
-- A manifest records an image and every entry it was made from or holds. It names each file by
-  its SHA-256, and by its MD5 or SHA-1 where asked. A later run is held to it.
-- A whole disk's GPT, MBR or Apple partition map is read, and its partitions listed.
-- What a FAT or exFAT volume still holds of its deleted files is listed and written out.
-- The files of a damaged ext filesystem that no path reaches are found by their inodes.
-- Each file read from a sector an imager could not read is named, with the parts of it that are.
+- A manifest records an image and every entry in it. Each file has its SHA-256, and its MD5 or
+  SHA-1 if you ask for them. You can check a later run against it.
+- ferrosys reads the GPT, MBR or Apple partition map of a whole disk, and lists its partitions.
+- It lists the deleted files that a FAT or exFAT volume still has, and can write them out.
+- It finds the files of a damaged ext filesystem that no path leads to, by their inodes.
+- If an imager couldn't read some sectors, ferrosys lists each file with content from them, and
+  which parts of the file are affected.
 
 The [crate README](crates/ferrosys/README.md) and the
-[guide](https://gregordinary.github.io/ferrosys/) carry the complete feature list.
+[guide](https://gregordinary.github.io/ferrosys/) have the complete feature list.
 
 ## The command line
 
@@ -155,7 +156,7 @@ ferrosys format --type btrfs --size 2G --fsid "$(uuidgen)" --time 1700000000 \
 ferrosys extract root.img --cat /@root/etc/hostname
 ```
 
-Read one volume of an APFS container, as it is and as one of its snapshots keeps it:
+Read one volume of an APFS container, first as it is now and then from one of its snapshots:
 
 ```sh
 ferrosys inspect disk.img
@@ -165,16 +166,15 @@ ferrosys extract disk.img --volume Data --snapshot before-upgrade --cat /notes.t
 
 | Command | What it does |
 |---|---|
-| `format` | Writes a filesystem of the type `--type` names, from a tar archive, a directory tree, or empty. |
+| `format` | Writes a filesystem of the type you choose with `--type`, empty or from a tar archive or a directory tree. |
 | `inspect` | Reports on a filesystem and says whether it is sound. |
 | `extract` | Reads the contents back as a tar archive, a directory tree, one file's bytes, one path's metadata, or a listing, or records them in a manifest. |
-| `detect` | Says which filesystem an image holds. |
-| `identity` | Re-stamps an ext filesystem with a new UUID, label, or checksum seed. |
+| `detect` | Says which filesystem is in an image. |
+| `identity` | Gives an ext filesystem a new UUID, label, or checksum seed. |
 
-You name the size with `--size`, or `--size auto` finds it from the contents. Every command
-that reads an image takes any family the binary carries. `identity` writes to one family and
-says so. The exit codes mirror the exit codes of
-`e2fsck`.
+Choose the image size with `--size`, or use `--size auto` to fit it to the contents. Every command
+that reads an image works with all five families. `identity` only works with ext, and says so if
+you give it anything else. The exit codes follow `e2fsck`'s.
 
 The [command-line chapter](https://gregordinary.github.io/ferrosys/cli.html) of the guide
 covers every option.
@@ -190,17 +190,16 @@ ci/lint-features.sh            # and in every feature configuration
 
 ## Documentation
 
-The guide and the API reference go to GitHub Pages together:
+Both of these are on GitHub Pages:
 
-- **[The guide](https://gregordinary.github.io/ferrosys/)** is a narrative introduction,
-  built with [mdbook](https://rust-lang.github.io/mdBook/) from [`book/`](book). Build it
-  locally with `mdbook serve book` or `mdbook build book`.
-- **[The API reference](https://gregordinary.github.io/ferrosys/api/)** is rustdoc for
-  the crate, every feature included. `cargo doc --no-deps --all-features` generates it.
+- **[The guide](https://gregordinary.github.io/ferrosys/)** introduces the library and the
+  command line. It is built with [mdbook](https://rust-lang.github.io/mdBook/) from
+  [`book/`](book). To build it yourself, run `mdbook serve book` or `mdbook build book`.
+- **[The API reference](https://gregordinary.github.io/ferrosys/api/)** is the crate's
+  rustdoc, with every feature on. To build it yourself, run `cargo doc --no-deps --all-features`.
 
-The guide's code examples compile against the crate, so the examples and the API agree.
-Build the crate into a directory of its own, then test the guide with the toolchain that
-built it:
+The guide's code examples are compiled against the crate, so they stay in step with the API. To
+test them, build the crate into its own directory, then run the tests with the same toolchain:
 
 ```sh
 cargo build --features fat,exfat,btrfs,apfs --target-dir target/book
@@ -217,8 +216,8 @@ Licensed under either of
 
 at your option.
 
-`ferrosys` and `ferrosys-cli` are under that license. Two crates hold code under licenses of
-their own, and the library reaches each through the features that use it:
+`ferrosys` and `ferrosys-cli` are under that license. Two crates have their own licenses, and
+the library only depends on each one if you enable a feature that uses it:
 
 - [`ferrosys-ucd`](crates/ferrosys-ucd), through `apfs`: its Unicode tables are data from the
   Unicode Character Database, distributed under the Unicode License v3
@@ -227,9 +226,9 @@ their own, and the library reaches each through the features that use it:
   derived from Apple's lzfse project, distributed under the BSD-3-Clause license
   ([LICENSE](crates/ferrosys-lzfse/LICENSE)).
 
-The library's default build compiles this project's code under MIT OR Apache-2.0 alone. The
+In the library's default build, all of this project's code is under MIT OR Apache-2.0. The
 LZBITMAP decoder reads the layout libzbitmap decodes. The hashes of an ext filesystem follow
-ext4-view and FreeBSD's ext2fs. The binary carries all of these, and the notices are in
+ext4-view and FreeBSD's ext2fs. The binary includes all of these, and the notices are in
 [THIRD-PARTY-NOTICES](THIRD-PARTY-NOTICES).
 [PROVENANCE.md](crates/ferrosys/PROVENANCE.md) says what each part of the library is written from.
 

@@ -1,6 +1,6 @@
 # Installation
 
-Every crate in the workspace builds on Rust 1.88 or newer.
+You need Rust 1.88 or newer, which is the minimum for every crate in the workspace.
 
 ## The library
 
@@ -17,97 +17,116 @@ or by editing `Cargo.toml`:
 ferrosys = "0.11"
 ```
 
-The build is pure Rust, and features shape it: the first five are the filesystem families.
-The default build carries the first four and the three decoders they read. It reads what a
-Linux kernel mounts, a compressed btrfs root included. It depends on `thiserror`,
-`miniz_oxide`, and `ruzstd`. APFS is named with the decoders a Mac's compressed files use:
+It is pure Rust, and its features decide what gets compiled. The first five in the table below are
+the filesystem families. The default build has the first four of them, and the three decoders they
+use. It can read what a Linux kernel mounts, including a compressed btrfs root filesystem, and it
+depends on `thiserror`, `miniz_oxide`, and `ruzstd`.
+
+To add APFS, turn it on along with the decoders for the files a Mac compresses:
 
 ```toml
 [dependencies]
 ferrosys = { version = "0.11", features = ["apfs", "lzvn", "lzfse", "lzbitmap"] }
 ```
 
-A build that names its own features takes only the families it names. A consumer that wants
-an ext image alone compiles no FAT code:
+If you turn the default features off, you only get the families that you list. A project that only
+needs an ext image compiles no FAT code, for example.
 
 | Feature | Default | What it adds | What it depends on |
 |---|---|---|---|
-| `ext` | on | The ext2/ext3/ext4 family, under the `ext` module: the formatter, the reader, the feature model, and the on-disk structures | — |
-| `fat` | on | The FAT12/FAT16/FAT32 family, under the `fat` module: the formatter, the reader, the geometry planner, the on-disk structures, and the classifier that recognizes a FAT volume | — |
-| `exfat` | on | The exFAT family, under the `exfat` module: the formatter, the reader, the planner, the on-disk structures, and the classifier | — |
-| `btrfs` | on | The btrfs family, under the `btrfs` module: the reader over its two layers, the formatter, the B-tree engine, the chunk map, and the on-disk structures | — |
-| `apfs` | off | The APFS family, under the `apfs` module: the container and volume reader, snapshots, the scan, the geometry planner, the formatter, the on-disk structures, and the classifier | `ferrosys-ucd` |
-| `zlib` | on | Reading a btrfs extent, or an APFS file's chunks, stored as DEFLATE | `miniz_oxide` |
-| `lzo` | on | Reading a file whose extents are stored as LZO1X | — |
-| `zstd` | on | Reading a file whose extents are stored as Zstandard | `ruzstd` |
+| `ext` | on | The ext2/ext3/ext4 family, in the `ext` module: the formatter, the reader, the feature model, and the on-disk structures | None |
+| `fat` | on | The FAT12/FAT16/FAT32 family, in the `fat` module: the formatter, the reader, the geometry planner, the on-disk structures, and the classifier that recognizes a FAT volume | None |
+| `exfat` | on | The exFAT family, in the `exfat` module: the formatter, the reader, the planner, the on-disk structures, and the classifier | None |
+| `btrfs` | on | The btrfs family, in the `btrfs` module: the reader over its two layers, the formatter, the B-tree engine, the chunk map, and the on-disk structures | None |
+| `apfs` | off | The APFS family, in the `apfs` module: the container and volume reader, snapshots, the scan, the geometry planner, the formatter, the on-disk structures, and the classifier | `ferrosys-ucd` |
+| `zlib` | on | Reading a btrfs extent, or an APFS file's chunks, compressed with DEFLATE | `miniz_oxide` |
+| `lzo` | on | Reading a file whose extents are compressed with LZO1X | None |
+| `zstd` | on | Reading a file whose extents are compressed with Zstandard | `ruzstd` |
 | `lzvn` | off | Reading an APFS file whose content is compressed with LZVN | `ferrosys-lzfse` |
-| `lzfse` | off | Reading an APFS file whose content is compressed with LZFSE. It turns `lzvn` on, since an LZFSE stream carries LZVN blocks among its own | `ferrosys-lzfse` |
-| `lzbitmap` | off | Reading an APFS file whose content is compressed with LZBITMAP | — |
-| `tar` | off | `ArchiveSource` and `ArchiveSink`: a filesystem built from a tar stream, and one written back out as one, with PAX times, `SCHILY.xattr.*` attributes, and `SCHILY.acl.*` records | `tar` |
-| `dir` | off | `DirectorySource` and `DirectorySink`: a filesystem built from a directory tree on this machine, and one written back out as a tree, with modes, ownership, times, hard links, special files, and extended attributes. Built on Linux, whose metadata and extended attributes both ends read and write | `rustix` |
-| `serde` | off | `Serialize` on the findings taxonomy, each family's scan report and planned layout, the fidelity report, `Usage`, and the ext feature model, for embedding them in a document of your own | `serde` |
+| `lzfse` | off | Reading an APFS file whose content is compressed with LZFSE. It turns on `lzvn` too, because an LZFSE stream can contain LZVN blocks | `ferrosys-lzfse` |
+| `lzbitmap` | off | Reading an APFS file whose content is compressed with LZBITMAP | None |
+| `tar` | off | `ArchiveSource` and `ArchiveSink`, which build a filesystem from a tar stream and write one back out as a tar stream. They keep PAX times, `SCHILY.xattr.*` attributes, and `SCHILY.acl.*` records | `tar` |
+| `dir` | off | `DirectorySource` and `DirectorySink`, which build a filesystem from a directory tree on this machine and write one back out as a tree. They keep modes, ownership, times, hard links, special files, and extended attributes. Available on Linux, because both use Linux metadata and extended attributes | `rustix` |
+| `serde` | off | `Serialize` on the findings types, each family's scan report and planned layout, the fidelity report, `Usage`, and the ext feature model, so that you can put them in a document of your own | `serde` |
 
-Granularity is per family rather than per format. `ext` is ext2, ext3, and ext4 together,
-and `fat` is FAT12, FAT16, and FAT32 together. Each set is one lineage that shares its
-on-disk structures.
+A feature turns on a whole family. `ext` is ext2, ext3, and ext4 together, and `fat` is FAT12,
+FAT16, and FAT32 together, because the formats in each set share their on-disk structures.
 
-Every crate of this project is under MIT OR Apache-2.0 but two, and each of those is reached
-through a feature that names it. `ferrosys-ucd`, which `apfs` depends on, holds the Unicode
-Character Database tables APFS names are compared with, under the Unicode License v3.
-`ferrosys-lzfse`, which `lzvn` and `lzfse` depend on, holds the LZVN and LZFSE decoders,
-derived from Apple's lzfse project and under its BSD-3-Clause license. The default build
-compiles this project's code under MIT OR Apache-2.0 alone.
+### Licenses
 
-The six decoders are named for the algorithm, not for a family. An encoding is a
-property of a run of bytes, not of the format around it. Of the families here, btrfs and
-APFS are the ones that store runs that way. A build that names its own features and wants to
-read them names a decoder beside it: `--features btrfs,zstd`, or `--features apfs,zlib,lzfse,lzbitmap`.
+Two crates in the workspace have a license of their own. You only get them if you turn on a feature
+that depends on them:
 
-Each decoder decides what a *file* does when it is read. A build lacking the decoder for
-the algorithm a file was stored with declines that file by name. A build lacking a decoder
-for an algorithm the filesystem *advertises in its feature word* declines the filesystem
-itself.
+- `ferrosys-ucd` is under the Unicode License v3. It has the Unicode Character Database tables that
+  APFS names are compared with, and `apfs` depends on it.
+- `ferrosys-lzfse` is under the BSD-3-Clause license of Apple's lzfse project. It has the LZVN and
+  LZFSE decoders, which are derived from that project, and `lzvn` and `lzfse` depend on it.
 
-Verification is a separate question and needs none of them. The checksums a filesystem
-records cover the bytes it stored, so ferrosys checks them whether or not those bytes can
-be expanded.
+Every other crate in the workspace is under MIT OR Apache-2.0. In the default build, that covers all
+of the code from this project.
 
-`default-features = false` is a real build, not a smaller version of the same one. It
-leaves the family-agnostic substrate the crate root carries. That is the `crc32c`
-primitive, the source and extraction vocabulary, the partition locator, and `detect`, which
-says what an image holds. It leaves no family code at all, so `detect` then names a whole
-disk's partition table and no filesystem, and it depends on `thiserror` alone. It is the build a consumer starts from when it wants some
-families and not the others:
+### Decoders
+
+The six decoder features are named after the algorithm. An encoding belongs to a run of bytes, not
+to the format around it. btrfs and APFS are the families here that store compressed runs. If you
+choose your own features and want to read those files, add the decoders next to the family:
+`--features btrfs,zstd`, or `--features apfs,zlib,lzfse,lzbitmap`.
+
+A missing decoder can affect one file or the whole filesystem:
+
+- If a *file* was stored with an algorithm that your build can't decode, reading that file is an
+  error that says which algorithm it was.
+- If a *filesystem* says in its feature word that it uses such an algorithm, the reader refuses the
+  whole filesystem.
+
+You can verify a filesystem without any of the decoders. Its checksums cover the bytes as they are
+stored, so ferrosys checks them whether or not it can decompress those bytes.
+
+### Building without the default features
+
+If you want some families and not others, turn the default features off and list the ones you need:
 
 ```toml
 [dependencies]
 ferrosys = { version = "0.11", default-features = false, features = ["ext", "tar"] }
 ```
 
-None of `tar`, `dir`, or `serde` names a family. A source feeds whichever family the writer
-makes, and a sink takes whichever one the reader opened. So `--no-default-features
---features fat,dir` builds a FAT volume from a directory tree on this machine and extracts
-one back, with no ext code compiled. An application that wants the default families and
-both sources names the two beside them:
+With `default-features = false` and no families, you still get a working build. It has the parts
+that don't belong to a family, and it only depends on `thiserror`:
+
+- The `crc32c` primitive
+- The source and extraction types
+- The partition locator
+- `detect`, which says what is in an image
+
+With no family code compiled, `detect` recognizes a whole disk's partition table and no filesystem.
+
+`tar`, `dir`, and `serde` work with any family. A source can feed any family's writer, and a sink
+can take from any family's reader. For example, `--no-default-features --features fat,dir` builds a
+FAT volume from a directory tree on your machine and extracts one back, with no ext code compiled.
+If you want the default families and both sources, add the two features:
 
 ```toml
 [dependencies]
 ferrosys = { version = "0.11", features = ["tar", "dir"] }
 ```
 
-Cargo unifies features across a dependency graph. Naming a subset is therefore a property
-of a leaf application, not of a library deep in someone's tree. Anything in the build that
-pulls this crate with a family turns that family on for everyone in it. That includes the
-answers `detect` then gives. A library depending on this crate therefore turns the default
-off and names what it reads. Otherwise it turns the four default families on for every
-build it joins.
+### Feature unification
 
-The [API reference](./api-reference.md) documents the public surface.
+Cargo combines the features that every crate in a build asks for. If anything in the build depends
+on this crate with a family turned on, that family is on for everyone, and `detect` recognizes it.
+Only the final application can choose a subset, not a library that it depends on.
+
+If you're writing a library that depends on this crate, turn the default features off and list the
+families you read. Otherwise you turn on the four default families in every build that uses your
+library.
+
+The [API reference](./api-reference.md) documents the public interface.
 
 ## The command line
 
-The `ferrosys` binary writes, inspects, and reads back filesystems from a shell prompt.
-Install it from the registry:
+The `ferrosys` command writes, inspects, and reads back filesystems from a shell prompt. Install it
+from the registry:
 
 ```sh
 cargo install ferrosys-cli
@@ -119,5 +138,5 @@ or from a checkout of the workspace:
 cargo install --path crates/ferrosys-cli
 ```
 
-It writes to a regular file, takes its identifiers and timestamps as inputs, and
-exits as `e2fsck` does. The [command-line chapter](./cli.md) covers it.
+It writes to a regular file, takes its identifiers and timestamps as inputs, and uses `e2fsck`'s
+exit codes. See [the command-line chapter](./cli.md) for the details.

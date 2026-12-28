@@ -1,205 +1,185 @@
-//! `ferrosys` — pure-Rust, userspace filesystem tooling.
+//! `ferrosys` builds and reads filesystem images.
 //!
-//! The crate creates and reads filesystem images entirely in userspace, over ordinary byte
-//! streams, in self-contained, safe Rust. On-disk types serialize through explicit byte
-//! accessors of the order their format defines, so the byte layout is spelled out at every
-//! field.
+//! It works entirely in userspace, over ordinary byte streams, in safe Rust. Every on-disk type is
+//! read and written through explicit byte accessors in the byte order its format defines, so the
+//! code shows the byte layout of every field.
 //!
 //! # Structure
 //!
-//! The crate root holds what is true of a filesystem whatever family it is, and each family
-//! lives in a module of its own behind a feature of its own.
+//! The crate root has what is common to every filesystem. Each family has its own module, behind
+//! its own feature.
 //!
-//! **Finding one, and opening it.**
+//! ## Finding and opening a filesystem
 //!
-//! - [`detect`](fn@detect) reads an image and reports the [`Filesystem`] family it holds, and
-//!   [`detect_with`] does the same at an offset within the source, for a partition or a
-//!   region a carver located; [`DetectError`] tells an unreadable source from an
-//!   unrecognized one, and answers a whole disk with its partition table.
-//! - [`OpenOptions`], [`ReadPolicy`], and [`Limits`] say where to look, how strictly, and
-//!   within what bounds a read may allocate.
+//! - [`detect`](fn@detect) reads an image and returns the [`Filesystem`] family it contains.
+//!   [`detect_with`] does the same at an offset within the source, for a partition or a region
+//!   that a carver found. [`DetectError`] distinguishes an unreadable source from an unrecognized
+//!   one. For a whole disk, it has the disk's partition table.
+//! - [`OpenOptions`], [`ReadPolicy`], and [`Limits`] set where to look, how strictly to read, and
+//!   how much a read can allocate.
 //! - [`partition::locate`] reads a whole disk's GPT, MBR or Apple partition map and lists its
-//!   partitions, each as the offset and length the two option types above take.
-// The bullet belongs to the builds that have the item: with no family compiled in there is
-// nothing an image could be opened as, so `open` and `FsReader` are not there to link.
-#![cfg_attr(
-    any(
-        feature = "ext",
-        feature = "fat",
-        feature = "exfat",
-        feature = "btrfs",
-        feature = "apfs"
-    ),
-    doc = " - [`open`](fn@open) detects and hands back the matching family's reader, as an \
-[`FsReader`] — an enum of concrete readers rather than a common interface, so a caller that \
-has matched its way to one has that family's whole surface."
-)]
+//!   partitions. Each one has the offset and length that the option types above take.
 //!
-//! **Describing a tree, and draining one.** A directory tree is not any family's concept, so
-//! the vocabulary for one is here and every family consumes it unchanged.
+//! ## Describing a tree, and reading one
+//!
+//! A directory tree is the same idea in every family, so its types are here and every family uses
+//! them.
 //!
 //! - [`Source`], [`SourceEntry`], [`EntryKind`], [`Metadata`], [`FileContent`], [`Xattr`],
-//!   and [`Timestamp`] describe what to write; [`TreeBuilder`] and [`LayeredSource`] build
-//!   one programmatically.
-//! - [`FsTree`] is the other direction, and the one behavioural trait the families share:
-//!   walk the names, stat one, stream a file's bytes, resolve a link, find a path, list a
-//!   directory, and report the room. It is what lets a sink drain any family without knowing
-//!   which.
+//!   and [`Timestamp`] describe what to write. [`TreeBuilder`] and [`LayeredSource`] build a
+//!   source in code.
+//! - [`FsTree`] is the trait every family's reader implements. It walks the names, returns the
+//!   metadata of one, streams a file's bytes, resolves a link, finds a path, lists a directory, and
+//!   reports the free space. A sink uses it to read any family.
 //!
-//! **Saying what was lost, and what was found.**
+//! ## Reporting what was lost, and what was found
 //!
-//! - [`FidelityReport`] names every property a format could not hold and every value a read
-//!   had to invent, and [`Synthesis`] is what a read invents them from — with conservative
-//!   defaults, because a tree extracted from a format with no permission bits must not land
-//!   world-writable because nothing was named. A build that would lose a property fails
-//!   until the caller names it in an [`AcceptedLoss`], so nothing is dropped unacknowledged.
-//! - [`Finding`] is what a scan reports, carrying a [`Severity`], a byte offset, the
-//!   [`Family`] that found it, and that family's own words for the rest. Each family keeps
-//!   its own typed taxonomy and projects into this, so there is one document shape and one
-//!   severity scale however many families a build carries.
-//! - [`Manifest`] records an image and the tree it was made from or holds, one JSON object a
-//!   line, so that a later run is held to it without the image being kept. [`Digest`] takes the
-//!   SHA-256, SHA-1 or MD5 it records by, of whatever bytes are written to it.
-//! - [`printable`](fn@printable) renders a name that came off an image as text a terminal
-//!   will not act on, and [`push_json_string`] does the same into a JSON document. Every
-//!   message and every finding this crate produces has already been through them; they are
-//!   public for a caller whose own output names the same untrusted bytes.
-//! - [`crc32c`](fn@crc32c) is the reflected CRC-32C primitive filesystem metadata checksums
-//!   are built from.
+//! - [`FidelityReport`] lists every property that a format could not store, and every value that a
+//!   read had to make up. A build that would lose a property fails until that property is in the
+//!   [`AcceptedLoss`].
+//! - [`Synthesis`] has the values a read uses for what the format does not record. The defaults are
+//!   conservative, so a tree extracted from a format with no permission bits is not world-writable
+//!   unless the caller asks for that.
+//! - [`Finding`] is one result of a scan. It has a [`Severity`], a byte offset, the [`Family`] that
+//!   found it, and a description in that family's terms. Each family has its own typed findings and
+//!   converts them to this type, so every report has the same shape and the same severity scale.
+//! - [`Manifest`] records an image, and the tree it was made from or contains, as one JSON object
+//!   per line. A later run can be checked against it without keeping the image. [`Digest`] computes
+//!   the SHA-256, SHA-1 or MD5 it uses, over any bytes written to it.
+//! - [`printable`](fn@printable) turns a name from an image into text that a terminal does not act
+//!   on, and [`push_json_string`] does the same for a JSON document. Every message and every finding
+//!   from this crate has been through them. They are public for a program that prints the same
+//!   untrusted names itself.
+//! - [`crc32c`](fn@crc32c) is the reflected CRC-32C that filesystem metadata checksums are built
+//!   from.
+//!
+//! # Families
 #![cfg_attr(
     feature = "ext",
-    doc = "\n The [`ext`] module implements the ext2/ext3/ext4 family — the \
-[`format`](ext::format) writer, the [`Reader`](ext::Reader) opened over any `Read + Seek` \
-source, and the byte-exact on-disk structures. Its images are \
-byte-reproducible: the UUID, hash seed, and timestamps are inputs, never read from the \
-clock or a random source. It re-exports the root vocabulary above, so a caller formatting \
-an ext image names one namespace rather than two."
+    doc = "\n The [`ext`] module implements ext2, ext3 and ext4. It has the \
+[`format`](ext::format) writer, the [`Reader`](ext::Reader), which opens any `Read + Seek` \
+source, and the byte-exact on-disk structures. Its images are byte-reproducible: the UUID, hash \
+seed, and timestamps are inputs, never read from the clock or a random source. The module \
+re-exports the crate root's types above, so code that formats an ext image only needs `ext`."
 )]
 #![cfg_attr(
     feature = "fat",
-    doc = "\n The [`fat`] module implements the FAT12/FAT16/FAT32 family — the \
+    doc = "\n The [`fat`] module implements FAT12, FAT16 and FAT32. It has the \
 [`format`](fat::format) writer, the [`Reader`](fat::Reader), the \
 [`plan_layout`](fat::plan_layout) geometry planner, and the byte-exact on-disk structures \
-under [`fat::ondisk`]. Which of the three a volume is follows from its cluster count and \
-from nothing else, so the type is derived rather than chosen, and the arithmetic that \
-derives it is the format's real contract. Its images are byte-reproducible: the volume \
-serial number and the times a directory entry carries are inputs, and the date conversion \
-is UTC, so nothing about the machine that wrote an image reaches it. The reader reads any \
-conformant volume with one or two allocation tables, whatever wrote it, and takes one input \
-no other family has — \
-[`ShortNameCharset`](fat::ShortNameCharset), since the code page a volume's short names are \
-written in is the caller's to know. \
-[`Reader::walk_deleted`](fat::Reader::walk_deleted) reaches what the volume holds of the files \
-and directories deleted from it."
+under [`fat::ondisk`]. The number of clusters is the only thing that decides which of the three \
+a volume is, so the type is computed from the geometry. Its images are byte-reproducible: the \
+volume serial number and the times in a directory entry are inputs, and dates are converted in \
+UTC, so nothing about the machine that wrote an image affects it. \
+\n\n The FAT reader reads any conformant volume with one or two allocation tables, whichever tool \
+wrote it. It has one input that no other family has, [`ShortNameCharset`](fat::ShortNameCharset), \
+because a volume does not record which code page its short names use. \
+[`Reader::walk_deleted`](fat::Reader::walk_deleted) finds what the volume still has of its \
+deleted files and directories."
 )]
 #![cfg_attr(
     feature = "exfat",
-    doc = "\n The [`exfat`] module implements the exFAT family — the \
+    doc = "\n The [`exfat`] module implements exFAT. It has the \
 [`format`](exfat::format) writer, the [`Reader`](exfat::Reader), the \
 [`plan_layout`](exfat::plan_layout) geometry planner, and the byte-exact on-disk structures \
-under [`exfat::ondisk`]. It shares a name with FAT and \
-no bytes: a different boot region, a different directory entry format, a different name \
-encoding, and an allocation bitmap FAT has no equivalent of. Three of its structures carry a \
-checksum and a fourth carries a hash, and every one is recomputed rather than copied. Its \
-images are byte-reproducible, and cost one input to be so — the volume serial number, since \
-an empty exFAT volume records no time anywhere. \
-[`Reader::walk_deleted`](exfat::Reader::walk_deleted) reaches what a volume holds of the files \
-and directories deleted from it."
+under [`exfat::ondisk`]. The format has part of FAT's name and none of its bytes: it has a \
+different boot region, a different directory entry format, a different name encoding, and an \
+allocation bitmap, which FAT has no equivalent of. Three of its structures have a checksum and a \
+fourth has a hash, and each one is recomputed rather than copied. Its images are \
+byte-reproducible. An empty volume needs only one input for that, the volume serial number, \
+because it does not record a time. \
+[`Reader::walk_deleted`](exfat::Reader::walk_deleted) finds what a volume still has of its \
+deleted files and directories."
 )]
 #![cfg_attr(
     feature = "btrfs",
-    doc = "\n The [`btrfs`] module implements the btrfs family, over the two layers the format \
-has. A [`Volume`](btrfs::Volume) opens one over any `Read + Seek` source and gives the lower \
-one: the superblock and every mirror of it the device holds, the chunk map that turns a \
-logical address into a place on the device, and a [`Tree`](btrfs::Tree) over any of the \
-filesystem's B-trees — searched by the key tuple, iterated in key order, with every block's \
-checksum verified as it is read. A [`Reader`](btrfs::Reader) is the filesystem view built on \
-that, and [`FormatPlan`](btrfs::FormatPlan) writes one, subvolumes included. Reading a file \
-whose bytes are compressed takes the decoder for its algorithm; verifying one takes none, the \
-checksums covering the bytes on the volume. The byte-exact on-disk structures are under \
+    doc = "\n The [`btrfs`] module implements btrfs, at the format's two levels. A \
+[`Volume`](btrfs::Volume) opens one from any `Read + Seek` source and gives the lower level: the \
+superblock and every mirror of it on the device, the chunk map that turns a logical address into \
+a place on the device, and a [`Tree`](btrfs::Tree) over any of the filesystem's B-trees. A tree \
+is searched by the key tuple and iterated in key order, and every block's checksum is verified \
+as it is read. A [`Reader`](btrfs::Reader) is the filesystem view built on that. \
+[`FormatPlan`](btrfs::FormatPlan) writes a btrfs, subvolumes included. \
+\n\n Reading a compressed file needs the decoder for its algorithm. Verifying one does not, because \
+the checksums cover the bytes on the volume. The byte-exact on-disk structures are under \
 [`btrfs::ondisk`]."
 )]
 #![cfg_attr(
     feature = "apfs",
-    doc = "\n The [`apfs`] module reads the APFS family, over the two layers the format has. A \
-[`Container`](apfs::Container) opens one over any `Read + Seek` source at its newest whole \
-checkpoint and lists the volumes it holds, and a [`Reader`](apfs::Reader) is one of those \
-volumes read as files, or one of its snapshots. Every object's checksum is verified and every \
-object is held to the reference that reached it; a compressed file reads through its compression \
-header, its content after the header or in its resource fork. [`format`](apfs::format) writes a \
-container as `newfs_apfs` writes one into a file, each volume populated from a source of its own \
-or empty. The \
-byte-exact on-disk structures are under [`apfs::ondisk`]."
+    doc = "\n The [`apfs`] module implements APFS, at the format's two levels. A \
+[`Container`](apfs::Container) opens one from any `Read + Seek` source, at its newest complete \
+checkpoint, and lists its volumes. A [`Reader`](apfs::Reader) reads the files of one of those \
+volumes, or of one of its snapshots. Every object's checksum is verified, and every object is \
+checked against the reference that led to it. A compressed file is read through its compression \
+header, with its content after the header or in its resource fork. \
+\n\n [`format`](apfs::format) writes a container the way `newfs_apfs` writes one into a file. Each \
+volume is empty or has a source of its own. The byte-exact on-disk structures are under \
+[`apfs::ondisk`]."
 )]
 //!
 //! # Features
 //!
-//! A build takes the filesystem families it names. The default build carries four — `ext`,
-//! `fat`, `exfat` and `btrfs` — and the three decoders they read, so it reads what a Linux
-//! kernel mounts, a compressed btrfs included. The fifth family, `apfs`, is named beside the
-//! decoders a Mac's compressed files use, as `features = ["apfs", "lzvn", "lzfse", "lzbitmap"]`.
-//! `apfs`, `lzvn` and `lzfse` depend on this project's two crates under licenses of their own,
-//! the Unicode License v3 and BSD-3-Clause, so the default build compiles this project's code
-//! under MIT OR Apache-2.0 alone. A build that turns off
-//! every family compiles the root substrate and no family code at all, and
-//! [`detect`](fn@detect) then names a whole disk's partition table and no filesystem. Granularity is per *family* rather than per
-//! format — `ext` is ext2, ext3, and ext4 together, and `fat` is FAT12, FAT16, and FAT32
-//! together, since each set is one lineage sharing its on-disk structures.
+//! A build includes the filesystem families whose features are on. The default build has four:
+//! `ext`, `fat`, `exfat` and `btrfs`. It also has the three decoders they use, so it reads what a
+//! Linux kernel mounts, including a compressed btrfs. To add the fifth family, turn on `apfs` along
+//! with the decoders for a Mac's compressed files:
+//! `features = ["apfs", "lzvn", "lzfse", "lzbitmap"]`.
 //!
-//! Cargo unifies features across a dependency graph, so selecting a subset is a property of
-//! a leaf application rather than of a library deep in someone's tree: anything else in the
-//! build that pulls this crate with a family turns that family on for everyone in it —
-//! including the answers [`detect`](fn@detect) then gives.
+//! `apfs`, `lzvn` and `lzfse` depend on two crates of this project that have their own licenses,
+//! the Unicode License v3 and BSD-3-Clause. In the default build, all of this project's code is
+//! under MIT OR Apache-2.0.
 //!
-//! Each feature stands alone but `lzfse`, which turns `lzvn` on, since an LZFSE stream carries
-//! LZVN blocks among its own. The two ends of a tree are the root's vocabulary, so a source
-//! feeds whichever family is being written and a sink drains whichever one was opened, and a
-//! decoder undoes an encoding whichever family stored a run of bytes in it. The seven the
-//! default build carries:
+//! A feature turns on a whole *family*. `ext` is ext2, ext3, and ext4 together, and `fat` is FAT12,
+//! FAT16, and FAT32 together, because the formats in each set share their on-disk structures. With
+//! every family off, only the crate root is compiled, and [`detect`](fn@detect) recognizes a whole
+//! disk's partition table and no filesystem.
 //!
-//! - **`ext`** adds the ext2/ext3/ext4 family. It has no dependencies of its own.
-//! - **`fat`** adds the FAT12/FAT16/FAT32 family. It has no dependencies of its own.
-//! - **`exfat`** adds the exFAT family, which shares a name with the one above and none of
-//!   its structures. It has no dependencies of its own.
-//! - **`btrfs`** adds the btrfs family, over a format built out of B-trees and a logical
-//!   address space. It has no dependencies of its own.
-//! - **`zlib`**, **`lzo`** and **`zstd`** each add a decoder, so that a file whose extents
-//!   are stored in that encoding reads as the file rather than as a refusal naming the
-//!   algorithm. btrfs stores extents in all three, and APFS keeps a compressed file's content
-//!   in `zlib` as well. A decoder reaches bytes only through a family that stores some, so a
-//!   build naming its features names one beside such a family, as `--features btrfs,zstd`;
-//!   alone it compiles its dependency and decodes nothing, since no reachable read stores runs
-//!   that way. `lzo` takes no
-//!   dependency, its decoder being in this crate; the other two depend on `miniz_oxide`
-//!   and `ruzstd`. None of them is needed to *verify* a filesystem: the checksums it
-//!   records cover the bytes it stored, so a compressed extent is checked without being
-//!   expanded.
+//! Cargo unifies features across a dependency graph. If anything else in the build depends on this
+//! crate with a family turned on, that family is on for every user of the crate, and
+//! [`detect`](fn@detect) recognizes it. Only the final application can reliably choose a subset.
 //!
-//! The four named beside APFS, two of which depend on a crate under a license of its own:
+//! The features are independent, except that `lzfse` turns on `lzvn`, because an LZFSE stream can
+//! contain LZVN blocks. Any source works with any family's writer, and any sink works with any
+//! family's reader. The default build has seven features:
 //!
-//! - **`apfs`** adds the APFS family: a container of volumes under a checkpoint, each volume a
-//!   tree of records found through an object map, read, and written from a source tree. It
-//!   depends on `ferrosys-ucd`, the Unicode Character Database tables a volume's names are
-//!   compared with, which are under the Unicode License v3.
-//! - **`lzvn`**, **`lzfse`** and **`lzbitmap`** add the decoders an APFS compressed file's
-//!   chunks are stored with beside `zlib`, so that such a file reads as its content rather than
-//!   as a refusal naming its compression type. `lzvn` and `lzfse` depend on `ferrosys-lzfse`,
-//!   whose decoders are derived from Apple's lzfse project and are under its BSD-3-Clause
-//!   license, and `lzfse` turns `lzvn` on, since an LZFSE stream carries LZVN blocks among its
-//!   own. `lzbitmap` takes no dependency, its decoder being in this crate.
+//! - **`ext`** adds ext2, ext3 and ext4. It has no dependencies of its own.
+//! - **`fat`** adds FAT12, FAT16 and FAT32. It has no dependencies of its own.
+//! - **`exfat`** adds exFAT, which shares none of FAT's structures. It has no dependencies of its
+//!   own.
+//! - **`btrfs`** adds btrfs, a format made of B-trees and a logical address space. It has no
+//!   dependencies of its own.
+//! - **`zlib`**, **`lzo`** and **`zstd`** each add a decoder. With it, a file stored in that
+//!   encoding can be read. Without it, reading the file is an error that gives the algorithm.
 //!
-//! Three more name no family and are off by default, so the default build's dependencies are
-//! `thiserror` and the two decoders':
-//! - **`tar`** adds the tar/PAX archive source and sink: a filesystem built from an
-//!   archive, and one written back out as one. It depends on `tar`.
-//! - **`dir`** adds the host-directory source and sink: a filesystem built by walking a
-//!   tree on this machine, and one written back out as a tree, with modes, ownership,
-//!   times, hard links, special files, and extended attributes. It depends on `rustix`
-//!   for the directory, node, ownership and extended-attribute calls the standard library
-//!   has no equivalent of, and is present on Linux.
-//! - **`serde`** adds `Serialize` to the findings taxonomy, each family's scan report and
-//!   planned geometry, the fidelity report, `Usage`, and the ext feature model, for embedding
-//!   them in a document of your own. It depends on `serde`.
+//! btrfs uses all three encodings, and APFS uses `zlib` too. A decoder only has an effect along
+//! with a family that uses its encoding, as in `--features btrfs,zstd`. `lzo` has no dependency,
+//! because its decoder is in this crate. `zlib` depends on `miniz_oxide` and `zstd` on `ruzstd`.
+//! *Verifying* a filesystem needs none of them: its checksums cover the bytes as stored, so a
+//! compressed extent is checked without being decompressed.
+//!
+//! Four features are for APFS:
+//!
+//! - **`apfs`** adds the APFS family, which is a container of volumes under a checkpoint. It
+//!   depends on `ferrosys-ucd`, the Unicode Character Database tables used to compare a volume's
+//!   names, which are under the Unicode License v3.
+//! - **`lzvn`**, **`lzfse`** and **`lzbitmap`** add the other decoders for APFS compressed files,
+//!   beside `zlib`. Without the right one, reading a compressed file is an error that gives its
+//!   compression type. `lzvn` and `lzfse` depend on `ferrosys-lzfse`, whose decoders are derived
+//!   from Apple's lzfse project and are under its BSD-3-Clause license. `lzbitmap` has no
+//!   dependency, because its decoder is in this crate.
+//!
+//! Three more features are off by default and work with any family. With them off, the default
+//! build's dependencies are `thiserror`, `miniz_oxide` and `ruzstd`.
+//!
+//! - **`tar`** adds a source that reads a tar/PAX archive, and a sink that writes one. It depends
+//!   on `tar`.
+//! - **`dir`** adds a source that walks a directory tree on this machine, and a sink that writes
+//!   one, with modes, ownership, times, hard links, special files, and extended attributes. It
+//!   depends on `rustix`, for the system calls the standard library has no equivalent of. The
+//!   source and the sink are available on Linux.
+//! - **`serde`** adds `Serialize` to the findings types, each family's scan report and
+//!   planned geometry, the fidelity report, `Usage`, and the ext feature model, so that a program can
+//!   put them in its own documents. It depends on `serde`.
 // The crate is safe by construction: on-disk types serialize through explicit byte accessors
 // of the order their format defines.
 #![forbid(unsafe_code)]

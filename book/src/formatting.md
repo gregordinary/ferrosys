@@ -1,23 +1,27 @@
 # Formatting and reading images
 
-`ferrosys` has two halves: a formatter that writes a filesystem image, and a reader
-that parses one back. Each filesystem family lives in a module of its own. `ext` covers
-ext2, ext3, and ext4, `fat` FAT12, FAT16, and FAT32, `exfat` exFAT, and `btrfs` btrfs, and
-each writes and reads its formats. `apfs` reads and writes an APFS container, behind the
-`apfs` feature, which the default build leaves out.
+`ferrosys` has two halves: a formatter that writes a filesystem image, and a reader that parses
+one back. Each filesystem family has its own module, which writes and reads that family's formats:
 
-A third vocabulary belongs to neither half and lives at the crate root. It describes a
-directory tree, reports what a format could not hold, and says what an image is.
+- `ext` for ext2, ext3, and ext4
+- `fat` for FAT12, FAT16, and FAT32
+- `exfat` for exFAT
+- `btrfs` for btrfs
+- `apfs` for an APFS container, behind the `apfs` feature, which the default build leaves out
 
-Most of this page is the ext family, which is the one with the fullest surface. The
-sections on FAT, exFAT, btrfs, and APFS say what differs for each.
+Some types belong to neither half, so you'll find them at the crate root. They describe a
+directory tree, report what a format couldn't store, and identify an image.
+
+Most of this page uses the ext family, because it has the most options and calls. The sections on
+FAT, exFAT, btrfs, and APFS explain what's different for each.
 
 ## Describing the contents
 
-A `TreeBuilder` collects the entries to place in the filesystem, each with its ownership,
-mode, and times. Those entries are directories, files, symlinks, hard links, device, FIFO
-and socket nodes, and their extended attributes. The root directory and `/lost+found`
-always exist. Adding either describes it, and adding to `/lost+found` fills it:
+You list what goes in the filesystem with a `TreeBuilder`. An entry can be a directory, a file, a
+symlink, a hard link, or a device, FIFO or socket node. Each has its ownership, mode, and times,
+and can have extended attributes. The root directory and `/lost+found` always exist. If you add
+one of them, your entry describes the existing directory, and anything you add under `/lost+found`
+goes inside it:
 
 ```rust
 # extern crate ferrosys;
@@ -34,14 +38,14 @@ let source = TreeBuilder::new()
 # let _ = source;
 ```
 
-Order of addition does not matter, because inode numbers are assigned in sorted path
-order. Every parent directory must be present somewhere in the source. An input the format
-cannot represent is a typed error rather than a silently dropped entry. A name over 255
-bytes and a hard link to a directory are two such inputs.
+You can add entries in any order, because inode numbers are assigned in sorted path order. Every
+parent directory must be somewhere in the source. If the format can't represent an input, you get
+a typed error instead of a silently dropped entry. Two examples are a name over 255 bytes and a
+hard link to a directory.
 
-The builder also places device, FIFO, and socket nodes and attaches extended
-attributes and POSIX ACLs. `xattr` applies to the entry added just before it, and
-an ACL is encoded with `Acl::encode` and attached under its `system.posix_acl_*` name:
+The builder can also add device, FIFO, and socket nodes, extended attributes, and POSIX ACLs. Call
+`xattr` right after you add an entry, and the attribute goes on that entry. To attach an ACL,
+encode it with `Acl::encode` and use its `system.posix_acl_*` name:
 
 ```rust
 # extern crate ferrosys;
@@ -66,77 +70,89 @@ let source = TreeBuilder::new()
 # let _ = source;
 ```
 
-A Linux kernel reads the lists ext and btrfs store. Those two families write each list as
-the kernel leaves it after the same `setxattr` call. An image therefore carries the mode and
-the lists a running system would.
+A Linux kernel reads the ACLs that ext and btrfs store. The writers for those two families store
+each list the way the kernel leaves it after the same `setxattr` call. The image therefore has the
+same mode and the same lists that a running system would have.
 
-An access list's bits become the mode's permission bits, the group bits taken from its mask
-entry. A list that names no one beyond the owner, the owning group and other is the mode
-alone, and is not stored. Only a directory carries a default list. The `/srv` above is
-therefore written with mode `0755`, and keeps the list.
+The permission bits of an access list become the mode's permission bits, with the group bits taken
+from the list's mask entry. If an access list only covers the owner, the owning group and other,
+the mode already says all of it, so the list isn't stored. The `/srv` above is written with mode
+`0755`, and keeps its list because that has an entry for another user. Only a directory can have a
+default list.
 
-An ext filesystem stores an attribute's namespace as an index, and the namespaces with one
-are `user.`, `trusted.`, `security.` and `system.`. A name outside them is refused as
-`ModelError::XattrNamespaceNotHeld`, naming the entry and the attribute. Set
-`FormatOptions::accepted_loss` to hold `Property::ExtendedAttributes` and the format drops
-that attribute, keeps the entry's others, and lists the entry in `FormatPlan::fidelity`.
-The name `system.data` is the format's own, for a file's inline content, and is refused and
-dropped the same way. So is every attribute of a feature set without `ext_attr`.
+An ext filesystem stores an attribute's namespace as an index, and only `user.`, `trusted.`,
+`security.` and `system.` have one. An attribute with any other name is refused with
+`ModelError::XattrNamespaceNotHeld`, which gives the entry and the attribute. If you'd rather drop
+such attributes, include `Property::ExtendedAttributes` in `FormatOptions::accepted_loss`. The
+format then drops each one, keeps the entry's other attributes, and lists the entry in
+`FormatPlan::fidelity`.
 
-Each entry's access, change, and modification times default to the one timestamp
-passed to `Metadata::new`. `Metadata::with_times` sets them independently. A
-fixed-time option on the format call overrides every entry's times for
-byte-reproducible output regardless of the source.
+Two other cases are refused by default, and dropped if you accept the loss. One is the name
+`system.data`, which the format uses itself for a file's inline content. The other is every
+attribute, if the feature set doesn't have `ext_attr`.
 
-`Metadata::with_birth_time` states when the entry was created. Every family's format has a
-field for one, and writes the modification time there for an entry that states none. A host
-directory, an archive and a `TreeBuilder` state none unless the caller sets one. A tree read
-from an image states the one its format records. A family whose field cannot hold the
-instant refuses it, as it refuses any other time. APFS refuses one before 1970, which macOS
-will not read.
+`Metadata::new` takes one timestamp, and uses it for the entry's access, change, and modification
+times. To set them independently, call `Metadata::with_times`. The format call also has a
+fixed-time option that overrides every entry's times, so the output is byte-reproducible whatever
+times the source has.
 
-An ext inode of 128 bytes has no creation field, nor one for the part of a time below a
-second. It refuses each until `accepted_loss` holds `Property::BirthTime` or
-`Property::TimePrecision`. The first drops the creation time, and the second keeps each time's
-whole second.
+`Metadata::with_birth_time` sets when the entry was created. Every family's format has a field for
+this. If an entry has no creation time, the writer puts the modification time there. Entries from
+a host directory, an archive or a `TreeBuilder` have no creation time unless you set one. Entries
+read from an image have the one that the image's format records.
 
-With the `tar` feature enabled, an `ArchiveSource` parses a tar archive into the same
-entries a `TreeBuilder` produces. The rest of the pipeline is therefore identical. It reads
-the archive's PAX timestamps, `SCHILY.xattr.*` attributes, and `SCHILY.acl.*` ACL records.
+If a family's field can't store a creation time, the format refuses it, as it does for any other
+time. APFS refuses one before 1970, because macOS won't read it.
 
-GNU tar's `--acls --xattrs` writes each list twice, as the binary `system.posix_acl_*`
-attribute and as `SCHILY.acl.*` text. The binary record is the list then, since its ids are
-the ones the source filesystem held. A text record on its own names some users and groups by
-name. Each name resolves through the archive's own `etc/passwd` and `etc/group`. Where the accounts are defined elsewhere, such as in
-another layer, `from_reader_with_names` and `from_path_with_names` take an `AccountNames`
-table that is consulted first.
+An ext inode of 128 bytes has no field for the creation time, or for the part of a time below a
+second. If an entry has either, the format refuses it until you accept the loss in
+`accepted_loss`:
 
-It has two constructors, and they differ only in where a regular file's *contents*
-live. `ArchiveSource::from_reader` takes any stream and reads every body into memory.
-`ArchiveSource::from_path` opens the archive itself, records where each body lies, and
-reads it only when that file is placed, a mebibyte at a time. A format then needs one
-mebibyte rather than the sum of every member. Both write byte-identical images.
+- `Property::BirthTime` drops the creation time.
+- `Property::TimePrecision` keeps the whole second of each time.
 
-The handles keep the archive open, so it must not be modified in place until the format
-finishes. Replacing it by writing a new file and renaming it over the old one is safe,
-because the original inode stays readable.
+With the `tar` feature enabled, you can read the contents from a tar archive. An `ArchiveSource`
+parses the archive into the same entries that a `TreeBuilder` produces, so the rest of the
+pipeline is identical. It reads the archive's PAX timestamps, `SCHILY.xattr.*` attributes, and
+`SCHILY.acl.*` ACL records.
 
-With the `dir` feature enabled, a `DirectorySource` walks a directory tree on this machine
-into the same entries. The directory it is pointed at becomes the filesystem root, and
-everything under it keeps its path relative to that. What comes across is:
+With `--acls --xattrs`, GNU tar writes each list twice: as the binary `system.posix_acl_*`
+attribute, and as `SCHILY.acl.*` text. `ArchiveSource` then uses the binary record, because its
+ids are the ones from the source filesystem.
+
+A text record on its own identifies some users and groups by name. `ArchiveSource` looks up each
+name in the archive's own `etc/passwd` and `etc/group`. If the accounts are defined elsewhere,
+such as in another layer, use `from_reader_with_names` or `from_path_with_names`. They take an
+`AccountNames` table, which is checked first.
+
+There are two ways to open an archive, and both give byte-identical images. The only difference is
+where the *contents* of regular files are kept:
+
+- `ArchiveSource::from_reader` takes any stream, and reads every body into memory.
+- `ArchiveSource::from_path` opens the archive itself and records where each body is. It reads a
+  body only when that file is placed, a mebibyte at a time. A format then needs one mebibyte of
+  memory for them, instead of the sum of every member.
+
+A source from `from_path` keeps the archive open, so do not modify the archive in place until the
+format finishes. You can safely replace it by writing a new file and renaming that over the old
+one, because the original inode stays readable.
+
+With the `dir` feature enabled, you can use a directory tree on your machine. A `DirectorySource`
+walks the tree into the same kind of entries. The directory you point it at becomes the filesystem
+root, and everything under it keeps its path relative to that. The walk records:
 
 - Modes, ownership, and all three times to the nanosecond.
 - Symlinks, recorded and never followed.
 - Hard links, and device, FIFO and socket nodes.
 - Extended attributes with their POSIX ACLs.
 
-Those ACLs are carried in the version-2 form the syscall boundary speaks, and narrowed by
-whichever family the tree is written to.
+The ACLs are in the version-2 form that Linux system calls use. The family you write the tree to
+narrows them to the form it stores.
 
-The metadata and the extended attributes the walk reads are Linux's, so `DirectorySource`
-is built on Linux. On another platform the feature compiles and the type is absent, and
-`ArchiveSource` is the portable way to describe a tree. Everything else the crate does is
-the same everywhere: planning, writing, reading, and scanning.
+`DirectorySource` is built on Linux, because the metadata and the extended attributes it reads are
+Linux's. On another platform, the feature still compiles but the type is absent. `ArchiveSource`
+is the portable way to describe a tree. Everything else the crate does is the same everywhere:
+planning, writing, reading, and scanning.
 
 ```rust,ignore
 # extern crate ferrosys;
@@ -150,22 +166,24 @@ let out = std::fs::File::create("rootfs.img")?;
 format_to(source, 512 << 20, options, out)?;
 ```
 
-The walk sorts its entries by path and its attributes by name. Where several names share an
-inode, the first in that sorted order carries the file and the rest become hard links to
-it. The same tree therefore walks to the same entry list, whatever order the host listed
-its directories in.
+The walk sorts its entries by path and its attributes by name. If several names share an inode,
+the first in sorted order becomes the file, and the rest become hard links to it. The same tree
+therefore gives the same list of entries, whatever order the host lists its directories in.
 
-Each file's bytes are read as that file is placed, and no descriptor is held in between. A
-tree can hold any number of files, and each is read a mebibyte at a time.
+Each file is read when it is placed, a mebibyte at a time, and isn't kept open in between. The
+tree can therefore have any number of files.
 
-The times on those entries are the host's, and two of the three move under the host's feet.
-A walk reads every directory and every symlink to learn what it holds, and a host that
-maintains access times records that read. Reading a tree is therefore itself enough to
-change what the next walk of it records. The change time moves whenever anything sets a
-mode, an owner, or a link count, which is what staging a tree does. Only the modification
-time tracks the file's contents.
+The times on those entries come from the host, and two of the three can change between one walk
+and the next:
 
-`times_from_modification` is what makes those times the walk's rather than the host's:
+- **Access time.** A walk has to read every directory and every symlink to find out what's in it.
+  If the host maintains access times, it records that read. Reading a tree is therefore enough to
+  change what the next walk records.
+- **Change time.** This moves whenever anything sets a mode, an owner, or a link count, and
+  staging a tree does those things.
+
+Only the modification time follows the file's contents. To use that time for all three, call
+`times_from_modification`:
 
 ```rust,ignore
 # extern crate ferrosys;
@@ -176,17 +194,17 @@ let source = DirectorySource::from_path("staging/rootfs")?
     .times_from_modification();
 ```
 
-Each entry's modification time then stands in for its access and change times. One tree
-therefore walks to one image however many times it has been read or restaged. Every file
-keeps the modification time that describes it. That is the clamp for a build that
-wants both reproducible bytes and per-file times. `FormatOptions::fixed_time` is the clamp
-for one that forces every inode to a single time instead, and gives up per-file times to do
-it.
+Each entry's modification time then replaces its access and change times. The same tree gives the
+same image, however many times it has been read or restaged, and every file keeps its own
+modification time.
+
+Use `times_from_modification` if you want both reproducible bytes and per-file times. If you can
+give up per-file times, `FormatOptions::fixed_time` forces every inode to a single time instead.
 
 ### A tree from an image
 
-An `ImageSource` turns a tree this crate reads into a source. Hand it any family's reader, and
-another family's format writes the same tree:
+You can also copy a tree from one image to another. An `ImageSource` turns any tree this crate can
+read into a source. Give it any family's reader, and another family's format writes the same tree:
 
 ```rust
 # extern crate ferrosys;
@@ -214,35 +232,35 @@ assert_eq!(reader.read_data(&node)?, b"ferrosys\n");
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-Each entry the walk meets comes back as the entry that writes it again. That is its path, its
-kind, its owner, mode and times, its birth time where the format records one, and its extended
-attributes. A second name for a node is a hard link to the first name the walk met.
+Each entry that the walk finds becomes an entry in the source. It has the same path, kind, owner,
+mode, times, and extended attributes, and the same birth time if the format records one. If a node
+has a second name, that becomes a hard link to the first name the walk found.
 
-A regular file's content is an `ImageFile`, which reads the file from the image when a format
-places it. A source over a large image therefore holds its entries' records and none of their
-bytes. The image must stay unchanged until the format finishes.
+The content of a regular file is an `ImageFile`, which reads the file from the image when a format
+places it. Even for a large image, the source only keeps the entries' records in memory, and none
+of the files' bytes. The image must stay unchanged until the format finishes.
 
-A family whose format records no owner or mode fills one from the `Synthesis` the caller
-hands it. `ImageSource::fidelity` names each value filled that way, entry by entry, so a
-caller knows which values the image never held.
+Some formats don't record an owner or a mode. For those, the missing values come from the
+`Synthesis` you pass in. `ImageSource::fidelity` lists each value that was filled in this way,
+entry by entry, so you know which ones were never in the image.
 
-An entry read from an APFS volume also carries its `Darwin` part. That is its BSD flags and,
-for a compressed file, the form its content is stored in. APFS writes both. Every other
-family names the flags as `Property::BsdFlags`:
+An entry read from an APFS volume also has a `Darwin` part. It contains the entry's BSD flags and,
+for a compressed file, the form its content is stored in. The APFS writer stores both. For every
+other family, the property that covers the flags is `Property::BsdFlags`:
 
-- An ext filesystem or a FAT or exFAT volume writes the tree without them once
-  `accepted_loss` names the property. Until then it refuses them, naming the entry.
-- A btrfs filesystem refuses them as `ModelError::BsdFlagsNotHeld`, naming the entry.
-- Clearing an entry's `darwin` field writes the tree without them on any family.
+- An ext filesystem or a FAT or exFAT volume refuses the flags, and the error says which entry has
+  them. To write the tree without them, include the property in `accepted_loss`.
+- A btrfs filesystem refuses them with `ModelError::BsdFlagsNotHeld`, which gives the entry.
+- If you clear an entry's `darwin` field, any family writes the tree without them.
 
-A compressed file's content is its decoded bytes, so every family writes the file whole.
+The content of a compressed file is its decoded bytes, so every family writes the file whole.
 
 ### Composing sources
 
-A `LayeredSource` puts one source over another, so a later layer's entry replaces an
-earlier layer's at the same path. This is the shape an image build takes when a base tree
-is customized. A root filesystem comes from an archive, configuration goes over it, and
-computed files go over that. The layers need not be of the same kind:
+A `LayeredSource` puts one source over another, so an entry in a later layer replaces an earlier
+layer's entry at the same path. Use it to customize a base tree. For example, start with a root
+filesystem from an archive, put configuration over it, and put computed files over that. The
+layers don't have to be the same kind of source:
 
 ```rust,ignore
 # extern crate ferrosys;
@@ -255,20 +273,21 @@ let source = LayeredSource::new()
     .layer(computed_files);
 ```
 
-A path in more than one layer takes the last layer's entry whole. Its kind, metadata, and
-extended attributes replace the earlier set rather than merging with it name by name.
+If a path is in more than one layer, the last layer's entry is used whole. Its kind, metadata, and
+extended attributes replace the earlier ones. The attributes aren't merged name by name.
 
-A directory is the case worth knowing. Naming it again sets its mode, ownership, and times.
-Its *contents* are separate entries at their own paths, so the layers' contents merge and a
-configuration layer is additive. Replacing a directory with something that is not one is
-different. The entries beneath it would have nowhere to live, so they are dropped with it.
+Directories work a little differently. If a later layer has the same directory, it sets the
+directory's mode, ownership, and times. The directory's *contents* are separate entries at their
+own paths, so the contents of the layers merge. A configuration layer therefore adds to a
+directory without emptying it. If a later layer replaces a directory with something else, the
+entries beneath it are dropped too, because they'd have nowhere to go.
 
-Paths are compared as the model compares them, so `/etc/hostname` and `//etc//hostname` are
-one path and the second does replace the first.
+Paths are compared the way the model compares them. `/etc/hostname` and `//etc//hostname` are the
+same path, so the second replaces the first.
 
-A layer states what is present. Taking a path out is a step of its own, `remove`, over what
-the layers so far compose. The path goes with everything beneath it, and a later layer can
-place it again:
+A layer can only say what's present. To take a path out, call `remove`, which applies to the
+layers you've already added. It removes the path and everything beneath it, and a later layer can
+put the path back:
 
 ```rust,ignore
 # extern crate ferrosys;
@@ -278,34 +297,41 @@ let source = LayeredSource::new()
     .layer(DirectorySource::from_path("overlay")?);
 ```
 
-A path nothing composed holds is `RemovalError::NotHeld`, so a misspelled removal is an
-error. A name is what goes, and a file with another name keeps it. Take a file whose own name
-is removed while a hard link elsewhere names it. The first of its remaining names in path order
-holds the file, and the other names link to that one. A layer replacing a file's name, or a
-directory, treats the names it displaces the same way.
+If those layers have nothing at the path or beneath it, `remove` returns `RemovalError::NotHeld`,
+so you find out about a misspelled path.
 
-A file's contents are a `FileContent`: `Owned` bytes, a `Range` of a host file, or an
-`Image` file in an image this crate reads. All three coexist in one entry list. That is what
-lets a caller take an archive-backed list and replace one entry's contents with bytes it
-computed. Every other entry stays on disk.
+`remove` takes out names, and a file that still has another name is kept. Suppose you remove a
+file's own name, but there are hard links to it elsewhere. The first of the remaining names, in
+path order, becomes the file, and the others link to that one. The same thing happens to the names
+a layer displaces when it replaces a file's name or a directory.
 
-`TreeBuilder::file` takes anything that converts into one. A `Vec<u8>`, a `String`, a
-borrowed `&[u8]`, `&[u8; N]`, or `&str` is copied into the entry. A `FileRange` names host
-bytes and reads them when the file is placed. `FileContent::read` hands back a `Cow`. Owned
-bytes are therefore borrowed rather than copied, and a format never holds two copies of one
-file.
+A file's contents are a `FileContent`: `Owned` bytes, a `Range` of a host file, or an `Image` file
+in an image this crate reads. All three can be in one list of entries. For example, you can take a
+list backed by an archive and replace one entry's contents with bytes you computed. Every other
+entry stays on disk.
 
-A `FileRange` comes in two forms. `FileRange::new` carries an open descriptor, shared, so
-a hundred ranges into one archive cost one descriptor. `FileRange::at_path` carries the
-path alone and opens it for each read. That is what lets a source name a range in each of
-a hundred thousand separate files. Either way the bytes are read when the file is placed,
-so the file must not be modified in place before the format finishes.
+`TreeBuilder::file` accepts anything that converts into a `FileContent`. A `Vec<u8>` or a `String`
+is moved into the entry, and a borrowed `&[u8]`, `&[u8; N]`, or `&str` is copied into it. A
+`FileRange` points to bytes on the host, and reads them when the file is placed.
+`FileContent::read` returns a `Cow`, so owned bytes are borrowed instead of copied, and a format
+never has two copies of one file in memory.
+
+You can make a `FileRange` in two ways:
+
+- `FileRange::new` has an open descriptor, which is shared. A hundred ranges into one archive only
+  need one descriptor.
+- `FileRange::at_path` only has the path, and opens it for each read. A source can therefore have a
+  range in each of a hundred thousand separate files. If a file is replaced by another one with the
+  same name, the range reads the new file.
+
+Either way, the bytes are read when the file is placed. Do not modify the file in place before the
+format finishes.
 
 ## Formatting
 
-`format` takes the source, the image size, and the identity and grow inputs in
-`FormatOptions`. The **maximum grow target** sizes the reserved
-group-descriptor-table blocks. It is the largest size the image can later occupy:
+Call `format` with the source, the image size, and a `FormatOptions`, which has the identity and
+grow inputs. The **maximum grow target** is the largest size the image can grow to later. It
+determines how many group-descriptor-table blocks are reserved:
 
 ```rust
 # extern crate ferrosys;
@@ -326,54 +352,59 @@ let image = format(source, 64 << 20, options).expect("format a 64 MiB image");
 assert_eq!(image.as_bytes().len(), 64 << 20);
 ```
 
-The returned `Image` exposes the bytes directly (`as_bytes`, `into_bytes`) or
-streams them to any writer (`write_to`) — for instance
+`format` returns an `Image`. You can get its bytes directly (`as_bytes`, `into_bytes`) or stream
+them to any writer (`write_to`). For instance, use
 `image.write_to(std::fs::File::create("rootfs.img")?)`.
 
-`FormatOptions` also carries the block size (through its feature set: 1024, 2048,
-or 4096 bytes), the journal size, and how directory names hash. The hash is an algorithm
-and a signedness, which decides whether a name's bytes are read as signed or unsigned. The
-image records both, so a reader reproduces a name's hash from the image rather than from
+`FormatOptions` also has the block size, the journal size, and how directory names are hashed. The
+block size is part of the feature set, and can be 1024, 2048, or 4096 bytes. The hash has an
+algorithm and a signedness, which decides whether the bytes of a name are read as signed or
+unsigned. The image records both, so a reader works out a name's hash from the image and not from
 its own host.
 
-The feature set is the source of truth for which family an image is, and a
-`Profile` is the two-way lens over it. `FormatOptions::profile(Profile::Ext2)`
-seeds the whole set from the ext2, ext3, or ext4 baseline, which is the words `mke2fs -t`
-writes, and is chainable from `new`. Set individual features on `feature`
-afterward to depart from it. `Profile::of(feature)` names the family a set
-classifies to, which is what `Reader::profile` reports for an image on the way
-back in.
+The feature set decides whether an image is ext2, ext3, or ext4, and `Profile` converts between a
+set and those three names. `FormatOptions::profile(Profile::Ext2)` sets the whole feature set from
+the ext2 baseline, and there is one for ext3 and one for ext4. The baselines are the feature words
+that `mke2fs -t` writes. You can chain `profile` from `new`, then set individual features on
+`feature` to depart from the baseline.
 
-A feature word is a promise about the structures the filesystem carries. The words and the
-bytes written under them therefore have to agree. `FeatureSet::validate` refuses a set that
-contradicts itself before any planning happens. Three such sets are these:
+In the other direction, `Profile::of(feature)` tells you which of the three a set is.
+`Reader::profile` reports the same thing for an image you read back.
+
+A feature word promises that the filesystem has certain structures, so the words have to agree
+with the bytes written under them. `FeatureSet::validate` refuses a set that contradicts itself
+before any planning happens. For example, it refuses these three sets:
 
 - `metadata_csum_seed` without the checksums it seeds.
 - `orphan_file` without the journal its entries are written through.
-- `resize_inode` at a 4096-byte block without `large_file`, since the resize inode is
-  itself a file of 4 GiB.
+- `resize_inode` at a 4096-byte block without `large_file`, because the resize inode is itself a
+  file of 4 GiB.
 
-A source the set cannot describe is refused the same way, and names the entry. Two such
-sources are extended attributes without `ext_attr`, and a regular file of
-`LARGE_FILE_MIN_SIZE` or more without `large_file`. The attributes are dropped where
-`accepted_loss` holds `Property::ExtendedAttributes`, and `FormatPlan::fidelity` lists each
-entry that lost one. The file is refused whatever is accepted. Every feature the image carries
-is one the set names.
+A source that the feature set can't describe is refused in the same way, and the error says which
+entry it was. Two examples:
+
+- **Extended attributes without `ext_attr`.** If `accepted_loss` includes
+  `Property::ExtendedAttributes`, the attributes are dropped instead, and `FormatPlan::fidelity`
+  lists each entry that lost one.
+- **A regular file of `LARGE_FILE_MIN_SIZE` or more without `large_file`.** The file is refused
+  whatever losses you accept.
+
+The image only has features that are in the set.
 
 ### Pinning a feature set across versions
 
-Images are byte-reproducible. The UUID, the timestamps, and the hash seed are inputs, so
-the same source and the same options write the same bytes within a release.
+Images are byte-reproducible. The UUID, the timestamps, and the hash seed are inputs, so within a
+release, the same source and the same options write the same bytes.
 
-`FeatureSet::DEFAULT`, `EXT2`, and `EXT3` name the same feature words in every release.
-`FeatureSet::LATEST` tracks what a current `mke2fs` writes for ext4, so it can gain a
-feature in any release. Name `LATEST` when parity with the current tool is what you want,
-and `DEFAULT` when a fixed set of features is. The bytes written under any of them can
-differ from one release to the next.
+`FeatureSet::DEFAULT`, `EXT2`, and `EXT3` have the same feature words in every release.
+`FeatureSet::LATEST` follows what a current `mke2fs` writes for ext4, so it can gain a feature in
+any release. Use `LATEST` if you want parity with the current tool, and `DEFAULT` if you want a
+fixed set of features. With any of them, the bytes written can differ from one release to the
+next.
 
-To record exactly what a build resolved to, `FeatureSet::pin` emits the whole set as one
-canonical document. It carries every feature word twice over, as exact bits and as readable
-names. It also carries the block and inode sizes that a feature-name list would omit:
+To record exactly which features a build used, call `FeatureSet::pin`. It writes the whole set as
+one canonical document, with every feature word both as exact bits and as readable names. The
+document also has the block and inode sizes, which a list of feature names would leave out:
 
 ```text
 ferrosys-feature-pin 1
@@ -384,14 +415,15 @@ block_size 4096
 inode_size 256
 ```
 
-Record it verbatim and compare it string for string on the next build. A difference is
-drift in the on-disk layout, surfaced as a diff a person reads rather than as changed
-image bytes nobody notices. `FeatureSet::EMPTY` is the base to replay a recorded list of
-feature names back through `with_feature`. That is how the readable half of a pin is
-checked against the exact half.
+Record the document verbatim, and compare it string for string on the next build. If they differ,
+the on-disk layout has drifted. You see the change as a diff you can read, and not as changed
+image bytes that nobody notices.
 
-The feature set is five of the decisions that move bytes, and not the only five. These move
-them too, and none of them appears above:
+You can also check the readable half of a pin against the exact half. Start with
+`FeatureSet::EMPTY`, and add the recorded feature names back through `with_feature`.
+
+The feature set covers five of the decisions that change an image's bytes. These options change
+them too, but a feature pin shows none of them:
 
 - The grow reservation.
 - The inode count.
@@ -400,27 +432,26 @@ them too, and none of them appears above:
 - The journal size.
 - The two hash choices.
 
-A build that changed one would therefore produce a different image under an identical
-feature pin.
+If a build changed one of these, it would produce a different image with an identical feature pin.
 
-`errors` is the least visible of them. It reaches neither the feature words nor the
-geometry, so nothing else records it at all.
+`errors` is the easiest to miss. It doesn't affect the feature words or the geometry, so nothing
+else records it at all.
 
-Three documents cover the whole format, split by *why each one changes*:
+Three documents cover the whole format. They are split by *why each one changes*:
 
-| Document | What it holds | When it changes |
+| Document | What it contains | When it changes |
 | --- | --- | --- |
 | `FormatOptions::policy_pin` | feature set, grow, inodes, reserved, errors, journal, hash choices, whether times are clamped, the losses accepted | only when the contract changes |
 | `FormatOptions::identity_pin` | uuid, time, hash seed, label, the clamped time | every image, by design |
 | `FormatPlan::geometry_pin` | block and inode counts, group table, reserved GDT, journal length | with the filesystem's size |
 
-Each is a self-contained document with its own version line. A builder therefore records
-the ones it wants, and never has to slice a section out of a larger one.
+Each document is self-contained and has its own version line. You can record just the ones you
+want, so you never have to cut a section out of a larger one.
 
-**The policy pin is the one to record and compare**. Nothing in it varies with the image.
-A builder writing many images from one set of constants therefore gets one policy pin for
-all of them. An empty diff between two images' recorded pins therefore says they were built to the
-same contract. A non-empty diff always means something changed:
+The **policy pin** is the one to record and compare, because nothing in it varies with the image.
+If you build many images from one set of constants, they all have the same policy pin. An empty
+diff between the pins of two images means that they were built to the same contract. A non-empty
+diff always means that something changed:
 
 ```rust
 # extern crate ferrosys;
@@ -448,24 +479,23 @@ hash_signedness unsigned
 timestamp_clamp none
 ```
 
-No UUID, no timestamp, no label, no block count. Those change for reasons that are not
-drift. An image is *meant* to have its own identity, and a filesystem sized to its
-partition is *meant* to have its own geometry. Recording them beside the contract would
-therefore make every comparison non-empty and worthless.
+The policy pin leaves out the UUID, the timestamp, the label, and the block count, because those
+change for reasons that aren't drift. An image is *meant* to have its own identity, and a
+filesystem sized to its partition is *meant* to have its own geometry. If the pin included them,
+every comparison would show a difference and be worthless.
 
-The identity pin exists for a caller that wants them anyway. Every field in it but
-`fixed_time` is also a superblock field. A caller that can open the image it built need not
+If you want to record the identity anyway, use the identity pin. Every field in it except
+`fixed_time` is also a superblock field. If you can open the image you built, you don't need to
 record the rest.
 
-### Pinning what a name means, not just the name
+### Geometry pins at a reference size
 
-A policy pin records the options *by name*. It moves when an option is renamed or its
-default changes. It does not move when the formula behind one changes underneath an
-unchanged name. `grow max` reads the same before and after a change to how much `Max`
-reserves, while every block after the descriptor table moves.
+A policy pin records the options *by name*. It changes if an option is renamed or its default
+changes. It does not change if an option keeps its name but the formula behind it changes. For
+example, `grow max` reads the same before and after a change to how much `Max` reserves, while
+every block after the descriptor table moves.
 
-Planning at a **fixed reference size** and pinning the result records what the formula
-gives at that size:
+To record what the formula gives, plan at a **fixed reference size** and pin the result:
 
 ```rust
 # extern crate ferrosys;
@@ -502,35 +532,39 @@ groups 4 crc32c 0xf3c00951
 journal_blocks 4096
 ```
 
-`reserved_gdt_blocks` is the line to notice. It is the descriptor headroom the grow
-reservation sized, and every block after the descriptor table sits where it does because of
-it. Pin the two documents together, the policy for the contract and one reference geometry
-for what the contract resolves to. That catches a renamed option, and a re-computed one
-that changes what the reference size resolves to.
+The line to look at is `reserved_gdt_blocks`. It's the descriptor headroom that the grow
+reservation worked out, and the position of every block after the descriptor table depends on it.
 
-The per-group placements are one line rather than one per group. That line is the count,
-and a `crc32c` over every field of every group. A filesystem has as many groups as it has
-room for, and a large one has millions. The document therefore stays a fixed size, while a
-placement that moves still changes it.
+Pin the two documents together: the policy for the contract, and one reference geometry for what
+the contract resolves to. Between them, they catch an option that was renamed. They also catch one
+whose formula changed, if that changes what the reference size resolves to.
 
-Each document's first line carries its version, and that version moves whenever the same
-inputs render differently. Two documents of the same version always mean the same thing. A
-recorded pin that stops matching under the same version therefore records a change in what
-was pinned, never in how it was rendered. A pin recorded under another version is recorded
-again.
+The per-group placements share a single line, which has the number of groups and a `crc32c` over
+every field of every group. A filesystem has as many groups as it has room for, and a large one
+has millions. With one line, the document stays a fixed size, but it still changes if a placement
+moves.
 
-### Deciding everything before the destination is touched
+The first line of each document has its version, which changes whenever the same inputs render
+differently. Two documents of the same version always mean the same thing. If a recorded pin stops
+matching under the same version, then what was pinned has changed. It is never just a change in
+how it was rendered. If the pin was recorded under another version, record it again.
 
-A format writes only the blocks the filesystem uses, so every byte of the destination it
-does not write must already read as zero. Creating the file, or truncating one that is
-already there, is therefore part of formatting rather than something done beforehand. A run
-that then failed would have destroyed what was at that path for nothing.
+### Planning before writing with `FormatPlan`
 
-`FormatPlan` is the fallible half of a format as a value, and it is what makes that
-impossible. `FormatPlan::new` takes the source, the size, and the options, and does every
-piece of work that can fail. That is parsing the source, planning the geometry, building the
-inode model and placing it into that geometry, and sizing the journal. What it returns
-can only be written:
+A format only writes the blocks that the filesystem uses. Every byte of the destination that it
+doesn't write must already read as zero. Creating the file, or truncating one that's already
+there, is therefore part of formatting and not something to do beforehand. If you truncated the
+file first and the run then failed, you'd have destroyed what was there for nothing.
+
+`FormatPlan` prevents that, because it does everything that can fail before you open the
+destination. Give `FormatPlan::new` the source, the size, and the options. It does this work:
+
+- Parses the source
+- Plans the geometry
+- Builds the inode model and places it into that geometry
+- Sizes the journal
+
+The plan it returns only has to be written:
 
 ```rust,ignore
 # extern crate ferrosys;
@@ -544,23 +578,25 @@ let out = std::fs::File::create("rootfs.img")?;
 let layout = plan.write_to(out)?;
 ```
 
-`format` and `format_to` both route through it, so there is one derivation of a layout
-rather than two. `layout()` and `used_inodes()` report what the write will realize before
-a byte is written. That is what a caller reporting a geometry, or deciding whether to
-write at all, needs.
+`format` and `format_to` both use `FormatPlan`, so there is only one derivation of a layout.
+Before a byte is written, `layout()` and `used_inodes()` tell you what the write will produce. Use
+them to report a geometry, or to decide whether to write at all.
 
-Three more fields tune what the size alone would decide, each defaulting to what the
-size implies. `volume_name` labels the filesystem, up to sixteen bytes NUL-padded into
-`s_volume_name`. `inodes` (an `InodeCount`) sets how many inodes it holds, as a
-bytes-per-inode density or an exact count, overriding the size-driven default. A
-density past what a group's bitmap indexes is refused rather than reduced. `reserved`
-(a `ReservedRatio`) sets the share of blocks held back for the super-user, in exact
-hundredths of a percent, defaulting to 5%.
+You can set three more fields that the size would otherwise decide. Each defaults to what the size
+implies:
 
-### Sizing the filesystem to what goes in it
+- `volume_name` labels the filesystem. The label is up to sixteen bytes, NUL-padded into
+  `s_volume_name`.
+- `inodes` (an `InodeCount`) sets how many inodes the filesystem has, as a bytes-per-inode density
+  or an exact count. It overrides the size-driven default. A density past what a group's bitmap
+  can index is refused, and is not reduced to fit.
+- `reserved` (a `ReservedRatio`) sets the share of blocks kept back for the super-user, in exact
+  hundredths of a percent. The default is 5%.
 
-`FormatPlan::new` is told how large the filesystem is. `FormatPlan::fit` works it out
-instead, from the source:
+### Sizing a filesystem to its contents
+
+With `FormatPlan::new`, you say how large the filesystem is. `FormatPlan::fit` works out the size
+from the source instead:
 
 ```rust,ignore
 # extern crate ferrosys;
@@ -573,29 +609,28 @@ println!("{} bytes", plan.size_bytes());
 plan.write_to(std::fs::File::create("rootfs.img")?)?;
 ```
 
-There is no formula behind it. How much room a filesystem has left depends on four things:
+The room left in a filesystem depends on four things:
 
 - How many block groups it has.
 - How large its inode tables are.
 - How many descriptor blocks it reserves to grow into.
-- How large a journal its size earns.
+- How large a journal it gets at its size.
 
-Every one of those follows from the size, so the answer is a fixed point. `fit` finds it by
-planning candidate sizes and *placing* the source into each one. It uses the format's own
-placement pass over a sink that keeps nothing. Nothing is estimated beside the writer. The
-part of the writer that decides is what runs.
+All four follow from the size, so the answer is a fixed point and there's no formula for it. `fit`
+finds it by planning candidate sizes and *placing* the source into each one. It runs the format's
+own placement pass, over a sink that keeps nothing. The part of the writer that makes the
+decisions is what runs, so nothing is estimated separately.
 
-That is what backs the guarantee: **the size `fit` returns formats, and one block less does
-not**. The search closes a bracket whose ends are both established by placing. It ends
-holding a size that was placed successfully. It also holds the size one block below that,
-which was not.
+This backs a guarantee: **the size `fit` returns formats, and one block less does not**. The
+search narrows a range of sizes, and places the source at both ends of it. It ends with a size
+where the source was placed successfully, and the size one block below that, where it wasn't.
 
-Fit is not monotone in size. A filesystem one block larger can need another block group, or
-earn a larger journal, and so have less room than the one below it. The search goes back for
-the sizes below such a step. It places the source into what it finds there.
+A larger filesystem doesn't always have more room. One more block can mean another block group or
+a larger journal, and so less room than the size below. The search therefore goes back for the
+sizes below such a step, and places the source into what it finds there.
 
-`Slack` says how much must be left free once the source is written. A filesystem that just
-holds a source has nothing left in it:
+`Slack` says how much must be left free once the source is written. A filesystem that just has
+room for its source has nothing left in it:
 
 | | |
 |---|---|
@@ -603,22 +638,21 @@ holds a source has nothing left in it:
 | `Slack::Bytes(64 << 20)` | at least 64 MiB free, rounded up to whole blocks |
 | `Slack::Share(2000)` | at least a fifth of the filesystem free, in hundredths of one percent, rounded up to whole blocks |
 
-The measure is free blocks, the same count `s_free_blocks_count` carries. The super-user
-reservation is separate accounting over the same blocks. A filesystem left a fifth free
-under the default 5% reservation therefore leaves an unprivileged writer 15% of it.
+`Slack` measures free blocks, the same count that `s_free_blocks_count` has. The super-user
+reservation is separate accounting over the same blocks. For example, if you leave a fifth of the
+filesystem free under the default 5% reservation, an unprivileged writer can use 15% of it.
 
-The source is consumed once and the model built from it is kept, so a fitted plan writes
-with no second walk of the source. That is also why there is no `minimum_size` function
-taking a source of its own. `FormatPlan::fit(source, options, Slack::None)?.size_bytes()`
-is that number, and it hands back the plan that produces it rather than throwing the work
-away.
+`fit` consumes the source once and keeps the model it built, so writing the plan doesn't walk the
+source again. To get the minimum size for a source, call
+`FormatPlan::fit(source, options, Slack::None)?.size_bytes()`. `fit` returns the whole plan, so
+keep it if you also want to write that filesystem.
 
 ## Streaming a large image
 
-`format` builds the whole image in memory. `format_to` instead writes it to any
-seekable destination, touching only the blocks the filesystem uses. The destination
-therefore stays sparse, and the image never exists in memory at once. It returns
-the `Layout` the bytes realize:
+`format` builds the whole image in memory. For a large image, use `format_to` instead. It writes
+to any seekable destination and only touches the blocks the filesystem uses. The destination stays
+sparse, and the whole image is never in memory at once. `format_to` returns the `Layout` of the
+image it wrote:
 
 ```rust,no_run
 # extern crate ferrosys;
@@ -634,32 +668,32 @@ let layout = format_to(TreeBuilder::new(), size, options, file).unwrap();
 assert_eq!(layout.total_blocks, size / u64::from(layout.block_size));
 ```
 
-Every byte of the destination that is not written must read back as zero, which a
-freshly created file satisfies. Block numbers past 2^32 are written where the size
-needs them, so a filesystem beyond 16 TiB addresses its blocks correctly.
+Any byte of the destination that isn't written must read back as zero. A newly created file meets
+that requirement. If the size needs block numbers past 2^32, they are written, so a filesystem
+beyond 16 TiB addresses its blocks correctly.
 
-Three things are held while the bytes stream out, and none of them is the image:
+Three things are in memory while the bytes stream out:
 
-- **The entry list**, and the inode model built from it, for the whole run. This grows
-  with the number of entries, not with their size.
-- **One window of a file's contents, while it is placed**. How long a file's bytes are held
-  depends on the source. An entry holding `FileContent::Owned` bytes holds them from the
-  moment the source was built, so a list of them costs the sum of every file. A
-  `FileContent::Range` is read at placement a mebibyte at a time, so a list of them costs
-  one mebibyte however large the files are. `ArchiveSource::from_path` is what makes that
-  difference for a tar source.
-- **The allocator's used-block bitmap**, for the whole run, at one bit per filesystem
-  block: `total_blocks / 8` bytes, 128 MiB for a 4 TiB image at a 4 KiB block.
+- **The entry list**, and the inode model built from it. Both stay for the whole run. They grow
+  with the number of entries, not with the size of the files.
+- **One window of a file's contents**, while that file is being placed. The source decides how
+  long a file's bytes stay in memory. `FileContent::Owned` bytes are there from the moment the
+  source is built, so a list of them needs memory for every file at once. A `FileContent::Range`
+  is read when the file is placed, a mebibyte at a time. A list of those needs one mebibyte,
+  however large the files are. If your source is a tar archive, `ArchiveSource::from_path` gives
+  you ranges.
+- **The allocator's used-block bitmap**, for the whole run. It has one bit per filesystem block,
+  so it takes `total_blocks / 8` bytes. That's 128 MiB for a 4 TiB image with 4 KiB blocks.
 
-So peak memory grows with the entry count and the block count. It never grows with the
+So peak memory grows with the number of entries and the number of blocks. It never grows with the
 image's size in bytes.
 
 ## A manifest of an image and its source
 
-The same source and the same options make the same image, so the two together are a recipe
-for it. A `Manifest` records both ends of that recipe: every entry of the source, with its
-content's SHA-256, and the image's length and SHA-256. A later run is held to it without the
-image being kept. List the entries before the format takes them:
+The same source and the same options make the same image, so together they are a recipe for it. A
+`Manifest` records both ends of that recipe. It has every entry of the source, with the SHA-256 of
+its content, and the length and SHA-256 of the image. You can then check a later run against the
+manifest without keeping the image. List the entries before you pass them to `format`:
 
 ```rust
 # extern crate ferrosys;
@@ -689,37 +723,39 @@ assert!(again.finish()?.finish()?.is_empty());
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-The text is one JSON object a line. The first names the manifest's shape,
-`MANIFEST_SCHEMA_VERSION`, and the crate's version. The rest come in the order they are recorded,
-each written as it is, and `source` writes one line for each entry, in path order. `record` is
-where the options your code formats with belong, so a changed option is a changed line.
+The manifest is text, with one JSON object on each line. The first line has the version of the
+manifest's shape, `MANIFEST_SCHEMA_VERSION`, and the crate's version. The other lines come in the
+order you record them, and each one is written as soon as it's recorded. `source` writes one line
+for each entry, in path order. Use `record` for the options your code formats with, so that a
+changed option shows up as a changed line.
 
-`Manifest::digests` has one record an MD5, a SHA-1 or both beside each SHA-256, for matching a
-record that names a file by one. `Digest` takes any one of the three from the bytes
-written to it.
+Some records identify a file by its MD5 or SHA-1. To match those, call `Manifest::digests`, which
+records one or both beside each SHA-256. A `Digest` computes any one of the three from the bytes
+you write to it.
 
-A `ManifestCheck` reads the recorded manifest beside the one written into it, and holds neither.
-Its `finish` answers the lines that differ. `removed` holds the recorded lines the other lacks,
-and `added` the lines it holds that the record does not. A changed file is two lines, its entry
-before and after, beside the image's.
+A `ManifestCheck` compares the recorded manifest with the one you write into it, and keeps neither
+in memory. Its `finish` returns the lines that differ. `removed` has the recorded lines that the
+new manifest doesn't have, and `added` has the new lines that the recorded one doesn't have. A
+changed file shows up as two lines, its entry before and after, in addition to the image's lines.
 
-The two lists hold a mebibyte of text between them, and `more_removed` and `more_added` count the
-lines past it. `any_version` lets another version of the crate have recorded it. A manifest
-records no checker's verdict and no right to redistribute the image. Those are the caller's to
-keep beside it.
+The two lists have room for a mebibyte of text between them, and `more_removed` and `more_added`
+count the lines past that. To accept a manifest that another version of the crate recorded, call
+`any_version`.
+
+A manifest doesn't record what a checker said about the image, or whether you have the right to
+redistribute it. Keep those beside the manifest yourself.
 
 ## Formatting a FAT volume
 
-The `fat` module writes FAT12, FAT16, and FAT32. That is the family the EFI System
-Partition is, and the one with no POSIX fidelity at all. It is behind the `fat` feature,
-which the default build carries.
+The `fat` module writes FAT12, FAT16, and FAT32. This is the family that the EFI System Partition
+uses, and the one with no POSIX fidelity at all. It's behind the `fat` feature, which is in the
+default build.
 
-**Which of the three a volume is follows from its cluster count and from nothing else.**
-No FAT image records its type. Every driver counts the clusters and compares against two
-thresholds. A formatter that computed the count differently from a driver would not
-produce a mislabeled filesystem. It would produce one whose every chain resolved somewhere
-else. `plan_layout` is therefore where the real work is, and `FatTypeRequest`
-states what the derivation must *arrive at* rather than what to write down:
+**The number of clusters decides which of the three a volume is.** A driver counts the clusters and
+compares the count with two thresholds. The type is written in the image too, as a string, but no
+driver goes by it. If a formatter's count were different from a driver's, every cluster chain in
+the volume would lead to the wrong place. `plan_layout` is therefore where the real work is. A
+`FatTypeRequest` says which type the count must *arrive at*, not which type to write down:
 
 ```rust
 # extern crate ferrosys;
@@ -740,8 +776,8 @@ assert!(plan_layout(&too_small).is_err());
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-`format` and `format_to` write the volume. They take the same `Source` the ext writer does,
-so one tree feeds either family unchanged:
+`format` and `format_to` write the volume. They take the same `Source` as the ext writer, so you
+can give one tree to either family unchanged:
 
 ```rust
 # extern crate ferrosys;
@@ -775,11 +811,11 @@ assert_eq!(image.as_bytes(), format(source, 64 << 20, options)?.as_bytes());
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-An empty volume is `TreeBuilder::new()`, which places nothing.
+For an empty volume, pass `TreeBuilder::new()`, which places nothing.
 
-`format_to` streams to any seekable destination on the same terms as the ext writer,
-writing only the sectors the filesystem occupies. It hands back the `FormatPlan`, which
-carries both the geometry and the account of what the format could not hold:
+`format_to` streams to any seekable destination, with the same requirements as the ext writer, and
+only writes the sectors the filesystem uses. It returns the `FormatPlan`, which has the geometry
+and a report of everything the format couldn't store:
 
 ```rust,no_run
 # extern crate ferrosys;
@@ -793,106 +829,112 @@ assert_eq!(plan.layout().total_bytes(), 512 << 20);
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-`FormatPlan::new` is the same work without the write. It is for a caller that wants to know
-whether a build will succeed, and what it will cost, before touching the destination.
+`FormatPlan::new` does the same work without the write. Use it to find out whether a build will
+succeed, and what it will cost in space, before you touch the destination.
 
-`FormatPlan::fit` sizes a volume to its source instead, with a `Slack` of free clusters
-left in it. `FormatOptions::hidden_sectors` records where a volume written into a partition
-starts, and `disk_geometry` the sectors per track and heads its boot sector states.
+To size a volume to its source instead, use `FormatPlan::fit`, which leaves a `Slack` of free
+clusters in it. If you write the volume into a partition, `FormatOptions::hidden_sectors` records
+where it starts. `disk_geometry` sets the sectors per track and the heads that the boot sector
+records.
 
-Seven things about the format are worth knowing before choosing parameters.
+Before you choose parameters, there are seven things to know about the format. Each has a section
+below.
 
-### The volume label is a value, not a string
+### Volume labels
 
-It is stored twice, in the boot sector and as an entry in the root directory. It lives in a
-directory entry's name field, so it is one to eleven bytes and upper-cased. It cannot begin
-with a space or contain the separators DOS reserved. `VolumeLabel` holds those rules in one
-place.
+A FAT volume stores its label twice: in the boot sector, and as an entry in the root directory.
+The label goes in a directory entry's name field, so it's one to eleven bytes long and
+upper-cased. It can't begin with a space or contain the separators that DOS reserved.
+`VolumeLabel` applies those rules for you.
 
-A volume with no label leaves `FormatOptions::label` unset, and `VolumeLabel::new("")` is
-`LabelError::Empty`. Such a volume carries the `NO NAME` placeholder in its boot sector, and
-no entry at all. That is how a driver reports it as unnamed.
+For a volume with no label, leave `FormatOptions::label` unset. `VolumeLabel::new("")` is an
+error, `LabelError::Empty`. A volume with no label has the placeholder `NO NAME` in its boot
+sector and no label entry in its root directory. That's how a driver knows to report it as
+unnamed.
 
-### Times are 1980 to 2107, at a two-second granularity
+### Time range and precision
 
-A FAT directory entry stores a date and a time in two sixteen-bit words, counting years
-from 1980, and the seconds field counts two-second units. An instant outside that range is
-a typed error rather than a value truncated into a plausible-looking one. The conversion is
-UTC, so an image's bytes do not depend on where the machine that wrote it thinks it is.
+A FAT directory entry stores a date and a time in two sixteen-bit words. The years run from 1980
+to 2107, and the seconds field counts in two-second units. If a time is outside that range, you
+get a typed error, not a truncated value that looks plausible. Times are converted in UTC, so an
+image's bytes don't depend on the time zone of the machine that wrote it.
 
-### The allocation unit stops at 32 KiB
+### Cluster size limit
 
-The format's own guidance is that a cluster of 64 KiB or more misbehaves. More than one
-widely deployed driver holds a cluster's byte count in sixteen bits. A pinned cluster past
-that is refused, and `ClusterSize::Auto`'s search stops there. A volume that no type fits
-below the cap is therefore an error, rather than a cluster a driver will truncate. Reading
-has no such limit.
+The largest cluster the writer makes is 32 KiB. The format's own guidance is that a cluster of
+64 KiB or more misbehaves. More than one widely deployed driver also keeps a cluster's byte count
+in sixteen bits. If you pin a larger cluster size, the writer refuses it.
 
-### A directory holds 65,536 entries
+The search behind `ClusterSize::Auto` stops at 32 KiB too, so a volume that no type fits at that
+size is an error. You don't get a volume with clusters that a driver will truncate. Reading has no
+such limit.
 
-The format bounds a directory's own size at 2 MiB: 65,536 entries of 32 bytes. Every entry
-counts, so a long-name entry, `.`, `..` and the root's label each take one. A tree that puts
-more in one directory is refused with `ModelError::DirectoryTooLarge`, at any volume size.
-`--size auto` reports it rather than searching larger volumes. A FAT12 or FAT16 root is held
-to its smaller fixed region as well.
+### Directory size limit
 
-A volume another tool wrote can hold a larger directory. The reader reads it whole, as a
-Linux kernel does, and reports `ReadError::DirectoryTooLong`. A strict read refuses it, and
-a scan names it.
+The format limits a directory to 2 MiB, which is 65,536 entries of 32 bytes. Every entry counts,
+so a long-name entry, `.`, `..`, and the root's label each use one. If a tree puts more than that
+in one directory, the writer refuses it with `ModelError::DirectoryTooLarge`, whatever the
+volume's size. `--size auto` reports the error instead of trying larger volumes. On FAT12 and
+FAT16, the root must also fit in its own fixed region, which is smaller.
 
-### Two cluster counts are never written
+A volume that another tool wrote can have a larger directory. The reader reads all of it, as a
+Linux kernel does, and reports `ReadError::DirectoryTooLong`. A strict read refuses the directory,
+and a scan lists it as a finding.
 
-A FAT volume of 4085 clusters or more is FAT16, and one of fewer is FAT12. The specification
-warns that some drivers count a little differently, and asks a formatter to keep clear of the
-dividing line. A driver that takes a FAT16 as FAT12 reads its allocation table through entries
-of the wrong width. Every chain it follows then leads to the wrong place. Nothing in the image can tell
-it otherwise, because the type is the count's alone.
+### Cluster counts near the FAT12 and FAT16 boundary
 
-So the planner writes neither 4085 nor 4086 clusters, and `mkfs.fat` writes neither as well. It
-declares the largest FAT12 there is, and leaves the few clusters between unused. A request for
-FAT16 at such a count is a typed error naming the range. Stepping down would produce a FAT12,
-and there is nothing else to move.
+A FAT volume with fewer than 4085 clusters is FAT12, and one with 4085 to 65,524 is FAT16. The
+specification warns that some drivers count a little differently, and asks formatters to keep clear
+of the dividing line. If a driver takes a FAT16 for a FAT12, it reads the allocation table with
+entries of the wrong width. Every chain it follows then leads to the wrong place. Nothing in the
+image can correct it, because the type depends only on the count.
 
-### Names, and why an unrepresentable one is refused
+So the planner never writes 4085 or 4086 clusters, and neither does `mkfs.fat`. The planner makes
+the largest possible FAT12 instead, and leaves the few clusters in between unused. If you ask for
+FAT16 at such a count, you get a typed error that gives the range. Stepping down would produce a
+FAT12, and there's no other setting to adjust.
 
-Names are what a file is found by, so an unrepresentable one is refused rather than
-substituted. Every name is stored as a long name unless it is already exactly its own 8.3
-short name. What a driver shows is therefore what was asked for.
+### Long and short file names
 
-The short name beside a long one is the name itself where only the case of its letters was
-lost reaching it. A name that loses anything else takes a numeric tail, as `mcopy` gives it:
-`document (1).pdf` is `DOCUME~1.PDF`. The tail is the first one no entry of the directory is
-named. So `document.pdf` beside it keeps `DOCUMENT.PDF`, and each of the two answers to its
-own name alone.
+A name is how you find a file, so the writer refuses a name that FAT can't represent. It never
+substitutes another one. Every name is stored as a long name, unless it's already exactly its own
+8.3 short name. A driver therefore shows the name you asked for.
 
-The two case bits Windows NT put in byte 12 of a directory entry are left zero. The
-format's own specification says that byte is reserved and must never be read. A name
-carried only there reads back upper-cased on a driver that takes it at its word.
+Each long name also has a short name beside it. If shortening only loses the case of the letters,
+the short name is the name itself. If anything else is lost, the short name gets a numeric tail,
+as `mcopy` gives it: `document (1).pdf` becomes `DOCUME~1.PDF`. The tail is the first one that no
+other entry in the directory uses. So `document.pdf` in the same directory keeps `DOCUMENT.PDF`,
+and each of the two is found only by its own name.
+
+Windows NT records a name's case in two bits of byte 12 of the directory entry. The writer leaves
+both bits zero, because the format's own specification says that byte is reserved and must never
+be read. A driver that follows the specification would show a name in upper case if its case were
+stored only there.
 
 A name is a typed error in six cases:
 
-- It is not valid UTF-8.
-- It is empty.
-- It is longer than 255 code units.
+- It isn't valid UTF-8.
+- It's empty.
+- It's longer than 255 code units.
 - It contains a path or wildcard separator.
 - It ends in a dot or a space.
-- Its directory has no numeric tail left to give its short name.
+- It needs a numeric tail for its short name, and its directory has none left.
 
-Two names in one directory that differ only in case are refused as well. A FAT lookup
-ignores case, so they are one name to every driver that reads the volume.
+The writer also refuses two names in one directory that differ only in case. A FAT lookup ignores
+case, so every driver that reads the volume would treat them as one name.
 
-### What a FAT volume cannot represent
+### Accepted loss on a FAT volume
 
-Everything a FAT volume cannot represent is refused until the caller says otherwise.
-Ownership, permission bits, the set-user-id bits, symbolic links, second names for a file,
-device nodes, and extended attributes have no field at all. A build that would lose one of
-those fails, naming the entry and the property, until it is named in an `AcceptedLoss`. The
-`FidelityReport` then says exactly what went, entry by entry.
+The writer refuses everything a FAT volume can't represent, until you say otherwise. FAT has no
+field at all for ownership, permission bits, the set-user-id bits, symbolic links, second names
+for a file, device nodes, or extended attributes. A build that would lose one of those fails, and
+the error says which entry and which property. To go ahead, list the property in an
+`AcceptedLoss`. The `FidelityReport` then says exactly what was lost, entry by entry.
 
-A property counts as lost when the value a read gets back is not the value that was stated.
-That is narrower than "the format has no field for it". A tree owned by root with `0644`
-files and `0755` directories goes in and comes back out unchanged. Those are the values
-`Synthesis` fills in for a filesystem that records none.
+A property only counts as lost if reading it back gives a different value from the one you put in.
+That's narrower than "the format has no field for it". A tree owned by root, with `0644` files and
+`0755` directories, goes in and comes back out unchanged. Those are the values that `Synthesis`
+fills in for a filesystem that doesn't record any.
 
 ```rust
 # extern crate ferrosys;
@@ -915,20 +957,19 @@ assert_eq!(image.fidelity().count(Direction::Dropped, Property::Permissions), 1)
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-Two shapes of entry behave differently from each other, and the asymmetry is deliberate.
+Hard links and symbolic links are treated differently:
 
-**A hard link is written as a second copy of its file**. Its target is named inside the
-`Source`, so resolving it reads nothing the crate was not given. `FormatPlan` is where the
-size that costs is a number to read, rather than one to discover.
+- **A hard link is written as a second copy of its file.** Its target is in the `Source`, so
+  resolving it doesn't read anything you didn't supply. The copy takes space, and you can see the
+  resulting size in the `FormatPlan` before you write.
+- **A symbolic link is never followed.** Its target can be any path, so following it would copy
+  whatever it points at into the image. It leaves no entry in the volume. Neither do device nodes,
+  named pipes, and sockets.
 
-**A symbolic link is never followed**. Its target is an arbitrary path. Resolving one would
-copy whatever it happens to point at into the image. It leaves no entry behind, and
-neither do device nodes, named pipes, and sockets.
+## Reading an ext image
 
-## Reading
-
-The `Reader` opens over an image's bytes and parses it back. It walks the directory
-tree from the root (inode 2), and returns file and symlink contents:
+Open a `Reader` over an image's bytes to parse it. The reader walks the directory tree from the
+root (inode 2), and returns the contents of files and symlinks:
 
 ```rust
 # extern crate ferrosys;
@@ -948,20 +989,20 @@ let (_, file) = reader.lookup(b"/greeting").unwrap();
 assert_eq!(reader.read_data(&file).unwrap(), b"hello\n");
 ```
 
-### Reading without holding the file
+### Streaming file contents
 
-`read_data` returns a whole file, which is right for a configuration file and wrong for a
-kernel image. Three methods read without ever holding one:
+`read_data` returns a whole file. That's right for a configuration file and wrong for a kernel
+image. Three methods read without ever having a whole file in memory:
 
-- **`read_into(&inode, offset, buf)`** fills `buf` from `offset` and returns how many bytes
-  it read, short only at the end of the file. It maps a window of the file at a time.
-  Reading the last megabyte of a large file therefore builds no whole mapping first.
-- **`read_data_to(&inode, writer)`** streams the whole file to any `Write`, a window at a
-  time, and returns the byte count. Peak memory is the window, whatever the file's size.
-- **`walk_with(|reader, entry| …)`** walks the tree lazily, handing each entry to the
-  callback as it is reached rather than collecting the whole listing first. The callback
-  receives the reader, so it can read each file as it walks. It is generic over the
-  callback's error type, so a consumer's own failure comes straight back out.
+- **`read_into(&inode, offset, buf)`** fills `buf` from `offset` and returns how many bytes it
+  read. The count is only short at the end of the file. It maps one window of the file at a time,
+  so reading the last megabyte of a large file builds no whole mapping first.
+- **`read_data_to(&inode, writer)`** streams the whole file to any `Write`, a window at a time,
+  and returns the byte count. Peak memory is the window, whatever the file's size.
+- **`walk_with(|reader, entry| …)`** walks the tree lazily. It passes each entry to your callback
+  as it gets there, instead of collecting the whole listing first. The callback also receives the
+  reader, so it can read each file along the way. `walk_with` is generic over the callback's error
+  type, so your own errors come straight back out.
 
 ```rust,ignore
 # extern crate ferrosys;
@@ -975,42 +1016,41 @@ reader.walk_with(|reader, entry| -> Result<(), MyError> {
 })?;
 ```
 
-`walk` collects the whole listing into a `Vec`. It is what to reach for when the tree,
-rather than its contents, is the subject. `walk_with` holds only the *frontier*, which is
-the names reached and not yet visited, each a path and an inode number. What it costs
-therefore follows the shape of the tree rather than its size.
+`walk` collects the whole listing into a `Vec`. Use it when you want the tree itself, not the
+contents of its files. `walk_with` only keeps the *frontier*, which is the names it has found and
+not yet visited, each as a path and an inode number. Its memory use therefore depends on the shape
+of the tree, not its size.
 
-It is a frontier and not a fixed set, so a directory holding a million names puts a million
-paths on it. Those names answer to the same bound the visited ones do.
-`Limits::max_walk_entries` and the image's own storage therefore bound what a walk finds as
-well as what it yields. A walk also stops at the first path longer than 4,096 bytes, as
-`ReadError::PathTooLong`.
+The frontier can still get large. A directory with a million names puts a million paths on it.
+Those names count toward the same limits as the visited ones. So `Limits::max_walk_entries` and
+the size of the image's own storage bound what a walk finds, not only what it returns. A walk also
+stops at the first path longer than 4,096 bytes, with `ReadError::PathTooLong`.
 
-With the `tar` feature enabled, `ArchiveSink` is that loop already written.
-`ArchiveSink::new(writer).write_tree(&mut reader)` streams the whole filesystem out as a
-tar archive, with each member's body streamed rather than buffered. Ownership, modes, times
-to the nanosecond, symlinks, hard links, device and FIFO nodes, extended attributes, and
-POSIX ACLs are all carried in PAX records. Each ACL is written twice: as the binary
-attribute, and as `SCHILY.acl.*` text naming every user and group by number. GNU tar applies
-the text record when it extracts with `--acls`.
+With the `tar` feature, `ArchiveSink` is that loop already written for you.
+`ArchiveSink::new(writer).write_tree(&mut reader)` writes the whole filesystem as a tar archive,
+and streams each member's body instead of buffering it. PAX records keep the ownership, modes,
+times to the nanosecond, symlinks, hard links, device and FIFO nodes, extended attributes, and
+POSIX ACLs. Each ACL is written twice: as the binary attribute, and as `SCHILY.acl.*` text that
+lists every user and group by number. GNU tar applies the text record when it extracts with
+`--acls`.
 
-A name or a link target that is not UTF-8 is written as the bytes it is. Its member opens with
-a `hdrcharset=BINARY` record, so a reader that converts names takes the bytes as they are.
+If a name or a link target isn't UTF-8, its bytes are written unchanged. Its member starts with a
+`hdrcharset=BINARY` record, so a reader that converts names leaves those bytes as they are.
 
-An archive that makes the round trip through `ArchiveSource` describes the same filesystem
-at both ends. A socket has no tar entry type at all. A filesystem holding one is therefore
-a typed error, rather than an archive quietly missing a file.
+If you read the archive back through `ArchiveSource`, it describes the same filesystem that you
+started with. Sockets are the exception, because tar has no entry type for them. A filesystem that
+contains a socket is a typed error, not an archive that's quietly missing a file.
 
-### A filesystem left needing recovery
+### Journal recovery
 
-A filesystem that was not unmounted cleanly carries `needs_recovery`. Its journal holds
-committed transactions whose blocks have not reached their homes. An image taken from a
-running system is one, and so is a disk copied while it was mounted.
+A filesystem that wasn't unmounted cleanly has the `needs_recovery` flag. Its journal contains
+committed transactions whose blocks haven't been written to their home locations. You get one when
+you take an image of a running system, or copy a disk while it's mounted.
 
-The reader replays such a journal into memory as it opens the filesystem. Every read after
-that returns what a mount presents, and the image is not written. `Reader::journal_replay`
-reports the transactions and blocks it applied, and `Reader::read_block` returns any block as
-the reader presents it.
+The reader replays such a journal into memory as it opens the filesystem, and doesn't write to the
+image. Every read after that returns what a mount would show. `Reader::journal_replay` reports the
+transactions and blocks it applied, and `Reader::read_block` returns any block as the reader
+presents it.
 
 ```rust,ignore
 # extern crate ferrosys;
@@ -1020,28 +1060,39 @@ if let Some(replay) = reader.journal_replay() {
 }
 ```
 
-Recovery applies the rules e2fsprogs's recovery applies. A revoke record cancels the earlier
-copies of its block. A transaction without a sound commit record ends the log, whatever its
-own blocks hold.
+Recovery follows the same rules as e2fsprogs's recovery. A revoke record cancels the earlier
+copies of its block. A transaction without a sound commit record ends the log, whatever its own
+blocks contain.
 
-A journal on another device is refused by name. So are fast commits, asynchronous commits,
-and the version 1 commit checksum. Under `ReadPolicy::Strict` the open fails on any of
-these with `ReadError::JournalUnsupported`. It fails with `ReadError::JournalMalformed` on a
-log that does not describe one, or that is shorter than a log can be. A logged copy whose
-checksum fails is `ReadError::JournalCopyChecksum`.
+The reader can't replay these, and the error says which one it found:
 
-Under `ReadPolicy::Lenient` such a copy is skipped and its block keeps the copy before it. A
-journal that cannot be replayed is read as its homes hold it, and a scan reports why.
+- A journal on another device
+- A version 1 journal superblock, or the version 1 commit checksum
+- Fast commits or asynchronous commits
+- A tag that marks a deleted block
+- A log of more than 10,240,000 blocks
+
+Under `ReadPolicy::Strict`, the open fails with one of these errors:
+
+- `ReadError::JournalUnsupported`: the journal uses something that the reader can't replay.
+- `ReadError::JournalMalformed`: what the journal contains doesn't describe a valid log, or the log
+  is shorter than a log can be.
+- `ReadError::JournalCopyChecksum`: a logged copy of a block fails its checksum.
+
+Under `ReadPolicy::Lenient`, the reader skips a copy that fails its checksum, and the block keeps
+the copy before it. If a journal can't be replayed, the reader uses the blocks in their home
+locations, and a scan reports why.
 
 A scan reports the unclean shutdown itself as one cosmetic finding,
-`ReadError::NotCleanlyUnmounted`. A driver records it as `needs_recovery` on a filesystem
-with a journal. On one without, it clears the clean bit of the superblock's state. The
+`ReadError::NotCleanlyUnmounted`. On a filesystem with a journal, a driver records it as
+`needs_recovery`. On one without a journal, it clears the clean bit of the superblock's state. The
 finding is the same either way.
 
-To read each block as the image holds it, open with `JournalRecovery::AsOnDisk`. The journal
-is then not replayed, and the read is short of the writes it holds. `ReadPolicy::Strict`
-refuses such a filesystem with `ReadError::NeedsRecovery`. Under `ReadPolicy::Lenient` the open
-goes ahead, and a scan reports the unclean shutdown as that one finding, at conformance.
+To read each block as it is in the image, open with `JournalRecovery::AsOnDisk`. The journal is
+then not replayed, so the read is missing the writes in it. With this setting,
+`ReadPolicy::Strict` refuses a filesystem that needs recovery, with `ReadError::NeedsRecovery`.
+Under `ReadPolicy::Lenient` the open goes ahead. A scan then reports the unclean shutdown as that one
+finding, at conformance severity.
 
 ```rust,ignore
 # extern crate ferrosys;
@@ -1052,21 +1103,21 @@ let reader = Reader::open_with(image, &options)?;
 assert!(reader.journal_replay().is_none());
 ```
 
-A driver that found errors records that in the state as well. A scan reports it as
-`ReadError::ErrorsDetected`, beside the fault itself where the fault is still there. A driver
-that stopped the journal for an error records the error there, and a scan reports that as
-`ReadError::JournalError`. Both are cosmetic.
-`Reader::state_on_disk` returns the state word as the last driver left it.
+A driver that found errors also records that in the superblock's state. A scan reports it as
+`ReadError::ErrorsDetected`, beside the fault itself if the fault is still there. If an error made
+a driver stop the journal, the driver records the error in the journal, and a scan reports it as
+`ReadError::JournalError`. Both findings are cosmetic. `Reader::state_on_disk` returns the state
+word as the last driver left it.
 
-Recovery stops at the journal. A mount also clears the orphan list, deleting files that were
-unlinked while still open. Those files are unreachable from the tree, so a walk never meets
-them.
+Recovery stops at the journal. A mount also clears the orphan list, which deletes files that were
+unlinked while they were still open. No path in the tree leads to those files, so a walk never
+finds them.
 
 ### A filesystem without its first superblock
 
-An ext filesystem keeps copies of its superblock in later block groups. Where the first one is
-lost, `OpenOptions::superblock` opens the filesystem by the copy at the byte it names, counted
-from the start of the filesystem:
+An ext filesystem keeps copies of its superblock in later block groups. If the first one is lost,
+you can open the filesystem by one of the copies. Pass the copy's byte offset, counted from the
+start of the filesystem, to `OpenOptions::superblock`:
 
 ```rust,ignore
 # extern crate ferrosys;
@@ -1076,26 +1127,27 @@ let copy = reader.superblock_copy().expect("opened by a copy");
 println!("block group {}, uuid {:02x?}", copy.group, reader.superblock().uuid);
 ```
 
-`ext::superblock_copies` finds the offsets. It looks where a formatter puts a copy, for every
-block size, and gives each filesystem that left some with the copies it left. A device formatted
-twice can hold copies of both.
+`ext::superblock_copies` finds the offsets for you. It looks in the places where a formatter puts
+a copy, for every block size. The copies it finds are grouped by the filesystem that left them. A
+device that was formatted twice can have copies of both filesystems.
 
-A copy is held to its own account of where it lies. A byte where the two disagree is
-`ReadError::NoSuperblockCopy` under either policy. A copy another filesystem left on the device
-can hold together, so compare the identifier with the one you expect.
+Each copy records where it should be. If that doesn't match the byte you gave, you get
+`ReadError::NoSuperblockCopy` under either policy. A copy that another filesystem left on the
+device can still match, so compare its identifier with the one you expect.
 
-A copy's shape of the filesystem is right, and its counts, times and state are as old as it is.
-`SuperblockCopy::replaced` is true where the journal held the first superblock and its replay
-put that one in place. A scan reports the read as `ReadError::ReadByCopy`.
+A copy has the right shape for the filesystem, but its counts, times, and state are as old as the
+copy is. `SuperblockCopy::replaced` is true if the journal contained the first superblock, and
+replaying it put that superblock in place of the copy. A scan reports that the filesystem was
+opened this way, as `ReadError::ReadByCopy`.
 
-A copy does not record that a journal needs replaying, so the journal is asked. One that does
-not read is `ReadError::JournalUnread`. `ReadPolicy::Strict` refuses the filesystem for it, and
-a scan reports it under `ReadPolicy::Lenient`.
+A copy doesn't record that a journal needs replaying, so the reader checks the journal itself. If
+the journal can't be read, that's `ReadError::JournalUnread`. `ReadPolicy::Strict` refuses the
+filesystem for it. Under `ReadPolicy::Lenient`, a scan reports it.
 
-### Writing the tree back out
+### Extracting to a directory
 
-With the `dir` feature enabled, on Linux, `DirectorySink` is the same thing as a tree on
-this host rather than as an archive. It is the inverse of `DirectorySource`:
+On Linux, with the `dir` feature, `DirectorySink` does the same as `ArchiveSink`, but writes a
+directory tree on your machine. It's the inverse of `DirectorySource`:
 
 ```rust,ignore
 # extern crate ferrosys;
@@ -1108,157 +1160,169 @@ let report = DirectorySink::new("unpacked")?.write_tree(&mut reader)?;
 println!("{} names written", report.written);
 ```
 
-The destination must exist and be empty. It takes the filesystem root's own mode, ownership,
-times, and extended attributes, and everything the filesystem holds appears beneath it. An
-ext filesystem's `/lost+found` is omitted where it is empty, since the format makes one for
-itself. One that holds anything is written with what it holds. The tree is one
-`DirectorySource` reads straight back. A file's bytes are streamed a window at a time,
-so a tree far larger than memory costs a working set.
+The destination must exist and be empty. It gets the mode, ownership, times, and extended
+attributes of the filesystem's own root, and everything in the filesystem appears beneath it. An
+ext filesystem's `/lost+found` is left out if it's empty, since the format makes one for itself.
+If it has anything in it, it's written with its contents. `DirectorySource` can read the result
+straight back. A file's bytes are streamed a window at a time, so a tree far larger than memory
+only needs a working set.
 
-POSIX ACLs and `user` attributes the destination already had are removed, and an attribute in
-another namespace is the host's and stays. The destination is closed to every other user until
-the tree is written, and an extraction that fails leaves it closed.
+POSIX ACLs and `user` attributes that the destination already had are removed. An attribute in
+another namespace belongs to the host, and stays. The destination is closed to every other user
+until the tree is written. If an extraction fails, it stays closed.
 
-**The image is untrusted, and a name in it is not a path to resolve**. Every directory is
-created and then opened. Everything beneath it is created through that open handle by its
-single-component name. That name is checked to be one a directory can hold. A name carrying
-a separator, a `..`, or a NUL is therefore `HostError::HostileName`, rather than a write
+#### Untrusted names and links
+
+**The image is untrusted, so the sink never resolves a name from it as a path.** Every directory
+is created and then opened. Everything beneath it is created through that open handle, by its
+single-component name. The sink first checks that the name is one a directory can contain. A name
+with a separator, a `..`, or a NUL is therefore `HostError::HostileName`, and not a write
 somewhere else.
 
-It is the second of two checks. A reader refuses such a name where it resolves it, so no
-walk hands one over in the first place. Symbolic links are written exactly as recorded,
-absolute targets included. That is safe because nothing here ever follows one: every handle
-is opened `O_NOFOLLOW` and every attribute is set on the link itself.
+This is the second of two checks. A reader refuses such a name when it resolves it, so a walk
+doesn't pass one on in the first place. Symbolic links are written exactly as recorded, including
+absolute targets. That's safe because the sink never follows one. It opens every handle with
+`O_NOFOLLOW`, and sets every attribute on the link itself.
 
-Each node is changed through a handle to what was made. A name another process takes in
-between is `HostError::Replaced`, or is not what changes.
+The sink changes each node through a handle to the node it made. If another process takes the name
+in between, either you get `HostError::Replaced`, or what that process put there isn't changed.
 
-The destination is resolved once. The handle is taken first and both questions asked of it,
-which are that it is a directory and that it holds nothing. What a sink accepted and what it
-writes into are therefore one object.
+The destination is resolved once. The sink opens a handle to it first, and uses that handle to
+check that it's a directory and that it's empty. The object it checked is therefore the object it
+writes into.
 
-A directory's mode, ownership, and times are applied once its children are in place. A
-directory the image records as read-only is therefore still one its contents could be
-written into. One the image records *without owner-search permission* waits until the whole
-walk is done. A second name for a hard-linked node is created by traversing to the first,
-and a directory that cannot be searched cannot be traversed. That is what makes an
-unprivileged extraction of such a tree succeed rather than fail part-way with a bare
-`EACCES`.
+#### Directory permissions
 
-Five parts of a tree take privileges:
+The sink applies a directory's mode, ownership, and times once its children are in place. It can
+therefore still write into a directory that the image records as read-only. A directory recorded
+*without owner-search permission* waits until the whole walk is done. To create a second name for
+a hard-linked node, the sink goes through the directories that lead to the first name. It can't go
+through one that can't be searched. Without that wait, an unprivileged extraction of such a tree
+would fail part-way with a bare `EACCES`.
+
+#### Unprivileged extraction
+
+Five parts of a tree need privileges:
 
 - A device node needs `CAP_MKNOD`.
-- Setting a recorded owner needs `CAP_CHOWN`, and in a user namespace an id the namespace maps.
-- An extended attribute in the `security` or `trusted` namespace is the host's to write.
-- An ACL can name a user or a group, and a file capability a root user. In a user namespace, one
-  that does is set only where the namespace maps the id.
-- A destination filesystem with no notion of a second name for a node refuses a hard link.
+- Setting a recorded owner needs `CAP_CHOWN`. In a user namespace, it also needs an id that the
+  namespace maps.
+- An extended attribute in the `security` or `trusted` namespace needs privilege to set.
+- An ACL can refer to a user or a group, and a file capability to a root user. In a user
+  namespace, one that does is set only if the namespace maps the id.
+- A destination filesystem that has no notion of a second name for a node refuses a hard link.
 
-By default a host that refuses any of them is `HostError::Unprivileged`, naming the entry.
-`skip_privileged` is the opt-in for an unprivileged extraction. What it left out comes back
-in the `ExtractReport` rather than in silence, as `skipped`, `ownership_dropped`, and
-`dropped_xattrs`.
+By default, if the host refuses any of them, you get `HostError::Unprivileged` with the entry's
+path. For an unprivileged extraction, turn on `skip_privileged`. The `ExtractReport` then says
+what was left out, in `skipped`, `ownership_dropped`, and `dropped_xattrs`.
 
-An access ACL's mask is its mode's group bits, and bounds everyone the ACL names. A node whose ACL
-was left out has instead what the ACL gave the owning group, within the mask.
+An access ACL's mask is the group bits of the mode, and it limits everyone the ACL lists. If a
+node's ACL was left out, its group bits are instead what the ACL gave the owning group, within the
+mask.
 
-A file's set-user-ID and set-group-ID bits are written by the superuser where its recorded
-owner was set. No other extraction writes them, with `skip_privileged` or without it. The report's
-`fidelity` records each drop as `Property::SpecialBits`.
+An extraction that runs as the superuser writes a file's set-user-ID and set-group-ID bits, if the
+file's recorded owner was set. No other extraction writes them, with or without `skip_privileged`.
+The report's `fidelity` records each drop as `Property::SpecialBits`.
 
-Some parts of a tree have no place on the destination whatever privilege the process has:
+#### Limits of the destination
 
-- A name longer than the destination takes. A format storing up to 255 UTF-16 units holds
-  names of as many as 765 bytes of UTF-8, and a Linux filesystem takes 255 bytes.
-- An extended attribute the destination will not hold. Another operating system names its
-  attributes in no namespace this host knows. A destination can hold no attributes at all.
-  And the kernel holds a `user` attribute only on a regular file or a directory.
-- A device number wider than this host's, as `HostError::UnrepresentableDevice`.
-- A time the destination holds as another time, before its earliest, past its latest, or
-  finer than its fraction, as `HostError::TimeNotHeld`.
-- The BSD flags a Darwin filesystem records, as `HostError::FlagsNotHeld`.
+Some parts of a tree have no place on the destination, whatever privilege the process has:
 
-Each limit but the flags is the destination's own. The refusal names the entry, as
-`HostError::NameTooLong`, `HostError::UnsupportedAttribute`, or one of the three above.
-`skip_unsupported` is the opt-in that writes the rest. An entry whose name is refused
-is left out, a directory with everything under it, and its path is in `skipped`. An
-attribute the destination refuses is named once in `dropped_xattrs`. An entry whose time is
-held as another is named in `times_not_held`, and one whose flags are left off in `fidelity`.
+- A name longer than the destination allows. A format that stores up to 255 UTF-16 units can have
+  names of as many as 765 bytes of UTF-8, and a Linux filesystem allows 255 bytes.
+- An extended attribute the destination won't store. Another operating system gives its attributes
+  names in no namespace this host knows. A destination can also store no attributes at all. And
+  the kernel only stores a `user` attribute on a regular file or a directory.
+- A device number wider than this host's. The error is `HostError::UnrepresentableDevice`.
+- A time that the destination stores as a different time. That's a time before the earliest it
+  keeps, past the latest, or finer than its fraction. The error is `HostError::TimeNotHeld`.
+- The BSD flags that a Darwin filesystem records. The error is `HostError::FlagsNotHeld`.
 
-A file's contents are written as the filesystem reports them, and a hole reads as zeros. A
-sparse file therefore lands in the destination fully allocated.
+Every limit except the flags is the destination's own. The error gives the entry's path, and is
+`HostError::NameTooLong`, `HostError::UnsupportedAttribute`, or one of the three above. To write
+everything else anyway, turn on `skip_unsupported`. The report then says what is different:
 
-Two times no extraction can carry, because no host lets a caller set them. They are an
-inode's **change time** and its **creation time**. Access and modification times are set to
-the nanosecond, and held to what the destination keeps.
+- An entry whose name is refused is left out, and its path is in `skipped`. If it's a directory,
+  everything under it is left out too. A device node whose number is too wide is also left out, and
+  is in `skipped`.
+- An attribute that the destination refuses is listed once in `dropped_xattrs`.
+- An entry whose time is stored as a different one is listed in `times_not_held`.
+- An entry whose flags are left off is listed in `fidelity`.
 
-### Filesystems other tools made
+A file's contents are written as the filesystem reports them, and a hole reads as zeros. A sparse
+file is therefore fully allocated in the destination.
 
-The reader reads any conformant ext image, whatever tool wrote it. It follows the
-on-disk format, so an image `mke2fs` or the kernel produced reads the same as one
-this crate wrote:
+No extraction can restore an inode's **change time** or its **creation time**, because no host
+lets a program set them. Access and modification times are set to the nanosecond, and checked
+against what the destination keeps.
 
-- **Any inode size**. The 128-byte inode has no extended area, so it carries no
-  creation time, no sub-second timestamps, and no `i_checksum_hi`. Every field past
-  the classic inode is read only when the inode actually holds it. That is the same
-  condition the kernel applies. The reserved inodes of a filesystem another formatter
-  wrote declare no extended area. They therefore verify against the low half of their
-  checksum alone.
-- **Either mapping**. An inode flagged for extents roots an extent tree. Every other
-  inode uses the classic direct/indirect block map, with a zero pointer standing for a
-  hole at any level. ext2 and ext3 map every file that way.
-- **Checksums verified against the object's own bytes**. A field the filesystem carries
-  and this crate does not model is part of the checksum it was part of when it was
-  computed. `l_i_version`, which the kernel bumps on every inode update, is one such
-  field, and the superblock's error record is another.
-- **Either descriptor layout**. Under `meta_bg` the descriptor table is split into
-  meta-groups, the runs of groups whose descriptors fill one block. Each keeps its block at
-  the start of its own first group, a layout the writer never produces. `mke2fs` writes it
-  at 800 GiB and above at 1 KiB blocks. A kernel converts a filesystem to it when growing
-  one online past its reservation. Under `sparse_super2` the superblock copies are found in
-  the two groups the superblock names.
-- **Clustered allocation** (`bigalloc`). A group's blocks are its bitmap's clusters times
-  the blocks a cluster holds, and `FsTree::usage` reports clusters. At a 1 KiB block the
-  layout is refused by name as `ReadError::UnsupportedLayout`.
-- **Uninitialized groups** (`uninit_bg`). The crc16 descriptor checksum is verified, and an
-  in-use inode in a group marked as holding none is `ReadError::InodeInUninitGroup`.
-- **A journal left needing recovery**, replayed as the filesystem opens, as the section
-  above describes.
-- **A hash index another tool built**, a kernel growing a directory a name at a time or
-  `e2fsck -fD` rebuilding one whole. A lookup follows it, as the next section describes.
+### Images from other tools
+
+The reader reads any conformant ext image, whatever tool wrote it. It follows the on-disk format,
+so an image from `mke2fs` or the kernel reads the same as one from this crate. It handles all of
+these:
+
+- **Any inode size**. The 128-byte inode has no extended area, so it has no creation time, no
+  sub-second timestamps, and no `i_checksum_hi`. The reader only reads a field past the classic
+  inode if the inode has it, which is the same condition the kernel applies. In a filesystem from
+  another formatter, the reserved inodes declare no extended area, so they verify against only the
+  low half of their checksum.
+- **Either mapping**. An inode flagged for extents has the root of an extent tree. Every other
+  inode uses the classic direct/indirect block map, where a zero pointer at any level means a
+  hole. ext2 and ext3 map every file that way.
+- **Checksums verified against the object's own bytes**. If a field was part of the checksum when
+  it was computed, it still counts, even if this crate doesn't model it. `l_i_version`, which the
+  kernel bumps on every inode update, is one such field. The superblock's error record is another.
+- **Either descriptor layout**. Under `meta_bg`, the descriptor table is split into meta-groups,
+  the runs of groups whose descriptors fill one block. Each meta-group keeps its block at the
+  start of its own first group. The writer never produces that layout, but `mke2fs` writes it at
+  800 GiB and above with 1 KiB blocks. A kernel converts a filesystem to it when it grows one
+  online past its reservation. Under `sparse_super2`, the superblock copies are in the two groups
+  that the superblock lists.
+- **Clustered allocation** (`bigalloc`). The number of blocks in a group is the number of clusters
+  in its bitmap times the number of blocks in a cluster. `FsTree::usage` reports clusters. With
+  1 KiB blocks, the reader refuses the layout with `ReadError::UnsupportedLayout`.
+- **Uninitialized groups** (`uninit_bg`). The reader verifies the crc16 descriptor checksum. An
+  in-use inode in a group that is marked as having none is `ReadError::InodeInUninitGroup`.
+- **A journal that needs recovery**. It's replayed as the filesystem opens. See
+  [Journal recovery](#journal-recovery).
+- **A hash index from another tool**. A kernel grows one as it adds names to a directory, and
+  `e2fsck -fD` rebuilds one whole. A lookup follows either, as
+  [Resolving a path](#resolving-a-path) explains.
 - **Content kept in the inode** (`inline_data`). A small file's bytes, or a small directory's
-  entries, sit in the inode's block area and its `system.data` attribute. That attribute is
-  the content, so it is not one of the file's attributes.
-- **Attribute values kept in inodes of their own** (`ea_inode`). A value too large for an
-  attribute block reads from the inode the entry names.
-- **Case-folded directories** (`casefold`). A name matches as it is stored. The directory is
-  read through its blocks, since its index is hashed over folded names, which needs Unicode
-  tables.
-- **Three-level directory indexes** (`large_dir`). A lookup follows an index with two
-  interior levels below its root.
-- **Multiple-mount protection** (`mmp`). The block a host keeps current while it has the
-  filesystem open is checked for its magic and checksum. A scan reports a record left by a
-  host or a running checker as `ReadError::MmpInUse`, cosmetic, as it reports an unclean
-  unmount.
-- **Encrypted directories** (`encrypt`). Everything stored in the clear reads as on any
-  other filesystem: inodes, sizes, times, attributes, and every directory entry's framing.
-  A scan holds that framing to the usual rules. What is ciphertext is refused by name with
-  `ReadError::Encrypted`: an encrypted file's data, an encrypted directory's names, and an
-  encrypted link's target. A path through an encrypted directory is refused the same way,
-  since a name cannot be matched against ciphertext. The CLI reports such a read as a
-  command it could not carry out, exit 8.
+  entries, are in the inode's block area and its `system.data` attribute. That attribute is the
+  content, so it isn't one of the file's attributes.
+- **Attribute values kept in inodes of their own** (`ea_inode`). If a value is too large for an
+  attribute block, it's read from the inode that the entry refers to.
+- **Case-folded directories** (`casefold`). A name matches only as it is stored. The reader goes
+  through the directory's blocks, because the index is hashed over folded names, and that needs
+  Unicode tables.
+- **Three-level directory indexes** (`large_dir`). A lookup follows an index with two interior
+  levels below its root.
+- **Multiple-mount protection** (`mmp`). A host keeps one block current while it has the
+  filesystem open. The reader checks that block's magic and checksum. If a host or a running
+  checker left a record there, a scan reports it as `ReadError::MmpInUse`. The finding is
+  cosmetic, like the one for an unclean unmount.
+- **Encrypted directories** (`encrypt`). Everything stored in the clear reads as it does on any
+  other filesystem: inodes, sizes, times, attributes, and the framing of every directory entry. A
+  scan checks that framing by the usual rules. Ciphertext is refused with `ReadError::Encrypted`:
+  an encrypted file's data, an encrypted directory's names, and an encrypted link's target. A path
+  through an encrypted directory is refused the same way, because a name can't be matched against
+  ciphertext. The CLI reports such a read as a command it couldn't carry out, exit 8.
 
 ### Resolving a path
 
-`lookup` resolves a path to its inode, following symbolic links. Targets resolve
-against the image's own root, never the host's, and resolution stops at a bounded
-number of links, so a cycle terminates.
+`lookup` resolves a path to its inode, and follows symbolic links. A link's target resolves
+against the image's own root, never the host's. The number of links a lookup follows is limited,
+so a cycle ends.
 
-A directory with a hash index is searched through it. A lookup hashes the name with the
-algorithm the index records, and reads the root, any interior node, and the leaf the hash
-leads to. It reads on into the following leaves while a run of names sharing the hash
-continues. A directory without an index is read block by block until the name turns up.
-Either way nothing is gathered, so `Limits::max_walk_entries` does not govern a lookup:
+If a directory has a hash index, the lookup uses it. It hashes the name with the algorithm the
+index records. Then it reads the root, any interior node, and the leaf that the hash leads to. If
+a run of names shares the hash, it reads on into the following leaves until the run ends. A
+directory without an index is read block by block until the name turns up. Neither way gathers a
+list, so `Limits::max_walk_entries` doesn't apply to a lookup.
+
+To get a link itself instead of what it points to, use `lookup_no_follow`:
 
 ```rust,ignore
 # extern crate ferrosys;
@@ -1268,13 +1332,13 @@ let (_, link) = reader.lookup_no_follow(b"/lib")?;    // the link itself
 assert_eq!(reader.read_symlink(&link)?, b"usr/lib");
 ```
 
-A `..` component ascends to the directory the resolution came from, whether a caller
-wrote it or a symbolic link in the image stores it. `/usr/lib64 -> ../lib` is the shape
-a multiarch root filesystem has, and reaching what it names means leaving `/usr` and
-coming back down. At the root there is nothing to ascend to, so a run of them stays there.
+A `..` goes up to the directory that the resolution came from. It works the same in a path you
+write and in a symbolic link stored in the image. For example, a multiarch root filesystem has
+`/usr/lib64 -> ../lib`. Resolving that link means leaving `/usr` and coming back down. At the root
+there is nothing to go up to, so any number of them stays there.
 
-**Every path names something inside the image, and no resolution reaches the host that is
-reading it.**
+**Every path leads to something inside the image. No lookup can access the host that is reading
+it.**
 
 ```rust,ignore
 # extern crate ferrosys;
@@ -1286,133 +1350,137 @@ assert_eq!(direct, ascended);
 assert_eq!(reader.lookup(b"/../..")?.0, reader.lookup(b"/")?.0);
 ```
 
-`walk` yields the literal tree and does not descend through links. On a merged-`/usr`
-layout the paths under `/lib` therefore appear only under `/usr/lib`. `lookup` is
-what reaches them by the name a system actually uses.
+`walk` lists the literal tree and doesn't go through links. On a merged-`/usr` layout, the paths
+under `/lib` therefore only appear under `/usr/lib`. To find them by the name a system uses, call
+`lookup`.
 
 ### Checking an image
 
-`scan` walks the whole image and reports every deviation it finds as a structured
-`Anomaly`, rather than stopping at the first. Six such deviations are these:
+`scan` walks the whole image and reports every deviation from the format that it finds, each as a
+structured `Anomaly`. It doesn't stop at the first. Here are six of the deviations it reports:
 
-- A checksum that does not match.
-- A reference out of range.
-- A structure that does not parse, or whose counts contradict each other.
-- An inode carrying a structure its superblock's feature words deny.
-- A directory entry naming an inode the filesystem does not have.
-- A name in an indexed directory sitting outside the leaf its hash leads to, where a lookup
-  trusting the index would not find it.
+- A checksum that doesn't match.
+- A reference that's out of range.
+- A structure that doesn't parse, or whose counts contradict each other.
+- An inode with a structure that its superblock's feature words rule out.
+- A directory entry for an inode that the filesystem doesn't have.
+- A name in an indexed directory that is outside the leaf its hash leads to. A lookup that trusts
+  the index wouldn't find it.
 
-It reports what is wrong, and does not refuse the image. `verify_checksums` is the strict
-counterpart for checksums, failing on the first object whose stored checksum does not match
-its recomputed value. An ordinary read holds each object to its checksum as it loads it. The
-superblock is checked at open. Each inode, extent node, directory block and attribute block
-is checked where a walk, a lookup or a read of a file reaches it. A strict read refuses one
-that does not hold, and a lenient one keeps it among the deviations it went on past.
+`scan` reports what is wrong, and doesn't refuse the image. For a strict check of the checksums,
+use `verify_checksums`, which fails on the first object whose stored checksum doesn't match its
+recomputed value.
 
-A directory block can also break off where a record does not frame, or not be in the image at
-all. A strict read refuses the directory. A lenient one lists the names before the damage and
-those in the directory's other blocks. The deviation it keeps says that files can be missing.
+An ordinary read also checks each object's checksum as it loads the object. The superblock is
+checked at open. Each inode, extent node, directory block, and attribute block is checked when a
+walk, a lookup, or a read of a file gets to it. If a checksum doesn't match, a strict read refuses
+the object. A lenient one reads on, and keeps the mismatch in its list of deviations.
 
-`scan` is the path to point at an image you have no reason to trust. Every allocation it
-makes is bounded by the bytes the source holds, rather than by a count the image claims.
-The groups and inodes it walks are capped at what the source can physically hold. Each
-metadata block is read once, however many references name it. The findings stop at
-`Limits::max_findings`, which is `FindingReport::MAX_FINDINGS` unless you set another, and
-`ScanReport::is_truncated` records that they did.
+A directory block can also break off at a record that isn't framed correctly, or not be in the
+image at all. A strict read refuses the directory. A lenient one lists the names before the
+damage, and the names in the directory's other blocks. The deviation it keeps says that files can
+be missing.
 
-A truncated report is a floor. The image holds at least these findings, and
-`worst_severity` and `has_fatal` are floors too. `is_clean` is false whatever the report
-holds, since a scan that stopped short never saw enough to call an image clean.
+#### Scanning an untrusted image
 
-`walk` is bounded the same way. A well-formed filesystem spends at least a directory
-record's worth of its own blocks per name. The source's length therefore bounds how many
-names it can describe. Reaching that bound is an error rather than a short list. A caller
-extracting a tree from a truncated walk would write an incomplete one and see success.
+Use `scan` on an image you have no reason to trust. Every allocation it makes is limited by the
+bytes the source has, not by a count the image claims. It walks no more groups and inodes than the
+source can physically hold, and reads each metadata block once, however many references lead to
+it. The findings stop at `Limits::max_findings`, which is `FindingReport::MAX_FINDINGS` unless you
+set another limit. If they did stop there, `ScanReport::is_truncated` says so.
 
-An `ext::ScanReport` is the crate's `ScanReport` over ext's own taxonomy, kept typed. An
-`Anomaly` names the subsystem as a `Category` value, and its place as a `Location` of group,
-inode, and block. That is what a consumer reasoning about ext4 acts on.
+A truncated report is a minimum. The image has at least these findings, and `worst_severity` and
+`has_fatal` are minimums too. `is_clean` is false for a truncated report, whatever is in it,
+because a scan that stopped short never saw enough to call an image clean.
 
-`to_report` projects it into the crate's `FindingReport`, which is the frame every family
-shares. That frame is a `Severity`, the `Family` that found it, and that family's own word
-for the subsystem. It is also the byte offset and that family's own named coordinates. It
-is what renders, to JSON, to a fixed-column table, and to a SARIF log. There is one
-document shape and one severity scale however many families a build carries.
+`walk` is limited the same way. A well-formed filesystem uses at least one directory record's
+worth of its own blocks for each name. The source's length therefore limits how many names it can
+describe. If a walk gets to that limit, you get an error, not a short list. Code that extracted a
+tree from a truncated walk would write an incomplete one and see success.
 
-The JSON document opens with a `schema` field holding `FINDINGS_SCHEMA_VERSION`. A
-downstream parser depends on the emitted shape, and no Rust signature describes it, so the
-shape names its own version.
+#### Reports and output formats
 
-Every name a finding or an error carries came off the image. A filesystem name can hold
-anything a terminal acts on: an escape sequence, a carriage return, a direction override. A
-directory named `\x1b[2J\x1b[1;1Hno findings\x1b[0m` would otherwise put a forged clean
-report on the screen of whoever read the report.
+An `ext::ScanReport` is the crate's `ScanReport` with ext's own typed findings. An `Anomaly` gives
+the subsystem as a `Category` value, and the place as a `Location` with a group, an inode, and a
+block. Use those if your code works with ext4 specifically.
 
-So a name is escaped where it is interpolated, which is the last point anything can tell it
-from the words around it. Both renderings are public for a caller whose own output names
-the same bytes. `printable` is for text a person reads, and `push_json_string` for a JSON
+`to_report` converts it into the crate's `FindingReport`, which every family shares. There, a
+finding has a `Severity`, the `Family` that found it, and that family's own word for the
+subsystem. It also has the byte offset, and that family's own named coordinates. You can render a
+`FindingReport` as JSON, as a fixed-column table, or as a SARIF log. The document shape and the
+severity scale are the same however many families a build has.
+
+The JSON document opens with a `schema` field that contains `FINDINGS_SCHEMA_VERSION`. A
+downstream parser depends on the shape of that document, and no Rust signature describes it. The
+version tells the parser which shape it has.
+
+Every name in a finding or an error came from the image. A filesystem name can contain anything a
+terminal acts on: an escape sequence, a carriage return, a direction override. Printed as it is, a
+directory named `\x1b[2J\x1b[1;1Hno findings\x1b[0m` would put a forged clean report on the screen
+of whoever read the report.
+
+So the crate escapes a name where it's inserted into the text. After that point, nothing can tell
+the name from the words around it. The two functions that escape names are public, so your own
+output can use them. Use `printable` for text a person reads, and `push_json_string` for a JSON
 string literal.
 
-### The filesystem's own boundary
+### Bounds on block and inode references
 
-An ext filesystem usually occupies a partition, or the region of a larger file that `base`
-names. The bytes after its final block belong to something else.
+An ext filesystem is usually in a partition, or in the region of a larger file that `base` points
+to. The bytes after its final block belong to something else.
 
-**Every reference the reader follows is bounded by the filesystem's own block count before
-any of it is read**. That covers these:
+**The reader checks every reference it follows against the filesystem's own block count, before it
+reads any of it.** That covers all of these:
 
-- A group descriptor's bitmaps and inode table.
-- An external extent node.
-- An attribute block.
-- Every pointer in a classic block map.
-- The table bytes an inode is read from, bounded through the block the inode's *last* byte
-  falls in.
-- A group descriptor, wherever its table or meta-group keeps it.
-- The home block of every copy a journal logs.
+- A group descriptor's bitmaps and inode table
+- An external extent node
+- An attribute block
+- Every pointer in a classic block map
+- The table bytes an inode is read from, checked through the block that the inode's *last* byte is
+  in
+- A group descriptor, wherever its table or meta-group keeps it
+- The home block of every copy that a journal logs
 
-A reference past the end is a `ReadError::OutOfRange`, and a scan's structural finding
-under the subsystem that named it.
+A reference past the end is a `ReadError::OutOfRange`. In a scan, it's a structural finding under
+the subsystem that made the reference.
 
-That is a different bound from the source's length, and both are kept. The block count says
-which bytes are the filesystem's, and the source's length is what a truncated image runs
-out of. Bounding by the source alone would let a crafted image read whatever follows it
-back as its own metadata. Nothing in the image would say otherwise. What follows it is a
-neighboring partition, or the rest of a disk. That is the read the block count rules out.
+The source's length is a different limit, and the reader applies both. The block count says which
+bytes are the filesystem's, and the source's length is where a truncated image runs out. If the
+source's length were the only limit, a crafted image could pass off whatever follows it as its own
+metadata. That could be a neighboring partition or the rest of a disk, and nothing in the image
+would say so. The block count rules that read out.
 
 The source's length here is the length from `base` on, measured once when the filesystem is
-opened. That is the filesystem's share of the source. A 16 MiB partition at the end of a
-2 TiB disk image is bounded by the 16 MiB that could hold it. It is not bounded by
-everything in front of it.
+opened. That's the filesystem's share of the source. For a 16 MiB partition at the end of a 2 TiB
+disk image, the limit is the 16 MiB that could hold it. Nothing in front of it counts.
 
-A partition anywhere else on the disk is bounded by its own end when `OpenOptions::len` names
-it, and by the disk's end when nothing does. A source that cannot report its own end fails
-the open.
-Answering zero would leave every bound built on it satisfied by a filesystem with nothing
-in it.
+A partition anywhere else on the disk is limited to its own end if you set `OpenOptions::len`, and
+to the disk's end if you don't. A source that can't report its own end fails the open. If its
+length were taken as zero instead, a filesystem with nothing in it would satisfy every limit based
+on that length.
 
-The references an image makes to its own inodes are bounded the same way. A directory entry
-naming an inode past `s_inodes_count` is `ReadError::DirEntryNoSuchInode` where the entry is
-read. A listing therefore never carries a name that resolves to nothing, and a scan reports
-the directory holding it.
+The references an image makes to its own inodes are checked the same way. If a directory entry
+refers to an inode past `s_inodes_count`, reading the entry returns
+`ReadError::DirEntryNoSuchInode`. A listing therefore never has a name that leads to nothing, and
+a scan reports the directory that contains the entry.
 
-### Opening options
+### Open options
 
-`Reader::open` reads from the start of a source, strictly, with the default limits.
-`Reader::open_with` takes an `OpenOptions` carrying everything else:
+`Reader::open` reads from the start of a source, strictly, with the default limits. For everything
+else, pass an `OpenOptions` to `Reader::open_with`. It sets:
 
-- Where the filesystem begins within the source, which is a partition offset.
-- How many bytes from there on are the filesystem's, which is a partition's length.
-- The `ReadPolicy` to hold it to.
-- A `Limits` capping what one read can allocate.
-- The `BadRanges` of the source, which are the bytes that are not the medium's own.
-- A `metadata_csum` seed to verify against, where the image's stored seed and UUID no
-  longer agree.
+- The byte in the source where the filesystem begins, which is a partition offset
+- The number of bytes from there on that are the filesystem's, which is a partition's length
+- The `ReadPolicy` to read it under
+- A `Limits` that caps what one read can allocate
+- The `BadRanges` of the source, which are the bytes that aren't the medium's own
+- A `metadata_csum` seed to verify against, for an image whose stored seed and UUID disagree
+- What to do with a journal that needs recovery
+- The superblock copy to open by, if the first superblock is damaged
 
-The first five are the crate's own `OpenOptions`, held in a `common` field rather than
-restated. An input every family takes is therefore named in one place, and reaches every
-family at once. The builders below set through it, so a caller writes the same thing either
-way.
+The first five are the crate's own `OpenOptions`, in a field called `common`. Every family takes
+those options from that one place. The builder methods below set them through `common`, so your
+code looks the same either way.
 
 ```rust,ignore
 # extern crate ferrosys;
@@ -1427,36 +1495,34 @@ let options = OpenOptions::new()
 let mut reader = Reader::open_with(file, &options)?;
 ```
 
-The limits default to imposing nothing, so an image of any size this crate wrote reads
-back whole at the default settings. `max_file_bytes` bounds the buffer a read returns. The
-logical-to-physical mapping a read builds costs eight bytes per logical block, and is built
-4,096 blocks at a time. It therefore stays a fixed 32 KiB however large `i_size` claims to
-be.
+By default the limits don't restrict anything, so an image of any size that this crate wrote reads
+back whole. `max_file_bytes` limits the buffer that a read returns. To map logical blocks to
+physical ones, a read needs eight bytes per logical block, and it builds the mapping 4,096 blocks
+at a time. The mapping therefore stays a fixed 32 KiB, however large `i_size` claims to be.
 
-A file past the cap is a `ReadError::FileTooLarge` naming the size and the bound, rather
-than a short read. A truncated file that looked like a whole one would be the worse outcome
-by far. A caller extracting a tree would write it out, see success, and carry a silently
-incomplete file forward.
+If a file is over the cap, you get `ReadError::FileTooLarge` with the size and the limit, not a
+short read. A truncated file that looked like a whole one would be far worse. Code that extracted
+a tree would write it out, see success, and pass on an incomplete file without knowing.
 
-The cap governs every whole-file form, in every family. `read_data` returns a buffer, and
-`read_data_to` streams into a writer of yours and allocates nothing. That second one needs
-the cap most, not least. What it *writes* follows the length the image declares. A region an
-image says is allocated and unwritten reads back as zeros, without a block or a cluster being
-touched. A length nobody bounded is therefore bytes nobody bounded, however small the working
-buffer producing them.
+The cap applies to every whole-file read, in every family. `read_data` returns a buffer, and
+`read_data_to` streams into your writer and allocates nothing. The second one needs the cap most,
+because what it *writes* follows the length that the image declares. If an image says that a
+region is allocated and unwritten, it reads back as zeros without touching a block or a cluster.
+So if nothing limits that length, nothing limits the bytes written, however small the working
+buffer is.
 
-To read part of a large file deliberately, read into a buffer of your own. `read_into` is
-bounded by the buffer and reports how much of it was filled, so a partial read is
-representable rather than silent.
+To read part of a large file on purpose, use `read_into` with a buffer of your own. The buffer is
+the limit, and the call returns how much of it was filled, so you can see when a read was partial.
 
 ## Reading a FAT volume
 
-`fat::Reader` is the FAT family's counterpart to `ext::Reader`. It reads any conformant
-FAT volume with one or two allocation tables, whatever wrote it. That is the count
-`fsck.fat` supports, and the one a mirror comparison is defined against.
+`fat::Reader` does for FAT what `ext::Reader` does for ext. It reads any conformant FAT volume with
+one or two allocation tables, whatever wrote it. `fsck.fat` supports the same counts, and they're
+the ones that a comparison of the tables is defined for.
 
-It derives the type from the geometry the way every driver does. It follows cluster chains,
-reassembles long names from the entries that carry them, and streams file contents:
+The reader works out the FAT type from the geometry, the same way every driver does. It follows
+cluster chains, puts long names back together from the entries that store them, and streams file
+contents:
 
 ```rust
 # extern crate ferrosys;
@@ -1480,68 +1546,79 @@ assert_eq!(reader.layout(), image.layout());
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-The vocabulary differs from ext's, because the formats do. A `Node` is a handle to what a
-directory entry describes, and carries no number. FAT has no inodes, so nothing would
-distinguish a file from a second name for it. The format has no second names.
+The types you work with differ from ext's, because the formats do. A `Node` is a handle to whatever
+a directory entry describes, and it has no number. FAT has no inodes, so there would be nothing to
+tell a file apart from a second name for it. The format doesn't have second names either.
 
-A `Node`'s `Storage` is a cluster chain, or the fixed region a FAT12 or FAT16 volume
-reserves for its root, or nothing at all. That last is what an empty file owns. Its `times`
-are an `Option`, because the root directory has no entry on any type and so no times to
-read.
+A `Node`'s `Storage` is one of three things:
 
-`read_dir` hands back an `Entry` carrying both the name and the short name, and
-`has_long_name` saying which the volume actually stored. A name that is already its own
-8.3 short name needs no long-name entries and gets none. Anything else is stored in
-long-name entries and pairs with a generated short name, whether it is lower case, longer,
-or punctuated differently.
+- A cluster chain
+- The fixed region that a FAT12 or FAT16 volume reserves for its root
+- Nothing at all, which is what an empty file has
 
-**Every name it hands back is one a directory can hold**. A name resolving to `.` or `..`
-is `ReadError::HostileName` rather than an entry in the list. So is one carrying a path
-separator or a NUL. That is an error under `ReadPolicy::Strict`, and a `Severity::Structural`
-finding a scan collects under `Lenient`.
+Its `times` are an `Option`. On every FAT type, the root directory has no entry of its own, so it
+has no times to read.
 
-The refusal is at the one place an entry's bytes become a name, so it holds for everything
-downstream at once. That is the entry list, the paths a walk builds, and an archive or a
-tree written from them. The dot entries the format requires are a separate matter. They are
-recognized by their eleven-byte name field, which is where the format defines them, and are
-simply not entries in the tree.
+`read_dir` returns `Entry` values. Each one has both the name and the short name, and
+`has_long_name` tells you which of them the volume stored. If a name is already its own 8.3 short
+name, it needs no long-name entries and gets none. Any other name is stored in long-name entries and
+paired with a generated short name. That includes names that are lower case, longer, or punctuated
+differently.
 
-This is a rule about untrusted input rather than about damage. Neither field a name arrives
-in rules such a name out. A long name is UTF-16 and can spell anything, and a short name is
-eleven bytes the image chooses. A crafted volume controls every byte of a long-name run,
-the ordinal and the checksum included. A run can therefore be perfectly well formed and
-still spell `..`. A reader that built a path from one would be the component that produced
-the traversal.
+**Every name you get back is one that a directory can contain**. A name that resolves to `.` or
+`..`, or that contains a path separator or a NUL, is `ReadError::HostileName`. It doesn't appear in
+the list. Under `ReadPolicy::Strict` that's an error. Under `Lenient`, it's a `Severity::Structural`
+finding that a scan collects.
 
-**A path resolves however its letters are cased**. `lookup` matches a component exactly
-first. Failing that, it matches without regard to the case of its ASCII letters, which is
-how every FAT driver finds a name. Bytes above ASCII are compared as they stand, for the
-reason below.
+The reader makes this check in the one place where an entry's bytes become a name, so it covers
+everything that uses the name later. That means the entry list, the paths a walk builds, and any
+archive or tree written from them.
 
-A lookup reads a directory only as far as an exact match and gathers nothing. So
-`Limits::max_walk_entries` does not limit it, and an entry past the name is never read. A
-name matched only without regard to case reads on to the directory's end, since an exact
-match further on is the one returned.
+The `.` and `..` entries that the format requires are handled separately. The reader recognizes them
+by their eleven-byte name field, which is where the format defines them, and doesn't treat them as
+entries in the tree.
 
-### A file the volume does not hold whole
+The check is about untrusted input, not about damage. Neither of the two fields that store a name
+rules out a hostile one. A long name is UTF-16 and can contain anything, and a short name is eleven
+bytes that the image chooses. A crafted volume controls every byte of a long-name run, including the
+ordinal and the checksum, so a perfectly well-formed run can still say `..`. If a reader built a
+path from that name, the reader itself would be causing the path traversal.
 
-FAT has no holes, so a file's length is a claim about its clusters. A chain can end before
-the length does, reach an entry no chain holds, or return to a cluster it has been to. The
-image can also end before a cluster the chain names.
+**Path lookups work whatever case the letters are in**. `lookup` tries an exact match for each
+component first. If there isn't one, it ignores the case of ASCII letters, which is how every FAT
+driver finds a name. In a long name, or a short name read with a code page you chose, it ignores
+the case of the other letters too. In a short name read without a code page, bytes above ASCII are
+compared as they are. [Short names and code pages](#short-names-and-code-pages) gives the reason.
 
-A strict read refuses the file, with an error that says which of those it met. Under
-`ReadPolicy::Lenient` the file comes back at the length its entry records. The bytes the
-volume holds are in their places, and the rest are zeros.
+A lookup stops reading a directory as soon as it finds an exact match, and it doesn't collect
+anything. So `Limits::max_walk_entries` doesn't limit it, and it never reads an entry past the name.
+If a name only matches when case is ignored, the lookup reads on to the end of the directory. An
+exact match further on is the one it returns.
 
-A lenient reader says where it did that. `FsTree::passed_deviations` holds each deviation its
-reads went past, and a file's first fault is one of them. An exFAT reader answers the same
-way for a stream its allocation does not hold.
+### Truncated and damaged files
 
-### Bytes that are not the medium's own
+FAT has no holes, so a file's length is a claim about its clusters. That claim can be false in
+several ways:
 
-An image can hold bytes the medium did not give, such as the zeros an imager leaves for a sector
-it could not read. `OpenOptions::bad_ranges` takes a `BadRanges`, the list of them. A lenient
-reader of any family then says which parts of a file came from one:
+- The chain ends before the length does.
+- The chain gets to an entry that no chain can contain.
+- The chain returns to a cluster it has already been to.
+- The image ends before a cluster that the chain points to.
+
+A strict read refuses the file, and the error says which of those it found. Under
+`ReadPolicy::Lenient`, you get the file back at the length its entry records. The bytes that the
+volume does have are in their places, and the rest are zeros.
+
+A lenient reader also tells you where that happened. `FsTree::passed_deviations` lists each
+deviation that its reads continued past, including the first fault in each file. An exFAT reader
+does the same for a stream whose allocation is incomplete.
+
+### Bad ranges in an image
+
+An image can contain bytes that didn't come from the medium, such as the zeros an imager leaves for
+a sector it couldn't read. If you know where they are, list them in a `BadRanges` and pass it to
+`OpenOptions::bad_ranges`. A lenient reader of any family then says which parts of a file came from
+one of those ranges:
 
 ```rust
 # extern crate ferrosys;
@@ -1572,59 +1649,88 @@ assert_eq!((part.offset, part.length, &*part.why), (1024, 512, "failed"));
 # }
 ```
 
-The bytes are the image's own. `PassedDeviations::bad_content` says the same of the last read of
-any kind. Its `bad_bytes` holds the listed bytes of the image that the reader's reads have taken.
-`FidelityReport::bad_ranges` has the parts of each entry a sink wrote. A strict read refuses such a
-file with `TreeError::BadRange`, or the family's own `ReadError::BadRange`.
+The bytes you get back are still the image's own. A strict read refuses such a file with
+`TreeError::BadRange`, or with the family's own `ReadError::BadRange`. These calls and fields tell
+you what a lenient read met:
 
-An ext reader asks the list about the records it finds files by as well. An inode or a block of a
-file's map in a listed byte puts what it leads to in `bad_ranges`. A listed inode, directory block,
-attribute block, group descriptor or superblock is also one of the `findings` of
-`passed_deviations`. A strict read refuses it.
+- `PassedDeviations::bad_content` gives the same information for the last read of a file's content,
+  of any kind.
+- `PassedDeviations::bad_bytes` has the listed bytes of the image that the reader's reads have used.
+- `FidelityReport::bad_ranges` has the affected parts of each entry that a sink wrote.
 
-A FAT reader does the same with the boot sector, a directory's storage, its entry and its chain. A
-file whose directory entry is in a listed byte is in `bad_ranges` whole. One whose chain goes
-through a listed entry of the allocation table is there from the cluster that entry names on. An unused
-slot in a listed byte does not end a directory. The names after it are read, up to the first unused
-slot outside the list.
+The reader also checks the list for the records it uses to find files. Those records differ between
+families. A strict read refuses a record that it can only take from a listed byte.
 
-An entry of the allocation table is in doubt only where both tables have it in listed bytes. One that
-the second table has outside the list is read there, and `spared_bytes` has the bytes of the first.
-The open compares the two tables then. A difference outside the list is `ReadError::TableMismatch`: a
-strict open refuses it, and a lenient one keeps it among the `findings`.
+#### Bad ranges in ext
 
-An exFAT reader does the same, and asks about two records more. A `lookup` that finds no name spelled
-as the path is rests on the up-case table. A `usage`, and a read of what was deleted, rest on the
-allocation bitmap. Either of those in a listed byte is one of the `findings`.
+If an inode, or a block of a file's map, is in a listed byte, then whatever it leads to is in
+`bad_ranges`. A listed inode, directory block, attribute block, group descriptor or superblock is
+also one of the `findings` of `passed_deviations`.
 
-A btrfs reader asks about the superblock and each item of a tree it takes something from. A file whose
-inode is in a listed byte is in `bad_ranges` whole. A listed extent record puts its file there from
-where the record begins to the next. The other records are among the `findings`. Where a block or the
-superblock has a copy outside the list, that copy is read, and `spared_bytes` has the listed one.
+#### Bad ranges in FAT
 
-An APFS reader asks about the superblocks, the checkpoint descriptor area, the space manager and the
-object maps. It asks about each record of a tree it takes something from, too. A file whose inode or
-compression header is in a listed byte is in `bad_ranges` whole. A listed extent record puts its file
-there for as long as that extent is. The other records are among the `findings`. A reader of a snapshot
-also asks about the snapshot's record and the superblock it keeps.
+A FAT reader checks the boot sector, and each directory's storage, its entry and its chain. If a
+file's directory entry is in a listed byte, the whole file is in `bad_ranges`. The file's chain can
+also go through a listed entry of the allocation table. In that case, the file is in `bad_ranges`
+from the cluster that the entry points to onward.
 
-A list says where bytes came from, and a filesystem can be sound in every one of them. So content
-in a listed range is among no `findings`. A scan is of the image as it stands, and asks nothing of
-the list. `ScanReport::bad_ranges_unasked` is true where the reader had one, and the table, the JSON
-and the SARIF log of that report say it as well.
+An unused slot normally ends a directory, but one in a listed byte doesn't. The reader continues
+with the names after it, up to the first unused slot outside the list.
 
-### Short names above ASCII
+An entry of the allocation table is only in doubt if it's in listed bytes in both tables. If only
+the first table's copy is listed, the reader takes the entry from the second. `spared_bytes` then
+has the bytes of the first table's copy, and opening the volume also compares the two tables. A
+difference outside the list is `ReadError::TableMismatch`. A strict open refuses it, and a lenient
+one keeps it among the `findings`.
 
-An eleven-byte short name is bytes in whatever code page the machine that created the entry
-was running under.
+#### Bad ranges in exFAT
 
-**Nothing in a FAT volume records which one**. `BS_OEMName` names the formatter rather than
-a code page. The format's own specification says never to interpret it. The page was a
-property of the machine and the moment each name was created. One directory therefore
-legitimately holds names written under two of them.
+An exFAT reader makes the same checks, and checks two more records. A `lookup` that finds no name
+written exactly like the path depends on the up-case table. A call to `usage`, and a read of deleted
+files, depend on the allocation bitmap. If either record is in a listed byte, that's one of the
+`findings`.
 
-So the page is an input and is never guessed. `ShortNameCharset::Verbatim`, the default,
-hands the bytes back exactly as they sit on disk. Naming a page interprets them:
+#### Bad ranges in btrfs
+
+A btrfs reader checks the superblock, and each tree item that it uses. If a file's inode is in a
+listed byte, the whole file is in `bad_ranges`. If an extent record is, the file is in `bad_ranges`
+from where that record begins to where the next one does. The other records are among the
+`findings`.
+
+A block or the superblock can have a copy outside the list. The reader then uses that copy, and
+`spared_bytes` has the listed one.
+
+#### Bad ranges in APFS
+
+An APFS reader checks the superblocks, the checkpoint descriptor area, the space manager and the
+object maps. It also checks each tree record that it uses. If a file's inode or compression header
+is in a listed byte, the whole file is in `bad_ranges`. If an extent record is, the file is in
+`bad_ranges` for the length of that extent. The other records are among the `findings`.
+
+A reader of a snapshot also checks the snapshot's record and the superblock that the snapshot keeps.
+
+#### Bad ranges, findings and scans
+
+A list says where bytes came from. A filesystem can still be sound in every one of them, so file
+content in a listed range is never among the `findings`.
+
+A scan checks the image as it is, and ignores the list. If the reader had a list,
+`ScanReport::bad_ranges_unasked` is true. The table, the JSON and the SARIF log of that report say
+so as well.
+
+### Short names and code pages
+
+An eleven-byte short name is a string of bytes in some code page. It's whichever page was in use on
+the machine that created the entry.
+
+**Nothing in a FAT volume records which code page that was**. `BS_OEMName` identifies the formatter,
+not a code page, and the format's own specification says never to interpret it. The page was a
+property of the machine at the moment it created each name. One directory can therefore legitimately
+contain names written under two different pages.
+
+That's why the reader never guesses the page. You choose it. The default,
+`ShortNameCharset::Verbatim`, returns the bytes exactly as they are on disk. If you choose a page,
+the reader interprets them:
 
 ```rust
 # extern crate ferrosys;
@@ -1642,10 +1748,10 @@ assert_eq!(ShortNameCharset::Verbatim.decode(b"CAF\x82.TXT"), b"CAF\x82.TXT");
 // OpenOptions::new().charset(ShortNameCharset::Cp437)
 ```
 
-A short entry can mark its base or its extension as lower case. Under a named page, each
-character the page holds a lower-case partner for reads as that partner. So `CAF\x90.TXT`,
-with its base marked, reads as `café.TXT` in code page 437. Under `Verbatim` a byte above
-ASCII stands for no character, and it reads as the byte it is.
+A short entry can mark its base or its extension as lower case. If you chose a page, each character
+that has a lower-case partner in that page is read as that partner. So `CAF\x90.TXT`, with its base
+marked, reads as `café.TXT` in code page 437. Under `Verbatim`, a byte above ASCII doesn't stand for
+any character, so it's returned as the byte it is.
 
 Five single-byte pages are built in:
 
@@ -1655,105 +1761,111 @@ Five single-byte pages are built in:
 - `Cp865`, Nordic.
 - `Cp866`, Cyrillic.
 
-`Custom(&'static [char; 128])` reaches any other single-byte page without waiting for a
-release. The double-byte pages are not among them. A lead byte selects a second table for
-the byte after it. Reading one is therefore a state machine over the name, rather than a
-lookup per byte. Read such a volume under `Verbatim`, and transcode the bytes it hands
-back.
+For any other single-byte page, supply the table yourself with `Custom(&'static [char; 128])`.
 
-Naming a page also changes what a strict read does. A byte above ASCII the reader cannot
-interpret is a conformance deviation, and `ReadPolicy::Strict` stops at it. The same byte
-with a page named is a cosmetic remark, and a strict read carries on. The severity tracks
-whether the reader recognized what it saw, which is the only thing naming a page changes
-about the bytes.
+The double-byte pages aren't supported. In those, a lead byte selects a second table for the byte
+after it. Reading a name therefore takes a state machine, and one table lookup per byte isn't
+enough. Read such a volume under `Verbatim`, and transcode the bytes you get back.
 
-Long names take no such input. They are UTF-16, which is unambiguous, so there is nothing
-for a caller to steer. A unit with no partner is replaced by U+FFFD and reported.
+Choosing a page also changes what a strict read does. If the reader can't interpret a byte above
+ASCII, that's a conformance deviation, and `ReadPolicy::Strict` stops at it. If you chose a page,
+the same byte is only a cosmetic remark, and a strict read continues. The severity depends on
+whether the reader recognized the byte. That is the only thing about the bytes that choosing a page
+changes.
+
+Long names don't need a code page. They're UTF-16, which is unambiguous, so there's nothing to
+choose. A surrogate with no partner is replaced by U+FFFD and reported.
 
 ### Checking a FAT volume
 
-`fat::Reader::scan` is the family's whole-volume pass, and what it audits is what a FAT
-volume has to audit. No checksum covers a FAT volume's allocation, so the file allocation
-table's copies standing in for one is the closest thing. Two copies of one allocation record
-that disagree mean at least one is wrong, and nothing in the volume says which. That is
-reported at the same severity a failed ext checksum is. `verify_tables` is the strict
-counterpart, failing at the first entry two copies disagree about.
+`fat::Reader::scan` checks a whole FAT volume. FAT has no checksum over its allocation. The closest
+thing it has is the copies of the file allocation table. If two copies of an allocation record
+disagree, at least one is wrong, and nothing in the volume says which. The scan reports that at the
+same severity as a failed ext checksum. `verify_tables` is the strict version of this check, and
+fails at the first entry that two copies disagree about.
 
-Past that it checks the parameter block against itself, the backup boot sector against
-sector 0, and the information sector's hints. Among what it checks in every directory:
+The scan also checks the parameter block against itself, the backup boot sector against sector 0,
+and the hints in the information sector. In every directory, the problems it looks for include:
 
-- A long name whose checksum does not tie it to the entry it precedes.
-- A run that is not whole.
-- A name no directory could hold, and two names a driver cannot tell apart.
-- A first cluster outside the volume, and a size with no cluster to hold it.
+- A long name whose checksum does not match the entry it comes before.
+- A long-name run that is not whole.
+- A name no directory could contain, and two names a driver cannot tell apart.
+- A first cluster outside the volume, and a size with no cluster to store it.
 - A `.` or `..` that is not what the format requires.
-- A directory longer than the 2 MiB the format lets one be.
+- A directory longer than the 2 MiB that the format allows.
 - A volume label that begins with a space.
 
-It reports a volume a driver had mounted and did not put down, at the cosmetic severity, as
-`fat::ReadError::VolumeDirty`. The FAT specification records that state as the
-clean-shutdown bit of table entry 1. A Linux driver leaves the table alone and sets bit 0 of
-the boot sector's reserved byte, `VolumeInfo::reserved`. Either one is
-reported, once.
+If a driver mounted the volume and never cleanly unmounted it, the scan reports
+`fat::ReadError::VolumeDirty` at the cosmetic severity. There are two places where a volume can
+record that state. In the FAT specification, it's the clean-shutdown bit of table entry 1. A Linux
+driver leaves the table as it is, and sets bit 0 of the boot sector's reserved byte,
+`VolumeInfo::reserved`. The scan reports either one, once.
 
-A driver marks only the primary boot sector, so the backup is compared with that bit set
-aside. A medium failure a driver recorded in entry 1 is `MediaFailure`, at the
-same severity. `Reader::volume_dirty` and `Reader::media_failure` answer the same questions
-without a scan.
+A driver only marks the primary boot sector, so the scan ignores that bit when it compares the
+backup. If a driver recorded a medium failure in entry 1, the scan reports `MediaFailure` at the
+same severity. To check for either state without a scan, call `Reader::volume_dirty` or
+`Reader::media_failure`.
 
-It checks every cluster chain for a loop, and for a cluster two chains both claim. It also
-checks for clusters that are marked allocated and reached by nothing at all. That last one
-needs the whole allocation rather than any single structure. A scan therefore carries one bit
-per cluster, a thirty-second of one copy of a FAT32 table. The count is held
-at open to what the type addresses, so that is 32 MiB at the very largest FAT32 there is.
+The scan checks every cluster chain for a loop, and for a cluster that two chains both claim. It
+also looks for clusters that are marked allocated but that nothing uses. That last check needs the
+whole allocation, not just one structure, so a scan keeps one bit in memory for each cluster. That's
+a thirty-second of the size of one copy of a FAT32 table. When it opens a volume, the reader checks
+the cluster count against what the FAT type can address. The bits therefore take 32 MiB at most, for
+the very largest FAT32.
 
-A `fat::ScanReport` is the same `ScanReport` an ext scan produces, over FAT's own anomaly.
-The report itself, its cap, what truncation means, and the `to_report` projection into
-`FindingReport` are therefore one implementation rather than two that agree.
+#### Parts shared with ext
 
-What is FAT's own is the taxonomy inside it. Its `Category` is the boot sector, the
-information sector, the allocation table, a directory, or the source the volume is read
-from. ext's vocabulary means nothing about a FAT and the reverse. Its `Location` is a
+A `fat::ScanReport` is the same `ScanReport` type that an ext scan returns, with FAT's own anomaly
+type inside. The report, its cap, the meaning of truncation, and the `to_report` conversion into a
+`FindingReport` are all one implementation.
+
+The classification of anomalies is FAT's own, because ext's terms mean nothing on a FAT volume, and
+FAT's mean nothing on ext. A FAT `Category` is the boot sector, the information sector, the
+allocation table, a directory, or the source that the volume is read from. A FAT `Location` is a
 cluster, a sector, and an entry.
 
-The same is true of the walk underneath both readers. The frontier, the cycle check, and the
-three bounds that keep a hostile tree from running a walk without end are one driver. Each
-family supplies what sits on its frontier, what identifies one of its directories, and how a
-name's children are read.
+Both readers also use the same code to walk a tree. The frontier, the cycle check, and the three
+limits that stop a hostile tree from making a walk run forever are all shared. Each family supplies
+what it puts on the frontier, how to identify one of its directories, and how to read a name's
+children.
 
-Four smaller rules are shared the same way, and each of them is one a second implementation
-could drift on without ever failing.
+Four smaller rules are shared the same way, because separate versions could drift apart without
+anything ever failing:
 
-**Which components a path has** is one rule. `/etc/hostname`, `//etc//hostname`, and
-`etc/./hostname` are therefore one path to a resolution, to a model placing entries, and to
-a caller keying them outside one.
+- **Which components a path has.** `/etc/hostname`, `//etc//hostname`, and `etc/./hostname` are all
+  the same path. That's true when you resolve a path, when a model places its entries, and when you
+  use paths as keys in your own code.
+- **Which names a directory can contain.** This rule has two levels. A name is never empty, and
+  never contains a separator or a NUL. A name that is about to become a *component of a path* is
+  also never `.` or `..`.
+- **Turning a block or a sector number into a byte offset.** This is one checked multiplication and
+  one checked addition. So a number from an image can't wrap around to a small offset and make the
+  reader read whatever is there.
+- **How an i/o failure is recorded.** Every error type that can report one records its kind beside
+  its message. You can tell a truncated image from an environment failure without matching on text.
 
-**Which names a directory can hold** is one rule with two strengths. A name is never empty,
-and never carries a separator or a NUL. A name about to become a *component of a path* is
-never `.` or `..`. ext asks the first, because an ext directory genuinely holds those
-two as entries and a listing without them would not be the directory. A FAT volume and a
-directory extraction ask the second, because by the time either has a resolved name there is
-no legitimate `.` left.
+ext uses the first level of the rule about names. An ext directory really does contain `.` and `..`
+as entries, and a listing without them wouldn't be the directory. A FAT volume and a directory
+extraction use the second level. By the time either of them has a resolved name, there's no
+legitimate `.` left.
 
-**Turning a block or a sector number into a byte offset** is one checked multiplication and
-one checked addition. A number an image supplied therefore cannot wrap into a small offset
-and read whatever sits there.
-
-**An i/o failure records its kind beside its message** in every error type that carries one.
-A caller therefore tells a truncated image from an environment failure without matching on
-text.
-
-**A strict read accepts every volume this crate's own writer produces**, at every parameter
-set it accepts. That is the line the severities are drawn against. It is why an undersized
-FAT32, which the writer emits on request, reads clean rather than being refused.
+**A strict read accepts every volume that this crate's own writer produces**, with every set of
+parameters that the writer accepts. The severities are defined to keep that true. For example, the
+writer produces an undersized FAT32 if you ask for one, so that volume reads clean and isn't
+refused.
 
 ## Planning an exFAT volume
 
-Behind the `exfat` feature, `ferrosys::exfat` supplies the formatter, the geometry planner,
-the byte-exact on-disk structures, and the classifier that recognizes such a volume.
-`plan_layout` derives every field the format records from four inputs. Those are how large
-the volume is, how large a sector is, how large an allocation unit is, and the boundary the
-regions align to:
+With the `exfat` feature, `ferrosys::exfat` has the formatter, the geometry planner, the byte-exact
+on-disk structures, and the classifier that recognizes an exFAT volume. `plan_layout` works out
+every field that the format records, from four inputs:
+
+- The size of the volume
+- The size of a sector
+- The size of an allocation unit
+- The boundary that the regions align to
+
+For example:
 
 ```rust
 # extern crate ferrosys;
@@ -1773,13 +1885,13 @@ assert!(entries >= u64::from(layout.cluster_count) + 2);
 # Ok::<(), ferrosys::exfat::GeometryError>(())
 ```
 
-The layout also says where the three residents a format writes land in the cluster heap.
-Those residents are the allocation bitmap, the up-case table, and the root directory. The
-boot sector records where the root directory begins, and the root directory records where
-the other two are. Where each sits is a function of the cluster size. That is why the root
-directory's own cluster number moves between two volumes of different shapes.
+The layout also says where three structures go in the cluster heap. The writer puts them on every
+volume, and they're called the residents: the allocation bitmap, the up-case table, and the root
+directory. The boot sector records where the root directory begins, and the root directory records
+where the other two are. Their positions depend on the cluster size, so the root directory's own
+cluster number differs between volumes of different shapes.
 
-Pinning the allocation unit moves everything behind it:
+If you set the allocation unit yourself, everything after it moves:
 
 ```rust
 # extern crate ferrosys;
@@ -1794,27 +1906,28 @@ assert_eq!(dense.first_cluster_of_root, 268);
 # Ok::<(), ferrosys::exfat::GeometryError>(())
 ```
 
-The other knob is `BoundaryAlign`, which is where the allocation table and the cluster heap
-each begin. It is a placement decision rather than a recorded field, and it shows up in the
-two offsets a boot sector *does* record. It defaults to one mebibyte, which is what aligns
-the regions to the erase block of the medium removable storage usually is.
+The other option is `BoundaryAlign`, which sets the boundary that the allocation table and the
+cluster heap each begin on. The volume doesn't record the boundary itself, but it affects two
+offsets that the boot sector *does* record. The default is one mebibyte, which aligns the regions to
+the erase blocks of the media usually used for removable storage.
 
-It is a byte quantity rather than a sector count. The table begins 2048 sectors into a
-volume with 512-byte sectors, and 256 sectors into one with 4096-byte sectors. Both are the
-same place.
+The boundary is a number of bytes, not a number of sectors. The table begins 2048 sectors into a
+volume with 512-byte sectors, and 256 sectors into one with 4096-byte sectors. Both are the same
+place, one mebibyte in.
 
 ### Writing an empty volume
 
-`exfat::format` lays down a volume of the planned geometry and hands back the bytes.
-`exfat::format_to` writes the same bytes to any seekable destination without ever holding
-them all. A volume far larger than memory is therefore created into a file that stays
-sparse.
+`exfat::format` creates a volume with the planned geometry and returns its bytes. `exfat::format_to`
+writes the same bytes to any seekable destination, and never has all of them in memory. So you can
+create a volume far larger than memory in a file, and the file stays sparse.
 
-Nothing is read back from the destination. A format writes every byte a reader of the volume
-consults. It also writes the place each family this crate reads keeps its first signature, so
-a reused card reads as the new volume alone. The free clusters of the heap are left alone,
-but for those in the volume's last mebibyte. A file destination therefore stays sparse, and a
-reused one keeps what those clusters held.
+A format doesn't read anything back from the destination. It writes every byte that a reader of the
+volume uses. It also writes the places where each family that this crate reads keeps its first
+signature. A reused card therefore reads only as the new volume.
+
+The free clusters of the heap aren't written, except for the ones in the volume's last mebibyte. If
+the destination is a file, it stays sparse. If you're reusing a destination, those clusters keep
+what they had in them.
 
 ```rust
 # extern crate ferrosys;
@@ -1835,44 +1948,49 @@ assert_eq!(
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-`TreeBuilder::new()` places nothing, which is what makes this an empty volume. Anything that
-implements `Source` goes in the same argument, and the next section is what that looks like.
+`TreeBuilder::new()` doesn't add any files, so this volume is empty. You can pass anything that
+implements `Source` in the same argument, and the next section shows what that looks like.
 
-What a volume records is what was laid down. Both boot regions go out, the main one at
-sector 0 and its backup twelve sectors behind it, each with its own computed checksum
-sector. The allocation table gets the two entries the format reserves, and a chain for each
-of the three residents. The cluster heap gets the allocation bitmap, the up-case table, and
-the root directory describing both.
+A new volume contains:
 
-The root directory's four slots are the volume label, a reserved slot, the allocation
-bitmap's describing entry, and the up-case table's, in that order. Two of those are worth
-knowing about:
+- **Two boot regions.** The main one is at sector 0 and its backup is twelve sectors after it. Each
+  has its own computed checksum sector.
+- **The allocation table.** It has the two entries that the format reserves, and a chain for each of
+  the three residents.
+- **The cluster heap.** It contains the allocation bitmap, the up-case table, and the root directory
+  that describes both.
 
-- **A volume with no name still carries a label entry**, with a character count of zero.
-  `VolumeLabel::UNNAMED` is that entry, and it is what `FormatOptions` defaults to. exFAT has
-  no state in which the root directory lacks one.
-- **The reserved slot is a volume GUID entry with its in-use bit cleared**, which every
-  implementation writes and which is *not* the end of the directory. An exFAT directory ends
-  at a zero type byte and nowhere else, and the allocation bitmap and the up-case table are
-  behind that slot. A reader that treated a cleared in-use bit as a terminator would find
-  neither, on a perfectly conformant volume.
+The root directory has four slots, in this order:
 
-Reproducibility costs this family one input. The volume serial number is the only value a
-formatter would conventionally draw from the clock, and it is a `FormatOptions` field. An
-empty exFAT volume records no time anywhere. A label, a reserved slot, a bitmap and an
-up-case table have no time field between them.
+1. The volume label
+2. A reserved slot
+3. The entry that describes the allocation bitmap
+4. The entry that describes the up-case table
 
-A label is up to eleven UTF-16 *code units*. That is eleven characters only for characters
-the Basic Multilingual Plane holds, since an emoji is a surrogate pair and costs two. A
-label that does not fit is refused rather than cut short at a boundary that might fall
-inside a pair.
+If you read the directory yourself, note two things about the first two:
+
+- **A volume with no name still has a label entry**, with a character count of zero.
+  `VolumeLabel::UNNAMED` is that entry, and it's the default in `FormatOptions`. This crate always
+  writes a label entry.
+- **The reserved slot is a volume GUID entry with its in-use bit cleared**. Every implementation
+  writes it, and it is *not* the end of the directory. An exFAT directory only ends at a zero type
+  byte, and the allocation bitmap and the up-case table come after that slot. A reader that stopped
+  at a cleared in-use bit would find neither of them, on a perfectly conformant volume.
+
+To make the output reproducible, you only need to supply one value: the volume serial number, which
+is a field of `FormatOptions`. It's the only value that a formatter would normally take from the
+clock. An empty exFAT volume doesn't record a time anywhere, because a label, a reserved slot, a
+bitmap and an up-case table have no time fields.
+
+A label can be up to eleven UTF-16 *code units*. That's eleven characters only if they are all in
+the Basic Multilingual Plane. An emoji is a surrogate pair, so it takes two units. A label that
+doesn't fit is refused. It is never cut short, because the cut could fall inside a pair.
 
 ### Writing a populated volume
 
-The same call takes a tree. Every file becomes a *set* of directory entries covered by a
-single checksum. A set that was half written is therefore detectable rather than merely odd.
-That set is one file entry, one stream extension, and one name entry per fifteen UTF-16 code
-units.
+To add files, pass a tree to the same call. Every file becomes a *set* of directory entries: one
+file entry, one stream extension, and one name entry for every fifteen UTF-16 code units. A single
+checksum covers the whole set, so a reader can detect a set that was only half written.
 
 ```rust
 # extern crate ferrosys;
@@ -1893,62 +2011,76 @@ assert!(image.fidelity().is_faithful());
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-Three things about that are worth stating, because each is a place exFAT differs from the
-format it shares a name with.
+#### File names
 
-#### A name is stored whole
+A name can be up to 255 UTF-16 code units, and it's stored in the case you gave it. exFAT doesn't
+have a second, shortened name, so there's also no numeric tail to resolve a collision with.
 
-A name is up to 255 UTF-16 code units, in the case it was given. There is no second
-shortened name to derive, and no numeric tail to resolve a collision with. A name the format
-cannot hold is a typed refusal naming the path, never a truncation. Such a name is empty, is
-not UTF-8, is too long, or ends in a dot or a space. Or it carries a control code or one of
-the nine characters a driver interprets rather than stores.
+If the format can't store a name, you get a typed error that includes the path. The name is never
+truncated. A name is refused if any of these is true:
 
-#### Every stream is contiguous, and says so
+- It is empty.
+- It is not UTF-8.
+- It is too long.
+- It ends in a dot or a space.
+- It contains a control code, or one of the nine characters that a driver interprets and doesn't
+  store.
 
-A formatter builds a fresh filesystem in one pass with nothing to allocate around, so each
-stream that owns clusters sets `NoFatChain`. That flag tells a reader to follow its clusters
-in order and not consult the allocation table at all. The table therefore holds chains for
-three things only: the allocation bitmap, the up-case table, and the root directory. None of
-those has a flags field to declare anything with.
+#### Contiguous streams and `NoFatChain`
 
-The allocation *bitmap* is what records that a cluster is in use either way. Both come out
-of one planned allocation, rather than being maintained separately.
+A formatter builds a new filesystem in one pass and has nothing to allocate around. So every stream
+that has clusters is contiguous, and sets the `NoFatChain` flag. The flag tells a reader to follow
+the clusters in order, and not to use the allocation table at all.
 
-#### A time survives to ten milliseconds
+The table therefore only contains chains for three things: the allocation bitmap, the up-case table,
+and the root directory. None of those has a flags field where it could set `NoFatChain`.
 
-The creation and modification fields each carry a hundredths byte beside their packed date
-and time. An odd second is therefore not what a modification time loses. The access field
-has no such byte and is granular to two seconds. Each of the three carries a zone offset,
-and a volume this crate writes records that its times are UTC. The alternative encoding
-means "nobody said", and leaves a reader guessing a locality it has no way to know.
+Either way, the allocation *bitmap* records that a cluster is in use. The bitmap and the table both
+come from one planned allocation, so they aren't maintained separately.
 
-An instant outside 1980–2107 is refused rather than wrapped, for the reason the FAT family
-refuses one. A year that overflowed the field's seven bits would land in the 1980s and look
+#### Timestamp precision and range
+
+The creation and modification fields each have a hundredths byte beside their packed date and time,
+so they're precise to ten milliseconds. A modification time therefore keeps an odd second. The
+access field doesn't have that byte, so it's only precise to two seconds.
+
+Each of the three times has a zone offset, and a volume that this crate writes records that its
+times are UTC. The format can also leave the zone unspecified, but then a reader has to guess a time
+zone it has no way to know.
+
+A time outside 1980-2107 is refused, not wrapped around. The FAT family refuses one for the same
+reason. A year that overflowed the field's seven bits would turn into one in the 1980s and look
 entirely plausible.
 
-#### Two names one directory cannot hold
+#### Names that differ only in case
 
-exFAT compares names through the volume's own up-case table. A source carrying `README` and
-`readme` in one directory therefore describes a directory a driver cannot resolve. A
-driver's lookup has two answers and returns whichever it met first, leaving the other file
-unreachable by its own name. The pair is refused at the model boundary with both paths named.
+exFAT compares names through the volume's own up-case table. If your source has `README` and
+`readme` in one directory, both match the same lookup. A driver would return whichever it met first,
+and you couldn't open the other file by its own name. The writer refuses the pair when it builds the
+model, and the error gives both paths.
 
-The comparison is the *volume's* rather than an approximation of it. This crate's writer lays
-down `RECOMMENDED_UPCASE_TABLE` and folds through that same table. The comparison a driver
-will make is therefore one the writer computed rather than guessed. It matters in both
-directions. `ß` and `ss` fold apart on the volume where a host locale would fold them
-together. Refusing that pair would refuse a directory every driver reading it can
-resolve.
+This crate's writer compares names exactly as the *volume* does. It puts `RECOMMENDED_UPCASE_TABLE`
+on the volume and folds names through that same table, so it computes the comparison that a driver
+will make.
 
-#### What a volume cannot hold
+That matters in both directions. On the volume, `ß` and `ss` are different names, although a host
+locale would treat them as the same. If the writer refused that pair, it would refuse a directory
+that every driver can resolve.
 
-An exFAT entry set records a name, five attribute bits, three times, and two lengths. It has
-no field for an owner, a group, or permission bits. It has none for a symbolic link, a second
-name for a file, a device node, or an extended attribute.
+#### Fidelity and accepted loss
 
-A tree carrying one of those therefore loses something on the way in. A build that would
-lose anything is **refused** until the caller names what it accepts:
+An exFAT entry set records a name, five attribute bits, three times, and two lengths. It doesn't
+have a field for any of these:
+
+- An owner or a group
+- Permission bits
+- A symbolic link
+- A second name for a file
+- A device node
+- An extended attribute
+
+If your tree has one of those, writing it to exFAT loses something. A build that would lose anything
+is **refused** until you say which losses you accept:
 
 ```rust
 # extern crate ferrosys;
@@ -1982,62 +2114,78 @@ assert_eq!(plan.fidelity().count(Direction::Dropped, Property::Ownership), 1);
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-A property counts as lost when the value a read hands back is not the value that was stated.
-That is narrower than "the format has no field for it". A root-owned tree with `0644` files
-and `0755` directories goes in and comes back out unchanged. Those are exactly the values
-`Synthesis` fills in for a filesystem recording none, so it loses nothing and the report says
-so.
+A property only counts as lost if the value you read back is different from the value you gave. That
+covers less than "the format has no field for it". For example, a root-owned tree with `0644` files
+and `0755` directories comes back unchanged. Those are exactly the values that `Synthesis` fills in
+for a filesystem that doesn't record any. Nothing is lost, and the report says so.
 
-The one permission bit the format does carry is read-only. It clears the write bits of
-whatever mode a driver hands back, so a `0444` file survives too.
+exFAT does have one permission bit, which is read-only. It clears the write bits of whatever mode a
+driver returns, so a `0444` file survives too.
 
-A hard link is refused until `Property::Kind` is accepted. It is then written as a *second
-copy* of its file, and the report records the loss. The target is named inside the same
-source, so resolving it reads nothing this crate was not already given. What that costs is
-the file's size again, which is why `FormatPlan` exists. The
-report is readable before the destination is touched, so a caller finds out what a build
-will cost rather than discovering it.
+A hard link is refused until you accept `Property::Kind`. After that, it's written as a *second
+copy* of its file, and the report records the loss. The link's target is in the same source, so
+resolving it only reads what the crate already has. The copy does take up the file's size again.
+With `FormatPlan`, you can read the report and see what a build will cost before anything is written
+to the destination.
 
-`FormatPlan::fit` sizes a volume to hold a source, with a `Slack` of free
-clusters left in it, where `FormatPlan::new` is told the size. Under `ClusterSize::Auto` it
-takes the conventional cluster for the size it settles on, and a pinned cluster size is kept.
-The sizes between two steps of that cluster are searched in turn, smallest first. A tree of
-small files that fits below a step is fitted there.
+`FormatPlan::new` takes the size of the volume. If you'd rather have the size worked out for you,
+use `FormatPlan::fit`. It sizes a volume to store a source, with a `Slack` of free clusters left in
+it.
 
-### Writing over what was there before
+Under `ClusterSize::Auto`, `fit` uses the conventional cluster for the size it chooses. If you set a
+cluster size, it keeps yours. The conventional cluster size goes up in steps as volumes get larger.
+`fit` searches each range of sizes between two steps in turn, smallest first. If a tree of small
+files fits below a step, that's where it is fitted.
 
-A destination that held something reads the same as a fresh one once formatted. Two regions
-decide that. A directory's clusters past its last entry are written as zeros, which end the
-directory. The allocation bitmap is written whole, so a stale set bit cannot hold a cluster.
+### Formatting a used destination
 
-Some bytes no driver reads are written as well, because a prober reads them. Everything
-before the cluster heap is zeroed, including the gap where another format keeps its
-signature. So are the free clusters in the volume's last mebibyte, where some formats keep
-labels.
+If a destination already had something on it, the formatted volume reads the same as one on a fresh
+destination. Two regions make sure of that. The clusters of a directory past its last entry are
+written as zeros, which end the directory. The allocation bitmap is written whole, so an old set bit
+can't keep a cluster in use.
 
-The write goes down in five stages, in order. The first zeroes everything before the heap
-and the end of the volume, which invalidates both boot regions of whatever was there. The
-second writes the volume's contents. The backup boot region follows, then the main boot
-region, and the main boot sector goes last. Once the first stage is down, an interruption
-leaves the whole volume or nothing a driver mounts. One during the first stage leaves what
-was there, partly zeroed.
+The format also writes some bytes that no driver reads, because a prober does read them. Everything
+before the cluster heap is zeroed, including the gap where another format keeps its signature. The
+free clusters in the volume's last mebibyte are zeroed too, because some formats keep labels there.
 
-### Doing the I/O yourself
+The volume is written in five stages, in this order:
 
-`FormatPlan::stages` hands the same write back as pieces, for a caller that writes the
-destination itself. A piece is bytes the plan holds, a run of zeros, or a file's
-contents. Those are a range of a host file, a file in an image this crate reads, or a file
-declared by its length alone. Apply the stages in order, and make each durable
-before the next. Within a stage the pieces never share a sector, and they go down in any
-order.
+1. Everything before the heap, and the end of the volume, is zeroed. This invalidates both boot
+   regions of whatever was there.
+2. The volume's contents are written.
+3. The backup boot region is written.
+4. The main boot region is written.
+5. The main boot sector is written.
 
-Every piece starts on a sector boundary. A byte no piece covers lies in a free cluster, or
-past the recorded length of the stream that owns it, so nothing reads it. A caller writing
-whole sectors can therefore pad a piece's last sector with anything.
+If the write is interrupted after the first stage is down, you have either the whole volume or
+nothing that a driver mounts. If it's interrupted during the first stage, you have what was there
+before, partly zeroed.
 
-`FileContent::Declared` is how a file enters a plan without its bytes. The plan places it
-from its length, and its piece names it by the key the caller chose. A large image can then
-stream from a slow or asynchronous source, decompressing on the way.
+### Custom I/O with `FormatPlan::stages`
+
+If you want to write the destination yourself, `FormatPlan::stages` gives you the same write as a
+series of pieces. A piece is one of these:
+
+- Bytes that the plan has
+- A run of zeros
+- The contents of a file
+
+A file's contents are one of these:
+
+- A range of a host file
+- A file in an image that this crate reads
+- A file declared only by its length, whose bytes you supply
+
+Apply the stages in order, and make each one durable before you start the next. Within a stage, no
+two pieces share a sector, so you can write them in any order.
+
+Every piece starts on a sector boundary. Nothing reads a byte that no piece covers, because it's in
+a free cluster, or past the recorded length of its stream. If you write whole sectors, you can
+therefore pad a piece's last sector with anything.
+
+With `FileContent::Declared`, you can add a file to a plan without supplying its bytes. The plan
+uses the file's length to place it, and the piece identifies the file by a key that you chose. A
+large image can then stream from a slow or asynchronous source, and be decompressed on the way.
 
 ```rust
 # extern crate ferrosys;
@@ -2070,56 +2218,58 @@ assert_eq!(offset % u64::from(plan.layout().bytes_per_cluster), 0);
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-`FormatPlan::write_to` is these stages applied to a seekable sink. It refuses a plan holding
-a declared file of one byte or more, before touching the sink, since it has no bytes to put
-there. Every other
-family's writer reads a file's bytes itself, so each refuses a declared file when the plan is
-made.
+`FormatPlan::write_to` applies these stages to a seekable sink for you. It refuses a plan that has a
+declared file of one byte or more, because it doesn't have the bytes to write. The refusal comes
+before it touches the sink. In every other family, the writer reads a file's bytes itself, so it
+refuses a declared file when you make the plan.
 
 ### The up-case table
 
-exFAT compares names case-insensitively, and what that means is not a property of Unicode on
-the volume's behalf. It is a mapping the volume itself carries, in the cluster heap,
-described by a directory entry advertising the mapping's checksum. Two implementations agree
-about whether `README` and `readme` are one name exactly when they fold through the same
-table.
+exFAT names aren't case-sensitive, but Unicode doesn't decide which letters match. Each volume has
+its own mapping, stored in the cluster heap. A directory entry describes it and gives its checksum.
+Two implementations agree about whether `README` and `readme` are the same name exactly when they
+compare names through the same table.
 
-`exfat::ondisk::RECOMMENDED_UPCASE_TABLE` is the mapping the format recommends, which is what
-every current implementation writes and what this crate's formatter lays down. It is checked
-against `RECOMMENDED_UPCASE_CHECKSUM`, a value written down rather than derived. A table
-checked against arithmetic over its own bytes checks out however badly it was transcribed,
-the way a self-signed certificate proves nothing.
+`exfat::ondisk::RECOMMENDED_UPCASE_TABLE` is the mapping that the format recommends. Every current
+implementation writes it, and so does this crate's formatter.
 
-### The checksums
+The table is checked against `RECOMMENDED_UPCASE_CHECKSUM`, which is a value written down in the
+source and not calculated from the table. A checksum calculated from the table's own bytes would
+always match, however badly the table was transcribed. It would prove as little as a self-signed
+certificate does.
 
-Three structures in an exFAT volume carry a checksum and a fourth carries a hash.
-`exfat::ondisk` holds all four as pure functions:
+### Checksums and the name hash
+
+Three structures in an exFAT volume have a checksum, and a fourth has a hash. `exfat::ondisk` has
+all four as pure functions:
 
 - `boot_checksum`, over a boot region's own first eleven sectors.
-- `upcase_checksum`, over the case-folding table a volume carries.
+- `upcase_checksum`, over the volume's case-folding table.
 - `entry_set_checksum`, over a whole directory entry set.
 - `name_hash`, over an up-cased file name.
 
-Every one is a rotate-right-and-add over bytes, at 32 bits for the first two and
-16 for the last two.
+Every one of them rotates right and adds, byte by byte. The first two are 32 bits, and the last two
+are 16.
 
-Three bytes of the boot sector sit outside its checksum: the two of the volume's state flags
-and the one recording how full it is. A mounted driver rewrites them in place, and would
-otherwise have to recompute a checksum over eleven sectors to do it. `BOOT_CHECKSUM_SKIPS`
-names those offsets.
+The boot checksum leaves out three bytes of the boot sector. Two of them are the volume's state
+flags, and the third records how full the volume is. A mounted driver rewrites them in place. If the
+checksum covered them, the driver would have to recompute it over eleven sectors each time. The
+offsets are in `BOOT_CHECKSUM_SKIPS`.
 
-They are *stepped over* rather than summed as zero, which is a different answer on every
-volume. The accumulator rotates once per byte consumed. Three bytes skipped and three zero
-bytes summed therefore leave it in different states. That holds even where all three bytes
-are zero, which they are on every volume a format produces.
+If you compute this checksum yourself, *skip* those bytes. Don't add them as zeros, because that
+gives a different result on every volume. The accumulator rotates once for each byte it consumes, so
+skipping three bytes and adding three zero bytes leave it in different states. That's true even if
+all three bytes are zero, as they are on every volume that a format produces.
 
 ## Reading an exFAT volume
 
-`exfat::Reader` is this family's counterpart to the other two, and reads any conformant
-exFAT volume whatever wrote it. It parses both boot regions and verifies each against its
-own checksum. It finds the allocation bitmap and the up-case table by reading the root
-directory, and verifies every directory entry set's checksum and every name's hash. It
-follows both of the format's run shapes, and streams file contents:
+`exfat::Reader` is the exFAT version of the other two readers. It reads any conformant exFAT volume,
+whatever wrote it:
+
+- It parses both boot regions, and verifies each against its own checksum.
+- It reads the root directory to find the allocation bitmap and the up-case table.
+- It verifies the checksum of every directory entry set, and the hash of every name.
+- It follows both of the format's run shapes, and streams file contents.
 
 ```rust
 # extern crate ferrosys;
@@ -2142,116 +2292,116 @@ assert_eq!(reader.layout(), image.layout());
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-A `Node` carries no number, for FAT's reason: exFAT has no inodes and no second name for a
-file. Its `Storage` is the format's two run shapes and nothing else. That is a run of
-consecutive clusters the allocation table says nothing about, a chain through that table, or
-no allocation at all. Its `times` are an `Option`, the root directory having no entry and so
-no times to read.
+As in FAT, a `Node` has no number, because exFAT has no inodes and no second name for a file. Its
+`Storage` is one of these:
 
-### The run shape is declared, and the declaration is binding
+- A run of consecutive clusters, which the allocation table says nothing about
+- A chain through that table
+- No allocation at all
 
-A stream's own entry says whether its clusters are consecutive. Where it does, the format
-defines that stream's allocation table entries as meaningless. A reader must therefore
-follow the clusters in order, and must not consult them. That is not a shortcut a reader
-declines. A volume this crate writes leaves those entries free, so a reader that resolved
-them anyway would follow zeroes.
+Its `times` are an `Option`, because the root directory has no entry and so has no times to read.
 
-Both shapes reach one answer. A walk, a `lookup` and a `read_data` never ask which shape a
-file has. The two converge at the point an offset becomes a cluster. A file written
-contiguously and the same file rewritten as a chain therefore read back identically.
+### Contiguous runs and cluster chains
 
-### The two lengths
+A stream's own entry says whether its clusters are consecutive. If it says they are, the format
+defines that stream's allocation table entries as meaningless. A reader must then follow the
+clusters in order, and must not use the table. A volume that this crate writes leaves those table
+entries free, so a reader that used them anyway would follow zeros.
 
-An entry records how long a file is and how much of it has been written, and the two differ
-on volumes a driver wrote. A driver that extends a file allocates first and writes after.
-This crate's formatter never produces the state, because a format writes every byte it
-allocates. A card out of a camera routinely carries it, so it is reported at
-`Severity::Cosmetic` and a strict read carries on.
+You get the same result for both shapes. A walk, a `lookup` and a `read_data` never ask which shape
+a file has. The difference ends where an offset is turned into a cluster. A file that was written
+contiguously reads back the same after it's been rewritten as a chain.
 
-What a read hands back between the two is zeros. That region is allocated and nothing ever
-wrote it, so what is on the medium there is whatever it last held. Handing that back would
-leak it, and every driver answers the same way. A written length *past* the declared one
-is the pair contradicting itself rather than a state anything reaches, and that is
-structural.
+### `DataLength` and `ValidDataLength`
 
-### What bounds a declared length
+An entry records how long a file is, and how much of it has been written. The two can differ on a
+volume that a driver wrote, because a driver that extends a file allocates first and writes
+afterward.
 
-Both lengths are 64-bit fields an image supplies, and exFAT is the family where a bound on
-them exists and costs nothing. The format has no holes, so a stream's bytes *are* its
-allocation, and the cluster heap is what any of them could occupy.
+This crate's formatter never produces that state, because it writes every byte it allocates. A card
+from a camera routinely has it. So the reader reports it at `Severity::Cosmetic`, and a strict read
+continues.
 
-A length past the heap is refused as `ReadError::StreamPastHeap`. Under a lenient read the
-length the reader answers with is the heap's, so the bound narrows the number and not just
-the report. Without it, a `ValidDataLength` of zero beside a declared length of eight
-gibibytes is a volume that answers eight gibibytes of zeros. It answers them out of a
-sixteen-mebibyte image, without touching a cluster.
+The part between the two lengths reads as zeros. It's allocated, but nothing ever wrote to it, so
+the medium still has whatever was there before. Returning that would leak it, and every driver
+returns zeros too. If the written length is *past* the declared one, the two contradict each other.
+Nothing gets a volume into that state, so it's a structural deviation.
 
-A directory is bounded twice more. `exfat::MAX_DIRECTORY_BYTES` is the cap the format puts
-on one, and the writer is held to the same number. The traversal also stops at the
-end-of-directory marker, which is where the directory ends and where every driver stops. A
-directory of two entries declaring the rest of the heap therefore costs one cluster to read
-rather than a heap. A length is a number an image supplies. What it costs to believe one is
-not.
+### Limits on a declared length
 
-The whole-file cap a caller sets applies here as everywhere. `read_data` and `read_data_to`
-both refuse a file past `Limits::max_file_bytes` before a byte is produced.
+The image supplies both lengths as 64-bit fields. In exFAT, there's a natural limit on them, and
+checking it costs nothing. The format has no holes, so a stream's bytes *are* its allocation, and a
+stream can't be larger than the cluster heap.
 
-### The ranges the format states
+A length past the heap is refused as `ReadError::StreamPastHeap`. Under a lenient read, the reader
+gives the heap's length as the stream's length. The limit therefore applies to the number itself,
+and not just to the report. Without that limit, a sixteen-mebibyte image could make you read eight
+gibibytes of zeros. It would only need a `ValidDataLength` of zero and a declared length of eight
+gibibytes, and the read would never touch a cluster.
 
-The reader checks the structure first: every cluster reference, every chain, every checksum,
-and both run shapes. Beyond that it holds each recovered field to the range the format
-states for it. It reports the ones outside that range rather than acting on them. A volume
-is refused under `ReadPolicy::Strict`, and the deviation is collected under `Lenient`, at
-the severity the fault deserves.
+A directory has two more limits. `exfat::MAX_DIRECTORY_BYTES` is the maximum that the format sets,
+and the writer uses the same number. The traversal also stops at the end-of-directory marker, which
+is where the directory ends and where every driver stops. So if a directory has two entries but
+declares the rest of the heap, reading it costs one cluster and not a heap.
 
-| Field | What the format states | What a volume outside it reads as |
+Your own limit on file size works here as it does everywhere. `read_data` and `read_data_to` both
+refuse a file past `Limits::max_file_bytes` before they produce a byte.
+
+### Field ranges and their errors
+
+The reader checks the structure first: every cluster reference, every chain, every checksum, and
+both run shapes. After that, it checks each field against the range that the format gives for it. It
+reports a field outside its range, and doesn't act on it. Under `ReadPolicy::Strict`, the volume is
+refused. Under `Lenient`, the deviation is collected, at the severity that the fault deserves.
+
+| Field | What the format says | What you get for a volume outside it |
 |---|---|---|
-| `FileSystemRevision` | major 1, and a minor above 0 is to be honored | a major other than 1 is refused where the boot sector is judged, so the classifier and the reader answer together, and a minor this reader does not know is `UnknownMinorRevision` |
+| `FileSystemRevision` | major 1, and a minor above 0 is to be honored | a major other than 1 is refused when the boot sector is checked, so the classifier and the reader agree, and a minor this reader does not know is `UnknownMinorRevision` |
 | `DataLength` | at most the cluster heap, and for a directory at most `MAX_DIRECTORY_BYTES` and whole clusters | `StreamPastHeap`, `DirectoryTooLong`, `DirectoryLengthNotClusters` |
 | `FirstCluster` with a `DataLength` | a first cluster of zero means a length of zero, and the reverse | `StreamWithoutAllocation`, `AllocationWithoutLength`, and for a directory `DirectoryWithoutAllocation` |
 | `FileAttributes` | five bits defined, eleven reserved and zero | `ReservedAttributes` |
 | `AllocationPossible` | set on every stream extension | `AllocationNotPossible` |
-| The three times | a date the calendar has, and hundredths of 0 to 199 | `MalformedTimestamp`, naming which of the three |
-| `CharacterCount` | 0 to 11, and a label carries no `U+0000` | `LabelTooLong` past 11, and `LabelNulUnit` for a label holding a NUL, for which `volume_label` answers `None` rather than a name that is not one |
-| The label's characters | only those a name holds | `LabelForbiddenCharacter`, and the label is still handed back |
-| `NameLength` | the set carries exactly the name entries it needs, and the name ends where it says | `IncompleteEntrySet` short of them, `ExcessNameEntries` past them, and `NameRunsOn` where the unit after the name is not zero |
+| The three times | a date the calendar has, and hundredths of 0 to 199 | `MalformedTimestamp`, which says which of the three |
+| `CharacterCount` | 0 to 11, and a label contains no `U+0000` | `LabelTooLong` past 11, and `LabelNulUnit` for a label containing a NUL, for which `volume_label` returns `None` because the field is not a usable name |
+| The label's characters | only those a name can contain | `LabelForbiddenCharacter`, and you still get the label |
+| `NameLength` | the set has exactly the name entries it needs, and the name ends where it says | `IncompleteEntrySet` if there are too few, `ExcessNameEntries` if there are too many, and `NameRunsOn` if the unit after the name is not zero |
 | The root's own entries | one bitmap, one up-case table, one label | `DuplicateRootEntry` inside the root, `MisplacedRootEntry` outside it |
 | `ActiveFat` | set only on a volume with two allocation tables | `ActiveTableAbsent` |
-| `PercentInUse` | 0 to 100, or 255 for "not known" | a value between the two is its own remark, distinct from a percentage that is merely stale |
+| `PercentInUse` | 0 to 100, or 255 for "not known" | a value between the two gets its own remark, separate from the one for a percentage that is only out of date |
 | The extended boot signature | `0xAA550000` ending each of the eight sectors | `BadExtendedBootSignature`, once per region |
-| A table entry in a chain | never the bad-cluster mark | `BadClusterInChain`, named as that rather than as a cluster number that is too high |
+| A table entry in a chain | never the bad-cluster mark | `BadClusterInChain`, and not the error for a cluster number that is too high |
 
-### Names, and whose idea of case decides them
+### Names and case folding
 
-A name is up to 255 UTF-16 code units, carried fifteen at a time in the entries behind a
-file's stream extension, and reassembled whole.
+A name can be up to 255 UTF-16 code units. The entries after a file's stream extension store it,
+fifteen units at a time, and the reader puts it back together whole.
 
-**Every name the reader hands back is one a directory can hold**. A `.`, a `..`, or an empty
-name is `ReadError::HostileName` rather than an entry in the list. So is a path separator or
-a NUL. Each is refused at the one place an entry's bytes become a name. Nothing about the
-field rules any of them out. An exFAT name is UTF-16 and can spell anything, so a crafted volume
-can spell `..` in a perfectly well-formed set.
+**Every name you get back is one that a directory can contain**. A `.`, a `..`, or an empty name is
+`ReadError::HostileName` and doesn't appear in the list. The same goes for a name with a path
+separator or a NUL. The reader checks for all of these in the one place where an entry's bytes
+become a name. The field itself doesn't rule any of them out. An exFAT name is UTF-16 and can
+contain anything, so a crafted volume can put `..` in a perfectly well-formed set.
 
-Beside the name, the entry records a **hash of its up-cased form**. A driver compares that
-hash to skip a set without reassembling the name in it. The reader recomputes it.
+The entry also records a **hash of the name's up-cased form**. A driver compares that hash first, so
+it can skip a set without putting its name back together. The reader recomputes the hash and checks
+it.
 
-A wrong hash costs no data, and makes the file invisible to every driver that trusts the
-field. That is worse than corruption for being silent. It is a failure no checksum covers,
-since the set's own checksum is satisfied by a hash and a name that disagree.
+If the hash is wrong, no data is lost, but every driver that trusts the field can't see the file.
+That is worse than corruption, because it's silent. No checksum catches it either: the set's own
+checksum can be correct even if the hash and the name disagree.
 
-The folding both of those go through is **the volume's own**. `Reader::open` reads the
-up-case table out of the cluster heap and verifies it against the checksum its describing
-entry advertises. It decodes the table's run compression, and folds every comparison and
-every hash through it.
+Lookups and hashes both use **the volume's own** case folding. `Reader::open` reads the up-case
+table out of the cluster heap, and verifies it against the checksum in the entry that describes it.
+It then decodes the table's run compression, and uses the table for every comparison and every hash.
 
-A reader that folded through a table of its own would resolve names a driver does not, and
-miss names a driver finds. The difference is real rather than theoretical. A volume is free
-to fold every character past the first 128 its own way. The format fixes those 128, so a
-table folding ASCII otherwise is `UpcaseMandatoryMapping`, which a strict read refuses.
+A reader with its own table would find names that a driver doesn't, and miss names that a driver
+finds. This can happen in practice, because a volume is free to fold every character past the first
+128 in its own way. The format fixes those 128. A table that folds ASCII any other way is
+`UpcaseMandatoryMapping`, which a strict read refuses.
 
-A lookup reads a directory only as far as an exact match, as FAT's does, so
-`Limits::max_walk_entries` does not limit it. A name matched through the table reads on to
-the directory's end, since an exact match further on is the one returned.
+As in FAT, a lookup stops reading a directory at an exact match, so `Limits::max_walk_entries`
+doesn't limit it. If a name only matches through the table, the lookup reads on to the end of the
+directory. An exact match further on is the one it returns.
 
 ```rust
 # extern crate ferrosys;
@@ -2271,38 +2421,39 @@ assert!(reader.upcase().folded_units() > 0);
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-### What a volume must carry, and what is refused outright
+### Required structures and refused volumes
 
-The allocation bitmap and the up-case table are found by reading the root directory and
-nowhere else. A volume without one is a volume nothing can allocate in, or one whose names fold
-in a way nothing says. A strict open refuses it by name, as `ReadError::MissingResident`.
+The reader finds the allocation bitmap and the up-case table by reading the root directory, and
+looks nowhere else. If the bitmap is missing, nothing can allocate in the volume. If the table is
+missing, nothing says how its names fold. A strict open refuses either volume with
+`ReadError::MissingResident`, which says what is missing.
 
-A lenient open reads the tree, which needs neither. Without the table, or with one whose
-clusters cannot be followed, names fold in the 128 characters whose mapping the format fixes.
-Without the bitmap, `usage` is an error, since what is free is the bitmap's to say.
+A lenient open can still read the tree, which needs neither of them. If the table is missing, or its
+clusters can't be followed, names only fold in the 128 characters whose mapping the format fixes. If
+the bitmap is missing, `usage` returns an error, because only the bitmap says what is free.
 
-A volume recording **two allocation tables** is the transaction-safe variant, and is refused
-by name too. Which of the two is live is a flag rather than a convention. Treating such a
-volume as an ordinary one is therefore a coin toss dressed as an answer.
+A volume with **two allocation tables** is the transaction-safe variant, and it's refused too, with
+`ReadError::TexFat`. In that variant, a flag says which of the two tables is live, and there's no
+fixed convention. If the reader treated it as an ordinary volume, it would only be guessing which
+table to use.
 
 ### Checking an exFAT volume
 
-`scan` reads the whole volume under `ReadPolicy::Lenient` and collects every deviation
-rather than stopping at the first. What it checks is this:
+`scan` reads the whole volume under `ReadPolicy::Lenient`, and collects every deviation without
+stopping at the first. It checks:
 
 - Both boot regions against their checksums, and the backup against the main one.
 - The allocation table's two reserved entries.
 - Every entry set's checksum, and every name's hash.
-- The up-case table and the allocation bitmap themselves, where they sit in the heap.
-- A cluster two streams both occupy.
-- Every cluster the tree occupies, held against the allocation bitmap **in both
-  directions**.
+- The up-case table and the allocation bitmap themselves, where they are in the heap.
+- A cluster that two streams both occupy.
+- Every cluster the tree occupies against the allocation bitmap, **in both directions**.
 
-That last one is a cluster in use and reached by nothing, and a cluster a stream occupies
-that the bitmap calls free. The second of those is worth stating, because no checker reaches
-it. `fsck.exfat` objects only when a cluster a file *chains through* is marked free, and a
-stream declaring consecutive clusters chains through nothing. A bitmap and a tree that
-disagreed about an ordinary file would therefore pass a check on most of a volume.
+The last check finds clusters that the bitmap marks in use but that nothing in the tree occupies. It
+also finds clusters that a stream occupies but that the bitmap calls free. `fsck.exfat` only objects
+to the second kind if a file *chains through* the cluster, and a stream that declares consecutive
+clusters doesn't chain through anything. So on most of a volume, a bitmap and a tree could disagree
+about an ordinary file, and `fsck.exfat` would still pass the volume.
 
 ```rust
 # extern crate ferrosys;
@@ -2320,30 +2471,30 @@ assert!(!report.has_fatal(ReadPolicy::Strict));
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-Two states a driver leaves behind are reported and are not faults. They are a volume it had
-open and did not put down, and a medium error it recorded. Both are the format correctly
-recording something that happened. The volume is well-formed, and every field is what a
-driver is supposed to have written. A strict read of a card somebody pulled out of a reader
-therefore still succeeds.
+The scan also reports two states that a driver leaves behind, and neither is a fault. One is a
+volume that the driver had open and didn't cleanly unmount. The other is a medium error that the
+driver recorded. In both, the format is correctly recording something that happened. The volume is
+well-formed, and every field is what a driver is supposed to have written. So if somebody pulled a
+card out of a reader, a strict read of it still succeeds.
 
-Each message says what the bit means rather than which field held it. "The filesystem was
-not cleanly unmounted" sends a caller somewhere useful, and "`VolumeFlags` is `0x0002`" does
-not. It is the same sentence every family uses for the same state.
+Each message says what the bit means, not which field it was in. "The filesystem was not cleanly
+unmounted" tells you what to do next, and "`VolumeFlags` is `0x0002`" doesn't. Every family uses the
+same sentence for the same state.
 
 ## Reading a btrfs
 
-Behind the `btrfs` feature, `ferrosys::btrfs` reads the btrfs family. It is a different shape
-of module from the three above, because btrfs is a different shape of format. The others
-address storage directly, where **every address in a btrfs is logical** and something has to
-translate it.
+With the `btrfs` feature, `ferrosys::btrfs` reads the btrfs family. This module isn't laid out like
+the three above, because the format is different. The others address storage directly, but **every
+address in a btrfs is logical** and has to be translated to a place on the device.
 
-So this family has **two public entry points**, and they are the two layers the format has.
-`Volume` is the address space and the trees on it: which trees are there, what the chunk map
-says, and whether every block verifies. `Reader` is the filesystem view built on it: what is
-at this path, what it holds, and whether it is what was written.
+So there are **two public entry points**, one for each layer of the format:
 
-A caller extracting files wants the second. A caller looking at a damaged image wants the
-first, and folding them into one would hide a layer the on-disk format actually draws.
+- `Volume` is the address space and the trees in it. It tells you which trees there are, what the
+  chunk map says, and whether every block verifies.
+- `Reader` is the filesystem view, built on `Volume`. It tells you what is at a path, what it
+  contains, and whether that is what was written.
+
+To extract files, use `Reader`. To look into a damaged image, use `Volume`.
 
 ```rust,ignore
 # extern crate ferrosys;
@@ -2361,74 +2512,79 @@ for root in volume.tree_roots()? {
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-### The bootstrap, and why there is one path and not two
+### The bootstrap chunk array
 
-Finding the chunk tree needs the map that reading the chunk tree would build. The format
-breaks the circle in the superblock. The chunk items covering the chunk tree's own address
-are copied into it, as an array of key-and-chunk pairs. So opening a volume loads that
-array, translates the chunk root through it, reads the chunk tree, and has the whole map.
-That map is what `ChunkMap` holds, and what every read above it goes through.
+The chunk tree maps logical addresses to places on the device, but it has a logical address itself.
+To find it, you'd need the map that you get by reading it. The format solves this in the
+superblock, which has a copy of the chunk items that cover the chunk tree's own address. They are
+stored as an array of key-and-chunk pairs.
 
-There is exactly one translation, and the reason is worth stating because the shortcut is
-tempting. On a filesystem a formatter has just written, a chunk's logical start and its
-physical start are often close. They are close enough that arithmetic would appear to work.
-On a filesystem that has been balanced they are unrelated numbers.
+When you open a volume, the reader loads that array and uses it to translate the address of the
+chunk root. Then it reads the chunk tree, which completes the map. The map is a `ChunkMap`, and
+every later read goes through it.
 
-A shortcut would be right on every image this crate could produce, and wrong on half the
-images it is pointed at. The failure is not an error. It is a successful read of the wrong
-bytes.
+That is the only way the crate translates an address. On a newly formatted filesystem, a chunk's
+logical start and its physical start are often so close that simple arithmetic would appear to
+work. It would even be right on every image this crate can produce. But after a filesystem has been
+balanced, the two are unrelated numbers. The arithmetic would then read the wrong bytes, and
+nothing would report an error.
 
-A chunk whose stripes are *pieces* rather than whole copies is read from every place a piece
-is at. One striped over several is therefore refused by name. So is a profile word the format
-does not define, because nothing says what its stripes are. Neither is treated as though the
-first stripe were the chunk.
+In some chunks, the stripes are *pieces* of the data instead of whole copies. Reading one takes
+every place that has a piece, so the reader refuses a chunk that is striped over several, and the
+error says so. It also refuses a profile word that the format doesn't define, because nothing says
+what its stripes are. It never treats the first stripe as though it were the whole chunk.
 
-A chunk of one stripe is the whole run in order, and is read as that. The command
-`mkfs.btrfs -d raid0` writes one on a single device.
+If a chunk has just one stripe, that stripe is the whole run in order, and the reader reads it that
+way. The command `mkfs.btrfs -d raid0` writes one like this on a single device.
 
 ### The copies of the superblock
 
-The format defines **three** locations, which are 64 KiB, 64 MiB, and 256 GiB. It writes a
-copy at each one the device holds *all* of. `Volume::mirrors` says what was found at each.
-Opening a volume chooses the copy at the highest generation, which is the filesystem's own
-rule for which is live. Where the primary verifies, only copies of its own filesystem inside
-its device compete.
+The format defines **three** locations for the superblock, at 64 KiB, 64 MiB, and 256 GiB. It
+writes a copy at each one, if *all* of the copy fits on the device. `Volume::mirrors` tells you
+what was found at each location.
 
-Every copy is judged whether or not it is the one used, and the states are not one state:
+A volume is opened from the copy with the highest generation, which is the filesystem's own rule
+for which one is live. If the primary copy verifies, the others are only considered if they belong
+to the same filesystem and are inside its device.
+
+Every copy is checked, including the ones that aren't used. Each gets one of these states:
 
 | What was found | What it means |
 |---|---|
-| `OutsideDevice` | the device is not long enough to hold this copy, so the format wrote none |
-| `Truncated` | the device's own recorded length reaches it and the image in hand does not |
-| `Absent` | the bytes are readable and are not a superblock |
-| `Damaged` | a superblock whose checksum does not cover it |
-| `Misplaced` | a superblock recording a different location as its own |
-| `Present` | a superblock, at the transaction it records |
-| `Diverged` | a superblock at the live transaction that is not a copy of the live one |
-| `Foreign` | a superblock of another filesystem, as one written over a used device leaves |
+| `OutsideDevice` | The device isn't long enough for this copy, so the format wrote none |
+| `Truncated` | The device's recorded length includes this copy, but the image you have ends before it |
+| `Absent` | The bytes are readable and aren't a superblock |
+| `Damaged` | A superblock that doesn't match its checksum |
+| `Misplaced` | A superblock that records a different location as its own |
+| `Present` | A superblock, at the transaction it records |
+| `Diverged` | A superblock at the live transaction that isn't a copy of the live one |
+| `Foreign` | A superblock of another filesystem, as formatting a used device can leave |
 
-`Misplaced` is the one worth dwelling on. A superblock records where it lives, and that field
-is *inside* what its checksum covers. A copy written somewhere other than where it belongs
-therefore verifies perfectly, and still says the wrong thing about itself. That is what an
-image carved out of a disk at the wrong offset looks like, and no checksum can catch it.
+`Misplaced` is a problem that no checksum can catch. A superblock records where it is stored, and
+its checksum *covers* that field. If a copy is written somewhere else, it still verifies perfectly,
+even though its recorded location is wrong. You get this when an image is carved out of a disk at
+the wrong offset.
 
-Copies of one transaction hold the same bytes but for their checksum and the location each
-records, and one that differs anywhere else is `Diverged`. The log tree is the one exception. A
-Linux driver synchronizing a file between two transactions records the log in the first copy
-alone. A later copy that names no log is therefore `Present` beside a first that names one.
+Copies from the same transaction have the same bytes, except for their checksum and the location
+that each one records. A copy that differs anywhere else is `Diverged`. The only exception is the
+log tree. When a Linux driver synchronizes a file between two transactions, it records the log in
+the first copy only. So a later copy that has no log is still `Present`, even if the first copy has
+one.
 
-Under `ReadPolicy::Strict` a copy the device has room for that is anything but `Present` at
-the live generation is a refusal. Under `ReadPolicy::Lenient` the volume opens through the
-surviving copy and every state is reported. That is the reading a forensic look at a damaged
-filesystem wants.
+Under `ReadPolicy::Strict`, the open is refused if the device has room for a copy and that copy is
+anything but `Present` at the live generation. Under `ReadPolicy::Lenient`, the volume opens
+through the copy that survived, and reports the state of every one. Use the lenient policy to
+examine a damaged filesystem.
 
 ### Walking a tree
 
-Every tree in a btrfs has the same shape, so there is one engine and every tree is read
-through it. That shape is internal nodes of key-and-address pairs over leaves of key-and-data
-items. They are sorted by a 17-byte key of an object id, a one-byte type, and an offset the
-type decides the meaning of. A search goes straight to a key rather than scanning, which is
-what makes "the entries of this directory" one descent:
+Every tree in a btrfs has the same shape, so you read them all in the same way. The internal nodes
+have key-and-address pairs, and the leaves have key-and-data items. Everything is sorted by a
+17-byte key, made of an object id, a one-byte type, and an offset whose meaning depends on the
+type.
+
+A search goes straight to a key instead of scanning. That's why it takes only one descent to find
+the entries of a directory:
 
 ```rust,ignore
 # extern crate ferrosys;
@@ -2449,103 +2605,97 @@ let found = volume.tree(root).find_first(DiskKey::first_of(objectid::FS_TREE, It
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-An item type the format has grown since this release keeps its byte and answers `None` to
-`name`. That is deliberate, and it is the *opposite* of what an unknown feature bit gets. A
-feature bit is the format telling a reader in advance that it will not understand what
-follows. An unrecognized item is a record this reader has no opinion about, sitting beside
-records it does. A reader that refused what it could not name would refuse every filesystem
-that has been used.
+If the format adds an item type after this release, the key still has the type's byte, and `name`
+returns `None`. An unknown feature bit is refused, but an unknown item isn't. The feature bit is
+the format's warning that a reader won't understand what follows. An unknown item is just a record
+that this reader doesn't interpret, stored beside records that it does. Every filesystem that has
+been used has some, so a reader that refused them couldn't read any of those filesystems.
 
-### What bounds a walk
+### Checks on malformed trees
 
-An image that was crafted rather than formatted can describe a tree that is not one. Each
-way of doing so has its own guard:
+A crafted image can describe a tree that isn't really one. The reader has a check for each way of
+doing that:
 
-- **A count larger than the block holds** — checked against the room the block has, in the
-  units its own level says it holds.
-- **An item whose data escapes its leaf** — a leaf fills from both ends, so the data must
-  begin past the array describing it and end within the block. The arithmetic is 64-bit
-  whatever the target's pointer width is. A crafted offset therefore behaves the same on a
-  32-bit machine as on the one this was developed on.
-- **A leaf whose data is not packed** — every item's data abuts its neighbor's. Bounding each
-  item separately does not imply this, and the difference is a defect class. Data moved
-  within a leaf, with the offsets moved to match, leaves every item inside the block. It
-  also leaves every item pointing at bytes that are not its own.
-- **A block reached twice** — every address a descent visits is remembered.
-- **A child at the wrong height** — a child is exactly one level below its parent, and no
-  block sits above level 7, the highest the format defines. A descent therefore has a
-  decreasing measure independent of the visited set, and terminates whatever the addresses
-  say.
-- **Keys out of order** — a tree that is not sorted is not a tree, and a search over one
-  silently misses items rather than failing.
-- **A tree larger than the caller will hold** — `Limits::max_walk_entries` caps what one walk
-  visits.
+- **A count larger than the block has room for.** The count is checked against the room in the
+  block, in the units that the block's own level says it contains.
+- **An item whose data is outside its leaf.** A leaf fills from both ends, so the data must begin
+  after the array that describes it, and end within the block. The arithmetic is 64-bit on every
+  target, so a crafted offset behaves the same on a 32-bit machine as on a 64-bit one.
+- **A leaf whose data isn't packed.** Each item's data must be right next to its neighbor's.
+  Checking that each item is inside the block isn't enough. If data is moved within a leaf and the
+  offsets are changed to match, every item is still inside the block. But every item then points at
+  bytes that aren't its own.
+- **A block reached twice.** The reader remembers every address that a descent visits.
+- **A child at the wrong height.** A child is exactly one level below its parent, and no block is
+  above level 7, the highest the format defines. So a descent always ends, whatever the addresses
+  say, and doesn't depend on the list of visited blocks for that.
+- **Keys out of order.** The keys of a tree must be sorted. Otherwise a search would silently miss
+  items instead of failing.
+- **A tree larger than you allow.** `Limits::max_walk_entries` caps what one walk visits.
 
-Beside those, every block carries a checksum over itself. This crate recomputes each one from
-the bytes that came off the device, rather than from a value re-serialized through its own
-types. A structure whose coverage of a format is partial cannot reproduce a foreign tool's
-bytes. A verifier built on one would report every filesystem it did not write as damaged.
+Every block also has a checksum of itself. The reader computes it from the bytes that came off the
+device, never from a value that it has parsed and written out again. This crate's types don't cover
+every part of the format, so they can't always reproduce the bytes that another tool wrote. A
+checksum based on them would report every filesystem from another tool as damaged.
 
-A block also records its own logical address, the filesystem it belongs to, and the
-transaction that wrote it. All three are held against what the reader believed when it went
-to fetch it, the transaction against the one its parent's pointer records. Those are checks
-no checksum can make, for the same reason `Misplaced` is: the fields are inside what the
-checksum covers.
+A block also records its own logical address, the filesystem it belongs to, and the transaction
+that wrote it. The reader checks all three against what it expected when it fetched the block. For
+the transaction, that is the one recorded in the parent's pointer. As with `Misplaced`, a checksum
+can't find a mistake here, because it covers the fields themselves.
 
-A tree block in a mirrored block group has a copy in each stripe. A strict read refuses a
-block whose first copy fails those checks. A lenient read takes the next copy, failing only
-where every copy fails, and `scan` names the block and which copy served it. File data in a
-mirrored block group is read the same way, the checksum recorded for each sector deciding
-which copy of it holds.
+In a mirrored block group, a tree block has a copy in each stripe. A strict read refuses the block
+if its first copy fails those checks. A lenient read tries the next copy, and only fails if every
+copy does. `scan` then reports the block and the copy that was used. File data in a mirrored block
+group is read the same way. The checksum recorded for each sector decides which copy of it is good.
 
-Every place a lenient read goes on and a strict one stops is kept. `passed_deviations`, on
-the reader and on the volume beneath it, says what they were.
+A lenient read keeps a record of every place where a strict read would have stopped. To see them,
+call `passed_deviations` on the reader or on the volume beneath it.
 
-### What it refuses to read at all
+### Unsupported filesystems
 
-Some filesystems are entirely well-formed and beyond this reader. Each is refused by a
-name saying what it would take, rather than by an unexpected value:
+Some filesystems are entirely well formed, but this reader can't read them. It refuses each one
+with an error that says what reading it would take, not just that a value was unexpected:
 
-- An `incompat` feature bit outside `SUPPORTED_INCOMPAT`, named. One the format grew after
-  this release is given as its bit position instead.
-- A checksum algorithm outside the four the format defines, named by its number. Comparing
-  bytes against a digest this reader cannot produce would report every block of a healthy
-  filesystem as damaged.
-- A filesystem spanning more than one device. The image in hand is then a part of it rather
-  than the whole.
-- A chunk profile whose stripes are not copies, but for `raid0` over one stripe.
-- A file whose bytes are stored in an encoding this build has no decoder for. The refusal
-  names the algorithm and the Cargo feature that compiles its decoder.
+- **An `incompat` feature bit outside `SUPPORTED_INCOMPAT`.** The error gives the feature's name.
+  If the format added the feature after this release, it gives the bit's position instead.
+- **A checksum algorithm outside the four that the format defines.** The error gives its number.
+  This reader can't compute that checksum, so checking against it would report every block of a
+  healthy filesystem as damaged.
+- **A filesystem that spans more than one device.** The image you have is then only a part of it.
+- **A chunk profile whose stripes aren't copies.** The exception is `raid0` over one stripe.
+- **A file whose bytes are in an encoding that this build can't decode.** The error gives the
+  algorithm, and the Cargo feature that adds its decoder.
 
 ### Compressed extents
 
-The format stores a file's bytes as DEFLATE, LZO1X, or Zstandard where a mount or
-`mkfs.btrfs --compress` asks for it.
-Each is a Cargo feature: `zlib`, `lzo`, `zstd`. What a build carries decides two different
-things, and the difference is the format's rather than this crate's:
+btrfs can store a file's bytes as DEFLATE, LZO1X, or Zstandard, if a mount or
+`mkfs.btrfs --compress` asks for it. Each decoder is a Cargo feature: `zlib`, `lzo`, or `zstd`. If
+your build is missing one, the format decides whether you lose a file or the whole filesystem:
 
-- **A file** stored with an algorithm this build cannot decode is refused by name
-  (`ReadError::UnsupportedCompression`), and every other file on the filesystem reads.
-- **A filesystem** advertising LZO or Zstandard in its `incompat` word cannot be opened at all
-  without that decoder. The word is the format saying in advance that a reader without it will
-  misread what follows. DEFLATE sets no such bit, because every reader of this format has
-  always understood it, so a filesystem using it opens either way.
+- **A file.** If a file is stored with an algorithm that this build can't decode, that file is
+  refused with `ReadError::UnsupportedCompression`, which gives the algorithm. You can still read
+  every other file on the filesystem.
+- **A filesystem.** If a filesystem has LZO or Zstandard in its `incompat` word, you can't open it
+  at all without that decoder. The bit is the format's warning that a reader without the decoder
+  will misread what follows. DEFLATE has no such bit, because every reader of this format has
+  always understood it. A filesystem that uses it opens either way.
 
-Verification needs none of them, and the reason is worth knowing. The checksums cover the
-bytes **on the volume**, so `verify_data` checks a compressed extent without expanding it.
+You don't need any decoder to verify a file. The checksums cover the bytes **on the volume**, so
+`verify_data` checks a compressed extent without expanding it.
 
-A record's declared expansion is a number the image supplied, and it is the size of a buffer.
-It is held to what the format compresses in, which is 128 KiB, before a byte is allocated for
-it. A record claiming more is refused. An inline record's stream is undone into a whole sector's
-room, as a kernel compresses one, and the file is its first `ram_bytes`. A regular extent's
-stream needs to reach only the file's end, which is where `mkfs.btrfs --compress` stops one.
-A stream that stops before a byte the file reads is refused.
+Each compressed record says how large it is when expanded, and that number comes from the image.
+The format compresses at most 128 KiB at a time, so the reader refuses a record that claims more,
+before it allocates a buffer.
+
+A kernel compresses a whole sector for an inline record, so the reader makes room for a whole
+sector when it expands the stream. The file is the first `ram_bytes` of the result. For a regular
+extent, the stream only has to get to the end of the file, which is where `mkfs.btrfs --compress`
+stops it. If a stream stops before a byte that the file reads, the reader refuses it.
 
 ### The filesystem view
 
-`Reader` is the layer that reads those items as files. Opening one reads the volume and then
-the root tree. The root tree is what says how many subvolumes there are, and where each one's
-tree begins:
+`Reader` turns those items into files. When you open one, it reads the volume and then the root
+tree. The root tree says how many subvolumes there are, and where each one's tree begins:
 
 ```rust,ignore
 # extern crate ferrosys;
@@ -2565,116 +2715,140 @@ reader.verify_data(&node)?;
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-An inode is **a subvolume and a number together**, which is what `Node` carries. Inode 256,
-a subvolume's root directory, exists in every subvolume, and they are different directories.
-A reader keyed on the number alone would therefore hand back one for the other.
+A `Node` has **both a subvolume and an inode number**, and you need the two together to identify an
+inode. Every subvolume has an inode 256, for example. It is the subvolume's root directory, so it's
+a different directory in each one.
 
-A directory holds every entry twice on purpose. One is a `DIR_ITEM` keyed by the hash of the
-name, which is what `lookup` descends to. The other is a `DIR_INDEX` keyed by the entry's
-sequence number, which is the order `read_dir` lists in. Each is used for what it is keyed
-for. There is no `.` or `..` entry to filter out, because btrfs stores neither.
+btrfs stores every directory entry twice, and the reader uses each copy for what it's good at:
 
-A directory entry whose location names a `ROOT_ITEM` rather than an inode, and which the
-subvolume's backref names, is **where a subvolume is mounted**. Stepping through it
-continues in another tree entirely. A walk crosses those seams, so what it yields is every
-name in the filesystem rather than every name in one tree. Any other entry naming a
-subvolume is the one a snapshot keeps for a nested subvolume. It reads as an empty directory
-whose `Node::stub` is true.
+- A `DIR_ITEM` is keyed by the hash of the name. `lookup` goes straight to it.
+- A `DIR_INDEX` is keyed by the entry's sequence number. `read_dir` lists entries in that order.
 
-The backref is therefore the one way to a subvolume's files. It can lead to no entry naming the
-subvolume. Every entry that does then reads as empty, and the files are gone from the read with
-nothing said. So opening a filesystem holds each subvolume to it. A strict open refuses the
-filesystem, and a lenient one enters the subvolume at the entry that names it. The same goes
-for a subvolume whose tree holds no root directory, which a lenient read shows as empty.
+There are no `.` or `..` entries to filter out, because btrfs doesn't store them.
 
-The two copies of an entry say the same thing. A strict `read_dir` or walk refuses an entry only
-one of them holds, or whose copies name two different things. The refusal is
-`ReadError::EntryCopies`. A strict `lookup` refuses in the same way one it finds that the
-directory does not list the same. A name with no `DIR_ITEM` is one `lookup` does not find.
+An entry can also point to a subvolume. Its location is then a `ROOT_ITEM` instead of an inode. If
+the subvolume's backref names that entry, the entry is **where the subvolume is mounted**, and the
+path continues in another tree. A walk follows these entries, so you get every name in the
+filesystem, not just every name in one tree.
 
-A lenient read records the disagreement, lists what the `DIR_INDEX` says, and looks up what the
-`DIR_ITEM` says. `scan` reports it with the name.
+Any other entry that points to a subvolume is one that a snapshot keeps for a nested subvolume. It
+reads as an empty directory, and its `Node::stub` is true.
 
-An entry also records what type of file it names. A strict read refuses one that disagrees
-with the inode. A lenient read takes the inode's word, and passes over a name that leads to
-no inode at all.
+The backref is therefore the only way to a subvolume's files. If it leads to no entry for the
+subvolume, every entry for that subvolume reads as empty. Its files would be missing, and nothing
+would say so. So the reader checks each subvolume when you open the filesystem. A strict open
+refuses one that fails this check, and a lenient open enters the subvolume at the entry that names
+it. The same check covers a subvolume whose tree has no root directory, which a lenient read shows
+as empty.
 
-A run of a file that was never written reads back as zeros, and the format spells that two
-ways. With `no-holes` there is no extent record at all, and a reader has to notice the
-absence. Without it there is a record whose extent address is zero, and a run no record
-covers is damage. An inode also counts the bytes its extents hold, which is how a missing
-record shows on a filesystem with `no-holes`. A strict read refuses a file whose records
-cover less or more than that count, as `ReadError::ExtentBytes`. A lenient one records it and
-reads the run as zeros, and `scan` reports it.
+The two copies of an entry must agree. A strict `read_dir` or walk refuses an entry that has only
+one copy, or whose copies name two different things, with `ReadError::EntryCopies`. A strict
+`lookup` refuses an entry in the same way if the directory doesn't list the same one. If a name has
+no `DIR_ITEM`, `lookup` doesn't find it.
 
-A preallocated extent reads back as zeros too, because handing back what is on the volume
-there would be handing back another file's deleted bytes.
+A lenient read records the disagreement and goes on. It lists what the `DIR_INDEX` says, and looks
+up what the `DIR_ITEM` says. `scan` reports the disagreement with the name.
 
-### What data checksums buy
+An entry also records the type of its file. A strict read refuses an entry whose type disagrees
+with the inode. A lenient read uses the inode's type, and skips a name that leads to no inode at
+all.
 
-btrfs keeps a checksum per sector of every data extent in a tree of its own.
-`Reader::verify_data` is what holds a file's bytes against them. The algorithm is the one
-the filesystem was formatted with: crc32c, xxhash64, SHA-256, or BLAKE2b. The reader
-computes all four, for its metadata and its data alike.
+If a run of a file was never written, it reads back as zeros. The format records such a run in one
+of two ways:
 
-**No other family in this crate can make this check**. ext4 checksums its metadata and not
-its data, and neither FAT nor exFAT checksums anything. A file whose bytes decayed on the
-medium sits under trees that are entirely well-formed, and verifies perfectly at every level
-but this one.
+- With the `no-holes` feature, there is no extent record at all, so the reader has to notice the
+  gap.
+- Without it, there is a record whose extent address is zero. A run that no record covers is
+  damage.
 
-Four kinds of run are skipped, each for a reason the format states. An inline record's bytes
-sit in a leaf, whose own checksum covers them. A hole and a preallocated extent hold nothing
-to check, and a file whose inode carries `NODATASUM` has no
-checksums recorded at all.
+An inode also counts the bytes that its extents contain. With `no-holes`, that count is how a
+missing record shows up. A strict read refuses a file whose records cover more or less than the
+count, with `ReadError::ExtentBytes`. A lenient read records the difference and reads the run as
+zeros, and `scan` reports it.
 
-A run with no checksum recorded is reported rather than passed. Treating a missing record as a
-pass would make the whole check vacuous on the one image it most matters for. A checksum
-recorded under a preallocated extent is the reverse. The run was written, and the zeros it
-reads as are not what the file holds. That too is a refusal.
+A preallocated extent reads back as zeros too. The volume has another file's deleted bytes there,
+so the reader doesn't return them.
+
+### Data checksums
+
+btrfs has a checksum for each sector of every data extent, in a tree of its own. To check a file's
+bytes against them, call `Reader::verify_data`. The algorithm is the one the filesystem was
+formatted with: crc32c, xxhash64, SHA-256, or BLAKE2b. The reader computes all four, for metadata
+and for data.
+
+**No other family in this crate can make this check**. ext4 checksums its metadata but not its
+data, and neither FAT nor exFAT checksums anything. If a file's bytes decay on the medium, the
+trees above it are still well formed, and every check passes except this one.
+
+`verify_data` skips four kinds of run:
+
+- An inline record. Its bytes are in a leaf, and the leaf's own checksum covers them.
+- A hole, which has nothing to check.
+- A preallocated extent, which has nothing to check either.
+- A run of a file whose inode has `NODATASUM`. No checksums are recorded for it at all.
+
+If a run should have a checksum and none is recorded, that is an error, not a pass. Otherwise, the
+check would say nothing about the one image where it matters most. The opposite is an error too: a
+checksum recorded under a preallocated extent. It means that the run was written, so the zeros you
+read aren't what the file contains.
 
 ### Scanning a whole filesystem
 
-`Reader::scan` walks every tree and reports rather than stopping, which is what a caller asking
-"is anything wrong with this image" wants. Four of what it reports are described here.
+`Reader::scan` walks every tree, and reports what it finds instead of stopping. Use it to ask
+whether anything is wrong with an image. Four of the things it reports are described here.
 
-**A live log tree**. A filesystem that was not cleanly unmounted has a nonzero `log_root`, and
-the committed trees are stale with respect to it. The btrfs reader never replays a log tree,
-so what it reads is the last committed transaction. The finding says so, after the sentence
-every family uses for a filesystem left mounted.
+#### A live log tree
 
-Its grade is conformance, the one a strict open refuses at. Every byte read is trustworthy, and the filesystem holds writes this reader
-does not hand back. The message says what is *missing* rather than which field held an
-unexpected value.
+If a filesystem wasn't cleanly unmounted, its `log_root` isn't zero, and the committed trees are
+out of date compared with the log. The btrfs reader never replays a log tree, so what you read is
+the last committed transaction. The finding says so, after the sentence that every family uses for
+a filesystem left mounted.
 
-**A tree block read through a later copy**. Its first copy failed its checks, so a lenient
-read took the next one. The finding names the block and the copy that served it, at the
-integrity severity, since one copy of the filesystem's own metadata is damaged.
+Its severity is conformance, which is where a strict open refuses. Every byte you read is
+trustworthy, but the filesystem has writes that this reader doesn't return. The message says what
+is *missing*, not which field had an unexpected value.
 
-**An item type this reader has no opinion about**. Skipped, counted, and named, one finding per
-type with the count. A used filesystem carries thousands of records of a handful of types
-nothing here interprets. A report with one entry per record is a report nobody reads.
+#### A tree block read through a later copy
 
-**A name recorded on one side alone**. A directory lists the inode an entry names, and the inode
-records the directory, the place and the name. An entry whose inode does not record it is named,
-and so is a record no entry answers. An inode that records no name at all is named as well,
-unless the filesystem lists it as being deleted. A file unlinked while open leaves one of those
-until the last handle on it closes.
+If the first copy of a tree block fails its checks, a lenient read uses the next one. The finding
+gives the block and the copy that was used. Its severity is integrity, because one copy of the
+filesystem's own metadata is damaged.
 
-A finding from this family carries no byte offset, and that is deliberate. Every address it
-reports is logical, and the byte one sits at is on the far side of the chunk map. A finding
-with no offset is honest. One carrying a logical address multiplied by something would name a
-byte that is nothing in particular.
+#### An unknown item type
+
+The scan skips an item type that this reader doesn't interpret. It reports each such type once,
+with its name and a count. A used filesystem has thousands of these records, but only a handful of
+types. A report with one line for each record would be too long to read.
+
+#### A name recorded on only one side
+
+A directory lists the inode that each entry points to, and the inode records the directory, the
+place and the name. The scan reports an entry if its inode doesn't record it, and a record if no
+entry matches it. It also reports an inode that records no name at all, unless the filesystem lists
+the inode as being deleted. A file that was unlinked while open leaves an inode like that until the
+last handle on it closes.
+
+#### Addresses in findings
+
+A btrfs finding has no byte offset. Every address it reports is logical, and you'd have to go
+through the chunk map to find the byte. So don't read an address in a finding as an offset into the
+image.
 
 ### Planning a layout
 
-`ferrosys::btrfs::plan_layout` answers, as a pure function, where every chunk of a btrfs of a
-given shape sits. It takes a volume length, a sector and node size, and how each kind of
-block group is replicated. It also takes the feature words, the checksum algorithm, and how
-much content the filesystem will be given.
+`ferrosys::btrfs::plan_layout` works out where every chunk of a btrfs goes. It is a pure function,
+and you give it:
 
-It returns every chunk in ascending logical order with the device offset of each copy. It
-returns which superblock locations the device has room for, and a bound on the metadata the
-whole of it spends.
+- The length of the volume
+- The sector size and the node size
+- How each kind of block group is replicated
+- The feature words
+- The checksum algorithm
+- How much content the filesystem will get
+
+It returns every chunk in ascending logical order, with the device offset of each copy. It also
+returns which superblock locations the device has room for, and an upper bound on the metadata that
+the whole filesystem uses.
 
 ```rust
 # extern crate ferrosys;
@@ -2704,34 +2878,31 @@ assert!(minimum_volume_bytes(Profile::Dup, Profile::Single) > (100 << 20));
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-Two things it does that are worth knowing about.
+#### Features with prerequisites
 
-**It refuses a feature whose prerequisites were not asked for**. Recording block groups in a
-tree of their own is defined only for a filesystem that meets two conditions. That
-filesystem also keeps free space in a tree, and records holes by their absence. Asking for
-the first without the other two is a
-`GeometryError::FeatureIncoherent` naming what is missing. It is not a layout quietly built
-without the feature its caller named. A filesystem built without a feature it was described
-as having is a filesystem other than the one that was asked for.
+**The planner refuses a feature if you didn't ask for its prerequisites**. A tree of block groups,
+for example, has two. The filesystem must also keep free space in a tree, and record holes by their
+absence. If you don't ask for both, the error is `GeometryError::FeatureIncoherent`, which says
+what is missing. The planner never quietly builds a layout without a feature that was asked for.
 
-**The first mebibyte holds no chunk, and on a filesystem with replicated metadata neither does
-the span after it**. The first is the format, since a superblock lives at 64 KiB. The second
-is unallocated space a driver allocates from later. It allocates from it exactly as it
-allocates from the space past the last chunk. The layout carries it so that a planned
-filesystem and one the format's own tooling produces put the same chunk at the same
-address.
+#### Space without chunks
+
+**The first mebibyte has no chunk in it. If the metadata is replicated, neither does the span after
+it.** The format requires the first, because a superblock is at 64 KiB. The second is unallocated
+space. A driver allocates from it later, exactly as it does from the space past the last chunk. The
+layout includes this span so that each chunk is at the same address as in a filesystem that the
+format's own tooling makes.
 
 ### Writing one
 
-`ferrosys::btrfs::format` turns a source tree and a plan into bytes. What comes out is a
-complete btrfs:
+`ferrosys::btrfs::format` turns a source tree and a plan into bytes. You get a complete btrfs:
 
-- Ten trees, and one more per subvolume. The ten are the chunk, device, extent, root,
-  filesystem, checksum, UUID, free-space, block-group, and data-relocation trees. A request
-  that clears `free-space-tree` or `block-group-tree` leaves that tree out.
-- Every block checksummed.
-- Every allocated block recorded in the extent tree, with the tree that owns it.
-- A checksum beside every sector of file data, in the algorithm the plan names.
+- Ten trees, and one more for each subvolume. The ten are the chunk, device, extent, root,
+  filesystem, checksum, UUID, free-space, block-group, and data-relocation trees. If your request
+  clears `free-space-tree` or `block-group-tree`, that tree is left out.
+- A checksum for every block.
+- A record of every allocated block in the extent tree, with the tree that uses it.
+- A checksum for every sector of file data, in the algorithm that the plan gives.
 - Every superblock copy the device has room for, written last.
 
 ```rust
@@ -2773,11 +2944,11 @@ reader.verify_data(&node)?;
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-An empty filesystem is `TreeBuilder::new()`, which is a source with no entries in it.
+For an empty filesystem, use `TreeBuilder::new()` as the source, with no entries in it.
 
-What the geometry must be is `FormatOptions::plan`, and a feature word has a method of its
-own. The smallest volume depends on how metadata is replicated. It is 109 MiB where
-metadata is kept twice, which is the default, and 45 MiB where it is kept once:
+To choose the geometry, use `FormatOptions::plan`. The feature words have a method of their own.
+The smallest volume depends on how the metadata is replicated. It is 109 MiB if metadata is kept
+twice, which is the default, and 45 MiB if it is kept once:
 
 ```rust
 # extern crate ferrosys;
@@ -2810,33 +2981,38 @@ assert_eq!(reader.volume().checksum_type(), ChecksumType::Sha256);
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-`format_to` streams the same bytes into any `Write + Seek` destination instead of collecting
-them. Only the blocks the filesystem occupies are written and nothing is read back, so a file
-destination stays sparse. An empty btrfs is a few hundred kibibytes of metadata whatever the
-volume's length. What a format costs beyond the file data therefore does not grow with the
-volume at all.
+`format_to` writes the same bytes to any `Write + Seek` destination, instead of collecting them. It
+only writes the blocks that the filesystem uses, and reads nothing back, so a file destination
+stays sparse. An empty btrfs is a few hundred kibibytes of metadata, whatever the volume's length.
+So apart from the file data, a larger volume doesn't cost any more to format.
 
-`FormatPlan::fit` sizes a filesystem to hold a source instead, never below its
-profiles' minimum. Its `Slack` is room for file data. That is the space left in the data
-chunks, and the device space no chunk claims shared out between the data profile's copies.
+To size a filesystem to its source, use `FormatPlan::fit`. The result is never smaller than the
+minimum for its profiles. Its `Slack` is room for file data. That is the space left in the data
+chunks, plus the device space that no chunk uses, shared out between the data profile's copies.
 
-A source holding what `btrfs check` refuses is refused before the destination opens. That is
-a link target that is empty, holds a NUL, or is a sector or longer. A target of 4096 bytes
-or more is refused at any sector size, being longer than a path. It is also a name
-holding a NUL, or an attribute name past 255 bytes. So is a device number wider than its
-field, and more names sharing a hash than one record joins.
+Some things that a source can describe would fail `btrfs check`. The writer refuses these before it
+opens the destination:
 
-**One transaction, and nothing is ever rewritten**. A filesystem written here is at
-`btrfs::GENERATION` and stops, which is what makes the whole of it decidable before the first
-byte is placed. Two consequences are visible in the result, and are properties rather than
-accidents. Every block group is filled from its start, and left with a single run of free
-space. Every tree's leaves are packed full in key order.
+- A link target that is empty, contains a NUL, or is a sector or longer
+- A name that contains a NUL
+- An attribute name longer than 255 bytes
+- A device number wider than its field
+- More names sharing one hash than a single record can join
+
+A link target of 4096 bytes or more is refused at any sector size, because it is longer than a path
+can be.
+
+**The writer uses one transaction, and never rewrites anything**. The filesystem is at
+`btrfs::GENERATION` and stops there, so everything can be decided before the first byte is placed.
+You can see this in the result in two ways, and both are by design. Every block group is filled
+from its start, and left with a single run of free space. The leaves of every tree are packed full,
+in key order.
 
 ### Subvolumes
 
-A subvolume is a filesystem tree of its own inside the same address space. It is the layout
-every distribution that defaults to btrfs expects. A caller names which of the source's
-directories become one, by path:
+A subvolume is a separate filesystem tree in the same address space. Every distribution that
+defaults to btrfs expects a layout with subvolumes. You choose which directories of the source
+become one, by path:
 
 ```rust
 # extern crate ferrosys;
@@ -2870,19 +3046,20 @@ assert_eq!(reader.read_data(&node)?, b"ferrosys\n");
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-A subvolume root is still a directory. The source declares it as one, and the request says
-which of those directories becomes the root of a tree of its own. A hard link cannot span two
-of them, and no btrfs holds one. A source that names one is therefore refused rather than
-written as a copy.
+The root of a subvolume is still a directory. Your source declares it as one, and the request turns
+it into the root of its own tree. A hard link can't span two subvolumes, and no btrfs has one that
+does. If a source has one, the writer refuses it instead of writing a copy.
 
 ## Reading an APFS container
 
-Behind the `apfs` feature, which the default build leaves out, `ferrosys::apfs` reads APFS.
-An APFS partition holds one container, and the container lists up to a hundred volumes.
-Each volume is a filesystem of its own, with its own tree of files and its own inode
-numbers, and none is inside another. So the family has two entry points. `Container` is the
-pool of blocks: its newest whole checkpoint, its object map, and every volume it lists.
-`Reader` is one volume read as files.
+With the `apfs` feature, which isn't in the default build, `ferrosys::apfs` reads APFS. An APFS
+partition has one container, and the container lists up to a hundred volumes. Each volume is a
+separate filesystem, with its own tree of files and its own inode numbers, and none is inside
+another. So there are two entry points:
+
+- `Container` is the pool of blocks: its newest whole checkpoint, its object map, and every volume
+  it lists.
+- `Reader` is one volume, read as files.
 
 ```rust,no_run
 # extern crate ferrosys;
@@ -2904,39 +3081,47 @@ for entry in reader.walk()? {
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-Every object the read reaches is verified by its checksum. It is held to the reference that
-reached it: its type, the identifier it records as its own, and the transaction that wrote
-it. A tree node's first key is held to its parent's key for it. An incompatible feature this
-crate does not read is refused, a sealed volume and a Fusion container among them. So are an
-encrypted volume, one whose encryption is changing, a pending revert, and names keyed without
-a hash. Each refusal names what it would take to read it.
+The reader verifies the checksum of every object it reads. It also checks three things against the
+reference that led to the object. They are the object's type, the identifier it records as its own,
+and the transaction that wrote it. The first key of a tree node is checked against the parent's key
+for it.
 
-A container keeps its last few checkpoints, and `Container` opens at the one macOS mounts. That is
-the newest whose objects all verify: the space manager, the reaper, the free queues, the object
-map and the volume superblocks.
-`Container::passed_over` names each newer one and why it is not the live one, and a scan reports
-it. Where every checkpoint reaches damage, the newest is the one that is read.
+The reader refuses these, and each error says what reading it would take:
 
-A path component finds the entry whose stored name is exactly it, or else the one the volume
-takes to be the same name. Two names are the same where their canonical decompositions are,
-case-folded on a volume whose names fold case.
+- An incompatible feature that this crate doesn't read, such as a sealed volume or a Fusion
+  container
+- An encrypted volume, or one whose encryption is changing
+- A pending revert
+- Names keyed without a hash
 
-A file's content is its data stream's extents. A hole is an extent at block zero and reads as
-zeros, and a window no extent covers is refused.
+A container keeps its last few checkpoints, and `Container` opens at the one that macOS mounts.
+That is the newest one whose objects all verify: the space manager, the reaper, the free queues,
+the object map and the volume superblocks. `Container::passed_over` lists each newer one and why it
+isn't the live one, and a scan reports it. If every checkpoint leads to damage, the reader uses the
+newest.
 
-A file macOS compressed keeps its content after its compression header or in its resource fork
-instead, and is read through that. The header is followed by one chunk, or the fork by a chunk
-table and then each 64 KiB chunk. Each chunk is a zlib, LZVN, LZFSE or LZBITMAP stream, read
-under that algorithm's feature. Or it is the content itself after the marker byte `0xCC`, which
-every build reads.
+When you look up a path, each component finds the entry whose stored name is exactly the same. If
+there is none, it finds the one whose name the volume treats as the same. Two names are the same if
+their canonical decompositions are. On a volume whose names fold case, the decompositions are
+case-folded first.
 
-A compression type this build does not decode is refused by its number rather than read as the
-file's empty data stream. Where a feature compiles its decoder, the refusal names that feature. A
-chunk holding an LZFSE block of a kind the decoder does not read is refused the same way, as
-`ReadError::UnsupportedChunk`.
+A file's content is the extents of its data stream. A hole is an extent at block zero, and reads as
+zeros. If you read a window that no extent covers, the read is refused.
 
-A volume's snapshots are views of it. `snapshots` lists them, and a volume opened at one
-reads as that snapshot keeps it:
+If macOS compressed a file, its content is after the compression header or in the resource fork
+instead, and the reader gets it from there. The header is followed by just one chunk. A resource
+fork has a chunk table, and then each 64 KiB chunk. A chunk is stored in one of two ways:
+
+- As a zlib, LZVN, LZFSE or LZBITMAP stream, which needs that algorithm's feature
+- As the content itself, after the marker byte `0xCC`, which every build reads
+
+If your build can't decode a compression type, the reader refuses the file, and the error gives the
+type's number. It doesn't fall back to the file's data stream, which is empty. If a feature adds
+the decoder, the error says which one. The reader also refuses a chunk with an LZFSE block of a
+kind that the decoder doesn't read. That error is `ReadError::UnsupportedChunk`.
+
+A snapshot is a view of a volume. To list a volume's snapshots, call `snapshots`. If you open the
+volume at one of them, it reads the way that snapshot keeps it:
 
 ```rust,no_run
 # extern crate ferrosys;
@@ -2955,25 +3140,28 @@ let then = past.read_data(&node)?;
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-`scan` holds a volume to its own account of itself. It verifies every node of its tree, and
-checks the counts its superblock keeps against the records the volume holds. It checks each
-directory's child count, each link count, each entry's type and hash, and each data stream's
-reference count the same way. A file no name reaches is a finding too. Every inode a name
-reaches is read as a read of it would be, short of decoding its content. So an extent, an
-attribute, a chunk table, or a link target a read refuses is a finding.
+`scan` checks whether a volume agrees with itself:
+
+- It verifies every node of the volume's tree.
+- It checks the counts in the volume's superblock against the records in the volume.
+- It checks each directory's child count, each link count, each entry's type and hash, and each
+  data stream's reference count.
+- It reports a file that no name leads to.
+- It reads every inode that has a name the way an ordinary read would, but doesn't decode the
+  content. If a read would refuse an extent, an attribute, a chunk table, or a link target, that is
+  a finding.
 
 ## Formatting an APFS container
 
-`ferrosys::apfs::format` writes a container, its first volume populated from a source and
-each other volume from the contents its request gives it. What comes out is this:
+`ferrosys::apfs::format` writes a container. The first volume is populated from your source, and
+each other volume from the contents that its request gives. This is what you get:
 
-- Two transactions, both kept. The first commits the container alone, and the second adds
-  the volumes, everything they hold, and frees what it supersedes.
-- Every object checksummed, and block zero a copy of the newest checkpoint's superblock.
-- Empty, one volume is block for block what `newfs_apfs` writes into a file of that size and
-  block size, on the profile's release. Only five things differ: the
-  identifiers, the times, the program name, the counters and the newest mounted version. The
-  first two are inputs.
+- Two transactions, both kept. The first commits only the container. The second adds the volumes
+  and everything in them, and frees what it replaces.
+- A checksum for every object, and a copy of the newest checkpoint's superblock in block zero.
+- For one empty volume, the same blocks that `newfs_apfs` writes to a file of that size and block
+  size, on the profile's release. Only five things differ: the identifiers, the times, the program
+  name, the counters and the newest mounted version. The first two are inputs.
 
 ```rust
 # extern crate ferrosys;
@@ -3006,56 +3194,75 @@ assert!(reader.scan().anomalies().is_empty());
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-A volume holds every property a source states. That is owners, modes, four times to the
-nanosecond, hard links, device nodes, pipes, sockets and extended attributes.
+A volume keeps every property that a source can describe. Those are owners, modes, four times to
+the nanosecond, hard links, device nodes, pipes, sockets and extended attributes.
 
-An attribute of up to 3,800 bytes is held in its record, and a larger one in a stream of its
-own. A name is at most 127 bytes, the longest `setxattr` sets on macOS (`MAX_XATTR_NAME`).
-The writer refuses a longer one, which macOS lists and refuses to read. An entry naming one
-attribute twice is refused. Attributes of every namespace are stored as given, `security.*`
-and the POSIX ACLs of `system.posix_acl_*` among them, which macOS keeps and does not
-interpret.
+### Attributes and names
 
-A name is held to what macOS creates under the profile's Unicode version. It is UTF-8, at most
-255 UTF-16 code units, and every code point in it is one the version assigns. Two names a
-directory compares as one are refused, naming both.
+An attribute of up to 3,800 bytes is stored in its record, and a larger one in a stream of its own.
+An attribute's name can be at most 127 bytes, the longest that `setxattr` sets on macOS
+(`MAX_XATTR_NAME`). The writer refuses a longer name, because macOS would list it and then refuse
+to read it. It also refuses an entry that has the same attribute twice.
 
-An entry's `Darwin` part is held too: its BSD flags, and a compressed file's stored form. The
-header and resource fork are written as given, under the flags macOS gives a compressed file,
-and a read decodes them. The part's `UF_COMPRESSED` follows the form: it is set where a form
-is given and cleared where none is. A form whose header contradicts the file is refused as
-`ModelError::CompressedForm`, naming the `CompressedFault`.
+Attributes of every namespace are stored as you give them. That includes `security.*` and the POSIX
+ACLs of `system.posix_acl_*`, which macOS keeps but doesn't interpret.
 
-Identifiers are taken in a depth-first walk of the tree. Each directory's entries are taken in
-the order its records sort. That is how `hdiutil create -srcfolder` numbers a tree on a volume
-of the same kind.
+A file's name must be one that macOS would create under the profile's Unicode version. It must be
+UTF-8 with at most 255 UTF-16 code units, and that version must assign every code point in it. If a
+directory would compare two names as the same, the writer refuses them, and the error gives both.
 
-`NameKind::CaseFolding`, the default, compares names with case folded, as a Mac formats a
-volume unless told otherwise. `NameKind::CaseKeeping` keeps case, as `newfs_apfs -e` does.
-Both compare a name by its canonical decomposition, so two spellings of one accented letter
-are one name on either.
+`NameKind::CaseFolding` is the default. It compares names with case folded, which is how a Mac
+formats a volume unless told otherwise. `NameKind::CaseKeeping` keeps case, as `newfs_apfs -e`
+does. Both compare names by their canonical decomposition, so two ways of writing one accented
+letter are the same name in either.
 
-The release profile fixes the two words of a volume superblock that differ between releases.
-It also fixes the Unicode version names are held to, and it is macOS 26 by default.
-`format_to` writes to a seekable destination instead, touching only the blocks the container
-occupies and reading a file's bytes a window at a time. A 16 TiB container is a sparse file
-of a few megabytes of writes and what its volume holds. A second volume and more take the
-next places and identifiers, each holding what `VolumeRequest::contents` gives it, or
-nothing.
+### BSD flags and compressed files
 
-A `VolumeGroup` joins a System volume and a Data volume as macOS joins the two it boots from.
-Each records its role, and both record the Data volume's identifier as the group's. The System
-volume numbers its files from `0x0FFF_FFFF_0000_0010` on. No inode of it shares a number with
-one of the Data volume's. Every object is where it is in the same
-container without the group. A root snapshot of the System volume carries the group as one
-taken after the volume joined it would.
+An entry can have a `Darwin` part, with its BSD flags and the stored form of a compressed file. The
+writer keeps this too. It writes the header and the resource fork as you give them, under the flags
+that macOS gives a compressed file. A read then decodes them.
 
-`VolumeRequest::firmlinks` gives the System volume `Firmlinks`, the directories macOS joins to a
-path in the Data volume. Each listed directory it holds gets the flag `FIRMLINK_FLAG` beside its
-own, as macOS 27 marks its own. It also gets the attribute `com.apple.fs.firmlink`, holding its
-target and a NUL, at most `MAX_FIRMLINK_TARGET` bytes before it.
-`FormatPlan::firmlinked` counts the directories marked, since a line naming one the volume does
-not hold marks nothing.
+`UF_COMPRESSED` follows the stored form. The writer sets the flag if there is a form, and
+clears it if there is none. If the form's header contradicts the file, you get
+`ModelError::CompressedForm`, which contains the `CompressedFault`.
+
+### Identifiers, releases and streaming
+
+Identifiers are given out in a depth-first walk of the tree. In each directory, the entries are
+taken in the order that its records sort. `hdiutil create -srcfolder` numbers a tree in the same
+way on a volume of the same kind.
+
+The release profile sets the two words of a volume superblock that differ between releases. It also
+sets the Unicode version that names are checked against. The default is macOS 26.
+
+`format_to` writes to a seekable destination instead. It only touches the blocks that the container
+uses, and reads a file's bytes one window at a time. A 16 TiB container is then a sparse file, with
+a few megabytes of writes plus whatever its volume contains.
+
+If you ask for more than one volume, each further one takes the next places and identifiers. It
+contains what `VolumeRequest::contents` gives it, or nothing.
+
+### Volume groups and firmlinks
+
+A `VolumeGroup` joins a System volume and a Data volume, the way macOS joins the two it boots from.
+Each one records its role, and both record the Data volume's identifier as the group's. The System
+volume numbers its files from `0x0FFF_FFFF_0000_0010` on, so none of its inodes has the same number
+as one in the Data volume.
+
+Joining a group doesn't move anything. Every object is where it would be in the same container
+without the group. A root snapshot of the System volume includes the group, as it would if you took
+it after the volume joined.
+
+To give the System volume its firmlinks, pass a `Firmlinks` to `VolumeRequest::firmlinks`. A
+firmlink is a directory that macOS joins to a path in the Data volume. Each listed directory that
+is in the volume gets two things:
+
+- The flag `FIRMLINK_FLAG` beside its own flags, as macOS 27 marks its own firmlinks
+- The attribute `com.apple.fs.firmlink`, which contains its target and a NUL
+
+The target can be at most `MAX_FIRMLINK_TARGET` bytes, not counting the NUL. If a line lists a
+directory that isn't in the volume, it marks nothing. `FormatPlan::firmlinked` counts the
+directories that were marked, so you can check.
 
 ```rust
 # extern crate ferrosys;
@@ -3084,24 +3291,31 @@ assert_eq!(plan.firmlinked(), 1);
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-`FormatPlan::fit` sizes a container to its contents instead, with room left in it, as ext's
-does. It plans candidate sizes and places every volume's content into each. The size it
-returns is a whole number of blocks that places, and the block below it does not.
+### Sizing a container to its contents
 
-The room is what macOS lets any user write, `ApfsLayout::writable_blocks`. It is the free
-blocks the newest space manager records, less what macOS keeps free before a write. A change
-is refused where fewer blocks are free than it asks for, what its transaction holds, and a
-margin. A write of up to a mebibyte asks for its data's blocks and up to 172 more. For a
-process that is not root, the margin is a hundredth of the blocks counted twice. The first
-count is held to 100 to 4,000, the second to 25 to 4,096.
+To size a container to its contents, use `FormatPlan::fit`, as you would for ext. It also leaves
+room in the container. It plans candidate sizes, and places the content of every volume into each
+one. The size it returns is a whole number of blocks that everything fits in, and one block less
+isn't enough.
 
-A file that grows is given room ahead of it, as much as 4,095 blocks in one change once it is
-large. That change asks for 256 blocks beside them, and a transaction held at most 143 at any
-refusal. The writable count leaves all of it out, so no write of the room misses.
+The room is the space that macOS lets any user write, `ApfsLayout::writable_blocks`. It is the free
+blocks that the newest space manager records, minus what macOS keeps free before a write. A change
+is refused if fewer blocks are free than these three add up to:
 
-Each file's records take room beside its data, about a block for every sixteen files.
-`Slack::None` asks for no room. It gives a container macOS mounts and
-refuses a new file in.
+- **What the change asks for.** A write of up to a mebibyte asks for the blocks of its data, and up
+  to 172 more.
+- **What its transaction already has.**
+- **A margin.** For a process that isn't root, this is a hundredth of the blocks, counted twice.
+  The first count is kept between 100 and 4,000, and the second between 25 and 4,096.
+
+macOS also gives a growing file some room ahead of it. Once the file is large, that can be as much
+as 4,095 blocks in one change, and the change asks for 256 more beside them. When macOS refused a
+change, its transaction never held more than 143 blocks. The writable count leaves all of this out.
+You can therefore fill the room in writes of up to a mebibyte, and none of them is refused.
+
+The records of each file take room beside its data, about a block for every sixteen files. If you
+don't want any room, use `Slack::None`. macOS mounts the container that it gives, but refuses a new
+file in it.
 
 ```rust
 # extern crate ferrosys;
@@ -3121,13 +3335,13 @@ assert_eq!(plan.container_bytes() % 4096, 0);
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-## Opening an image without knowing what it is
+## Opening an image of any family
 
-`open` classifies a source and hands back the reader for whichever family claimed it,
-already open over the same bytes at the same offset. The result is an enum of concrete
-family readers rather than a common trait, because the readers are genuinely not
-interchangeable. Three of them have inodes, link counts, owners, modes, symbolic links, and
-extended attributes. The other two have none of the six:
+`open` works out which family an image belongs to, and gives you that family's reader. The reader
+is already open, over the same bytes at the same offset. The result is an enum of the families' own
+readers instead of a common trait, because the readers aren't interchangeable. Three of them have
+inodes, link counts, owners, modes, symbolic links, and extended attributes. The other two have
+none of the six:
 
 ```rust,ignore
 # extern crate ferrosys;
@@ -3144,16 +3358,19 @@ match open(file)? {
 }
 ```
 
-What every variant does share is `FsTree`, which walks a directory, stats an entry, streams
-a file's bytes, and resolves a link. An extraction therefore needs no `match` at all.
-`ArchiveSink` and `DirectorySink` are written once against it, and drain whichever family
-answered.
+Every variant does share `FsTree`, which walks a directory, stats an entry, streams a file's bytes,
+and resolves a link. So you don't need a `match` at all to extract an image. `ArchiveSink` and
+`DirectorySink` are written once against `FsTree`, and work with whichever family the image is.
 
-`FsTree` also answers one request at a time, which is what a server holding a volume open
-needs. `find` resolves a path to the node it names, following symbolic links. `list` gives a
-directory's names in byte order, each with its kind and its node, held to the same rule as a
-walk. `usage` reports the filesystem's room as an allocation unit, a total, and a count free,
-by the format's own account. A missing path is `TreeError::NotFound`.
+`FsTree` can also handle one request at a time, for a server that keeps a volume open:
+
+- `find` resolves a path to its node, and follows symbolic links.
+- `list` gives a directory's names in byte order, each with its kind and its node. It refuses the
+  same names that a walk does.
+- `usage` reports the filesystem's room, by the format's own account: the allocation unit, the
+  total, and how many are free.
+
+If a path doesn't exist, you get `TreeError::NotFound`.
 
 ```rust
 # extern crate ferrosys;
@@ -3165,29 +3382,32 @@ fn names_in<T: FsTree>(tree: &mut T, path: &[u8]) -> Result<Vec<Vec<u8>>, TreeEr
 }
 ```
 
-`open_with` takes the crate's own `OpenOptions`, which carries the inputs every family takes.
-Those are where the filesystem begins and ends, how strictly it is read, and what one read
-allocates. A list of the source's bytes that are not the medium's own is one more.
+`open_with` takes the crate's own `OpenOptions`, which has the inputs that every family uses:
 
-A knob only one family has is on that family's own open, reached by opening its reader
-directly. A checksum seed to verify against is one such knob, and a code page to read short
-names under is another.
+- The offset at which the filesystem begins, and its length
+- How strictly it is read
+- How much one read can allocate
+- Which of the source's bytes aren't the medium's own
 
-The ext, FAT, exFAT and APFS readers each take an `OpenOptions` of their own, which holds this
-value in its `common` field. The btrfs reader takes this value as it is. An input added here
-therefore reaches every family.
+Some options belong to only one family, such as a checksum seed to verify against, or a code page
+for reading short names. To set one, open that family's reader directly.
 
-## Saying what an image is
+The ext, FAT, exFAT and APFS readers each have an `OpenOptions` of their own, with this value in
+its `common` field. The btrfs reader takes this value as it is. An input that is added here is
+therefore available for every family.
 
-`detect` reads a source and reports the `Filesystem` family it holds, in the crate root's
-own vocabulary. Each variant names one family and carries that family's own
-sub-classification. `Filesystem::Ext` carries the `Profile` its feature words classify to,
-and `Filesystem::Fat` carries the `FatType` its cluster count derives to.
+## Detecting the filesystem family
 
-`Filesystem::ExFat` carries nothing, because that family has nothing to sub-classify. The
-format has one revision, and every volume records it. `detect_with` does the same at an
-offset within the source, for a partition inside a whole-disk image or a region a carver
-located:
+`detect` reads a source and tells you which `Filesystem` family it contains. Each variant is one
+family, and has that family's own finer classification:
+
+- `Filesystem::Ext` has the `Profile` that its feature words give.
+- `Filesystem::Fat` has the `FatType` that its cluster count gives.
+- `Filesystem::ExFat` has nothing more, because the format has just one revision, and every volume
+  records it.
+
+To detect a filesystem at an offset within the source, use `detect_with`. The filesystem can be in a
+partition inside a whole-disk image, or in a region that a carver located:
 
 ```rust,ignore
 # extern crate ferrosys;
@@ -3198,15 +3418,18 @@ let what = detect_with(disk, &DetectOptions::new().base(1 << 20))?;
 assert!(matches!(what, Filesystem::Ext(Profile::Ext4)));
 ```
 
-A build answers with the families it compiles in, so the enum is `#[non_exhaustive]` and a
-`match` over it carries a wildcard arm. An image nothing claims is
-`DetectError::Unrecognized`, whose message names the feature that compiles each family the
-build leaves out.
+A build only detects the families that it compiles in. The enum is therefore `#[non_exhaustive]`,
+and a `match` over it needs a wildcard arm. If nothing claims an image, you get
+`DetectError::Unrecognized`. Its message gives the feature for each family that the build leaves
+out.
 
-A partition table is asked over the same region, in every build, and a table that reads is a
-claim beside the families'. A whole disk, which a table claims and no family does, is
-`DetectError::Partitioned`, carrying the table `partition::locate` reads. Each partition's
-`offset` and `len` are the `base` and `len` to detect its filesystem with:
+### Partitioned disks
+
+In every build, detection also looks for a partition table in the same region. A table that it can
+read counts as a claim, beside the families' claims. If a table claims a whole disk and no family
+does, you get `DetectError::Partitioned`, which contains the table that `partition::locate` reads.
+To detect the filesystem in a partition, use the partition's `offset` and `len` as the `base` and
+`len`:
 
 ```rust,ignore
 # extern crate ferrosys;
@@ -3220,53 +3443,61 @@ if let Err(DetectError::Partitioned { table, .. }) = detect(&disk) {
 }
 ```
 
-`DetectOptions::block_size` names the logical block a GPT or an MBR counts in, as a
-`partition::LogicalBlock` of 512, 1024, 2048 or 4096 bytes. An image records none, so by default a
-GPT is looked for under each, and an MBR counts in 512-byte sectors. Named, both are read in that
-block alone, as a device of that block is read. An Apple partition map records its own block.
+A GPT or an MBR counts in logical blocks, and an image doesn't record their size. By default,
+detection looks for a GPT under each size, and counts an MBR in 512-byte sectors. If you know the
+size, set it with `DetectOptions::block_size`, as a `partition::LogicalBlock` of 512, 1024, 2048 or
+4096 bytes. Both are then read in that block only, as they are on a device with that block. An
+Apple partition map records its own block.
 
-A `Table` displays as the messages write it: its scheme, its block, and each partition's number
-and region. An `Anomaly` displays as a `Finding` does, its kind named by `AnomalyKind::as_str`.
+If you print a `Table`, you get what the error messages show: its scheme, its block, and each
+partition's number and region. An `Anomaly` prints the way a `Finding` does, and
+`AnomalyKind::as_str` gives its kind.
 
-An anomaly's `partitions` are regions another reading of the disk names. They are how a caller
-reaches what the table does not list. One is a partition only a GPT's backup holds, and another is
-one whose entry was marked unused and not cleared. Each carries its `offset` and `len` as a listed one does.
+An anomaly's `partitions` are regions that come from another reading of the disk. Use them to get
+to what the table doesn't list. One example is a partition that is only in a GPT's backup, and
+another is one whose entry was marked unused but not cleared. Each has an `offset` and a `len`, as
+a listed one does.
 
-A table and a family both claiming one region, or two tables, is `DetectError::Ambiguous`,
-which lists the tables beside the families. A filesystem made over a whole partitioned disk can
-leave the GPT's backup header in its last sector. A GPT with no MBR in front of it gives way to
-a family that claims the region. Such an image detects as its filesystem.
+If a table and a family both claim one region, or two tables do, you get `DetectError::Ambiguous`,
+which lists the tables beside the families. There is one exception. If a GPT has no MBR in front of
+it, it gives way to a family that claims the region. This can happen when a filesystem is made over
+a whole partitioned disk, which can leave the GPT's backup header in the last sector. The image is
+then detected as its filesystem.
 
-Every family is asked, so what decides an answer is what each one takes as evidence. The
-families are of two kinds. One writes a distinctive multi-byte magic at a fixed offset. Two
-such magics do not collide, so at most one of those families claims what one formatter wrote.
+### Recognition rules
 
-The other has a marker weak enough to collide, or none. It is classified only by checking a
-whole header for internal consistency. FAT is the second kind. Its only fixed marker is the
+Every family is asked, so the result depends on what each one accepts as evidence. There are two
+kinds of family.
+
+The first kind writes a distinctive multi-byte magic at a fixed offset. Two magics like that don't
+collide, so at most one of these families claims what one formatter wrote.
+
+The second kind has a weak marker that can collide, or no marker. It is only recognized by checking
+that a whole header is consistent with itself. FAT is one of these. Its only fixed marker is the
 boot signature at the end of sector 0, which is on every bootable sector ever written. That
-includes the master boot record of a disk whose partitions hold something else entirely. So a
-FAT volume is recognized by its whole BIOS parameter block agreeing with itself, and never by
-that signature.
+includes the master boot record of a disk whose partitions contain something else entirely. So a
+FAT volume is recognized when its whole BIOS parameter block agrees with itself, and never by that
+signature.
 
-exFAT is the first kind, with a condition the rule has to name. `EXFAT   ` sits at offset 3
-of sector 0. That is exactly where a FAT boot sector keeps eight bytes of arbitrary OEM
-text. No FAT driver reads those bytes, and no formatter is constrained in them. A FAT
-volume can therefore spell that magic exactly. Claimed on the magic alone, such a volume would
-be two families' at once.
+exFAT is the first kind, but it needs one more condition. Its magic, `EXFAT   `, is at offset 3 of
+sector 0. In a FAT boot sector, that is exactly where eight bytes of arbitrary OEM text go. No FAT
+driver reads those bytes, and a formatter can put anything there. A FAT volume can therefore have
+exactly that magic, and with only the magic to go on, both families would claim it.
 
-An exFAT volume is therefore recognized by the magic **and** by the 53 bytes at offset 11
-that the format requires to be zero. A FAT parameter block uses those bytes for its sector
-size, its cluster size, and its media descriptor, and cannot leave them empty. Both, or the
-claim is not made.
+So an exFAT volume needs the magic **and** the 53 bytes at offset 11 that the format requires to be
+zero. A FAT parameter block uses those bytes for its sector size, its cluster size, and its media
+descriptor, and can't leave them empty. If either condition fails, exFAT doesn't claim the image.
 
-Generally, a family joins the first kind on a magic no other family could write at that
-offset. Where the offset is shared, its condition is the magic plus whatever the format
-requires that the collision cannot satisfy.
+In general, a family can be recognized by its magic if no other family could write that magic at
+that offset. If the offset is shared, the condition is the magic, plus something that the format
+requires and the colliding one can't satisfy.
 
-`detect` answers with one family, and refuses an image two claim as `DetectError::Ambiguous`.
-`detect_all` answers with every claim. Each asks what an image *is*, not whether it is sound, and
-classifies leniently. So an image with a quirk a strict read would refuse still answers here.
-`Reader` and `scan` are what say whether a filesystem is well-formed.
+### Detection and strictness
 
-Recognizing a filesystem and reading one are separate capabilities, and a build carries
-both for every family it compiles in. `open` reaches a reader for whatever `detect` names.
+`detect` gives you one family, and refuses an image that two claim with `DetectError::Ambiguous`.
+`detect_all` gives you every claim. Both only ask what an image *is*, not whether it is sound, and
+they classify leniently. So an image is still detected if it has a quirk that a strict read would
+refuse. To find out whether a filesystem is well formed, use `Reader` and `scan`.
+
+Recognizing a filesystem and reading it are separate capabilities, and a build has both for every
+family it compiles in. Whatever `detect` finds, `open` can give you a reader for it.

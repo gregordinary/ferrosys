@@ -1,25 +1,26 @@
 # Safe by construction
 
-`ferrosys` forbids `unsafe` at the crate root, as `ferrosys-ucd`, `ferrosys-lzfse` and
-`ferrosys-cli` do at theirs:
+`ferrosys` is written entirely in safe Rust. It forbids `unsafe` at the crate root, and so do
+`ferrosys-ucd`, `ferrosys-lzfse` and `ferrosys-cli`:
 
 ```rust,ignore
 #![forbid(unsafe_code)]
 ```
 
-`forbid` is the level no item can override, so every line of the workspace is safe Rust. The
-crate README's Safety section says which crates each feature adds to a build, and which of them
-use `unsafe`. `ci/readme-facts.sh` measures that table from the tree.
+No item in a crate can override `forbid`, so this covers every line of the workspace. It doesn't
+cover the dependencies. The Safety section of the crate's README says which crates each feature
+adds to your build, and which of them use `unsafe`. The script `ci/readme-facts.sh` measures that
+table from the tree.
 
-## On-disk types serialize through explicit byte accessors
+## Byte order of the on-disk types
 
-All five families fix their byte order in the format, not in the host. ext2, ext3, and
+A filesystem's byte order is part of its format, and doesn't depend on the host. ext2, ext3, and
 ext4, FAT12 through FAT32, exFAT, btrfs, and APFS all store their structures little-endian.
-The jbd2 journal an ext filesystem carries is big-endian: its superblock and every
-descriptor, commit, and revoke block in its log. So is an Apple partition map, where a GPT and
-an MBR are little-endian.
 
-Every family reads and writes each on-disk structure field by field, through explicit
-accessors of the order that structure defines. The byte layout is therefore spelled out
-at every field. The result is portable across architectures: an image built on a
-big-endian host is byte-identical to one built on a little-endian host.
+Two structures are big-endian. One is the jbd2 journal in an ext filesystem: its superblock, and
+every descriptor, commit, and revoke block in its log. The other is an Apple partition map. The
+other two partition tables, GPT and MBR, are little-endian.
+
+ferrosys reads and writes each on-disk structure one field at a time, through accessors that say
+which byte order they use. An image therefore comes out the same on every architecture. If you
+build one on a big-endian host, it is byte-identical to one built on a little-endian host.
