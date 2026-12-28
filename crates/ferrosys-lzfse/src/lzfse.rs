@@ -49,6 +49,8 @@
 //! whatever the command's match length, so a command matching no bytes states one it could
 //! have used, as the reference decoder requires.
 
+use core::hint::select_unpredictable;
+
 use crate::{Decoded, Error, lzvn};
 
 /// What a stream says it is wrong about.
@@ -72,14 +74,6 @@ fn get_u32(buf: &[u8], at: usize) -> u32 {
 /// The little-endian 64-bit word at `at` of `buf`: each of a packed header's three bit fields.
 fn get_u64(buf: &[u8], at: usize) -> u64 {
     u64::from(get_u32(buf, at)) | u64::from(get_u32(buf, at + 4)) << 32
-}
-
-/// `bytes`, at most eight of them, as a little-endian number: what a bit stream takes at once.
-fn little_endian(bytes: &[u8]) -> u64 {
-    bytes
-        .iter()
-        .rev()
-        .fold(0, |word, byte| word << 8 | u64::from(*byte))
 }
 
 const END: u32 = u32::from_le_bytes(*b"bvx$");
@@ -183,9 +177,7 @@ pub(crate) fn decompress(input: &[u8], out: &mut [u8]) -> Result<Decoded, Error>
                 src = body + payload;
             }
             TABLES_PACKED => {
-                let block = Block::read(&input[src..])?;
-                dst = block.decode(input, src, out, dst)?;
-                src += block.header_len + block.literal_bytes + block.command_bytes;
+                (src, dst) = decode_packed(input, src, out, dst)?;
             }
             TABLES_WHOLE => {
                 return Err(Error::Unsupported {
@@ -195,6 +187,26 @@ pub(crate) fn decompress(input: &[u8], out: &mut [u8]) -> Result<Decoded, Error>
             _ => return Err(malformed("a block of a kind the encoding does not define")),
         }
     }
+}
+
+/// Decode the entropy-coded blocks that follow one another from `src` of `input`, into `out` from
+/// `dst`, and say where the last of them and its output end.
+///
+/// A call of its own, so that a stream with no such block takes none of the stack its tables do.
+#[inline(never)]
+fn decode_packed(
+    input: &[u8],
+    mut src: usize,
+    out: &mut [u8],
+    mut dst: usize,
+) -> Result<(usize, usize), Error> {
+    let mut tables = Tables::new();
+    while input[src..].starts_with(&TABLES_PACKED.to_le_bytes()) {
+        let block = Block::read(&input[src..], &mut tables.frequencies)?;
+        dst = block.decode(input, src, out, dst, &mut tables)?;
+        src += block.header_len + block.literal_bytes + block.command_bytes;
+    }
+    Ok((src, dst))
 }
 
 /// An entropy-coded block's header, decoded.
@@ -217,11 +229,32 @@ struct Block {
     l_state: u16,
     m_state: u16,
     d_state: u16,
-    /// How many states each symbol of each alphabet has.
-    l_freq: [u16; L_SYMBOLS],
-    m_freq: [u16; M_SYMBOLS],
-    d_freq: [u16; D_SYMBOLS],
-    literal_freq: [u16; LITERAL_SYMBOLS],
+}
+
+/// The symbols of the four alphabets.
+const SYMBOLS: usize = L_SYMBOLS + M_SYMBOLS + D_SYMBOLS + LITERAL_SYMBOLS;
+
+/// What a block's header gives its decoders: how many states each symbol has, and the tables built
+/// from that. One block's take the place of the last one's.
+struct Tables {
+    /// Lengths, match lengths, distances, literals, in the order a header holds them.
+    frequencies: [u16; SYMBOLS],
+    literal: [State; LITERAL_STATES],
+    l: [Value; L_STATES],
+    m: [Value; M_STATES],
+    d: [Value; D_STATES],
+}
+
+impl Tables {
+    fn new() -> Self {
+        Tables {
+            frequencies: [0; SYMBOLS],
+            literal: [State::UNUSED; LITERAL_STATES],
+            l: [Value::UNUSED; L_STATES],
+            m: [Value::UNUSED; M_STATES],
+            d: [Value::UNUSED; D_STATES],
+        }
+    }
 }
 
 /// The bytes of a packed header before its frequency tables.
@@ -233,8 +266,9 @@ const fn field(word: u64, at: u32, width: u32) -> u64 {
 }
 
 impl Block {
-    /// Read the header at the start of `bytes`, which opens with its magic.
-    fn read(bytes: &[u8]) -> Result<Self, Error> {
+    /// Read the header at the start of `bytes`, which opens with its magic, and its frequency
+    /// tables into `frequencies`.
+    fn read(bytes: &[u8], frequencies: &mut [u16; SYMBOLS]) -> Result<Self, Error> {
         let short = || malformed("a block header runs past the end of the stream");
         let fixed = bytes.get(..PACKED_HEADER).ok_or_else(short)?;
         let raw = get_u32(fixed, 4) as usize;
@@ -245,7 +279,7 @@ impl Block {
         }
         let tables = bytes.get(PACKED_HEADER..header_len).ok_or_else(short)?;
         let state = |word: u64, at: u32| field(word, at, 10) as u16;
-        let mut block = Block {
+        let block = Block {
             raw,
             header_len,
             literals: field(v0, 0, 20) as usize,
@@ -258,10 +292,6 @@ impl Block {
             l_state: state(v2, 32),
             m_state: state(v2, 42),
             d_state: state(v2, 52),
-            l_freq: [0; L_SYMBOLS],
-            m_freq: [0; M_SYMBOLS],
-            d_freq: [0; D_SYMBOLS],
-            literal_freq: [0; LITERAL_SYMBOLS],
         };
         if block.literals > MAX_LITERALS as usize
             || block.matches > MAX_MATCHES as usize
@@ -280,56 +310,23 @@ impl Block {
                 "a block whose commands start in a state they do not have",
             ));
         }
-        if !tables.is_empty() {
-            block.read_tables(tables)?;
+        if tables.is_empty() {
+            frequencies.fill(0);
+        } else {
+            read_frequencies(tables, frequencies)?;
         }
         Ok(block)
     }
 
-    /// The frequency tables, in the order lengths, match lengths, distances, literals, each
-    /// value in a variable-length code read from the low bits up.
-    fn read_tables(&mut self, tables: &[u8]) -> Result<(), Error> {
-        let mut accum = 0u32;
-        let mut held = 0u32;
-        let mut next = 0usize;
-        let mut values = [0u16; L_SYMBOLS + M_SYMBOLS + D_SYMBOLS + LITERAL_SYMBOLS];
-        for value in &mut values {
-            while next < tables.len() && held + 8 <= 32 {
-                accum |= u32::from(tables[next]) << held;
-                held += 8;
-                next += 1;
-            }
-            let (decoded, width) = frequency(accum);
-            if width > held {
-                return Err(malformed("a frequency table ends mid-value"));
-            }
-            *value = decoded;
-            accum >>= width;
-            held -= width;
-        }
-        if held >= 8 || next != tables.len() {
-            return Err(malformed(
-                "a frequency table is not the length its header records",
-            ));
-        }
-        let (l, rest) = values.split_at(L_SYMBOLS);
-        let (m, rest) = rest.split_at(M_SYMBOLS);
-        let (d, literal) = rest.split_at(D_SYMBOLS);
-        self.l_freq.copy_from_slice(l);
-        self.m_freq.copy_from_slice(m);
-        self.d_freq.copy_from_slice(d);
-        self.literal_freq.copy_from_slice(literal);
-        Ok(())
-    }
-
     /// Decode the block, which begins at `start` in `input`, into `out` from `dst`, and say
-    /// where its output ends.
+    /// where its output ends. `tables` holds its frequencies, and takes what is built from them.
     fn decode(
         &self,
         input: &[u8],
         start: usize,
         out: &mut [u8],
         dst: usize,
+        tables: &mut Tables,
     ) -> Result<usize, Error> {
         let literal_start = start + self.header_len;
         let literal_end = literal_start + self.literal_bytes;
@@ -341,53 +338,82 @@ impl Block {
         }
         let end = dst.checked_add(self.raw).filter(|end| *end <= out.len());
         let end = end.ok_or_else(|| overrun(out))?;
+        // The block writes nothing past its own output, wherever a copy below spills to.
+        let out = &mut out[..end];
+        let (l_freq, rest) = tables.frequencies.split_at(L_SYMBOLS);
+        let (m_freq, rest) = rest.split_at(M_SYMBOLS);
+        let (d_freq, literal_freq) = rest.split_at(D_SYMBOLS);
 
-        // The literals, four decoders taking turns, read backwards from the end of their
-        // payload.
-        let symbols = SymbolTable::new(LITERAL_STATES, &self.literal_freq)?;
-        let mut bits = Bits::open(&input[literal_start..literal_end], self.literal_bits)?;
-        let mut states = self.literal_states;
-        let mut literals = vec![0u8; self.literals];
-        for quad in literals.chunks_mut(4) {
-            bits.refill();
-            for (byte, state) in quad.iter_mut().zip(states.iter_mut()) {
-                *byte = symbols.step(state, &mut bits)?;
+        // The literals, read backwards from the end of their payload.
+        let full = fill(&mut tables.literal, literal_freq, State::UNUSED, |symbol| {
+            move |base, bits| State {
+                base: base as u16,
+                bits,
+                symbol: symbol as u8,
             }
-        }
+        })?;
+        let bits = Bits::open(&input[literal_start..literal_end], self.literal_bits)?;
+        let mut literals = vec![0u8; self.literals];
+        decode_literals(
+            &tables.literal,
+            full,
+            bits,
+            self.literal_states,
+            &mut literals,
+        )?;
 
         // The commands, read backwards from the end of their own payload.
-        let l = ValueTable::new(L_STATES, &self.l_freq, &L_EXTRA, &L_BASE)?;
-        let m = ValueTable::new(M_STATES, &self.m_freq, &M_EXTRA, &M_BASE)?;
-        let d = ValueTable::new(D_STATES, &self.d_freq, &D_EXTRA, &D_BASE)?;
+        let l = fill(&mut tables.l, l_freq, Value::UNUSED, |s| {
+            Value::of(L_BASE[s], L_EXTRA[s])
+        })?;
+        let m = fill(&mut tables.m, m_freq, Value::UNUSED, |s| {
+            Value::of(M_BASE[s], M_EXTRA[s])
+        })?;
+        let d = fill(&mut tables.d, d_freq, Value::UNUSED, |s| {
+            Value::of(D_BASE[s], D_EXTRA[s])
+        })?;
+        let full = l && m && d;
         if self.command_bytes < first_read(self.command_bits) {
             return Err(malformed(
                 "a command payload is shorter than its stream's first read",
             ));
         }
         let mut bits = Bits::open(&input[literal_end..command_end], self.command_bits)?;
-        let (mut l_state, mut m_state, mut d_state) = (self.l_state, self.m_state, self.d_state);
+        let mut states = [self.l_state, self.m_state, self.d_state].map(usize::from);
         let mut lit = 0usize;
         let mut at = dst;
-        let mut distance: Option<usize> = None;
+        // The distance of the command before. There is none before the first, and a distance of
+        // zero is refused.
+        let mut distance = 0usize;
         for _ in 0..self.matches {
-            bits.refill();
-            let length = l.step(&mut l_state, &mut bits)? as usize;
-            let matched = m.step(&mut m_state, &mut bits)? as usize;
-            let new = d.step(&mut d_state, &mut bits)? as usize;
-            if new != 0 {
-                distance = Some(new);
+            let [length, matched, new];
+            if full && let Some(mut word) = bits.word() {
+                let l = tables.l[states[0] % L_STATES];
+                let m = tables.m[states[1] % M_STATES];
+                let d = tables.d[states[2] % D_STATES];
+                // The three take 54 bits at most.
+                (length, states[0]) = l.leave(word);
+                word <<= l.bits;
+                (matched, states[1]) = m.leave(word);
+                word <<= m.bits;
+                (new, states[2]) = d.leave(word);
+                bits.skip(u32::from(l.bits) + u32::from(m.bits) + u32::from(d.bits));
+            } else {
+                ([length, matched, new], states, bits) = exact_command(tables, states, bits)?;
             }
-            let source = literals
-                .get(lit..lit + length)
-                .ok_or_else(|| malformed("a command copies more literals than the block holds"))?;
+            distance = select_unpredictable(new != 0, new, distance);
+            if literals.len() - lit < length {
+                return Err(malformed(
+                    "a command copies more literals than the block holds",
+                ));
+            }
             if end - at < length + matched {
                 return Err(malformed("a block produces more than it records"));
             }
-            out[at..at + length].copy_from_slice(source);
+            crate::copy_literal(out, at, &literals[lit..], length);
             lit += length;
             at += length;
-            let back = distance.unwrap_or(0);
-            if !crate::copy_back(out, at, back, matched) {
+            if !crate::copy_back_spilling::<2>(out, at, distance, matched) {
                 return Err(malformed("a match reaches before the start of the output"));
             }
             at += matched;
@@ -397,6 +423,123 @@ impl Block {
         }
         Ok(end)
     }
+}
+
+/// Decode the literals that fill `out`, a multiple of four, four decoders taking turns.
+///
+/// `full` says that every state of `table` has a symbol. No state then reads more than ten bits.
+fn decode_literals(
+    table: &[State; LITERAL_STATES],
+    full: bool,
+    mut bits: Bits<'_>,
+    states: [u16; 4],
+    out: &mut [u8],
+) -> Result<(), Error> {
+    let mut states = states.map(usize::from);
+    for quad in out.as_chunks_mut::<4>().0 {
+        if full && let Some(mut word) = bits.word() {
+            let mut taken = 0;
+            for (byte, state) in quad.iter_mut().zip(&mut states) {
+                let entry = table[*state % LITERAL_STATES];
+                *byte = entry.symbol;
+                *state = usize::from(entry.base) + top(word, entry.bits) as usize;
+                word <<= entry.bits;
+                taken += u32::from(entry.bits);
+            }
+            bits.skip(taken);
+        } else {
+            (*quad, states, bits) = exact_literals(table, states, bits)?;
+        }
+    }
+    Ok(())
+}
+
+/// Four literals, each state held to having a symbol and each read to the bits that are left.
+#[cold]
+#[inline(never)]
+fn exact_literals<'a>(
+    table: &[State; LITERAL_STATES],
+    mut states: [usize; 4],
+    mut bits: Bits<'a>,
+) -> Result<([u8; 4], [usize; 4], Bits<'a>), Error> {
+    let mut quad = [0; 4];
+    for (byte, state) in quad.iter_mut().zip(&mut states) {
+        let entry = table[*state % LITERAL_STATES];
+        *byte = entry.symbol;
+        *state = usize::from(entry.base) + bits.pull(entry.bits)? as usize;
+    }
+    Ok((quad, states, bits))
+}
+
+/// One command's three values, held to what [`exact_literals`] holds a literal to.
+#[cold]
+#[inline(never)]
+fn exact_command<'a>(
+    tables: &Tables,
+    mut states: [usize; 3],
+    mut bits: Bits<'a>,
+) -> Result<([usize; 3], [usize; 3], Bits<'a>), Error> {
+    let entries = [
+        tables.l[states[0] % L_STATES],
+        tables.m[states[1] % M_STATES],
+        tables.d[states[2] % D_STATES],
+    ];
+    let mut values = [0; 3];
+    for ((value, state), entry) in values.iter_mut().zip(&mut states).zip(entries) {
+        (*value, *state) = entry.split(bits.pull(entry.bits)?);
+    }
+    Ok((values, states, bits))
+}
+
+/// The frequency tables a packed header holds, each value in a variable-length code read from the
+/// low bits up.
+fn read_frequencies(tables: &[u8], frequencies: &mut [u16; SYMBOLS]) -> Result<(), Error> {
+    let mut rest = tables;
+    let mut accum = 0u64;
+    let mut held = 0u32;
+    let mut at = 0;
+    while at < SYMBOLS {
+        if held < 32 {
+            if let Some((word, after)) = rest.split_first_chunk() {
+                accum |= u64::from(u32::from_le_bytes(*word)) << held;
+                held += 32;
+                rest = after;
+            } else {
+                while let [byte, after @ ..] = rest
+                    && held < 32
+                {
+                    accum |= u64::from(*byte) << held;
+                    held += 8;
+                    rest = after;
+                }
+            }
+        }
+        // Four frequencies of zero or one, two bits each.
+        if accum & 0x55 == 0
+            && held >= 8
+            && let Some(four) = frequencies[at..].first_chunk_mut()
+        {
+            *four = [1, 3, 5, 7].map(|bit| (accum >> bit & 1) as u16);
+            accum >>= 8;
+            held -= 8;
+            at += 4;
+            continue;
+        }
+        let (decoded, width) = frequency(accum as u32);
+        if width > held {
+            return Err(malformed("a frequency table ends mid-value"));
+        }
+        frequencies[at] = decoded;
+        accum >>= width;
+        held -= width;
+        at += 1;
+    }
+    if held >= 8 || !rest.is_empty() {
+        return Err(malformed(
+            "a frequency table is not the length its header records",
+        ));
+    }
+    Ok(())
 }
 
 /// A frequency from the low bits of `bits`, and how many bits its code takes.
@@ -417,172 +560,195 @@ fn frequency(bits: u32) -> (u16, u32) {
     }
 }
 
-/// What one state of a finite-state table stands for, and how a decoder leaves it.
+/// What one state of the literal table stands for, and how a decoder leaves it.
 #[derive(Clone, Copy)]
 struct State {
-    /// The symbol it stands for.
-    symbol: usize,
-    /// The bits leaving it reads.
-    bits: u32,
-    /// What those bits are added to, giving the next state.
-    base: u32,
+    /// What the bits leaving it reads are added to, giving the next state.
+    base: u16,
+    /// The bits leaving it reads, or [`UNUSED`].
+    bits: u8,
+    /// The literal byte it stands for.
+    symbol: u8,
 }
 
-/// Each state of a table of `states` states whose symbols hold `freq` of them each, a symbol's
-/// states consecutive and the first symbol's first: the part every table here shares. `None`
-/// for a state no symbol was given.
-fn transitions(states: usize, freq: &[u16]) -> Result<Vec<Option<State>>, Error> {
+impl State {
+    const UNUSED: State = State {
+        base: 0,
+        bits: UNUSED,
+        symbol: 0,
+    };
+}
+
+/// The bits of a state no symbol was given: more than any state reads. The read that would leave
+/// the state is refused, whatever the stream holds.
+const UNUSED: u8 = u8::MAX;
+
+/// Build in `table` the entry of each of its `N` states, whose symbols hold `freq` of them each, a
+/// symbol's states consecutive and the first symbol's first, and say whether every state has one.
+///
+/// `of` gives a symbol's entries, each from what the bits leaving the state are added to and how
+/// many of them there are. A state no symbol was given is `unused`.
+#[inline(always)]
+fn fill<const N: usize, E: Copy, F: Fn(u32, u8) -> E>(
+    table: &mut [E; N],
+    freq: &[u16],
+    unused: E,
+    of: impl Fn(usize) -> F,
+) -> Result<bool, Error> {
     let total: usize = freq.iter().map(|f| usize::from(*f)).sum();
-    if total > states {
+    if total > N {
         return Err(malformed(
             "a frequency table gives out more states than it has",
         ));
     }
-    let n_log = states.trailing_zeros();
-    let mut table = vec![None; states];
-    let mut next = 0usize;
+    let states = N as u32;
+    let mut rest = &mut table[..];
     for (symbol, &f) in freq.iter().enumerate() {
-        let f = u32::from(f);
         if f == 0 {
             continue;
         }
+        let entry = of(symbol);
+        let (run, after) = rest.split_at_mut(usize::from(f));
+        rest = after;
+        let f = u32::from(f);
         // The shift that brings the symbol's count to between the state count and twice it.
-        let k = n_log - (31 - f.leading_zeros());
-        let j0 = ((2 * states as u32) >> k) - f;
-        for j in 0..f {
-            table[next] = Some(if j < j0 {
-                State {
-                    symbol,
-                    bits: k,
-                    base: ((f + j) << k) - states as u32,
-                }
-            } else {
-                State {
-                    symbol,
-                    bits: k - 1,
-                    base: (j - j0) << (k - 1),
-                }
-            });
-            next += 1;
+        let k = states.ilog2() - f.ilog2();
+        let j0 = ((2 * states) >> k) - f;
+        let (more, fewer) = run.split_at_mut(j0 as usize);
+        for (state, j) in more.iter_mut().zip(f..) {
+            *state = entry((j << k) - states, k as u8);
+        }
+        for (state, j) in fewer.iter_mut().zip(0..) {
+            *state = entry(j << (k - 1), (k - 1) as u8);
         }
     }
-    Ok(table)
+    rest.fill(unused);
+    Ok(rest.is_empty())
 }
 
-/// The literal alphabet's table: each state's symbol, and how to reach the next state.
-struct SymbolTable(Vec<Option<State>>);
-
-impl SymbolTable {
-    fn new(states: usize, freq: &[u16]) -> Result<Self, Error> {
-        transitions(states, freq).map(SymbolTable)
-    }
-
-    /// The symbol `state` stands for, moving `state` on.
-    fn step(&self, state: &mut u16, bits: &mut Bits<'_>) -> Result<u8, Error> {
-        let entry = self
-            .0
-            .get(usize::from(*state))
-            .copied()
-            .flatten()
-            .ok_or_else(|| malformed("a state no symbol was given"))?;
-        *state = (entry.base + bits.pull(entry.bits)? as u32) as u16;
-        Ok(entry.symbol as u8)
-    }
+/// What one state of a command alphabet's table stands for, and how a decoder leaves it.
+#[derive(Clone, Copy)]
+struct Value {
+    /// The least value its symbol stands for.
+    least: u32,
+    /// What the state's own bits are added to, giving the next state.
+    base: u8,
+    /// The bits leaving it reads, the value's among them, or [`UNUSED`].
+    bits: u8,
+    /// How many of those bits, the lowest, are added to `least`.
+    extra: u8,
 }
 
-/// A command alphabet's table: each state's symbol, as the bits it reads and the value it
-/// stands for, and how to reach the next state.
-struct ValueTable {
-    states: Vec<Option<State>>,
-    extra: &'static [u8],
-    base: &'static [u32],
-}
+impl Value {
+    const UNUSED: Value = Value {
+        least: 0,
+        base: 0,
+        bits: UNUSED,
+        extra: 0,
+    };
 
-impl ValueTable {
-    fn new(
-        states: usize,
-        freq: &[u16],
-        extra: &'static [u8],
-        base: &'static [u32],
-    ) -> Result<Self, Error> {
-        Ok(ValueTable {
-            states: transitions(states, freq)?,
+    /// The entries of a symbol that stands for `least` and up, by the `extra` bits it reads.
+    #[inline(always)]
+    fn of(least: u32, extra: u8) -> impl Fn(u32, u8) -> Value {
+        move |base, bits| Value {
+            least,
+            base: base as u8,
+            bits: bits + extra,
             extra,
-            base,
-        })
+        }
     }
 
-    /// The value `state` stands for, its extra bits read, moving `state` on. The state's bits
-    /// and the value's are one read, the state's the higher.
-    fn step(&self, state: &mut u16, bits: &mut Bits<'_>) -> Result<u32, Error> {
-        let entry = self
-            .states
-            .get(usize::from(*state))
-            .copied()
-            .flatten()
-            .ok_or_else(|| malformed("a state no symbol was given"))?;
-        let symbol = entry.symbol;
-        let extra = u32::from(self.extra[symbol]);
-        let read = bits.pull(entry.bits + extra)?;
-        *state = (entry.base + (read >> extra) as u32) as u16;
-        Ok(self.base[symbol] + (read & ((1 << extra) - 1)) as u32)
+    /// The value and the next state, from the bits leaving the state reads at the top of `word`.
+    #[inline(always)]
+    fn leave(self, word: u64) -> (usize, usize) {
+        self.split(top(word, self.bits))
+    }
+
+    /// The value and the next state, from the bits leaving the state reads: the state's are the
+    /// higher and the value's the lower.
+    #[inline(always)]
+    fn split(self, read: u64) -> (usize, usize) {
+        let extra = read & ((1 << self.extra) - 1);
+        (
+            self.least as usize + extra as usize,
+            usize::from(self.base) + (read >> self.extra) as usize,
+        )
     }
 }
 
-/// The bytes a bit stream's first read takes where its payload has them: the most that leave it
-/// holding 63 bits or fewer, its last byte holding `last` bits (stored as the count less one).
+/// The bytes a command stream's first read takes, which its payload is held to: the most that hold
+/// 63 bits or fewer, its last byte holding `last` bits (stored as the count less one).
 const fn first_read(last: u32) -> usize {
     if last == 7 { 7 } else { 8 }
 }
 
+/// The top `n` bits of `word`, 63 at most, in two shifts since `n` may be none.
+#[inline(always)]
+fn top(word: u64, n: u8) -> u64 {
+    word >> 1 >> (63 - n)
+}
+
 /// A bit stream read backwards: bytes are taken from the end of its payload towards the start,
-/// and bits from the top of what has been taken.
+/// and bits from the top of each.
+#[derive(Clone, Copy)]
 struct Bits<'a> {
-    /// The payload's bytes not yet taken, the next of them the last.
+    /// The payload through the last byte with a bit not yet taken.
     rest: &'a [u8],
-    accum: u64,
-    held: u32,
+    /// The bits of that byte that are taken, 0 to 7.
+    taken: u32,
 }
 
 impl<'a> Bits<'a> {
     /// Open the stream whose payload is `payload`, its last byte holding `last` bits (stored
-    /// as the count less one, so 0 to 7 stands for 1 to 8). It begins holding 56 to 63 bits,
-    /// or every bit of a payload of fewer.
+    /// as the count less one, so 0 to 7 stands for 1 to 8).
     fn open(payload: &'a [u8], last: u32) -> Result<Self, Error> {
-        let (rest, taken) = payload.split_at(payload.len().saturating_sub(first_read(last)));
-        // The stored count is the bits beyond a whole number of bytes, offset by seven.
-        let held = (8 * taken.len() as u32).checked_sub(7 - last);
-        let held = held.ok_or_else(|| {
-            malformed("a bit stream of no bytes is said to hold bits in its last")
-        })?;
-        let accum = little_endian(taken);
-        if accum >> held != 0 {
-            return Err(malformed(
+        let taken = 7 - last;
+        match payload.last() {
+            None if taken != 0 => Err(malformed(
+                "a bit stream of no bytes is said to hold bits in its last",
+            )),
+            Some(byte) if u32::from(*byte) >> (8 - taken) != 0 => Err(malformed(
                 "a bit stream's first byte holds bits it says it does not",
-            ));
+            )),
+            _ => Ok(Bits {
+                rest: payload,
+                taken,
+            }),
         }
-        Ok(Bits { rest, accum, held })
     }
 
-    /// Take whole bytes until 56 to 63 bits are held, or every bit the payload has left is.
-    fn refill(&mut self) {
-        let bytes = (63 - self.held) / 8;
-        let (rest, taken) = self
-            .rest
-            .split_at(self.rest.len().saturating_sub(bytes as usize));
-        self.accum = (self.accum << (8 * taken.len())) | little_endian(taken);
-        self.held += 8 * taken.len() as u32;
-        self.rest = rest;
+    /// The next 57 bits or more, at the top of a word, where the payload has eight bytes left to
+    /// take them from.
+    #[inline(always)]
+    fn word(&self) -> Option<u64> {
+        let last = self.rest.last_chunk()?;
+        Some(u64::from_le_bytes(*last) << self.taken)
     }
 
-    /// The next `n` bits, the highest held first.
-    fn pull(&mut self, n: u32) -> Result<u64, Error> {
-        if n > self.held {
+    /// Take `n` of the bits [`Bits::word`] gave, 56 at most.
+    #[inline(always)]
+    fn skip(&mut self, n: u32) {
+        let taken = self.taken + n;
+        // Seven bytes at most, which the mask says to the compiler.
+        self.rest = &self.rest[..self.rest.len() - (taken / 8 % 8) as usize];
+        self.taken = taken % 8;
+    }
+
+    /// Take the next `n` bits, 23 at most, where the state leaving which reads them has a symbol
+    /// and the stream has them.
+    fn pull(&mut self, n: u8) -> Result<u64, Error> {
+        if n == UNUSED {
+            return Err(malformed("a state no symbol was given"));
+        }
+        if usize::from(n) > 8 * self.rest.len() - self.taken as usize {
             return Err(malformed("a bit stream runs out mid-symbol"));
         }
-        self.held -= n;
-        let value = self.accum >> self.held;
-        self.accum &= (1u64 << self.held) - 1;
+        // The bytes left, eight at most, at the top of a word.
+        let mut word = [0; 8];
+        let held = self.rest.len().min(word.len());
+        word[8 - held..].copy_from_slice(&self.rest[self.rest.len() - held..]);
+        let value = top(u64::from_le_bytes(word) << self.taken, n);
+        self.skip(u32::from(n));
         Ok(value)
     }
 }
@@ -789,6 +955,251 @@ mod tests {
     }
 
     #[test]
+    fn short_runs_are_copied_whole_to_the_last_byte_of_a_block_and_no_further() {
+        // Sixteen raw bytes, then a packed block of commands that each copy four literals and a
+        // match of five from sixteen back, then an LZVN block of a literal of two with a match of
+        // three from sixteen back. Each run is short enough to spill, and each block ends in one.
+        let l: [u16; L_SYMBOLS] = table(&[(4, 64)]);
+        let m: [u16; M_SYMBOLS] = table(&[(5, 64)]);
+        // Distance symbol 9 is 16 and two extra bits, here zeros.
+        let d: [u16; D_SYMBOLS] = table(&[(9, 256)]);
+        let lit: [u16; LITERAL_SYMBOLS] = table(&[(usize::from(b'.'), 1024)]);
+        let lzvn = [2 << 6, 16, b'y', b'z', 0x06, 0, 0, 0, 0, 0, 0, 0];
+        for commands in 1..=7u8 {
+            let raw = 9 * u32::from(commands);
+            let count = u64::from(commands);
+            let mut stream = b"bvx-\x10\0\0\0abcdefghijklmnop".to_vec();
+            let mut want = b"abcdefghijklmnop".to_vec();
+            stream.extend_from_slice(&packed_block(
+                raw,
+                4 * count,
+                count,
+                [0; 4],
+                (&l, &m, &d, &lit),
+                &[],
+                &[0; 7],
+            ));
+            for _ in 0..commands {
+                want.extend_from_slice(b"....");
+                (0..5).for_each(|_| want.push(want[want.len() - 16]));
+            }
+            let packed_alone = (ended(stream.clone()), want.clone());
+            stream.extend_from_slice(b"bvxn\x05\0\0\0\x0c\0\0\0");
+            stream.extend_from_slice(&lzvn);
+            want.extend_from_slice(b"yz");
+            (0..3).for_each(|_| want.push(want[want.len() - 16]));
+            for (stream, want) in [packed_alone, (ended(stream), want)] {
+                for room in [want.len(), want.len() + 40] {
+                    let mut out = vec![0xEE; room];
+                    let decoded = decompress(&stream, &mut out).expect("the stream decodes");
+                    assert_eq!(decoded.produced, want.len(), "{commands} commands");
+                    assert_eq!(out[..want.len()], want, "{commands} commands");
+                    assert!(
+                        out[want.len()..].iter().all(|&b| b == 0xEE),
+                        "{commands} commands wrote past what they produced"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_blocks_last_literals_are_copied_to_its_end_and_no_further() {
+        // Commands of four literals and no match, in a block holding sixteen literals more than
+        // they copy, so the last copy has a whole step to read and no room to write one.
+        let l: [u16; L_SYMBOLS] = table(&[(4, 64)]);
+        let m: [u16; M_SYMBOLS] = table(&[(0, 64)]);
+        let d: [u16; D_SYMBOLS] = table(&[(1, 256)]);
+        let lit: [u16; LITERAL_SYMBOLS] = table(&[(usize::from(b'.'), 1024)]);
+        for commands in 1..=7u8 {
+            let count = u64::from(commands);
+            let stream = ended(packed_block(
+                4 * u32::from(commands),
+                4 * count + 16,
+                count,
+                [0; 4],
+                (&l, &m, &d, &lit),
+                &[],
+                &[0; 7],
+            ));
+            let end = 4 * usize::from(commands);
+            let mut out = [0xEE; 64];
+            let decoded = decompress(&stream, &mut out).expect("the stream decodes");
+            assert_eq!(decoded.produced, end);
+            assert_eq!(out[..end], [b'.'; 64][..end]);
+            assert_eq!(out[end..], [0xEE; 64][end..], "{commands} commands");
+        }
+    }
+
+    #[test]
+    fn a_bit_streams_bits_are_read_in_order_from_its_last_byte_to_its_first() {
+        // Two literals of 512 states each: a state is ten bits, its top bit is the literal it
+        // stands for, and leaving it drops that bit and takes the stream's next as the lowest. So
+        // the literals are the bits of the four first states, then the stream's own bits.
+        let l: [u16; L_SYMBOLS] = table(&[(4, 64)]);
+        let m: [u16; M_SYMBOLS] = table(&[(0, 64)]);
+        let d: [u16; D_SYMBOLS] = table(&[(1, 256)]);
+        let lit: [u16; LITERAL_SYMBOLS] =
+            table(&[(usize::from(b'0'), 512), (usize::from(b'1'), 512)]);
+        let states = [
+            0b10_0110_1011u64,
+            0b01_1100_0101,
+            0b11_0010_1110,
+            0b00_1011_0111,
+        ];
+        let bit = |word: u64, at: usize| if word >> at & 1 == 1 { b'1' } else { b'0' };
+        // Every length from one a first read takes whole to one that ends in every place a word
+        // can, each byte unlike those near it.
+        for bytes in 6..=40usize {
+            let payload: Vec<u8> = (1..=bytes).map(|i| (i * 151 % 256) as u8).collect();
+            let mut want: Vec<u8> = (0..40).map(|n| bit(states[n % 4], 9 - n / 4)).collect();
+            for &byte in payload.iter().rev() {
+                want.extend((0..8).rev().map(|at| bit(u64::from(byte), at)));
+            }
+            // Each literal reads a bit, and the bits the last forty read are no literal's yet.
+            want.truncate(8 * bytes);
+            let literals = want.len();
+            let stream = ended(packed_block(
+                literals as u32,
+                literals as u64,
+                literals as u64 / 4,
+                states,
+                (&l, &m, &d, &lit),
+                &payload,
+                &[0; 7],
+            ));
+            assert_eq!(decode(&stream, literals), Ok(want), "{bytes} bytes");
+        }
+    }
+
+    #[test]
+    fn a_state_no_symbol_was_given_is_refused_in_every_alphabet() {
+        // Each alphabet in turn gives out half its states, and its decoder starts in the last.
+        let of = |symbol: usize, states: usize, half: bool| {
+            (symbol, (if half { states / 2 } else { states }) as u16)
+        };
+        // The payloads hold few bits in one case, and more than any mark an entry could hold in
+        // the other.
+        for (unused, bytes) in (0..4).flat_map(|unused| [(unused, 8), (unused, 64)]) {
+            let l: [u16; L_SYMBOLS] = table(&[of(8, L_STATES, unused == 0)]);
+            let m: [u16; M_SYMBOLS] = table(&[of(4, M_STATES, unused == 1)]);
+            let d: [u16; D_SYMBOLS] = table(&[of(1, D_STATES, unused == 2)]);
+            let lit: [u16; LITERAL_SYMBOLS] =
+                table(&[of(usize::from(b'a'), LITERAL_STATES, unused == 3)]);
+            let last = LITERAL_STATES as u64 - 1;
+            let mut block = packed_block(
+                12,
+                8,
+                1,
+                [0, 0, 0, last],
+                (&l, &m, &d, &lit),
+                &vec![0; bytes],
+                &vec![0; bytes],
+            );
+            let states = (L_STATES as u64 - 1) << 32
+                | (M_STATES as u64 - 1) << 42
+                | (D_STATES as u64 - 1) << 52;
+            let v2 = get_u64(&block, 24) | states;
+            block[24..32].copy_from_slice(&v2.to_le_bytes());
+            assert_eq!(
+                decode(&ended(block), 16),
+                Err(malformed("a state no symbol was given")),
+                "alphabet {unused}, {bytes} bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn a_block_is_read_by_its_own_tables_and_none_of_the_block_before_it() {
+        // A block that gives out every state of every alphabet, then one that gives out fewer in
+        // one of them and starts there in a state the first block gave a symbol.
+        let refused = Err(malformed("a state no symbol was given"));
+        let whole = the_block(12, 8, 4);
+        let half = |states: usize| states as u16 / 2;
+        for short in 0..4 {
+            let l: [u16; L_SYMBOLS] = table(&[(8, half(L_STATES) << u16::from(short != 0))]);
+            let m: [u16; M_SYMBOLS] = table(&[(4, half(M_STATES) << u16::from(short != 1))]);
+            let d: [u16; D_SYMBOLS] = table(&[(1, half(D_STATES) << u16::from(short != 2))]);
+            let lit: [u16; LITERAL_SYMBOLS] = table(&[(
+                usize::from(b'a'),
+                half(LITERAL_STATES) << u16::from(short != 3),
+            )]);
+            let mut second = packed_block(
+                12,
+                8,
+                1,
+                [0, 0, 0, 1023],
+                (&l, &m, &d, &lit),
+                &[0; 8],
+                &[0; 8],
+            );
+            let states = (L_STATES as u64 - 1) << 32
+                | (M_STATES as u64 - 1) << 42
+                | (D_STATES as u64 - 1) << 52;
+            let v2 = get_u64(&second, 24) | states;
+            second[24..32].copy_from_slice(&v2.to_le_bytes());
+            let stream = ended([&whole[..], &second].concat());
+            assert_eq!(decode(&stream, 64), refused, "alphabet {short}");
+        }
+        // A block of no tables at all, and nothing after its header but eight bytes of literals
+        // and eight of commands.
+        let mut bare = the_block(12, 8, 4);
+        let v2 = get_u64(&bare, 24) & !0xFFFF_FFFF | PACKED_HEADER as u64;
+        bare[24..32].copy_from_slice(&v2.to_le_bytes());
+        bare.truncate(PACKED_HEADER);
+        bare.extend_from_slice(&[0; 32]);
+        let stream = ended([whole, bare].concat());
+        assert_eq!(decode(&stream, 64), refused);
+    }
+
+    #[test]
+    fn a_header_gives_each_frequency_wherever_its_code_falls() {
+        // Every width a code has, among runs of the two shortest codes of every length, so that a
+        // run read four at a time begins and ends at every bit of a byte.
+        let mut values = [0u16; SYMBOLS];
+        let mut at = 0;
+        for (n, wide) in [2, 3, 4, 7, 8, 23, 24, 1047, 5, 9]
+            .iter()
+            .cycle()
+            .enumerate()
+        {
+            let Some(value) = values.get_mut(at + n % 11) else {
+                break;
+            };
+            *value = *wide;
+            (at..at + n % 11).for_each(|i| values[i] = u16::from(i % 3 == 0));
+            at += n % 11 + 1;
+        }
+        let packed = packed_frequencies(&values);
+        let mut read = [0xEEEE; SYMBOLS];
+        assert_eq!(read_frequencies(&packed, &mut read), Ok(()));
+        assert_eq!(read, values);
+        // A table cut short ends mid-value, and one with a byte past its last is refused.
+        for cut in 0..packed.len() {
+            assert_eq!(
+                read_frequencies(&packed[..cut], &mut read),
+                Err(malformed("a frequency table ends mid-value")),
+                "{cut} bytes"
+            );
+        }
+        for more in 1..=9 {
+            let longer = [&packed[..], &vec![0; more]].concat();
+            assert_eq!(
+                read_frequencies(&longer, &mut read),
+                Err(malformed(
+                    "a frequency table is not the length its header records"
+                )),
+                "{more} more"
+            );
+        }
+    }
+
+    #[test]
+    fn a_blocks_tables_are_the_size_the_crate_documents() {
+        assert_eq!(size_of::<Tables>(), 7_888);
+    }
+
+    #[test]
     fn a_packed_block_is_held_to_what_it_records() {
         // A block recording a byte more than it produces.
         assert!(matches!(
@@ -875,6 +1286,95 @@ mod tests {
                 )),
                 "{bytes} bytes"
             );
+        }
+    }
+
+    #[test]
+    fn commands_of_the_widest_fields_are_read_to_the_last_bit_of_their_payload() {
+        // Raw bytes to reach back into, then commands of the last symbol of each alphabet, whose
+        // extra bits are 8, 11 and 15: 34 to a command, so a read begins at every even bit.
+        let l: [u16; L_SYMBOLS] = table(&[(L_SYMBOLS - 1, 64)]);
+        let m: [u16; M_SYMBOLS] = table(&[(M_SYMBOLS - 1, 64)]);
+        let d: [u16; D_SYMBOLS] = table(&[(D_SYMBOLS - 4, 256)]);
+        let lit: [u16; LITERAL_SYMBOLS] = table(&[(usize::from(b'.'), 1024)]);
+        let before: Vec<u8> = (0..170_000u32).map(|i| (i * 151 % 251) as u8).collect();
+        for commands in 2..=9u32 {
+            let (mut want, mut bits, mut literals) = (before.clone(), Vec::new(), 0);
+            for n in 1..=commands {
+                let [length, matched, back] = [n * 53 % 256, n * 1201 % 2048, n * 20_011 % 32_768];
+                for (field, width) in [(length, 8), (matched, 11), (back, 15)] {
+                    bits.extend((0..width).rev().map(|at| field >> at & 1));
+                }
+                let length = L_BASE[L_SYMBOLS - 1] + length;
+                literals += length;
+                want.resize(want.len() + length as usize, b'.');
+                let from = want.len() - (D_BASE[D_SYMBOLS - 4] + back) as usize;
+                for at in from..from + (M_BASE[M_SYMBOLS - 1] + matched) as usize {
+                    want.push(want[at]);
+                }
+            }
+            // The bits first read are the last byte's highest.
+            let mut payload: Vec<u8> = bits
+                .chunks(8)
+                .map(|byte| (0..8).fold(0, |v, at| v << 1 | *byte.get(at).unwrap_or(&0) as u8))
+                .collect();
+            payload.reverse();
+            let stream = |payload: &[u8]| {
+                let mut stream = b"bvx-".to_vec();
+                stream.extend_from_slice(&(before.len() as u32).to_le_bytes());
+                stream.extend_from_slice(&before);
+                stream.extend_from_slice(&packed_block(
+                    (want.len() - before.len()) as u32,
+                    u64::from(literals.next_multiple_of(4)),
+                    u64::from(commands),
+                    [0; 4],
+                    (&l, &m, &d, &lit),
+                    &[],
+                    payload,
+                ));
+                ended(stream)
+            };
+            let read = decode(&stream(&payload), want.len());
+            assert!(read.as_ref() == Ok(&want), "{commands} commands");
+            // A byte fewer holds less than the last distance takes, and part of it.
+            assert_eq!(
+                decode(&stream(&payload[1..]), want.len()),
+                Err(malformed("a bit stream runs out mid-symbol")),
+                "{commands} commands"
+            );
+        }
+    }
+
+    #[test]
+    fn a_payloads_last_byte_holds_no_bit_past_its_count() {
+        // Of a last byte said to hold one to eight bits, the lowest bit is one of them, and the
+        // bit after the highest is not. The literals' count and the commands' are each held.
+        let refused = Err(malformed(
+            "a bit stream's first byte holds bits it says it does not",
+        ));
+        let two = [(usize::from(b'a'), 512), (usize::from(b'b'), 512)];
+        for last in 0..7 {
+            for (byte, reads) in [(1u8 << last, true), (2 << last, false)] {
+                let mut payload = vec![0; 9];
+                payload[8] = byte;
+                let literal = with_last_bits(with_literal_payload(&two, &payload), 8, last);
+                let answer = decode(&ended(literal), 16);
+                assert!(if reads {
+                    answer.is_ok()
+                } else {
+                    answer == refused
+                });
+
+                let mut stream = one_bit_commands(1, 9, last);
+                let at = stream.len() - 5;
+                stream[at] = byte;
+                let answer = decode(&stream, 512);
+                assert!(if reads {
+                    answer != refused
+                } else {
+                    answer == refused
+                });
+            }
         }
     }
 
@@ -1008,9 +1508,12 @@ mod tests {
                 "{stream:?}"
             );
         }
-        let mut too_many = vec![0u16; L_SYMBOLS];
+        // Lengths given a state more than there are.
+        let mut too_many = [0u16; L_SYMBOLS];
         too_many[0] = 65;
-        assert!(transitions(L_STATES, &too_many).is_err());
+        let mut tables = Tables::new();
+        let filled = fill(&mut tables.l, &too_many, Value::UNUSED, |_| Value::of(0, 0));
+        assert!(filled.is_err());
     }
 
     #[test]

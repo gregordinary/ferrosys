@@ -115,4 +115,4 @@ ferrosys = { path = "crates/ferrosys", version = "0.11" }
 # version moves in the first change to the crate after a release, which `ci/semver.sh` holds it
 # to, and the requirement here moves with it.
 ferrosys-ucd = { path = "crates/ferrosys-ucd", version = "=0.9.0" }
-ferrosys-lzfse = { path = "crates/ferrosys-lzfse", version = "=0.10.0" }
+ferrosys-lzfse = { path = "crates/ferrosys-lzfse", version = "=0.10.1" }

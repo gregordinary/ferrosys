@@ -91,6 +91,12 @@ additions.
 
 ### Changed
 
+- On x86-64, `ferrosys-lzfse` 0.10.1 decodes entropy-coded LZFSE streams of 64 KiB and more about
+  three times as fast, those of a few KiB about twice as fast, and LZVN about twice as fast. Every
+  stream decodes to the same bytes, or is refused for the same reason. A decoder may write anywhere
+  in the buffer it is given, so what the buffer holds past the bytes produced is unspecified. The
+  LZFSE decoder holds at most 40,000 bytes of heap at once, on every target. It held 73,792 on a
+  64-bit one. A block's tables, 7,888 bytes, are on the stack.
 - The options an image is opened with, in the library:
   - `OpenOptions` is `Clone` and not `Copy`, and so are `ext::OpenOptions` and `fat::OpenOptions`,
     which hold it. The `common` builder of those two and of `apfs::OpenOptions` is not `const`.

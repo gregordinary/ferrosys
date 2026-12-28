@@ -40,6 +40,8 @@
 //! one byte — so the copy is a byte at a time and the overlapping case is ordinary. Every match
 //! is held to this, including the two that take their distance from the instruction before.
 
+use core::hint::select_unpredictable;
+
 use crate::{Decoded, Error};
 
 /// What a stream says it is wrong about.
@@ -47,8 +49,26 @@ fn malformed(fault: &'static str) -> Error {
     Error::Malformed { fault }
 }
 
+/// A match names bytes the stream has not produced.
+#[cold]
+fn before_the_start() -> Error {
+    malformed("a match reaches before the start of the output")
+}
+
 /// The bytes the end-of-stream instruction takes.
 const END_LEN: usize = 8;
+
+/// The input the common instructions are read from: the longest of them, a literal of fifteen
+/// bytes and the byte before it, and the first byte of the next instruction.
+const WINDOW: usize = 17;
+
+/// The most output a common instruction writes to: a literal of three bytes, and the step the match
+/// after it is copied in.
+const ROOM: usize = 3 + crate::STEP;
+
+/// The high halves a first byte of `LLMMMDDD` and its two variants may have, one bit each: all but
+/// `0x7` and `0xD`, which are undefined, and `0xA`, `0xB`, `0xE` and `0xF`, which are other forms.
+const SHORT_FORMS: u32 = 0x137F;
 
 /// Undo the LZVN stream at the start of `input` into `out`.
 ///
@@ -60,6 +80,10 @@ pub(crate) fn decompress(input: &[u8], out: &mut [u8]) -> Result<Decoded, Error>
 /// Undo one LZVN stream into `out` from byte `start`, the bytes before it being output a match
 /// may reach back into as well, and say where the stream's end marker ends and where its
 /// output does. An LZFSE stream holds LZVN blocks that reach back into the blocks before them.
+///
+/// A copy may write past its run, to the end of `out`, so what `out` holds past the output's end is
+/// unspecified. A call of its own, so that an LZFSE stream's other blocks do not share its stack.
+#[inline(never)]
 pub(crate) fn decode_from(
     input: &[u8],
     out: &mut [u8],
@@ -70,6 +94,56 @@ pub(crate) fn decode_from(
     // The distance the last match used, which two instructions take as their own.
     let mut distance = 0usize;
     loop {
+        // The common instructions, where the input and the output both have room to spare for them.
+        // Nothing here is a rule of its own: the general case below gives each the same answer.
+        if let Some(window) = input
+            .get(src..src + WINDOW)
+            .and_then(|window| window.first_chunk::<WINDOW>())
+            && out.len() - dst >= ROOM
+        {
+            let [op, after @ ..] = window;
+            let (op, low) = (*op, usize::from(*op & 0x7));
+            if SHORT_FORMS >> (op >> 4) & 1 != 0 && (low != 6 || op >= 0x40) {
+                // The instruction and its literal are six bytes at most, and one read takes both.
+                let mut word = [0; 8];
+                word.copy_from_slice(&window[..8]);
+                let word = u64::from_le_bytes(word);
+                // Which of the three forms it is follows no pattern a processor can guess, so
+                // each field is chosen without a branch.
+                let header = 2 + usize::from(low == 7) - usize::from(low == 6);
+                let long = (word >> 8) as usize & 0xFFFF;
+                let at = select_unpredictable(low == 7, long, low << 8 | long & 0xFF);
+                let at = select_unpredictable(low == 6, distance, at);
+                let literal = usize::from(op >> 6);
+                let matched = usize::from(op >> 3 & 0x7) + 3;
+                if let Some(run) = out[dst..].first_chunk_mut() {
+                    *run = ((word >> (8 * header)) as u32).to_le_bytes();
+                }
+                dst += literal;
+                src += header + literal;
+                if !crate::copy_back_spilling::<1>(out, dst, at, matched) {
+                    return Err(before_the_start());
+                }
+                dst += matched;
+                distance = at;
+                continue;
+            }
+            let count = usize::from(op & 0x0F);
+            if op > 0xF0 {
+                if !crate::copy_back_spilling::<1>(out, dst, distance, count) {
+                    return Err(before_the_start());
+                }
+                dst += count;
+                src += 1;
+                continue;
+            }
+            if op > 0xE0 && op != 0xF0 {
+                out[dst..dst + 16].copy_from_slice(after);
+                dst += count;
+                src += 1 + count;
+                continue;
+            }
+        }
         let op = *input
             .get(src)
             .ok_or_else(|| malformed("the stream ends without its end marker"))?;
@@ -123,13 +197,13 @@ pub(crate) fn decode_from(
                 expected: out.len(),
             });
         }
-        out[dst..dst + literal].copy_from_slice(&input[body..body + literal]);
+        crate::copy_literal(out, dst, &input[body..], literal);
         dst += literal;
         src = body + literal;
 
         if matched > 0 {
-            if !crate::copy_back(out, dst, at, matched) {
-                return Err(malformed("a match reaches before the start of the output"));
+            if !crate::copy_back_spilling::<1>(out, dst, at, matched) {
+                return Err(before_the_start());
             }
             dst += matched;
             distance = at;
@@ -251,6 +325,80 @@ mod tests {
         stream.extend_from_slice(&END);
         let whole = decode(&stream, 128).expect("the stream decodes");
         crate::sweep_changes_of(&stream, whole.len() + 16, crate::produced(decompress));
+    }
+
+    #[test]
+    fn short_runs_are_copied_whole_wherever_the_buffer_ends() {
+        // Twenty literal bytes, a literal of two with a match of three from twenty back, a match
+        // of five from as far, and a literal of one: runs short enough to spill, and from far
+        // enough back.
+        let mut stream = vec![0xE0, 4];
+        stream.extend_from_slice(b"abcdefghijklmnopqrst");
+        stream.extend_from_slice(&[2 << 6, 20, b'u', b'v', 0xF5, 0xE1, b'w']);
+        let whole = b"abcdefghijklmnopqrstuvcdefghijw";
+        // The stream cut after each instruction, so each is the last in its turn, into every room
+        // from what it produces to a step and more past it.
+        for (cut, produced) in [(22, 20), (26, 25), (27, 30), (29, 31)] {
+            let mut stream = stream[..cut].to_vec();
+            stream.extend_from_slice(&END);
+            for room in produced..=produced + 20 {
+                assert_eq!(
+                    decode(&stream, room).as_deref(),
+                    Ok(&whole[..produced]),
+                    "after {cut} bytes, into {room}"
+                );
+            }
+            assert!(matches!(
+                decode(&stream, produced - 1),
+                Err(Error::Overrun { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn an_instruction_reads_the_same_with_room_to_spare_and_with_none() {
+        // Every first byte, after more literal bytes than its longest distance here and a match
+        // that leaves a distance of nine: with the stream's end right after it and an output of
+        // what it produces, and with bytes after the stream and an output past it.
+        let mut before = Vec::new();
+        for n in 0..6u32 {
+            before.extend_from_slice(&[0xE0, 0xFF]);
+            before.extend((0..271).map(|i| ((271 * n + i) * 151 % 251) as u8));
+        }
+        before.extend_from_slice(&[0x00, 9]);
+        let mut read = std::collections::BTreeSet::new();
+        for op in 0..=0xFFu8 {
+            for operand in [0, 1, 2, 9, 16, 23, 24, 200] {
+                let mut stream = before.clone();
+                stream.extend_from_slice(&[op, operand, 0]);
+                stream.extend_from_slice(b"0123456789ABCDEF");
+                // A literal's length is not known here, so the end is put where one would stop.
+                for literal in 0..=18 {
+                    let mut stream = stream[..before.len() + 1 + literal].to_vec();
+                    stream.extend_from_slice(&END);
+                    let end = stream.len();
+                    let mut whole = vec![0; 4096];
+                    let Ok(decoded) = decompress(&stream, &mut whole) else {
+                        continue;
+                    };
+                    if decoded.consumed != end {
+                        continue;
+                    }
+                    whole.truncate(decoded.produced);
+                    let mut exact = vec![0; whole.len()];
+                    let spare = [&stream[..], &[0xFF; 32]].concat();
+                    let mut roomy = vec![0; whole.len() + 64];
+                    for (stream, out) in [(&stream, &mut exact), (&spare, &mut roomy)] {
+                        let decoded = decompress(stream, out).expect("the stream decodes");
+                        assert_eq!((decoded.consumed, decoded.produced), (end, whole.len()));
+                        assert_eq!(out[..whole.len()], whole, "{op:#04x} {operand} {literal}");
+                    }
+                    read.insert(op);
+                }
+            }
+        }
+        // All but the end marker and the 37 the encoding does not define.
+        assert_eq!(read.len(), 256 - 1 - 37);
     }
 
     #[test]

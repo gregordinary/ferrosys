@@ -18,6 +18,9 @@
 //! would expand past it is [`Error::Overrun`]. What a decoder allocates has a bound of its own,
 //! below, which no length the stream declares moves.
 //!
+//! What the slice holds past the bytes produced is unspecified, and so is all of it where the
+//! stream is refused: a decoder may write anywhere in it.
+//!
 //! Producing fewer bytes than the slice holds is not an error here, and neither are bytes after
 //! the stream's end, which a decoder does not read. Whether either is a fault is the caller's
 //! to say, since the caller knows what it asked for. A caller that holds a stream to the whole
@@ -36,10 +39,9 @@
 //! # What a call allocates
 //!
 //! [`decompress_lzvn`] allocates nothing, and neither does an LZFSE stream's raw block or LZVN
-//! block. An LZFSE stream's entropy-coded block allocates its literals, at most 40,000 bytes,
-//! and its decoding tables, 33,792 bytes on a 64-bit target. It frees both before the stream's
-//! next block. So a call to [`decompress_lzfse`] holds at most 73,792 bytes at once on a 64-bit
-//! target, however long the stream is.
+//! block. An LZFSE stream's entropy-coded block allocates its literals, and frees them before the
+//! stream's next block. So a call to [`decompress_lzfse`] holds at most 40,000 bytes at once,
+//! however long the stream is. The block's tables, 7,888 bytes, are on the stack.
 //!
 //! Both decoders are pure: bytes in, bytes out, no I/O.
 
@@ -63,7 +65,8 @@ pub struct Decoded {
     /// The bytes of the input the stream took, from the input's first byte through the last
     /// byte of the stream's end. It is the input's length where nothing follows the stream.
     pub consumed: usize,
-    /// The bytes written to the start of the output.
+    /// The bytes the stream expands to, which are at the start of the output. What the output
+    /// holds past them is unspecified.
     pub produced: usize,
 }
 
@@ -153,6 +156,109 @@ fn copy_back(out: &mut [u8], at: usize, distance: usize, count: usize) -> bool {
     true
 }
 
+/// The bytes a copy that may spill moves at once.
+const STEP: usize = 16;
+
+/// Write the first `count` bytes of `from` at `at` of `out`.
+///
+/// The copy may spill: it may write bytes past its run, to the end of `out` at most. So the caller
+/// hands it an output whose bytes past the run are written again, or are none the stream produces.
+/// The caller holds `count` to `from`'s length and `at + count` to the output's.
+#[inline(always)]
+fn copy_literal(out: &mut [u8], at: usize, from: &[u8], count: usize) {
+    if count <= STEP
+        && let Some(step) = from.first_chunk::<STEP>()
+        && let Some(run) = out[at..].first_chunk_mut::<STEP>()
+    {
+        *run = *step;
+        return;
+    }
+    out[at..at + count].copy_from_slice(&from[..count]);
+}
+
+/// [`copy_back`], where the copy may spill as [`copy_literal`]'s may.
+///
+/// A run of up to `STEPS` steps is copied as that many, however short it is: a stream's lengths
+/// follow no pattern a processor can guess, so a test of each costs more than the bytes past it.
+/// An LZVN instruction's match is a step or less nearly always, and an LZFSE command's is not.
+#[inline(always)]
+fn copy_back_spilling<const STEPS: usize>(
+    out: &mut [u8],
+    at: usize,
+    distance: usize,
+    count: usize,
+) -> bool {
+    // A step may read what the one before it wrote, and reads nothing it writes itself.
+    if count <= STEPS * STEP
+        && distance >= STEP
+        && distance <= at
+        && let Some(run) = out[at - distance..].get_mut(..distance + STEPS * STEP)
+    {
+        for step in 0..STEPS {
+            run.copy_within(step * STEP..(step + 1) * STEP, distance + step * STEP);
+        }
+        return true;
+    }
+    copy_back_steps(out, at, distance, count)
+}
+
+/// [`copy_back_spilling`] for a longer run, or one that repeats inside a step. It is a call of its
+/// own, which keeps the loops that copy the short runs small.
+#[inline(never)]
+fn copy_back_steps(out: &mut [u8], at: usize, distance: usize, count: usize) -> bool {
+    // A step may begin at the run's last byte, and is whole inside `out` with this much room.
+    if distance == 0 || distance > at || out.len() - at < count + STEP {
+        return copy_back(out, at, distance, count);
+    }
+    let end = at + count;
+    let mut to = at;
+    if distance == 1 {
+        let byte = out[at - 1];
+        if count <= STEP {
+            out[at..at + STEP].fill(byte);
+        } else {
+            out[at..end].fill(byte);
+        }
+        return true;
+    }
+    // From as far back as a step is long, no step reads a byte the step itself writes.
+    if distance >= STEP {
+        if count > 64 && distance >= count {
+            out.copy_within(at - distance..at - distance + count, at);
+            return true;
+        }
+        while to < end {
+            out.copy_within(to - distance..to - distance + STEP, to);
+            to += STEP;
+        }
+        return true;
+    }
+    if distance >= 8 {
+        while to < end {
+            out.copy_within(to - distance..to - distance + 8, to);
+            to += 8;
+        }
+        return true;
+    }
+    // The bytes the run repeats, over and over to a step's length.
+    let mut step = [0; STEP];
+    step.copy_from_slice(&out[at - distance..at - distance + STEP]);
+    let mut width = 8 * distance;
+    let mut pattern = u128::from_le_bytes(step) & ((1 << width) - 1);
+    while width < u128::BITS as usize {
+        pattern |= pattern << width;
+        width *= 2;
+    }
+    let step = pattern.to_le_bytes();
+    // As many whole repeats as a step holds, so that each step begins where a repeat does.
+    let whole = STEP - STEP % distance;
+    while to < end {
+        out[to..to + STEP].copy_from_slice(&step);
+        to += whole;
+    }
+    true
+}
+
 /// Drive `decode` over every one-byte change of `stream`, a stream it decodes whole, and every
 /// cut of it, into `room` bytes, and hold it to the one property every decoder here has:
 /// whatever it is handed, it either produces bytes inside the buffer it was given or refuses.
@@ -220,6 +326,47 @@ fn produced(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_copy_that_may_spill_writes_its_run_wherever_the_output_ends() {
+        // Every byte distinct, so one taken from or written to the wrong place is seen.
+        let before: Vec<u8> = (0..170u8).collect();
+        let from: Vec<u8> = (170..=255u8).collect();
+        for at in [0, 1, 15, 16, 17, 40, 66] {
+            for count in (0..=40).chain(64..=66) {
+                let end = at + count;
+                for room in end..=end + 2 * STEP + 1 {
+                    let before = &before[..room];
+                    // As many bytes to copy from as the run takes, up to a step and one more.
+                    for given in count..=count.max(STEP) + 1 {
+                        let mut out = before.to_vec();
+                        copy_literal(&mut out, at, &from[..given], count);
+                        assert_eq!(out[..at], before[..at], "the bytes before the run");
+                        assert_eq!(out[at..end], from[..count], "{count} at {at} of {room}");
+                    }
+                    for distance in 0..=at + 1 {
+                        let mut want = before.to_vec();
+                        let reaches = distance != 0 && distance <= at;
+                        if reaches {
+                            for i in at..end {
+                                want[i] = want[i - distance];
+                            }
+                        }
+                        for copy in [copy_back_spilling::<1>, copy_back_spilling::<2>] {
+                            let mut out = before.to_vec();
+                            let copied = copy(&mut out, at, distance, count);
+                            assert_eq!(copied, reaches, "{distance} back at {at}");
+                            assert_eq!(
+                                out[..end],
+                                want[..end],
+                                "{count} from {distance} back at {at} of {room}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_copy_back_is_the_copy_a_byte_at_a_time_makes() {

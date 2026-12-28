@@ -6,7 +6,8 @@ of those an APFS compressed file keeps its content in. The `lzvn` and `lzfse` fe
 
 Each decoder reads the stream at the start of its input into a buffer the caller sizes. It
 answers with the bytes of the input the stream took and the bytes it produced. The buffer bounds
-the work, and a stream that expands past it is refused. Bytes after the stream's end are not
+the work, and a stream that expands past it is refused. What the buffer holds past the bytes
+produced is unspecified. Bytes after the stream's end are not
 read, so a caller holding a stream to its whole input compares the two lengths.
 
 ```rust
@@ -22,9 +23,9 @@ A stream that is not well formed is `Error::Malformed`. A part of an encoding th
 not decode is `Error::Unsupported`. An LZFSE block whose tables are stored whole, opening with
 `bvx1`, is one.
 
-The LZVN decoder allocates nothing. The LZFSE decoder holds at most 73,792 bytes at once on a
-64-bit target, however long the stream is. Each entropy-coded block allocates its literals and
-its decoding tables, and frees both before the next block.
+The LZVN decoder allocates nothing. The LZFSE decoder holds at most 40,000 bytes of heap at once,
+however long the stream is. Each entropy-coded block allocates its literals, and frees them before
+the next block. Its tables, 7,888 bytes, are on the stack.
 `each_decoder_holds_no_more_heap_than_the_crate_documents` measures this.
 
 The crate builds on Rust 1.88 or newer.

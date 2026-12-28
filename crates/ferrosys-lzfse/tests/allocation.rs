@@ -16,9 +16,9 @@ use peak_alloc::PeakAlloc;
 #[global_allocator]
 static COUNTED: PeakAlloc = PeakAlloc;
 
-/// The most heap an LZFSE call holds at once on a 64-bit target, as the crate documents it: an
-/// entropy-coded block's literals at their most, 40,000 bytes, and its decoding tables.
-const DOCUMENTED: usize = 73_792;
+/// The most heap an LZFSE call holds at once, as the crate documents it: an entropy-coded
+/// block's literals at their most.
+const DOCUMENTED: usize = 40_000;
 
 /// The heap `decode` holds at its peak, beyond what was held when it began.
 fn peak_of(decode: impl FnOnce()) -> usize {
@@ -141,9 +141,5 @@ fn each_decoder_holds_no_more_heap_than_the_crate_documents() {
         .expect("the stream decodes");
     assert_eq!((decoded.consumed, decoded.produced), (stream.len(), 80_004));
     assert!(out.iter().all(|&b| b == b'a'));
-    if cfg!(target_pointer_width = "64") {
-        assert_eq!(peak, DOCUMENTED, "the peak of entropy-coded blocks");
-    } else {
-        assert!(peak <= DOCUMENTED, "a peak of {peak} bytes");
-    }
+    assert_eq!(peak, DOCUMENTED, "the peak of entropy-coded blocks");
 }

@@ -189,7 +189,7 @@ dependencies = [
 
 [[package]]
 name = "ferrosys-lzfse"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "peak_alloc",
  "thiserror",
