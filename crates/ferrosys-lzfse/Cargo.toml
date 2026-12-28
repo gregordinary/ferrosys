@@ -1,7 +1,7 @@
 [package]
 name = "ferrosys-lzfse"
 description = "LZVN and LZFSE decoders in safe Rust, derived from Apple's lzfse reference decoder"
-version = "0.10.1"
+version = "0.10.2"
 edition.workspace = true
 rust-version.workspace = true
 # The decoders are derived from the ones in Apple's lzfse project and are distributed under its

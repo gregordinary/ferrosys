@@ -189,7 +189,7 @@ dependencies = [
 
 [[package]]
 name = "ferrosys-lzfse"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "peak_alloc",
  "thiserror",
@@ -197,7 +197,7 @@ dependencies = [
 
 [[package]]
 name = "ferrosys-ucd"
-version = "0.9.0"
+version = "0.9.1"
 
 [[package]]
 name = "filetime"

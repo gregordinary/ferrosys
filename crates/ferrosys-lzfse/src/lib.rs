@@ -1,30 +1,19 @@
 //! LZVN and LZFSE decoders in safe Rust.
 //!
-//! LZVN and LZFSE are two of Apple's compression encodings, and two of those an APFS compressed
-//! file keeps its content in, one stream to a chunk of the file. This crate undoes one stream
-//! into a buffer the caller sizes. Where a stream begins, and how many bytes it expands to, are
-//! the caller's to know from the format around it. The `lzvn` and `lzfse` features of
-//! [`ferrosys`](https://crates.io/crates/ferrosys) compile this crate.
+//! Both are Apple's encodings, and macOS compresses files on an APFS volume with them, one stream
+//! to each chunk of the file. This crate decodes one stream into a buffer. The format around the
+//! stream says where it begins and how many bytes it expands to. The `lzvn` and `lzfse` features
+//! of [`ferrosys`](https://crates.io/crates/ferrosys) add this crate.
 //!
 //! The decoders are derived from the ones in Apple's reference implementation, the `lzfse`
-//! project (copyright 2015-2016 Apple Inc.), and are distributed under its BSD-3-Clause license,
-//! whose text `LICENSE` carries.
+//! project (copyright 2015-2016 Apple Inc.), and are distributed under its BSD-3-Clause license.
+//! `LICENSE` has the license text.
 //!
-//! # One signature, and a bound that is the caller's
+//! # Decoding a stream
 //!
-//! Each decoder reads the stream at the start of its input into a caller-supplied slice, and
-//! answers with a [`Decoded`]: how many bytes of the input the stream took, and how many of the
-//! slice it filled. A stream is untrusted input, so the slice bounds the work: a stream that
-//! would expand past it is [`Error::Overrun`]. What a decoder allocates has a bound of its own,
-//! below, which no length the stream declares moves.
-//!
-//! What the slice holds past the bytes produced is unspecified, and so is all of it where the
-//! stream is refused: a decoder may write anywhere in it.
-//!
-//! Producing fewer bytes than the slice holds is not an error here, and neither are bytes after
-//! the stream's end, which a decoder does not read. Whether either is a fault is the caller's
-//! to say, since the caller knows what it asked for. A caller that holds a stream to the whole
-//! of its input compares [`Decoded::consumed`] with the input's length.
+//! Each decoder reads the stream at the start of its input into an output slice, and returns a
+//! [`Decoded`]: how many bytes of the input the stream took, and how many bytes of the slice it
+//! filled.
 //!
 //! ```
 //! // An LZVN stream: a literal of five bytes, then the end-of-stream instruction.
@@ -36,12 +25,25 @@
 //! # Ok::<(), ferrosys_lzfse::Error>(())
 //! ```
 //!
+//! The slice's length limits the output, so a decoder can be given untrusted input. A stream that
+//! would expand past the slice is [`Error::Overrun`].
+//!
+//! The contents of the slice past the bytes produced are unspecified, because a decoder can write
+//! anywhere in it. If a decoder returns an error, the contents of the whole slice are unspecified.
+//!
+//! Two results are not errors, and the caller checks for them if they matter:
+//!
+//! - The stream produces fewer bytes than the slice has room for.
+//! - The input has bytes after the end of the stream. A decoder does not read them. To require
+//!   that the stream is the whole input, compare [`Decoded::consumed`] with the input's length.
+//!
 //! # What a call allocates
 //!
-//! [`decompress_lzvn`] allocates nothing, and neither does an LZFSE stream's raw block or LZVN
-//! block. An LZFSE stream's entropy-coded block allocates its literals, and frees them before the
-//! stream's next block. So a call to [`decompress_lzfse`] holds at most 40,000 bytes at once,
-//! however long the stream is. The block's tables, 7,888 bytes, are on the stack.
+//! [`decompress_lzvn`] allocates nothing. [`decompress_lzfse`] has at most 40,000 bytes allocated
+//! at once, however long the stream is and whatever lengths it declares. Only an entropy-coded
+//! block allocates: it allocates its literals, and frees them before the stream's next block. A raw
+//! block or an LZVN block allocates nothing. The tables of an entropy-coded block, 7,888 bytes, are
+//! on the stack.
 //!
 //! Both decoders are pure: bytes in, bytes out, no I/O.
 
@@ -57,46 +59,44 @@ struct Readme;
 mod lzfse;
 mod lzvn;
 
-/// What a decoder made of one stream: the bytes of its input the stream took, and the bytes it
+/// The result of decoding one stream: how many bytes of the input it took, and how many bytes it
 /// produced.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[non_exhaustive]
 pub struct Decoded {
     /// The bytes of the input the stream took, from the input's first byte through the last
-    /// byte of the stream's end. It is the input's length where nothing follows the stream.
+    /// byte of the stream's end. If nothing follows the stream, this is the input's length.
     pub consumed: usize,
-    /// The bytes the stream expands to, which are at the start of the output. What the output
-    /// holds past them is unspecified.
+    /// The bytes the stream expands to, which are at the start of the output. The contents of the
+    /// output past them are unspecified.
     pub produced: usize,
 }
 
-/// Why a stream could not be turned back into the bytes it stands for.
+/// Why a stream could not be decoded.
 ///
-/// Each says something different about the stream: that it is not a well-formed stream of its
-/// kind, that it holds a part of its encoding this crate does not decode, or that it expands to
-/// more than the caller was told it holds.
+/// The stream is not well formed, it uses a part of its encoding that this crate does not decode,
+/// or it expands to more bytes than the output has room for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
-    /// The stream is not a well-formed one of its kind.
+    /// The stream is not a well-formed stream of its encoding.
     #[error("the stream does not decode: {fault}")]
     #[non_exhaustive]
     Malformed {
         /// What was wrong with it.
         fault: &'static str,
     },
-    /// The stream holds a part of its encoding that this crate does not decode.
+    /// The stream uses a part of its encoding that this crate does not decode, such as an LZFSE
+    /// block that stores its frequency tables whole. Those blocks start with `bvx1`.
     ///
-    /// The stream is read up to that part and no further, so this says nothing for or against
-    /// what follows. An LZFSE block whose frequency tables are stored whole, opening with
-    /// `bvx1`, is one such part.
+    /// The decoder stops reading at that part, so the rest of the stream can still be malformed.
     #[error("the stream holds {what}, which this decoder does not read")]
     #[non_exhaustive]
     Unsupported {
-        /// The part of the encoding it holds.
+        /// The part of the encoding that is not decoded.
         what: &'static str,
     },
-    /// The stream expands past the buffer it was given.
+    /// The stream expands past the output buffer.
     #[error("the stream expands past the {expected} bytes it was given")]
     #[non_exhaustive]
     Overrun {
@@ -105,32 +105,31 @@ pub enum Error {
     },
 }
 
-/// Undo the LZVN stream at the start of `input` into `out`.
+/// Decode the LZVN stream at the start of `input` into `out`.
 ///
-/// The stream ends at its end-of-stream instruction, whose eight bytes are the last it takes.
-/// Bytes after them are not read, and [`Decoded::consumed`] is where they begin. Decoding
-/// allocates nothing.
+/// The stream ends with its end-of-stream instruction, which is eight bytes long. Bytes after it
+/// are not read, and [`Decoded::consumed`] is where they begin. Decoding allocates nothing.
 ///
 /// # Errors
 ///
-/// [`Error::Overrun`] where the stream expands past `out`, and [`Error::Malformed`] where it is
-/// not a well-formed LZVN stream.
+/// - [`Error::Overrun`] if the stream expands past `out`.
+/// - [`Error::Malformed`] if it is not a well-formed LZVN stream.
 pub fn decompress_lzvn(input: &[u8], out: &mut [u8]) -> Result<Decoded, Error> {
     lzvn::decompress(input, out)
 }
 
-/// Undo the LZFSE stream at the start of `input` into `out`.
+/// Decode the LZFSE stream at the start of `input` into `out`.
 ///
-/// The stream ends at its end block, whose four bytes are the last it takes. Bytes after them
-/// are not read, and [`Decoded::consumed`] is where they begin. Each entropy-coded block
-/// allocates for its own decoding and frees it before the next, as the crate's documentation
-/// sets out under "What a call allocates".
+/// The stream ends with its end block, which is four bytes long. Bytes after it are not read, and
+/// [`Decoded::consumed`] is where they begin. Each entropy-coded block allocates memory for its
+/// own decoding, and frees it before the next block. The crate's documentation gives the limit,
+/// under "What a call allocates".
 ///
 /// # Errors
 ///
-/// [`Error::Overrun`] where the stream expands past `out`, [`Error::Unsupported`] where it
-/// reaches a block of a kind this crate does not decode, and [`Error::Malformed`] where it is
-/// not a well-formed LZFSE stream.
+/// - [`Error::Overrun`] if the stream expands past `out`.
+/// - [`Error::Unsupported`] if it contains a kind of block that this crate does not decode.
+/// - [`Error::Malformed`] if it is not a well-formed LZFSE stream.
 pub fn decompress_lzfse(input: &[u8], out: &mut [u8]) -> Result<Decoded, Error> {
     lzfse::decompress(input, out)
 }

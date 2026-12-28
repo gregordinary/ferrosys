@@ -139,6 +139,9 @@ additions.
     at the newest checkpoint where the rest was.
   - `Container::passed_over` names the checkpoint, and a scan reports it as damage.
   - Where no checkpoint is free of it, the newest is read, as before.
+- The READMEs, the guide and the crate documentation are rewritten in plainer English, and many of
+  the guide's headings are different. `ferrosys-lzfse` 0.10.2 and `ferrosys-ucd` 0.9.1 are that
+  change to their documentation, with the same code.
 
 ### Fixed
 
