@@ -8,6 +8,7 @@
 //! directories a scan has descended into, and the clusters a scan has claimed. A second
 //! structure over the same numbers would be a second answer to keep in step.
 
+use crate::bad_ranges::BadRange;
 use crate::number_set::NumberSet;
 
 /// The number both formats give a volume's first cluster.
@@ -62,7 +63,7 @@ impl ClusterSet {
 /// been to is kept because a chain an image supplies may return to a cluster, and a length the
 /// image also supplies may be long enough to follow it round: the first cluster met twice is
 /// where the chain stops being one.
-pub(crate) struct ChainCursor {
+struct ChainCursor {
     start: u32,
     index: u64,
     cluster: u32,
@@ -108,7 +109,7 @@ impl ChainCursor {
     /// # Errors
     ///
     /// Whatever `next` returns, in which case `place` is left empty.
-    pub(crate) fn seek<E>(
+    fn seek<E>(
         place: &mut Option<Self>,
         start: u32,
         index: u64,
@@ -135,6 +136,40 @@ impl ChainCursor {
         }
         *place = Some(cursor);
         Ok(sought)
+    }
+}
+
+/// Where a read following one chain in order has got, and the listed bytes it was followed through.
+#[derive(Default)]
+pub(crate) struct ChainPlace {
+    cursor: Option<ChainCursor>,
+    /// The listed bytes the chain was followed through to where the cursor is, or to the fault
+    /// that ended it: the first of each word the list gives. Every cluster past them is one the
+    /// chain may not name.
+    pub(crate) doubts: Vec<BadRange>,
+}
+
+impl ChainPlace {
+    /// [`ChainCursor::seek`] from this place, `next` adding to the doubts it is handed those the
+    /// link it follows gives. Those kept are dropped where the chain is followed from its start.
+    pub(crate) fn seek<E>(
+        &mut self,
+        start: u32,
+        index: u64,
+        clusters: u32,
+        mut next: impl FnMut(u32, &mut Vec<BadRange>) -> Result<Option<u32>, E>,
+    ) -> Result<Sought, E> {
+        let goes_on = self
+            .cursor
+            .as_ref()
+            .is_some_and(|at| at.leads_to(start, index));
+        if !goes_on {
+            self.doubts.clear();
+        }
+        let doubts = &mut self.doubts;
+        ChainCursor::seek(&mut self.cursor, start, index, clusters, |cluster| {
+            next(cluster, doubts)
+        })
     }
 }
 
@@ -213,6 +248,37 @@ mod tests {
         assert_eq!(at(&mut place, 20, 1), Ok(Some(21)));
         assert_eq!(at(&mut place, 20, 2), Err(()));
         assert_eq!(at(&mut place, 20, 1_000_000), Err(()));
+    }
+
+    #[test]
+    fn a_place_keeps_the_doubts_of_the_chain_it_is_in() {
+        // 5 -> 6 -> 7 -> 8, the link after 6 in listed bytes and the one after 8 at fault.
+        let link = |cluster: u32, doubts: &mut Vec<BadRange>| {
+            if cluster == 6 {
+                doubts.push(BadRange {
+                    offset: 24,
+                    length: 4,
+                    why: "failed".into(),
+                });
+            }
+            if cluster == 8 {
+                Err(())
+            } else {
+                Ok(Some(cluster + 1))
+            }
+        };
+        let mut place = ChainPlace::default();
+        let mut doubts_at = |start, index| {
+            let read = place.seek(start, index, 100, link).is_ok();
+            (read, place.doubts.len())
+        };
+        assert_eq!(doubts_at(5, 1), (true, 0));
+        assert_eq!(doubts_at(5, 2), (true, 1));
+        assert_eq!(doubts_at(5, 3), (true, 1), "on from there");
+        assert_eq!(doubts_at(5, 4), (false, 1), "to the fault that ends it");
+        assert_eq!(doubts_at(5, 3), (true, 1), "from the start again, once");
+        assert_eq!(doubts_at(5, 1), (true, 0), "behind the link");
+        assert_eq!(doubts_at(7, 1), (true, 0), "another chain");
     }
 
     #[test]

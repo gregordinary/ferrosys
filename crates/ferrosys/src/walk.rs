@@ -330,6 +330,83 @@ fn distinct<W: Walk>(walk: &mut W, batch: &mut Vec<Unjoined<W::Keep>>) -> Result
 /// What marks a scan's label as the end of a path rather than the whole of one.
 const ELIDED: &[u8] = "\u{2026}".as_bytes();
 
+/// What a finding ends on where names of a directory may be missing from what a read gives.
+#[cfg(any(
+    feature = "ext",
+    feature = "fat",
+    feature = "exfat",
+    feature = "btrfs",
+    feature = "apfs"
+))]
+pub(crate) const NAMES_MISSING: &str = ", so files may be missing from this directory";
+
+/// `detail`, led by the path of the directory it is said of, as a walk has it: empty for the
+/// root.
+#[cfg(any(
+    feature = "ext",
+    feature = "fat",
+    feature = "exfat",
+    feature = "btrfs",
+    feature = "apfs"
+))]
+pub(crate) fn said_of(path: &[u8], detail: &str) -> String {
+    let path = if path.is_empty() { b"/" } else { path };
+    format!("{}: {detail}", crate::escape::printable(path))
+}
+
+/// What a read of the slots of a FAT or exFAT directory hands on, in the order it meets it: `S`
+/// is the family's slot, and `L` its place in a volume.
+#[cfg(any(feature = "fat", feature = "exfat"))]
+pub(crate) enum Step<S, L> {
+    /// One slot.
+    Slot(S),
+    /// Listed bytes that the steps after it rest on.
+    Listed(Rests<L>),
+}
+
+/// Something the listing of a directory rests on, which was read from bytes the reader was told
+/// are bad.
+#[cfg(any(feature = "fat", feature = "exfat"))]
+pub(crate) struct Rests<L> {
+    /// What it is, in words.
+    pub(crate) what: &'static str,
+    /// The listed bytes, of which there are some.
+    pub(crate) met: Vec<crate::BadRange>,
+    /// Where it is.
+    pub(crate) at: L,
+    /// Whether the same was said of this directory already, for an earlier part of it.
+    pub(crate) again: bool,
+}
+
+/// How many bytes of `storage`, a part of a directory's, a listing rests on, and whether the
+/// directory ends there. A slot whose first byte is zero ends a directory in both formats, and of
+/// that slot the one byte is what says so.
+///
+/// A zero that `listed` says is in listed bytes ends nothing. An imager leaves zeros where a
+/// sector did not read, so it may stand where names were, and the names after it are still the
+/// directory's. The slot it begins holds no entry, and [`mark_is_lost`] says which those are.
+#[cfg(any(feature = "fat", feature = "exfat"))]
+pub(crate) fn rests_on(storage: &[u8], listed: impl Fn(usize) -> bool) -> (usize, bool) {
+    let slots = storage.as_chunks::<SLOT>().0.iter().enumerate();
+    let mut marks = slots.filter(|(_, slot)| slot[0] == 0);
+    match marks.find(|&(index, _)| !listed(index * SLOT)) {
+        Some((mark, _)) => (mark * SLOT + 1, true),
+        None => (storage.len(), false),
+    }
+}
+
+/// Whether slot `index` of a part of a directory, which begins with `first`, has an end mark that
+/// ends nothing, where a listing rests on `held` bytes of the part as [`rests_on`] counts them:
+/// every zero before the one that ends the directory is one.
+#[cfg(any(feature = "fat", feature = "exfat"))]
+pub(crate) const fn mark_is_lost(index: usize, first: u8, held: usize) -> bool {
+    first == 0 && index * SLOT + 1 < held
+}
+
+/// The bytes of one slot of a directory, in both formats.
+#[cfg(any(feature = "fat", feature = "exfat"))]
+const SLOT: usize = 32;
+
 /// What a scan calls `name` below `prefix`, which is the scan's own name for the directory
 /// holding it: the absolute path while that is at most [`MAX_PATH`] bytes, and past it an
 /// ellipsis and the path's last components, ending at `name`.

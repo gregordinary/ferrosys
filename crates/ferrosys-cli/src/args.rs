@@ -694,6 +694,8 @@ pub struct ExtractArgs {
     pub deleted: bool,
     /// Read the files of an ext filesystem that no path reaches, rather than its own tree.
     pub unreached: bool,
+    /// The list of the image's bytes that are not to be taken for the medium's own.
+    pub bad_ranges: Option<PathBuf>,
 }
 
 /// The one thing an extract produces. Exactly one is asked for.
@@ -2613,6 +2615,7 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
     let mut strict = false;
     let mut deleted = false;
     let mut unreached = false;
+    let mut bad_ranges: Option<PathBuf> = None;
     let mut synthesis = Synthesis::new();
     let mut assumed = false;
     let mut choice = FamilyChoice::default();
@@ -2727,6 +2730,10 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
                     "unreached" => {
                         Args::no_value(&flag, attached)?;
                         unreached = true;
+                    }
+                    "bad-ranges" => {
+                        let path = args.value(&flag, attached)?;
+                        bad_ranges = Some(file_alone(CMD, "--bad-ranges", path)?);
                     }
                     // What to assume where the filesystem records nothing. Named "assume"
                     // rather than "set", because a value here never overrides what an image
@@ -2959,6 +2966,7 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
         digests,
         deleted,
         unreached,
+        bad_ranges,
     }))
 }
 

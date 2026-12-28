@@ -98,7 +98,7 @@ mod ext;
 mod fat;
 mod unreached;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -108,14 +108,15 @@ use ferrosys::ArchiveSink;
 use ferrosys::DirectorySink;
 use ferrosys::ext::SuperblockCopy;
 use ferrosys::{
-    Attributes, Direction, Family, FidelityReport, FsReader, FsTree, Limits, Manifest, NodeKind,
-    OpenOptions, PassedDeviations, Property, ReadPolicy, Synthesis, Timestamp, Xattr,
+    Attributes, ContentRead, Direction, Family, FidelityReport, FsReader, FsTree, Limits, Manifest,
+    NodeKind, OpenOptions, PassedDeviations, Property, ReadPolicy, Synthesis, Timestamp, Xattr,
 };
 use ferrosys::{Digest, DigestAlgorithm};
 
 use ferrosys::Acl;
 
 use crate::args::{Asked, ExtractArgs, ExtractMode, InodeId, Listing, ManifestRequest, Stream};
+use crate::bad_ranges::{self, BadList};
 use crate::dest::{Destination, Reads, Watched};
 use crate::json::Object;
 use crate::manifest::Recorded;
@@ -273,12 +274,17 @@ pub fn run(mut args: ExtractArgs) -> Result<Outcome, Error> {
     // read is a run that never starts. The one `--manifest` names is refused here where it is the
     // image, which writing it would destroy, and where a file is at it and `--force` does not
     // say to replace one. The image is asked of first, since `--force` answers the other alone.
+    // So is the list `--bad-ranges` names, whose every line has to be a range.
+    let bad = match &args.bad_ranges {
+        Some(path) => Some(BadList::read(path)?),
+        None => None,
+    };
     let recorded = match &args.mode {
         ExtractMode::Manifest(ManifestRequest::Check(path)) => {
             Some(crate::manifest::recorded(path)?.any_version())
         }
         ExtractMode::Manifest(ManifestRequest::Write(Stream::File(path))) => {
-            Reads::file(&args.image)?
+            files_read(&args)?
                 .refuse(path)
                 .map_err(crate::manifest::refused)?;
             Destination::recordable(path, args.force)?;
@@ -320,6 +326,9 @@ pub fn run(mut args: ExtractArgs) -> Result<Outcome, Error> {
             .policy(policy)
             .limits(limits);
         options.len = span.length;
+        if let Some(bad) = &bad {
+            options.bad_ranges = bad.ranges.clone();
+        }
         crate::apfs::open_choosing(
             file,
             &image,
@@ -406,6 +415,7 @@ pub fn run(mut args: ExtractArgs) -> Result<Outcome, Error> {
         how: How { lenient, copy },
         recorded,
         span,
+        bad,
     };
     let ended = match reader {
         FsReader::Fat(mut reader) if args.deleted => recover(&mut reader, args, run),
@@ -577,6 +587,18 @@ struct Run {
     recorded: Option<Recorded>,
     /// Where the filesystem is in the image.
     span: Span,
+    /// The list `--bad-ranges` names, where one was given.
+    bad: Option<BadList>,
+}
+
+/// The files a run reads, which none of its destinations may be: the image, and the list
+/// `--bad-ranges` names.
+fn files_read(args: &ExtractArgs) -> Result<Reads, Error> {
+    let image = Reads::file(&args.image)?;
+    Ok(match &args.bad_ranges {
+        Some(list) => image.and(Reads::file(list)?),
+        None => image,
+    })
 }
 
 /// Ask of `reader` what `mode` will ask of it, but for a file's content, and write nothing:
@@ -1029,18 +1051,27 @@ const OUTPUT_BUFFER: usize = 1 << 20;
 
 /// Carry out the mode the arguments asked for against one family's open reader, as `run`
 /// says, and say what the read went on past.
-fn dispatch<R, D>(mut reader: R, family: D, args: ExtractArgs, run: Run) -> Result<Outcome, Error>
+fn dispatch<R, D>(
+    mut reader: R,
+    family: D,
+    args: ExtractArgs,
+    mut run: Run,
+) -> Result<Outcome, Error>
 where
     R: FsTree,
     D: Describe<R>,
 {
     let image = args.image.clone();
     let lenient = run.how.lenient;
-    let ended = carry_out(&mut reader, family, args, run);
+    let bad = run.bad.take();
+    let ended = carry_out(&mut reader, family, args, run, bad.as_ref());
     // Said whether or not the run finished: what stopped it and what it had read past are
     // both about the image.
     let passed = reader.passed_deviations();
     note_passed(passed);
+    if let Some(bad) = &bad {
+        bad.note(passed);
+    }
     ended?;
     if !lenient && passed.is_empty() {
         return Ok(Outcome::Sound);
@@ -1070,19 +1101,39 @@ fn note_damaged(path: &[u8]) {
 /// Name, on the standard error, each entry an extraction handed out by reading past a
 /// deviation, and count the rest. The deviations themselves are named by where in the
 /// filesystem each is, and this says which of the files written they touched.
+///
+/// An entry with content from a bad range is named with the parts of it that are, each of them
+/// whose parts the report holds: the list is the caller's question, and this is its answer.
 fn note_read_past(fidelity: &FidelityReport) {
-    let paths = fidelity.read_past();
+    let bad: HashSet<&[u8]> = fidelity
+        .bad_ranges()
+        .iter()
+        .map(|entry| entry.path.as_slice())
+        .collect();
+    let paths: Vec<&[u8]> = fidelity
+        .read_past()
+        .iter()
+        .map(Vec::as_slice)
+        .filter(|path| !bad.contains(path))
+        .collect();
     let named = &paths[..paths.len().min(NAMED_DEVIATIONS)];
     note_each_damaged(
         named,
         paths.len() - named.len(),
         fidelity.has_more_read_past(),
     );
+    bad_ranges::note_files(
+        fidelity
+            .bad_ranges()
+            .iter()
+            .map(|entry| (&entry.path[..], &entry.ranges)),
+        fidelity.has_more_bad_ranges(),
+    );
 }
 
 /// Name each of `named` as [`note_damaged`] does, and count the `rest`, which are at least that
 /// many where `at_least` says.
-fn note_each_damaged(named: &[Vec<u8>], rest: usize, at_least: bool) {
+fn note_each_damaged(named: &[&[u8]], rest: usize, at_least: bool) {
     for path in named {
         note_damaged(path);
     }
@@ -1116,7 +1167,13 @@ fn note_passed(passed: &PassedDeviations) {
 }
 
 /// Carry out the mode, and write what it produces.
-fn carry_out<R, D>(reader: &mut R, family: D, args: ExtractArgs, run: Run) -> Result<(), Error>
+fn carry_out<R, D>(
+    reader: &mut R,
+    family: D,
+    args: ExtractArgs,
+    run: Run,
+    bad: Option<&BadList>,
+) -> Result<(), Error>
 where
     R: FsTree,
     D: Describe<R>,
@@ -1126,17 +1183,21 @@ where
         how,
         recorded,
         span,
+        bad: _,
     } = run;
     match args.mode {
         ExtractMode::Cat(target) => {
             let FoundFile { node, size, free } = file_at(&family, reader, &target)?;
+            let mut read = ContentRead::default();
             to_stdout(|out| {
-                ferrosys::write_content(reader, &node, size, out)?;
+                read = ferrosys::write_content(reader, &node, size, out)?;
                 Ok(())
             })?;
             // The one file is all the run hands out, so whatever the reader went on past to
             // reach it, open it, or read it was gone past for this file.
-            if !reader.passed_deviations().is_empty() {
+            if !read.bad_ranges.is_empty() {
+                bad_ranges::note_file(&target.label(), &read.bad_ranges);
+            } else if !reader.passed_deviations().is_empty() {
                 note_damaged(&target.label());
             }
             if let Some(inode) = free {
@@ -1173,6 +1234,7 @@ where
                 span,
                 how,
                 budget,
+                bad,
             };
             record(&family, reader, &from, request, recorded)
         }
@@ -1192,13 +1254,13 @@ where
             note_read_past(&fidelity);
             Ok(())
         }
-        ExtractMode::ToTar(Stream::File(path)) => {
+        ExtractMode::ToTar(Stream::File(ref path)) => {
             // The archive is written while the image is still being read, so an archive
             // written in place over the image would truncate what is left to read.
-            let reads = Reads::file(&args.image)?;
-            let mut dest = Destination::open(&path, args.atomic, &reads)?;
+            let reads = files_read(&args)?;
+            let mut dest = Destination::open(path, args.atomic, &reads)?;
             // A write that fails is the destination's, whichever file beside it took the bytes.
-            let name = render::path(&path);
+            let name = render::path(path);
             let fidelity = archive(reader, dest.file(), &name, args.synthesis, budget)?;
             dest.commit()?;
             note!("{}", not_kept(&fidelity));
@@ -1230,6 +1292,8 @@ struct Recording<'a> {
     how: How,
     /// The most the run reads as content and writes as the tree's lines.
     budget: u64,
+    /// The list `--bad-ranges` names, where one was given.
+    bad: Option<&'a BadList>,
 }
 
 /// Record the tree `reader` holds in a manifest, and write it where `request` says or hold it to
@@ -1248,7 +1312,7 @@ fn record<R: FsTree, D: Describe<R>>(
         (ManifestRequest::Write(Stream::File(path)), _) => {
             // The image is refused again as the destination is opened, which is the answer that
             // holds: a manifest written over the image would destroy what it records.
-            let reads = Reads::file(&from.args.image)?;
+            let reads = files_read(from.args)?;
             let mut dest = Destination::record(path, from.args.force, &reads)
                 .map_err(crate::manifest::refused)?;
             write_manifest(family, reader, from, dest.file(), &render::path(path))?;
@@ -1268,8 +1332,8 @@ fn record<R: FsTree, D: Describe<R>>(
 /// the tree has that the image did not record and each entry the read went on past a deviation
 /// for. A write `out` refuses is reported under `name`.
 ///
-/// The lines: the arguments that asked for the read, the bytes the filesystem is read from, the
-/// tree, each file by the SHA-256 of what `--to-tar` writes of it and by the digests
+/// The lines: the arguments that asked for the read, the list `--bad-ranges` names, the bytes the
+/// filesystem is read from, the tree, each file by the SHA-256 of what `--to-tar` writes of it and by the digests
 /// `--digest` names, and how it was read, which is known once it has been. So a manifest names
 /// a run's result whole, and what the image held is held to it without the image or its
 /// contents being kept.
@@ -1288,6 +1352,13 @@ fn write_manifest<R: FsTree, D: Describe<R>>(
             .digests(args.digests.iter().copied())
             .budget(from.budget);
         crate::manifest::requested(&mut manifest, &args.arguments).map_err(at_image)?;
+        // The argument is only the list's path, and what it says decides what the lines below
+        // do.
+        if let Some(bad) = from.bad {
+            manifest
+                .digest("bad_ranges", bad.bytes.as_slice())
+                .map_err(at_image)?;
+        }
         // The region `--offset` and `--length` or `--partition` name, and the whole image where
         // they name none.
         let len = filesystem_len(&args.image, from.span)?;
@@ -1405,6 +1476,7 @@ fn list<R: FsTree, D: Describe<R>>(
     let mut names = 0u64;
     let mut sums = (form == Listing::Bodyfile { md5: true }).then(Sums::default);
     let (mut damaged, mut more_damaged) = (Vec::new(), 0usize);
+    let (mut from_bad, mut more_from_bad) = (Vec::new(), false);
     let (mut early, mut more_early) = (Vec::new(), 0usize);
     each_name(
         family,
@@ -1421,7 +1493,14 @@ fn list<R: FsTree, D: Describe<R>>(
                 md5 = sums.known(&e).map(str::to_string);
                 if md5.is_none() {
                     let mut digest = Digest::new(DigestAlgorithm::Md5);
-                    if ferrosys::write_content(reader, node, size, &mut digest)? {
+                    let read = ferrosys::write_content(reader, node, size, &mut digest)?;
+                    if !read.bad_ranges.is_empty() {
+                        if from_bad.len() < FidelityReport::MAX_READ_PAST {
+                            from_bad.push((e.path.clone(), read.bad_ranges));
+                        } else {
+                            more_from_bad = true;
+                        }
+                    } else if read.read_past {
                         if damaged.len() < NAMED_DEVIATIONS {
                             damaged.push(e.path.clone());
                         } else {
@@ -1457,7 +1536,12 @@ fn list<R: FsTree, D: Describe<R>>(
         });
         out.write_all(tail.as_bytes()).map_err(written)?;
     }
+    let damaged: Vec<&[u8]> = damaged.iter().map(Vec::as_slice).collect();
     note_each_damaged(&damaged, more_damaged, false);
+    bad_ranges::note_files(
+        from_bad.iter().map(|(path, ranges)| (&path[..], ranges)),
+        more_from_bad,
+    );
     note_early(&early, more_early);
     Ok(names)
 }
@@ -1495,6 +1579,14 @@ fn how_read(o: &mut Object<'_>, how: How, passed: &PassedDeviations) {
     o.bool("lenient", how.lenient || !passed.is_empty());
     o.u64("deviations", passed.findings().len() as u64);
     o.bool("more_deviations", passed.has_more());
+    for (key, met) in [
+        ("bad_bytes", passed.bad_bytes()),
+        ("spared_bytes", passed.spared_bytes()),
+    ] {
+        if !met.is_empty() {
+            o.u64(key, met.bytes());
+        }
+    }
 }
 
 /// A property and how many entries it was, as a summary line gives it.

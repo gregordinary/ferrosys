@@ -32,9 +32,9 @@ use std::rc::Rc;
 
 use super::{
     BG_INODE_UNINIT, Category, DirectoryMap, Entry, Names, PROJECT_QUOTA_OFFSET, Pending, Place,
-    Placed, ReadError, Reader, RecordFault, WalkEntry, WalkFail, Whose, index_count_offset,
-    inline_dir_regions, inline_parent, is_dir, is_inline, is_symlink, maps_data, names_a_file_type,
-    not_found_or,
+    Placed, ReadError, Reader, RecordFault, Records, WalkEntry, WalkFail, Whose,
+    index_count_offset, inline_dir_regions, inline_parent, is_dir, is_inline, is_symlink,
+    maps_data, names_a_file_type, not_found_or,
 };
 use crate::extent::{ExtentNode, parse_node};
 use crate::fidelity::{Property, Synthesis};
@@ -262,6 +262,7 @@ impl<R: Read + Seek> Reader<R> {
                 return Ok(listed);
             }
         };
+        self.hold_dir_map(&map, inode, None)?;
         let DirectoryMap {
             blocks,
             past,
@@ -298,6 +299,12 @@ impl<R: Read + Seek> Reader<R> {
                     continue;
                 }
             };
+            let records = Records {
+                number: inode.number,
+                path: None,
+                block: Some(phys),
+            };
+            self.hold_dir_records(records, &block)?;
             if let Some(seal) = seal {
                 let count_offset = index_count_offset(logical, root_indexed, &interior);
                 let held = self.verify_one_dir_block(phys, &block, seal.seed, count_offset, &csum);
@@ -408,7 +415,14 @@ impl Survey {
                     continue;
                 }
                 let marked = marks.of(number);
-                match reader.slot(number)? {
+                let slot = reader.slot(number)?;
+                // What the slot of an inode in use holds decides what the tree is made of, and so
+                // does one that nothing else says is free.
+                if marked != Some(false) || matches!(slot, Slot::Held(_)) {
+                    let names = matches!(&slot, Slot::Held(inode) if is_dir(inode));
+                    reader.hold_inode_record(number, names, None)?;
+                }
+                match slot {
                     Slot::Held(inode) if inode.flags.contains(InodeFlags::EA_INODE) => {}
                     Slot::Held(inode) if inode.links_count == 0 => {
                         survey.unlinked += u64::from(marked == Some(true));
@@ -645,6 +659,7 @@ impl<R: Read + Seek> Reader<R> {
                 return Ok(Some(Marks::Unknown { slots }));
             }
         };
+        self.hold_inode_bitmap(group, 0..self.sb.inodes_per_group)?;
         if self.feature.has_metadata_csum() && !self.is_earlier(group) {
             return Ok(Some(Marks::Vouched(numbers)));
         }

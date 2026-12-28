@@ -32,9 +32,48 @@ additions.
   the driver is kept in, and reports a description that does not hold: another version, a run past
   the container's end, or runs that are not the blocks the driver's length takes. It reported the
   driver's blocks as reached by nothing it walks. `apfs::ondisk::BootDriver` is the description.
-- `BadRanges` is a list of the bytes of an image that are not the medium's own, such as those an
-  imager could not read. `BadRanges::parse` reads one from a file of `OFFSET LENGTH WHY` lines, and
-  `OpenOptions::bad_ranges` carries it into an open of any family.
+- `extract` takes `--bad-ranges FILE`, a list of the image's bytes that are not the medium's own, such
+  as the sectors an imager could not read. Each file with content from a listed byte is named, with
+  the parts of it that are and the word the list gives, and the run exits 1. The bytes written are
+  the image's own. A part stored compressed is in doubt whole, and a mirrored btrfs is read from the
+  copy the list leaves. A manifest has the parts under each entry's `bad_ranges`, and the list by its
+  digest. `--strict` refuses the first such file.
+  - In an ext filesystem the list is asked about the records as well. A file whose inode is in it is
+    in doubt whole, and one whose map is, in the part that is mapped there. A directory is named with
+    the files that may be missing from it. So are a listed superblock, group descriptor, attribute
+    block, link target and journal log. The run exits 1, and `--strict` refuses.
+  - A filesystem opened with `--superblock` takes a group's descriptor from a copy the list leaves.
+  - On a FAT volume the records are the boot sector, the directories and the allocation table. A file
+    whose directory entry is in the list is in doubt whole, and one whose chain goes through a listed
+    entry of the table is from there on. A directory is named as in an ext filesystem.
+  - A FAT volume keeps its allocation table twice. An entry in the list is read from the second table
+    where that has it outside the list, so a blank sector of the first costs no file and the run
+    exits 0. A second table that differs from the first anywhere outside the list may be out of date.
+    A run that reads it says so and exits 1, and `--strict` refuses.
+  - A blank sector of a FAT or exFAT directory reads as the directory's end. One in the list does not
+    end it, and the files whose entries are after the sector are given.
+  - An exFAT volume is asked about as a FAT one is, by the two entries that place a file. A file in
+    one run rests on no entry of the table. A name found by its case folding rests on the up-case
+    table, and a count of what is free on the allocation bitmap.
+  - In a btrfs the records are the superblock and the items of the trees. A file whose inode is in the
+    list is in doubt whole, and one of whose extent records is, in the part it maps. A directory is
+    named as in an ext filesystem. A listed tree block that does not read is named by the list as
+    well as by its checksum. Metadata kept twice is read from the copy the list leaves, and so is the
+    superblock.
+  - In an APFS container the records are the superblocks, the checkpoint descriptor area, the space
+    manager, the object maps and the records of the trees. A file whose inode or compression header is
+    in the list is in doubt whole, and one of whose extent records is, in the part it maps. Where a
+    checkpoint may have been lost to the list, the line says that a newer state may be missing.
+- `BadRanges` is the same list in the library. `BadRanges::parse` reads one from a file of
+  `OFFSET LENGTH WHY` lines, and `OpenOptions::bad_ranges` carries it into an open of any family.
+  - `PassedDeviations::bad_content` gives the parts of a file that a read took from the list,
+    `bad_bytes` the listed bytes of the image that were read, and `spared_bytes` those another copy
+    was read in place of. Each is a `RangesMet`.
+  - `FidelityReport::bad_ranges` gives the parts of each entry a sink wrote.
+  - A strict read refuses the file with `TreeError::BadRange`, and with the `ReadError::BadRange` of
+    the family.
+  - A scan is of the image as it stands, and asks nothing of the list. `bad_ranges_unasked` of its
+    `ScanReport` and `FindingReport` says so, and so does each rendering.
 - Seven proofs over arithmetic that reads or lays out an image, each for every value of its inputs:
   - what an accepted FAT or exFAT boot sector addresses is inside the volume;
   - a FAT's table has an entry for each cluster it is laid out with;
@@ -58,6 +97,14 @@ additions.
   - `exfat::Reader::open_with` takes `exfat::OpenOptions`, which holds an `OpenOptions` in its
     `common` field as the other families' do.
   - `btrfs::Volume::open_with` takes the options by reference.
+- The findings document has `bad_ranges_unasked`, and its `schema` is 4. `inspect --json` holds one
+  under `findings`, where the field is false.
+- A lenient read of a btrfs directory gives its files where the second copy of its entries, which
+  the listing is only checked against, does not read. One such block left `extract` with no file at
+  all.
+- `write_content` returns a `ContentRead`, which holds whether the read went past a deviation, as
+  `read_past`, and the parts of the file that came from the reader's bad ranges. It returned a
+  `bool`.
 - A lenient read of an ext directory goes on past a block that does not read, and past one whose
   records break off. It lists every other name the directory holds, and the rest of the tree. The
   deviation it keeps names the directory and says that files may be missing from it. Such a block

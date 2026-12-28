@@ -1322,6 +1322,9 @@ least these findings, and the rest of it went unread, so the verdict it reaches 
 "at least *n* findings". Ten thousand findings is far past what a filesystem needs to be
 called bad.
 
+`"bad_ranges_unasked"` in that report is for a program that uses the library, which can give a
+reader a list of bad ranges. A scan by `inspect` has none, so the field is false.
+
 `--groups` adds every block group's descriptor. `--json` reports the same data as a JSON
 document, shaped as the same envelope the table is. That is a head which means the same
 thing whatever the image holds, then a body named for the family:
@@ -1329,9 +1332,9 @@ thing whatever the image holds, then a body named for the family:
 ```console
 $ ferrosys inspect --json rootfs.img
 {"schema":4,"family":"ext","variant":"ext4","size":67108864,"allocation_unit":4096,
- "identifier":"f0e17055-...","offset":0,"findings":{"schema":3,"clean":true,"count":0,
- "truncated":false,"findings":[],"source_failures":[]},"ext":{"superblock":{...},
- "features":{...},"journal_recovery":{...}}}
+ "identifier":"f0e17055-...","offset":0,"findings":{"schema":4,"clean":true,"count":0,
+ "truncated":false,"bad_ranges_unasked":false,"findings":[],"source_failures":[]},
+ "ext":{"superblock":{...},"features":{...},"journal_recovery":{...}}}
 ```
 
 The head is six fields and the findings. The body under `"ext"` carries the superblock, with
@@ -1723,6 +1726,9 @@ superblock has a `superblock_copy` before them, with its `offset` and `group`:
 - `deviations` is how many deviations the read went on past.
 - `more_deviations` is whether it met more than the hundred a read keeps.
 
+A run with `--bad-ranges` that read any listed byte adds `bad_bytes`, how many. One that read
+another copy in place of some adds `spared_bytes`.
+
 A FAT volume records no code page. A short name with a byte above ASCII is therefore refused by
 a strict read. A lenient one reads it as the bytes it is. `--charset PAGE` names the page
 the volume was written in: `cp437`, `cp850`, `cp852`, `cp865` or `cp866`. A strict read then
@@ -1739,6 +1745,153 @@ ferrosys extract --no-replay --check-manifest replayed.manifest disk.img
 ```
 
 A run that says nothing, and exits 0, read an image it could hold to its format entirely.
+
+### Sectors an imager could not read
+
+An imager that cannot read a sector writes something in its place, often zeros, and nothing in the
+image says where. The same goes for a disk that was partly written over. `--bad-ranges FILE` gives
+`extract` the list, and each file with content from a listed byte is named:
+
+```console
+ferrosys extract disk.img --bad-ranges disk.bad --to-tar disk.tar
+```
+
+The list is text, with one range to a line: `OFFSET LENGTH WHY`. Both numbers are decimal and count
+bytes, and `OFFSET` counts from the start of the image file, whatever `--offset` or `--partition`
+says. `WHY` is one word of your own, which is given back with the file. A line that begins with `#`
+is a comment:
+
+```text
+# second pass
+1049600 512 failed
+1056768 512 failed
+1057280 512 not-tried
+```
+
+The standard error names the file, the parts of it that are in doubt, and how much of the list was
+read. The run exits 1:
+
+```text
+ferrosys: /srv/data.bin: read from bad ranges: 512 bytes at 1024 (failed), 512 bytes at 8192 (failed), 512 bytes at 8704 (not-tried)
+ferrosys: disk.bad lists 3 ranges: 1536 of the bytes listed were read
+```
+
+The offsets there count from the start of the file. What the list does and does not change:
+
+- **The bytes written are the image's own.** The list changes what a run says, and no byte of what
+  it writes.
+- **A part stored compressed is in doubt whole.** One listed byte of a compressed run puts all it
+  expands to in doubt.
+- **A part two files share is named in both.** A listed byte past a file's end names no file.
+- **Another copy is read where there is one.** A btrfs that mirrors its data gives the copy the list
+  leaves, and a FAT volume its second allocation table. No file is named then, and the last line says
+  how many bytes were read that way.
+- **`--strict` refuses** at the first listed byte it would take something from, and the run exits 4.
+
+The list is asked about the content of files in every family. `--list` reads no content, so it names
+no file for its content. `--to-tar`, `--to-dir`, `--cat` and `--manifest` read it, and so does
+`--list --bodyfile --digest md5`. A manifest is the record to keep: the standard error names the
+first thousand files, and the manifest has the parts of every one.
+
+The list is asked about the records as well, in every family. The records are what a file is found by.
+A run that rests on a listed one names it and exits 1, a listing among them:
+
+```text
+ferrosys: read past directory (integrity) at inode 13 block 264: /srv: the directory's block is read from the 512 bytes at 1081344 of the image, which are listed as bad: failed, so files may be missing from this directory
+```
+
+What a listed record of an ext filesystem puts in doubt depends on what it is:
+
+- **A directory, by its inode, its map or one of its blocks.** Files it held can
+  be missing from what the run gives, and the line says so.
+- **A file's inode.** All of the file is in doubt, whichever bytes of the inode are listed.
+- **A block of a file's map.** The part of the file it maps is in doubt. That holds for a pointer of an
+  ext2 or ext3 map that reads as zero, where the file seems to have a hole.
+- **A block of attributes, or a symbolic link's target.** The line gives the inode it belongs to.
+- **The superblock, a group's descriptor, or the journal's log.** Everything found through it is in
+  doubt, and the line stands for all of it.
+
+A block that the journal replaces is asked about where the log holds its copy. A filesystem opened
+with `--superblock` takes a group's descriptor from a copy the list leaves, where there is one.
+
+On a FAT volume the records are these:
+
+- **A directory, by its storage, its own entry or its chain.** Files it held can be missing from what
+  the run gives, and the line says so. A directory ends at its first unused slot, so nothing listed
+  after that slot is named.
+- **An unused slot in the list** does not end the directory, since the zeros an imager leaves look like
+  one. The run reads on to the first unused slot outside the list, and gives the files whose entries are
+  past the blank sector. A file that lost only part of its long name there is given by its short name.
+  Where the directory did end in the blank sector, a name after it can be one left from before.
+- **A file's directory entry.** It holds the file's length and first cluster, so all of the file is in
+  doubt. The entry is in the storage of its directory, which is named as well.
+- **An entry of the allocation table.** The table is kept twice, and an entry in the list is read from
+  the second one where that has it outside the list. Nothing is in doubt then. An entry listed in both
+  puts the file whose chain goes through it in doubt, from the cluster it names to the end. So does a
+  listed entry of a volume that keeps one table. With `--deleted`, whether the clusters of a deleted
+  file are free is in doubt, and the line says so.
+- **The boot sector.** Everything is found through it, and the line stands for all of it.
+
+The second table is as good as the first only where a driver kept both. Where they differ outside the
+list, a run that reads the second names the first difference and exits 1, and `--strict` refuses:
+
+```text
+ferrosys: read past allocation table (integrity) at cluster 23: file allocation table 1 holds 0x0 for cluster 23 where table 0 holds 0x18, and table 1 is read where bad ranges take in table 0, so what is read by it may be out of date
+```
+
+On an exFAT volume they are the same, with these differences:
+
+- **A file's directory entry** is several slots. The first two hold its length, its first cluster and
+  its times, and those put the file in doubt. The slots after them hold its name, and those name the
+  directory alone. A file that lost any of them to a blank sector is not given.
+- **An entry of the allocation table** puts nothing in doubt for a file stored in one run, which the
+  volume says in the file's directory entry. The table is read for the root directory, and for a file
+  or directory in more than one run.
+- **The up-case table** says which names differ only by case. A path given in another case than the
+  volume's, and a path that is not found, rest on it.
+- **The allocation bitmap** says whether the clusters of a deleted file are free, in place of the
+  table.
+
+A btrfs filesystem keeps its records as items of its trees, many to a block:
+
+- **A directory, by its inode or an entry of it.** Files it held can be missing from what the run
+  gives, and the line says so. Each entry is kept twice, and the list is asked about the one the run
+  reads.
+- **A file's inode.** All of the file is in doubt.
+- **A record of where a run of a file is.** The file is in doubt from where the run begins to the next
+  record. A short file's own bytes are in such a record, and are named as content.
+- **The record of a file's checksums, an extended attribute, or a symbolic link's target.** The line
+  says which, and names no part of a file.
+- **The start of a tree block,** which says what the block holds and where. Records of the tree can be
+  missing, and the line stands for all of them.
+- **The superblock, or a record of the root tree or the chunk tree.** Everything found through it is
+  in doubt, and the line stands for all of it.
+
+A block with a blank sector in it does not match its checksum, and none of it is read. The list is named
+beside the checksum there, and a part of a file that the block was needed for is in doubt.
+
+Metadata is kept twice by default. Where the list has one copy, the run reads the other and says
+nothing. The superblock is read from another copy in the same way.
+
+An APFS container keeps its records in trees as well, each kept once:
+
+- **A directory, by its inode or an entry of it.** Files it held can be missing from what the run
+  gives, and the line says so.
+- **A file's inode.** All of the file is in doubt.
+- **The compression header of a file stored compressed.** It says how long the content is and where it
+  is kept, so all of the file is in doubt.
+- **A record of where a run of a file is.** The file is in doubt for as long as that run is.
+- **An extended attribute, or a symbolic link's target.** The line says which, and names no part of a
+  file.
+- **The start of a tree block, or a record of an object map,** which says where a tree block is.
+  Records of the tree can be missing, and the line stands for all of them.
+- **The volume's superblock, the space manager, or block zero's superblock.** Everything is found
+  through them, and the line stands for all of it.
+- **The checkpoint descriptor area.** The container's newest state is found there. Where a block of it is
+  in the list, a newer state than the one read can be missing, and the line says so.
+
+A tree block with a blank sector in it is treated as in a btrfs. Where a checkpoint's superblock is
+blank, the run reads the checkpoint before it.
 
 ### A filesystem without its first superblock
 
@@ -2121,6 +2274,17 @@ A file's SHA-256 is of what `--to-tar` writes of it. Without `--strict` the read
 that fail a checksum are taken as the image holds them, and zeros stand for what it cannot give. An entry the read went past a deviation to reach or to read carries
 `"read_past":true`, and the run exits 1. An entry of a family that records less names what the
 read filled in, under `synthesized`. Each of the two is absent where it says nothing.
+
+With `--bad-ranges`, a file with content from a listed byte has the parts of it under `bad_ranges`.
+A file stored compressed in a resource fork has the parts of the fork as well, under
+`fork_bad_ranges`. The list is recorded by its length and SHA-256 after `arguments`, and `read`
+counts the bytes read from it:
+
+```text
+{"bad_ranges":{"bytes":74,"sha256":"b94d27b9..."}}
+{"entry":{"path":"/srv/data.bin",...,"read_past":true,"bad_ranges":[{"offset":1024,"length":512,"why":"failed"},...]}}
+{"read":{"lenient":true,"deviations":0,"more_deviations":false,"bad_bytes":1536}}
+```
 
 `--check-manifest FILE` reads the image the same way and holds it to FILE, as
 `format --check-manifest` does. Each line that differs is named on the standard error, and the

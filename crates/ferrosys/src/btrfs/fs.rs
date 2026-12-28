@@ -36,9 +36,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{Read, Seek, Write};
 use std::rc::Rc;
 
+use crate::bad_ranges::{BadRange, BadRangeRead};
 use crate::compress::Algorithm;
 use crate::fidelity::Synthesis;
-use crate::finding::{Family, PassedDeviations, Severity};
+use crate::finding::{Deviation, Family, PassedDeviations, Severity};
 use crate::policy::MAX_PATH;
 use crate::source::Metadata;
 use crate::time::Timestamp;
@@ -56,7 +57,7 @@ use super::scan::{
     Anomaly, Category, Scan, ScanReport, has_live_log, mirror_anomaly, owner_anomaly, tree_name,
     walk_anomaly,
 };
-use super::volume::{ReadError, TreeRoot, Volume};
+use super::volume::{A_RECORD, Place, ReadError, TREE_BLOCK, TreeRoot, Volume};
 
 /// One inode of one subvolume: the tree it is in, the number it has there, and what it records.
 ///
@@ -499,9 +500,77 @@ impl<R: Read + Seek> Reader<R> {
             data_said: BTreeMap::new(),
             judged: Vec::new(),
         };
-        reader.settle_unreferenced(&links, &unreferenced)?;
-        reader.settle_subvolumes(&links)?;
+        // Each entry and inode asked for here is only held to the root tree's account of it, and
+        // read again by whoever is handed it.
+        reader.unasked(|reader| {
+            reader.settle_unreferenced(&links, &unreferenced)?;
+            reader.settle_subvolumes(&links)
+        })?;
         Ok(reader)
+    }
+
+    /// `read`, holding no record it reads to the ranges the reader was told are bad: for what
+    /// checks one record against another and hands back nothing that rests on them.
+    fn unasked<T>(&mut self, read: impl FnOnce(&mut Self) -> T) -> T {
+        let asks = self.volume.ask(false);
+        let out = read(self);
+        self.volume.ask(asks);
+        out
+    }
+
+    /// What `check` finds, which an answer already read is held to and takes nothing from, as
+    /// [`unasked`](Self::unasked) reads it. A record that `check` cannot read is a deviation like
+    /// any other it finds, so a lenient read keeps the answer, and gets [`None`] here. A source
+    /// that fails is an error whatever the policy.
+    fn checked<T>(
+        &mut self,
+        check: impl FnOnce(&mut Self) -> Result<T, ReadError>,
+    ) -> Result<Option<T>, ReadError> {
+        match self.unasked(check) {
+            Ok(found) => Ok(Some(found)),
+            Err(e) if Anomaly::of(&e).is_source_failure() => Err(e),
+            Err(e) => self.volume.pass(e).map(|()| None),
+        }
+    }
+
+    /// `pass`, over the filesystem as it stands: neither held to the ranges the reader was told
+    /// are bad nor steered by them to another copy of anything.
+    fn over_the_whole<T>(&mut self, pass: impl FnOnce(&mut Self) -> T) -> T {
+        let aside = self.volume.put_list_aside();
+        let out = pass(self);
+        self.volume.take_list_back(aside);
+        out
+    }
+
+    /// Hold a record of inode `inode` of subvolume `tree`, `what` in words, to having been read
+    /// from none of the listed bytes, where `met` are those it was read from. `path` is where the
+    /// read found the inode, where it knows, and `names` says that the record leads to a
+    /// directory's names, so that some may be missing.
+    fn hold_record_of(
+        &mut self,
+        (tree, inode): (u64, u64),
+        what: &'static str,
+        met: &[BadRange],
+        path: Option<&[u8]>,
+        names: bool,
+    ) -> Result<(), ReadError> {
+        self.volume.hold_listed(what, met, |err| {
+            let missing = if names {
+                crate::walk::NAMES_MISSING
+            } else {
+                ""
+            };
+            let detail = format!("{err}{missing}");
+            Anomaly {
+                category: Category::Item,
+                tree: Some(tree),
+                detail: match path {
+                    Some(path) => crate::walk::said_of(path, &detail),
+                    None => format!("{}: inode {inode}: {detail}", tree_name(tree)),
+                },
+                ..Anomaly::of(err)
+            }
+        })
     }
 
     /// Tell each subvolume in `unreferenced`, whose root item counts no reference to it, apart
@@ -785,8 +854,8 @@ impl<R: Read + Seek> Reader<R> {
     ///
     /// [`ReadError::MissingInode`] where the tree holds no record of its own root directory.
     pub fn root(&mut self) -> Result<Node, ReadError> {
-        let top = self.top.clone();
-        self.inode_record(top.id, top.root_dir)
+        let (tree, inode) = (self.top.id, self.top.root_dir);
+        self.inode_reached(tree, inode, Some(b""))
     }
 
     /// One inode of one subvolume.
@@ -806,19 +875,36 @@ impl<R: Read + Seek> Reader<R> {
 
     /// One inode of one subvolume, as its record is.
     fn inode_record(&mut self, tree: u64, inode: u64) -> Result<Node, ReadError> {
-        let root = self.tree_root(tree)?;
-        let key = DiskKey::new(inode, ItemType::INODE_ITEM, 0);
-        let found = self
-            .volume
-            .tree(root)
-            .find_exact(key)?
-            .ok_or(ReadError::MissingInode { tree, inode })?;
-        Ok(Node {
+        self.inode_reached(tree, inode, None)
+    }
+
+    /// [`inode_record`](Self::inode_record), for the inode found at `path`, where the read knows
+    /// one.
+    fn inode_reached(
+        &mut self,
+        tree: u64,
+        inode: u64,
+        path: Option<&[u8]>,
+    ) -> Result<Node, ReadError> {
+        let (data, met) = self.inode_data(tree, inode)?;
+        let node = Node {
             tree,
             inode,
-            item: InodeItem::read_from(&found.data)?,
+            item: InodeItem::read_from(&data)?,
             stub: false,
-        })
+        };
+        self.hold_record_of((tree, inode), "the inode", &met, path, node.is_dir())?;
+        Ok(node)
+    }
+
+    /// The record of one inode of one subvolume, and what it takes in of the listed ranges.
+    fn inode_data(&mut self, tree: u64, inode: u64) -> Result<(Vec<u8>, Vec<BadRange>), ReadError> {
+        let root = self.tree_root(tree)?;
+        let key = DiskKey::new(inode, ItemType::INODE_ITEM, 0);
+        let found = self.volume.tree(root).find_exact_placed(key)?;
+        let (found, place) = found.ok_or(ReadError::MissingInode { tree, inode })?;
+        let met = self.volume.listed_in(place.at, found.data.len());
+        Ok((found.data, met))
     }
 
     /// Every entry of a directory, in the order the directory stores them.
@@ -843,29 +929,38 @@ impl<R: Read + Seek> Reader<R> {
     /// refuses, and under a strict read [`ReadError::Parse`] where a record does not frame as
     /// entries and [`ReadError::EntryCopies`] where the two copies of an entry disagree.
     pub fn read_dir(&mut self, node: &Node) -> Result<Vec<Entry>, ReadError> {
+        self.read_dir_at(node, None)
+    }
+
+    /// [`read_dir`](Self::read_dir), for the directory at `path`, where the read knows it.
+    fn read_dir_at(&mut self, node: &Node, path: Option<&[u8]>) -> Result<Vec<Entry>, ReadError> {
         if !node.is_dir() {
             return Err(ReadError::NotADirectory { path: Vec::new() });
         }
         if node.stub {
             return Ok(Vec::new());
         }
-        let entries = self.listed(node)?;
-        self.hold_copies(node, &entries)?;
+        let entries = self.listed(node, path)?;
+        // The other copies are what the listing is checked against, and give it nothing.
+        self.checked(|reader| reader.hold_copies(node, &entries))?;
         Ok(entries)
     }
 
-    /// Every entry of directory `node`, from the copies kept under their places.
-    fn listed(&mut self, node: &Node) -> Result<Vec<Entry>, ReadError> {
+    /// Every entry of directory `node`, from the copies kept under their places. `path` is the
+    /// directory's, where the read knows it.
+    fn listed(&mut self, node: &Node, path: Option<&[u8]>) -> Result<Vec<Entry>, ReadError> {
         let root = self.tree_root(node.tree)?;
         let from = DiskKey::first_of(node.inode, ItemType::DIR_INDEX);
         let mut entries = Vec::new();
         let mut failure = None;
+        let (bad, mut met) = (self.volume.asked(), Vec::new());
         self.volume
             .tree(root)
-            .for_each_item_from(from, |key, data| {
+            .for_each_placed_from(from, |key, data, place| {
                 if key.objectid != node.inode || key.kind != ItemType::DIR_INDEX {
                     return false;
                 }
+                met.extend(bad.within(place.at, data.len() as u64));
                 // A `DIR_INDEX` key is one entry, so an item holding more than one record is
                 // a filesystem saying two entries have one sequence number. Framed the same
                 // way regardless, and every record kept: dropping the second would hide a
@@ -885,6 +980,7 @@ impl<R: Read + Seek> Reader<R> {
                 }
                 true
             })?;
+        self.hold_record_of((node.tree, node.inode), STORAGE, &met, path, true)?;
         if let Some(fault) = failure {
             self.volume.pass(fault)?;
         }
@@ -1034,7 +1130,7 @@ impl<R: Read + Seek> Reader<R> {
         found.truncate(1);
         let found = found.pop();
         if let Some(entry) = &found
-            && let Some(fault) = self.copy_fault(dir, entry)?
+            && let Some(Some(fault)) = self.checked(|reader| reader.copy_fault(dir, entry))?
         {
             self.volume.pass(entry_copies(dir, name, fault))?;
         }
@@ -1066,7 +1162,7 @@ impl<R: Read + Seek> Reader<R> {
             }
         }
         let mut fault = Some(FOUND_NOT_LISTED);
-        for listed in self.listed(dir)? {
+        for listed in self.listed(dir, None)? {
             if same(&listed) {
                 return Ok(None);
             }
@@ -1138,9 +1234,11 @@ impl<R: Read + Seek> Reader<R> {
         index: u64,
     ) -> Result<Vec<Entry>, ReadError> {
         let root = self.tree_root(tree)?;
-        let Some(found) = self.volume.tree(root).find_exact(key)? else {
+        let Some((found, place)) = self.volume.tree(root).find_exact_placed(key)? else {
             return Ok(Vec::new());
         };
+        let met = self.volume.listed_in(place.at, found.data.len());
+        self.hold_record_of((tree, key.objectid), STORAGE, &met, None, true)?;
         let mut entries = Vec::new();
         for_each_packed::<DirItem, _>(&found.data, |head, tail| {
             let (name, _) = head.split(tail);
@@ -1191,12 +1289,14 @@ impl<R: Read + Seek> Reader<R> {
         let from = DiskKey::first_of(node.inode, ItemType::XATTR_ITEM);
         let mut out = Vec::new();
         let mut failure = None;
+        let (listed, mut met) = (self.volume.asked(), Vec::new());
         self.volume
             .tree(root)
-            .for_each_item_from(from, |key, data| {
+            .for_each_placed_from(from, |key, data, place| {
                 if key.objectid != node.inode || key.kind != ItemType::XATTR_ITEM {
                     return false;
                 }
+                met.extend(listed.within(place.at, data.len() as u64));
                 let framed = for_each_packed::<DirItem, _>(data, |head, tail| {
                     let (name, value) = head.split(tail);
                     out.push(Xattr {
@@ -1213,6 +1313,8 @@ impl<R: Read + Seek> Reader<R> {
                 }
                 true
             })?;
+        let what = "an extended attribute";
+        self.hold_record_of((node.tree, node.inode), what, &met, None, false)?;
         if let Some(fault) = failure {
             self.volume.pass(fault)?;
         }
@@ -1259,6 +1361,17 @@ impl<R: Read + Seek> Reader<R> {
         offset: u64,
         buf: &mut [u8],
     ) -> Result<usize, ReadError> {
+        self.volume.passed_deviations_mut().begin_content();
+        self.fill_content(node, offset, buf)
+    }
+
+    /// [`read_into`](Self::read_into), as one part of a read of the file already begun.
+    fn fill_content(
+        &mut self,
+        node: &Node,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, ReadError> {
         if !node.is_file() && !node.is_symlink() {
             return Ok(0);
         }
@@ -1275,11 +1388,49 @@ impl<R: Read + Seek> Reader<R> {
         // what is read overwrites them. A record that covers nothing therefore leaves the
         // right bytes rather than whatever the caller's buffer held.
         out.fill(0);
-        let end = offset + want as u64;
-        for (at, item, raw) in self.extent_records(node, offset, end)? {
-            self.place_extent(node, at, &item, &raw, offset, out)?;
+        // What an earlier read was kept from is no part of this one.
+        self.volume.take_refused();
+        let filled = self.fill_from_records(node, offset, out);
+        if filled.is_err() {
+            // The records are in a tree block that does not read, so what stands for all that was
+            // asked for is owed to the listed bytes under it.
+            let met = self.volume.take_refused();
+            self.volume
+                .hold_made(TREE_BLOCK, met, offset, want as u64)?;
         }
+        filled?;
         Ok(want)
+    }
+
+    /// Fill `out`, which is zeros, with what the extent records of the file `node` give it from
+    /// `offset` on.
+    fn fill_from_records(
+        &mut self,
+        node: &Node,
+        offset: u64,
+        out: &mut [u8],
+    ) -> Result<(), ReadError> {
+        let want = out.len() as u64;
+        let end = offset + want;
+        // The inode says how long the file is and which extent records are its own. A link's
+        // was held to the list where the link was reached, and a link holds no content.
+        if node.is_file() && !self.volume.listed().is_empty() {
+            let (_, met) = self.inode_data(node.tree, node.inode)?;
+            self.volume.hold_made("the inode", met, offset, want)?;
+        }
+        let records = self.extent_records(node, offset, end)?;
+        for (n, record) in records.iter().enumerate() {
+            // How far a record goes is in the record, so one in a listed byte leaves in doubt all
+            // that is ahead of the next.
+            let from = record.at.max(offset);
+            let until = records.get(n + 1).map_or(end, |next| next.at.min(end));
+            if from < until {
+                let met = self.volume.listed_in(record.place.at, record.head());
+                self.volume.hold_made(EXTENT, met, from, until - from)?;
+            }
+            self.place_extent(node, record, offset, out)?;
+        }
+        Ok(())
     }
 
     /// Hold the extent records of the file `node` to its inode, as [`Coverage`] judges them.
@@ -1297,6 +1448,8 @@ impl<R: Read + Seek> Reader<R> {
             let mut coverage = Coverage::new(&self.volume);
             let mut whole = true;
             let from = DiskKey::first_of(node.inode, ItemType::EXTENT_DATA);
+            // Each record is read again by the read it is a part of.
+            let asks = self.volume.ask(false);
             let walked = self
                 .volume
                 .tree(root)
@@ -1310,6 +1463,7 @@ impl<R: Read + Seek> Reader<R> {
                     }
                     whole
                 });
+            self.volume.ask(asks);
             let faults = if whole && walked.is_ok() {
                 coverage.faults(&node.item)
             } else {
@@ -1370,10 +1524,11 @@ impl<R: Read + Seek> Reader<R> {
     /// Every byte `node` holds, gathered into a buffer of the length its inode declares, which
     /// the caller has bounded.
     fn read_whole(&mut self, node: &Node) -> Result<Vec<u8>, ReadError> {
+        self.volume.passed_deviations_mut().begin_content();
         let mut out = crate::io::file_buffer(node.item.size)?;
         let mut at = 0usize;
         while at < out.len() {
-            let placed = self.read_into(node, at as u64, &mut out[at..])?;
+            let placed = self.fill_content(node, at as u64, &mut out[at..])?;
             if placed == 0 {
                 break;
             }
@@ -1407,10 +1562,11 @@ impl<R: Read + Seek> Reader<R> {
                 cap,
             });
         }
+        self.volume.passed_deviations_mut().begin_content();
         let mut buf = vec![0u8; STREAM_BUFFER];
         let mut at = 0u64;
         loop {
-            let placed = self.read_into(node, at, &mut buf)?;
+            let placed = self.fill_content(node, at, &mut buf)?;
             if placed == 0 {
                 return Ok(at);
             }
@@ -1464,7 +1620,18 @@ impl<R: Read + Seek> Reader<R> {
     /// The target symbolic link `node` stores, up to the first NUL in it, and the fault where
     /// there is one. The link is one whose length is bounded already.
     fn stored_target(&mut self, node: &Node) -> Result<(Vec<u8>, Option<ReadError>), ReadError> {
-        let mut target = self.read_whole(node)?;
+        let read = self.read_whole(node);
+        // What the read took from listed bytes is the target, and no part of a file's content.
+        let what = "the link's target";
+        let passed = self.volume.passed_deviations_mut();
+        let from = passed.content_from().cloned();
+        passed.begin_content();
+        let mut target = read.map_err(|err| match err {
+            ReadError::BadRange(read) => ReadError::BadRange(BadRangeRead { what, ..read }),
+            other => other,
+        })?;
+        let link = (node.tree, node.inode);
+        self.hold_record_of(link, what, from.as_slice(), None, false)?;
         let Some(end) = target.iter().position(|&byte| byte == 0) else {
             return Ok((target, None));
         };
@@ -1574,9 +1741,14 @@ impl<R: Read + Seek> Reader<R> {
     /// because it reads every byte of the volume rather than every byte of its metadata — a
     /// different order of cost, and a caller asking whether an image is sound should not pay
     /// it without asking.
+    ///
+    /// It is of the image as it stands, whatever [`BadRanges`](crate::BadRanges) the reader was
+    /// opened with, and says so in
+    /// [`bad_ranges_unasked`](crate::ScanReport::bad_ranges_unasked).
     #[must_use]
     pub fn scan(&mut self) -> ScanReport {
-        self.scan_at(false)
+        let report = self.over_the_whole(|reader| reader.scan_at(false));
+        report.leaving(self.volume.listed())
     }
 
     /// [`scan`](Self::scan), and then every regular file's bytes held to the checksums the
@@ -1588,7 +1760,8 @@ impl<R: Read + Seek> Reader<R> {
     /// expands, since a stream that does not decode can be one its checksum covers.
     #[must_use]
     pub fn scan_with_data(&mut self) -> ScanReport {
-        self.scan_at(true)
+        let report = self.over_the_whole(|reader| reader.scan_at(true));
+        report.leaving(self.volume.listed())
     }
 
     /// The two passes of a scan, and the data pass where `data` asks for it.
@@ -2242,7 +2415,7 @@ impl<R: Read + Seek> Reader<R> {
     /// to read data adds to holding the bytes to their checksums: whether what they are a
     /// stream of is the file.
     fn expand_every_stream(&mut self, node: &Node) -> Result<(), ReadError> {
-        for (at, item, raw) in self.extent_records(node, 0, u64::MAX)? {
+        for ExtentRecord { at, item, raw, .. } in self.extent_records(node, 0, u64::MAX)? {
             let Some(Some(algorithm)) = decode::algorithm(item.compression) else {
                 continue;
             };
@@ -2507,6 +2680,11 @@ impl<R: Read + Seek> Reader<R> {
     /// [`ReadError::MissingDataChecksum`] where a file that should have one has none, and
     /// whatever reading the trees or the data refuses.
     pub fn verify_data(&mut self, node: &Node) -> Result<(), ReadError> {
+        self.over_the_whole(|reader| reader.verify_as_it_stands(node))
+    }
+
+    /// [`verify_data`](Self::verify_data), once no copy is chosen by the listed ranges.
+    fn verify_as_it_stands(&mut self, node: &Node) -> Result<(), ReadError> {
         if !node.is_file() && !node.is_symlink() {
             return Ok(());
         }
@@ -2519,7 +2697,7 @@ impl<R: Read + Seek> Reader<R> {
         }
         let sector = u64::from(self.volume.superblock().sectorsize);
         let records = self.extent_records(node, 0, u64::MAX)?;
-        for (at, item, _) in records {
+        for ExtentRecord { at, item, .. } in records {
             if item.kind.is_inline() || item.is_hole() || item.kind == ExtentKind::Prealloc {
                 continue;
             }
@@ -2589,23 +2767,24 @@ impl<R: Read + Seek> Reader<R> {
         let checksum = self.volume.checksum_type();
         let digest = checksum.digest_len();
         let mut found = Vec::new();
-        // The record in hand: the address it covers from, the address it covers to, and its
-        // digests.
-        let mut run: Option<(u64, u64, Vec<u8>)> = None;
+        let mut run: Option<ChecksumRun> = None;
         let mut at = 0usize;
         while at < bytes.len() && found.len() < most {
             let address = logical + at as u64;
             let take = sector.min(bytes.len() - at);
             if run
                 .as_ref()
-                .is_none_or(|(from, to, _)| address < *from || address >= *to)
+                .is_none_or(|run| address < run.from || address >= run.to)
             {
+                self.hold_digests(run.take())?;
                 run = self.checksum_run(address)?;
             }
-            let recorded = run.as_ref().and_then(|(from, _, digests)| {
-                let index = ((address - from) / sector as u64) as usize * digest;
+            let recorded = run.as_mut().and_then(|run| {
+                let index = ((address - run.from) / sector as u64) as usize * digest;
                 let mut field: ChecksumField = [0; CSUM_FIELD_LEN];
-                field[..digest].copy_from_slice(digests.get(index..index + digest)?);
+                field[..digest].copy_from_slice(run.digests.get(index..index + digest)?);
+                let first = run.used.as_ref().map_or(index, |used| used.start);
+                run.used = Some(first..index + digest);
                 Some(field)
             });
             if recorded.is_none_or(|recorded| checksum.field(&bytes[at..at + take]) != recorded) {
@@ -2619,7 +2798,23 @@ impl<R: Read + Seek> Reader<R> {
             }
             at += take;
         }
+        self.hold_digests(run)?;
         Ok(found)
+    }
+
+    /// Hold the digests that a read took from `run` to the listed ranges. What the bytes of a
+    /// file were held to is then no more the medium's own than they would be.
+    fn hold_digests(&mut self, run: Option<ChecksumRun>) -> Result<(), ReadError> {
+        let Some((run, used)) = run.and_then(|mut run| run.used.take().map(|used| (run, used)))
+        else {
+            return Ok(());
+        };
+        let met = self
+            .volume
+            .listed_in(run.place.at + used.start as u64, used.len());
+        let (tree, what) = (objectid::CSUM_TREE, "the record of a file's checksums");
+        self.volume
+            .hold_tree_record(tree, Some(run.place.block), what, &met)
     }
 
     /// Fill `buf` with the bytes at `logical` for a read of `node`, held to the checksum tree as
@@ -2632,42 +2827,72 @@ impl<R: Read + Seek> Reader<R> {
     /// handed out as the first has it and kept in [`unverified_data`](Self::unverified_data).
     /// The copies are the chunk's, translated once for the run: at most as many as its profile
     /// keeps, which is four.
-    fn read_held(&mut self, node: &Node, logical: u64, buf: &mut [u8]) -> Result<(), ReadError> {
+    ///
+    /// Under either policy, a sector of the first copy that lies in a range the reader was told
+    /// is bad is taken from a later copy that lies in none and that the checksum tree does not
+    /// fault, where there is one. What of the run comes from a listed range all the same is held
+    /// to the policy as `given` says it reaches the file.
+    fn read_held(
+        &mut self,
+        node: &Node,
+        logical: u64,
+        buf: &mut [u8],
+        given: &Given,
+    ) -> Result<(), ReadError> {
         let checksummed = !node
             .item
             .flags
             .contains(super::ondisk::InodeFlags::NODATASUM);
-        if self.policy() == ReadPolicy::Strict {
-            self.volume.read_at(logical, buf)?;
-            let faults = if checksummed {
-                self.unvouched(node, logical, buf, 1)?
-            } else {
-                Vec::new()
-            };
-            return faults
-                .first()
-                .map_or(Ok(()), |(fault, _)| Err(fault.refusal()));
-        }
-
         let places = self
             .volume
             .chunk_map()
             .copies_of(logical, buf.len() as u64)?;
-        let taken = self.read_first_copy_there(node, logical, &places, buf)?;
-        if !checksummed {
-            return Ok(());
+        let strict = self.policy() == ReadPolicy::Strict;
+        let taken = if strict {
+            self.volume.read_placed(logical, places[0], buf)?;
+            0
+        } else {
+            self.read_first_copy_there(node, logical, &places, buf)?
+        };
+        let mut from = Sectors {
+            places,
+            taken,
+            elsewhere: BTreeMap::new(),
+        };
+        self.take_unlisted(node, logical, buf, checksummed, &mut from)?;
+        if strict {
+            if checksummed && let Some((fault, _)) = self.unvouched(node, logical, buf, 1)?.first()
+            {
+                return Err(fault.refusal());
+            }
+        } else if checksummed {
+            self.hold_sectors(node, logical, buf, &mut from)?;
         }
+        self.hold_given(&from, buf.len(), given)
+    }
+
+    /// Hold the sectors of `buf`, which a lenient read of `node` took from `logical` on, to the
+    /// checksum tree, taking each that fails from the first copy that holds.
+    fn hold_sectors(
+        &mut self,
+        node: &Node,
+        logical: u64,
+        buf: &mut [u8],
+        from: &mut Sectors,
+    ) -> Result<(), ReadError> {
         let sector = self.volume.superblock().sectorsize as usize;
         let mut other = Vec::new();
         for (fault, recorded) in self.unvouched(node, logical, buf, usize::MAX)? {
             let at = (fault.logical - logical) as usize;
             let bytes = at..buf.len().min(at + sector);
             if let Some(recorded) = recorded
-                && places.len() > 1
+                && from.places.len() > 1
             {
                 other.resize(bytes.len(), 0);
-                let copy = self.vouched_copy(&fault, &places, at, taken, &recorded, &mut other)?;
+                let copy =
+                    self.vouched_copy(&fault, &from.places, at, from.taken, &recorded, &mut other)?;
                 if let Some(copy) = copy {
+                    from.elsewhere.insert(at, (bytes.len(), copy));
                     buf[bytes].copy_from_slice(&other);
                     self.say_read_through(node, fault.logical, copy, &fault.refusal());
                     continue;
@@ -2684,6 +2909,115 @@ impl<R: Read + Seek> Reader<R> {
             }
         }
         Ok(())
+    }
+
+    /// Take each sector of `buf`, read from `logical` on, that lies in a listed range from a
+    /// later copy that lies in none, where one reads and the checksum tree does not fault it.
+    fn take_unlisted(
+        &mut self,
+        node: &Node,
+        logical: u64,
+        buf: &mut [u8],
+        checksummed: bool,
+        from: &mut Sectors,
+    ) -> Result<(), ReadError> {
+        if self.volume.listed().is_empty() || from.places.len() < 2 {
+            return Ok(());
+        }
+        let sector = self.volume.superblock().sectorsize as usize;
+        let place = from.places[from.taken];
+        let met: Vec<_> = self
+            .volume
+            .listed()
+            .within(place, buf.len() as u64)
+            .map(|range| {
+                let part = self.volume.listed().in_file(&range, place, 0);
+                (range, part.offset, part.offset + part.length)
+            })
+            .collect();
+        let sectors: BTreeSet<usize> = met
+            .iter()
+            .flat_map(|&(_, start, end)| {
+                (start as usize / sector..=(end - 1) as usize / sector).map(|n| n * sector)
+            })
+            .collect();
+        let mut other = Vec::new();
+        for at in sectors {
+            let bytes = at..buf.len().min(at + sector);
+            other.resize(bytes.len(), 0);
+            for copy in (0..from.places.len()).filter(|&copy| copy != from.taken) {
+                let there = from.places[copy] + at as u64;
+                if self
+                    .volume
+                    .listed()
+                    .within(there, bytes.len() as u64)
+                    .next()
+                    .is_some()
+                {
+                    continue;
+                }
+                let logical = logical + at as u64;
+                match self.volume.read_placed(logical, there, &mut other) {
+                    Ok(()) => {}
+                    Err(ReadError::SourceEnds { .. }) => continue,
+                    Err(e) => return Err(e),
+                }
+                // One the tree records no checksum for is no worse here than in the first copy.
+                if checksummed
+                    && self
+                        .unvouched(node, logical, &other, 1)?
+                        .first()
+                        .is_some_and(|(fault, _)| fault.mismatch)
+                {
+                    continue;
+                }
+                buf[bytes.clone()].copy_from_slice(&other);
+                from.elsewhere.insert(at, (bytes.len(), copy));
+                for (range, start, end) in &met {
+                    let lo = (*start).max(bytes.start as u64);
+                    let hi = (*end).min(bytes.end as u64);
+                    if lo < hi {
+                        let mut spared = range.clone();
+                        spared.offset += lo - start;
+                        spared.length = hi - lo;
+                        self.volume.passed_deviations_mut().spare(&spared);
+                    }
+                }
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Hold what a file is given of a run of `len` bytes, whose sectors came from where `from`
+    /// says, to the listed ranges.
+    fn hold_given(&mut self, from: &Sectors, len: usize, given: &Given) -> Result<(), ReadError> {
+        if self.volume.listed().is_empty() {
+            return Ok(());
+        }
+        let mut met = Vec::new();
+        for (at, len, physical) in from.runs(len) {
+            match given {
+                Given::Stored { within, place } => {
+                    let lo = at.max(within.start);
+                    let hi = (at + len).min(within.end);
+                    if lo < hi {
+                        self.volume.hold_content(
+                            physical + (lo - at) as u64,
+                            (hi - lo) as u64,
+                            place + (lo - within.start) as u64,
+                        )?;
+                    }
+                }
+                Given::Expanded { .. } => {
+                    met.extend(self.volume.listed().within(physical, len as u64));
+                }
+            }
+        }
+        match *given {
+            Given::Expanded { place, len } => self.volume.hold_made(CONTENT, met, place, len),
+            Given::Stored { .. } => Ok(()),
+        }
     }
 
     /// Fill `buf` from the first of the run's copies, which begin at `places`, that the source
@@ -2768,16 +3102,14 @@ impl<R: Read + Seek> Reader<R> {
         self.volume.note(said);
     }
 
-    /// The checksum record covering `logical`: the address it covers from, the address it
-    /// covers to, and its digests, one per sector and packed at the algorithm's own length.
-    /// [`None`] where the checksum tree has no record covering the address, or the filesystem
-    /// has no checksum tree.
+    /// The checksum record covering `logical`. [`None`] where the checksum tree has no record
+    /// covering the address, or the filesystem has no checksum tree.
     ///
     /// An `EXTENT_CSUM` item is keyed by the logical address its first checksum covers and
     /// holds one digest per sector from there, so the record covering an address is the last
     /// item keyed at or before it — and whether it reaches that far is arithmetic on its own
     /// length.
-    fn checksum_run(&mut self, logical: u64) -> Result<Option<(u64, u64, Vec<u8>)>, ReadError> {
+    fn checksum_run(&mut self, logical: u64) -> Result<Option<ChecksumRun>, ReadError> {
         let sector = u64::from(self.volume.superblock().sectorsize);
         let digest = self.volume.checksum_type().digest_len();
         let root = match self.tree_root_of(objectid::CSUM_TREE) {
@@ -2786,7 +3118,8 @@ impl<R: Read + Seek> Reader<R> {
             Err(e) => return Err(e),
         };
         let wanted = DiskKey::new(objectid::EXTENT_CSUM, ItemType::EXTENT_CSUM, logical);
-        let Some(found) = self.volume.tree(root).find_at_or_before(wanted)? else {
+        let found = self.volume.tree(root).find_placed_at_or_before(wanted)?;
+        let Some((found, place)) = found else {
             return Ok(None);
         };
         if found.key.objectid != objectid::EXTENT_CSUM || found.key.kind != ItemType::EXTENT_CSUM {
@@ -2802,7 +3135,13 @@ impl<R: Read + Seek> Reader<R> {
         if logical >= end {
             return Ok(None);
         }
-        Ok(Some((found.key.offset, end, found.data)))
+        Ok(Some(ChecksumRun {
+            from: found.key.offset,
+            to: end,
+            digests: found.data,
+            place,
+            used: None,
+        }))
     }
 
     /// Where one of the filesystem's own trees begins, found through the root tree.
@@ -2813,12 +3152,15 @@ impl<R: Read + Seek> Reader<R> {
     fn tree_root_of(&mut self, objectid: u64) -> Result<TreeRoot, ReadError> {
         let root_tree = self.volume.root_tree();
         let key = DiskKey::new(objectid, ItemType::ROOT_ITEM, 0);
-        let found = self
-            .volume
-            .tree(root_tree)
-            .find_first(key)?
-            .filter(|found| found.key.objectid == objectid && found.key.kind == ItemType::ROOT_ITEM)
+        let found = self.volume.tree(root_tree).find_placed(key)?;
+        let (found, place) = found
+            .filter(|(found, _)| {
+                found.key.objectid == objectid && found.key.kind == ItemType::ROOT_ITEM
+            })
             .ok_or(ReadError::MissingTree { objectid })?;
+        let met = self.volume.listed_in(place.at, found.data.len());
+        self.volume
+            .hold_tree_record(root_tree.objectid, Some(place.block), A_RECORD, &met)?;
         let item = RootItem::read_from(&found.data)
             .map_err(|source| ReadError::BadRootItem { objectid, source })?;
         Ok(TreeRoot {
@@ -2841,7 +3183,7 @@ impl<R: Read + Seek> Reader<R> {
         path: &Rc<[u8]>,
     ) -> Result<Vec<crate::walk::Unjoined<Pending>>, ReadError> {
         let entries = self
-            .read_dir(dir)?
+            .read_dir_at(dir, Some(path))?
             .into_iter()
             .map(|e| (e.name, (*dir, e.kind, e.location)));
         crate::walk::frontier(
@@ -2883,7 +3225,7 @@ impl<R: Read + Seek> Reader<R> {
         let tree = dir.tree;
         match location.kind {
             ItemType::INODE_ITEM => {
-                let node = self.inode_record(tree, location.objectid)?;
+                let node = self.inode_reached(tree, location.objectid, Some(at))?;
                 if let Some(fault) = typeless(&node) {
                     self.pass_at(fault, at)?;
                 } else if !records_type_of(kind, &node) {
@@ -2922,7 +3264,7 @@ impl<R: Read + Seek> Reader<R> {
                         sub.parent == Some(tree) && sub.parent_dir == dir.inode && sub.name == name;
                     let root_dir = sub.root_dir;
                     if (linked_here || self.adrift.contains(&id)) && !self.rootless.contains(&id) {
-                        return self.inode_record(id, root_dir);
+                        return self.inode_reached(id, root_dir, Some(at));
                     }
                 }
                 let mut item = dir.item;
@@ -3006,12 +3348,12 @@ impl<R: Read + Seek> Reader<R> {
         node: &Node,
         offset: u64,
         end: u64,
-    ) -> Result<Vec<(u64, FileExtentItem, Vec<u8>)>, ReadError> {
+    ) -> Result<Vec<ExtentRecord>, ReadError> {
         let root = self.tree_root(node.tree)?;
         let wanted = DiskKey::new(node.inode, ItemType::EXTENT_DATA, offset);
-        let covering = self.volume.tree(root).find_at_or_before(wanted)?;
+        let covering = self.volume.tree(root).find_placed_at_or_before(wanted)?;
         let from = match covering {
-            Some(found)
+            Some((found, _))
                 if found.key.objectid == node.inode && found.key.kind == ItemType::EXTENT_DATA =>
             {
                 found.key
@@ -3024,7 +3366,7 @@ impl<R: Read + Seek> Reader<R> {
         let mut failure = None;
         self.volume
             .tree(root)
-            .for_each_item_from(from, |key, data| {
+            .for_each_placed_from(from, |key, data, place| {
                 if key.objectid != node.inode
                     || key.kind != ItemType::EXTENT_DATA
                     || key.offset >= end
@@ -3033,19 +3375,29 @@ impl<R: Read + Seek> Reader<R> {
                 }
                 match FileExtentItem::read_from(data) {
                     Ok(item) => {
-                        out.push((key.offset, item, data.to_vec()));
+                        out.push(ExtentRecord {
+                            at: key.offset,
+                            item,
+                            raw: data.to_vec(),
+                            place,
+                        });
                         true
                     }
                     Err(e) => {
-                        failure = Some(e.into());
+                        failure = Some((e.into(), key.offset, place.at, data.len()));
                         false
                     }
                 }
             })?;
-        match failure {
-            Some(e) => Err(e),
-            None => Ok(out),
-        }
+        let Some((e, at, held_at, len)) = failure else {
+            return Ok(out);
+        };
+        // A record that does not read says nothing of how far it goes, so one in a listed byte
+        // leaves in doubt all that was asked for from where it begins.
+        let met = self.volume.listed_in(held_at, len);
+        let from = at.max(offset);
+        self.volume.hold_made(EXTENT, met, from, end - from)?;
+        Err(e)
     }
 
     /// Copy whatever one extent record contributes to `out`, which covers `[offset, ..)` of the
@@ -3053,12 +3405,16 @@ impl<R: Read + Seek> Reader<R> {
     fn place_extent(
         &mut self,
         node: &Node,
-        at: u64,
-        item: &FileExtentItem,
-        raw: &[u8],
+        record: &ExtentRecord,
         offset: u64,
         out: &mut [u8],
     ) -> Result<(), ReadError> {
+        let ExtentRecord {
+            at,
+            ref item,
+            ref raw,
+            place,
+        } = *record;
         let bad = |fault: &'static str| ReadError::BadExtent {
             tree: node.tree,
             inode: node.inode,
@@ -3111,7 +3467,10 @@ impl<R: Read + Seek> Reader<R> {
 
         if item.kind.is_inline() {
             let stored = item.inline_data(raw)?;
+            let held_at = place.at + record.head() as u64;
             if let Some(algorithm) = encoding {
+                let met = self.volume.listed_in(held_at, stored.len());
+                self.volume.hold_made(CONTENT, met, start, len as u64)?;
                 // The record's own bytes are the stream, and what it expands to is the whole
                 // of what the record covers — so the window is taken from the expansion at
                 // the same position it would have been taken from the item.
@@ -3126,6 +3485,8 @@ impl<R: Read + Seek> Reader<R> {
             if (stored.len() as u64) < covers {
                 return Err(bad("the record claims more bytes than the item holds"));
             }
+            self.volume
+                .hold_content(held_at + within, len as u64, start)?;
             let from = within as usize;
             out[into..into + len].copy_from_slice(&stored[from..from + len]);
             return Ok(());
@@ -3136,7 +3497,7 @@ impl<R: Read + Seek> Reader<R> {
             return Ok(());
         }
         if item.kind == ExtentKind::Prealloc {
-            return match self.written_though_unwritten(item) {
+            return match self.unasked(|reader| reader.written_though_unwritten(item)) {
                 Some(fault) => self.volume.pass(bad(fault)),
                 None => Ok(()),
             };
@@ -3159,7 +3520,11 @@ impl<R: Read + Seek> Reader<R> {
             let mut stored = vec![0u8; item.disk_num_bytes as usize];
             // The checksums cover the stream as the volume holds it, so it is held to them
             // before anything is made of it.
-            self.read_held(node, item.disk_bytenr, &mut stored)?;
+            let given = Given::Expanded {
+                place: start,
+                len: len as u64,
+            };
+            self.read_held(node, item.disk_bytenr, &mut stored, &given)?;
             let whole = self.expand(node, at, item, algorithm, &stored)?;
             let skip = item
                 .offset
@@ -3204,10 +3569,18 @@ impl<R: Read + Seek> Reader<R> {
             .ok_or_else(|| bad("the record's run leaves the extent it names"))?
             .min(item.disk_num_bytes - (skip - lead));
         if lead == 0 && covered == len as u64 {
-            return self.read_held(node, logical, &mut out[into..into + len]);
+            let given = Given::Stored {
+                within: 0..len,
+                place: start,
+            };
+            return self.read_held(node, logical, &mut out[into..into + len], &given);
         }
         let mut sectors = crate::io::file_buffer(covered)?;
-        self.read_held(node, logical - lead, &mut sectors)?;
+        let given = Given::Stored {
+            within: lead as usize..lead as usize + len,
+            place: start,
+        };
+        self.read_held(node, logical - lead, &mut sectors, &given)?;
         out[into..into + len].copy_from_slice(&sectors[lead as usize..lead as usize + len]);
         Ok(())
     }
@@ -3289,6 +3662,92 @@ impl<R: Read + Seek> Reader<R> {
         }
         whole.truncate(declared);
         Ok(whole)
+    }
+}
+
+/// What a finding calls the entries of a directory.
+const STORAGE: &str = "the directory's storage";
+
+/// What a refusal calls the bytes of a file.
+const CONTENT: &str = "the file's content";
+
+/// What a refusal calls a record of where a run of a file is.
+const EXTENT: &str = "the record of the file's extent";
+
+/// One record of where a run of a file is.
+struct ExtentRecord {
+    /// Where in the file the run begins, which is what the record is keyed by.
+    at: u64,
+    item: FileExtentItem,
+    /// The whole record, with the run's bytes behind it where it holds them itself.
+    raw: Vec<u8>,
+    /// Where the record was read from.
+    place: Place,
+}
+
+impl ExtentRecord {
+    /// How many bytes of the record say where the run is, and not what it holds.
+    fn head(&self) -> usize {
+        if self.item.kind.is_inline() {
+            FileExtentItem::INLINE_DATA_START
+        } else {
+            FileExtentItem::SIZE
+        }
+    }
+}
+
+/// One record of the checksum tree.
+struct ChecksumRun {
+    /// The logical address it covers from, and the one it covers to.
+    from: u64,
+    to: u64,
+    /// A digest for each sector, packed at the algorithm's own length.
+    digests: Vec<u8>,
+    /// Where they were read from.
+    place: Place,
+    /// Which of their bytes a read has held a sector to.
+    used: Option<std::ops::Range<usize>>,
+}
+
+/// What a file is given of a run of whole sectors read for it.
+enum Given {
+    /// The bytes `within` the run as they are, the file's from byte `place` on.
+    Stored {
+        within: std::ops::Range<usize>,
+        place: u64,
+    },
+    /// The file's `len` bytes from `place` on, out of what the whole run expands to.
+    Expanded { place: u64, len: u64 },
+}
+
+/// Which copy each sector of a run was read from.
+struct Sectors {
+    /// Where each copy of the run begins on the device.
+    places: Vec<u64>,
+    /// The copy the run was read from.
+    taken: usize,
+    /// Each sector read from another: where in the run it begins, its length, and its copy.
+    elsewhere: BTreeMap<usize, (usize, usize)>,
+}
+
+impl Sectors {
+    /// The run, `len` bytes long, as the runs of it that lie together on the device: where in it
+    /// each begins, its length, and where it lies.
+    fn runs(&self, len: usize) -> Vec<(usize, usize, u64)> {
+        let mut out = Vec::new();
+        let mut from = 0;
+        let mut add = |at: usize, end: usize, copy: usize| {
+            if at < end {
+                out.push((at, end - at, self.places[copy] + at as u64));
+            }
+        };
+        for (&at, &(len, copy)) in &self.elsewhere {
+            add(from, at, self.taken);
+            add(at, at + len, copy);
+            from = at + len;
+        }
+        add(from, len, self.taken);
+        out
     }
 }
 
@@ -3509,10 +3968,12 @@ fn read_subvolumes<R: Read + Seek>(volume: &mut Volume<R>) -> Result<Gathered, R
     let mut unreferenced = BTreeSet::new();
     let mut links: BTreeMap<u64, Links> = BTreeMap::new();
     let mut failure = None;
-    volume.tree(root_tree).for_each_item(|key, data| {
+    let (listed, mut met) = (volume.asked(), Vec::new());
+    volume.tree(root_tree).for_each_placed(|key, data, place| {
         if !is_subvolume_id(key.objectid) {
             return true;
         }
+        met.extend(listed.within(place.at, data.len() as u64));
         match key.kind {
             ItemType::ROOT_ITEM => match RootItem::read_from(data) {
                 // A subvolume being deleted: a drop of its tree has begun and records how far
@@ -3586,6 +4047,7 @@ fn read_subvolumes<R: Read + Seek>(volume: &mut Volume<R>) -> Result<Gathered, R
     if let Some(e) = failure {
         return Err(e);
     }
+    volume.hold_tree_record(root_tree.objectid, None, A_RECORD, &met)?;
 
     let unidentified = items
         .iter()
@@ -3723,7 +4185,8 @@ impl<R: Read + Seek> crate::resolve::Resolve for Reader<R> {
     }
 
     fn node_at(&mut self, (tree, inode): (u64, u64)) -> Result<Node, ReadError> {
-        self.inode_record(tree, inode)
+        // The record was held to the listed ranges on the way down.
+        self.unasked(|reader| reader.inode_record(tree, inode))
     }
 
     fn is_directory(&self, node: &Node) -> bool {
@@ -3893,6 +4356,10 @@ impl From<ReadError> for TreeError {
             | ReadError::UnsupportedCompression { .. }
             | ReadError::UnsupportedEncoding { .. }
             | ReadError::MultiDevice { .. } => TreeError::Unsupported {
+                family: Family::Btrfs,
+                detail: err.to_string(),
+            },
+            ReadError::BadRange(_) => TreeError::BadRange {
                 family: Family::Btrfs,
                 detail: err.to_string(),
             },
@@ -4971,7 +5438,7 @@ mod tests {
                 .extent_records(&node, 0, u64::MAX)
                 .expect("its extent");
             assert_eq!(records.len(), 1, "one extent");
-            let within = records[0].1.disk_bytenr - chunk.logical;
+            let within = records[0].item.disk_bytenr - chunk.logical;
             chunk
                 .copies
                 .iter()

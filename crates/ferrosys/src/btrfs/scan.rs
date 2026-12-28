@@ -321,7 +321,9 @@ pub(super) fn walk_anomaly(err: &ReadError) -> (Category, Severity) {
             (Category::Source, Severity::Structural)
         }
         ReadError::BadChecksum { .. } => (Category::Tree, Severity::Integrity),
-        ReadError::DataChecksum { .. } => (Category::Data, Severity::Integrity),
+        ReadError::DataChecksum { .. } | ReadError::BadRange(_) => {
+            (Category::Data, Severity::Integrity)
+        }
         // Nothing says such bytes are wrong, and the pinned checker accepts a file holding a
         // sector of them (observed): what is missing is the record that would say.
         ReadError::MissingDataChecksum { .. } => (Category::Data, Severity::Conformance),

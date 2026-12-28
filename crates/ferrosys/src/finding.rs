@@ -19,6 +19,15 @@
 
 use std::borrow::Cow;
 
+use crate::bad_ranges::{BadRange, RangesMet};
+#[cfg(any(
+    feature = "ext",
+    feature = "fat",
+    feature = "exfat",
+    feature = "btrfs",
+    feature = "apfs"
+))]
+use crate::bad_ranges::{BadRangeRead, Listed};
 use crate::json::{Array, Object};
 
 /// How serious a deviation from what this crate emits is, ordered least to most serious so
@@ -169,7 +178,7 @@ impl std::fmt::Display for Finding {
 /// consumer can branch on. It changes only when the shape changes: a field added, renamed,
 /// or removed, or a value's spelling altered. The [SARIF](FindingReport::to_sarif)
 /// projection is versioned by SARIF itself and does not carry this.
-pub const FINDINGS_SCHEMA_VERSION: u32 = 3;
+pub const FINDINGS_SCHEMA_VERSION: u32 = 4;
 
 /// A set of findings and what the scan that produced them managed to look at.
 ///
@@ -204,6 +213,8 @@ pub struct FindingReport {
     /// would be. See [`source_failures`](Self::source_failures).
     source_failures: Vec<Finding>,
     truncated: bool,
+    /// See [`bad_ranges_unasked`](Self::bad_ranges_unasked).
+    bad_ranges_unasked: bool,
     /// The findings cap the scan that produced this report ran under, which a caller may
     /// set to anything. Kept so a truncation notice names the bound that actually applied
     /// rather than the default constant, which need not be the same number.
@@ -221,6 +232,7 @@ impl Default for FindingReport {
             findings: Vec::new(),
             source_failures: Vec::new(),
             truncated: false,
+            bad_ranges_unasked: false,
             cap: Self::MAX_FINDINGS,
         }
     }
@@ -248,6 +260,7 @@ impl FindingReport {
             findings,
             source_failures: Vec::new(),
             truncated,
+            bad_ranges_unasked: false,
             cap,
         }
     }
@@ -296,6 +309,18 @@ impl FindingReport {
         self.truncated
     }
 
+    /// Whether the reader that scanned had been told which bytes of the image are bad, which the
+    /// scan asked nothing of.
+    ///
+    /// A scan is of the image as it stands. What a structure in one of the
+    /// [`BadRanges`](crate::BadRanges) holds is judged like any other, so a finding can be of
+    /// what an imager left in a sector's place, and a [clean](Self::is_clean) report says nothing
+    /// of what the medium held there. Every rendering of such a report says so.
+    #[must_use]
+    pub fn bad_ranges_unasked(&self) -> bool {
+        self.bad_ranges_unasked
+    }
+
     /// Whether the scan looked at the whole image and found nothing.
     ///
     /// A [`truncated`](Self::is_truncated) report is never clean, however few findings it
@@ -323,12 +348,14 @@ impl FindingReport {
     }
 
     /// Render the report as a JSON object: `schema`, `clean` (bool), `count`, `truncated`
-    /// (bool), a `findings` array, and a `source_failures` array whose records are shaped as
-    /// the findings' are. A projection computed here, not a stored wire format.
+    /// (bool), `bad_ranges_unasked` (bool), a `findings` array, and a `source_failures` array
+    /// whose records are shaped as the findings' are. A projection computed here, not a stored
+    /// wire format.
     ///
-    /// `truncated` and `source_failures` are always present: a consumer must be able to tell
-    /// a complete report from one that stopped at its findings cap or lost a read to its
-    /// source, and an absent field would read as complete. `count` counts the findings.
+    /// Every field is always present: a consumer must be able to tell a complete report from
+    /// one that stopped at its findings cap, lost a read to its source, or left
+    /// [bad ranges unasked](Self::bad_ranges_unasked), and an absent field would read as
+    /// complete. `count` counts the findings.
     ///
     /// The document opens with `"schema"`, holding [`FINDINGS_SCHEMA_VERSION`]. A
     /// downstream parser has a contract that no Rust signature describes, so the emitted
@@ -342,6 +369,7 @@ impl FindingReport {
         o.bool("clean", self.is_clean());
         o.u64("count", self.findings.len() as u64);
         o.bool("truncated", self.truncated);
+        o.bool("bad_ranges_unasked", self.bad_ranges_unasked);
         let mut findings = o.arr("findings");
         for f in &self.findings {
             push_finding_json(findings.obj(), f);
@@ -373,8 +401,9 @@ impl FindingReport {
     /// `toolExecutionNotifications` entry saying so, naming the cap that applied, which is
     /// where SARIF records something about the run rather than about the artifact. Each
     /// [source failure](Self::source_failures) is an error-level entry there, and marks the
-    /// invocation as not successful. A complete report emits no `invocations` at all, so the
-    /// document a clean or short scan renders is unchanged by the cap existing.
+    /// invocation as not successful. [Bad ranges](Self::bad_ranges_unasked) the scan asked
+    /// nothing of are a note-level one. A report with none of those emits no `invocations` at
+    /// all, so the document a clean or short scan renders is unchanged by the cap existing.
     ///
     /// `artifact_uri`, when set, becomes each result's physical artifact location: a reader
     /// reads an anonymous stream, so the image's identity is the caller's to supply. It is
@@ -408,7 +437,7 @@ impl FindingReport {
         }
         results.end();
 
-        if self.truncated || !self.source_failures.is_empty() {
+        if self.truncated || self.bad_ranges_unasked || !self.source_failures.is_empty() {
             let mut invocations = run.arr("invocations");
             let mut invocation = invocations.obj();
             // `executionSuccessful` is required of an invocation. A scan that ran to the cap
@@ -416,21 +445,22 @@ impl FindingReport {
             // image; a scan its source failed did not.
             invocation.bool("executionSuccessful", self.source_failures.is_empty());
             let mut notifications = invocation.arr("toolExecutionNotifications");
-            for f in &self.source_failures {
+            let mut notify = |level: &str, text: &str| {
                 let mut notification = notifications.obj();
-                notification.str("level", "error");
+                notification.str("level", level);
                 let mut message = notification.obj("message");
-                message.str("text", &source_failure_line(f));
+                message.str("text", text);
                 message.end();
                 notification.end();
+            };
+            for f in &self.source_failures {
+                notify("error", &source_failure_line(f));
             }
             if self.truncated {
-                let mut notification = notifications.obj();
-                notification.str("level", "warning");
-                let mut message = notification.obj("message");
-                message.str("text", &self.truncation_notice());
-                message.end();
-                notification.end();
+                notify("warning", &self.truncation_notice());
+            }
+            if self.bad_ranges_unasked {
+                notify("note", BAD_RANGES_UNASKED);
             }
             notifications.end();
             invocation.end();
@@ -451,7 +481,7 @@ impl FindingReport {
     /// or not it holds findings — an empty one is the case where saying so matters most,
     /// since `no findings` on its own would read as a verdict the scan never reached. Each
     /// [source failure](Self::source_failures) is a line after the findings, for the same
-    /// reason.
+    /// reason, and so are [bad ranges](Self::bad_ranges_unasked) the scan asked nothing of.
     #[must_use]
     pub fn to_table(&self) -> String {
         let mut out = self.findings_table();
@@ -465,6 +495,11 @@ impl FindingReport {
         if self.truncated {
             out.push('\n');
             out.push_str(&self.truncation_notice());
+            out.push('\n');
+        }
+        if self.bad_ranges_unasked {
+            out.push('\n');
+            out.push_str(BAD_RANGES_UNASKED);
             out.push('\n');
         }
         out
@@ -519,6 +554,10 @@ impl FindingReport {
         )
     }
 }
+
+/// The one sentence a report whose scan asked nothing of the reader's bad ranges renders.
+const BAD_RANGES_UNASKED: &str = "the scan is of the image as it stands, and does not say what \
+     of it lies in the bad ranges the reader was given";
 
 /// The one line a source failure renders as, in the table and in a SARIF notification: what
 /// failed, and where the scan was when it did.
@@ -582,6 +621,14 @@ pub struct PassedDeviations {
     /// What [`met`](Self::met) was when a walk began to reach the entry it reached last:
     /// where the reads that resolve, list and classify that entry begin.
     reaching: u64,
+    /// See [`bad_content`](Self::bad_content).
+    bad_content: RangesMet,
+    /// See [`bad_bytes`](Self::bad_bytes).
+    bad_bytes: RangesMet,
+    /// See [`spared_bytes`](Self::spared_bytes).
+    spared_bytes: RangesMet,
+    /// The first listed bytes of the image that the last read of content took any of it from.
+    content_from: Option<BadRange>,
 }
 
 impl PassedDeviations {
@@ -596,6 +643,10 @@ impl PassedDeviations {
             more: false,
             met: 0,
             reaching: 0,
+            bad_content: RangesMet::new(),
+            bad_bytes: RangesMet::new(),
+            spared_bytes: RangesMet::new(),
+            content_from: None,
         }
     }
 
@@ -636,19 +687,197 @@ impl PassedDeviations {
         self.more
     }
 
-    /// Whether the reads met none.
+    /// Whether the reads met none, and took nothing from the bytes the reader was told are bad.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.findings.is_empty() && !self.more
+        self.findings.is_empty() && !self.more && self.bad_bytes.is_empty()
+    }
+
+    /// The parts of a file that the last read of a file's content took from the
+    /// [`BadRanges`](crate::BadRanges) the reader was opened with, counted from the file's
+    /// start. Each read of content begins it again, and one that read a whole file holds the
+    /// whole file's.
+    ///
+    /// The bytes handed out there are the image's own. A part stored compressed is in doubt
+    /// whole where any byte it is stored in is listed. So is all that a listed inode or block of
+    /// a map leads to in an ext filesystem, a listed inode or extent record in a btrfs or on an
+    /// APFS volume, and a listed directory entry or allocation table entry on a FAT or exFAT
+    /// volume. Empty where the reader was given no ranges, and where the read gave no byte that
+    /// came from one.
+    #[must_use]
+    pub fn bad_content(&self) -> &RangesMet {
+        &self.bad_content
+    }
+
+    /// The listed bytes of the image that this reader's reads took something they handed back
+    /// from, or found it by.
+    ///
+    /// Those that are a file's content are among no [`findings`](Self::findings):
+    /// [`bad_content`](Self::bad_content) says which parts of the file they are. The list is the
+    /// caller's, and a filesystem may be sound in every byte of it.
+    ///
+    /// A record a read rests on that lies in listed bytes is a finding: a superblock or a boot
+    /// sector, a group's descriptor, a tree block, an inode, a directory's storage, or an
+    /// attribute. The finding names the first of the listed bytes, and these are all of them.
+    #[must_use]
+    pub fn bad_bytes(&self) -> &RangesMet {
+        &self.bad_bytes
+    }
+
+    /// The listed bytes of the image that a read had another copy of, outside the ranges, and
+    /// read there. What it handed back came from no listed byte.
+    #[must_use]
+    pub fn spared_bytes(&self) -> &RangesMet {
+        &self.spared_bytes
+    }
+
+    /// Begin a read of a file's content, whose account [`bad_content`](Self::bad_content) is.
+    #[cfg(any(
+        feature = "ext",
+        feature = "fat",
+        feature = "exfat",
+        feature = "btrfs",
+        feature = "apfs"
+    ))]
+    pub(crate) fn begin_content(&mut self) {
+        // Most reads follow one that met nothing.
+        if !self.bad_content.is_empty() {
+            self.bad_content = RangesMet::new();
+        }
+        self.content_from = None;
+    }
+
+    /// The first listed bytes of the image that the read of content in progress, or the last
+    /// one, took any of it from.
+    #[cfg(any(feature = "ext", feature = "btrfs"))]
+    pub(crate) fn content_from(&self) -> Option<&BadRange> {
+        self.content_from.as_ref()
+    }
+
+    /// Record that a read took what it handed back from `range`, or found it by what is there.
+    #[cfg(any(
+        feature = "ext",
+        feature = "fat",
+        feature = "exfat",
+        feature = "btrfs",
+        feature = "apfs"
+    ))]
+    pub(crate) fn take_listed(&mut self, range: &BadRange) {
+        self.bad_bytes.add(range);
+    }
+
+    /// Hold a read that gives the `length` bytes `at` bytes into the filesystem as a file's own
+    /// from byte `place` on to the ranges `listed`: refused under a policy that refuses
+    /// damage, and otherwise kept as what the read took from them.
+    #[cfg(any(
+        feature = "ext",
+        feature = "fat",
+        feature = "exfat",
+        feature = "btrfs",
+        feature = "apfs"
+    ))]
+    pub(crate) fn hold_content(
+        &mut self,
+        policy: crate::ReadPolicy,
+        listed: &Listed,
+        at: u64,
+        length: u64,
+        place: u64,
+    ) -> Result<(), BadRangeRead> {
+        if listed.is_empty() {
+            return Ok(());
+        }
+        for range in listed.within(at, length) {
+            let part = listed.in_file(&range, at, place);
+            self.take_bad(policy, "the file's content", &range, part)?;
+        }
+        Ok(())
+    }
+
+    /// [`hold_content`](Self::hold_content), for the `length` bytes of a file from `place` on
+    /// where they are made from bytes that took in `met` of the ranges, or found by them, which
+    /// leaves none of them out of doubt. `what` is what those bytes are, in words.
+    #[cfg(any(
+        feature = "ext",
+        feature = "fat",
+        feature = "exfat",
+        feature = "btrfs",
+        feature = "apfs"
+    ))]
+    pub(crate) fn hold_made(
+        &mut self,
+        policy: crate::ReadPolicy,
+        what: &'static str,
+        met: impl IntoIterator<Item = BadRange>,
+        place: u64,
+        length: u64,
+    ) -> Result<(), BadRangeRead> {
+        for range in met {
+            let made = BadRange {
+                offset: place,
+                length,
+                why: std::sync::Arc::clone(&range.why),
+            };
+            self.take_bad(policy, what, &range, made)?;
+        }
+        Ok(())
+    }
+
+    /// Go on past a read of `range` of the image for `part` of a file, or refuse it.
+    #[cfg(any(
+        feature = "ext",
+        feature = "fat",
+        feature = "exfat",
+        feature = "btrfs",
+        feature = "apfs"
+    ))]
+    fn take_bad(
+        &mut self,
+        policy: crate::ReadPolicy,
+        what: &'static str,
+        range: &BadRange,
+        part: BadRange,
+    ) -> Result<(), BadRangeRead> {
+        if policy.is_fatal(Severity::Integrity) {
+            return Err(BadRangeRead {
+                what,
+                range: range.clone(),
+            });
+        }
+        self.met = self.met.saturating_add(1);
+        self.bad_bytes.add(range);
+        self.bad_content.add(&part);
+        self.content_from.get_or_insert_with(|| range.clone());
+        Ok(())
+    }
+
+    /// Record that a read took another copy of `range`, one outside the ranges.
+    #[cfg(any(feature = "ext", feature = "fat", feature = "btrfs"))]
+    pub(crate) fn spare(&mut self, range: &BadRange) {
+        self.spared_bytes.add(range);
+    }
+
+    /// Take in what `other` has under [`spared_bytes`](Self::spared_bytes).
+    #[cfg(feature = "fat")]
+    pub(crate) fn spare_all_of(&mut self, other: &Self) {
+        if !other.spared_bytes.is_empty() {
+            self.spared_bytes.add_all(&other.spared_bytes);
+        }
     }
 
     /// Hold `err`, a deviation the read in progress met and `anomaly` describes, to `policy`: an
     /// error where the policy refuses it, and otherwise one the read goes on past, recorded here.
     /// `unit` is the filesystem's addressing unit, as [`Deviation::to_finding`] takes it.
     ///
-    /// Compiled where a family's reader judges its deviations through it, which is FAT's and
-    /// exFAT's.
-    #[cfg(any(feature = "fat", feature = "exfat"))]
+    /// A FAT and an exFAT reader judge every deviation through it, and the others the records they
+    /// find in listed bytes.
+    #[cfg(any(
+        feature = "ext",
+        feature = "fat",
+        feature = "exfat",
+        feature = "btrfs",
+        feature = "apfs"
+    ))]
     pub(crate) fn hold<E>(
         &mut self,
         policy: crate::ReadPolicy,
@@ -661,6 +890,94 @@ impl PassedDeviations {
         }
         self.note(anomaly.to_finding(unit));
         Ok(())
+    }
+
+    /// Hold a record the read in progress rests on, `what` in words, to having been read from
+    /// none of the listed bytes, where `met` are those it was read from: an error where the
+    /// policy refuses it, and otherwise a deviation the read goes on past, which `described`
+    /// classifies and which names the first of them.
+    #[cfg(any(
+        feature = "ext",
+        feature = "fat",
+        feature = "exfat",
+        feature = "btrfs",
+        feature = "apfs"
+    ))]
+    pub(crate) fn hold_listed<'m, E: From<BadRangeRead>, A: Deviation>(
+        &mut self,
+        policy: crate::ReadPolicy,
+        what: &'static str,
+        met: impl IntoIterator<Item = &'m BadRange>,
+        described: impl FnOnce(&E) -> A,
+        unit: u32,
+    ) -> Result<(), E> {
+        let mut met = met.into_iter().peekable();
+        let Some(&first) = met.peek() else {
+            return Ok(());
+        };
+        let err = E::from(BadRangeRead {
+            what,
+            range: first.clone(),
+        });
+        let anomaly = described(&err);
+        self.hold(policy, err, &anomaly, unit)?;
+        for range in met {
+            self.take_listed(range);
+        }
+        Ok(())
+    }
+
+    /// [`hold_listed`](Self::hold_listed), for what the listing of the directory at `path` rests
+    /// on, where a read knows its path. The deviation says that names may be missing from the
+    /// directory, and `described` classifies it at the place and in the words it is given.
+    #[cfg(any(feature = "fat", feature = "exfat"))]
+    pub(crate) fn hold_rests<E, A, L>(
+        &mut self,
+        policy: crate::ReadPolicy,
+        rests: &crate::walk::Rests<L>,
+        path: Option<&[u8]>,
+        described: impl FnOnce(&E, L, String) -> A,
+        unit: u32,
+    ) -> Result<(), E>
+    where
+        E: From<BadRangeRead> + std::fmt::Display,
+        A: Deviation,
+        L: Copy,
+    {
+        if rests.again && !policy.is_fatal(Severity::Integrity) {
+            for range in &rests.met {
+                self.take_listed(range);
+            }
+            return Ok(());
+        }
+        let described = |err: &E| {
+            let detail = format!("{err}{}", crate::walk::NAMES_MISSING);
+            let detail = match path {
+                Some(path) => crate::walk::said_of(path, &detail),
+                None => detail,
+            };
+            described(err, rests.at, detail)
+        };
+        self.hold_listed(policy, rests.what, &rests.met, described, unit)
+    }
+
+    /// Keep in `doubts` the listed bytes `met` that a chain was followed through: the first of
+    /// each word the list gives, since all that is past it is in doubt. A later one is taken as
+    /// what the read went on through.
+    #[cfg(any(feature = "fat", feature = "exfat"))]
+    pub(crate) fn follow_through(
+        &mut self,
+        policy: crate::ReadPolicy,
+        doubts: &mut Vec<BadRange>,
+        met: Vec<BadRange>,
+    ) {
+        for range in met {
+            if !doubts.iter().any(|held| held.why == range.why) {
+                doubts.push(range);
+            } else if !policy.is_fatal(Severity::Integrity) {
+                self.take_listed(&range);
+            }
+        }
     }
 
     /// Record `finding`, which the read in progress goes on past. One already held is the same
@@ -760,6 +1077,8 @@ pub struct ScanReport<A> {
     /// Reads the source failed. See [`source_failures`](Self::source_failures).
     source_failures: Vec<A>,
     truncated: bool,
+    /// See [`bad_ranges_unasked`](Self::bad_ranges_unasked).
+    bad_ranges_unasked: bool,
     /// The findings cap the scan that produced this report ran under — the
     /// [`Limits::max_findings`](crate::Limits::max_findings) it was opened with, which a
     /// caller may set to anything. Kept so a truncation notice names the bound that actually
@@ -786,6 +1105,7 @@ impl<A> Default for ScanReport<A> {
             anomalies: Vec::new(),
             source_failures: Vec::new(),
             truncated: false,
+            bad_ranges_unasked: false,
             cap: FindingReport::MAX_FINDINGS,
             unit: 0,
         }
@@ -825,6 +1145,13 @@ impl<A> ScanReport<A> {
         self.truncated
     }
 
+    /// Whether the reader had been told which bytes of the image are bad, which the scan asked
+    /// nothing of. [`FindingReport::bad_ranges_unasked`] says the rest.
+    #[must_use]
+    pub fn bad_ranges_unasked(&self) -> bool {
+        self.bad_ranges_unasked
+    }
+
     /// Whether the scan looked at the whole filesystem and found nothing.
     ///
     /// A [`truncated`](Self::is_truncated) report is never clean, however few findings it
@@ -859,9 +1186,25 @@ impl<A: Deviation> ScanReport<A> {
             anomalies,
             source_failures,
             truncated,
+            bad_ranges_unasked: false,
             cap,
             unit,
         }
+    }
+
+    /// This report, of a scan by a reader that was `told` of bad ranges.
+    ///
+    /// Compiled where a family is: with none there is no scan to produce one.
+    #[cfg(any(
+        feature = "ext",
+        feature = "fat",
+        feature = "exfat",
+        feature = "btrfs",
+        feature = "apfs"
+    ))]
+    pub(crate) fn leaving(mut self, told: &crate::bad_ranges::Listed) -> Self {
+        self.bad_ranges_unasked = !told.is_empty();
+        self
     }
 
     /// The severity of the most serious deviation, or `None` when the report is clean.
@@ -890,13 +1233,17 @@ impl<A: Deviation> ScanReport<A> {
     /// Each deviation becomes a [`Finding`] carrying the same severity, its family's own
     /// subsystem word as the category, its coordinates under that family's own names, and —
     /// where the location resolves to one — the byte offset it sits at. Truncation, the cap
-    /// that caused it, and the source failures carry across, so the projected report says the
-    /// same thing about how much of the filesystem was looked at.
+    /// that caused it, the source failures, and any bad ranges left unasked carry across, so the
+    /// projected report says the same thing about how much of the filesystem was looked at.
     #[must_use]
     pub fn to_report(&self) -> FindingReport {
         let project = |met: &[A]| met.iter().map(|a| a.to_finding(self.unit)).collect();
-        FindingReport::new(project(&self.anomalies), self.truncated, self.cap)
-            .with_source_failures(project(&self.source_failures))
+        let report = FindingReport::new(project(&self.anomalies), self.truncated, self.cap)
+            .with_source_failures(project(&self.source_failures));
+        FindingReport {
+            bad_ranges_unasked: self.bad_ranges_unasked,
+            ..report
+        }
     }
 }
 
@@ -1333,6 +1680,27 @@ mod tests {
         let table = stopped.to_table();
         assert!(table.contains("truncated at 0 findings"), "{table}");
         assert!(stopped.to_json().contains("\"truncated\":true"));
+    }
+
+    #[cfg(feature = "ext")]
+    #[test]
+    fn a_report_whose_scan_asked_nothing_of_the_bad_ranges_says_so_in_every_rendering() {
+        let asked = FindingReport::default();
+        let unasked = FindingReport {
+            bad_ranges_unasked: true,
+            ..FindingReport::default()
+        };
+        assert!(unasked.is_clean(), "the scan found nothing in the image");
+        for (report, said) in [(asked, false), (unasked, true)] {
+            assert_eq!(report.bad_ranges_unasked(), said);
+            let json = report.to_json();
+            assert!(json.contains(&format!("\"bad_ranges_unasked\":{said}")));
+            assert_eq!(report.to_table().contains(BAD_RANGES_UNASKED), said);
+            let sarif = report.to_sarif(None);
+            assert_eq!(sarif.contains(BAD_RANGES_UNASKED), said, "{sarif}");
+            assert_eq!(sarif.contains("\"level\":\"note\""), said, "{sarif}");
+            assert!(!sarif.contains("\"executionSuccessful\":false"), "{sarif}");
+        }
     }
 
     #[cfg(feature = "ext")]

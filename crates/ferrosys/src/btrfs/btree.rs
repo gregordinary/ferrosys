@@ -50,7 +50,7 @@ use std::io::{Read, Seek};
 use crate::finding::Severity;
 
 use super::ondisk::{DiskKey, objectid};
-use super::volume::{ReadError, TreeBlock, TreeRoot, Volume};
+use super::volume::{A_RECORD, Place, ReadError, TreeBlock, TreeRoot, Volume};
 
 /// One item, taken out of the tree that held it.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -59,6 +59,18 @@ pub struct Located {
     pub key: DiskKey,
     /// Its bytes, which are as long as the item said and no longer.
     pub data: Vec<u8>,
+}
+
+/// What of the blocks a walk passes is held to the ranges the volume was told are bad, beside each
+/// block's header and the array after it, which every descent rests on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ask {
+    /// Each item handed on, as a record of the tree.
+    Items,
+    /// Nothing: whoever is handed an item knows what it is a record of, and is told its place.
+    Caller,
+    /// The whole of each block, which is what is handed on.
+    Blocks,
 }
 
 /// How many blocks stand above `leaves`, level by level, in a tree of this fan-out.
@@ -115,11 +127,11 @@ impl<'a, R: Read + Seek> Tree<'a, R> {
     ///
     /// Whatever reading a block does, and the tree-shape refusals this module's documentation
     /// lists.
-    pub fn for_each_item<F>(&mut self, mut visit: F) -> Result<(), ReadError>
+    pub fn for_each_item<F>(&mut self, visit: F) -> Result<(), ReadError>
     where
         F: FnMut(&DiskKey, &[u8]) -> bool,
     {
-        self.drive(DiskKey::MIN, &mut |_| true, &mut visit)
+        self.for_each_item_from(DiskKey::MIN, visit)
     }
 
     /// Visit every item at or after `from`, in key order.
@@ -135,7 +147,30 @@ impl<'a, R: Read + Seek> Tree<'a, R> {
     where
         F: FnMut(&DiskKey, &[u8]) -> bool,
     {
-        self.drive(from, &mut |_| true, &mut visit)
+        self.drive(from, Ask::Items, &mut |_| true, &mut |key, data, _| {
+            visit(key, data)
+        })
+    }
+
+    /// [`for_each_item`](Self::for_each_item), giving where each item's data was read from and
+    /// leaving it to the visitor to hold that to the listed ranges.
+    pub(super) fn for_each_placed<F>(&mut self, visit: F) -> Result<(), ReadError>
+    where
+        F: FnMut(&DiskKey, &[u8], Place) -> bool,
+    {
+        self.for_each_placed_from(DiskKey::MIN, visit)
+    }
+
+    /// [`for_each_placed`](Self::for_each_placed), at or after `from`.
+    pub(super) fn for_each_placed_from<F>(
+        &mut self,
+        from: DiskKey,
+        mut visit: F,
+    ) -> Result<(), ReadError>
+    where
+        F: FnMut(&DiskKey, &[u8], Place) -> bool,
+    {
+        self.drive(from, Ask::Caller, &mut |_| true, &mut visit)
     }
 
     /// Visit every block of the tree, in the order a depth-first descent meets them.
@@ -152,7 +187,7 @@ impl<'a, R: Read + Seek> Tree<'a, R> {
     where
         F: FnMut(&TreeBlock) -> bool,
     {
-        self.drive(DiskKey::MIN, &mut visit, &mut |_, _| true)
+        self.drive(DiskKey::MIN, Ask::Blocks, &mut visit, &mut |_, _, _| true)
     }
 
     /// The first item at or after `key`, or [`None`] where the tree holds none.
@@ -161,15 +196,47 @@ impl<'a, R: Read + Seek> Tree<'a, R> {
     ///
     /// As [`for_each_item`](Self::for_each_item).
     pub fn find_first(&mut self, key: DiskKey) -> Result<Option<Located>, ReadError> {
+        let found = self.find_placed(key)?;
+        self.hold_found(found)
+    }
+
+    /// [`find_first`](Self::find_first), with where the item's data was read from, which is left
+    /// to the caller to hold to the listed ranges.
+    pub(super) fn find_placed(
+        &mut self,
+        key: DiskKey,
+    ) -> Result<Option<(Located, Place)>, ReadError> {
         let mut found = None;
-        self.for_each_item_from(key, |key, data| {
-            found = Some(Located {
+        self.for_each_placed_from(key, |key, data, place| {
+            let item = Located {
                 key: *key,
                 data: data.to_vec(),
-            });
+            };
+            found = Some((item, place));
             false
         })?;
         Ok(found)
+    }
+
+    /// The item of `found`, which is handed back as a record of the tree, held to the listed
+    /// ranges.
+    fn hold_found(
+        &mut self,
+        found: Option<(Located, Place)>,
+    ) -> Result<Option<Located>, ReadError> {
+        let Some((found, place)) = found else {
+            return Ok(None);
+        };
+        self.hold_item(place, found.data.len())?;
+        Ok(Some(found))
+    }
+
+    /// Hold the `len` bytes of an item's data at `place`, handed back as a record of the tree, to
+    /// the listed ranges.
+    fn hold_item(&mut self, place: Place, len: usize) -> Result<(), ReadError> {
+        let met = self.volume.listed_in(place.at, len);
+        self.volume
+            .hold_tree_record(self.root.objectid, Some(place.block), A_RECORD, &met)
     }
 
     /// The item stored under exactly `key`, or [`None`] where there is none.
@@ -178,7 +245,16 @@ impl<'a, R: Read + Seek> Tree<'a, R> {
     ///
     /// As [`for_each_item`](Self::for_each_item).
     pub fn find_exact(&mut self, key: DiskKey) -> Result<Option<Located>, ReadError> {
-        Ok(self.find_first(key)?.filter(|found| found.key == key))
+        let found = self.find_exact_placed(key)?;
+        self.hold_found(found)
+    }
+
+    /// [`find_exact`](Self::find_exact), as [`find_placed`](Self::find_placed) answers.
+    pub(super) fn find_exact_placed(
+        &mut self,
+        key: DiskKey,
+    ) -> Result<Option<(Located, Place)>, ReadError> {
+        Ok(self.find_placed(key)?.filter(|(found, _)| found.key == key))
     }
 
     /// The last item at or before `key`, or [`None`] where every item in the tree is above it.
@@ -196,11 +272,22 @@ impl<'a, R: Read + Seek> Tree<'a, R> {
     ///
     /// As [`for_each_item`](Self::for_each_item).
     pub fn find_at_or_before(&mut self, key: DiskKey) -> Result<Option<Located>, ReadError> {
+        let found = self.find_placed_at_or_before(key)?;
+        self.hold_found(found)
+    }
+
+    /// [`find_at_or_before`](Self::find_at_or_before), as [`find_placed`](Self::find_placed)
+    /// answers.
+    pub(super) fn find_placed_at_or_before(
+        &mut self,
+        key: DiskKey,
+    ) -> Result<Option<(Located, Place)>, ReadError> {
         let mut visited = BTreeSet::new();
         visited.insert(self.root.bytenr);
         let mut block = self.read_root()?;
         let mut below = None;
         loop {
+            self.volume.hold_index(self.root.objectid, &block)?;
             if block.header().is_leaf() {
                 let at = partition(&block, &key, true)?;
                 let Some(index) = at.checked_sub(1) else {
@@ -211,9 +298,12 @@ impl<'a, R: Read + Seek> Tree<'a, R> {
                     data: block.item_data(index)?.to_vec(),
                 };
                 if index + 1 == block.count()? && below.is_some() {
-                    self.confirm_last(&found.key, &key)?;
+                    let asks = self.volume.ask(false);
+                    let confirmed = self.confirm_last(&found.key, &key);
+                    self.volume.ask(asks);
+                    confirmed?;
                 }
-                return Ok(Some(found));
+                return Ok(Some((found, block.item_place(index)?)));
             }
             let index = start_index(&block, &key)?;
             (block, below) = self.child_of(&block, below, index, &mut visited)?;
@@ -330,7 +420,7 @@ impl<'a, R: Read + Seek> Tree<'a, R> {
     /// As [`for_each_item`](Self::for_each_item).
     pub fn count_items(&mut self) -> Result<u64, ReadError> {
         let mut items = 0u64;
-        self.for_each_item(|_, _| {
+        self.for_each_placed(|_, _, _| {
             items += 1;
             true
         })?;
@@ -369,14 +459,16 @@ impl<'a, R: Read + Seek> Tree<'a, R> {
     fn drive(
         &mut self,
         from: DiskKey,
+        ask: Ask,
         on_block: &mut dyn FnMut(&TreeBlock) -> bool,
-        on_item: &mut dyn FnMut(&DiskKey, &[u8]) -> bool,
+        on_item: &mut dyn FnMut(&DiskKey, &[u8], Place) -> bool,
     ) -> Result<(), ReadError> {
         let limit = self.volume.walk_limit();
         let mut visited = BTreeSet::new();
         visited.insert(self.root.bytenr);
 
         let root = self.read_root()?;
+        self.hold_passed(ask, &root)?;
         if !on_block(&root) {
             return Ok(());
         }
@@ -399,7 +491,11 @@ impl<'a, R: Read + Seek> Tree<'a, R> {
             if stack[top].0.header().is_leaf() {
                 let key = stack[top].0.item(index)?.key;
                 let data = stack[top].0.item_data(index)?;
-                if !on_item(&key, data) {
+                let place = stack[top].0.item_place(index)?;
+                if ask == Ask::Items {
+                    self.hold_item(place, data.len())?;
+                }
+                if !on_item(&key, data, place) {
                     return Ok(());
                 }
                 // Counted once taken: the item that ends a range — the first record past a
@@ -419,6 +515,7 @@ impl<'a, R: Read + Seek> Tree<'a, R> {
                 let (parent, _, below) = &stack[top];
                 self.child_of(parent, *below, index, &mut visited)?
             };
+            self.hold_passed(ask, &child)?;
             if !on_block(&child) {
                 return Ok(());
             }
@@ -426,6 +523,18 @@ impl<'a, R: Read + Seek> Tree<'a, R> {
             stack.push((child, start, below));
         }
         Ok(())
+    }
+
+    /// Hold what a walk rests on in `block` to the listed ranges: all of it where it is handed
+    /// on whole.
+    fn hold_passed(&mut self, ask: Ask, block: &TreeBlock) -> Result<(), ReadError> {
+        let tree = self.root.objectid;
+        if ask != Ask::Blocks {
+            return self.volume.hold_index(tree, block);
+        }
+        let met = self.volume.listed_in_block(block);
+        self.volume
+            .hold_block(Some(tree), block.header().bytenr, &met)
     }
 }
 

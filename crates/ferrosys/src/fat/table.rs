@@ -128,6 +128,21 @@ pub const fn entry_span(fat_type: FatType) -> u64 {
     }
 }
 
+/// The clusters whose entries the byte `byte` bytes into a table is in, the first and the last.
+///
+/// They are one cluster, except at the middle byte of a FAT12 pair, whose low nibble is the even
+/// entry's top four bits and whose high nibble is the odd one's bottom four.
+pub(crate) const fn entries_at(fat_type: FatType, byte: u64) -> (u32, u32) {
+    match fat_type {
+        FatType::Fat12 => {
+            let first = (byte * 2 / 3) as u32;
+            (first, first + (byte % 3 == 1) as u32)
+        }
+        FatType::Fat16 => ((byte / 2) as u32, (byte / 2) as u32),
+        FatType::Fat32 => ((byte / 4) as u32, (byte / 4) as u32),
+    }
+}
+
 /// Whether a table of `bytes` bytes holds an entry for `cluster`.
 ///
 /// All three widths need exactly the bytes their offset touches. The addition is checked, so
@@ -245,6 +260,33 @@ mod tests {
             assert!(!is_cluster(kind, FREE));
             assert!(!is_cluster(kind, 1), "cluster 1 does not exist");
             assert!(is_cluster(kind, 2), "the data region begins at cluster 2");
+        }
+    }
+
+    #[test]
+    fn a_byte_of_a_table_is_in_the_entries_it_changes() {
+        for kind in [FatType::Fat12, FatType::Fat16, FatType::Fat32] {
+            let zero = vec![0u8; 48];
+            let entries = |table: &[u8]| -> Vec<u32> {
+                (0..12)
+                    .map(|n| read_entry(kind, table, n).expect("held"))
+                    .collect()
+            };
+            for byte in 0..entry_offset(kind, 12) {
+                let mut table = zero.clone();
+                table[byte as usize] = 0xFF;
+                let changed: Vec<u32> = (0..)
+                    .zip(entries(&table))
+                    .filter(|(_, entry)| *entry != 0)
+                    .map(|(n, _)| n)
+                    .collect();
+                let (first, last) = entries_at(kind, byte);
+                assert_eq!(
+                    changed,
+                    (first..=last).collect::<Vec<_>>(),
+                    "{kind}: {byte}"
+                );
+            }
         }
     }
 

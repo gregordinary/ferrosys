@@ -70,6 +70,7 @@
 use std::io::{Read, Seek};
 use std::sync::{Arc, OnceLock};
 
+use crate::bad_ranges::{BadRange, Listed};
 use crate::cache::BlockCache;
 use crate::finding::{Deviation, PassedDeviations, Severity};
 use crate::io::{Bounded, io_error, offset_of, read_exact_at};
@@ -259,10 +260,70 @@ pub struct Container<R> {
     /// The deviations the reads of this container, and of the volume read through it, met and
     /// went on past.
     passed: PassedDeviations,
+    /// The bytes of the source that are not the medium's own, by the caller's list.
+    listed: Listed,
+    /// Whether the records a read rests on are held to that list. See [`ask`](Self::ask).
+    asks: bool,
+    /// The listed bytes that the read of a file's content in progress has rested on, beside the
+    /// content itself. See [`begin_rests`](Self::begin_rests).
+    rests: Option<Vec<BadRange>>,
     /// Whether a scan is reading. A scan reports what it meets, so nothing it reads past is
     /// kept beside what the caller's own reads did.
     scanning: bool,
 }
+
+/// Where the key and the value of a tree's record were read from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Place {
+    /// The block of the leaf that holds it.
+    pub(crate) block: u64,
+    /// Where in the block its key begins, and how long it is.
+    pub(crate) key: (usize, usize),
+    /// Where in the block its value begins, and how long it is.
+    pub(crate) value: (usize, usize),
+}
+
+/// The listed ranges the records of a read are held to, for a visitor of a tree to ask while the
+/// container is lent to the walk.
+pub(crate) struct Asked {
+    listed: Listed,
+    block_size: u64,
+}
+
+impl Asked {
+    /// What the record at `place` takes in of the ranges.
+    pub(crate) fn record(&self, place: Place) -> Vec<BadRange> {
+        if self.listed.is_empty() {
+            return Vec::new();
+        }
+        let block = place.block.saturating_mul(self.block_size);
+        [place.key, place.value]
+            .into_iter()
+            .flat_map(|(at, len)| {
+                self.listed
+                    .within(block.saturating_add(at as u64), len as u64)
+            })
+            .collect()
+    }
+}
+
+/// Something the choice of a checkpoint rests on that was read from listed bytes.
+struct Rest {
+    /// What it is, in words.
+    what: &'static str,
+    /// The block it is in, or begins in.
+    block: u64,
+    /// The listed bytes.
+    met: Vec<BadRange>,
+    /// What follows from it, after the sentence that names it.
+    then: String,
+}
+
+/// What a finding calls a block of a tree.
+pub(crate) const TREE_BLOCK: &str = "a block of the tree";
+
+/// What a finding ends on where a newer checkpoint than the one read may have been lost.
+const NEWER_MISSING: &str = ", so a newer state of the container may be missing";
 
 /// A container superblock in the descriptor area newer than the live one, which opening did not
 /// take, and why.
@@ -585,13 +646,21 @@ impl<R: Read + Seek> Container<R> {
         let base = options.base;
         let mut src = Bounded::new(src, base, options.len);
         let (first, block_zero) = read_block_zero(&mut src, base)?;
+        let mut container = Self::unread(src, base, first, options);
+        // It names the container and where its checkpoints are. Where its checksum does not cover
+        // it, any byte of it may be why.
+        let held = if verify(&block_zero) {
+            ContainerSuperblock::SIZE
+        } else {
+            block_zero.len()
+        };
+        container.hold_object("block zero's superblock", Category::Checkpoint, 0, held)?;
         if !verify(&block_zero) && options.policy == ReadPolicy::Strict {
             return Err(ReadError::BadChecksum {
                 object: "container superblock",
                 block: 0,
             });
         }
-        let mut container = Self::unread(src, base, first, options);
         let live = container.find_checkpoint()?;
         container.check_live()?;
         // A source shorter than the container is what every read of it past the source's end
@@ -653,6 +722,9 @@ impl<R: Read + Seek> Container<R> {
             ephemeral: None,
             ephemeral_by_oid: None,
             passed: PassedDeviations::new(),
+            listed: Listed::of(options),
+            asks: true,
+            rests: None,
             scanning: false,
         }
     }
@@ -758,6 +830,11 @@ impl<R: Read + Seek> Container<R> {
         self.scanning = scanning;
     }
 
+    /// The bytes of the source that are not the medium's own, by the caller's list.
+    pub(crate) fn listed(&self) -> &Listed {
+        &self.listed
+    }
+
     /// Whether a read is to judge what it reads past: a strict one refuses it, and a caller's
     /// lenient one keeps it. A scan reports it from a pass of its own, so its reads need not.
     pub(crate) fn judges(&self) -> bool {
@@ -772,6 +849,232 @@ impl<R: Read + Seek> Container<R> {
     /// The same account, for a read above this one to add to.
     pub(crate) fn passed_deviations_mut(&mut self) -> &mut PassedDeviations {
         &mut self.passed
+    }
+
+    /// Whether the caller listed any bytes of the source as not the medium's own, and a read is
+    /// held to that. A scan is of the container as it stands, and asks nothing of the list.
+    pub(crate) fn lists_bad_ranges(&self) -> bool {
+        !self.scanning && !self.listed.is_empty()
+    }
+
+    /// Set whether the records a read rests on are held to the listed ranges, answering whether
+    /// they were. They are not for a read that only checks one record against another, and hands
+    /// back nothing that rests on what it read.
+    pub(crate) fn ask(&mut self, asks: bool) -> bool {
+        std::mem::replace(&mut self.asks, asks)
+    }
+
+    /// `read`, holding no record it reads to the listed ranges.
+    pub(crate) fn unasked<T>(&mut self, read: impl FnOnce(&mut Self) -> T) -> T {
+        let asks = self.ask(false);
+        let out = read(self);
+        self.ask(asks);
+        out
+    }
+
+    /// `read`, with the listed ranges put aside and handed to it: for what looks at more of the
+    /// container than the read in progress rests on, and says itself what of it matters.
+    fn with_list_aside<T>(&mut self, read: impl FnOnce(&mut Self, &Listed) -> T) -> T {
+        let listed = std::mem::replace(&mut self.listed, Listed::none());
+        let out = read(self, &listed);
+        self.listed = listed;
+        out
+    }
+
+    /// Whether the records of the read in progress are held to any listed range.
+    pub(crate) fn asking(&self) -> bool {
+        self.asks && self.lists_bad_ranges()
+    }
+
+    /// The listed ranges that the records of the read in progress are held to: none of them where
+    /// nothing is asked.
+    pub(crate) fn asked(&self) -> Asked {
+        Asked {
+            listed: if self.asking() {
+                self.listed.clone()
+            } else {
+                Listed::none()
+            },
+            block_size: u64::from(self.block_size()),
+        }
+    }
+
+    /// What the `len` bytes beginning `skip` bytes into block `block` take in of the listed
+    /// ranges, where the read in progress asks.
+    pub(crate) fn listed_within(&self, block: u64, skip: u64, len: u64) -> Vec<BadRange> {
+        if !self.asking() {
+            return Vec::new();
+        }
+        self.listed
+            .within(self.place_of(block, skip), len)
+            .collect()
+    }
+
+    /// Hold the `len` bytes beginning `skip` bytes into block `block`, which are a file's from
+    /// byte `place` on, to the listed ranges.
+    pub(crate) fn hold_content(
+        &mut self,
+        block: u64,
+        skip: u64,
+        len: u64,
+        place: u64,
+    ) -> Result<(), ReadError> {
+        let at = self.place_of(block, skip);
+        Ok(self
+            .passed
+            .hold_content(self.policy, &self.listed, at, len, place)?)
+    }
+
+    /// Hold the `len` bytes of a file from `place` on, which are made from bytes that took in
+    /// `met` of the listed ranges, or found by them. `what` is what was read there, in words.
+    pub(crate) fn hold_made(
+        &mut self,
+        what: &'static str,
+        met: Vec<BadRange>,
+        place: u64,
+        len: u64,
+    ) -> Result<(), ReadError> {
+        Ok(self.passed.hold_made(self.policy, what, met, place, len)?)
+    }
+
+    /// Begin a read of a file's content, keeping from here on which listed bytes it rests on
+    /// beside the content itself: what the zeros that stand for the content are owed to, where
+    /// the read fails.
+    pub(crate) fn begin_rests(&mut self) {
+        self.rests = self.lists_bad_ranges().then(Vec::new);
+    }
+
+    /// The listed bytes that the read [`begin_rests`](Self::begin_rests) began has rested on.
+    pub(crate) fn end_rests(&mut self) -> Vec<BadRange> {
+        self.rests.take().unwrap_or_default()
+    }
+
+    /// Keep `met` among the listed bytes the read of content in progress rests on.
+    pub(crate) fn rest_on(&mut self, met: &[BadRange]) {
+        if let Some(rests) = &mut self.rests {
+            for range in met {
+                if !rests.contains(range) {
+                    rests.push(range.clone());
+                }
+            }
+        }
+    }
+
+    /// Hold a record the read in progress rests on, `what` in words, to having been read from
+    /// none of the listed bytes, where `met` are those it was read from. Refused under a policy
+    /// that refuses damage, and otherwise kept as a deviation of `category` at `block` or `inode`,
+    /// which `detail` words from the refusal.
+    pub(crate) fn hold_listed(
+        &mut self,
+        what: &'static str,
+        met: &[BadRange],
+        (category, block, inode): (Category, Option<u64>, Option<u64>),
+        detail: impl FnOnce(&ReadError) -> String,
+    ) -> Result<(), ReadError> {
+        if met.is_empty() {
+            return Ok(());
+        }
+        self.rest_on(met);
+        let unit = self.block_size();
+        let described = |err: &ReadError| Anomaly {
+            category,
+            severity: classify(err).1,
+            block,
+            inode,
+            detail: detail(err),
+        };
+        self.passed
+            .hold_listed(self.policy, what, met, described, unit)
+    }
+
+    /// Hold the first `len` bytes of the object at block `block`, `what` in words, to the listed
+    /// ranges.
+    pub(crate) fn hold_object(
+        &mut self,
+        what: &'static str,
+        category: Category,
+        block: u64,
+        len: usize,
+    ) -> Result<(), ReadError> {
+        let met = self.listed_within(block, 0, len as u64);
+        self.hold_listed(
+            what,
+            &met,
+            (category, Some(block), None),
+            ToString::to_string,
+        )
+    }
+
+    /// Hold `met`, the listed bytes of the node at `block`, as what a read of the tree called
+    /// `tree`, where that is known, rests on.
+    fn hold_node(
+        &mut self,
+        tree: Option<&'static str>,
+        block: u64,
+        met: &[BadRange],
+    ) -> Result<(), ReadError> {
+        self.hold_listed(
+            TREE_BLOCK,
+            met,
+            (Category::Tree, Some(block), None),
+            |err| {
+                let named = tree.map_or_else(String::new, |tree| format!("{tree}: "));
+                format!("{named}{err}, so records of the tree may be missing")
+            },
+        )
+    }
+
+    /// Hold the node at `block`, of the tree called `tree`, to the listed ranges in each of
+    /// `parts`, where each begins and how long it is: what of it a read rests on. A node with a
+    /// listed byte in one is named by all of its listed bytes, so that it is named once.
+    pub(crate) fn hold_parts(
+        &mut self,
+        tree: &'static str,
+        block: u64,
+        parts: &[(usize, usize)],
+    ) -> Result<(), ReadError> {
+        if !self.asking() {
+            return Ok(());
+        }
+        let at = self.place_of(block, 0);
+        let rests = parts.iter().any(|&(skip, len)| {
+            let mut met = self
+                .listed
+                .within(at.saturating_add(skip as u64), len as u64);
+            met.next().is_some()
+        });
+        if !rests {
+            return Ok(());
+        }
+        let met = self.listed_within(block, 0, u64::from(self.block_size()));
+        self.hold_node(Some(tree), block, &met)
+    }
+
+    /// `fault`, which the object at `block` was refused for. One in the listed ranges is named by
+    /// them as well, whatever the read asks: under a policy that refuses damage, they are the
+    /// refusal. `what` is what the object is, in words.
+    pub(crate) fn refuse(&mut self, what: &'static str, block: u64, fault: ReadError) -> ReadError {
+        if !self.lists_bad_ranges()
+            || matches!(fault, ReadError::Io { .. } | ReadError::BadRange(_))
+        {
+            return fault;
+        }
+        let len = u64::from(self.block_size());
+        let met: Vec<BadRange> = self.listed.within(self.place_of(block, 0), len).collect();
+        let held = if what == TREE_BLOCK {
+            self.hold_node(None, block, &met)
+        } else {
+            let at = (Category::Tree, Some(block), None);
+            self.hold_listed(what, &met, at, ToString::to_string)
+        };
+        held.err().unwrap_or(fault)
+    }
+
+    /// How far into the container the byte `skip` bytes into block `block` is.
+    fn place_of(&self, block: u64, skip: u64) -> u64 {
+        block
+            .saturating_mul(u64::from(self.block_size()))
+            .saturating_add(skip)
     }
 
     /// A deviation of `severity` the read in progress met, concerning `inode` where it concerns
@@ -978,6 +1281,12 @@ impl<R: Read + Seek> Container<R> {
         address: u64,
         expect: &Expect,
     ) -> Result<Object, ReadError> {
+        self.object_as_read(address, expect)
+            .map_err(|fault| self.refuse(object_in_words(expect.kinds), address, fault))
+    }
+
+    /// [`read_object`](Self::read_object), saying nothing of the listed ranges.
+    fn object_as_read(&mut self, address: u64, expect: &Expect) -> Result<Object, ReadError> {
         let object = match self.cache.get(address) {
             Some(held) => Arc::clone(held),
             None => {
@@ -1058,16 +1367,22 @@ impl<R: Read + Seek> Container<R> {
         xid: u64,
     ) -> Result<(MapKey, MapValue), ReadError> {
         let target = MapKey { oid, xid };
-        let found = btree::find_at_or_before(self, map, &|key: &[u8]| {
+        let found = btree::find_placed(self, map, &|key: &[u8]| {
             MapKey::read_from(key).map(|k| k.cmp(&target))
         })?;
-        let Some((key, value)) = found else {
+        let Some((key, value, place)) = found else {
             return Err(ReadError::MissingObject { oid, xid });
         };
         let key = MapKey::read_from(&key)?;
         if key.oid != oid {
+            self.hold_parts(OBJECT_MAP, place.block, &[place.key])?;
             return Err(ReadError::MissingObject { oid, xid });
         }
+        let met = self.asked().record(place);
+        let at = (Category::Tree, Some(place.block), None);
+        self.hold_listed("a record of the object map", &met, at, |err| {
+            format!("{err}, so records of the tree it leads to may be missing")
+        })?;
         let value = MapValue::read_from(&value)?;
         // The generation names which configuration's keys an encrypted object takes; whether the
         // object is encrypted is a flag of its own, so the generation alone leaves the read as it
@@ -1139,6 +1454,7 @@ impl<R: Read + Seek> Container<R> {
                 xid: Xid::AtMost(xid),
             },
         )?;
+        self.hold_object(OBJECT_MAP, Category::Tree, address, ObjectMap::SIZE)?;
         let map = ObjectMap::read_from(&object)?;
         let tree = TreeRoot::object_map(map.tree_oid, map.header.xid);
         Ok((map, tree))
@@ -1231,6 +1547,8 @@ impl<R: Read + Seek> Container<R> {
             .find(|mapping| mapping.oid == oid)
             .copied()
             .ok_or(ReadError::MissingObject { oid, xid })?;
+        let (at, len) = (Category::Space, SpaceManager::SIZE);
+        self.hold_object(MANAGER, at, mapping.address, len)?;
         let object = self.read_ephemeral(&mapping, kind::SPACE_MANAGER, xid)?;
         Ok(SpaceManager::read_from(&object)?)
     }
@@ -1312,11 +1630,7 @@ impl<R: Read + Seek> Container<R> {
         sb: &ContainerSuperblock,
         mapped: &[Vec<CheckpointMapping>],
     ) -> Result<(), &'static str> {
-        let found = mappings_of(sb, mapped)
-            .find(|mapping| {
-                mapping.kind() == kind::SPACE_MANAGER && mapping.oid == sb.space_manager_oid
-            })
-            .copied();
+        let found = manager_of(sb, mapped);
         let bs = u64::from(sb.block_size);
         let size = ChunkGeometry::of(sb.block_count, sb.block_size)
             .manager_layout()
@@ -1364,28 +1678,42 @@ impl<R: Read + Seek> Container<R> {
         sb: &ContainerSuperblock,
         mapped: &[Vec<CheckpointMapping>],
         budget: &mut u64,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), Unverified> {
+        let bs = u64::from(self.block_size());
         for mapping in mappings_of(sb, mapped) {
             if !self.ephemeral_verifies(mapping, budget) {
-                return Err(EPHEMERAL_DAMAGED);
+                return Err(Unverified {
+                    reason: EPHEMERAL_DAMAGED,
+                    block: mapping.address,
+                    len: u64::from(mapping.size),
+                });
             }
         }
+        let damaged = |reason, block| Unverified {
+            reason,
+            block,
+            len: bs,
+        };
         let xid = sb.header.xid;
         let tree = match self.object_map_at(sb.object_map_oid, xid) {
             Ok((_, tree)) => tree,
-            Err(ReadError::BadChecksum { .. }) => return Err(OBJECT_MAP_DAMAGED),
+            Err(ReadError::BadChecksum { block, .. }) => {
+                return Err(damaged(OBJECT_MAP_DAMAGED, block));
+            }
             Err(_) => return Ok(()),
         };
         for (_, oid) in sb.volumes() {
             let found = match self.resolve(&tree, oid, xid) {
                 Ok(found) => found,
-                Err(ReadError::BadChecksum { .. }) => return Err(OBJECT_MAP_DAMAGED),
+                Err(ReadError::BadChecksum { block, .. }) => {
+                    return Err(damaged(OBJECT_MAP_DAMAGED, block));
+                }
                 Err(_) => continue,
             };
-            if let Err(ReadError::BadChecksum { .. }) =
+            if let Err(ReadError::BadChecksum { block, .. }) =
                 self.read_resolved(found, &[kind::VOLUME_SUPERBLOCK], None)
             {
-                return Err(VOLUME_DAMAGED);
+                return Err(damaged(VOLUME_DAMAGED, block));
             }
         }
         Ok(())
@@ -1435,7 +1763,36 @@ impl<R: Read + Seek> Container<R> {
     /// Where each whole checkpoint reaches an object that does not verify, there is no earlier
     /// state to read, and the newest whole one is taken: what reads through it meets the damage,
     /// and a lenient read gets what the damage leaves.
+    ///
+    /// What the choice rests on is held to the listed ranges: every block of the area, since a
+    /// newer superblock may have been in one that no longer reads as such, the space manager each
+    /// checkpoint was judged by, and what a newer one was passed over for.
     fn find_checkpoint(&mut self) -> Result<Vec<u8>, ReadError> {
+        let mut rests = Vec::new();
+        let found = self
+            .with_list_aside(|container, listed| container.choose_checkpoint(listed, &mut rests));
+        if self.lists_bad_ranges() && !matches!(found, Err(ReadError::Io { .. })) {
+            for Rest {
+                what,
+                block,
+                met,
+                then,
+            } in rests
+            {
+                let at = (Category::Checkpoint, Some(block), None);
+                self.hold_listed(what, &met, at, |err| format!("{err}{then}"))?;
+            }
+        }
+        found
+    }
+
+    /// [`find_checkpoint`](Self::find_checkpoint), adding to `rests` what the choice took from
+    /// `listed`.
+    fn choose_checkpoint(
+        &mut self,
+        listed: &Listed,
+        rests: &mut Vec<Rest>,
+    ) -> Result<Vec<u8>, ReadError> {
         let first = self.superblock.as_ref().clone();
         let area = &first.checkpoint;
         if (area.desc_blocks | area.data_blocks) & CHECKPOINT_AREA_IS_TREE != 0 {
@@ -1501,13 +1858,25 @@ impl<R: Read + Seek> Container<R> {
         let mut live: Option<(u64, u64, ContainerSuperblock, Vec<u8>)> = None;
         let mut damaged = None;
         let mut budget = MAX_JUDGED_BYTES;
+        // What a newer checkpoint than the live one was passed over for.
+        let mut lost = Vec::new();
         for (xid, index, sb, bytes) in candidates {
             if live.as_ref().is_some_and(|found| xid < found.0) {
                 break;
             }
-            let whole = self
-                .checkpoint_is_whole(&sb, index, &slots)
-                .and_then(|()| self.space_manager_loads(&sb, &mapped));
+            let whole = self.checkpoint_is_whole(&sb, index, &slots).and_then(|()| {
+                let manager = manager_of(&sb, &mapped).filter(|_| !listed.is_empty());
+                if let Some(CheckpointMapping { address, .. }) = manager {
+                    let len = SpaceManager::SIZE as u64;
+                    rests.push(Rest {
+                        what: MANAGER,
+                        block: address,
+                        met: listed.within(self.place_of(address, 0), len).collect(),
+                        then: String::new(),
+                    });
+                }
+                self.space_manager_loads(&sb, &mapped)
+            });
             let reason = match (whole, &live) {
                 (Ok(()), Some(_)) => SAME_TRANSACTION,
                 (Err(reason), None) => reason,
@@ -1517,7 +1886,13 @@ impl<R: Read + Seek> Container<R> {
                         live = Some((xid, index, sb, bytes));
                         continue;
                     }
-                    Err(reason) => {
+                    Err(Unverified { reason, block, len }) => {
+                        lost.push(Rest {
+                            what: "an object of a checkpoint",
+                            block,
+                            met: listed.within(self.place_of(block, 0), len).collect(),
+                            then: format!("{NEWER_MISSING}, that of transaction {xid}"),
+                        });
                         let before = self.passed_over.len();
                         damaged.get_or_insert((before, (xid, index, sb, bytes)));
                         reason
@@ -1545,6 +1920,38 @@ impl<R: Read + Seek> Container<R> {
                 .collect();
             self.passed_over.extend(twins);
             live = Some(newest);
+            // The newest is the one read, whatever it was passed over for.
+            lost.clear();
+        }
+        rests.append(&mut lost);
+        // The live superblock is one record, and every other block of the area one that no newer
+        // superblock was found in.
+        let at = |block: u64| block.saturating_mul(bs as u64);
+        let begins = at(area.desc_base);
+        let ends = at(area.desc_base + ring);
+        let own = live.as_ref().map(|(_, index, ..)| area.desc_base + index);
+        if let Some(own) = own {
+            rests.push(Rest {
+                what: "the container superblock",
+                block: own,
+                met: listed
+                    .within(at(own), ContainerSuperblock::SIZE as u64)
+                    .collect(),
+                then: String::new(),
+            });
+        }
+        let (before, after) = own.map_or((ends, ends), |own| (at(own), at(own + 1)));
+        let others: Vec<BadRange> = listed
+            .within(begins, before - begins)
+            .chain(listed.within(after, ends - after))
+            .collect();
+        if let Some(first) = others.first() {
+            rests.push(Rest {
+                what: "the checkpoint descriptor area",
+                block: (first.offset - self.base) / bs as u64,
+                met: others,
+                then: NEWER_MISSING.to_string(),
+            });
         }
         let (_, index, sb, bytes) = live.ok_or(ReadError::NoCheckpoint)?;
         self.checkpoint_address = area.desc_base + index;
@@ -1684,7 +2091,8 @@ impl<R: Read + Seek> Container<R> {
     /// through it, as far as each lookup gets, and keeps that it did; a node the source failed
     /// to give is for the lookup that needs it.
     pub(crate) fn check_map(&mut self, tree: &TreeRoot) -> Result<(), ReadError> {
-        match btree::check_whole(self, tree) {
+        // Each record is held to the listed ranges by the lookup that takes it.
+        match self.unasked(|container| btree::check_whole(container, tree)) {
             Ok(()) => Ok(()),
             Err(ReadError::Io { .. }) if self.policy == ReadPolicy::Lenient => Ok(()),
             Err(fault) => self.pass(classify(&fault).1, None, fault),
@@ -1696,7 +2104,9 @@ impl<R: Read + Seek> Container<R> {
     fn read_volumes(&mut self) -> Result<(), ReadError> {
         let slots: Vec<(usize, u64)> = self.superblock.volumes().collect();
         for (slot, oid) in slots {
-            match self.read_volume(slot, oid) {
+            // The one that is read is held to the listed ranges by its reader, and the others
+            // lead to nothing it hands back.
+            match self.with_list_aside(|container, _| container.read_volume(slot, oid)) {
                 Ok(entry) => self.volumes.push(entry),
                 Err(ReadError::Io { kind, message }) => {
                     return Err(ReadError::Io { kind, message });
@@ -1705,6 +2115,18 @@ impl<R: Read + Seek> Container<R> {
             }
         }
         Ok(())
+    }
+
+    /// Hold the superblock of `volume`, which every read of the volume rests on, and the record
+    /// of the object map it was found by, to the listed ranges.
+    pub(crate) fn hold_volume(&mut self, volume: &VolumeEntry) -> Result<(), ReadError> {
+        if !self.asking() {
+            return Ok(());
+        }
+        let (map, xid) = (self.container_map(), self.xid());
+        self.resolve(&map, volume.oid, xid)?;
+        let (at, len) = (Category::Volume, VolumeSuperblock::SIZE);
+        self.hold_object(VOLUME, at, volume.address, len)
     }
 
     /// The superblock of the volume in slot `slot`, virtual object `oid`.
@@ -1729,6 +2151,19 @@ impl<R: Read + Seek> Container<R> {
     }
 }
 
+/// The mapping of the space manager of the checkpoint `sb` ends, where a block of `mapped`, each
+/// ring block's mappings, holds one.
+fn manager_of(
+    sb: &ContainerSuperblock,
+    mapped: &[Vec<CheckpointMapping>],
+) -> Option<CheckpointMapping> {
+    mappings_of(sb, mapped)
+        .find(|mapping| {
+            mapping.kind() == kind::SPACE_MANAGER && mapping.oid == sb.space_manager_oid
+        })
+        .copied()
+}
+
 /// The mappings of the checkpoint `sb` ends, in order: those of each block before its superblock
 /// in the ring, where `mapped` is each ring block's.
 fn mappings_of<'a>(
@@ -1741,6 +2176,16 @@ fn mappings_of<'a>(
         u64::from(sb.checkpoint.desc_len),
     );
     (0..len.saturating_sub(1)).flat_map(move |k| &mapped[((start + k) % ring) as usize])
+}
+
+/// An object a checkpoint reaches whose checksum does not cover it.
+struct Unverified {
+    /// Which it is, as why the checkpoint is passed over.
+    reason: &'static str,
+    /// The block it begins in.
+    block: u64,
+    /// How many bytes it takes.
+    len: u64,
 }
 
 /// What one block of the checkpoint descriptor area holds, where its checksum covers it.
@@ -1801,6 +2246,25 @@ fn object_name(kinds: &[u16]) -> &'static str {
         Some(kind::SNAPSHOT_EXTENSION) => "snapshot extension",
         Some(kind::BOOT_DRIVER) => "boot driver description",
         _ => "object",
+    }
+}
+
+/// What a finding calls an object map.
+pub(crate) const OBJECT_MAP: &str = "the object map";
+
+/// What a finding calls a volume's superblock.
+const VOLUME: &str = "the volume superblock";
+
+/// What a finding calls the space manager.
+const MANAGER: &str = "the space manager";
+
+/// What a finding calls an object of the first of these types.
+fn object_in_words(kinds: &[u16]) -> &'static str {
+    match kinds.first().copied() {
+        Some(kind::BTREE_ROOT | kind::BTREE_NODE) => TREE_BLOCK,
+        Some(kind::OBJECT_MAP) => OBJECT_MAP,
+        Some(kind::VOLUME_SUPERBLOCK) => VOLUME,
+        _ => "an object of the container",
     }
 }
 
@@ -2271,6 +2735,12 @@ pub enum ReadError {
         /// The path, as far as it was built.
         path: Vec<u8>,
     },
+    /// Bytes the read was to hand back lie in one of the
+    /// [`BadRanges`](crate::BadRanges) the reader was opened with. The list says so and not the
+    /// filesystem, so the shared surface reports it as
+    /// [`TreeError::BadRange`](crate::TreeError::BadRange). Only a strict read refuses them.
+    #[error(transparent)]
+    BadRange(#[from] crate::BadRangeRead),
 }
 
 /// How a name listed twice is spelled the other time, where the spellings differ.

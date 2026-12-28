@@ -39,6 +39,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Read, Seek, Write};
 use std::rc::Rc;
 
+use crate::bad_ranges::BadRange;
 use crate::bytes::{get_u32, get_u32_be};
 use crate::fidelity::Synthesis;
 use crate::finding::{Family, PassedDeviations, Severity};
@@ -51,10 +52,10 @@ use crate::tree::{
 use crate::xattr::Xattr;
 use crate::{Limits, ReadPolicy};
 
-use super::btree::{self, Children, Order, TreeRoot};
+use super::btree::{self, Children, Order, Taken, TreeRoot};
 use super::container::{
-    Container, Expect, ReadError, UnreadableVolume, VolumeEntry, Xid, map_is_changing_encryption,
-    map_is_reverting,
+    Container, Expect, Place, ReadError, TREE_BLOCK, UnreadableVolume, VolumeEntry, Xid,
+    map_is_changing_encryption, map_is_reverting,
 };
 use super::decmpfs::{self, ChunkError, Layout};
 use super::names;
@@ -193,6 +194,8 @@ pub struct Node {
     /// A symbolic link's target length in bytes, without its terminator, where the inode is a
     /// symbolic link whose target attribute is present.
     pub link_size: Option<u64>,
+    /// Where its record was read from.
+    record: Place,
 }
 
 impl Node {
@@ -407,6 +410,7 @@ impl<R: Read + Seek> Reader<R> {
         if let Some(refusal) = volume.refusal() {
             return Err(refusal);
         }
+        container.hold_volume(&volume)?;
         let xid = container.xid();
         let (map, map_tree) = container.object_map_at(volume.superblock.object_map_oid, xid)?;
         if map_is_changing_encryption(&map) {
@@ -499,6 +503,9 @@ impl<R: Read + Seek> Reader<R> {
                 xid: Xid::Exactly(xid),
             },
         )?;
+        let (what, len) = ("the snapshot's superblock", VolumeSuperblock::SIZE);
+        self.container
+            .hold_object(what, Category::Volume, block, len)?;
         let copy = VolumeSuperblock::read_from(&object)?;
         let live = &self.volume.superblock;
         if copy.uuid != live.uuid || copy.index != live.index {
@@ -556,19 +563,27 @@ impl<R: Read + Seek> Reader<R> {
         };
         let mut metas = Vec::new();
         let mut fault = None;
-        btree::for_each(&mut self.container, &tree, &mut |key, value| {
+        let limit = self.limits().max_walk_entries;
+        let (asked, mut met) = (self.container.asked(), Vec::new());
+        let every = |_: &[u8]| Ok(std::cmp::Ordering::Greater);
+        let read = &mut |key: &[u8], value: &[u8], place| {
             let header = KeyHeader::read_from(key)?;
             if header.kind == record_kind::SNAPSHOT_META {
+                met.extend(asked.record(place));
                 match SnapshotMeta::read_from(key, value) {
                     Ok(meta) => metas.push(meta),
                     Err(e) => {
                         fault = Some((header.id, e));
-                        return Ok(false);
+                        return Ok(Taken::Last);
                     }
                 }
             }
-            Ok(true)
-        })?;
+            Ok(Taken::More)
+        };
+        btree::for_each_placed(&mut self.container, &tree, &every, limit, read)?;
+        let at = (Category::Record, None, None);
+        self.container
+            .hold_listed("the record of a snapshot", &met, at, ToString::to_string)?;
         if let Some((id, e)) = fault {
             return Err(ReadError::BadRecord {
                 id,
@@ -605,9 +620,12 @@ impl<R: Read + Seek> Reader<R> {
             Ok(_) | Err(ReadError::MissingObject { .. }) => return Ok(None),
             Err(e) => return Err(e),
         };
-        let (_, object) = self
-            .container
-            .read_resolved(found, &[kind::SNAPSHOT_EXTENSION], None)?;
+        let (address, object) =
+            self.container
+                .read_resolved(found, &[kind::SNAPSHOT_EXTENSION], None)?;
+        let (what, len) = ("a snapshot's extension", SnapshotExtension::SIZE);
+        self.container
+            .hold_object(what, Category::Volume, address, len)?;
         let extension = SnapshotExtension::read_from(&object)?;
         Ok((extension.xid == xid).then_some(extension.uuid))
     }
@@ -656,7 +674,30 @@ impl<R: Read + Seek> Reader<R> {
     ///
     /// [`ReadError::MissingInode`] where the tree holds no record of it.
     pub fn root(&mut self) -> Result<Node, ReadError> {
-        self.inode(inode_number::ROOT)
+        self.inode_reached(inode_number::ROOT, Some(b""))
+    }
+
+    /// Hold a record of inode `inode`, `what` in words, to having been read from none of the
+    /// listed bytes, where `met` are those it was read from. `path` is where the read found the
+    /// inode, where it knows, and `names` says that the record leads to a directory's names, so
+    /// that some may be missing.
+    fn hold_record_of(
+        &mut self,
+        inode: u64,
+        what: &'static str,
+        met: &[BadRange],
+        path: Option<&[u8]>,
+        names: bool,
+    ) -> Result<(), ReadError> {
+        let at = (Category::Record, None, Some(inode));
+        self.container.hold_listed(what, met, at, |err| {
+            let missing = names.then_some(crate::walk::NAMES_MISSING);
+            let detail = format!("{err}{}", missing.unwrap_or_default());
+            match path {
+                Some(path) => crate::walk::said_of(path, &detail),
+                None => detail,
+            }
+        })
     }
 
     /// The inode numbered `inode`.
@@ -668,14 +709,27 @@ impl<R: Read + Seek> Reader<R> {
     /// extended fields break the format's rules: a type met twice, a field of another size than
     /// its type's, or a device node without its number.
     pub fn inode(&mut self, inode: u64) -> Result<Node, ReadError> {
+        self.inode_reached(inode, None)
+    }
+
+    /// [`inode`](Self::inode), for the inode found at `path`, where the read knows one.
+    fn inode_reached(&mut self, inode: u64, path: Option<&[u8]>) -> Result<Node, ReadError> {
         let target = exact(inode, record_kind::INODE);
-        let found = btree::find_at_or_before(&mut self.container, &self.fs_tree, &target)?;
-        let Some((key, value)) = found else {
+        let found = btree::find_placed(&mut self.container, &self.fs_tree, &target)?;
+        let Some((key, value, place)) = found else {
             return Err(ReadError::MissingInode { inode });
         };
         let header = KeyHeader::read_from(&key)?;
         if (header.id, header.kind) != (inode, record_kind::INODE) {
+            self.container
+                .hold_parts(btree::FS_TREE, place.block, &[place.key])?;
             return Err(ReadError::MissingInode { inode });
+        }
+        let met = self.container.asked().record(place);
+        if !met.is_empty() {
+            let held = InodeValue::read_from(&value);
+            let names = held.is_ok_and(|held| held.mode & MODE_TYPE == MODE_DIR);
+            self.hold_record_of(inode, INODE, &met, path, names)?;
         }
         let bad = |fault: ParseError| ReadError::BadRecord {
             id: inode,
@@ -717,13 +771,21 @@ impl<R: Read + Seek> Reader<R> {
             device,
             compression: None,
             link_size: None,
+            record: place,
         };
         // What the header says, or why it could not be read: a node is a name in its directory
         // whatever its content, so a fault in the header is carried to where the content or its
         // size is asked for, rather than refusing every walk and lookup that passes the node.
         // The source failing is no fault of the node's, and fails here.
         if node.is_compressed() {
-            node.compression = match self.compression(inode) {
+            let read = self.compression(inode);
+            // What the header rests on is held here, where the inode's path is known, and again
+            // against the content, whose size and form it gives.
+            if self.container.asking() {
+                let met = self.header_listed(inode)?;
+                self.hold_record_of(inode, "the compression header", &met, path, false)?;
+            }
+            node.compression = match read {
                 Err(ReadError::Io { kind, message }) => {
                     return Err(ReadError::Io { kind, message });
                 }
@@ -734,13 +796,17 @@ impl<R: Read + Seek> Reader<R> {
             // The target's length is its attribute's, less the terminator. An attribute that is
             // missing or does not parse, or attribute records that do not read, leave the size
             // unknown here, and `link_target` is where reading the target refuses it.
-            node.link_size = match self.xattr_record(inode, SYMLINK_XATTR) {
+            let id = inode;
+            let record = self
+                .container
+                .unasked(|container| attribute_record(container, &self.fs_tree, id, SYMLINK_XATTR));
+            node.link_size = match record {
                 Err(ReadError::Io { kind, message }) => {
                     return Err(ReadError::Io { kind, message });
                 }
                 Err(_) => None,
                 Ok(record) => record
-                    .and_then(|(flags, data)| Stored::of(inode, flags, &data).ok())
+                    .and_then(|record| record.stored(inode).ok())
                     .map(|stored| stored.size().saturating_sub(1)),
             };
         }
@@ -755,10 +821,9 @@ impl<R: Read + Seek> Reader<R> {
                     inode,
                     fault: "the file is flagged compressed and has no compression header".into(),
                 })?;
-        let (flags, data) = header;
         // The attribute is in its record when it is short, and a stream of its own when the
         // compressed content follows the header in it and is longer.
-        let stored = Stored::of(inode, flags, &data)?;
+        let stored = header.stored(inode)?;
         let len = (decmpfs::HEADER_LEN as u64).min(stored.size());
         let header = decmpfs::Header::read_from(&self.stored_read(inode, &stored, 0, len)?)
             .ok_or_else(|| ReadError::BadCompressed {
@@ -769,6 +834,48 @@ impl<R: Read + Seek> Reader<R> {
             method: header.method,
             size: header.size,
         })
+    }
+
+    /// The listed bytes that the compression header of inode `inode` rests on: the attribute's
+    /// record, and the header itself.
+    fn header_listed(&mut self, inode: u64) -> Result<Vec<BadRange>, ReadError> {
+        let tree = self.fs_tree;
+        let found = self
+            .container
+            .unasked(|container| attribute_found(container, &tree, inode, DECMPFS_XATTR));
+        Ok(match found {
+            Ok(Some((_, Ok(record)))) => {
+                self.attribute_listed(inode, &record, 0, decmpfs::HEADER_LEN as u64)
+            }
+            Ok(Some((place, Err(_)))) => self.container.asked().record(place),
+            // A tree that does not read is what the read of the header itself says.
+            Ok(None) | Err(_) => Vec::new(),
+        })
+    }
+
+    /// The listed bytes that the `len` bytes from byte `start` of the attribute `record` of inode
+    /// `id` rest on, as far as the attribute goes: its record, without the bytes the record holds
+    /// itself, and those bytes, or the extents a stream has them in.
+    fn attribute_listed(
+        &mut self,
+        id: u64,
+        record: &AttributeRecord,
+        start: u64,
+        len: u64,
+    ) -> Vec<BadRange> {
+        if !self.container.asking() {
+            return Vec::new();
+        }
+        let Ok(stored) = record.stored(id) else {
+            return self.container.asked().record(record.place);
+        };
+        let mut met = self.container.asked().record(record.head(&stored));
+        let end = start.saturating_add(len).min(stored.size());
+        if let Some(len) = end.checked_sub(start) {
+            // Extents that do not read are what the read of the attribute itself says.
+            met.extend(self.stored_listed(&stored, start, len).unwrap_or_default());
+        }
+        met
     }
 
     /// Every entry of directory `dir`, in the order the tree holds them, each name once.
@@ -787,7 +894,12 @@ impl<R: Read + Seek> Reader<R> {
     /// allow, under a strict policy [`ReadError::RepeatedName`] where the directory lists a name
     /// twice, and [`ReadError::TooManyEntries`] past the walk limit.
     pub fn read_dir(&mut self, dir: &Node) -> Result<Vec<Entry>, ReadError> {
-        let (mut entries, misfiled) = self.stored_entries(dir)?;
+        self.read_dir_at(dir, None)
+    }
+
+    /// [`read_dir`](Self::read_dir), for the directory at `path`, where the read knows it.
+    fn read_dir_at(&mut self, dir: &Node, path: Option<&[u8]>) -> Result<Vec<Entry>, ReadError> {
+        let (mut entries, misfiled) = self.stored_entries(dir, path)?;
         let repeats = repeats(&entries, self.superblock().is_case_insensitive(), misfiled);
         if repeats.is_empty() {
             return Ok(entries);
@@ -808,10 +920,14 @@ impl<R: Read + Seek> Reader<R> {
 
     /// Every entry of directory `dir` as the tree holds them, a name listed twice included, and
     /// what [`for_each_entry`](Self::for_each_entry) answers of them.
-    fn stored_entries(&mut self, dir: &Node) -> Result<(Vec<Entry>, bool), ReadError> {
+    fn stored_entries(
+        &mut self,
+        dir: &Node,
+        path: Option<&[u8]>,
+    ) -> Result<(Vec<Entry>, bool), ReadError> {
         let mut out = Vec::new();
         let limit = self.limits().max_walk_entries;
-        let misfiled = self.for_each_entry(dir, None, limit, &mut |entry| {
+        let misfiled = self.for_each_entry((dir, path), None, limit, &mut |entry| {
             out.push(entry);
             true
         })?;
@@ -821,10 +937,11 @@ impl<R: Read + Seek> Reader<R> {
     /// Visit the entries of directory `dir` in the order the tree holds them, until `visit`
     /// answers `false`, reading no more than `limit` records: every entry, or where `under` is
     /// a hash the entries stored under it, reached by one descent. Answers whether the read went
-    /// past an entry stored under another hash than its name's, or whose name has none.
+    /// past an entry stored under another hash than its name's, or whose name has none. `path` is
+    /// the directory's, where the read knows it.
     fn for_each_entry(
         &mut self,
-        dir: &Node,
+        (dir, path): (&Node, Option<&[u8]>),
         under: Option<u32>,
         limit: usize,
         visit: &mut dyn FnMut(Entry) -> bool,
@@ -860,40 +977,48 @@ impl<R: Read + Seek> Reader<R> {
                 &every
             }
         };
-        btree::for_each_from(
+        let (asked, mut met) = (self.container.asked(), Vec::new());
+        let read = btree::for_each_placed(
             &mut self.container,
             &self.fs_tree,
             target,
             limit,
-            &mut |key, value| {
+            &mut |key, value, place| {
                 let header = KeyHeader::read_from(key)?;
                 if (header.id, header.kind) != (id, record_kind::DIR_ENTRY) {
-                    return Ok(false);
+                    return Ok(Taken::Past);
                 }
                 if let Some(hash) = under
                     && EntryKey::read_from(key)?.hash != hash
                 {
-                    return Ok(false);
+                    return Ok(Taken::Past);
                 }
+                met.extend(asked.record(place));
                 match entry(key, value, judge) {
                     Ok((entry, name, fields)) => {
                         misfiled |= name.is_some();
                         for (severity, what) in name.into_iter().chain(fields) {
                             if policy.is_fatal(severity) {
                                 fault = Some(what);
-                                return Ok(false);
+                                return Ok(Taken::Last);
                             }
                             passed.push((severity, entry.file_id, what));
                         }
-                        Ok(visit(entry))
+                        Ok(if visit(entry) {
+                            Taken::More
+                        } else {
+                            Taken::Last
+                        })
                     }
                     Err(e) => {
                         fault = Some(e);
-                        Ok(false)
+                        Ok(Taken::Last)
                     }
                 }
             },
-        )?;
+        );
+        self.hold_record_of(id, "the directory's storage", &met, path, true)?;
+        read?;
         for (severity, inode, what) in passed {
             self.container.pass(severity, Some(inode), bad(what))?;
         }
@@ -936,7 +1061,8 @@ impl<R: Read + Seek> Reader<R> {
         if let Some(form) = &want {
             let mut found: Option<Entry> = None;
             let mut again: Option<Entry> = None;
-            self.for_each_entry(dir, Some(names::hash(form)), usize::MAX, &mut |entry| {
+            let under = Some(names::hash(form));
+            self.for_each_entry((dir, None), under, usize::MAX, &mut |entry| {
                 if is_it(&entry) {
                     let first = if found.is_none() {
                         &mut found
@@ -961,7 +1087,7 @@ impl<R: Read + Seek> Reader<R> {
             }
         }
         let mut found = None;
-        self.for_each_entry(dir, None, usize::MAX, &mut |entry| {
+        self.for_each_entry((dir, None), None, usize::MAX, &mut |entry| {
             if is_it(&entry) {
                 found = Some(entry);
             }
@@ -1054,7 +1180,13 @@ impl<R: Read + Seek> Reader<R> {
     /// [`xattrs`](Self::xattrs), each value held to `cap` as well where one is given.
     fn attributes(&mut self, node: &Node, cap: Option<u64>) -> Result<Vec<Xattr>, ReadError> {
         let id = node.inode;
-        let (records, fault, stopped) = self.xattr_records_as_read(id);
+        let AttributeRecords {
+            records,
+            fault,
+            stopped,
+            unparsed,
+        } = self.xattr_records_as_read(id);
+        self.hold_record_of(id, ATTRIBUTE, &unparsed, None, false)?;
         if let Some(stopped) = stopped {
             self.leave_out(id, None, stopped)?;
         }
@@ -1067,7 +1199,7 @@ impl<R: Read + Seek> Reader<R> {
             self.leave_out(id, None, fault)?;
         }
         let mut out = Vec::with_capacity(records.len());
-        for (name, flags, data) in records {
+        for (name, record) in records {
             // The symbolic link's target, and a compressed file's content: each is what the
             // node is, read through `link_target` or `read_into`, rather than an attribute of
             // it.
@@ -1076,7 +1208,9 @@ impl<R: Read + Seek> Reader<R> {
             {
                 continue;
             }
-            match self.xattr_bytes(id, &name, flags, &data, cap) {
+            let met = self.attribute_listed(id, &record, 0, u64::MAX);
+            self.hold_record_of(id, ATTRIBUTE, &met, None, false)?;
+            match self.xattr_bytes(id, &name, &record, cap) {
                 Ok(value) => out.push(Xattr { name, value }),
                 Err(e) => self.leave_out(id, Some(&name), e)?,
             }
@@ -1102,8 +1236,8 @@ impl<R: Read + Seek> Reader<R> {
             .pass_then(classify(&err).1, Some(id), err, &then)
     }
 
-    /// The bytes of inode `id`'s attribute `name`, whose record holds `flags` and `data`, held to
-    /// `cap` where one is given.
+    /// The bytes of inode `id`'s attribute `name`, which `record` holds, held to `cap` where one
+    /// is given.
     ///
     /// A stream attribute's size is a number its record supplies, so nothing is allocated for
     /// it until it is found to be no longer than the container and its extents to hold every
@@ -1113,12 +1247,11 @@ impl<R: Read + Seek> Reader<R> {
         &mut self,
         id: u64,
         name: &[u8],
-        flags: u16,
-        data: &[u8],
+        record: &AttributeRecord,
         cap: Option<u64>,
     ) -> Result<Vec<u8>, ReadError> {
-        match Stored::of(id, flags, data)? {
-            Stored::Embedded(bytes) => Ok(bytes),
+        match record.stored(id)? {
+            Stored::Embedded { bytes, .. } => Ok(bytes),
             Stored::Stream {
                 id: stream,
                 stream: ds,
@@ -1188,86 +1321,47 @@ impl<R: Read + Seek> Reader<R> {
         Ok(())
     }
 
-    /// Every attribute record of inode `id` whose name and value parse, and what is wrong with
-    /// the first that does not.
-    fn parsed_xattr_records(
-        &mut self,
-        id: u64,
-    ) -> Result<(Vec<XattrRecord>, Option<String>), ReadError> {
-        let (records, fault, stopped) = self.xattr_records_as_read(id);
-        stopped.map_or(Ok((records, fault)), Err)
-    }
-
     /// Every attribute record of inode `id` whose name and value parse, as far as the tree
-    /// holding them reads: what is wrong with the first that does not parse, and why the tree
-    /// stopped reading where it did.
-    fn xattr_records_as_read(
-        &mut self,
-        id: u64,
-    ) -> (Vec<XattrRecord>, Option<String>, Option<ReadError>) {
-        let mut out = Vec::new();
-        let mut fault = None;
+    /// holding them reads.
+    fn xattr_records_as_read(&mut self, id: u64) -> AttributeRecords {
+        let mut out = AttributeRecords::default();
         let limit = self.limits().max_walk_entries;
-        let read = btree::for_each_from(
+        let asked = self.container.asked();
+        let read = btree::for_each_placed(
             &mut self.container,
             &self.fs_tree,
             &btree::records_of(id, record_kind::XATTR),
             limit,
-            &mut |key, value| {
+            &mut |key, value, place| {
                 let header = KeyHeader::read_from(key)?;
                 if (header.id, header.kind) != (id, record_kind::XATTR) {
-                    return Ok(false);
+                    return Ok(Taken::Past);
                 }
                 let parsed = attribute_name(key).and_then(|name| {
                     let xattr = XattrValue::read_from(value).map_err(|e| e.to_string())?;
-                    Ok((name, xattr))
+                    Ok((name.to_vec(), AttributeRecord::of(&xattr, place)))
                 });
                 match parsed {
-                    Ok((name, xattr)) => {
-                        out.push((name.to_vec(), xattr.flags, xattr.data.to_vec()))
-                    }
+                    Ok(record) => out.records.push(record),
                     Err(e) => {
-                        fault.get_or_insert(e);
+                        out.unparsed.extend(asked.record(place));
+                        out.fault.get_or_insert(e);
                     }
                 }
-                Ok(true)
+                Ok(Taken::More)
             },
         );
-        (out, fault, read.err())
+        out.stopped = read.err();
+        out
     }
 
-    /// The record of inode `id`'s attribute `name`, as its flags and data: one descent to
-    /// where the name sorts among the inode's attributes, so what it costs is the tree's height
-    /// and not the attributes the inode has.
+    /// The record of inode `id`'s attribute `name`.
     ///
     /// # Errors
     ///
-    /// [`ReadError::BadRecord`] where that attribute's record does not parse; what another
-    /// attribute of the inode holds is for the read of it, and for a scan.
-    fn xattr_record(&mut self, id: u64, name: &[u8]) -> Result<Option<(u16, Vec<u8>)>, ReadError> {
-        let mut found = None;
-        btree::for_each_from(
-            &mut self.container,
-            &self.fs_tree,
-            &btree::attribute_at(id, name),
-            1,
-            &mut |key, value| {
-                let header = KeyHeader::read_from(key)?;
-                if (header.id, header.kind) == (id, record_kind::XATTR)
-                    && attribute_name(key).is_ok_and(|held| held == name)
-                {
-                    found = Some(XattrValue::read_from(value).map(|x| (x.flags, x.data.to_vec())));
-                }
-                Ok(false)
-            },
-        )?;
-        found
-            .transpose()
-            .map_err(|e: ParseError| ReadError::BadRecord {
-                id,
-                kind: record_kind::XATTR,
-                fault: e.to_string(),
-            })
+    /// As [`attribute_record`].
+    fn xattr_record(&mut self, id: u64, name: &[u8]) -> Result<Option<AttributeRecord>, ReadError> {
+        attribute_record(&mut self.container, &self.fs_tree, id, name)
     }
 
     /// What `node` records that only a Darwin filesystem does: its BSD flags, and where it is
@@ -1289,13 +1383,13 @@ impl<R: Read + Seek> Reader<R> {
         let mut darwin = Darwin::new(bsd_flags);
         if let Some(form) = self.compressed_form(node)? {
             let fork = match self.xattr_record(node.inode, RESOURCE_FORK_XATTR)? {
-                Some((flags, data)) => Some(self.xattr_bytes(
-                    node.inode,
-                    RESOURCE_FORK_XATTR,
-                    flags,
-                    &data,
-                    Some(self.limits().max_file_bytes),
-                )?),
+                Some(record) => {
+                    let id = node.inode;
+                    let met = self.attribute_listed(id, &record, 0, u64::MAX);
+                    self.hold_record_of(id, "the resource fork", &met, None, false)?;
+                    let cap = Some(self.limits().max_file_bytes);
+                    Some(self.xattr_bytes(id, RESOURCE_FORK_XATTR, &record, cap)?)
+                }
                 None => None,
             };
             let fork = fork.map(crate::FileContent::Owned);
@@ -1320,26 +1414,31 @@ impl<R: Read + Seek> Reader<R> {
             return Ok(None);
         }
         let id = node.inode;
-        let (flags, data) =
-            self.xattr_record(id, DECMPFS_XATTR)?
-                .ok_or_else(|| ReadError::BadRecord {
-                    id,
-                    kind: record_kind::XATTR,
-                    fault: "a compressed file has no compression header".to_string(),
-                })?;
+        let record = self
+            .xattr_record(id, DECMPFS_XATTR)?
+            .ok_or_else(|| ReadError::BadRecord {
+                id,
+                kind: record_kind::XATTR,
+                fault: "a compressed file has no compression header".to_string(),
+            })?;
         // The header is held whole for as long as whatever asked for it, and content kept in it
         // is one chunk.
-        if Stored::of(id, flags, &data)?.size() > decmpfs::HEADER_LEN as u64 + MAX_CHUNK {
+        let stored = record.stored(id)?;
+        if stored.size() > decmpfs::HEADER_LEN as u64 + MAX_CHUNK {
             return Err(ReadError::BadCompressed {
                 inode: id,
                 fault: "the compression header is longer than one holding a chunk".into(),
             });
         }
         let cap = Some(self.limits().max_file_bytes);
-        let header = self.xattr_bytes(id, DECMPFS_XATTR, flags, &data, cap)?;
+        let header = self.xattr_bytes(id, DECMPFS_XATTR, &record, cap)?;
+        // The fixed part was held where the inode was read. What follows it is content.
+        let at = decmpfs::HEADER_LEN as u64;
+        let met = self.stored_listed(&stored, at, stored.size().saturating_sub(at))?;
+        self.hold_record_of(id, "the content kept with the header", &met, None, false)?;
         let fork_len = match self.xattr_record(id, RESOURCE_FORK_XATTR)? {
-            Some((flags, data)) => {
-                let fork = Stored::of(id, flags, &data)?;
+            Some(record) => {
+                let fork = record.stored(id)?;
                 if let Stored::Stream { id: stream, .. } = &fork {
                     self.check_attribute(id, RESOURCE_FORK_XATTR, *stream, fork.size(), cap)?;
                 }
@@ -1364,26 +1463,103 @@ impl<R: Read + Seek> Reader<R> {
         offset: u64,
         buf: &mut [u8],
     ) -> Result<usize, ReadError> {
+        self.container.passed_deviations_mut().begin_content();
         if !node.is_compressed() {
             return Ok(0);
         }
-        let Some((flags, data)) = self.xattr_record(node.inode, RESOURCE_FORK_XATTR)? else {
+        self.resting(offset, buf.len() as u64, |reader| {
+            reader.fill_fork(node, offset, buf)
+        })
+    }
+
+    /// [`read_fork`](Self::read_fork), for a node that may have one.
+    fn fill_fork(&mut self, node: &Node, offset: u64, buf: &mut [u8]) -> Result<usize, ReadError> {
+        let id = node.inode;
+        let Some(record) = self.xattr_record(id, RESOURCE_FORK_XATTR)? else {
             return Ok(0);
         };
-        match Stored::of(node.inode, flags, &data)? {
-            Stored::Embedded(bytes) => {
-                let rest = usize::try_from(offset)
-                    .ok()
-                    .and_then(|at| bytes.get(at..))
-                    .unwrap_or_default();
-                let take = rest.len().min(buf.len());
-                buf[..take].copy_from_slice(&rest[..take]);
-                Ok(take)
+        let fork = record.stored(id)?;
+        let want = (buf.len() as u64).min(fork.size().saturating_sub(offset));
+        if want == 0 {
+            return Ok(0);
+        }
+        // The inode says that the attribute is the file's fork, and its record where the fork is.
+        let asked = self.container.asked();
+        for (what, met) in [
+            (INODE, asked.record(node.record)),
+            (FORK, asked.record(record.head(&fork))),
+        ] {
+            self.container.rest_on(&met);
+            self.container.hold_made(what, met, offset, want)?;
+        }
+        match fork {
+            Stored::Embedded { bytes, place } => {
+                let from = offset as usize;
+                buf[..want as usize].copy_from_slice(&bytes[from..][..want as usize]);
+                self.container
+                    .hold_content(place.0, place.1 + offset, want, offset)?;
+                Ok(want as usize)
             }
             Stored::Stream { id, stream } => {
-                self.read_stream_into(id, stream.size, offset, buf, Holes::Refused)
+                let read = self.read_stream_into(id, stream.size, offset, buf, Holes::Refused)?;
+                if read > 0 && self.container.lists_bad_ranges() {
+                    let end = offset + read as u64;
+                    let runs = self.attribute_runs(id, offset, end)?;
+                    for extent in &runs.extents {
+                        self.hold_extent(extent, offset, end)?;
+                    }
+                    self.hold_doubts(runs.doubts, offset, end)?;
+                }
+                Ok(read)
             }
         }
+    }
+
+    /// `read`, which gives the `want` bytes of a file from byte `offset` on or fewer. Where it
+    /// fails, the zeros that stand for them are owed to the listed bytes the read rested on.
+    fn resting(
+        &mut self,
+        offset: u64,
+        want: u64,
+        read: impl FnOnce(&mut Self) -> Result<usize, ReadError>,
+    ) -> Result<usize, ReadError> {
+        self.container.begin_rests();
+        let filled = read(self);
+        let met = self.container.end_rests();
+        if filled.is_err() {
+            self.container.hold_made(TREE_BLOCK, met, offset, want)?;
+        }
+        filled
+    }
+
+    /// Hold the parts of `offset..end` of a file that `doubts` leave in doubt, each to the listed
+    /// bytes the record of its extent was read from.
+    fn hold_doubts(&mut self, doubts: Vec<Doubt>, offset: u64, end: u64) -> Result<(), ReadError> {
+        for Doubt { from, until, met } in doubts {
+            let (from, until) = (from.max(offset), until.min(end));
+            if from < until {
+                self.container.hold_made(EXTENT, met, from, until - from)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Hold the bytes of `offset..end` of a stream that `extent` holds, which are a file's own
+    /// at the same place, to the ranges the reader was told are bad.
+    fn hold_extent(&mut self, extent: &FileExtent, offset: u64, end: u64) -> Result<(), ReadError> {
+        let lo = extent.logical.max(offset);
+        let hi = extent.logical.saturating_add(extent.length).min(end);
+        if lo >= hi {
+            return Ok(());
+        }
+        let bs = u64::from(self.container.block_size());
+        let within = lo - extent.logical;
+        self.container.hold_content(
+            extent.physical_block + within / bs,
+            within % bs,
+            hi - lo,
+            lo,
+        )
     }
 
     /// The target of symbolic link `node`, as the bytes are stored.
@@ -1426,17 +1602,20 @@ impl<R: Read + Seek> Reader<R> {
             kind: record_kind::XATTR,
             fault: fault.into(),
         };
-        let (flags, data) = self
+        let record = self
             .xattr_record(node.inode, SYMLINK_XATTR)?
             .ok_or_else(|| bad("a symbolic link without a target"))?;
         // A target and its terminator are held to the longest path from the size the record
         // gives them, before a byte is read, so a crafted size cannot make one link allocate
         // more than a path's worth.
-        if Stored::of(node.inode, flags, &data)?.size() > MAX_PATH as u64 + 1 {
+        let longest = MAX_PATH as u64 + 1;
+        let met = self.attribute_listed(node.inode, &record, 0, longest);
+        self.hold_record_of(node.inode, "the link's target", &met, None, false)?;
+        if record.stored(node.inode)?.size() > longest {
             return Err(bad("a symbolic link target longer than a path may be"));
         }
         // Held to a path's length, a target is held to no cap on a file's.
-        let mut target = self.xattr_bytes(node.inode, SYMLINK_XATTR, flags, &data, None)?;
+        let mut target = self.xattr_bytes(node.inode, SYMLINK_XATTR, &record, None)?;
         let first = target.iter().position(|b| *b == 0);
         let fault = match first {
             Some(at) if at + 1 == target.len() => None,
@@ -1465,9 +1644,37 @@ impl<R: Read + Seek> Reader<R> {
         offset: u64,
         buf: &mut [u8],
     ) -> Result<usize, ReadError> {
+        self.container.passed_deviations_mut().begin_content();
+        self.fill_content(node, offset, buf)
+    }
+
+    /// [`read_into`](Self::read_into), as one part of a read of the file already begun.
+    fn fill_content(
+        &mut self,
+        node: &Node,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, ReadError> {
         if !node.is_file() {
             return Ok(0);
         }
+        let want = (buf.len() as u64).min(node.size().saturating_sub(offset));
+        self.resting(offset, want, |reader| {
+            // The inode says how long the file is and what holds its content.
+            let met = reader.container.asked().record(node.record);
+            reader.container.rest_on(&met);
+            reader.container.hold_made(INODE, met, offset, want)?;
+            reader.fill_from_records(node, offset, buf)
+        })
+    }
+
+    /// Fill `buf` from byte `offset` of file `node` with what the records of its content give it.
+    fn fill_from_records(
+        &mut self,
+        node: &Node,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, ReadError> {
         if let Some(compression) = &node.compression {
             let compression = compression.clone()?;
             return self.read_compressed(node.inode, compression, offset, buf);
@@ -1529,9 +1736,26 @@ impl<R: Read + Seek> Reader<R> {
         let bad = |fault: String| ReadError::BadCompressed { inode, fault };
         let first = offset / decmpfs::CHUNK;
         let last = (offset + want - 1) / decmpfs::CHUNK;
+        let asking = self.container.asking();
+        if asking {
+            for (at, len) in (first..=last).filter_map(|i| table.entry(i)) {
+                let met = self.stored_listed(&table.source, at, len)?;
+                self.container.rest_on(&met);
+            }
+        }
         let runs = self.chunk_runs(inode, table, first, last - first + 1)?;
         let mut chunk = Vec::new();
         for (i, (start, end)) in (first..=last).zip(runs) {
+            // A chunk is found by the table's fixed words and its own entry, and decoded from all
+            // it is stored in.
+            let mut met = Vec::new();
+            if asking {
+                met.clone_from(&table.doubt);
+                for (at, len) in table.entry(i).into_iter().chain([(start, end - start)]) {
+                    met.extend(self.stored_listed(&table.source, at, len)?);
+                }
+                self.container.rest_on(&met);
+            }
             let stored = self.stored_read(inode, &table.source, start, end - start)?;
             let expect = decmpfs::chunk_len(size, i) as usize;
             chunk.clear();
@@ -1575,6 +1799,7 @@ impl<R: Read + Seek> Reader<R> {
             let chunk_start = i * decmpfs::CHUNK;
             let lo = offset.max(chunk_start);
             let hi = (offset + want).min(chunk_start + expect as u64);
+            self.container.hold_made(CONTENT, met, lo, hi - lo)?;
             buf[(lo - offset) as usize..(hi - offset) as usize]
                 .copy_from_slice(&chunk[(lo - chunk_start) as usize..(hi - chunk_start) as usize]);
         }
@@ -1594,16 +1819,23 @@ impl<R: Read + Seek> Reader<R> {
             fault: fault.into(),
         };
         let chunks = decmpfs::chunk_count(size);
+        // The header says how long the content is and where it is kept, so all of it rests on that.
+        let mut doubt = if self.container.asking() {
+            self.header_listed(inode)?
+        } else {
+            Vec::new()
+        };
+        self.container.rest_on(&doubt);
         if layout == Layout::Inline {
             if chunks > 1 {
                 return Err(bad(
                     "content kept in its compression attribute is larger than one chunk",
                 ));
             }
-            let (flags, data) = self
+            let source = self
                 .xattr_record(inode, DECMPFS_XATTR)?
-                .ok_or_else(|| bad("the file has no compression header"))?;
-            let source = Stored::of(inode, flags, &data)?;
+                .ok_or_else(|| bad("the file has no compression header"))?
+                .stored(inode)?;
             let ceiling = source.size();
             if ceiling > decmpfs::MAX_INLINE {
                 return Err(bad(
@@ -1619,12 +1851,16 @@ impl<R: Read + Seek> Reader<R> {
                 base: 0,
                 floor: decmpfs::HEADER_LEN as u64,
                 ceiling,
+                doubt,
             });
         }
-        let (flags, data) = self
+        let record = self
             .xattr_record(inode, RESOURCE_FORK_XATTR)?
             .ok_or_else(|| bad("the compressed content has no resource fork"))?;
-        let source = Stored::of(inode, flags, &data)?;
+        let source = record.stored(inode)?;
+        let head = self.container.asked().record(record.head(&source));
+        self.container.rest_on(&head);
+        doubt.extend(head);
         // The whole fork is held to its extents, as a scan holds it, so a size its blocks do not
         // hold is refused whichever chunks a read needs.
         if let Stored::Stream { id, stream } = &source {
@@ -1647,13 +1883,21 @@ impl<R: Read + Seek> Reader<R> {
                 base: 0,
                 floor: table_len,
                 ceiling: fork_len,
+                doubt,
             });
         }
         // A classic resource fork: where its resource data begins, then the resource's own
         // length, then the chunk count and a pair of words for each chunk.
+        let words = self.stored_listed(&source, 0, 16)?;
+        self.container.rest_on(&words);
+        doubt.extend(words);
         let header = self.stored_read(inode, &source, 0, 16)?;
         let data_at = u64::from(get_u32_be(&header, 0));
         let base = data_at + 4;
+        // The resource's length and the chunk count, side by side.
+        let words = self.stored_listed(&source, data_at, 8)?;
+        self.container.rest_on(&words);
+        doubt.extend(words);
         let resource_len = u64::from(get_u32_be(
             &self.stored_read(inode, &source, data_at, 4)?,
             0,
@@ -1679,7 +1923,45 @@ impl<R: Read + Seek> Reader<R> {
             base,
             floor,
             ceiling,
+            doubt,
         })
+    }
+
+    /// The listed ranges that the `len` bytes from byte `start` of an attribute's value lie in, and
+    /// where a stream holds them, that the records of its extents there do.
+    fn stored_listed(
+        &mut self,
+        fork: &Stored,
+        start: u64,
+        len: u64,
+    ) -> Result<Vec<BadRange>, ReadError> {
+        if !self.container.asking() || start >= fork.size() {
+            return Ok(Vec::new());
+        }
+        let end = start.saturating_add(len).min(fork.size());
+        let id = match fork {
+            Stored::Embedded { place, .. } => {
+                let (block, at) = *place;
+                return Ok(self.container.listed_within(block, at + start, end - start));
+            }
+            Stored::Stream { id, .. } => *id,
+        };
+        let bs = u64::from(self.container.block_size());
+        let runs = self.attribute_runs(id, start, end)?;
+        let mut met: Vec<BadRange> = runs.doubts.into_iter().flat_map(|d| d.met).collect();
+        for extent in runs.extents {
+            let lo = extent.logical.max(start);
+            let hi = extent.logical.saturating_add(extent.length).min(end);
+            if lo < hi {
+                let within = lo - extent.logical;
+                met.extend(self.container.listed_within(
+                    extent.physical_block + within / bs,
+                    within % bs,
+                    hi - lo,
+                ));
+            }
+        }
+        Ok(met)
     }
 
     /// The runs `count` chunks from chunk `first` are stored in, each after its table, inside
@@ -1823,7 +2105,7 @@ impl<R: Read + Seek> Reader<R> {
             .filter(|end| *end <= fork.size())
             .ok_or_else(short)?;
         match fork {
-            Stored::Embedded(bytes) => Ok(bytes[start as usize..end as usize].to_vec()),
+            Stored::Embedded { bytes, .. } => Ok(bytes[start as usize..end as usize].to_vec()),
             Stored::Stream { id, stream } => {
                 let mut out = vec![0u8; len as usize];
                 let got =
@@ -1880,10 +2162,11 @@ impl<R: Read + Seek> Reader<R> {
     /// [`read_into`](Self::read_into) does, and [`ReadError::Io`] where `out` fails.
     pub fn read_data_to(&mut self, node: &Node, mut out: impl Write) -> Result<u64, ReadError> {
         self.within_cap(node.inode, node.size())?;
+        self.container.passed_deviations_mut().begin_content();
         let mut buf = vec![0u8; STREAM_BUFFER];
         let mut offset = 0u64;
         loop {
-            let got = self.read_into(node, offset, &mut buf)?;
+            let got = self.fill_content(node, offset, &mut buf)?;
             if got == 0 {
                 return Ok(offset);
             }
@@ -1934,14 +2217,20 @@ impl<R: Read + Seek> Reader<R> {
                 // Once per stream: a block two of its extents use is refused by every read of
                 // it, whichever window meets which of the two.
                 if self.whole_stream != Some(stream) {
-                    self.refuse_reused_blocks(stream)?;
+                    let asks = self.container.ask(false);
+                    let held = self.refuse_reused_blocks(stream);
+                    self.container.ask(asks);
+                    held?;
                     self.whole_stream = Some(stream);
                 }
                 self.stream_runs(stream, offset, end)?
             }
             Holes::Refused => self.attribute_runs(stream, offset, end)?,
         };
-        for extent in runs {
+        if matches!(holes, Holes::Zeros) {
+            self.hold_doubts(runs.doubts, offset, end)?;
+        }
+        for extent in runs.extents {
             let lo = extent.logical.max(offset);
             let hi = (extent.logical + extent.length).min(end);
             if lo >= hi {
@@ -1952,6 +2241,11 @@ impl<R: Read + Seek> Reader<R> {
             let dest = &mut window[(lo - offset) as usize..(hi - offset) as usize];
             self.container
                 .read_within(extent.physical_block + within / bs, within % bs, dest)?;
+            // An attribute's stream is what a file's content is made from, or no content at
+            // all, so whoever reads one says which bytes of a file it gives.
+            if matches!(holes, Holes::Zeros) {
+                self.hold_extent(&extent, offset, end)?;
+            }
         }
         Ok(want as usize)
     }
@@ -2000,29 +2294,27 @@ impl<R: Read + Seek> Reader<R> {
     /// Every extent the range meets is held to the container: its length a whole number of
     /// blocks, its blocks inside the container and in no other extent the range meets, and its
     /// start exactly the end of the extent before it, so that together they cover the range.
-    /// An extent at block zero is a run of zeros, and is not among them.
-    fn stream_runs(
-        &mut self,
-        stream: u64,
-        offset: u64,
-        end: u64,
-    ) -> Result<Vec<FileExtent>, ReadError> {
-        // The extent covering `offset`, or the first after it.
-        let start = btree::find_at_or_before(
-            &mut self.container,
-            &self.fs_tree,
-            &btree::extent_at(stream, offset),
-        )?
-        .and_then(|(key, value)| {
-            let header = KeyHeader::read_from(&key).ok()?;
-            ((header.id, header.kind) == (stream, record_kind::FILE_EXTENT))
-                .then(|| btree::extent(&key, &value).ok())
-                .flatten()
-        })
-        .map_or(0, |extent| extent.logical);
+    /// An extent at block zero is a run of zeros, and is not among them. One whose record lies in
+    /// the listed ranges is among the doubts, zeros or not.
+    fn stream_runs(&mut self, stream: u64, offset: u64, end: u64) -> Result<Runs, ReadError> {
+        // The extent covering `offset`, or the first after it, which the walk below reads again.
+        let tree = self.fs_tree;
+        let start = self
+            .container
+            .unasked(|container| {
+                btree::find_at_or_before(container, &tree, &btree::extent_at(stream, offset))
+            })?
+            .and_then(|(key, value)| {
+                let header = KeyHeader::read_from(&key).ok()?;
+                ((header.id, header.kind) == (stream, record_kind::FILE_EXTENT))
+                    .then(|| btree::extent(&key, &value).ok())
+                    .flatten()
+            })
+            .map_or(0, |extent| extent.logical);
         let bs = u64::from(self.container.block_size());
         let block_count = self.container.superblock().block_count;
         let mut runs = Vec::new();
+        let (asked, mut doubts) = (self.container.asked(), Vec::new());
         // Where the next extent must begin: the start of the one covering `offset`, then the
         // end of each one met.
         let mut previous_end = start;
@@ -2030,19 +2322,28 @@ impl<R: Read + Seek> Reader<R> {
         let limit = self.limits().max_walk_entries;
         // The leaf of the record the walk stopped at, which is the record at fault where a fault
         // stopped it.
-        let stopped = btree::for_each_from(
+        let stopped = btree::for_each_placed(
             &mut self.container,
             &self.fs_tree,
             &btree::extent_at(stream, start),
             limit,
-            &mut |key, value| {
+            &mut |key, value, place| {
                 let header = KeyHeader::read_from(key)?;
                 if (header.id, header.kind) != (stream, record_kind::FILE_EXTENT) {
-                    return Ok(false);
+                    return Ok(Taken::Past);
                 }
                 let extent = btree::extent(key, value)?;
                 if extent.logical >= end {
-                    return Ok(false);
+                    return Ok(Taken::Past);
+                }
+                let met = asked.record(place);
+                if !met.is_empty() {
+                    let until = extent.logical.saturating_add(extent.length);
+                    doubts.push(Doubt {
+                        from: extent.logical,
+                        until,
+                        met,
+                    });
                 }
                 let extent_end = extent.logical.checked_add(extent.length);
                 let problem = if extent.flags != 0 {
@@ -2053,7 +2354,7 @@ impl<R: Read + Seek> Reader<R> {
                     Some("an extent overlapping the one before it")
                 } else if extent.logical > previous_end {
                     fault = Some((previous_end, UNCOVERED));
-                    return Ok(false);
+                    return Ok(Taken::Last);
                 } else if extent_end.is_none() {
                     Some("an extent reaching past the largest offset")
                 } else if extent.physical_block != 0
@@ -2068,16 +2369,22 @@ impl<R: Read + Seek> Reader<R> {
                 };
                 if let Some(problem) = problem {
                     fault = Some((extent.logical, problem));
-                    return Ok(false);
+                    return Ok(Taken::Last);
                 }
                 let extent_end = extent_end.unwrap_or(u64::MAX);
                 previous_end = extent_end;
                 if extent_end > offset && extent.physical_block != 0 {
                     runs.push(extent);
                 }
-                Ok(true)
+                Ok(Taken::More)
             },
-        )?;
+        );
+        // Where the extents do not cover the range as they must, each listed record among them may
+        // be why.
+        for doubt in &doubts {
+            self.container.rest_on(&doubt.met);
+        }
+        let stopped = stopped?;
         if let Some((logical, fault)) = fault {
             return Err(ReadError::BadExtent {
                 stream,
@@ -2104,7 +2411,10 @@ impl<R: Read + Seek> Reader<R> {
                 fault: REUSED,
             });
         }
-        Ok(runs)
+        Ok(Runs {
+            extents: runs,
+            doubts,
+        })
     }
 
     /// The extents of attribute stream `stream` that hold bytes of `offset..end`, every one of
@@ -2115,12 +2425,7 @@ impl<R: Read + Seek> Reader<R> {
     /// with sixteen megabytes between them is stored as one extent of blocks (observed, macOS
     /// 26). So a hole in one is refused, and what an attribute holds is what the container
     /// holds.
-    fn attribute_runs(
-        &mut self,
-        stream: u64,
-        offset: u64,
-        end: u64,
-    ) -> Result<Vec<FileExtent>, ReadError> {
+    fn attribute_runs(&mut self, stream: u64, offset: u64, end: u64) -> Result<Runs, ReadError> {
         let runs = self.stream_runs(stream, offset, end)?;
         // The runs leave out the holes and cover the range with them, so a byte before a run,
         // between two, or after the last is a hole.
@@ -2131,7 +2436,7 @@ impl<R: Read + Seek> Reader<R> {
             fault: HOLE,
         };
         let mut held = offset;
-        for run in &runs {
+        for run in &runs.extents {
             if run.logical > held {
                 return Err(hole(held));
             }
@@ -2215,13 +2520,17 @@ impl<R: Read + Seek> Reader<R> {
     /// content: the extents of each attribute stream, its own extents, a compressed file's chunk
     /// table, and a link's target. The scan stops looking once
     /// [`Limits::max_findings`](crate::Limits) findings are held, and its report says so.
+    ///
+    /// It is of the image as it stands, whatever [`BadRanges`](crate::BadRanges) the reader was
+    /// opened with, and says so in
+    /// [`bad_ranges_unasked`](crate::ScanReport::bad_ranges_unasked).
     pub fn scan(&mut self) -> ScanReport {
         // What a scan reads past it reports, so it is kept out of what this reader's own reads
         // went on past.
         self.container.set_scanning(true);
         let report = self.scan_whole();
         self.container.set_scanning(false);
-        report
+        report.leaving(self.container.listed())
     }
 
     /// The scan itself.
@@ -2725,11 +3034,9 @@ impl<R: Read + Seek> Reader<R> {
             // macOS answers EPERM to every list and read of an attribute on a device node
             // (observed, macOS 15, 26 and 27), so one held there is one macOS does not reach.
             let mode = node.file_type();
-            if (mode == MODE_CHR || mode == MODE_BLK)
-                && reader
-                    .parsed_xattr_records(node.inode)
-                    .is_ok_and(|(records, _)| !records.is_empty())
-            {
+            let device = mode == MODE_CHR || mode == MODE_BLK;
+            let read = device.then(|| reader.xattr_records_as_read(node.inode));
+            if read.is_some_and(|read| read.stopped.is_none() && !read.records.is_empty()) {
                 scan.at(
                     Category::Record,
                     Severity::Conformance,
@@ -2870,12 +3177,15 @@ impl<R: Read + Seek> Reader<R> {
         let id = node.inode;
         // An attribute record whose name, value or flags do not parse is the record pass's to
         // report, wherever the record is, so it is passed over here rather than found twice.
-        let (records, _) = self.parsed_xattr_records(id)?;
-        for (_, flags, data) in records {
+        let read = self.xattr_records_as_read(id);
+        if let Some(stopped) = read.stopped {
+            return Err(stopped);
+        }
+        for (_, record) in read.records {
             if let Ok(Stored::Stream {
                 id: stream,
                 stream: ds,
-            }) = Stored::of(id, flags, &data)
+            }) = record.stored(id)
             {
                 self.attribute_runs(stream, 0, ds.size)?;
             }
@@ -2934,7 +3244,7 @@ impl<R: Read + Seek> Reader<R> {
         dir: &Node,
         path: &Rc<[u8]>,
     ) -> Result<Vec<Unvisited>, ReadError> {
-        let entries = entered(dir, self.read_dir(dir)?);
+        let entries = entered(dir, self.read_dir_at(dir, Some(path))?);
         crate::walk::frontier(
             path,
             entries,
@@ -2951,7 +3261,7 @@ impl<R: Read + Seek> Reader<R> {
         dir: &Node,
         label: &Rc<[u8]>,
     ) -> Result<Vec<Unvisited>, ReadError> {
-        let entries = entered(dir, self.stored_entries(dir)?.0);
+        let entries = entered(dir, self.stored_entries(dir, None)?.0);
         crate::walk::labelled_frontier(label, entries, |name| ReadError::HostileName { name })
     }
 }
@@ -3818,8 +4128,139 @@ fn field_faults(
     faults
 }
 
-/// One attribute record as it is stored: its name, its flags, and its record's data.
-type XattrRecord = (Vec<u8>, u16, Vec<u8>);
+/// What a finding calls an inode's record.
+const INODE: &str = "the inode";
+
+/// What a finding calls the record of an attribute, or its value.
+const ATTRIBUTE: &str = "an extended attribute";
+
+/// What a refusal calls the record of a compressed file's resource fork.
+const FORK: &str = "the record of the resource fork";
+
+/// What a refusal calls the bytes of a file.
+const CONTENT: &str = "the file's content";
+
+/// What a refusal calls a record of where a run of a file is.
+const EXTENT: &str = "the record of the file's extent";
+
+/// One attribute's record: how it keeps the value, and where it was read from.
+struct AttributeRecord {
+    flags: u16,
+    data: Vec<u8>,
+    place: Place,
+}
+
+impl AttributeRecord {
+    fn of(value: &XattrValue<'_>, place: Place) -> Self {
+        Self {
+            flags: value.flags,
+            data: value.data.to_vec(),
+            place,
+        }
+    }
+
+    /// Where the value is, for the attribute of inode `inode` this is the record of.
+    fn stored(&self, inode: u64) -> Result<Stored, ReadError> {
+        let at = self.place.value.0 + XattrValue::HEADER_SIZE;
+        let place = (self.place.block, at as u64);
+        Stored::of(inode, self.flags, &self.data, place)
+    }
+
+    /// Where the part of the record is that says what the attribute is and where its value is,
+    /// which `stored` is: all of it, but for a value the record holds itself.
+    fn head(&self, stored: &Stored) -> Place {
+        let mut head = self.place;
+        if matches!(stored, Stored::Embedded { .. }) {
+            head.value.1 = head.value.1.min(XattrValue::HEADER_SIZE);
+        }
+        head
+    }
+}
+
+/// Where an attribute's record is, and the record, or why it does not parse.
+type FoundAttribute = (Place, Result<AttributeRecord, ParseError>);
+
+/// The attribute records of an inode, as far as the tree holding them read.
+#[derive(Default)]
+struct AttributeRecords {
+    /// Each whose name and value parse, by its name.
+    records: Vec<(Vec<u8>, AttributeRecord)>,
+    /// What is wrong with the first that does not parse.
+    fault: Option<String>,
+    /// Why the tree stopped reading, where it did.
+    stopped: Option<ReadError>,
+    /// The listed bytes the ones that do not parse were read from.
+    unparsed: Vec<BadRange>,
+}
+
+/// The record of inode `id`'s attribute `name` in `tree`.
+///
+/// # Errors
+///
+/// [`ReadError::BadRecord`] where that attribute's record does not parse; what another attribute
+/// of the inode holds is for the read of it, and for a scan.
+fn attribute_record<R: Read + Seek>(
+    container: &mut Container<R>,
+    tree: &TreeRoot,
+    id: u64,
+    name: &[u8],
+) -> Result<Option<AttributeRecord>, ReadError> {
+    let Some((place, record)) = attribute_found(container, tree, id, name)? else {
+        return Ok(None);
+    };
+    record.map(Some).map_err(|e| {
+        let met = container.asked().record(place);
+        container.rest_on(&met);
+        ReadError::BadRecord {
+            id,
+            kind: record_kind::XATTR,
+            fault: e.to_string(),
+        }
+    })
+}
+
+/// Where the record of inode `id`'s attribute `name` is in `tree`, and the record, where it
+/// parses: one descent to where the name sorts among the inode's attributes, so what it costs is
+/// the tree's height and not the attributes the inode has.
+fn attribute_found<R: Read + Seek>(
+    container: &mut Container<R>,
+    tree: &TreeRoot,
+    id: u64,
+    name: &[u8],
+) -> Result<Option<FoundAttribute>, ReadError> {
+    let mut found = None;
+    let target = btree::attribute_at(id, name);
+    btree::for_each_placed(container, tree, &target, 1, &mut |key, value, place| {
+        let header = KeyHeader::read_from(key)?;
+        if (header.id, header.kind) != (id, record_kind::XATTR)
+            || attribute_name(key).is_ok_and(|held| held != name)
+        {
+            return Ok(Taken::Past);
+        }
+        if attribute_name(key).is_ok() {
+            let record = XattrValue::read_from(value);
+            found = Some((place, record.map(|x| AttributeRecord::of(&x, place))));
+        }
+        Ok(Taken::Last)
+    })?;
+    Ok(found)
+}
+
+/// The extents that hold a range of a stream.
+struct Runs {
+    /// Each at a block of the container, in order.
+    extents: Vec<FileExtent>,
+    /// The parts of the stream whose extents' records lie in the listed ranges.
+    doubts: Vec<Doubt>,
+}
+
+/// A part of a stream that is found by a record in the listed ranges.
+struct Doubt {
+    from: u64,
+    until: u64,
+    /// The listed bytes the record was read from.
+    met: Vec<BadRange>,
+}
 
 /// A name a walk has reached and not yet visited, beside its directory's path (a scan's label,
 /// in a scan), with what the walk keeps to visit it.
@@ -3961,7 +4402,11 @@ const MAX_CHUNK: u64 = 4 * decmpfs::CHUNK;
 /// resource fork is one.
 enum Stored {
     /// The bytes are in the record.
-    Embedded(Vec<u8>),
+    Embedded {
+        bytes: Vec<u8>,
+        /// The block they were read from, and where in it they begin.
+        place: (u64, u64),
+    },
     /// The bytes are a stream, found by its identifier.
     Stream {
         /// The stream's identifier.
@@ -3972,15 +4417,19 @@ enum Stored {
 }
 
 impl Stored {
-    /// Where the value of inode `inode`'s attribute record holding `flags` and `data` is.
-    fn of(inode: u64, flags: u16, data: &[u8]) -> Result<Self, ReadError> {
+    /// Where the value of inode `inode`'s attribute record holding `flags` and `data` is, where
+    /// `place` is the block the data was read from and where in it the data begins.
+    fn of(inode: u64, flags: u16, data: &[u8], place: (u64, u64)) -> Result<Self, ReadError> {
         let bad = |fault: String| ReadError::BadRecord {
             id: inode,
             kind: record_kind::XATTR,
             fault,
         };
         if !in_stream(flags).map_err(bad)? {
-            return Ok(Stored::Embedded(data.to_vec()));
+            return Ok(Stored::Embedded {
+                bytes: data.to_vec(),
+                place,
+            });
         }
         let (id, stream) = XattrValue { flags, data }
             .stream()
@@ -3991,7 +4440,7 @@ impl Stored {
     /// The value's length in bytes.
     fn size(&self) -> u64 {
         match self {
-            Stored::Embedded(bytes) => bytes.len() as u64,
+            Stored::Embedded { bytes, .. } => bytes.len() as u64,
             Stored::Stream { stream, .. } => stream.size,
         }
     }
@@ -4028,6 +4477,22 @@ struct ChunkTable {
     /// The first byte a chunk may begin at, past the table, and the byte none may reach past.
     floor: u64,
     ceiling: u64,
+    /// The listed ranges that the words saying where the entries are lie in, which every chunk
+    /// is found by.
+    doubt: Vec<BadRange>,
+}
+
+impl ChunkTable {
+    /// Where in the attribute the entry that places chunk `i` is, and its length, or `None`
+    /// where the content is one chunk after a header.
+    fn entry(&self, i: u64) -> Option<(u64, u64)> {
+        match self.layout {
+            Layout::Inline => None,
+            // Its own offset, and the next one's, which is where it ends.
+            Layout::Offsets => Some((self.entries_at + 4 * i, 8)),
+            Layout::Resource => Some((self.entries_at + 8 * i, 8)),
+        }
+    }
 }
 
 /// Which volume of `volumes` a selection names; with none, the one in the first occupied slot.
@@ -4193,7 +4658,11 @@ impl<R: Read + Seek> crate::resolve::Resolve for Reader<R> {
     }
 
     fn node_at(&mut self, inode: u64) -> Result<Node, ReadError> {
-        self.inode(inode)
+        // The record was held to the listed ranges on the way down.
+        let asks = self.container.ask(false);
+        let node = self.inode(inode);
+        self.container.ask(asks);
+        node
     }
 
     fn is_directory(&self, node: &Node) -> bool {
@@ -4263,7 +4732,7 @@ impl<R: Read + Seek> crate::walk::Walk for Reader<R> {
     /// lenient one, which goes on without it.
     fn resolve(&mut self, pending: Unvisited) -> Result<Option<WalkEntry>, ReadError> {
         let (path, (inode, named_in, _)) = pending.into_joined();
-        let node = match self.inode(inode) {
+        let node = match self.inode_reached(inode, Some(&path)) {
             Ok(node) => node,
             Err(err) if leads_nowhere(&err) => {
                 let severity = classify(&err).1;
@@ -4335,6 +4804,10 @@ impl From<ReadError> for TreeError {
             | ReadError::UnhashedNames { .. }
             | ReadError::UnsupportedCompression { .. }
             | ReadError::UnsupportedChunk { .. } => TreeError::Unsupported {
+                family: Family::Apfs,
+                detail: err.to_string(),
+            },
+            ReadError::BadRange(_) => TreeError::BadRange {
                 family: Family::Apfs,
                 detail: err.to_string(),
             },
@@ -8841,7 +9314,14 @@ mod tests {
     fn every_record(image: Vec<u8>) -> Result<(), ReadError> {
         let mut reader = Reader::open(Cursor::new(image))?;
         let tree = reader.fs_tree;
-        btree::for_each(&mut reader.container, &tree, &mut |_, _| Ok(true))
+        btree::for_each_from(
+            &mut reader.container,
+            &tree,
+            &|_| Ok(std::cmp::Ordering::Greater),
+            usize::MAX,
+            &mut |_, _| Ok(true),
+        )
+        .map(drop)
     }
 
     /// Swap the `size`-byte table entries `a` and `b` of the node at block `at`.
@@ -9117,7 +9597,7 @@ mod tests {
             forge.settle();
             let mut reader = lenient(forge.image());
             let root_node = reader.root().unwrap();
-            let (stored, misfiled) = reader.stored_entries(&root_node).unwrap();
+            let (stored, misfiled) = reader.stored_entries(&root_node, None).unwrap();
             assert_eq!(
                 stored.iter().filter(|e| e.name == b"x").count(),
                 2,
@@ -10004,10 +10484,16 @@ mod tests {
         let mut reader = Reader::open(Cursor::new(image.to_vec())).expect("opens");
         let tree = reader.fs_tree;
         let mut keys = Vec::new();
-        btree::for_each(&mut reader.container, &tree, &mut |key, _| {
-            keys.push(key.to_vec());
-            Ok(true)
-        })
+        btree::for_each_from(
+            &mut reader.container,
+            &tree,
+            &|_| Ok(std::cmp::Ordering::Greater),
+            usize::MAX,
+            &mut |key, _| {
+                keys.push(key.to_vec());
+                Ok(true)
+            },
+        )
         .expect("walks");
         keys
     }

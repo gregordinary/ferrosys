@@ -61,6 +61,7 @@ use tar::{Builder, EntryType, Header};
 
 use crate::acl::Acl;
 use crate::archive::ArchiveError;
+use crate::bad_ranges::RangesMet;
 use crate::fidelity::{Direction, FidelityReport, Property, Synthesis};
 use crate::source::Metadata;
 use crate::time::Timestamp;
@@ -174,13 +175,15 @@ impl<W: Write> ArchiveSink<W> {
         walk_contents(tree, |tree, entry, reached| -> Result<(), ArchiveError> {
             let before = tree.passed_deviations().met();
             let member = Member::of(tree, entry, &mut named, &synthesis, &mut fidelity)?;
-            self.append(tree, &member)?;
+            let mut bad = RangesMet::new();
+            self.append(tree, &member, &mut bad)?;
             if reached || tree.passed_deviations().met() != before {
                 fidelity.note_read_past(match member.path.as_slice() {
                     b"" => b"/",
                     path => path,
                 });
             }
+            fidelity.note_bad_ranges(&member.path, &bad);
             Ok(())
         })?;
 
@@ -230,7 +233,14 @@ impl<W: Write> ArchiveSink<W> {
     ///
     /// The records go first because that is where they apply — an `x` header describes the
     /// entry that follows it.
-    fn append<T: FsTree>(&mut self, tree: &mut T, m: &Member<T::Node>) -> Result<(), ArchiveError> {
+    ///
+    /// `bad` is given the parts of its body that came from the reader's listed ranges.
+    fn append<T: FsTree>(
+        &mut self,
+        tree: &mut T,
+        m: &Member<T::Node>,
+        bad: &mut RangesMet,
+    ) -> Result<(), ArchiveError> {
         let name = member_name(&m.path, matches!(m.kind, NodeKind::Directory));
 
         let entry_type = if m.hardlink.is_some() {
@@ -353,7 +363,10 @@ impl<W: Write> ArchiveSink<W> {
         let mut body =
             std::io::BufReader::with_capacity(window, NodeData::new(tree, &m.node, size));
         match self.builder.append(&header, &mut body) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                *bad = body.into_inner().bad;
+                Ok(())
+            }
             // The filesystem's own verdict, kept beside the I/O error it had to travel as,
             // so a file the image cannot yield is the image's failure and not the
             // destination's.
@@ -411,6 +424,8 @@ struct NodeData<'a, T: FsTree> {
     /// `tar` reads a zero as the end of the body and pads to the bytes it copied, so a short
     /// body is an error here and not an end.
     short: bool,
+    /// The parts of the body that came from the reader's listed ranges.
+    bad: RangesMet,
 }
 
 impl<'a, T: FsTree> NodeData<'a, T> {
@@ -422,6 +437,7 @@ impl<'a, T: FsTree> NodeData<'a, T> {
             size,
             failed: None,
             short: false,
+            bad: RangesMet::new(),
         }
     }
 }
@@ -442,6 +458,7 @@ impl<T: FsTree> Read for NodeData<'_, T> {
             Part::Content,
             self.offset,
             &mut buf[..want],
+            &mut self.bad,
         ) {
             Ok(filled) => filled,
             Err(e) => {

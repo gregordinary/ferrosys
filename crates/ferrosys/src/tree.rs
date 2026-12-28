@@ -21,6 +21,7 @@
 //! [`synthesized`](Attributes::synthesized), so a sink records what was invented without
 //! knowing which family invented it.
 
+use crate::bad_ranges::RangesMet;
 use crate::fidelity::{Property, Synthesis};
 use crate::finding::{Family, PassedDeviations};
 use crate::source::Metadata;
@@ -92,6 +93,19 @@ pub enum TreeError {
         /// The family whose reader refused.
         family: Family,
         /// That reader's own message.
+        detail: String,
+    },
+    /// What was asked for lies in one of the [`BadRanges`](crate::BadRanges) the reader was
+    /// opened with, and the reader is strict.
+    ///
+    /// A statement about where the bytes came from, by the caller's own list, and no verdict
+    /// on the filesystem.
+    #[error("{family} filesystem over a bad range: {detail}", family = .family.as_str())]
+    #[non_exhaustive]
+    BadRange {
+        /// The family whose reader refused.
+        family: Family,
+        /// That reader's own message, naming the bytes of the image.
         detail: String,
     },
     /// A read or an extraction would have exceeded a bound: one the caller set, through
@@ -1074,15 +1088,23 @@ const SALVAGE: usize = 4096;
 /// What it cannot give is found a piece at a time, and a piece that does not read is taken
 /// again a [unit](FsTree::content_unit) at a time, so zeros stand for the units the image does
 /// not give and for no unit it does.
+///
+/// `bad` takes in the parts of what `buf` holds that came from the reader's
+/// [`BadRanges`](crate::BadRanges), the zeros among them that stand for what a listed byte kept
+/// from being read.
 pub(crate) fn read_part<T: FsTree>(
     tree: &mut T,
     node: &T::Node,
     part: Part,
     offset: u64,
     buf: &mut [u8],
+    bad: &mut RangesMet,
 ) -> Result<usize, TreeError> {
     match part.read(tree, node, offset, buf) {
-        Ok(filled) => return Ok(filled),
+        Ok(filled) => {
+            take_bad(tree, bad);
+            return Ok(filled);
+        }
         Err(error) => tree.read_on_past(error)?,
     }
     // The run failed as one, for any part of it. A piece at a time keeps the parts that read.
@@ -1091,22 +1113,32 @@ pub(crate) fn read_part<T: FsTree>(
         .clamp(1, SALVAGE);
     let mut at = offset;
     for piece in buf.chunks_mut(SALVAGE) {
-        if !salvage(tree, node, part, at, piece)? {
+        if !salvage(tree, node, part, at, piece, bad)? {
             if unit < piece.len() {
                 let mut from = at;
                 for unit in piece.chunks_mut(unit) {
-                    if !salvage(tree, node, part, from, unit)? {
+                    if !salvage(tree, node, part, from, unit, bad)? {
+                        take_bad(tree, bad);
                         unit.fill(0);
                     }
                     from += unit.len() as u64;
                 }
             } else {
+                take_bad(tree, bad);
                 piece.fill(0);
             }
         }
         at += piece.len() as u64;
     }
     Ok(buf.len())
+}
+
+/// Take what the read `tree` made last took from its listed ranges into `bad`.
+fn take_bad<T: FsTree>(tree: &T, bad: &mut RangesMet) {
+    let met = tree.passed_deviations().bad_content();
+    if !met.is_empty() {
+        bad.add_all(met);
+    }
 }
 
 /// Fill `buf` from `offset` in `part` of `node`, zeros past where it ends, and say whether it
@@ -1118,15 +1150,30 @@ fn salvage<T: FsTree>(
     part: Part,
     offset: u64,
     buf: &mut [u8],
+    bad: &mut RangesMet,
 ) -> Result<bool, TreeError> {
     match part.read(tree, node, offset, buf) {
         Ok(filled) => {
+            take_bad(tree, bad);
             buf[filled..].fill(0);
             Ok(true)
         }
         Err(TreeError::Malformed { .. }) => Ok(false),
         Err(error) => Err(error),
     }
+}
+
+/// What a lenient read of a file went on past, as [`write_content`] answers it: nothing, for a
+/// file handed out as a strict read hands it out.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+#[non_exhaustive]
+pub struct ContentRead {
+    /// Whether any of it was read by going on past what a strict read stops at, a listed range
+    /// among them.
+    pub read_past: bool,
+    /// The parts of the file that came from the [`BadRanges`](crate::BadRanges) the reader was
+    /// opened with, counted from the file's start.
+    pub bad_ranges: RangesMet,
 }
 
 /// Write the content of the regular file `node`, which `size` is the length of, to `out`.
@@ -1136,7 +1183,8 @@ fn salvage<T: FsTree>(
 /// filesystem does not hold, `out` takes the file's whole length, and
 /// [`passed_deviations`](FsTree::passed_deviations) says what was gone past.
 ///
-/// Returns whether any of it was read by going on past a deviation.
+/// What it returns says which of the bytes came from the reader's
+/// [`BadRanges`](crate::BadRanges), and whether any was read by going on past a deviation.
 ///
 /// # Errors
 ///
@@ -1148,7 +1196,7 @@ pub fn write_content<T: FsTree>(
     node: &T::Node,
     size: u64,
     out: &mut (impl std::io::Write + ?Sized),
-) -> Result<bool, TreeError> {
+) -> Result<ContentRead, TreeError> {
     write_part(tree, node, Part::Content, size, out)
 }
 
@@ -1172,14 +1220,15 @@ pub(crate) fn write_part<T: FsTree>(
     part: Part,
     size: u64,
     out: &mut (impl std::io::Write + ?Sized),
-) -> Result<bool, TreeError> {
+) -> Result<ContentRead, TreeError> {
     let before = tree.passed_deviations().met();
+    let mut bad_ranges = RangesMet::new();
     let window = usize::try_from(size).unwrap_or(usize::MAX).min(BODY_WINDOW);
     let mut buf = vec![0u8; window];
     let mut at = 0u64;
     while at < size {
         let want = usize::try_from(size - at).unwrap_or(usize::MAX).min(window);
-        let filled = read_part(tree, node, part, at, &mut buf[..want])?;
+        let filled = read_part(tree, node, part, at, &mut buf[..want], &mut bad_ranges)?;
         if filled == 0 {
             return Err(TreeError::Malformed {
                 family: tree.family(),
@@ -1195,7 +1244,10 @@ pub(crate) fn write_part<T: FsTree>(
         })?;
         at += filled as u64;
     }
-    Ok(tree.passed_deviations().met() != before)
+    Ok(ContentRead {
+        read_past: tree.passed_deviations().met() != before,
+        bad_ranges,
+    })
 }
 
 /// What [`survey`] found a tree to hold.
@@ -1520,7 +1572,7 @@ mod tests {
         ] {
             let (past, out, kept) = written_in(unit, ReadPolicy::Lenient, malformed.clone());
             assert_eq!(
-                (past, kept),
+                (past.map(|past| past.read_past), kept),
                 (Ok(true), 1),
                 "one run of bytes is one account of it"
             );

@@ -383,6 +383,10 @@ impl<R: Read + Seek> Container<R> {
     /// crate reads are walked. What a volume holds is its own scan's to judge
     /// ([`Reader::scan`](super::Reader::scan)), which makes these checks as well: this is the
     /// scan of a container none of whose volumes a reader opens, or the one asked for does not.
+    ///
+    /// It is of the image as it stands, whatever [`BadRanges`](crate::BadRanges) the reader was
+    /// opened with, and says so in
+    /// [`bad_ranges_unasked`](crate::ScanReport::bad_ranges_unasked).
     pub fn scan(&mut self) -> ScanReport {
         self.set_scanning(true);
         let mut scan = Scan::new(self.limits().max_findings, self.block_size());
@@ -393,7 +397,7 @@ impl<R: Read + Seek> Container<R> {
         self.hold_account(&mut scan, largest);
         super::space::check(self, &mut scan);
         self.set_scanning(false);
-        scan.finish()
+        scan.finish().leaving(self.listed())
     }
 
     /// Walk the container's object map whole, or the volume's whose mapping tree is `volume`,
@@ -540,7 +544,8 @@ pub(super) fn classify(err: &ReadError) -> (Category, Severity, Option<u64>) {
         ReadError::BadExtent { block, .. } => (Category::Record, Severity::Structural, *block),
         ReadError::RepeatedDirectory { .. }
         | ReadError::RepeatedName { .. }
-        | ReadError::MisplacedDirectory { .. } => (Category::Record, Severity::Integrity, None),
+        | ReadError::MisplacedDirectory { .. }
+        | ReadError::BadRange(_) => (Category::Record, Severity::Integrity, None),
         _ => (Category::Record, Severity::Structural, None),
     }
 }

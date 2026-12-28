@@ -2122,7 +2122,8 @@ assert doc["identifier"] == "f0e17055-0000-4000-8000-000000000000", doc["identif
 assert doc["findings"]["clean"] is True, doc["findings"]
 assert doc["findings"]["findings"] == [], doc["findings"]
 assert doc["findings"]["source_failures"] == [], doc["findings"]
-assert doc["findings"]["schema"] == 3, doc["findings"]
+assert doc["findings"]["schema"] == 4, doc["findings"]
+assert doc["findings"]["bad_ranges_unasked"] is False, doc["findings"]
 # The body is entirely ext's own, and a later family adds one beside it.
 ext = doc["ext"]
 sb = ext["superblock"]
@@ -13398,6 +13399,10 @@ impl AsItWas {
 /// block of group 1, after the boot block and one group of 8192.
 const EXT_COPY: &str = "8389632";
 
+/// The list of bad ranges [`every_read`] names: every byte there can be, so that each read says
+/// what it took of them.
+const EVERY_BYTE_BAD: &str = "bad";
+
 /// Every way the three reading commands read an image, as the arguments beside it. `out` is
 /// where a mode that writes a file or a tree writes it, `family` the image's own, and `file` a
 /// file it holds.
@@ -13435,6 +13440,7 @@ fn every_read(family: &str, file: &str, out: &Path) -> Vec<Vec<String>> {
     }
 
     let (tar, manifest) = (named("tree.tar"), named("manifest"));
+    let bad = named(EVERY_BYTE_BAD);
     for strict in [&[][..], &["--strict"]] {
         let mut extract = |argv: &[&str]| read(&[&["extract"], strict, argv].concat());
         extract(&["--list"]);
@@ -13450,6 +13456,8 @@ fn every_read(family: &str, file: &str, out: &Path) -> Vec<Vec<String>> {
         extract(&["--check-manifest", &manifest]);
         extract(&["--digest", "md5,sha1", "--manifest", &manifest, "--force"]);
         extract(&["--digest", "md5", "--list", "--bodyfile"]);
+        extract(&["--bad-ranges", &bad, "--to-tar", &tar]);
+        extract(&["--bad-ranges", &bad, "--manifest", &manifest, "--force"]);
         #[cfg(any(target_os = "linux", target_os = "android"))]
         extract(&[
             "--to-dir",
@@ -13513,6 +13521,11 @@ fn read_every_way(name: &str, family: &str, image: &Path) {
         .find(|line| line.starts_with('-'))
         .and_then(|line| line.split_whitespace().last())
         .unwrap_or_else(|| panic!("{name}: no file in\n{listing}"));
+    std::fs::write(
+        out.path().join(EVERY_BYTE_BAD),
+        format!("0 {} failed\n", u64::MAX),
+    )
+    .expect("write the list");
     for argv in every_read(family, file, out.path()) {
         let mut argv: Vec<&str> = argv.iter().map(String::as_str).collect();
         argv.push(path);
@@ -13655,5 +13668,433 @@ fn every_option_of_a_reading_command_is_among_the_reads_held_to_leave_the_image(
                 "{command} {option}: no read of an image is run with it"
             );
         }
+    }
+}
+
+/// The bytes of two files of [`with_bad_ranges`], each unlike the other everywhere.
+fn listed_files() -> [(&'static str, Vec<u8>); 2] {
+    let of = |salt: u32| {
+        (0..20_000u32)
+            .flat_map(|n| (n.wrapping_mul(2_654_435_761) ^ salt).to_le_bytes())
+            .collect()
+    };
+    [("a.bin", of(1)), ("b.bin", of(2))]
+}
+
+/// The place in `image` of the 512 bytes of `content` from `from` on, which it holds once.
+fn stored_at(image: &[u8], content: &[u8], from: usize) -> usize {
+    let mut found = (0..image.len() - 511)
+        .step_by(512)
+        .filter(|&at| image[at..at + 512] == content[from..from + 512]);
+    let at = found.next().expect("the image holds the sector");
+    assert_eq!(found.next(), None, "once");
+    at
+}
+
+/// `family` of [`every_family`] holding [`listed_files`], and a list of four ranges: the sector
+/// 1024 bytes into the first file, the halves of the one 8192 bytes into it, and one no file has.
+fn with_bad_ranges(dir: &tempfile::TempDir, family: &str, options: &[&str]) -> (PathBuf, PathBuf) {
+    let archive = at(dir, &format!("{family}.tar"));
+    std::fs::write(&archive, archive_of(&listed_files())).expect("write");
+    let image = at(dir, &format!("{family}.img"));
+    let out = format_with(family, options, &archive, &[], &image);
+    assert_eq!(code(&out), OK, "{}", String::from_utf8_lossy(&out.stderr));
+    let bytes = std::fs::read(&image).expect("read the image");
+    let content = &listed_files()[0].1;
+    let (one, two) = (
+        stored_at(&bytes, content, 1024),
+        stored_at(&bytes, content, 8192),
+    );
+    let list = at(dir, &format!("{family}.bad"));
+    let text = format!(
+        "# what the imager could not read\n{} 512 unused\n{one} 512 failed\n\
+         {} 256 failed\n{two} 256 not-tried\n",
+        bytes.len() - 512 * 40,
+        two + 256,
+    );
+    std::fs::write(&list, text).expect("write the list");
+    (image, list)
+}
+
+#[test]
+fn a_file_read_from_bad_ranges_is_named_with_its_parts_in_every_family() {
+    let dir = scratch();
+    let parts = "read from bad ranges: 512 bytes at 1024 (failed), 256 bytes at 8448 (failed), \
+                 256 bytes at 8192 (not-tried)";
+    for (family, options) in every_family() {
+        let (image, list) = with_bad_ranges(&dir, family, &options);
+        let i = image.to_str().expect("a text path");
+        let l = list.to_str().expect("a text path");
+        let run = |argv: &[&str]| {
+            let out = run(&[&["extract", i, "--bad-ranges", l], argv].concat());
+            let said = String::from_utf8_lossy(&out.stderr).into_owned();
+            (code(&out), out.stdout, said)
+        };
+        let closing =
+            |read: u64| format!("{l} lists 4 ranges: {read} of the bytes listed were read\n");
+        let named = |said: &str, path: &str| {
+            assert!(
+                said.contains(&format!("{path}: {parts}\n")),
+                "{family}: {said}"
+            );
+            assert!(said.contains(&closing(1024)), "{family}: {said}");
+            assert!(!said.contains("b.bin"), "{family}: {said}");
+        };
+
+        // The bytes come out as the image has them, whichever way they do.
+        let (status, stdout, said) = run(&["--to-tar", "-"]);
+        assert_eq!(status, DEVIATED, "{family}: {said}");
+        named(&said, "/a.bin");
+        let mut members = 0;
+        for entry in tar::Archive::new(&stdout[..]).entries().expect("entries") {
+            let mut entry = entry.expect("an entry");
+            let path = entry.path().expect("a path").display().to_string();
+            let mut body = Vec::new();
+            std::io::Read::read_to_end(&mut entry, &mut body).expect("read a member");
+            for (name, content) in listed_files() {
+                if path.ends_with(name) {
+                    assert!(body == content, "{family}: {name}");
+                    members += 1;
+                }
+            }
+        }
+        assert_eq!(members, 2, "{family}");
+        let (status, stdout, said) = run(&["--cat", "/a.bin"]);
+        assert_eq!(status, DEVIATED, "{family}: {said}");
+        assert!(stdout == listed_files()[0].1, "{family}");
+        named(&said, "/a.bin");
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let tree = at(&dir, &format!("{family}.tree"));
+            let (status, _, said) = run(&[
+                "--to-dir",
+                tree.to_str().expect("a text path"),
+                "--skip-privileged",
+                "--skip-unsupported",
+            ]);
+            assert_eq!(status, DEVIATED, "{family}: {said}");
+            named(&said, "/a.bin");
+        }
+        let (status, _, said) = run(&["--list", "--bodyfile", "--digest", "md5"]);
+        assert_eq!(status, DEVIATED, "{family}: {said}");
+        named(&said, "/a.bin");
+
+        // A file with no part listed, and a listing, read none of them.
+        for argv in [&["--cat", "/b.bin"][..], &["--list"]] {
+            let (status, _, said) = run(argv);
+            assert_eq!(status, OK, "{family}: {said}");
+            assert!(!said.contains("bad ranges: "), "{family}: {said}");
+            assert!(said.contains(&closing(0)), "{family}: {said}");
+        }
+
+        // `--strict` refuses the file, naming the first of the bytes, and gives the other.
+        let (status, _, said) = run(&["--strict", "--to-tar", "-"]);
+        assert_eq!(status, IMAGE_BAD, "{family}: {said}");
+        assert!(said.contains("listed as bad: failed"), "{family}: {said}");
+        assert_eq!(run(&["--strict", "--cat", "/b.bin"]).0, OK, "{family}");
+
+        // The manifest holds the parts of the one file, the list by its digest, and the count.
+        let manifest = at(&dir, &format!("{family}.jsonl"));
+        let m = manifest.to_str().expect("a text path");
+        let (status, _, said) = run(&["--manifest", m]);
+        assert_eq!(status, DEVIATED, "{family}: {said}");
+        named(&said, "/a.bin");
+        let text = std::fs::read_to_string(&manifest).expect("read the manifest");
+        let lines: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains("bad_ranges\":["))
+            .collect();
+        assert_eq!(lines.len(), 1, "{family}: {text}");
+        assert!(
+            lines[0].contains(
+                "\"bad_ranges\":[{\"offset\":1024,\"length\":512,\"why\":\"failed\"},\
+                 {\"offset\":8448,\"length\":256,\"why\":\"failed\"},\
+                 {\"offset\":8192,\"length\":256,\"why\":\"not-tried\"}]"
+            ) && lines[0].contains("a.bin")
+                && lines[0].contains("\"read_past\":true"),
+            "{family}: {}",
+            lines[0]
+        );
+        let held = std::fs::read(&list).expect("read the list");
+        let digest = format!(
+            "{{\"bad_ranges\":{{\"bytes\":{},\"sha256\":\"{}\"}}}}",
+            held.len(),
+            sha256_hex(&held)
+        );
+        assert!(text.lines().any(|l| l == digest), "{family}: {text}");
+        assert!(text.contains("\"bad_bytes\":1024"), "{family}: {text}");
+        let (status, _, said) = run(&["--check-manifest", m]);
+        assert_eq!(status, DEVIATED, "{family}: {said}");
+        assert!(!said.contains("differs"), "{family}: {said}");
+    }
+}
+
+#[test]
+fn a_list_of_bad_ranges_counts_from_the_start_of_the_image_file() {
+    let dir = scratch();
+    let (family, options) = every_family()[0].clone();
+    let (image, _) = with_bad_ranges(&dir, family, &options);
+    let content = &listed_files()[0].1;
+    let fs = std::fs::read(&image).expect("read the image");
+    let mut disk = vec![0u8; 1 << 20];
+    put_mbr(&mut disk[..512], 2048, (fs.len() / 512) as u32);
+    disk.extend_from_slice(&fs);
+    let path = at(&dir, "disk.img");
+    std::fs::write(&path, &disk).expect("write the disk");
+    let list = at(&dir, "disk.bad");
+    // More parts than a line names, one of them the file's last bytes.
+    let mut text = String::new();
+    for from in (0..6 * 4096).step_by(4096) {
+        text += &format!("{} 100 failed\n", stored_at(&disk, content, from));
+    }
+    let end = stored_at(&disk, content, content.len() - 128 - 512 - 512) + 1024;
+    text += &format!("{end} 512 failed\n");
+    std::fs::write(&list, text).expect("write the list");
+    let (d, l) = (path.to_str().expect("text"), list.to_str().expect("text"));
+    for span in [&["--partition", "1"][..], &["--offset", "1048576"]] {
+        let argv = [&["extract", d, "--bad-ranges", l, "--cat", "/a.bin"], span].concat();
+        let out = run(&argv);
+        assert_eq!(code(&out), DEVIATED);
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            said.contains(
+                "/a.bin: read from bad ranges: 100 bytes at 0 (failed), 100 bytes at 4096 \
+                 (failed), 100 bytes at 8192 (failed), 100 bytes at 12288 (failed), and 3 more \
+                 parts\n"
+            ),
+            "{said}"
+        );
+        assert!(
+            said.contains("lists 7 ranges: 728 of the bytes listed were read"),
+            "{said}"
+        );
+    }
+}
+
+#[test]
+fn a_file_no_path_leads_to_is_named_by_its_bad_ranges_too() {
+    let dir = scratch();
+    let content = &listed_files()[0].1;
+    // An ext4 whose root directory's inode is lost, and a FAT32 with the file deleted.
+    let families = every_family();
+    let (image, list) = with_bad_ranges(&dir, families[0].0, &families[0].1);
+    let mut bytes = std::fs::read(&image).expect("read the image");
+    let root = inode_table_offset(&bytes) + 256;
+    bytes[root..root + 256].fill(0xee);
+    std::fs::write(&image, bytes).expect("write the image");
+    let (fat, fat_list) = with_bad_ranges(&dir, families[1].0, &families[1].1);
+    let mut volume = Fat32::read(&fat);
+    let entry = volume.entry(b"A       BIN");
+    let clusters = content.len().div_ceil(usize::from(volume.bytes[13]) * 512);
+    let first = volume.first(entry);
+    volume.delete(entry, first, clusters as u32);
+    std::fs::write(&fat, &volume.bytes).expect("write the image");
+    for (image, list, how) in [(image, list, "--unreached"), (fat, fat_list, "--deleted")] {
+        let (i, l) = (image.to_str().expect("text"), list.to_str().expect("text"));
+        let out = run(&["extract", i, how, "--bad-ranges", l, "--to-tar", "-"]);
+        assert_eq!(code(&out), DEVIATED);
+        let said = String::from_utf8_lossy(&out.stderr);
+        let named: Vec<&str> = said
+            .lines()
+            .filter(|l| l.contains("read from bad ranges: "))
+            .collect();
+        assert_eq!(named.len(), 1, "{how}: {said}");
+        assert!(
+            named[0].contains("512 bytes at 1024 (failed), 256 bytes at 8448 (failed)"),
+            "{how}: {said}"
+        );
+        assert!(
+            said.contains("1024 of the bytes listed were read"),
+            "{said}"
+        );
+    }
+}
+
+/// A sector of a FAT volume's first table that is lost and listed costs no file. The run says that
+/// another copy was read and exits 0, and one whose second table is not the first's says that.
+#[test]
+fn a_fat_volumes_second_table_is_read_where_the_first_is_in_a_bad_range() {
+    let dir = scratch();
+    let families = every_family();
+    let (image, list) = with_bad_ranges(&dir, families[1].0, &families[1].1);
+    let mut volume = Fat32::read(&image);
+    let tables = volume.tables.clone();
+    let first = volume.first(volume.entry(b"A       BIN"));
+    volume.bytes[tables[0]..tables[0] + 512].fill(0);
+    std::fs::write(&image, &volume.bytes).expect("write the image");
+    std::fs::write(&list, format!("{} 512 failed\n", tables[0])).expect("write the list");
+    let (i, l) = (image.to_str().expect("text"), list.to_str().expect("text"));
+    let manifest = at(&dir, "second.jsonl");
+    let m = manifest.to_str().expect("a text path");
+    let run = |argv: &[&str]| {
+        let out = run(&[&["extract", i, "--bad-ranges", l], argv].concat());
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        (code(&out), out.stdout, said)
+    };
+    for how in [&[][..], &["--strict"]] {
+        let (status, stdout, said) = run(&[&["--cat", "/a.bin"], how].concat());
+        assert_eq!(status, OK, "{said}");
+        assert!(stdout == listed_files()[0].1, "the file whole");
+        assert!(
+            said.contains(
+                "0 of the bytes listed were read, and another copy was read in place of "
+            ),
+            "{said}"
+        );
+        assert!(!said.contains("bad ranges: "), "{said}");
+        let (status, _, said) = run(&[&["--manifest", m, "--force"], how].concat());
+        assert_eq!(status, OK, "{said}");
+        let text = std::fs::read_to_string(&manifest).expect("read the manifest");
+        assert!(text.contains("\"spared_bytes\":"), "{text}");
+        assert!(!text.contains("\"bad_bytes\""), "{text}");
+    }
+
+    // An entry of the second table's next sector, which is listed in neither.
+    volume.bytes[tables[1] + 512] ^= 1;
+    std::fs::write(&image, &volume.bytes).expect("write the image");
+    let (status, stdout, said) = run(&["--cat", "/a.bin"]);
+    assert_eq!(status, DEVIATED, "{said}");
+    assert!(
+        stdout == listed_files()[0].1 && first < 128,
+        "the file whole"
+    );
+    assert!(
+        said.contains("table 1 is read where bad ranges take in table 0, so what is read by it may be out of date"),
+        "{said}"
+    );
+    assert_eq!(run(&["--strict", "--cat", "/a.bin"]).0, IMAGE_BAD);
+}
+
+/// A directory whose block is in the list is named by every run that reads its names, and a
+/// strict one refuses it.
+#[test]
+fn a_directory_in_a_bad_range_is_named_with_what_may_be_missing() {
+    let dir = scratch();
+    let families = every_family();
+    // The bytes of each file's name as its directory holds them, and what the directory is
+    // called there. A directory of a FAT or exFAT volume is read as far as the slot that ends it.
+    let forms: [(&str, [&[u8]; 2], &str); 5] = [
+        ("ext4", [b"a.bin", b"b.bin"], "block is read from the 512"),
+        (
+            "fat32",
+            [b"A       BIN", b"B       BIN"],
+            "storage is read from the ",
+        ),
+        (
+            "exfat",
+            [b"a\0.\0b\0i\0n\0", b"b\0.\0b\0i\0n\0"],
+            "storage is read from the ",
+        ),
+        ("btrfs", [b"a.bin", b"b.bin"], "storage is read from the "),
+        ("apfs", [b"a.bin", b"b.bin"], "storage is read from the "),
+    ];
+    for (family, names, what) in forms {
+        let (_, options) = families
+            .iter()
+            .find(|(held, _)| *held == family)
+            .expect("a family");
+        let (image, list) = with_bad_ranges(&dir, family, options);
+        let bytes = std::fs::read(&image).expect("read the image");
+        // The sector that holds both names, and in a btrfs, which keeps its metadata twice, each
+        // copy of it.
+        let holds = |sector: &[u8], name: &[u8]| sector.windows(name.len()).any(|at| at == name);
+        let places: Vec<usize> = (0..bytes.len() / 512)
+            .filter(|n| {
+                names
+                    .iter()
+                    .all(|name| holds(&bytes[n * 512..][..512], name))
+            })
+            .map(|n| n * 512)
+            .collect();
+        let copies = if family == "btrfs" { 2 } else { 1 };
+        assert_eq!(places.len(), copies, "{family}: the root's storage");
+        let text: String = places
+            .iter()
+            .map(|at| format!("{at} 512 failed\n"))
+            .collect();
+        std::fs::write(&list, text).expect("write the list");
+        let (i, l) = (
+            image.to_str().expect("a text path"),
+            list.to_str().expect("a text path"),
+        );
+        let begins = format!("/: the directory's {what}");
+        let ends = " of the image, which are listed as bad: failed, so files may be missing from \
+                    this directory";
+        // The bytes a line names are in the first sector listed, and those of a btrfs are the
+        // record's own.
+        let names_it = |line: &str| {
+            let at = line.split_once(&begins).and_then(|(_, rest)| {
+                let (_, at) = rest.strip_suffix(ends)?.split_once(" at ")?;
+                at.parse::<usize>().ok()
+            });
+            at.is_some_and(|at| (places[0]..places[0] + 512).contains(&at))
+        };
+        for argv in [&["--list"][..], &["--to-tar", "-"], &["--manifest", "-"]] {
+            let run =
+                |more: &[&str]| run(&[&["extract", i, "--bad-ranges", l], argv, more].concat());
+            let out = run(&[]);
+            let text = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(code(&out), DEVIATED, "{family}: {argv:?}: {text}");
+            assert!(text.lines().any(names_it), "{family}: {argv:?}: {text}");
+            // The entry that places a FAT or exFAT file is in its directory, and a small btrfs
+            // keeps a file's inode beside its name, so its content is in doubt where a run reads
+            // any.
+            let whole = text.contains("/a.bin: read from bad ranges: ");
+            let reads = argv[0] != "--list" && family != "ext4";
+            assert_eq!(whole, reads, "{family}: {argv:?}: {text}");
+            let refused = run(&["--strict"]);
+            let text = String::from_utf8_lossy(&refused.stderr);
+            assert_ne!(code(&refused), OK, "{family}: {argv:?}: {text}");
+            assert!(
+                text.contains("over a bad range"),
+                "{family}: {argv:?}: {text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_list_that_is_no_list_of_ranges_is_refused_before_anything_is_written() {
+    let dir = scratch();
+    let (family, options) = every_family()[0].clone();
+    let (image, list) = with_bad_ranges(&dir, family, &options);
+    let i = image.to_str().expect("text");
+    let wrong = at(&dir, "wrong.bad");
+    std::fs::write(&wrong, "0 512 failed\n512 x failed\n").expect("write");
+    let tar = at(&dir, "out.tar");
+    let t = tar.to_str().expect("text");
+    let extract = |list: &Path, to: &str| {
+        let list = list.to_str().expect("text");
+        let out = run(&["extract", i, "--bad-ranges", list, "--to-tar", to]);
+        (
+            code(&out),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let (status, said) = extract(&wrong, t);
+    assert_eq!(status, OPERATIONAL, "{said}");
+    assert!(
+        said.contains("wrong.bad: line 2: the length is not"),
+        "{said}"
+    );
+    let (status, said) = extract(&at(&dir, "none.bad"), t);
+    assert_eq!(status, OPERATIONAL, "{said}");
+    assert!(said.contains("none.bad"), "{said}");
+    assert!(!tar.exists(), "nothing is written");
+    // The list is read, so it is no place to write, whatever `--force` says.
+    let held = std::fs::read(&list).expect("read the list");
+    let l = list.to_str().expect("text");
+    let (status, said) = extract(&list, l);
+    assert_eq!(status, OPERATIONAL, "{said}");
+    let out = run(&["extract", i, "--bad-ranges", l, "--manifest", l, "--force"]);
+    assert_eq!(code(&out), OPERATIONAL);
+    assert_eq!(std::fs::read(&list).expect("read the list"), held);
+    // The option is a way of reading files out, and no other command takes it.
+    for command in ["inspect", "detect"] {
+        assert_eq!(
+            code(&run(&[command, i, "--bad-ranges", l])),
+            USAGE,
+            "{command}"
+        );
     }
 }

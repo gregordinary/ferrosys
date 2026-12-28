@@ -80,6 +80,10 @@ pub(crate) trait Log {
     fn locate(&mut self, n: u32) -> Result<u64, ReadError>;
     /// The bytes of log block `n`, as the image holds them.
     fn read(&mut self, n: u32) -> Result<Vec<u8>, ReadError>;
+    /// [`read`](Self::read), for a block that says what the log holds and where it ends.
+    fn read_record(&mut self, n: u32) -> Result<Vec<u8>, ReadError> {
+        self.read(n)
+    }
 }
 
 /// What a recovery would apply: for each home block, where the copy it takes sits.
@@ -495,7 +499,7 @@ fn scan(
         if visited > span {
             break;
         }
-        let block = log.read(at)?;
+        let block = log.read_record(at)?;
         if block.len() != block_size
             || get_u32_be(&block, 0) != JBD2_MAGIC
             || get_u32_be(&block, 8) != current.sequence

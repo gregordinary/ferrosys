@@ -22,6 +22,7 @@ use std::io::{Read, Write};
 
 pub use check::{ManifestCheck, ManifestDifferences};
 
+use crate::bad_ranges::RangesMet;
 use crate::digest::{Digest, DigestAlgorithm};
 use crate::escape::{hex, printable};
 use crate::fidelity::{Direction, FidelityReport, Property, Synthesis};
@@ -68,7 +69,12 @@ const READ_WINDOW: usize = 1 << 20;
 /// An entry of a tree an image holds says what of it the image did not: `synthesized` names
 /// each property the reader filled from the caller's [`Synthesis`], in the words
 /// [`Property::key`] gives, and `read_past` is `true` where the reader went on past a deviation
-/// from the format to reach the entry or to read it. Each is absent where it says nothing.
+/// from the format to reach the entry or to read it. `bad_ranges` holds the parts of a file's
+/// content that came from the [`BadRanges`](crate::BadRanges) the reader was opened with, by the
+/// word each was listed under and then by place: an `offset` into the file, a `length`, and that
+/// word as `why`. `more_bad_ranges` is `true` where there were more than [`RangesMet::MAX`]. A
+/// compressed form has `fork_bad_ranges` and `more_fork_bad_ranges` for its fork, counted from
+/// the fork's start. Each is absent where it says nothing.
 /// What a caller adds with [`tree_with`](Self::tree_with) comes after them.
 ///
 /// A line is written as it is recorded. A `W` that writes a line in several calls, as a file
@@ -419,13 +425,20 @@ fn each_line<T: FsTree>(
         } = gathered;
         let mut recorded = Recorded::default();
         if let Some(file) = file {
-            let mut taken = |part: Part, len: u64| -> Result<(u64, Taken), TreeError> {
+            let mut taken = |part: Part, len: u64| -> Result<Run, TreeError> {
                 budget.declare(|| tree.family(), &entry.path, len)?;
                 let mut digests = Digests::new(beside);
+                let mut bad_ranges = RangesMet::new();
                 if contents {
-                    read_past |= write_part(tree, &node, part, len, &mut digests)?;
+                    let read = write_part(tree, &node, part, len, &mut digests)?;
+                    read_past |= read.read_past;
+                    bad_ranges = read.bad_ranges;
                 }
-                Ok((len, digests.finish()))
+                Ok(Run {
+                    len,
+                    taken: digests.finish(),
+                    bad_ranges,
+                })
             };
             recorded.content = Some(taken(Part::Content, file.len)?);
             if let Some(len) = file.fork {
@@ -434,6 +447,9 @@ fn each_line<T: FsTree>(
         }
         if read_past {
             fidelity.note_read_past(&entry.path);
+        }
+        if let Some(content) = &recorded.content {
+            fidelity.note_bad_ranges(&entry.path, &content.bad_ranges);
         }
         for &property in &synthesized {
             fidelity.record(Direction::Synthesized, &entry.path, property);
@@ -490,14 +506,53 @@ fn rooted(path: &[u8]) -> Vec<u8> {
     out
 }
 
+/// A run of bytes an entry holds: its length, its digests, and the parts of it that came from
+/// the reader's listed ranges.
+struct Run {
+    len: u64,
+    taken: Taken,
+    bad_ranges: RangesMet,
+}
+
+impl Run {
+    /// One read from a source, which no list says anything of.
+    fn of(content: &FileContent, beside: &[DigestAlgorithm]) -> std::io::Result<Self> {
+        Ok(Self {
+            len: content.len(),
+            taken: digested(content, beside)?,
+            bad_ranges: RangesMet::new(),
+        })
+    }
+
+    /// Write the parts that came from listed ranges into `o`, under `key`, and whether there
+    /// were more of them, where there are any.
+    fn bad_ranges(&self, o: &mut Object<'_>, key: &str) {
+        if self.bad_ranges.is_empty() {
+            return;
+        }
+        let mut a = o.arr(key);
+        for range in self.bad_ranges.iter() {
+            let mut r = a.obj();
+            r.u64("offset", range.offset);
+            r.u64("length", range.length);
+            r.str("why", &range.why);
+            r.end();
+        }
+        a.end();
+        if self.bad_ranges.has_more() {
+            o.bool(&format!("more_{key}"), true);
+        }
+    }
+}
+
 /// What an entry's line records beside the entry itself: what its content and its fork hold,
 /// read by whoever gave the entry, and what of it the image did not hold.
 #[derive(Default)]
 struct Recorded {
     /// A regular file's length and the digests of its content.
-    content: Option<(u64, Taken)>,
+    content: Option<Run>,
     /// The length and digests of the resource fork a compressed file is stored in.
-    fork: Option<(u64, Taken)>,
+    fork: Option<Run>,
     /// The properties a reader filled in rather than read.
     synthesized: Vec<Property>,
     /// Whether a reader went on past a deviation to reach the entry or to read it.
@@ -566,7 +621,7 @@ impl Recorded {
         };
         let mut recorded = Self::default();
         if let EntryKind::File(content) = &entry.kind {
-            recorded.content = Some((content.len(), digested(content, beside).map_err(unread)?));
+            recorded.content = Some(Run::of(content, beside).map_err(unread)?);
         }
         if let Some(fork) = entry
             .darwin
@@ -574,7 +629,7 @@ impl Recorded {
             .and_then(|darwin| darwin.compressed.as_ref())
             .and_then(|form| form.fork.as_ref())
         {
-            recorded.fork = Some((fork.len(), digested(fork, beside).map_err(unread)?));
+            recorded.fork = Some(Run::of(fork, beside).map_err(unread)?);
         }
         Ok(recorded)
     }
@@ -608,9 +663,9 @@ fn entry_line(
     }
     match &entry.kind {
         EntryKind::File(_) => {
-            if let Some((size, taken)) = &recorded.content {
-                x.u64("size", *size);
-                taken.fields(&mut x, "");
+            if let Some(run) = &recorded.content {
+                x.u64("size", run.len);
+                run.taken.fields(&mut x, "");
             }
         }
         EntryKind::Symlink(target) => x.bytes("target", target),
@@ -634,9 +689,10 @@ fn entry_line(
         if let Some(form) = &darwin.compressed {
             let mut c = x.obj("compressed");
             c.str("header", &hex(&form.header));
-            if let Some((size, taken)) = &recorded.fork {
-                c.u64("fork_size", *size);
-                taken.fields(&mut c, "fork_");
+            if let Some(run) = &recorded.fork {
+                c.u64("fork_size", run.len);
+                run.taken.fields(&mut c, "fork_");
+                run.bad_ranges(&mut c, "fork_bad_ranges");
             }
             c.end();
         }
@@ -647,6 +703,9 @@ fn entry_line(
     }
     if recorded.read_past {
         x.bool("read_past", true);
+    }
+    if let Some(run) = &recorded.content {
+        run.bad_ranges(&mut x, "bad_ranges");
     }
     add(&mut x);
     x.end();

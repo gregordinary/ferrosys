@@ -110,6 +110,7 @@ use std::path::{Path, PathBuf};
 
 use rustix::fs::{AtFlags, FileType, Gid, Mode, OFlags, Timespec, Timestamps, Uid};
 
+use crate::bad_ranges::RangesMet;
 use crate::fidelity::{Direction, FidelityReport, Property, Synthesis};
 use crate::host::{Attrs, HostError, fd_path, io_at, list_xattrs};
 use crate::path::{canonical_parts, is_hostile_component};
@@ -409,6 +410,7 @@ impl DirectorySink {
             sink: &self,
             superuser: rustix::process::geteuid().is_root(),
             report: ExtractReport::default(),
+            bad: RangesMet::new(),
             named: FirstNames::new(),
             open: Vec::new(),
             held: Vec::new(),
@@ -518,6 +520,8 @@ struct Extraction<'a> {
     /// set-user-ID and set-group-ID bits.
     superuser: bool,
     report: ExtractReport,
+    /// The parts of the file being written that came from the reader's listed ranges.
+    bad: RangesMet,
     /// The first name to reach each node the walk says has more than one. A later name for
     /// one is a hard link to it.
     named: FirstNames<()>,
@@ -658,6 +662,8 @@ impl Extraction<'_> {
         if reached || tree.passed_deviations().met() != before {
             self.report.fidelity.note_read_past(path);
         }
+        let bad = std::mem::take(&mut self.bad);
+        self.report.fidelity.note_bad_ranges(path, &bad);
     }
 
     /// Record every property the family invented rather than read, so an extraction says
@@ -894,7 +900,14 @@ impl Extraction<'_> {
             let want = usize::try_from(size - offset)
                 .unwrap_or(usize::MAX)
                 .min(window);
-            let filled = read_part(tree, &entry.node, Part::Content, offset, &mut buf[..want])?;
+            let filled = read_part(
+                tree,
+                &entry.node,
+                Part::Content,
+                offset,
+                &mut buf[..want],
+                &mut self.bad,
+            )?;
             if filled == 0 {
                 // Storage ran out with bytes still owed. Stopping quietly here would
                 // leave a host file shorter than the tree records, looking whole —
@@ -1773,6 +1786,7 @@ mod tests {
             sink,
             superuser: false,
             report: ExtractReport::default(),
+            bad: RangesMet::new(),
             named: FirstNames::new(),
             open: Vec::new(),
             held: Vec::new(),

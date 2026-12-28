@@ -31,10 +31,14 @@ use std::ops::ControlFlow;
 use super::super::ondisk::{
     DIR_ENTRY_SIZE, EntryType, FileEntry, FileNameEntry, StreamExtensionEntry, entry_set_checksum,
 };
-use super::{Claim, Node, OnDeviation, ReadError, Reader, Storage, decode_utf16};
+use super::{
+    Anomaly, Category, Claim, FIRST_CLUSTER, Location, Node, OnDeviation, PendingSet, ReadError,
+    Reader, Step, Storage, decode_utf16,
+};
+use crate::bad_ranges::BadRange;
 use crate::cluster_set::ClusterSet;
 use crate::deleted::{DeletedEntry, DeletedRun, DeletedWalk, Found, FreeCounts, Listed, Volume};
-use crate::finding::Findings;
+use crate::finding::{Findings, PassedDeviations};
 use crate::path::is_hostile_component;
 
 /// A deleted file entry's type byte: a file entry's, with the in-use bit clear.
@@ -82,7 +86,7 @@ impl<R: Read + Seek> Reader<R> {
             return Err(ReadError::NotADirectory { path: Vec::new() });
         }
         let mut found = Found::new(self.layout.cluster_count, self.deleted_cap());
-        self.list_deleted(dir, None, &mut found)?;
+        self.list_deleted(dir, None, None, &mut found)?;
         Ok(found.entries)
     }
 
@@ -124,6 +128,18 @@ impl<R: Read + Seek> Reader<R> {
         offset: u64,
         buf: &mut [u8],
     ) -> Result<usize, ReadError> {
+        self.passed.begin_content();
+        self.fill_deleted(entry, offset, buf)
+    }
+
+    /// [`read_deleted_into`](Self::read_deleted_into), as one part of a read of the file already
+    /// begun.
+    fn fill_deleted(
+        &mut self,
+        entry: &Deleted,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, ReadError> {
         let Some(run) = entry.run else {
             return Ok(0);
         };
@@ -131,7 +147,7 @@ impl<R: Read + Seek> Reader<R> {
             return Ok(0);
         }
         let node = run_node(entry, run, self.layout.bytes_per_cluster);
-        self.read_into(&node, offset, buf)
+        self.fill_content(&node, offset, buf)
     }
 
     /// Stream a deleted file's bytes into `out`, as [`read_deleted_into`](Self::read_deleted_into)
@@ -151,8 +167,9 @@ impl<R: Read + Seek> Reader<R> {
             });
         }
         let window = self.layout.bytes_per_cluster as usize;
+        self.passed.begin_content();
         crate::io::stream(len, window, out, |at, buf| {
-            self.read_deleted_into(entry, at, buf)
+            self.fill_deleted(entry, at, buf)
         })
     }
 
@@ -170,15 +187,14 @@ impl<R: Read + Seek> Reader<R> {
         }
     }
 
-    /// The deleted entry `bytes` hold, a set whose file entry sits at slot `index`, or `None`
-    /// where they hold no name a directory can.
+    /// The deleted entry `set` holds, or `None` where it holds no name a directory can.
     fn deleted_set(
         &mut self,
-        index: u32,
-        bytes: Vec<u8>,
+        set: PendingSet,
         free: &mut FreeCounts,
     ) -> Result<Option<Deleted>, ReadError> {
-        let mut restored = bytes;
+        let (index, place) = (set.index, set.place);
+        let mut restored = set.bytes;
         for entry in restored.as_chunks_mut::<DIR_ENTRY_SIZE>().0 {
             entry[0] |= EntryType::IN_USE;
         }
@@ -214,7 +230,7 @@ impl<R: Read + Seek> Reader<R> {
             allocations: &mut allocations,
             claim: Claim::Whole,
         };
-        let node = self.node_of(&file, &stream, index, &mut quiet)?;
+        let node = self.node_of(&file, &stream, place, index, &mut quiet)?;
         let run = self.deleted_run(&node, free)?;
         Ok(Some(Deleted {
             name,
@@ -223,6 +239,27 @@ impl<R: Read + Seek> Reader<R> {
             intact,
             run,
         }))
+    }
+
+    /// Hold what the allocation bitmap says of the `clusters` clusters from `first`, a deleted
+    /// file's, to the listed ranges.
+    ///
+    /// Any number of sets may name the same clusters, so of a list with many ranges in one run's
+    /// part of the bitmap the first are what is taken in.
+    fn hold_free(&mut self, first: u32, clusters: u32) -> Result<(), ReadError> {
+        let bit = u64::from(first - FIRST_CLUSTER);
+        let bytes = bit / 8..(bit + u64::from(clusters)).div_ceil(8);
+        let met = self.listed_bitmap(bytes)?;
+        let met: Vec<BadRange> = met.take(PassedDeviations::MAX).collect();
+        let described = |err: &ReadError| Anomaly {
+            category: Category::AllocationBitmap,
+            location: Location::at_cluster(first),
+            detail: format!("{err}{}", crate::deleted::FREE_IN_DOUBT),
+            ..err.anomaly()
+        };
+        let unit = self.layout.bytes_per_sector;
+        self.passed
+            .hold_listed(self.policy, "the allocation bitmap", &met, described, unit)
     }
 
     /// The clusters a deleted set's node names, declared where the stream is marked
@@ -242,6 +279,7 @@ impl<R: Read + Seek> Reader<R> {
         let Some(clusters) = DeletedRun::clusters_of(first, node.data_length, per, heap) else {
             return Ok(None);
         };
+        self.hold_free(first, clusters)?;
         let free = free.of_run(first, clusters, |cluster| {
             match self.is_allocated(cluster) {
                 Ok(allocated) => Ok(allocated.map(|allocated| !allocated)),
@@ -318,26 +356,38 @@ impl<R: Read + Seek> Volume for Reader<R> {
     fn list_deleted(
         &mut self,
         node: &Node,
+        path: Option<&[u8]>,
         own: Option<u32>,
         found: &mut Found<Deleted>,
     ) -> Result<Listed, ReadError> {
-        // The set being gathered: where its file entry sits, how many entries it declares
-        // behind it, and its bytes so far.
-        let mut set: Option<(u32, usize, Vec<u8>)> = None;
+        // The set being gathered.
+        let mut set: Option<PendingSet> = None;
         let mut ended = false;
         let mut reads = std::mem::replace(&mut found.read, ClusterSet::new(0));
-        let fault = self.for_each_slot::<ReadError>(node, Some(&mut reads), |reader, slot| {
+        let fault = self.for_each_slot::<ReadError>(node, Some(&mut reads), |reader, step| {
+            let slot = match step {
+                Step::Slot(slot) => slot,
+                Step::Listed(rests) => {
+                    reader.hold_directory(&rests, path)?;
+                    return Ok(ControlFlow::Continue(()));
+                }
+            };
             let entry_type = slot.entry_type();
+            if slot.mark_lost {
+                // Whatever the slot held is lost, and the set it was in ends short.
+                set = None;
+                return Ok(ControlFlow::Continue(()));
+            }
             if entry_type.is_end_of_directory() {
                 ended = true;
                 return Ok(ControlFlow::Break(()));
             }
-            if let Some((_, want, bytes)) = set.as_mut() {
+            if let Some(gathered) = set.as_mut() {
                 if !entry_type.in_use() && entry_type.is_secondary() {
-                    bytes.extend_from_slice(&slot.bytes);
-                    if bytes.len() / DIR_ENTRY_SIZE > *want {
-                        let (index, _, bytes) = set.take().expect("just checked");
-                        let held = reader.deleted_set(index, bytes, &mut found.free)?;
+                    gathered.push(&slot);
+                    if gathered.is_complete() {
+                        let gathered = set.take().expect("just checked");
+                        let held = reader.deleted_set(gathered, &mut found.free)?;
                         if !found.take(held) {
                             return Err(ReadError::WalkTooLarge {
                                 limit: reader.deleted_cap(),
@@ -350,9 +400,9 @@ impl<R: Read + Seek> Volume for Reader<R> {
                 set = None;
             }
             // A stream extension and a name entry, at the least, are what a file's set holds.
-            let behind = usize::from(slot.bytes[1]);
+            let behind = slot.bytes[1];
             if entry_type.0 == DELETED_FILE && behind >= 2 {
-                set = Some((slot.index, behind, slot.bytes.to_vec()));
+                set = Some(PendingSet::new(&slot, behind, false));
             }
             Ok(ControlFlow::Continue(()))
         });

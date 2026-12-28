@@ -318,10 +318,12 @@ pub(crate) trait Volume {
     fn directory_of(&self, entry: &Self::Entry, run: DeletedRun) -> Self::Node;
 
     /// The deleted entries of the directory `node` onto `found`. `own` is the first cluster of
-    /// a deleted directory, and [`None`] for a live one.
+    /// a deleted directory, and [`None`] for a live one. `path` is the directory's, empty for the
+    /// root, for what is said of it.
     fn list_deleted(
         &mut self,
         node: &Self::Node,
+        path: Option<&[u8]>,
         own: Option<u32>,
         found: &mut Found<Self::Entry>,
     ) -> Result<Listed, Self::Error>;
@@ -447,7 +449,8 @@ pub(crate) fn walk<V: Volume>(volume: &mut V) -> Result<DeletedWalk<V::Node, V::
     let mut found = Found::new(volume.cluster_count(), volume.deleted_cap());
     for at in 0..out.directories.len() {
         let node = out.directories[at].node.clone();
-        volume.list_deleted(&node, None, &mut found)?;
+        let path = out.directory_path(at);
+        volume.list_deleted(&node, Some(&path), None, &mut found)?;
         out.gather(at, &mut found);
     }
 
@@ -495,7 +498,8 @@ pub(crate) fn walk<V: Volume>(volume: &mut V) -> Result<DeletedWalk<V::Node, V::
                 continue;
             }
             let node = volume.directory_of(&out.entries[longest].entry, run);
-            let listed = volume.list_deleted(&node, Some(first), &mut found)?;
+            let path = out.path(at);
+            let listed = volume.list_deleted(&node, Some(&path), Some(first), &mut found)?;
             if !listed.read {
                 read_as.insert(first, Err(DeletedUnread::NoDirectory));
                 continue;
@@ -656,6 +660,11 @@ impl Page {
         Some(free)
     }
 }
+
+/// What a finding ends on where the volume's account of what is free lies in bytes the reader was
+/// told are bad.
+pub(crate) const FREE_IN_DOUBT: &str =
+    ", so whether the clusters of a deleted file are free is in doubt";
 
 /// How many clusters of a run are free, each cluster's state asked of the volume about once
 /// however many runs hold it.

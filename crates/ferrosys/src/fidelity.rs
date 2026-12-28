@@ -31,6 +31,8 @@
 //!
 //! This module is pure: it holds values and renders them, and performs no I/O.
 
+use crate::bad_ranges::RangesMet;
+
 /// A property of an entry that a filesystem may or may not record.
 ///
 /// Named at the granularity a caller acts on. The permission bits and the
@@ -269,6 +271,18 @@ pub struct FidelityRecord {
     pub property: Property,
 }
 
+/// An entry whose content came in part from the [`BadRanges`](crate::BadRanges) its reader was
+/// opened with, and which parts.
+#[derive(Clone, PartialEq, Eq, Debug)]
+#[non_exhaustive]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct EntryRanges {
+    /// The entry's path, in the spelling the image used.
+    pub path: Vec<u8>,
+    /// The parts of its content, counted from the file's start.
+    pub ranges: RangesMet,
+}
+
 /// Everything a build could not carry and everything a read had to invent.
 ///
 /// An empty report is the whole claim a caller wants: what was written is what was offered,
@@ -293,6 +307,9 @@ pub struct FidelityReport {
     /// See [`read_past`](Self::read_past).
     read_past: Vec<Vec<u8>>,
     more_read_past: bool,
+    /// See [`bad_ranges`](Self::bad_ranges).
+    bad_ranges: Vec<EntryRanges>,
+    more_bad_ranges: bool,
     /// Whether the reader the tree was read through went on past a deviation, whether or not
     /// an entry carries it.
     went_past: bool,
@@ -317,6 +334,9 @@ impl FidelityReport {
     /// The most paths [`read_past`](Self::read_past) names.
     pub const MAX_READ_PAST: usize = 1_000;
 
+    /// The most ranges [`bad_ranges`](Self::bad_ranges) holds between its entries.
+    pub const MAX_BAD_RANGES: usize = 100_000;
+
     /// An empty report.
     #[must_use]
     pub fn new() -> Self {
@@ -326,6 +346,8 @@ impl FidelityReport {
             truncated: false,
             read_past: Vec::new(),
             more_read_past: false,
+            bad_ranges: Vec::new(),
+            more_bad_ranges: false,
             went_past: false,
         }
     }
@@ -360,6 +382,23 @@ impl FidelityReport {
         }
     }
 
+    /// Record that `ranges` of the content of the entry at `path` came from the reader's listed
+    /// ranges, where any did.
+    pub(crate) fn note_bad_ranges(&mut self, path: &[u8], ranges: &RangesMet) {
+        if ranges.is_empty() {
+            return;
+        }
+        if self.bad_ranges.len() == Self::MAX_READ_PAST {
+            self.more_bad_ranges = true;
+            return;
+        }
+        let held: usize = self.bad_ranges.iter().map(|entry| entry.ranges.len()).sum();
+        self.bad_ranges.push(EntryRanges {
+            path: path.to_vec(),
+            ranges: ranges.first(Self::MAX_BAD_RANGES - held),
+        });
+    }
+
     /// Record what `passed` says of the reader the tree was read through: where it went on past
     /// any deviation, at open or on the way to an entry, the tree is not faithful, whether or
     /// not an entry was named for it.
@@ -387,6 +426,26 @@ impl FidelityReport {
     #[must_use]
     pub fn has_more_read_past(&self) -> bool {
         self.more_read_past
+    }
+
+    /// The entries whose content came in part from the [`BadRanges`](crate::BadRanges) the
+    /// reader was opened with, each with those parts of it. Each is among
+    /// [`read_past`](Self::read_past) as well.
+    ///
+    /// At most [`MAX_READ_PAST`](Self::MAX_READ_PAST) entries are here, and
+    /// [`has_more_bad_ranges`](Self::has_more_bad_ranges) says there are others. They hold
+    /// [`MAX_BAD_RANGES`](Self::MAX_BAD_RANGES) ranges between them, and an entry with more
+    /// than there was room for [says so](RangesMet::has_more).
+    #[must_use]
+    pub fn bad_ranges(&self) -> &[EntryRanges] {
+        &self.bad_ranges
+    }
+
+    /// Whether the content of more entries came in part from the reader's bad ranges than
+    /// [`bad_ranges`](Self::bad_ranges) names.
+    #[must_use]
+    pub fn has_more_bad_ranges(&self) -> bool {
+        self.more_bad_ranges
     }
 
     /// Whether nothing was lost, nothing was invented, and nothing was read past a deviation.

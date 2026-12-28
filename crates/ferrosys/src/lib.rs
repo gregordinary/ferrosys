@@ -416,7 +416,7 @@ pub use finding::{
 
 // Which bytes of an image are not the medium's own, as whoever made the image says.
 mod bad_ranges;
-pub use bad_ranges::{BadRange, BadRanges, BadRangesError};
+pub use bad_ranges::{BadRange, BadRangeRead, BadRanges, BadRangesError, RangesMet};
 
 // Where a filesystem begins, how strictly it is read, what one read may allocate, and which
 // bytes are not the medium's own — the same settings whatever family answers them.
@@ -454,14 +454,16 @@ pub use open::{FsReader, OpenError, open, open_as, open_with};
 // What a format could not hold and what a read had to invent, both directions in one
 // report, plus the values a read fills a missing field from.
 mod fidelity;
-pub use fidelity::{AcceptedLoss, Direction, FidelityRecord, FidelityReport, Property, Synthesis};
+pub use fidelity::{
+    AcceptedLoss, Direction, EntryRanges, FidelityRecord, FidelityReport, Property, Synthesis,
+};
 
 // The extraction surface: the four operations a sink needs of any family's reader, and the
 // one behavioural trait the families share.
 mod tree;
 pub use tree::{
-    Attributes, Bound, Child, CompressedForm, FsTree, NodeKind, Survey, TreeEntry, TreeError,
-    Usage, survey, write_content,
+    Attributes, Bound, Child, CompressedForm, ContentRead, FsTree, NodeKind, Survey, TreeEntry,
+    TreeError, Usage, survey, write_content,
 };
 
 // A tree this crate reads, handed back to the write side as a source.

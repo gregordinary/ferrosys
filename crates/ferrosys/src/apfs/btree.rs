@@ -35,13 +35,21 @@
 //!   walk, a directory listing, and a file's extents or attributes, and none for a lookup,
 //!   which stops at the name it is after.
 //!
+//! # What of a node is held to the listed ranges
+//!
+//! A read whose caller listed bytes as not the medium's own holds what each step rests on to them.
+//! That is a node's header and table, a root's information, and all of an index node that is in
+//! use. In a leaf it is the key on each side of where the records taken begin and end: the keys of
+//! a node are in order, so those two say that nothing between them was missed. A record taken is
+//! its taker's to hold, who knows what it is a record of and is given its [`Place`].
+//!
 //! This module does I/O, through the container it borrows.
 
 use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::io::{Read, Seek};
 
-use super::container::{Container, Expect, Object, ReadError, Xid};
+use super::container::{Container, Expect, Object, Place, ReadError, TREE_BLOCK, Xid};
 use super::ondisk::{
     EntryKey, EntrySizes, FileExtent, FreeQueueKey, KeyHeader, MapKey, Node, NodeHeader,
     ObjectHeader, ParseError, Storage, TREE_ALLOW_GHOSTS, TREE_EPHEMERAL, TREE_HASHED,
@@ -135,8 +143,25 @@ pub(crate) type Target<'t> = &'t dyn Fn(&[u8]) -> Result<Ordering, ParseError>;
 /// One record taken out of a tree: its key and its value.
 pub(crate) type Record = (Vec<u8>, Vec<u8>);
 
+/// A [`Record`], and where it was read from.
+type Placed = (Vec<u8>, Vec<u8>, Place);
+
 /// What an iteration hands each record to: its key and value, answering whether to go on.
 pub(crate) type Visit<'v> = dyn FnMut(&[u8], &[u8]) -> Result<bool, ReadError> + 'v;
+
+/// [`Visit`], given where the record was read from as well, and answering what it was to the read.
+pub(crate) type VisitPlaced<'v> = dyn FnMut(&[u8], &[u8], Place) -> Result<Taken, ReadError> + 'v;
+
+/// What a record an iteration came to is to the read it is for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Taken {
+    /// One of those it is after, with more to come.
+    More,
+    /// The last it is after.
+    Last,
+    /// The first past them, which only says where they end.
+    Past,
+}
 
 /// One node, read and held, with where it sits.
 struct Frame {
@@ -159,10 +184,106 @@ impl Frame {
             fault,
         })
     }
+
+    /// The key and the value of the record at `index`, which is empty where the node holds none,
+    /// and where they are.
+    fn record<'n>(
+        &self,
+        node: &Node<'n>,
+        index: u32,
+    ) -> Result<(&'n [u8], &'n [u8], Place), ReadError> {
+        let (key, value) = node.locate(index).map_err(|fault| ReadError::BadNode {
+            block: self.block,
+            fault,
+        })?;
+        let value = value.unwrap_or(0..0);
+        let place = Place {
+            block: self.block,
+            key: (key.start, key.len()),
+            value: (value.start, value.len()),
+        };
+        Ok((&node.bytes()[key], &node.bytes()[value], place))
+    }
+}
+
+/// What a finding calls a volume's file-system tree.
+pub(crate) const FS_TREE: &str = "the file-system tree";
+
+impl TreeRoot {
+    /// What a finding calls the tree.
+    const fn name(&self) -> &'static str {
+        match self.order {
+            Order::ObjectMap => super::container::OBJECT_MAP,
+            Order::FileSystem if self.subtype == kind::SNAPSHOT_TREE => "the snapshot tree",
+            Order::FileSystem => FS_TREE,
+            Order::FreeQueue => "a free queue",
+            Order::Transaction => "an object map's snapshots",
+        }
+    }
+}
+
+/// Hold what a read passing through the node `frame` holds rests on, whichever records of it the
+/// read takes, to the listed ranges.
+#[inline]
+fn hold_passed<R: Read + Seek>(
+    container: &mut Container<R>,
+    tree: &TreeRoot,
+    frame: &Frame,
+) -> Result<(), ReadError> {
+    if !container.asking() {
+        return Ok(());
+    }
+    let parts = frame.node()?.steered_by();
+    container.hold_parts(tree.name(), frame.block, &parts)
+}
+
+/// Hold the key of the record at `index` of the leaf `frame` holds, which a read did not take, to
+/// the listed ranges: it is what says that the records taken begin or end beside it.
+fn hold_beside<R: Read + Seek>(
+    container: &mut Container<R>,
+    tree: &TreeRoot,
+    frame: &Frame,
+    index: u32,
+) -> Result<(), ReadError> {
+    if !container.asking() {
+        return Ok(());
+    }
+    let node = frame.node()?;
+    if index >= node.len() {
+        return Ok(());
+    }
+    let (_, _, place) = frame.record(&node, index)?;
+    container.hold_parts(tree.name(), frame.block, &[place.key])
+}
+
+/// `read`, a node of a tree or why it was refused, naming the listed bytes of one refused for what
+/// it holds. Reading an object names those of one refused as an object.
+#[inline]
+fn refused_by_list<R: Read + Seek>(
+    container: &mut Container<R>,
+    read: Result<Frame, ReadError>,
+) -> Result<Frame, ReadError> {
+    read.map_err(|fault| match fault {
+        ReadError::BadTree { block, .. } | ReadError::BadNode { block, .. } => {
+            container.refuse(TREE_BLOCK, block, fault)
+        }
+        fault => fault,
+    })
+}
+
+/// Read a tree's root node, frame it, and hold it to the listed ranges.
+fn read_root<R: Read + Seek>(
+    container: &mut Container<R>,
+    root: &TreeRoot,
+) -> Result<Frame, ReadError> {
+    let read = framed_root(container, root);
+    let frame = refused_by_list(container, read)?;
+    hold_passed(container, root, &frame)?;
+    Ok(frame)
 }
 
 /// Read a tree's root node and frame it.
-fn read_root<R: Read + Seek>(
+fn framed_root<R: Read + Seek>(
     container: &mut Container<R>,
     root: &TreeRoot,
 ) -> Result<Frame, ReadError> {
@@ -462,8 +583,23 @@ impl FileExtentKey {
     }
 }
 
-/// Read the child entry `index` of `parent` leads to, and check it against the parent.
+/// Read the child entry `index` of `parent` leads to, check it against the parent, and hold it to
+/// the listed ranges.
 fn descend<R: Read + Seek>(
+    container: &mut Container<R>,
+    tree: &TreeRoot,
+    parent: &Frame,
+    index: u32,
+    seen: &mut HashSet<u64>,
+) -> Result<Frame, ReadError> {
+    let read = framed_child(container, tree, parent, index, seen);
+    let frame = refused_by_list(container, read)?;
+    hold_passed(container, tree, &frame)?;
+    Ok(frame)
+}
+
+/// Read the child entry `index` of `parent` leads to, and check it against the parent.
+fn framed_child<R: Read + Seek>(
     container: &mut Container<R>,
     tree: &TreeRoot,
     parent: &Frame,
@@ -552,6 +688,7 @@ fn last_not_after(
 /// holds for none: a search by halves, which is sound because every node a read reaches has
 /// had its keys held to their order, and `past` is a target's comparison, false and then true
 /// across that order.
+#[inline]
 fn first_where(
     node: &Node<'_>,
     block: u64,
@@ -590,6 +727,17 @@ pub(crate) fn find_at_or_before<R: Read + Seek>(
     tree: &TreeRoot,
     target: Target<'_>,
 ) -> Result<Option<Record>, ReadError> {
+    let found = find_placed(container, tree, target)?;
+    Ok(found.map(|(key, value, _)| (key, value)))
+}
+
+/// [`find_at_or_before`], with where the record was read from, which is left to the caller to
+/// hold to the listed ranges.
+pub(crate) fn find_placed<R: Read + Seek>(
+    container: &mut Container<R>,
+    tree: &TreeRoot,
+    target: Target<'_>,
+) -> Result<Option<Placed>, ReadError> {
     let mut seen = HashSet::new();
     let mut frame = read_root(container, tree)?;
     seen.insert(frame.block);
@@ -600,16 +748,16 @@ pub(crate) fn find_at_or_before<R: Read + Seek>(
             if frame.level > 0 {
                 found.unwrap_or(0)
             } else {
+                // The answer is the last at or before the target by the key after it, and none is by
+                // the first.
+                hold_beside(container, tree, &frame, found.map_or(0, |index| index + 1))?;
                 let Some(index) = found else {
                     return Ok(None);
                 };
-                let (key, value) = node.entry(index).map_err(|fault| ReadError::BadNode {
-                    block: frame.block,
-                    fault,
-                })?;
-                let answer = (key.to_vec(), value.unwrap_or_default().to_vec());
+                let (key, value, place) = frame.record(&node, index)?;
+                let answer = (key.to_vec(), value.to_vec(), place);
                 if index + 1 == node.len() && frame.bound.is_some() {
-                    confirm_last(container, tree, target)?;
+                    container.unasked(|container| confirm_last(container, tree, target))?;
                 }
                 return Ok(Some(answer));
             }
@@ -657,7 +805,7 @@ pub(crate) fn check_whole<R: Read + Seek>(
         tree,
         &|_| Ok(Ordering::Greater),
         usize::MAX,
-        &mut |_, _| Ok(true),
+        &mut |_, _, _| Ok(Taken::More),
         &mut |_, _| Ok(()),
     )?;
     Ok(())
@@ -682,6 +830,26 @@ pub(crate) fn for_each_from<R: Read + Seek>(
     limit: usize,
     visit: &mut Visit<'_>,
 ) -> Result<Option<u64>, ReadError> {
+    for_each_placed(container, tree, target, limit, &mut |key, value, _| {
+        go_on(visit(key, value)?)
+    })
+}
+
+/// What a visitor that answers whether to go on makes of a record: one past those it is after,
+/// where it does not.
+fn go_on(on: bool) -> Result<Taken, ReadError> {
+    Ok(if on { Taken::More } else { Taken::Past })
+}
+
+/// [`for_each_from`], giving where each record was read from, and leaving the ones the visitor
+/// takes to it to hold to the listed ranges.
+pub(crate) fn for_each_placed<R: Read + Seek>(
+    container: &mut Container<R>,
+    tree: &TreeRoot,
+    target: Target<'_>,
+    limit: usize,
+    visit: &mut VisitPlaced<'_>,
+) -> Result<Option<u64>, ReadError> {
     walk(container, tree, target, limit, visit, &mut |_, _| Ok(()))
 }
 
@@ -695,7 +863,7 @@ fn walk<R: Read + Seek>(
     tree: &TreeRoot,
     target: Target<'_>,
     limit: usize,
-    visit: &mut Visit<'_>,
+    visit: &mut VisitPlaced<'_>,
     reached: &mut Reached<'_>,
 ) -> Result<Option<u64>, ReadError> {
     let mut visited = 0usize;
@@ -713,14 +881,19 @@ fn walk<R: Read + Seek>(
             if steering {
                 i = first_where(&node, top.block, &|key| Ok(target(key)? != Ordering::Less))?;
                 steering = false;
+                if let Some(before) = i.checked_sub(1) {
+                    hold_beside(container, tree, top, before)?;
+                }
             }
             while i < node.len() {
-                let (key, value) = node.entry(i).map_err(|fault| ReadError::BadNode {
-                    block: top.block,
-                    fault,
-                })?;
-                if !visit(key, value.unwrap_or_default())? {
-                    return Ok(Some(top.block));
+                let (key, value, place) = top.record(&node, i)?;
+                match visit(key, value, place)? {
+                    Taken::More => {}
+                    Taken::Last => return Ok(Some(top.block)),
+                    Taken::Past => {
+                        hold_beside(container, tree, top, i)?;
+                        return Ok(Some(top.block));
+                    }
                 }
                 // Counted once taken: the record that ends a range — the first one past a
                 // directory, to a listing of it — is read to find the end and is not one the
@@ -755,21 +928,6 @@ fn walk<R: Read + Seek>(
         stack.push(child);
     }
     Ok(None)
-}
-
-/// Visit every record of the tree, in key order, under the walk limit.
-///
-/// # Errors
-///
-/// As [`for_each_from`].
-pub(crate) fn for_each<R: Read + Seek>(
-    container: &mut Container<R>,
-    tree: &TreeRoot,
-    visit: &mut Visit<'_>,
-) -> Result<(), ReadError> {
-    let limit = container.limits().max_walk_entries;
-    for_each_from(container, tree, &|_| Ok(Ordering::Greater), limit, visit)?;
-    Ok(())
 }
 
 /// What a whole tree holds, counted by a walk of every node and every record of it, beside what
@@ -831,13 +989,13 @@ pub(crate) fn census_nodes<R: Read + Seek>(
         tree,
         &|_| Ok(Ordering::Greater),
         limit,
-        &mut |key, value| {
+        &mut |key, value, _| {
             let mut tally = tally.borrow_mut();
             tally.records += 1;
             tally.longest.0 = tally.longest.0.max(key.len());
             tally.longest.1 = tally.longest.1.max(value.len());
             drop(tally);
-            visit(key, value)
+            go_on(visit(key, value)?)
         },
         &mut |frame, unused| {
             node(frame.block);

@@ -257,7 +257,7 @@ mod ext {
         // reads it sees the same document whether or not this feature is on.
         let report = ScanReport::default();
         let text = report.to_report().to_json();
-        assert!(text.contains("\"schema\":3"), "{text}");
+        assert!(text.contains("\"schema\":4"), "{text}");
         assert!(text.contains("\"findings\":[]"), "{text}");
     }
 }

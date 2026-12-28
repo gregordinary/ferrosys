@@ -70,6 +70,7 @@ macro_rules! noteln {
 
 mod apfs;
 mod args;
+mod bad_ranges;
 mod dest;
 mod detect;
 mod extract;
@@ -167,6 +168,14 @@ pub enum Error {
          so every other byte of the destination must already read as zero"
     )]
     NotARegularFile(String),
+    /// The list `--bad-ranges` names holds something that is no range.
+    #[error("{path}: {source}")]
+    BadRanges {
+        /// The list.
+        path: String,
+        /// Which line, and what is wrong with it.
+        source: ferrosys::BadRangesError,
+    },
     /// Something is already at a format's destination, or at the one of a manifest, and
     /// `--force` was not given.
     #[error(
@@ -855,6 +864,7 @@ impl Error {
             // the run wrote, as a scan's is on what it read.
             Error::ManifestDiffers { .. } => exit::IMAGE_BAD,
             Error::Io { .. }
+            | Error::BadRanges { .. }
             | Error::NotARegularFile(_)
             | Error::DestinationExists(_)
             | Error::DestinationIsSource(_)
@@ -955,7 +965,9 @@ impl Error {
         let refuses = |reason: &TreeError| {
             matches!(
                 reason,
-                TreeError::Malformed { .. } | TreeError::Unsupported { .. }
+                TreeError::Malformed { .. }
+                    | TreeError::Unsupported { .. }
+                    | TreeError::BadRange { .. }
             )
         };
         match self {
@@ -1123,6 +1135,8 @@ fn from_read(e: ReadError) -> Error {
         limit @ (ReadError::FileTooLarge { .. }
         | ReadError::PathTooLong { .. }
         | ReadError::WalkTooLarge { .. }) => Error::from(TreeError::from(limit)),
+        // And one that a strict read stops at for the caller's own list of bad ranges.
+        listed @ ReadError::BadRange(_) => Error::from(TreeError::from(listed)),
         other => Error::Image(other),
     }
 }
@@ -2055,6 +2069,19 @@ options:
                        filesystem has none. The filesystem keeps no checksum of a file's
                        content, so whether that was overwritten is not checked, and a run
                        that reads any exits 1
+  --bad-ranges FILE    a list of the image's bytes that are not the disk's own: sectors an
+                       imager could not read, or a part something was written over. A line is
+                       `OFFSET LENGTH WHY`, in bytes from the start of IMAGE whatever
+                       --offset or --partition says, WHY being one word of your own; `#`
+                       begins a comment. Each file with content from a listed byte is named
+                       on the standard error, with the parts of the file and the word, and
+                       has the same under `bad_ranges` in a manifest. The image's bytes are
+                       written as they are, and a run that wrote any exits 1. A part stored
+                       compressed is named whole. A listing reads no content, so it names no
+                       file for it. The records a file is found by are held to the list as
+                       well: its directory, its inode or directory entry, the map or the
+                       table entries of its content. --strict refuses at the first listed
+                       byte a run would take
   --strict             refuse an image the reader cannot hold to its format, rather than
                        interpreting it best-effort. Extraction writes what it read
                        somewhere, so a filesystem carrying a deviation this reader does not
@@ -2089,7 +2116,9 @@ octal literal — 509 is 0o775 — and `mode_octal` beside it carries the usual 
 
 A JSON document ends by saying how the filesystem was read: `lenient` is whether --strict
 would have refused the run, `deviations` how many deviations it read past, and
-`more_deviations` whether it met more than it counts.
+`more_deviations` whether it met more than it counts. `bad_bytes` is how many bytes the run
+took from the ranges --bad-ranges lists, where it took any, and `spared_bytes` how many of them
+it read from another copy instead.
 
 Every entry carries a `synthesized` list naming the properties the report filled in rather
 than read, in the same words `format --accept-loss` takes — so a property a listing shows

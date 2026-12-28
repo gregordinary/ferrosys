@@ -526,8 +526,26 @@ impl<'a> Node<'a> {
         })
     }
 
+    /// The parts of the node that say what it holds and where, each as where it begins and how
+    /// long it is: its headers and its table, a root's information, and in an index node its
+    /// keys and the children they lead to. A leaf's records are none of them, nor is the free
+    /// space.
+    #[must_use]
+    pub(crate) fn steered_by(&self) -> [(usize, usize); 2] {
+        let (keys, values) = if self.header.is_leaf() {
+            (self.key_area, self.value_end)
+        } else {
+            (self.free_start, self.value_start)
+        };
+        [(0, keys), (values, self.bytes.len() - values)]
+    }
+
     /// Where entry `index`'s key and value are in the node's bytes.
-    fn locate(
+    ///
+    /// # Errors
+    ///
+    /// As [`entry`](Self::entry).
+    pub(crate) fn locate(
         &self,
         index: u32,
     ) -> Result<(std::ops::Range<usize>, Option<std::ops::Range<usize>>), NodeFault> {

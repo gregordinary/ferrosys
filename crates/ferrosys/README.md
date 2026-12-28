@@ -198,6 +198,10 @@ print!("{}", String::from_utf8_lossy(&reader.read_data(&node)?));
 - **Files no path reaches**. Where a directory or the root is overwritten, `Reader::unreached`
   gives the files it held as a tree of their own. Each keeps its content and its metadata, and
   every name a directory that is left still gives it.
+- **Files read from bad ranges**. `OpenOptions::bad_ranges` takes the list of what an imager could
+  not read. A read of any family says which parts of a file came from it, and takes another copy
+  where a btrfs has one. It says the same of the records a file is found by, its directory among
+  them.
 - **An orphan file** (`orphan_file`). The inodes awaiting deletion live in a dedicated
   file, so concurrent deletions share no list.
 - **A robust reader**. It parses an image over any `Read + Seek` source at any byte

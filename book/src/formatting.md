@@ -1537,6 +1537,82 @@ A lenient reader says where it did that. `FsTree::passed_deviations` holds each 
 reads went past, and a file's first fault is one of them. An exFAT reader answers the same
 way for a stream its allocation does not hold.
 
+### Bytes that are not the medium's own
+
+An image can hold bytes the medium did not give, such as the zeros an imager leaves for a sector
+it could not read. `OpenOptions::bad_ranges` takes a `BadRanges`, the list of them. A lenient
+reader of any family then says which parts of a file came from one:
+
+```rust
+# extern crate ferrosys;
+use ferrosys::exfat::{FormatOptions, format};
+use ferrosys::{BadRanges, FsReader, FsTree, Metadata, OpenOptions, ReadPolicy, Timestamp, TreeBuilder};
+
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+let meta = Metadata::new(0o644, Timestamp::from_secs(1_700_000_000));
+let tree = TreeBuilder::new().file("/data.bin", vec![7; 10_000], meta);
+let image = format(tree, 4 << 20, FormatOptions::new(0x1234_abcd))?;
+let at = image.as_bytes().windows(64).position(|w| w == [7; 64]).unwrap();
+
+// One sector of the file, 1024 bytes into it.
+let list = format!("{} 512 failed\n", at + 1024);
+let options = OpenOptions::new()
+    .policy(ReadPolicy::Lenient)
+    .bad_ranges(BadRanges::parse(list.as_bytes())?);
+let source = std::io::Cursor::new(image.as_bytes());
+let FsReader::ExFat(mut reader) = ferrosys::open_with(source, &options)? else {
+    unreachable!()
+};
+
+let file = reader.find(b"/data.bin")?;
+let read = ferrosys::write_content(&mut reader, &file.node, 10_000, &mut std::io::sink())?;
+let part = read.bad_ranges.iter().next().unwrap();
+assert_eq!((part.offset, part.length, &*part.why), (1024, 512, "failed"));
+# Ok(())
+# }
+```
+
+The bytes are the image's own. `PassedDeviations::bad_content` says the same of the last read of
+any kind. Its `bad_bytes` holds the listed bytes of the image that the reader's reads have taken.
+`FidelityReport::bad_ranges` has the parts of each entry a sink wrote. A strict read refuses such a
+file with `TreeError::BadRange`, or the family's own `ReadError::BadRange`.
+
+An ext reader asks the list about the records it finds files by as well. An inode or a block of a
+file's map in a listed byte puts what it leads to in `bad_ranges`. A listed inode, directory block,
+attribute block, group descriptor or superblock is also one of the `findings` of
+`passed_deviations`. A strict read refuses it.
+
+A FAT reader does the same with the boot sector, a directory's storage, its entry and its chain. A
+file whose directory entry is in a listed byte is in `bad_ranges` whole. One whose chain goes
+through a listed entry of the allocation table is there from the cluster that entry names on. An unused
+slot in a listed byte does not end a directory. The names after it are read, up to the first unused
+slot outside the list.
+
+An entry of the allocation table is in doubt only where both tables have it in listed bytes. One that
+the second table has outside the list is read there, and `spared_bytes` has the bytes of the first.
+The open compares the two tables then. A difference outside the list is `ReadError::TableMismatch`: a
+strict open refuses it, and a lenient one keeps it among the `findings`.
+
+An exFAT reader does the same, and asks about two records more. A `lookup` that finds no name spelled
+as the path is rests on the up-case table. A `usage`, and a read of what was deleted, rest on the
+allocation bitmap. Either of those in a listed byte is one of the `findings`.
+
+A btrfs reader asks about the superblock and each item of a tree it takes something from. A file whose
+inode is in a listed byte is in `bad_ranges` whole. A listed extent record puts its file there from
+where the record begins to the next. The other records are among the `findings`. Where a block or the
+superblock has a copy outside the list, that copy is read, and `spared_bytes` has the listed one.
+
+An APFS reader asks about the superblocks, the checkpoint descriptor area, the space manager and the
+object maps. It asks about each record of a tree it takes something from, too. A file whose inode or
+compression header is in a listed byte is in `bad_ranges` whole. A listed extent record puts its file
+there for as long as that extent is. The other records are among the `findings`. A reader of a snapshot
+also asks about the snapshot's record and the superblock it keeps.
+
+A list says where bytes came from, and a filesystem can be sound in every one of them. So content
+in a listed range is among no `findings`. A scan is of the image as it stands, and asks nothing of
+the list. `ScanReport::bad_ranges_unasked` is true where the reader had one, and the table, the JSON
+and the SARIF log of that report say it as well.
+
 ### Short names above ASCII
 
 An eleven-byte short name is bytes in whatever code page the machine that created the entry

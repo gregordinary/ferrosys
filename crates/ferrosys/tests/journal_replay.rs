@@ -1006,3 +1006,80 @@ fn a_version_1_journal_superblock_at_rest_is_read_and_left_where_it_is() {
         Err(ReadError::JournalHoldsTransactions { start: 1, .. })
     ));
 }
+
+#[test]
+fn a_block_the_log_replaces_is_held_to_the_bad_ranges_where_its_copy_is() {
+    use ferrosys::{BadRanges, FsTree, NodeKind};
+    // A file of four blocks whose second the log holds a copy of. What a read gives of that
+    // block comes from the log, so the list is asked of the log's block and not of the file's.
+    if !available("debugfs") {
+        return;
+    }
+    let ws = Workspace::new();
+    let time = Timestamp::from_secs(1_700_000_000);
+    let mut options = FormatOptions::new([0x42; 16], time, [0u8; 16]);
+    options.feature = options.feature.with_block_size(1024);
+    let content: Vec<u8> = (0..4 * BLOCK)
+        .map(|n| (n / BLOCK * 64 + n % 61) as u8)
+        .collect();
+    let tree = ferrosys::ext::TreeBuilder::new().file(
+        b"/f".to_vec(),
+        content.clone(),
+        ferrosys::Metadata::new(0o644, time),
+    );
+    let mut image = format(tree, 32 * MIB, options)
+        .expect("format")
+        .into_bytes();
+    let home = (0..image.len())
+        .step_by(BLOCK)
+        .find(|&at| image[at..at + content.len()] == content)
+        .expect("the file is in one run");
+    let path = ws.path("logged.img");
+    std::fs::write(&path, &image).expect("write");
+    let logged = format!("jw -b {} t1.bin", home / BLOCK + 1);
+    debugfs(&ws, &path, &["jo".to_string(), logged, "jc".to_string()]);
+    image = std::fs::read(&path).expect("read");
+    let copy = (0..image.len())
+        .step_by(BLOCK)
+        .find(|&at| image[at..at + BLOCK] == [0x11; BLOCK])
+        .expect("the copy is in the log");
+
+    let read = |bad: &[(usize, usize)], policy| {
+        let list: String = bad
+            .iter()
+            .map(|(at, len)| format!("{at} {len} failed\n"))
+            .collect();
+        let options = OpenOptions::new()
+            .policy(policy)
+            .bad_ranges(BadRanges::parse(list.as_bytes()).expect("a list"));
+        let mut reader = Reader::open_with(Cursor::new(&image), &options).expect("open");
+        let found = reader.find(b"/f").expect("the file");
+        assert_eq!(
+            found.kind,
+            NodeKind::File {
+                size: 4 * BLOCK as u64
+            }
+        );
+        let mut out = Vec::new();
+        ferrosys::write_content(&mut reader, &found.node, 4 * BLOCK as u64, &mut out).map(|read| {
+            assert_eq!(
+                out[BLOCK..2 * BLOCK],
+                [0x11; BLOCK],
+                "the log's copy is read"
+            );
+            let parts = read.bad_ranges.iter().map(|r| (r.offset, r.length));
+            parts.collect::<Vec<_>>()
+        })
+    };
+    let lenient = |bad: &[(usize, usize)]| read(bad, ReadPolicy::Lenient).expect("a lenient read");
+    assert_eq!(lenient(&[(home + BLOCK, BLOCK)]), []);
+    assert_eq!(lenient(&[(copy + 10, 20)]), [(BLOCK as u64 + 10, 20)]);
+    // The blocks on either side are the file's own, and a list over all four and the copy
+    // comes to the whole file.
+    let run = (home, 4 * BLOCK);
+    let block = BLOCK as u64;
+    assert_eq!(lenient(&[run]), [(0, block), (2 * block, 2 * block)]);
+    assert_eq!(lenient(&[run, (copy, BLOCK)]), [(0, 4 * block)]);
+    assert!(read(&[(home + BLOCK, BLOCK)], ReadPolicy::Strict).is_ok());
+    assert!(read(&[(copy, 1)], ReadPolicy::Strict).is_err());
+}

@@ -15,7 +15,7 @@ use std::mem::discriminant;
 use std::ops::Range;
 
 use ferrosys::{
-    Attributes, FsTree, Limits, NodeKind, OpenOptions, ReadPolicy, Synthesis, TreeError,
+    Attributes, BadRanges, FsTree, Limits, NodeKind, OpenOptions, ReadPolicy, Synthesis, TreeError,
 };
 
 /// The most of one file [`one_tree`] reads. A file's length is a number the image declares.
@@ -29,6 +29,9 @@ const NAMES: usize = 2048;
 
 /// The most of those that are looked up by path, each a descent from the root.
 const LOOKUPS: usize = 256;
+
+/// How far into an input every other sector is listed as bad.
+const HOLED: usize = 1 << 20;
 
 /// The bytes a filesystem is moved along by, to be read at a base.
 const BASE: u64 = 512;
@@ -176,6 +179,9 @@ fn blames(error: &TreeError) -> bool {
 /// - Where the scan finds nothing, a strict read opens the filesystem and walks it, refuses
 ///   nothing in it as damage, and reads each file to the length it declares. A lenient read
 ///   goes past nothing. Each path the walk made resolves to what the walk found there.
+///
+/// Two more lenient reads are made, and are only to end: one told that every byte is bad, and one
+/// told so of every other sector, which has records that another copy is read for.
 pub fn one_tree<'d, T: FsTree>(
     data: &'d [u8],
     open: impl Fn(Placed<'d>, OpenOptions) -> Result<T, TreeError>,
@@ -230,6 +236,19 @@ pub fn one_tree<'d, T: FsTree>(
             "a lenient read goes past {:?} on an image the scan calls clean",
             past.findings()
         );
+    }
+
+    // Bytes listed as bad, which are asked about at each step and refuse nothing.
+    let every_byte = "0 18446744073709551615 listed\n".to_string();
+    let every_other = (0..data.len().min(HOLED))
+        .step_by(1024)
+        .map(|at| format!("{at} 512 listed\n"))
+        .collect();
+    for list in [every_byte, every_other] {
+        let bad = BadRanges::parse(list.as_bytes()).expect("a list of ranges");
+        if let Ok(mut listed) = open(placed(0), options.clone().bad_ranges(bad)) {
+            let _ = listing(&mut listed);
+        }
     }
 
     let mut tree = match open(placed(0), options.policy(ReadPolicy::Strict)) {

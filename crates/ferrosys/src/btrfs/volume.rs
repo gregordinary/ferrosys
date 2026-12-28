@@ -26,6 +26,7 @@ use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::Arc;
 
+use crate::bad_ranges::{BadRange, Listed};
 use crate::cache::BlockCache;
 use crate::compress::Algorithm;
 use crate::finding::{Deviation as _, PassedDeviations, Severity};
@@ -39,7 +40,7 @@ use super::ondisk::{
     MIN_BLOCK_SIZE, MIRRORS, ParseError, RootItem, SUPER_INFO_SIZE, SuperBlock, holds_mirror,
     objectid,
 };
-use super::scan::{Anomaly, Category, mirror_anomaly, owner_anomaly};
+use super::scan::{Anomaly, Category, mirror_anomaly, owner_anomaly, tree_name};
 
 /// Every `incompat` bit this crate understands well enough to read a filesystem carrying it.
 ///
@@ -251,6 +252,14 @@ pub struct Volume<R> {
     /// The deviations the reads of this volume met and went on past. See
     /// [`passed_deviations`](Self::passed_deviations).
     passed: PassedDeviations,
+    /// The bytes of the source that are not the medium's own, by the caller's list.
+    listed: Listed,
+    /// Whether the records a read rests on are held to that list. See
+    /// [`ask`](Self::ask).
+    asks: bool,
+    /// The listed bytes under the tree block that was refused last, where every copy of it was.
+    /// See [`take_refused`](Self::take_refused).
+    refused: Vec<BadRange>,
     /// The bytes the source holds from `base` on, measured at open through the caller's
     /// region. See [`source_bytes`](Self::source_bytes).
     source_bytes: u64,
@@ -262,7 +271,9 @@ pub struct Volume<R> {
 pub(super) struct ReadThrough {
     /// The copy it was read through, counted from zero in the chunk's stripe order.
     pub(super) copy: usize,
-    /// What the first copy failed.
+    /// The copy that was asked first, counted the same way.
+    pub(super) failed: usize,
+    /// What that one failed.
     pub(super) fault: String,
 }
 
@@ -275,9 +286,13 @@ impl ReadThrough {
             tree: None,
             logical: Some(logical),
             detail: format!(
-                "the first copy of this tree block failed its checks ({}), and it was read \
-                 through copy {}",
-                self.fault, self.copy
+                "{} of this tree block failed its checks ({}), and it was read through copy {}",
+                match self.failed {
+                    0 => "the first copy".to_string(),
+                    failed => format!("copy {failed}"),
+                },
+                self.fault,
+                self.copy
             ),
         }
     }
@@ -312,6 +327,10 @@ impl<R: Read + Seek> Volume<R> {
     /// and the filesystem opens. A lenient open also reads through
     /// the next newest copy where the newest names a chunk tree or a root tree that cannot be
     /// read, and records the newer one as [`Mirror::Unreadable`].
+    ///
+    /// Where the newest copy lies in one of the [`BadRanges`](crate::BadRanges) of `options`, the
+    /// filesystem is opened through another copy of the same record that lies in none, under
+    /// either policy.
     pub fn open_with(src: R, options: &OpenOptions) -> Result<Self, ReadError> {
         let base = options.base;
         let mut src = Bounded::new(src, base, options.len);
@@ -429,6 +448,23 @@ impl<R: Read + Seek> Volume<R> {
                 .unwrap_or(ReadError::NotBtrfs));
         }
 
+        // A copy in the listed ranges gives way to one outside them that is the same record.
+        let listed = Listed::of(options);
+        let in_list = |index: usize| listed.within(MIRRORS[index], SUPER_INFO_SIZE as u64);
+        let first = order[0];
+        let elsewhere = in_list(first).next().and_then(|_| {
+            order.iter().position(|&index| {
+                let (Some(a), Some(b)) = (&records[index], &records[first]) else {
+                    return false;
+                };
+                in_list(index).next().is_none() && same_record(a, b)
+            })
+        });
+        if let Some(nth) = elsewhere {
+            let other = order.remove(nth);
+            order.insert(0, other);
+        }
+
         // The newest copy is the filesystem wherever its trees read. Where they do not, a
         // lenient read takes the next newest: a copy that names a chunk tree or a root tree
         // that cannot be read describes no filesystem a read can reach, and an older copy
@@ -451,6 +487,11 @@ impl<R: Read + Seek> Volume<R> {
                     for (index, state) in volume.mirrors.into_iter().enumerate() {
                         if let Some(anomaly) = mirror_anomaly(index, state, live) {
                             volume.passed.note(anomaly.to_finding(0));
+                        }
+                    }
+                    if nth == 0 && elsewhere.is_some() {
+                        for range in in_list(first) {
+                            volume.passed.spare(&range);
                         }
                     }
                     return Ok(volume);
@@ -594,8 +635,14 @@ impl<R: Read + Seek> Volume<R> {
             owned_by_another: BTreeMap::new(),
             bootstrap_conflicts: Vec::new(),
             passed: PassedDeviations::new(),
+            listed: Listed::of(options),
+            asks: true,
+            refused: Vec::new(),
             source_bytes,
         };
+        if let Err(refusal) = volume.hold_superblock(MIRRORS[chosen]) {
+            return Err((refusal, volume.src));
+        }
         // A device longer than its source: the bytes past the source's end are bytes the
         // filesystem counts on and does not have, whether or not a read reaches them.
         let device = volume.superblock.dev_item.total_bytes;
@@ -679,6 +726,182 @@ impl<R: Read + Seek> Volume<R> {
         Ok(())
     }
 
+    /// The bytes of the source that are not the medium's own, by the caller's list.
+    pub(super) fn listed(&self) -> &Listed {
+        &self.listed
+    }
+
+    /// Hold the `len` bytes at `physical`, which are a file's from byte `place` on, to the
+    /// listed ranges.
+    pub(super) fn hold_content(
+        &mut self,
+        physical: u64,
+        len: u64,
+        place: u64,
+    ) -> Result<(), ReadError> {
+        Ok(self
+            .passed
+            .hold_content(self.policy, &self.listed, physical, len, place)?)
+    }
+
+    /// Hold the `len` bytes of a file from `place` on, which are made from bytes that took in
+    /// `met` of the listed ranges, or found by them. `what` is what was read there, in words.
+    pub(super) fn hold_made(
+        &mut self,
+        what: &'static str,
+        met: Vec<BadRange>,
+        place: u64,
+        len: u64,
+    ) -> Result<(), ReadError> {
+        Ok(self.passed.hold_made(self.policy, what, met, place, len)?)
+    }
+
+    /// Set whether the records a read rests on are held to the listed ranges, answering whether
+    /// they were. They are not for a read that only checks one record against another, and
+    /// hands back nothing that rests on what it read.
+    ///
+    /// Which copy of a block is read does not depend on it, so the cache holds the same block
+    /// either way.
+    pub(super) fn ask(&mut self, asks: bool) -> bool {
+        std::mem::replace(&mut self.asks, asks)
+    }
+
+    /// Put the listed ranges aside, for a pass over the filesystem as it stands, and the blocks
+    /// read under them, which may not be the copies such a pass reads. [`None`] where there are
+    /// no ranges.
+    pub(super) fn put_list_aside(&mut self) -> Option<(Listed, BlockCache<TreeBlock>)> {
+        if self.listed.is_empty() {
+            return None;
+        }
+        let cache = tree_cache(self.superblock.nodesize);
+        Some((
+            std::mem::replace(&mut self.listed, Listed::none()),
+            std::mem::replace(&mut self.cache, cache),
+        ))
+    }
+
+    /// Take back what [`put_list_aside`](Self::put_list_aside) gave.
+    pub(super) fn take_list_back(&mut self, aside: Option<(Listed, BlockCache<TreeBlock>)>) {
+        if let Some((listed, cache)) = aside {
+            self.listed = listed;
+            self.cache = cache;
+        }
+    }
+
+    /// The listed ranges that the records of the read in progress are held to, for a visitor of
+    /// a tree to ask while the volume is lent to the walk. None of them where nothing is asked.
+    pub(super) fn asked(&self) -> Listed {
+        if self.asks {
+            self.listed.clone()
+        } else {
+            Listed::none()
+        }
+    }
+
+    /// What the `len` bytes at `physical` take in of the listed ranges, as
+    /// [`asked`](Self::asked) has them.
+    pub(super) fn listed_in(&self, physical: u64, len: usize) -> Vec<BadRange> {
+        if !self.asks || self.listed.is_empty() {
+            return Vec::new();
+        }
+        self.listed.within(physical, len as u64).collect()
+    }
+
+    /// Hold a record the read in progress rests on, `what` in words, to having been read from
+    /// none of the listed bytes, where `met` are those it was read from. Refused under a policy
+    /// that refuses damage, and otherwise kept as a deviation, which `described` classifies.
+    pub(super) fn hold_listed(
+        &mut self,
+        what: &'static str,
+        met: &[BadRange],
+        described: impl FnOnce(&ReadError) -> Anomaly,
+    ) -> Result<(), ReadError> {
+        self.passed
+            .hold_listed(self.policy, what, met, described, 0)
+    }
+
+    /// [`hold_listed`](Self::hold_listed), for a record of the tree `tree` in the block at
+    /// `logical`, where it is in one.
+    pub(super) fn hold_tree_record(
+        &mut self,
+        tree: u64,
+        logical: Option<u64>,
+        what: &'static str,
+        met: &[BadRange],
+    ) -> Result<(), ReadError> {
+        self.hold_listed(what, met, |err| Anomaly {
+            category: Category::Item,
+            tree: Some(tree),
+            logical,
+            detail: format!("{}: {err}", tree_name(tree)),
+            ..Anomaly::of(err)
+        })
+    }
+
+    /// Hold the part of `block` that says what the tree `tree` holds and where, which is its
+    /// header and the array after it, to the listed ranges. An item's own data is asked about
+    /// by whoever takes the item, and the space between the two says nothing.
+    pub(super) fn hold_index(&mut self, tree: u64, block: &TreeBlock) -> Result<(), ReadError> {
+        if !self.asks || self.listed.is_empty() {
+            return Ok(());
+        }
+        let met = self.listed_in(block.place, block.data_begins()?);
+        self.hold_block(Some(tree), block.header.bytenr, &met)
+    }
+
+    /// The listed bytes under the last tree block no copy of which could be read, and forget them:
+    /// what a read that failed was kept from by them. None where it failed for anything else.
+    pub(super) fn take_refused(&mut self) -> Vec<BadRange> {
+        std::mem::take(&mut self.refused)
+    }
+
+    /// `fault`, which no copy of the block at `logical` could be read past, where `place` is the
+    /// copy that was asked first. A block in the listed ranges is named by them as well, whatever
+    /// the read asks: under a policy that refuses damage, they are the refusal.
+    fn refuse_block(&mut self, logical: u64, place: u64, fault: ReadError) -> ReadError {
+        let len = u64::from(self.superblock.nodesize);
+        let met: Vec<BadRange> = self.listed.within(place, len).collect();
+        self.refused.clone_from(&met);
+        self.hold_block(None, logical, &met).err().unwrap_or(fault)
+    }
+
+    /// What the whole of `block` takes in of the listed ranges.
+    pub(super) fn listed_in_block(&self, block: &TreeBlock) -> Vec<BadRange> {
+        self.listed_in(block.place, block.bytes.len())
+    }
+
+    /// Hold the block at `logical`, a block of `tree` where that is known, to the listed ranges
+    /// `met` that it was read from.
+    pub(super) fn hold_block(
+        &mut self,
+        tree: Option<u64>,
+        logical: u64,
+        met: &[BadRange],
+    ) -> Result<(), ReadError> {
+        self.hold_listed(TREE_BLOCK, met, |err| {
+            let named = tree.map_or_else(String::new, |tree| format!("{}: ", tree_name(tree)));
+            Anomaly {
+                category: Category::Tree,
+                tree,
+                logical: Some(logical),
+                detail: format!("{named}{err}, so records of the tree may be missing"),
+                ..Anomaly::of(err)
+            }
+        })
+    }
+
+    /// Hold the superblock copy at `at`, which the filesystem is opened through, to the listed
+    /// ranges, as far as the end of the bootstrap array it holds. What follows that is not read.
+    fn hold_superblock(&mut self, at: u64) -> Result<(), ReadError> {
+        let array = ondisk::BACKUP_ROOTS_OFFSET - ondisk::SYS_CHUNK_ARRAY_SIZE;
+        let held = array + self.superblock.sys_chunk_array_size as usize;
+        let met = self.listed_in(at, held);
+        self.hold_listed("the superblock", &met, |err| Anomaly {
+            category: Category::Superblock,
+            ..Anomaly::of(err)
+        })
+    }
+
     /// Keep `anomaly`, which a lenient read has gone on past.
     pub(super) fn note(&mut self, anomaly: &Anomaly) {
         self.passed.note(anomaly.to_finding(0));
@@ -747,10 +970,12 @@ impl<R: Read + Seek> Volume<R> {
         let mut roots = vec![self.root_tree(), self.chunk_tree()];
         let mut failure = None;
         let root_tree = self.root_tree();
-        self.tree(root_tree).for_each_item(|key, data| {
+        let (listed, mut met) = (self.asked(), Vec::new());
+        self.tree(root_tree).for_each_placed(|key, data, place| {
             if key.kind != ItemType::ROOT_ITEM {
                 return true;
             }
+            met.extend(listed.within(place.at, data.len() as u64));
             match RootItem::read_from(data) {
                 Ok(item) => {
                     roots.push(TreeRoot {
@@ -770,6 +995,7 @@ impl<R: Read + Seek> Volume<R> {
                 }
             }
         })?;
+        self.hold_tree_record(objectid::ROOT_TREE, None, A_RECORD, &met)?;
         match failure {
             Some(e) => Err(e),
             None => Ok(roots),
@@ -801,8 +1027,16 @@ impl<R: Read + Seek> Volume<R> {
     /// copy does, and the filesystem's [`scan`](super::Reader::scan) names each block it read
     /// that way. A source that fails a read any other way fails the block with
     /// [`ReadError::Io`], whatever an earlier copy was refused for.
+    ///
+    /// Under either policy, a copy that lies in none of the [`BadRanges`](crate::BadRanges) the
+    /// volume was opened with is asked before one that does. A strict read refuses a block taken
+    /// from a listed byte all the same, and a lenient one keeps it among the
+    /// [deviations passed](Self::passed_deviations).
     pub fn read_block(&mut self, logical: u64) -> Result<TreeBlock, ReadError> {
-        self.fetch(logical, None)
+        let block = self.fetch(logical, None)?;
+        let met = self.listed_in_block(&block);
+        self.hold_block(None, logical, &met)?;
+        Ok(block)
     }
 
     /// The tree block at `logical`, as a tree reaches it: [`read_block`](Self::read_block)'s
@@ -843,13 +1077,27 @@ impl<R: Read + Seek> Volume<R> {
             return Ok(block);
         }
         let len = u64::from(self.superblock.nodesize);
-        let mut first: Option<ReadError> = None;
-        for (copy, physical) in self.chunks.copies_of(logical, len)?.into_iter().enumerate() {
-            match self.read_copy(logical, physical, len, generation) {
+        self.refused.clear();
+        let mut first: Option<(usize, ReadError)> = None;
+        let places = self.chunks.copies_of(logical, len)?;
+        let mut order: Vec<usize> = (0..places.len()).collect();
+        if !self.listed.is_empty() {
+            // The copies outside the listed ranges, and then the others.
+            order.sort_by_key(|&copy| self.listed.within(places[copy], len).next().is_some());
+        }
+        let asked_first = order[0];
+        for copy in order {
+            match self.read_copy(logical, places[copy], len, generation) {
                 Ok(block) => {
-                    if let Some(fault) = first {
+                    if asked_first != 0 && copy != 0 {
+                        for range in self.listed.within(places[0], len) {
+                            self.passed.spare(&range);
+                        }
+                    }
+                    if let Some((failed, fault)) = first {
                         let through = ReadThrough {
                             copy,
+                            failed,
                             fault: fault.to_string(),
                         };
                         self.passed.note(through.anomaly(logical).to_finding(0));
@@ -863,15 +1111,19 @@ impl<R: Read + Seek> Volume<R> {
                 // the source ends before is one of those: the bytes that would have been
                 // checked are not there, and the other copy may be whole.
                 Err(fault) if self.policy == ReadPolicy::Lenient && is_this_copys(&fault) => {
-                    first.get_or_insert(fault);
+                    first.get_or_insert((copy, fault));
                 }
                 // The source failing is the answer whatever an earlier copy was refused for: that
                 // refusal says the block cannot be read from any copy, and this one was not read.
                 Err(fault @ ReadError::Io { .. }) => return Err(fault),
-                Err(fault) => return Err(first.unwrap_or(fault)),
+                Err(fault) => {
+                    let fault = first.map_or(fault, |(_, fault)| fault);
+                    return Err(self.refuse_block(logical, places[asked_first], fault));
+                }
             }
         }
-        Err(first.expect("a chunk has at least one copy, and each failed"))
+        let (_, fault) = first.expect("a chunk has at least one copy, and each failed");
+        Err(self.refuse_block(logical, places[asked_first], fault))
     }
 
     /// One copy of the tree block at `logical`, read from `physical` and checked — against
@@ -925,6 +1177,7 @@ impl<R: Read + Seek> Volume<R> {
         Ok(TreeBlock {
             header,
             bytes: bytes.into(),
+            place: physical,
         })
     }
 
@@ -968,7 +1221,8 @@ impl<R: Read + Seek> Volume<R> {
     ///
     /// The whole run must be inside one chunk, which is what the map guarantees for any extent
     /// a filesystem allocated: an extent never straddles a chunk boundary. Where the chunk is
-    /// mirrored, the first copy is the one read.
+    /// mirrored, the first copy is the one read, whether or not it lies in the
+    /// [`BadRanges`](crate::BadRanges) the volume was opened with.
     ///
     /// # Errors
     ///
@@ -1010,10 +1264,12 @@ impl<R: Read + Seek> Volume<R> {
         let mut found = Vec::new();
         let mut failure = None;
         let chunk_tree = self.chunk_tree();
-        self.tree(chunk_tree).for_each_item(|key, data| {
+        let (listed, mut met) = (self.asked(), Vec::new());
+        self.tree(chunk_tree).for_each_placed(|key, data, place| {
             if key.kind != ItemType::CHUNK_ITEM {
                 return true;
             }
+            met.extend(listed.within(place.at, data.len() as u64));
             match Chunk::read_from(data) {
                 Ok(chunk) if data.len() >= chunk.encoded_len() => {
                     found.push((*key, chunk, data[..chunk.encoded_len()].to_vec()));
@@ -1036,6 +1292,7 @@ impl<R: Read + Seek> Volume<R> {
         if let Some(e) = failure {
             return Err(e);
         }
+        self.hold_tree_record(objectid::CHUNK_TREE, None, A_RECORD, &met)?;
         for (key, chunk, record) in found {
             // The bootstrap array carries a copy of the system chunks the chunk tree also
             // records, so meeting one again is the ordinary case rather than a conflict. The
@@ -1064,6 +1321,12 @@ impl<R: Read + Seek> Volume<R> {
         Ok(())
     }
 }
+
+/// What a finding calls an item of a tree that no file or directory of its own is known for.
+pub(super) const A_RECORD: &str = "a record of the tree";
+
+/// What a finding calls a block of a tree.
+pub(super) const TREE_BLOCK: &str = "a block of the tree";
 
 /// How many bytes of tree blocks a volume holds once read: 1 MiB, which at the default 16 KiB
 /// node is 64 blocks.
@@ -1095,6 +1358,17 @@ fn tree_cache(node_size: u32) -> BlockCache<TreeBlock> {
 pub struct TreeBlock {
     header: Header,
     bytes: Arc<[u8]>,
+    /// Where on the device the copy it was read from begins.
+    place: u64,
+}
+
+/// Where the data of an item was read from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct Place {
+    /// The logical address of the block that holds it.
+    pub(super) block: u64,
+    /// Where on the device its first byte is.
+    pub(super) at: u64,
 }
 
 impl TreeBlock {
@@ -1134,6 +1408,26 @@ impl TreeBlock {
             });
         }
         Ok(claimed)
+    }
+
+    /// How far into the block its header and the array after it go.
+    fn data_begins(&self) -> Result<usize, ReadError> {
+        let each = if self.header.is_leaf() {
+            ondisk::Item::SIZE
+        } else {
+            ondisk::KeyPtr::SIZE
+        };
+        Ok(Header::SIZE + self.count()? * each)
+    }
+
+    /// Where the data of the item at `index` was read from.
+    pub(super) fn item_place(&self, index: usize) -> Result<Place, ReadError> {
+        let within = Header::SIZE as u64 + u64::from(self.item(index)?.offset);
+        Ok(Place {
+            block: self.header.bytenr,
+            // Past the device where the image says so, and there no byte is listed.
+            at: self.place.saturating_add(within),
+        })
     }
 
     /// The child pointer at `index` of an internal node.
@@ -2078,6 +2372,12 @@ pub enum ReadError {
         /// The path that was being resolved.
         path: Vec<u8>,
     },
+    /// Bytes the read was to hand back lie in one of the
+    /// [`BadRanges`](crate::BadRanges) the reader was opened with. The list says so and not the
+    /// filesystem, so the shared surface reports it as
+    /// [`TreeError::BadRange`](crate::TreeError::BadRange). Only a strict read refuses them.
+    #[error(transparent)]
+    BadRange(#[from] crate::BadRangeRead),
 }
 
 io_error!(ReadError);

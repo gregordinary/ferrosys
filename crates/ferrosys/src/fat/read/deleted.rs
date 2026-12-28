@@ -43,16 +43,18 @@ use std::ops::ControlFlow;
 
 use super::super::name::{MAX_NAME_UNITS, is_reserved_short_byte_at};
 use super::super::ondisk::{
-    Attributes as DirAttributes, DirEntry, LFN_CHARS_PER_ENTRY, LFN_MAX_ENTRIES, LFN_PADDING,
+    Attributes as DirAttributes, DIR_ENTRY_SIZE, LFN_CHARS_PER_ENTRY, LFN_MAX_ENTRIES, LFN_PADDING,
     LfnEntry, NAME_DELETED, NAME_END,
 };
 use super::super::table;
 use super::{
-    DOT_NAMES, Node, ReadError, Reader, Storage, decode_utf16, first_cluster, node_of, raw_bytes,
-    render_short,
+    DOT_NAMES, Location, Node, ReadError, Reader, Slot, Step, Storage, decode_utf16, first_cluster,
+    node_of, raw_bytes, render_short,
 };
+use crate::bad_ranges::BadRange;
 use crate::cluster_set::ClusterSet;
 use crate::deleted::{DeletedEntry, DeletedRun, DeletedWalk, Found, FreeCounts, Listed, Volume};
+use crate::finding::PassedDeviations;
 use crate::path::is_hostile_component;
 
 /// What a short name's lost first byte is written as: a character the format reserves in a
@@ -109,7 +111,7 @@ impl<R: Read + Seek> Reader<R> {
             return Err(ReadError::NotADirectory { path: Vec::new() });
         }
         let mut found = Found::new(self.layout.clusters, self.deleted_cap());
-        self.list_deleted(dir, None, &mut found)?;
+        self.list_deleted(dir, None, None, &mut found)?;
         Ok(found.entries)
     }
 
@@ -152,6 +154,18 @@ impl<R: Read + Seek> Reader<R> {
         offset: u64,
         buf: &mut [u8],
     ) -> Result<usize, ReadError> {
+        self.passed.begin_content();
+        self.fill_deleted(entry, offset, buf)
+    }
+
+    /// [`read_deleted_into`](Self::read_deleted_into), as one part of a read of the file already
+    /// begun.
+    fn fill_deleted(
+        &mut self,
+        entry: &Deleted,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, ReadError> {
         let len = self.deleted_length(entry);
         let Some(run) = entry.run else {
             return Ok(0);
@@ -163,6 +177,7 @@ impl<R: Read + Seek> Reader<R> {
         let want = buf
             .len()
             .min(usize::try_from(len - offset).unwrap_or(usize::MAX));
+        self.hold_entry(&entry.node, offset..offset + want as u64)?;
         let mut done = 0usize;
         while done < want {
             let at = offset + done as u64;
@@ -174,6 +189,7 @@ impl<R: Read + Seek> Reader<R> {
             if let Some(short) = short {
                 self.pass_contents(&entry.node, short)?;
             }
+            self.hold_contents(cluster, within, bytes.len(), take, at)?;
             crate::io::fill_from(&mut buf[done..done + take], &bytes, within);
             done += take;
         }
@@ -197,8 +213,9 @@ impl<R: Read + Seek> Reader<R> {
             });
         }
         let window = self.layout.bytes_per_cluster() as usize;
+        self.passed.begin_content();
         crate::io::stream(len, window, out, |at, buf| {
-            self.read_deleted_into(entry, at, buf)
+            self.fill_deleted(entry, at, buf)
         })
     }
 
@@ -214,15 +231,15 @@ impl<R: Read + Seek> Reader<R> {
         }
     }
 
-    /// The deleted entry `entry` is, at slot `index`, with `slots` the deleted long-name slots
+    /// The deleted entry in `slot`, with `slots` the deleted long-name slots
     /// immediately in front of it, or `None` where its name is not one a directory can hold.
     fn deleted_entry(
         &mut self,
-        entry: &DirEntry,
-        index: u32,
+        slot: &Slot,
         slots: &[LfnEntry],
         free: &mut FreeCounts,
     ) -> Result<Option<Deleted>, ReadError> {
+        let (entry, index) = (&slot.entry, slot.index);
         let charset = self.charset;
         let long = long_name(&entry.name, slots);
         let mut field = entry.name;
@@ -235,7 +252,7 @@ impl<R: Read + Seek> Reader<R> {
         if is_hostile_component(&name) {
             return Ok(None);
         }
-        let node = node_of(entry, self.layout.fat_type);
+        let node = node_of(entry, self.layout.fat_type, slot.at);
         let run = self.deleted_run(&node, free)?;
         Ok(Some(Deleted {
             name,
@@ -246,6 +263,21 @@ impl<R: Read + Seek> Reader<R> {
             index,
             run,
         }))
+    }
+
+    /// Hold what the allocation table says of the `clusters` clusters from `first`, a deleted
+    /// file's, to the listed ranges.
+    ///
+    /// Any number of entries may name the same clusters, so of a list with many ranges in one
+    /// run's part of the table the first are what is taken in.
+    fn hold_free(&mut self, first: u32, clusters: u32) -> Result<(), ReadError> {
+        let met = self.listed_links(first, clusters);
+        let met: Vec<BadRange> = met.take(PassedDeviations::MAX).collect();
+        let at = Location {
+            cluster: Some(first),
+            ..Location::default()
+        };
+        self.hold_table(&met, at, crate::deleted::FREE_IN_DOUBT)
     }
 
     /// The clusters a deleted entry's node names, presumed contiguous, and how many of them
@@ -268,6 +300,7 @@ impl<R: Read + Seek> Reader<R> {
         else {
             return Ok(None);
         };
+        self.hold_free(first, clusters)?;
         let free = free.of_run(first, clusters, |cluster| match self.table_entry(cluster) {
             Ok(entry) => Ok(Some(entry == table::FREE)),
             Err(e @ ReadError::Io { .. }) => Err(e),
@@ -345,6 +378,7 @@ impl<R: Read + Seek> Volume for Reader<R> {
     fn list_deleted(
         &mut self,
         node: &Node,
+        path: Option<&[u8]>,
         own: Option<u32>,
         found: &mut Found<Deleted>,
     ) -> Result<Listed, ReadError> {
@@ -354,7 +388,21 @@ impl<R: Read + Seek> Volume for Reader<R> {
         let mut read = own.is_none();
         let mut ended = false;
         let mut reads = std::mem::replace(&mut found.read, ClusterSet::new(0));
-        let fault = self.for_each_slot::<ReadError>(node, Some(&mut reads), |reader, slot| {
+        // What the storage of a deleted directory rests on, held back until its first slot says
+        // that it is read as one.
+        let mut held_back = Vec::new();
+        let fault = self.for_each_slot::<ReadError>(node, Some(&mut reads), |reader, step| {
+            let slot = match step {
+                Step::Slot(slot) => slot,
+                Step::Listed(rests) => {
+                    if read {
+                        reader.hold_directory(&rests, path)?;
+                    } else {
+                        held_back.push(rests);
+                    }
+                    return Ok(ControlFlow::Continue(()));
+                }
+            };
             let entry = slot.entry;
             if let Some(own) = own
                 && slot.index == 0
@@ -362,6 +410,13 @@ impl<R: Read + Seek> Volume for Reader<R> {
                 read = entry.name == *DOT_NAMES[0]
                     && entry.attributes.contains(DirAttributes::DIRECTORY)
                     && first_cluster(&entry, fat_type) == own;
+                let slot = reader.listed.within(slot.at, DIR_ENTRY_SIZE as u64);
+                let judged = slot.count() > 0;
+                for rests in held_back.drain(..) {
+                    if read || judged {
+                        reader.hold_directory(&rests, path)?;
+                    }
+                }
                 return Ok(if read {
                     ControlFlow::Continue(())
                 } else {
@@ -369,6 +424,8 @@ impl<R: Read + Seek> Volume for Reader<R> {
                 });
             }
             match entry.name[0] {
+                // Whatever the slot held is lost, and it is in front of no entry.
+                NAME_END if slot.mark_lost => slots.clear(),
                 NAME_END => {
                     ended = true;
                     return Ok(ControlFlow::Break(()));
@@ -383,8 +440,7 @@ impl<R: Read + Seek> Volume for Reader<R> {
                     let run = std::mem::take(&mut slots);
                     // A label is the volume's name and not an entry of the tree, deleted or not.
                     if !entry.attributes.contains(DirAttributes::VOLUME_ID) {
-                        let held =
-                            reader.deleted_entry(&entry, slot.index, &run, &mut found.free)?;
+                        let held = reader.deleted_entry(&slot, &run, &mut found.free)?;
                         if !found.take(held) {
                             return Err(ReadError::WalkTooLarge {
                                 limit: reader.deleted_cap(),

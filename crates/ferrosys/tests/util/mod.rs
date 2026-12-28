@@ -534,6 +534,14 @@ impl Dump {
         };
         (dump, hex(&digest.finalize()))
     }
+
+    /// Write each run at its address in `image`, which is as long as the dump's and zeros.
+    pub fn copy_to(&self, image: &mut [u8]) {
+        for (at, run) in self.runs.iter() {
+            let at = usize::try_from(*at).expect("an image in memory");
+            image[at..at + run.len()].copy_from_slice(run);
+        }
+    }
 }
 
 impl Read for Dump {
@@ -962,6 +970,42 @@ impl<R: std::io::Seek> std::io::Seek for BadBlock<R> {
     }
 }
 
+/// The ranges read of a [`Watched`] source, in the order they were read.
+pub type RangesRead = std::rc::Rc<std::cell::RefCell<Vec<std::ops::Range<u64>>>>;
+
+/// A source that keeps the ranges read of it.
+pub struct Watched<R> {
+    inner: R,
+    ranges: RangesRead,
+}
+
+impl<R> Watched<R> {
+    /// A source reading `inner`, and where it keeps what was read.
+    pub fn new(inner: R) -> (Self, RangesRead) {
+        let ranges = RangesRead::default();
+        let source = Self {
+            inner,
+            ranges: std::rc::Rc::clone(&ranges),
+        };
+        (source, ranges)
+    }
+}
+
+impl<R: std::io::Read + std::io::Seek> std::io::Read for Watched<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let from = self.inner.stream_position()?;
+        let got = self.inner.read(buf)?;
+        self.ranges.borrow_mut().push(from..from + got as u64);
+        Ok(got)
+    }
+}
+
+impl<R: std::io::Seek> std::io::Seek for Watched<R> {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
 /// Names that leave ASCII, for a FAT or exFAT tree an outside reader reads back: every name
 /// a path under `/`, with the bytes the file holds.
 ///
@@ -1000,4 +1044,46 @@ pub fn names_beyond_ascii() -> Vec<(String, Vec<u8>)> {
     tree.push(("/lower/ωμέγα".to_string(), b"lower".to_vec()));
     tree.push(("/upper/ΩΜΈΓΑ".to_string(), b"upper".to_vec()));
     tree
+}
+
+/// The CRC-32C a btrfs keeps at the start of `block`, of all that follows the field.
+pub fn btrfs_checksum(block: &[u8]) -> [u8; 4] {
+    (!ferrosys::crc32c(!0, &block[32..])).to_le_bytes()
+}
+
+/// Where `image` holds each copy of a btrfs filesystem's superblock and of its tree blocks, by
+/// their checksum, which is the CRC-32C.
+#[cfg(feature = "btrfs")]
+pub fn btrfs_blocks(image: &[u8]) -> Vec<std::ops::Range<usize>> {
+    let node = {
+        let options = ferrosys::OpenOptions::new().policy(ferrosys::ReadPolicy::Lenient);
+        let volume = ferrosys::btrfs::Volume::open_with(std::io::Cursor::new(image), &options);
+        volume.expect("the filesystem opens").node_size() as usize
+    };
+    let holds = |block: &std::ops::Range<usize>| {
+        image.get(block.clone()).is_some_and(|held| {
+            held[..4] == btrfs_checksum(held) && held[4..32].iter().all(|&byte| byte == 0)
+        })
+    };
+    let supers = [64 << 10, 64 << 20].map(|at| at..at + 4096);
+    let nodes = (0..image.len()).step_by(4096).filter_map(|at| {
+        let zeros = image[at..at + 32].iter().all(|&byte| byte == 0);
+        (!zeros).then_some(at..at + node)
+    });
+    supers.into_iter().chain(nodes).filter(holds).collect()
+}
+
+/// Where `image` holds each object of an APFS container that takes one block, by its checksum.
+#[cfg(feature = "apfs")]
+pub fn apfs_blocks(image: &[u8]) -> Vec<std::ops::Range<usize>> {
+    use ferrosys::apfs::{Container, ondisk::checksum};
+    let options = ferrosys::OpenOptions::new().policy(ferrosys::ReadPolicy::Lenient);
+    let container = Container::open_with(std::io::Cursor::new(image), &options);
+    let block = container.expect("the container opens").block_size() as usize;
+    let sealed = |at: &usize| {
+        let held = &image[*at..at + block];
+        held[..8].iter().any(|&byte| byte != 0) && held[..8] == checksum(held).to_le_bytes()
+    };
+    let begins = (0..image.len() - block + 1).step_by(block);
+    begins.filter(sealed).map(|at| at..at + block).collect()
 }
