@@ -229,13 +229,14 @@ mod tests {
     use crate::fat::geometry::{ClusterSize, FatType};
     use crate::fat::materialize::FormatPlan;
     use crate::fat::model::place_tree;
+    use crate::fidelity::AcceptedLoss;
     use crate::source::{Metadata, Source, TreeBuilder};
     use crate::time::Timestamp;
 
     const TIME: Timestamp = Timestamp::from_secs(1_426_325_212);
 
     fn opts() -> FormatOptions {
-        FormatOptions::new(0x1234_5678, TIME).accept_all_loss()
+        FormatOptions::new(0x1234_5678, TIME).accepted_loss(AcceptedLoss::ALL)
     }
 
     /// A tree of `files` files of `each` bytes, plus a directory to hold them.
@@ -558,8 +559,9 @@ mod tests {
             "a fitted volume is exactly its filesystem"
         );
         let mut out = std::io::Cursor::new(Vec::new());
-        let written = plan.write_to(&mut out).expect("write");
-        assert_eq!(out.into_inner().len() as u64, plan.volume_bytes());
-        assert_eq!(written.clusters, plan.layout().clusters);
+        plan.write_to(&mut out).expect("write");
+        assert_eq!(out.get_ref().len() as u64, plan.volume_bytes());
+        let written = crate::fat::Reader::open(out).expect("the written volume opens");
+        assert_eq!(written.layout().clusters, plan.layout().clusters);
     }
 }

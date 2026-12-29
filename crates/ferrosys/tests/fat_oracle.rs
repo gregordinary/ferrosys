@@ -1707,10 +1707,10 @@ mod written {
 
         let file = tempfile::NamedTempFile::new().expect("create a temporary image");
         let plan = format_to(
+            file.as_file(),
             TreeBuilder::new(),
             edge.total_sectors * SECTOR,
             options,
-            file.as_file(),
         )
         .unwrap_or_else(|e| panic!("{}: this crate refused to write it: {e}", edge.what));
         assert_eq!(
@@ -1768,10 +1768,10 @@ mod written {
             );
             let file = tempfile::NamedTempFile::new().expect("create a temporary image");
             let Ok(plan) = format_to(
+                file.as_file(),
                 TreeBuilder::new(),
                 sectors * SECTOR,
                 options,
-                file.as_file(),
             ) else {
                 continue;
             };
@@ -1955,7 +1955,7 @@ mod populated {
             .label(VolumeLabel::new("TREE").expect("a valid label"))
             .plan(PlanRequest::new(0).fat_type(request));
         let file = tempfile::NamedTempFile::new().expect("create a temporary image");
-        let plan = format_to(tree(), mib << 20, options, file.as_file())
+        let plan = format_to(file.as_file(), tree(), mib << 20, options)
             .unwrap_or_else(|e| panic!("this crate refused to write the tree: {e}"));
         // The tree is root-owned with conventional modes and no links, so the format had
         // nothing to drop — which is what keeps these gates about bytes rather than policy.
@@ -2144,7 +2144,7 @@ mod populated {
                         .cluster_size(ferrosys::fat::ClusterSize::Sectors(size)),
                 );
             let image = tempfile::NamedTempFile::new().expect("create a temporary image");
-            format_to(tree(), 3 << 20, options, image.as_file()).expect("format");
+            format_to(image.as_file(), tree(), 3 << 20, options).expect("format");
             let mut bytes = std::fs::read(image.path()).expect("read the image");
             assert!(!called_damaged(&bytes), "{kind}: the fixture is not clean");
             // What the checker says of the volume as it is: nothing, but for the undersized
@@ -2274,7 +2274,7 @@ mod populated {
                 .cluster_size(ClusterSize::Sectors(1)),
         );
         let file = tempfile::NamedTempFile::new().expect("create a temporary image");
-        format_to(source, 64 << 20, options, file.as_file()).expect("write the volume");
+        format_to(file.as_file(), source, 64 << 20, options).expect("write the volume");
 
         // The fixture has the property it is here for.
         let image = std::fs::read(file.path()).expect("read the image");
@@ -2331,7 +2331,7 @@ mod populated {
         let options = FormatOptions::new(0x1234_abcd, TIME)
             .plan(PlanRequest::new(0).fat_type(FatTypeRequest::Exactly(FatType::Fat16)));
         let file = tempfile::NamedTempFile::new().expect("create a temporary image");
-        format_to(source, 64 << 20, options, file.as_file()).expect("write the volume");
+        format_to(file.as_file(), source, 64 << 20, options).expect("write the volume");
         fsck_fat_clean(file.path())
             .unwrap_or_else(|e| panic!("the checker rejected the short names: {e}"));
         let image = std::fs::read(file.path()).expect("read the image");
@@ -2475,7 +2475,7 @@ mod populated {
         let options = FormatOptions::new(0x1234_abcd, TIME)
             .plan(PlanRequest::new(0).fat_type(FatTypeRequest::Exactly(FatType::Fat16)));
         let image = tempfile::NamedTempFile::new().expect("create a temporary image");
-        let plan = format_to(tree(), 64 << 20, options, image.as_file()).expect("write the tree");
+        let plan = format_to(image.as_file(), tree(), 64 << 20, options).expect("write the tree");
         let layout = plan.layout();
 
         // The root's first entry is `A Long File Name Also.txt`, preceded by the long-name
@@ -2544,7 +2544,7 @@ mod populated {
         let options = FormatOptions::new(0x1234_abcd, TIME)
             .plan(PlanRequest::new(0).fat_type(FatTypeRequest::Exactly(FatType::Fat16)));
         let image = tempfile::NamedTempFile::new().expect("create a temporary image");
-        format_to(source, 64 << 20, options, image.as_file()).expect("write the tree");
+        format_to(image.as_file(), source, 64 << 20, options).expect("write the tree");
 
         fsck_fat_clean(image.path())
             .unwrap_or_else(|e| panic!("the checker rejected a multi-cluster directory: {e}"));
@@ -2573,9 +2573,9 @@ mod populated {
         }
         let image = tempfile::NamedTempFile::new().expect("create a temporary image");
         let options = FormatOptions::new(0x1234_abcd, TIME)
-            .accept_all_loss()
+            .accepted_loss(ferrosys::AcceptedLoss::ALL)
             .plan(PlanRequest::new(0).fat_type(FatTypeRequest::Exactly(FatType::Fat32)));
-        format_to(tree, 64 << 20, options, image.as_file()).expect("format");
+        format_to(image.as_file(), tree, 64 << 20, options).expect("format");
         fsck_fat_clean(image.path()).expect("fsck.fat accepts the names");
 
         // Read back through this crate, each name by lookup and each file's bytes.
@@ -3697,7 +3697,7 @@ mod fitted {
         for kind in [FatType::Fat12, FatType::Fat16, FatType::Fat32] {
             for slack in [Slack::None, Slack::Bytes(4 << 20), Slack::Share(2500)] {
                 let options = FormatOptions::new(0x1A2B_3C4D, TIME)
-                    .accept_all_loss()
+                    .accepted_loss(ferrosys::AcceptedLoss::ALL)
                     .plan(PlanRequest::new(0).fat_type(FatTypeRequest::Exactly(kind)));
 
                 let plan = FormatPlan::fit(tree(24, 9_000), options, slack)

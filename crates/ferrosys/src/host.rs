@@ -476,7 +476,7 @@ fn seconds(t: &Timestamp) -> String {
 /// // A build running as an ordinary user wants the image owned by root, not by itself.
 /// let source = DirectorySource::from_path("staging/rootfs")?.owner(0, 0);
 /// let mut out = std::fs::File::create("rootfs.img")?;
-/// format_to(source, 512 << 20, FormatOptions::new([0x11; 16], time, [0; 16]), &mut out)?;
+/// format_to(&mut out, source, 512 << 20, FormatOptions::new([0x11; 16], time, [0; 16]))?;
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub struct DirectorySource {

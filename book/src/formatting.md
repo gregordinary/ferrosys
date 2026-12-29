@@ -163,7 +163,7 @@ use ferrosys::ext::{FormatOptions, format_to};
 // override is what makes the image root-owned.
 let source = DirectorySource::from_path("staging/rootfs")?.owner(0, 0);
 let out = std::fs::File::create("rootfs.img")?;
-format_to(source, 512 << 20, options, out)?;
+format_to(out, source, 512 << 20, options)?;
 ```
 
 The walk sorts its entries by path and its attributes by name. If several names share an inode,
@@ -575,7 +575,7 @@ let plan = FormatPlan::new(source, 512 << 20, options)?;
 println!("{} blocks, {} inodes used", plan.layout().total_blocks, plan.used_inodes());
 
 let out = std::fs::File::create("rootfs.img")?;
-let layout = plan.write_to(out)?;
+plan.write_to(out)?;
 ```
 
 `format` and `format_to` both use `FormatPlan`, so there is only one derivation of a layout.
@@ -664,7 +664,8 @@ let mut options = FormatOptions::new([0x11; 16], time, [0u8; 16]);
 options.grow = GrowReservation::UpTo(size);
 
 let file = std::fs::File::create("big.img").unwrap();
-let layout = format_to(TreeBuilder::new(), size, options, file).unwrap();
+let plan = format_to(file, TreeBuilder::new(), size, options).unwrap();
+let layout = plan.layout();
 assert_eq!(layout.total_blocks, size / u64::from(layout.block_size));
 ```
 
@@ -824,7 +825,7 @@ use ferrosys::TreeBuilder;
 
 let file = std::fs::File::create("esp.img")?;
 let options = FormatOptions::new(0x1234_abcd, Timestamp::from_secs(0));
-let plan = format_to(TreeBuilder::new(), 512 << 20, options, file)?;
+let plan = format_to(file, TreeBuilder::new(), 512 << 20, options)?;
 assert_eq!(plan.layout().total_bytes(), 512 << 20);
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
@@ -939,7 +940,7 @@ fills in for a filesystem that doesn't record any.
 ```rust
 # extern crate ferrosys;
 use ferrosys::fat::{FormatOptions, Timestamp, format};
-use ferrosys::{Direction, Metadata, Property, TreeBuilder};
+use ferrosys::{AcceptedLoss, Direction, Metadata, Property, TreeBuilder};
 
 let time = Timestamp::from_secs(1_700_000_000);
 let source = TreeBuilder::new()
@@ -951,7 +952,7 @@ let options = FormatOptions::new(0x1234_abcd, time);
 assert!(format(source.clone(), 8 << 20, options).is_err());
 
 // Accepted, it goes through and the report accounts for it.
-let options = options.accept_loss(Property::Permissions);
+let options = options.accepted_loss(AcceptedLoss::NONE.and(Property::Permissions));
 let image = format(source, 8 << 20, options)?;
 assert_eq!(image.fidelity().count(Direction::Dropped, Property::Permissions), 1);
 # Ok::<(), Box<dyn std::error::Error>>(())

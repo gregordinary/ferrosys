@@ -3396,7 +3396,7 @@ fn build_image_with_socket(path: &Path) {
     let mut options = FormatOptions::new([0x11; 16], time, [0u8; 16]);
     options.grow = GrowReservation::UpTo(1 << 30);
     let file = std::fs::File::create(path).expect("create the image");
-    format_to(source, 64 << 20, options, &file).expect("format");
+    format_to(&file, source, 64 << 20, options).expect("format");
 }
 
 // ---------------------------------------------------------------------------

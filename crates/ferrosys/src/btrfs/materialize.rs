@@ -647,9 +647,8 @@ impl Image {
 /// ```
 pub struct FormatPlan {
     prepared: Prepared,
-    /// The size the format was asked for, which is the size the destination becomes. It is the
-    /// same number the layout carries, and it is held here because that is what a caller reads
-    /// it as: how large the file will be, rather than how large the filesystem on it is.
+    /// The size the format was asked for, which is the size the destination becomes. The layout
+    /// carries how large the filesystem on it is: the whole sectors of that size.
     volume_bytes: u64,
     options: FormatOptions,
 }
@@ -744,8 +743,13 @@ impl FormatPlan {
         &self.prepared.model.fidelity
     }
 
-    /// Write the planned filesystem to `sink`, returning the tree blocks it reserved and did
-    /// not spend.
+    /// Tree blocks the plan reserves and does not spend, which are free space in the filesystem.
+    #[must_use]
+    pub fn slack(&self) -> Slack {
+        self.prepared.slack
+    }
+
+    /// Write the planned filesystem to `sink`.
     ///
     /// Only the blocks the filesystem occupies are written and nothing is read back, so a file
     /// destination stays sparse and the image never exists in memory. The sink is extended to
@@ -761,7 +765,7 @@ impl FormatPlan {
     ///
     /// [`FormatError::Io`] if writing to `sink` fails, or if a file the source named by range
     /// cannot be read — which is what a file edited after the source was built looks like.
-    pub fn write_to(&self, sink: impl Write + Seek) -> Result<Slack, FormatError> {
+    pub fn write_to(&self, sink: impl Write + Seek) -> Result<(), FormatError> {
         write_filesystem(sink, &self.prepared, &self.options, self.volume_bytes)
     }
 }
@@ -825,17 +829,18 @@ pub fn format(
             bytes: volume_bytes,
         })?;
     let mut image = Cursor::new(buffer);
-    let slack = plan.write_to(&mut image)?;
+    plan.write_to(&mut image)?;
     Ok(Image {
         bytes: image.into_inner(),
         layout: plan.prepared.layout,
-        slack,
+        slack: plan.prepared.slack,
         fidelity: plan.prepared.model.fidelity,
     })
 }
 
 /// Format a btrfs filesystem of `volume_bytes` populated from `source`, streaming its bytes into
-/// `sink` and returning the layout they realize. [`format()`] is the same filesystem in memory.
+/// `sink` and returning the plan they were written from. [`format()`] is the same filesystem in
+/// memory.
 ///
 /// The smallest volume depends on how metadata is replicated; see [`FormatOptions`].
 ///
@@ -857,15 +862,15 @@ pub fn format(
 /// A [`FormatError`] if the geometry cannot be realized, the source names something the
 /// filesystem cannot hold, a file the source named by range cannot be read, or writing to `sink`
 /// fails.
-pub fn format_to<W: Write + Seek>(
-    sink: W,
+pub fn format_to(
+    sink: impl Write + Seek,
     source: impl Source,
     volume_bytes: u64,
     options: FormatOptions,
-) -> Result<BtrfsLayout, FormatError> {
+) -> Result<FormatPlan, FormatError> {
     let plan = FormatPlan::new(source, volume_bytes, options)?;
     plan.write_to(sink)?;
-    Ok(plan.prepared.layout)
+    Ok(plan)
 }
 
 /// A source turned into a tree, the geometry planned to hold it, and every tree of the
@@ -3109,15 +3114,14 @@ fn write_filesystem<W: Write + Seek>(
     prepared: &Prepared,
     options: &FormatOptions,
     volume_bytes: u64,
-) -> Result<Slack, FormatError> {
+) -> Result<(), FormatError> {
     let Prepared {
         model,
         layout,
         filesystem,
         data,
-        slack,
+        ..
     } = prepared;
-    let slack = *slack;
     let mut sink = ByteSink::new(sink);
 
     // The file data first, because writing it is what produces the checksums: each leaf of the
@@ -3165,7 +3169,7 @@ fn write_filesystem<W: Write + Seek>(
         layout,
         options,
         layout.volume_bytes,
-        slack,
+        prepared.slack,
     );
     let backup = backup_of(filesystem, &superblock);
     let mut bytes = vec![0u8; SUPER_INFO_SIZE];
@@ -3181,7 +3185,7 @@ fn write_filesystem<W: Write + Seek>(
         sink.write_at(at, &bytes)?;
     }
     sink.extend_to(volume_bytes)?;
-    Ok(slack)
+    Ok(())
 }
 
 /// Where each copy of the block at `logical` sits on the device.
@@ -3957,9 +3961,9 @@ mod tests {
             let collected =
                 format(source.clone(), GIB, options()).expect("a volume past the minimum");
             let mut streamed = Cursor::new(vec![0u8; GIB as usize]);
-            let layout = format_to(&mut streamed, source, GIB, options()).expect("formattable");
+            let plan = format_to(&mut streamed, source, GIB, options()).expect("formattable");
             assert_eq!(&streamed.into_inner()[..], collected.as_bytes());
-            assert_eq!(&layout, collected.layout());
+            assert_eq!(plan.layout(), collected.layout());
         }
     }
 
@@ -4003,9 +4007,9 @@ mod tests {
         // the filesystem records the sectors in it, as the pinned `mkfs.btrfs` does.
         let bytes = (1u64 << 30) + 513;
         let mut sink = Sparse::new(bytes);
-        let layout =
-            format_to(&mut sink, TreeBuilder::new(), bytes, options()).expect("formattable");
-        assert_eq!(layout.volume_bytes, 1 << 30);
+        let plan = format_to(&mut sink, TreeBuilder::new(), bytes, options()).expect("formattable");
+        assert_eq!(plan.volume_bytes(), bytes);
+        assert_eq!(plan.layout().volume_bytes, 1 << 30);
         let sb = SuperBlock::read_from(&sink.read_at(MIRRORS[0], SUPER_INFO_SIZE))
             .expect("the superblock");
         assert_eq!(sb.total_bytes, 1 << 30);
@@ -4019,8 +4023,8 @@ mod tests {
         // the blocks the filesystem occupies are touched.
         let bytes = (256 << 30) + SUPER_INFO_SIZE as u64;
         let mut sink = Sparse::new(bytes);
-        let layout =
-            format_to(&mut sink, TreeBuilder::new(), bytes, options()).expect("formattable");
+        let plan = format_to(&mut sink, TreeBuilder::new(), bytes, options()).expect("formattable");
+        let layout = plan.layout();
         assert_eq!(layout.superblock_mirrors, MIRRORS);
 
         for &at in &layout.superblock_mirrors {
@@ -4320,7 +4324,8 @@ mod tests {
     fn a_volume_too_small_for_its_profiles_is_refused_before_anything_is_written() {
         let mut sink = Cursor::new(Vec::new());
         let err = format_to(&mut sink, TreeBuilder::new(), 8 * MIB, options())
-            .expect_err("far below the minimum");
+            .err()
+            .expect("far below the minimum");
         assert!(matches!(err, FormatError::Geometry(_)), "{err}");
         assert!(
             sink.into_inner().is_empty(),

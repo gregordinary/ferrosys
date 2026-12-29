@@ -1083,7 +1083,7 @@ pub fn format(
 
 /// Format an APFS container of `container_bytes` into `sink`, its first volume populated from
 /// `source` and every other one from its request's [`contents`](VolumeRequest::contents),
-/// returning the layout it realizes.
+/// returning the plan it was written from.
 ///
 /// Only the blocks the container occupies are written and nothing is read back, so a file
 /// destination stays sparse and the image never exists in memory: what this costs in memory is
@@ -1098,15 +1098,15 @@ pub fn format(
 /// ones a container records, the volume group, contents or firmlinks are given as
 /// [`FormatPlan::new`] refuses, a file the source named by range cannot be read, or writing to
 /// `sink` fails.
-pub fn format_to<W: Write + Seek>(
-    sink: W,
+pub fn format_to(
+    sink: impl Write + Seek,
     source: impl Source,
     container_bytes: u64,
     options: FormatOptions,
-) -> Result<ApfsLayout, FormatError> {
+) -> Result<FormatPlan, FormatError> {
     let plan = FormatPlan::new(source, container_bytes, options)?;
     plan.write_to(sink)?;
-    Ok(plan.layout)
+    Ok(plan)
 }
 
 /// A volume of a plan: where its content goes, and its records with its streams there.
@@ -3784,11 +3784,14 @@ mod tests {
     fn read_back(options: &FormatOptions, bytes: u64) {
         let size = options.block_size.bytes() as usize;
         let mut sink = Sparse::default();
-        let layout =
+        let plan =
             format_to(&mut sink, nothing(), bytes, options.clone()).expect("the container formats");
         let container = Container::open(held(&sink, size, bytes)).expect("the container opens");
         assert_eq!(container.superblock().uuid, options.uuid);
-        assert_eq!(container.superblock().block_count, layout.block_count);
+        assert_eq!(
+            container.superblock().block_count,
+            plan.layout().block_count
+        );
         assert_eq!(container.volumes().len(), options.volumes.len());
         assert!(container.unreadable_volumes().is_empty());
         let time = i64::try_from(nanos_since_epoch(options.time).expect("a time")).expect("a time");

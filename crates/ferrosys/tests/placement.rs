@@ -116,10 +116,10 @@ fn an_ext_file_longer_than_a_window_is_placed_whole_from_a_range() {
     let image = tempfile::tempfile().expect("create the image");
     let time = Timestamp::from_secs(TIME);
     format_to(
+        &image,
         source(range),
         32 << 20,
         FormatOptions::new([0x11; 16], time, [0; 16]),
-        &image,
     )
     .expect("format");
     assert_placed("ext", &image);
@@ -135,10 +135,10 @@ fn an_ext2_file_longer_than_a_window_is_placed_whole_through_its_block_map() {
     let image = tempfile::tempfile().expect("create the image");
     let time = Timestamp::from_secs(TIME);
     format_to(
+        &image,
         source(range),
         32 << 20,
         FormatOptions::new([0x11; 16], time, [0; 16]).profile(Profile::Ext2),
-        &image,
     )
     .expect("format");
     assert_placed("ext2", &image);
@@ -151,7 +151,7 @@ fn a_fat_file_longer_than_a_window_is_placed_whole_from_a_range() {
     let (_host, range) = host_file();
     let image = tempfile::tempfile().expect("create the image");
     let options = FormatOptions::new(0x1234_abcd, Timestamp::from_secs(TIME));
-    format_to(source(range), 32 << 20, options, &image).expect("format");
+    format_to(&image, source(range), 32 << 20, options).expect("format");
     assert_placed("FAT", &image);
 }
 

@@ -20,7 +20,7 @@
 use std::io::{Seek, Write};
 use std::num::NonZeroU16;
 
-use crate::fidelity::{AcceptedLoss, FidelityReport, LossPolicy, Property, Synthesis};
+use crate::fidelity::{AcceptedLoss, FidelityReport, LossPolicy, Synthesis};
 use crate::io::ByteSink;
 use crate::sizing::Slack;
 use crate::source::Source;
@@ -410,24 +410,14 @@ impl FormatOptions {
         self
     }
 
-    /// These options accepting the loss of `property`, on top of whatever they accepted
-    /// already.
+    /// These options with the accepted losses replaced.
     ///
-    /// Everything else still refuses: accepting that permission bits will not survive says
-    /// nothing about whether a symbolic link may quietly disappear.
+    /// A property outside the set still refuses the build: accepting that permission bits will
+    /// not survive says nothing about a symbolic link. What went is in the [`FidelityReport`],
+    /// entry by entry, whichever set is accepted.
     #[must_use]
-    pub const fn accept_loss(mut self, property: Property) -> Self {
-        self.accepted_loss = self.accepted_loss.and(property);
-        self
-    }
-
-    /// These options accepting the loss of anything the format cannot carry.
-    ///
-    /// The blunt answer, for a caller that has decided it does not need the accounting up
-    /// front — the [`FidelityReport`] still says exactly what went, entry by entry.
-    #[must_use]
-    pub const fn accept_all_loss(mut self) -> Self {
-        self.accepted_loss = AcceptedLoss::ALL;
+    pub const fn accepted_loss(mut self, accepted: AcceptedLoss) -> Self {
+        self.accepted_loss = accepted;
         self
     }
 
@@ -814,15 +804,14 @@ impl FormatPlan {
     /// [`FormatError::Io`] if writing to `sink` fails, or if a file the source named by
     /// range cannot be read — which is what a file edited after the source was built looks
     /// like.
-    pub fn write_to(&self, sink: impl Write + Seek) -> Result<FatLayout, FormatError> {
+    pub fn write_to(&self, sink: impl Write + Seek) -> Result<(), FormatError> {
         write_volume(
             &self.layout,
             self.volume_bytes,
             &self.options,
             &self.model,
             sink,
-        )?;
-        Ok(self.layout)
+        )
     }
 }
 
@@ -881,10 +870,10 @@ pub fn format(
     let buffer =
         crate::io::zeroed_buffer(bytes).ok_or(FormatError::ImageTooLargeInMemory { bytes })?;
     let mut sink = std::io::Cursor::new(buffer);
-    let layout = plan.write_to(&mut sink)?;
+    plan.write_to(&mut sink)?;
     Ok(Image {
         bytes: sink.into_inner(),
-        layout,
+        layout: plan.layout,
         fidelity: plan.model.fidelity,
     })
 }
@@ -928,10 +917,10 @@ pub fn format(
 /// A [`FormatError`] if the geometry cannot be realized, an option is outside what the format
 /// holds, the source names something the volume cannot hold, or writing to `sink` fails.
 pub fn format_to(
+    sink: impl Write + Seek,
     source: impl Source,
     volume_bytes: u64,
     options: FormatOptions,
-    sink: impl Write + Seek,
 ) -> Result<FormatPlan, FormatError> {
     let plan = FormatPlan::new(source, volume_bytes, options)?;
     plan.write_to(sink)?;
@@ -1497,6 +1486,7 @@ mod tests {
     use super::*;
     use crate::fat::ondisk::{BOOT_SIGNATURE, LfnEntry};
     use crate::fat::{ClusterSize, FatTypeRequest, ReservedSectors};
+    use crate::fidelity::Property;
     use crate::source::TreeBuilder;
 
     /// The instant every fixture here stamps with: 2015-03-14T09:26:52Z, on a two-second
@@ -1547,7 +1537,7 @@ mod tests {
         let image = format(TreeBuilder::new(), asked, opts).expect("format");
         assert_eq!(image.as_bytes().len() as u64, asked);
         let mut sink = std::io::Cursor::new(Vec::new());
-        format_to(TreeBuilder::new(), asked, opts, &mut sink).expect("format_to");
+        format_to(&mut sink, TreeBuilder::new(), asked, opts).expect("format_to");
         let streamed = sink.into_inner();
         assert_eq!(streamed.len() as u64, asked);
         assert_eq!(streamed, image.as_bytes());
@@ -1811,7 +1801,7 @@ mod tests {
             let whole = format(TreeBuilder::new(), mib << 20, opts).expect("format");
             let mut streamed = std::io::Cursor::new(Vec::new());
             let plan =
-                format_to(TreeBuilder::new(), mib << 20, opts, &mut streamed).expect("format_to");
+                format_to(&mut streamed, TreeBuilder::new(), mib << 20, opts).expect("format_to");
             assert_eq!(plan.layout(), whole.layout());
             assert_eq!(streamed.into_inner(), whole.as_bytes());
         }
@@ -1983,7 +1973,7 @@ mod tests {
             let mut opts = options();
             opts.media = media;
             let mut sink = std::io::Cursor::new(Vec::new());
-            assert!(format_to(TreeBuilder::new(), 64 << 20, opts, &mut sink).is_err());
+            assert!(format_to(&mut sink, TreeBuilder::new(), 64 << 20, opts).is_err());
             assert!(sink.into_inner().is_empty());
         }
     }
@@ -2229,7 +2219,7 @@ mod tests {
         // FAT12 and FAT16 have none. Its cluster minimum puts the smallest such volume at
         // about 33 MB, so the tree has to be that large for the fit to come out full.
         let options = options()
-            .accept_all_loss()
+            .accepted_loss(AcceptedLoss::ALL)
             .plan(PlanRequest::new(0).fat_type(FatTypeRequest::Exactly(FatType::Fat32)));
         let source = || {
             let meta = crate::source::Metadata::new(0o644, TIME);
@@ -2289,7 +2279,7 @@ mod tests {
                 "two formats of one tree differ"
             );
             let mut streamed = std::io::Cursor::new(Vec::new());
-            let plan = format_to(tree(), mib << 20, opts, &mut streamed).expect("format_to");
+            let plan = format_to(&mut streamed, tree(), mib << 20, opts).expect("format_to");
             assert_eq!(plan.layout(), whole.layout());
             assert_eq!(streamed.into_inner(), whole.as_bytes());
         }
@@ -2305,13 +2295,13 @@ mod tests {
         // Nothing was written: the plan is where a format decides, and it failed there.
         let mut sink = std::io::Cursor::new(Vec::new());
         assert!(matches!(
-            format_to(source.clone(), 64 << 20, options(), &mut sink),
+            format_to(&mut sink, source.clone(), 64 << 20, options()),
             Err(FormatError::Model(_))
         ));
         assert!(sink.into_inner().is_empty());
 
         // Accepted, the build goes through and the report says what it cost.
-        let opts = options().accept_all_loss();
+        let opts = options().accepted_loss(AcceptedLoss::ALL);
         let image = format(source, 64 << 20, opts).expect("format");
         assert!(!image.fidelity().is_faithful());
         assert_eq!(
@@ -2330,7 +2320,7 @@ mod tests {
         let source = TreeBuilder::new()
             .file(b"/one".to_vec(), b"shared bytes", meta)
             .hardlink(b"/two".to_vec(), b"/one".to_vec(), meta);
-        let opts = options().accept_loss(Property::Kind);
+        let opts = options().accepted_loss(AcceptedLoss::NONE.and(Property::Kind));
         let image = format(source, 64 << 20, opts).expect("format");
         let layout = *image.layout();
         let root =

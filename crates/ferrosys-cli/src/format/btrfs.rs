@@ -22,44 +22,16 @@
 //! `--size auto` asks the library for a filesystem sized to hold the contents, with `--slack`
 //! of room for file data left in it, and writes that.
 
+use ferrosys::FidelityReport;
 use ferrosys::btrfs::ondisk::BlockGroupFlags;
 use ferrosys::btrfs::{
     BtrfsLayout, FormatOptions, FormatPlan, NodeSize, PlanRequest, SectorSize, VolumeLabel,
 };
-use ferrosys::{FidelityReport, Slack, Source};
 
 use crate::args::{BtrfsTarget, FormatArgs};
-use std::fs::File;
-
-use crate::dest::Watched;
-use crate::format::{Made, Plan, Recording, Written};
+use crate::format::{Made, Recording};
 use crate::json::Object;
 use crate::{Error, render};
-
-impl Plan for FormatPlan {
-    type Options = FormatOptions;
-
-    fn sized(source: impl Source, bytes: u64, options: FormatOptions) -> Result<Self, Error> {
-        Ok(FormatPlan::new(source, bytes, options)?)
-    }
-
-    fn fitted(source: impl Source, options: FormatOptions, slack: Slack) -> Result<Self, Error> {
-        Ok(FormatPlan::fit(source, options, slack)?)
-    }
-}
-
-impl Written for FormatPlan {
-    type Layout = BtrfsLayout;
-
-    fn planned_layout(&self) -> BtrfsLayout {
-        self.layout().clone()
-    }
-
-    fn write_to(&self, file: &mut Watched<&mut File>) -> Result<BtrfsLayout, Error> {
-        FormatPlan::write_to(self, file)?;
-        Ok(self.layout().clone())
-    }
-}
 
 /// Write the btrfs filesystem the arguments describe.
 ///
@@ -74,11 +46,12 @@ pub fn run(
     // destination's own I/O happens here, and the destination is not opened until it has
     // succeeded.
     let plan: FormatPlan = crate::format::planned(args, options(args, target), manifest)?;
-    let (layout, image) = crate::format::realize(args, &plan)?;
+    let image = crate::format::realize(args, &plan)?;
+    let layout = plan.layout();
     let fidelity = plan.fidelity();
     Ok(Made {
-        receipt: receipt(args, target, &layout, fidelity, image.is_some()),
-        summary: summary(args, target, &layout, fidelity),
+        receipt: receipt(args, target, layout, fidelity, image.is_some()),
+        summary: summary(args, target, layout, fidelity),
         image,
     })
 }

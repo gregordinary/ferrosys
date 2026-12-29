@@ -1000,10 +1000,10 @@ fn build(spec: &Spec) -> Result<Built, TestCaseError> {
     let (source, _) = realize(spec);
     let file = tempfile::NamedTempFile::new().expect("temp file");
     match format_to(
+        file.as_file(),
         source,
         spec.geo.size_bytes(),
         spec.geo.options(),
-        file.as_file(),
     ) {
         Ok(_) => Ok(Built::Image(file)),
         Err(e) if is_capacity_refusal(&e) => Ok(Built::Refused),
@@ -1292,13 +1292,13 @@ proptest! {
 
         let (source, _) = realize(&spec);
         let fitted = tempfile::NamedTempFile::new().expect("temp file");
-        format_to(source, size, options, fitted.as_file()).map_err(|e| {
+        format_to(fitted.as_file(), source, size, options).map_err(|e| {
             TestCaseError::fail(format!("the fitted size of {size} bytes did not format: {e}"))
         })?;
 
         let (source, _) = realize(&spec);
         let smaller = tempfile::NamedTempFile::new().expect("temp file");
-        if format_to(source, size - block_size, options, smaller.as_file()).is_ok() {
+        if format_to(smaller.as_file(), source, size - block_size, options).is_ok() {
             return Err(TestCaseError::fail(format!(
                 "one block below the fitted {size} bytes formatted too\ngeometry: {:?}",
                 spec.geo

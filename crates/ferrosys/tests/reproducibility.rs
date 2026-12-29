@@ -73,9 +73,9 @@ fn the_streaming_and_collecting_paths_agree_across_runs() {
     let collected = format(source(), 64 * MIB, options()).expect("collect");
 
     let mut a = std::io::Cursor::new(Vec::new());
-    format_to(source(), 64 * MIB, options(), &mut a).expect("stream a");
+    format_to(&mut a, source(), 64 * MIB, options()).expect("stream a");
     let mut b = std::io::Cursor::new(Vec::new());
-    format_to(source(), 64 * MIB, options(), &mut b).expect("stream b");
+    format_to(&mut b, source(), 64 * MIB, options()).expect("stream b");
 
     assert_eq!(a.get_ref(), b.get_ref(), "two streamed images differ");
     assert_eq!(

@@ -23,39 +23,10 @@
 //! settles on is a whole number of blocks, and the destination is that many bytes.
 
 use ferrosys::apfs::{ApfsLayout, Firmlinks, FormatOptions, FormatPlan};
-use ferrosys::{Slack, Source};
 
 use crate::args::{ApfsTarget, FormatArgs};
-use std::fs::File;
-
-use crate::dest::Watched;
-use crate::format::{Made, Plan, Recording, Written};
+use crate::format::{Made, Recording};
 use crate::{Error, render};
-
-impl Plan for FormatPlan {
-    type Options = FormatOptions;
-
-    fn sized(source: impl Source, bytes: u64, options: FormatOptions) -> Result<Self, Error> {
-        Ok(FormatPlan::new(source, bytes, options)?)
-    }
-
-    fn fitted(source: impl Source, options: FormatOptions, slack: Slack) -> Result<Self, Error> {
-        Ok(FormatPlan::fit(source, options, slack)?)
-    }
-}
-
-impl Written for FormatPlan {
-    type Layout = ApfsLayout;
-
-    fn planned_layout(&self) -> ApfsLayout {
-        self.layout().clone()
-    }
-
-    fn write_to(&self, file: &mut Watched<&mut File>) -> Result<ApfsLayout, Error> {
-        FormatPlan::write_to(self, file)?;
-        Ok(self.layout().clone())
-    }
-}
 
 /// Write the APFS container the arguments describe.
 ///
@@ -76,9 +47,10 @@ pub fn run(
         .map(Firmlinks::len)
         .sum();
     let plan: FormatPlan = crate::format::planned(args, options, manifest)?;
-    let (layout, image) = crate::format::realize(args, &plan)?;
+    let image = crate::format::realize(args, &plan)?;
+    let layout = plan.layout();
     let outcome = Outcome {
-        layout: &layout,
+        layout,
         plan: &plan,
         listed,
     };

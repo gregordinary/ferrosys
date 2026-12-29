@@ -877,9 +877,10 @@ mod tests {
         let blocks = plan.layout().total_blocks;
         let size = plan.size_bytes();
         let mut out = std::io::Cursor::new(vec![0u8; size as usize]);
-        let layout = plan.write_to(&mut out).expect("write");
-        assert_eq!(layout.total_blocks, blocks);
-        Reader::open(std::io::Cursor::new(out.into_inner())).expect("the written image opens");
+        plan.write_to(&mut out).expect("write");
+        let written =
+            Reader::open(std::io::Cursor::new(out.into_inner())).expect("the written image opens");
+        assert_eq!(written.superblock().blocks_count, blocks);
     }
 
     #[test]

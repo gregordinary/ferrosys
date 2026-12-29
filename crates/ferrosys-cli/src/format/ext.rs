@@ -19,27 +19,15 @@
 
 use std::path::Path;
 
+use ferrosys::FidelityReport;
 use ferrosys::ext::ondisk::unpadded;
 use ferrosys::ext::{FormatOptions, FormatPlan, Layout, Profile, Reader};
-use ferrosys::{FidelityReport, Slack, Source};
 
 use crate::args::{ExtTarget, FormatArgs};
 use crate::dest::Destination;
-use crate::format::{Made, Plan, Recording};
+use crate::format::{Made, Recording};
 use crate::json::Object;
 use crate::{Error, render};
-
-impl Plan for FormatPlan {
-    type Options = FormatOptions;
-
-    fn sized(source: impl Source, bytes: u64, options: FormatOptions) -> Result<Self, Error> {
-        Ok(FormatPlan::new(source, bytes, options)?)
-    }
-
-    fn fitted(source: impl Source, options: FormatOptions, slack: Slack) -> Result<Self, Error> {
-        Ok(FormatPlan::fit(source, options, slack)?)
-    }
-}
 
 /// Write the ext filesystem the arguments describe.
 ///
@@ -56,52 +44,21 @@ pub fn run(
     // failing run cannot destroy the image already at that path.
     let plan: FormatPlan = crate::format::planned(args, options(args, target), manifest)?;
 
-    // A dry run reports the geometry the plan realizes and stops. The layout is the same
-    // value the write would use, so what it reports is exact rather than an estimate — and
-    // the destination is never opened at all.
-    if args.dry_run {
-        return Ok(made(
-            args,
-            target,
-            plan.layout(),
-            plan.fidelity(),
-            None,
-            None,
-        ));
-    }
-
-    let mut dest = Destination::beside(&args.out, args.force)?;
-    // The write takes the plan, so what it lost is kept for the report.
-    let fidelity = plan.fidelity().clone();
-    let layout = crate::format::written_to(&mut dest, &args.out, |out| Ok(plan.write_to(out)?))?;
+    let mut image = crate::format::realize(args, &plan)?;
     // The filesystem's own account of what it has left, read back from what was just
     // written rather than estimated from the plan: the free counts depend on what the
     // source occupies, and reading them back proves the image opens.
-    let usage = Usage::of(&mut dest, &args.out)?;
-    Ok(made(
-        args,
-        target,
-        &layout,
-        &fidelity,
-        Some(usage),
-        Some(dest),
-    ))
-}
-
-/// What the format came to, from the geometry it realized and the free counts read back.
-fn made(
-    args: &FormatArgs,
-    target: &ExtTarget,
-    layout: &Layout,
-    fidelity: &FidelityReport,
-    usage: Option<Usage>,
-    image: Option<Destination>,
-) -> Made {
-    Made {
+    let usage = image
+        .as_mut()
+        .map(|dest| Usage::of(dest, &args.out))
+        .transpose()?;
+    let layout = plan.layout();
+    let fidelity = plan.fidelity();
+    Ok(Made {
         receipt: receipt(args, target, layout, fidelity, usage),
         summary: summary(args, target, layout, fidelity, usage),
         image,
-    }
+    })
 }
 
 /// What a filesystem has left once it is written: its own free counts, as its superblock

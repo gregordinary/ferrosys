@@ -14,41 +14,14 @@
 //! those are exactly what a read of the image fills in — so it loses nothing and the summary
 //! says so.
 
+use ferrosys::FidelityReport;
 use ferrosys::fat::ondisk::unpadded;
 use ferrosys::fat::{FatLayout, FormatOptions, FormatPlan};
-use ferrosys::{FidelityReport, Slack, Source};
 
 use crate::args::{FatTarget, FormatArgs};
-use std::fs::File;
-
-use crate::dest::Watched;
-use crate::format::{Made, Plan, Recording, Written};
+use crate::format::{Made, Recording};
 use crate::json::Object;
 use crate::{Error, render};
-
-impl Plan for FormatPlan {
-    type Options = FormatOptions;
-
-    fn sized(source: impl Source, bytes: u64, options: FormatOptions) -> Result<Self, Error> {
-        Ok(FormatPlan::new(source, bytes, options)?)
-    }
-
-    fn fitted(source: impl Source, options: FormatOptions, slack: Slack) -> Result<Self, Error> {
-        Ok(FormatPlan::fit(source, options, slack)?)
-    }
-}
-
-impl Written for FormatPlan {
-    type Layout = FatLayout;
-
-    fn planned_layout(&self) -> FatLayout {
-        *self.layout()
-    }
-
-    fn write_to(&self, file: &mut Watched<&mut File>) -> Result<FatLayout, Error> {
-        Ok(FormatPlan::write_to(self, file)?)
-    }
-}
 
 /// Write the FAT volume the arguments describe.
 ///
@@ -68,11 +41,12 @@ pub fn run(
     // Read before the write consumes nothing, so the dry run and the real one report the
     // same number.
     let free = plan.free_clusters();
-    let (layout, image) = crate::format::realize(args, &plan)?;
+    let image = crate::format::realize(args, &plan)?;
+    let layout = plan.layout();
     let fidelity = plan.fidelity();
     Ok(Made {
-        receipt: receipt(args, target, &layout, free, fidelity, image.is_some()),
-        summary: summary(args, target, &layout, free, fidelity),
+        receipt: receipt(args, target, layout, free, fidelity, image.is_some()),
+        summary: summary(args, target, layout, free, fidelity),
         image,
     })
 }

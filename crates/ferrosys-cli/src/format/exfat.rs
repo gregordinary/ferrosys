@@ -20,40 +20,13 @@
 //! `--size auto` asks the library for a volume sized to hold the contents, with `--slack`
 //! free, and writes that.
 
+use ferrosys::FidelityReport;
 use ferrosys::exfat::{ExfatLayout, FormatOptions, FormatPlan, VolumeLabel};
-use ferrosys::{FidelityReport, Slack, Source};
 
 use crate::args::{ExFatTarget, FormatArgs};
-use std::fs::File;
-
-use crate::dest::Watched;
-use crate::format::{Made, Plan, Recording, Written};
+use crate::format::{Made, Recording};
 use crate::json::Object;
 use crate::{Error, render};
-
-impl Plan for FormatPlan {
-    type Options = FormatOptions;
-
-    fn sized(source: impl Source, bytes: u64, options: FormatOptions) -> Result<Self, Error> {
-        Ok(FormatPlan::new(source, bytes, options)?)
-    }
-
-    fn fitted(source: impl Source, options: FormatOptions, slack: Slack) -> Result<Self, Error> {
-        Ok(FormatPlan::fit(source, options, slack)?)
-    }
-}
-
-impl Written for FormatPlan {
-    type Layout = ExfatLayout;
-
-    fn planned_layout(&self) -> ExfatLayout {
-        *self.layout()
-    }
-
-    fn write_to(&self, file: &mut Watched<&mut File>) -> Result<ExfatLayout, Error> {
-        Ok(FormatPlan::write_to(self, file)?)
-    }
-}
 
 /// Write the exFAT volume the arguments describe.
 ///
@@ -72,11 +45,12 @@ pub fn run(
     // Read before the write consumes nothing, so the dry run and the real one report the same
     // number.
     let free = plan.free_clusters();
-    let (layout, image) = crate::format::realize(args, &plan)?;
+    let image = crate::format::realize(args, &plan)?;
+    let layout = plan.layout();
     let fidelity = plan.fidelity();
     Ok(Made {
-        receipt: receipt(target, &layout, free, fidelity, image.is_some()),
-        summary: summary(target, &layout, free, fidelity),
+        receipt: receipt(target, layout, free, fidelity, image.is_some()),
+        summary: summary(target, layout, free, fidelity),
         image,
     })
 }

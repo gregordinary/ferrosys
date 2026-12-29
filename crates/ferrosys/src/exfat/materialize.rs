@@ -724,7 +724,7 @@ impl FormatPlan {
     /// none, and is written as any empty file is. [`FormatError::Io`] if writing to `sink`
     /// fails, or if a file the source named by range cannot be read — which is what a file
     /// edited after the source was built looks like.
-    pub fn write_to(&self, sink: impl Write + Seek) -> Result<ExfatLayout, FormatError> {
+    pub fn write_to(&self, sink: impl Write + Seek) -> Result<(), FormatError> {
         if let Some(key) = self.declared_key() {
             return Err(FormatError::ContentsNotHeld { key });
         }
@@ -763,7 +763,7 @@ impl FormatPlan {
             }
             sink.flush()?;
         }
-        Ok(self.layout)
+        Ok(())
     }
 
     /// The key of the first file the source declared by its length alone and gave bytes to,
@@ -833,10 +833,10 @@ pub fn format(
             bytes: volume_bytes,
         })?;
     let mut image = Cursor::new(buffer);
-    let layout = plan.write_to(&mut image)?;
+    plan.write_to(&mut image)?;
     Ok(Image {
         bytes: image.into_inner(),
-        layout,
+        layout: plan.layout,
         fidelity: plan.model.fidelity,
     })
 }
@@ -875,8 +875,8 @@ pub fn format(
 ///
 /// A [`FormatError`] if the geometry cannot be realized, the source names something the volume
 /// cannot hold, or writing to `sink` fails.
-pub fn format_to<W: Write + Seek>(
-    sink: W,
+pub fn format_to(
+    sink: impl Write + Seek,
     source: impl Source,
     volume_bytes: u64,
     options: FormatOptions,

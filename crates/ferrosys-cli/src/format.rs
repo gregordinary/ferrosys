@@ -282,14 +282,13 @@ impl Recording {
 
 /// A family's format, decided but not yet performed.
 ///
-/// The two ways a plan is arrived at, and nothing else: everything else about a plan —
-/// what it writes, what geometry it realizes, what it costs in fidelity — is the family's
-/// own and is read through its own type in its own module.
+/// The two ways a plan is arrived at and the write, which every family's plan has under one
+/// spelling. What a plan says of itself, its geometry and what it costs in fidelity, is the
+/// family's own, and each family's module reads it through its own type.
 ///
-/// The trait exists so that [`planned`] is written once. Which source a run reads and how a
-/// size is arrived at are questions about the command line rather than about a filesystem,
-/// and answering them per family is a copy of a four-arm match in every family's module, each
-/// of which must stay in step on a change to either question.
+/// Which source a run reads, how a size is arrived at and where the bytes go are questions
+/// about the command line and not about a filesystem, so [`planned`] and [`realize`] are
+/// written once over this.
 pub(crate) trait Plan: Sized {
     /// The options that family's format takes.
     type Options;
@@ -303,51 +302,40 @@ pub(crate) trait Plan: Sized {
     /// size, so the size that just holds a tree is a fixed point arrived at by planning
     /// candidates and placing into them rather than by a formula.
     fn fitted(source: impl Source, options: Self::Options, slack: Slack) -> Result<Self, Error>;
+
+    /// Write the image to `out`.
+    fn write_to(&self, out: &mut Watched<&mut File>) -> Result<(), Error>;
 }
 
-/// A family whose plan is carried through to an image by [`realize`] and nothing else.
-///
-/// Every family but ext is: its whole write step is open the destination, write, commit, and
-/// report the geometry that came back. ext's is not — it reads the filesystem's own free
-/// counts back out of what was just written — so it opens
-/// the destination itself, and this trait is every other family's.
-///
-/// That is the shape the split follows generally: what every family does identically is
-/// written once, and a family that does something more keeps its own body rather than the
-/// shared one growing a hook for it.
-pub(crate) trait Written: Plan {
-    /// The geometry this family's format realizes.
-    ///
-    /// Unbounded, because a geometry is whatever the family's is: the FATs' fit in a register,
-    /// btrfs's is a list of chunks and APFS's a list of what each checkpoint placed. What
-    /// [`realize`] does with one is hand it back, which needs nothing of it.
-    type Layout;
+/// [`Plan`] for the plan each family's module of the library has.
+macro_rules! plans {
+    ($($family:ident),+) => {$(
+        impl Plan for ferrosys::$family::FormatPlan {
+            type Options = ferrosys::$family::FormatOptions;
 
-    /// The geometry the plan will realize, before anything is written.
-    fn planned_layout(&self) -> Self::Layout;
+            fn sized(
+                source: impl Source,
+                bytes: u64,
+                options: Self::Options,
+            ) -> Result<Self, Error> {
+                Ok(Self::new(source, bytes, options)?)
+            }
 
-    /// Write the image, and hand back the geometry it actually took.
-    fn write_to(&self, file: &mut Watched<&mut File>) -> Result<Self::Layout, Error>;
+            fn fitted(
+                source: impl Source,
+                options: Self::Options,
+                slack: Slack,
+            ) -> Result<Self, Error> {
+                Ok(Self::fit(source, options, slack)?)
+            }
+
+            fn write_to(&self, out: &mut Watched<&mut File>) -> Result<(), Error> {
+                Ok(Self::write_to(self, out)?)
+            }
+        }
+    )+};
 }
-
-/// Write to `dest`'s file through `write`, and name the destination where the failure was
-/// its own.
-///
-/// A format's error carries a failed write and a failed read of a source file alike, as the
-/// system reported them, so a full destination and an unreadable source read the same. The
-/// write's own failures are kept as they happen, and one of them is reported against `out`.
-pub(crate) fn written_to<T>(
-    dest: &mut Destination,
-    out: &Path,
-    write: impl FnOnce(&mut Watched<&mut File>) -> Result<T, Error>,
-) -> Result<T, Error> {
-    let mut watched = Watched::new(dest.file());
-    let outcome = write(&mut watched);
-    match watched.failed.take() {
-        Some(source) => Err(Error::io(out, source)),
-        None => outcome,
-    }
-}
+plans!(ext, fat, exfat, btrfs, apfs);
 
 /// Carry a plan through to the image, or stop at the plan.
 ///
@@ -355,19 +343,26 @@ pub(crate) fn written_to<T>(
 /// the write would use, so what it reports is exact rather than an estimate — and the
 /// destination is never opened at all.
 ///
-/// The second half of the answer is the image, where one was written, because a report has to
-/// say which of the two happened: a receipt claiming an image was written when none was is
-/// worse than one that says nothing.
-pub(crate) fn realize<P: Written>(
-    args: &FormatArgs,
-    plan: &P,
-) -> Result<(P::Layout, Option<Destination>), Error> {
+/// The answer is the image, where one was written, because a report has to say which of the
+/// two happened: a receipt claiming an image was written when none was is worse than one that
+/// says nothing.
+///
+/// A format's error carries a failed write and a failed read of a source file alike, as the
+/// system reported them, so a full destination and an unreadable source read the same. The
+/// write's own failures are kept as they happen, and one of them is reported against the
+/// destination.
+pub(crate) fn realize(args: &FormatArgs, plan: &impl Plan) -> Result<Option<Destination>, Error> {
     if args.dry_run {
-        return Ok((plan.planned_layout(), None));
+        return Ok(None);
     }
     let mut dest = Destination::beside(&args.out, args.force)?;
-    let layout = written_to(&mut dest, &args.out, |out| plan.write_to(out))?;
-    Ok((layout, Some(dest)))
+    let mut watched = Watched::new(dest.file());
+    let outcome = plan.write_to(&mut watched);
+    if let Some(source) = watched.failed.take() {
+        return Err(Error::io(&args.out, source));
+    }
+    outcome?;
+    Ok(Some(dest))
 }
 
 /// Plan the format the arguments describe, without opening the destination.

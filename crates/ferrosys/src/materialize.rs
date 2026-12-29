@@ -294,6 +294,13 @@ impl FormatOptions {
         self.feature = profile.feature_set();
         self
     }
+
+    /// These options with the accepted losses replaced.
+    #[must_use]
+    pub const fn accepted_loss(mut self, accepted: crate::fidelity::AcceptedLoss) -> Self {
+        self.accepted_loss = accepted;
+        self
+    }
 }
 
 /// A failure formatting an image.
@@ -635,21 +642,24 @@ pub fn format(
     let buffer = crate::io::zeroed_buffer(image_bytes)
         .ok_or(FormatError::ImageTooLargeInMemory { bytes: image_bytes })?;
     let mut sink = std::io::Cursor::new(buffer);
-    let layout = plan.write_to(&mut sink)?;
+    plan.write_to(&mut sink)?;
     Ok(Image {
         bytes: sink.into_inner(),
-        layout,
+        layout: plan.layout,
     })
 }
 
 /// Format a filesystem of `size_bytes` populated from `source`, streaming its bytes
-/// into `sink` and returning the layout they realize.
+/// into `sink` and returning the plan they were written from.
 ///
 /// Only the blocks the filesystem actually uses are written, and nothing is read
 /// back, so a file destination stays sparse and the whole image never exists in
 /// memory. The sink is extended to the filesystem's full size, and every byte it
 /// holds that is not written must read back as zero — a freshly created file, or one
 /// truncated to zero length, satisfies that.
+///
+/// The [`FormatPlan`] that comes back says what was written: [`FormatPlan::layout`] is the
+/// geometry, and [`FormatPlan::fidelity`] what the format could not carry.
 ///
 /// # Memory
 ///
@@ -677,12 +687,14 @@ pub fn format(
 /// A [`FormatError`] if the geometry, model, allocation, or serialization cannot be
 /// realized, or if writing to `sink` fails.
 pub fn format_to(
+    sink: impl Write + Seek,
     source: impl Source,
     size_bytes: u64,
     options: FormatOptions,
-    mut sink: impl Write + Seek,
-) -> Result<Layout, FormatError> {
-    FormatPlan::new(source, size_bytes, options)?.write_to(&mut sink)
+) -> Result<FormatPlan, FormatError> {
+    let plan = FormatPlan::new(source, size_bytes, options)?;
+    plan.write_to(sink)?;
+    Ok(plan)
 }
 
 /// Everything a format decides before a byte is written: the geometry the planner produces
@@ -945,31 +957,32 @@ impl FormatPlan {
         out
     }
 
-    /// Write the filesystem into `sink`, returning the geometry it realized.
+    /// Write the filesystem into `sink`, whose geometry is [`layout`](Self::layout).
     ///
     /// Only the blocks the filesystem uses are written, and nothing is read back, so a file
     /// destination stays sparse. The sink is extended to [`image_bytes`](Self::image_bytes),
     /// and every byte it holds that is not written must read back as zero — a freshly
     /// created file, or one truncated to zero length, satisfies that.
     ///
+    /// The plan is not consumed, so what it reports is readable on either side of the write and
+    /// one plan may be written more than once. Two writes of one plan produce the same bytes,
+    /// unless a file a [`FileRange`](crate::FileRange) names changed in between.
+    ///
     /// # Errors
     ///
     /// A [`FormatError`] if the allocation or serialization cannot be realized, or
     /// [`FormatError::Io`] if the sink cannot be written or sought.
-    pub fn write_to(self, mut sink: impl Write + Seek) -> Result<Layout, FormatError> {
-        let Self {
-            layout,
-            model,
-            options,
-            journal_blocks,
-            image_bytes,
-        } = self;
-        let feature = options.feature;
-        let bytes = Bytes(ByteSink::new(&mut sink));
-        let mut writer = Writer::new(&layout, &feature, options, journal_blocks, bytes)?;
-        writer.materialize(&model)?;
-        writer.extend_to(image_bytes)?;
-        Ok(layout)
+    pub fn write_to(&self, sink: impl Write + Seek) -> Result<(), FormatError> {
+        let feature = self.options.feature;
+        let mut writer = Writer::new(
+            &self.layout,
+            &feature,
+            self.options,
+            self.journal_blocks,
+            Bytes(ByteSink::new(sink)),
+        )?;
+        writer.materialize(&self.model)?;
+        writer.extend_to(self.image_bytes)
     }
 }
 
@@ -3415,10 +3428,10 @@ journal_blocks 1024
         let collected = format(source(), 64 * MIB, opts()).expect("format");
 
         let mut streamed = std::io::Cursor::new(Vec::new());
-        let layout = format_to(source(), 64 * MIB, opts(), &mut streamed).expect("format_to");
+        let plan = format_to(&mut streamed, source(), 64 * MIB, opts()).expect("format_to");
         let streamed = streamed.into_inner();
 
-        assert_eq!(layout, *collected.layout());
+        assert_eq!(plan.layout(), collected.layout());
         assert_eq!(
             streamed.len(),
             collected.as_bytes().len(),
@@ -3432,7 +3445,8 @@ journal_blocks 1024
         // Streaming touches only the blocks the filesystem uses, which is what keeps
         // a file destination sparse. The rest read back as the zeros they were.
         let mut sink = std::io::Cursor::new(Vec::new());
-        let layout = format_to(TreeBuilder::new(), 64 * MIB, opts(), &mut sink).expect("format_to");
+        let plan = format_to(&mut sink, TreeBuilder::new(), 64 * MIB, opts()).expect("format_to");
+        let layout = plan.layout();
         let bytes = sink.into_inner();
         assert_eq!(
             bytes.len() as u64,
@@ -3691,7 +3705,7 @@ journal_blocks 1024
         // the heuristic in its top tier are almost entirely unwritten, and an
         // in-memory image would cost that much resident memory for zeros.
         let file = tempfile::tempfile().expect("temp file");
-        format_to(TreeBuilder::new(), 2048 * MIB, opts(), &file).expect("format");
+        format_to(&file, TreeBuilder::new(), 2048 * MIB, opts()).expect("format");
         let mut r = Reader::open(file).unwrap();
         let inode = r.inode(8).unwrap();
         // A single leaf: the inline extent header reports one entry.

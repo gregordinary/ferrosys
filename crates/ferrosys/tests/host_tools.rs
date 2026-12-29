@@ -171,7 +171,7 @@ fn format_file(
     options: FormatOptions,
 ) -> tempfile::NamedTempFile {
     let f = tempfile::NamedTempFile::new().expect("temp file");
-    format_to(source, size_bytes, options, f.as_file()).expect("format");
+    format_to(f.as_file(), source, size_bytes, options).expect("format");
     f
 }
 
@@ -3565,7 +3565,8 @@ fn a_filesystem_past_thirty_two_bits_streams_and_passes_e2fsck() {
         tempfile::NamedTempFile::new_in(env!("CARGO_TARGET_TMPDIR")).expect("temp in target/");
     let mut o = options_at(2048);
     o.grow = GrowReservation::UpTo(size);
-    let layout = format_to(TreeBuilder::new(), size, o, file.as_file()).expect("format_to");
+    let plan = format_to(file.as_file(), TreeBuilder::new(), size, o).expect("format_to");
+    let layout = plan.layout();
 
     assert_eq!(layout.total_blocks, size / 2048);
     assert!(

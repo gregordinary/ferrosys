@@ -290,7 +290,7 @@ impl FatFitSpec {
             plan = plan.cluster_size(ClusterSize::Sectors(n));
         }
         FormatOptions::new(0x1A2B_3C4D, Timestamp::from_secs(1_426_325_212))
-            .accept_all_loss()
+            .accepted_loss(ferrosys::AcceptedLoss::ALL)
             .plan(plan)
     }
 
