@@ -362,11 +362,19 @@ pub fn write_upcase_table(table: &[u16], buf: &mut [u8]) -> Result<(), ParseErro
 /// // Folding is upward, and it is the volume's own answer rather than the host's locale.
 /// assert_eq!(String::from_utf16(&fold("ß")).unwrap(), "ß");
 /// ```
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct UpcaseTable {
-    /// Only the units that fold to something other than themselves. Most of the plane does
-    /// not, so this is a few hundred entries rather than sixty-five thousand.
-    mapped: std::collections::HashMap<u16, u16>,
+    /// What each of the 65,536 units folds to, by the unit. Every name of a directory is folded
+    /// unit by unit, so what a unit folds to is one step to find.
+    folded: Box<[u16]>,
+}
+
+impl core::fmt::Debug for UpcaseTable {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("UpcaseTable")
+            .field("folded_units", &self.folded_units())
+            .finish_non_exhaustive()
+    }
 }
 
 /// How many characters, from U+0000, have their mapping fixed by the format (documented): `a`
@@ -383,9 +391,17 @@ impl UpcaseTable {
     /// The mappings the format fixes for every volume, and nothing past them: what is known of
     /// a volume's folding where its own table cannot be read.
     pub(crate) fn mandatory() -> Self {
-        let lower = u16::from(b'a')..=u16::from(b'z');
+        let mut table = Self::identity();
+        for lower in b'a'..=b'z' {
+            table.folded[usize::from(lower)] = u16::from(lower.to_ascii_uppercase());
+        }
+        table
+    }
+
+    /// Every unit folding to itself.
+    fn identity() -> Self {
         Self {
-            mapped: lower.map(|unit| (unit, unit - 0x20)).collect(),
+            folded: (0..=u16::MAX).collect(),
         }
     }
 
@@ -397,34 +413,31 @@ impl UpcaseTable {
     /// answer, and a table that failed that check is not one to fold through at all.
     #[must_use]
     pub fn new(units: &[u16]) -> Self {
-        let mut mapped = std::collections::HashMap::new();
-        let mut character = 0u32;
+        let mut table = Self::identity();
+        let mut character = 0usize;
         let mut at = 0usize;
-        while at < units.len() && character <= u32::from(u16::MAX) {
+        while at < units.len() && character < table.folded.len() {
             match units[at] {
                 // A marker and the count behind it: that many characters fold to themselves,
                 // which is the whole reason the table is a fifth of the plane's size.
                 UPCASE_IDENTITY_RUN if at + 1 < units.len() => {
-                    character += u32::from(units[at + 1]);
+                    character += usize::from(units[at + 1]);
                     at += 2;
                 }
                 unit => {
-                    if u32::from(unit) != character {
-                        // The cast is bounded by the loop's own condition.
-                        mapped.insert(character as u16, unit);
-                    }
+                    table.folded[character] = unit;
                     character += 1;
                     at += 1;
                 }
             }
         }
-        Self { mapped }
+        table
     }
 
     /// What `unit` folds to.
     #[must_use]
     pub fn fold_unit(&self, unit: u16) -> u16 {
-        self.mapped.get(&unit).copied().unwrap_or(unit)
+        self.folded[usize::from(unit)]
     }
 
     /// `name` with every unit folded: the form two names are compared in, and the form the
@@ -461,7 +474,8 @@ impl UpcaseTable {
     /// ask.
     #[must_use]
     pub fn folded_units(&self) -> usize {
-        self.mapped.len()
+        let units = (0..=u16::MAX).zip(&self.folded);
+        units.filter(|(unit, folds_to)| unit != *folds_to).count()
     }
 }
 
