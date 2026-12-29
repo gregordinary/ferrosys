@@ -80,6 +80,7 @@ use crate::policy::{Limits, MAX_PATH, ReadPolicy};
 use crate::time::{ClockDoubt, Timestamp};
 use crate::tree::{Attributes, Bound, Child, FsTree, NodeKind, TreeEntry, TreeError, Usage};
 
+use crate::utf16::Decoded;
 use super::geometry::{ExfatLayout, FIRST_CLUSTER, layout_from_boot};
 use super::model::MAX_DIRECTORY_BYTES;
 use super::ondisk::{
@@ -3050,17 +3051,14 @@ impl<R: Read + Seek> Reader<R> {
         }
         // A label reserves the characters a name does. One holding them is the volume's
         // own statement of its name, so it is handed back, and the character is reported.
-        if let Some(ch) = char::decode_utf16(units.iter().copied())
-            .filter_map(Result::ok)
-            .find(|ch| is_reserved_name_char(*ch))
-        {
+        let label = Decoded::from_utf16(units);
+        if let Some(ch) = label.text.chars().find(|ch| is_reserved_name_char(*ch)) {
             out.push(ReadError::LabelForbiddenCharacter { ch });
         }
-        let (label, well_formed) = decode_utf16(units);
-        if !well_formed {
+        if label.ill_formed {
             out.push(ReadError::IllFormedLabel);
         }
-        Some(label)
+        Some(label.text.into_bytes())
     }
 
     /// The folding the volume's up-case table describes, or `None` where the table cannot be
@@ -4096,8 +4094,9 @@ impl<R: Read + Seek> Reader<R> {
             )?;
         }
 
-        let (name, well_formed) = decode_utf16(&units);
-        if !well_formed {
+        let Decoded { text, ill_formed } = Decoded::from_utf16(&units);
+        let name = text.into_bytes();
+        if ill_formed {
             deviations.record(at, ReadError::IllFormedName { index })?;
         }
         if is_hostile_component(&name) {
@@ -4124,7 +4123,7 @@ impl<R: Read + Seek> Reader<R> {
         Ok(Some(Entry {
             name,
             node,
-            ill_formed: !well_formed,
+            ill_formed,
         }))
     }
 
@@ -5553,26 +5552,6 @@ fn times_of(file: &FileEntry, clock: &WriterClock) -> Times {
         access_doubt,
         modify_doubt,
     }
-}
-
-/// `units` as UTF-8, and whether they were well-formed UTF-16.
-///
-/// A unit standing for no character becomes U+FFFD rather than stopping the decode: a name that
-/// cannot be spelled is still a name a lenient read must be able to enumerate, and the caller
-/// reports the fact separately.
-fn decode_utf16(units: &[u16]) -> (Vec<u8>, bool) {
-    let mut out = String::with_capacity(units.len());
-    let mut well_formed = true;
-    for ch in char::decode_utf16(units.iter().copied()) {
-        match ch {
-            Ok(ch) => out.push(ch),
-            Err(_) => {
-                well_formed = false;
-                out.push(char::REPLACEMENT_CHARACTER);
-            }
-        }
-    }
-    (out.into_bytes(), well_formed)
 }
 
 #[cfg(test)]

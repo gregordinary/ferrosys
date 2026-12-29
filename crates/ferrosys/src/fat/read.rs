@@ -82,6 +82,7 @@ use crate::policy::{Limits, ReadPolicy};
 use crate::time::{ClockDoubt, DosTimestamp, Timestamp};
 use crate::tree::{Attributes, Bound, Child, FsTree, NodeKind, TreeEntry, TreeError, Usage};
 
+use crate::utf16::Decoded;
 use super::charset::ShortNameCharset;
 use super::geometry::{
     FatLayout, FatType, MAX_BYTES_PER_CLUSTER, MAX_CLUSTERS_FAT12, MIN_CLUSTERS_FAT16,
@@ -3412,13 +3413,13 @@ impl<R: Read + Seek> Reader<R> {
                                 },
                             )?;
                         }
-                        let (decoded, ill_formed) = decode_utf16(&units);
-                        if ill_formed {
+                        let decoded = Decoded::from_utf16(&units);
+                        if decoded.ill_formed {
                             deviations.record(at, ReadError::IllFormedLongName { index })?;
                         }
                         has_long_name = true;
-                        replaced = ill_formed;
-                        name = Some(decoded);
+                        replaced = decoded.ill_formed;
+                        name = Some(decoded.text.into_bytes());
                     }
                 }
             }
@@ -4788,23 +4789,6 @@ fn volume_label(name: &[u8; 11]) -> Vec<u8> {
         out[0] = 0xE5;
     }
     out
-}
-
-/// UTF-16 code units as UTF-8 bytes, and whether any unit stood for no character.
-///
-/// A unit with no partner is replaced rather than refused, so a tree carrying one is still
-/// enumerable; the caller raises the deviation.
-fn decode_utf16(units: &[u16]) -> (Vec<u8>, bool) {
-    let mut ill_formed = false;
-    let text: String = char::decode_utf16(units.iter().copied())
-        .map(|r| {
-            r.unwrap_or_else(|_| {
-                ill_formed = true;
-                char::REPLACEMENT_CHARACTER
-            })
-        })
-        .collect();
-    (text.into_bytes(), ill_formed)
 }
 
 /// Judge the three times a directory entry records, each against the range the encoding

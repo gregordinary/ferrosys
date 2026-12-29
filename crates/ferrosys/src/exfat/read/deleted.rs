@@ -33,13 +33,14 @@ use super::super::ondisk::{
 };
 use super::{
     Anomaly, Category, Claim, FIRST_CLUSTER, Location, Node, OnDeviation, PendingSet, ReadError,
-    Reader, Step, Storage, decode_utf16,
+    Reader, Step, Storage,
 };
 use crate::cluster_read::ClusterReader;
 use crate::cluster_set::ClusterSet;
 use crate::deleted::{DeletedEntry, DeletedRun, DeletedWalk, Found, FreeCounts, Listed, Volume};
 use crate::finding::{Findings, PassedDeviations};
 use crate::path::is_hostile_component;
+use crate::utf16::Decoded;
 
 /// A deleted file entry's type byte: a file entry's, with the in-use bit clear.
 const DELETED_FILE: u8 = EntryType::FILE.0 & !EntryType::IN_USE;
@@ -200,7 +201,7 @@ impl<R: Read + Seek> Reader<R> {
             return Ok(None);
         }
         units.truncate(want);
-        let (name, _) = decode_utf16(&units);
+        let name = Decoded::from_utf16(&units).text.into_bytes();
         if is_hostile_component(&name) {
             return Ok(None);
         }

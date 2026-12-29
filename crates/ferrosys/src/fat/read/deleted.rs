@@ -48,14 +48,15 @@ use super::super::ondisk::{
 };
 use super::super::table;
 use super::{
-    DOT_NAMES, Location, Node, ReadError, Reader, Slot, Step, Storage, decode_utf16, first_cluster,
-    node_of, raw_bytes, render_short,
+    DOT_NAMES, Location, Node, ReadError, Reader, Slot, Step, Storage, first_cluster, node_of,
+    raw_bytes, render_short,
 };
 use crate::cluster_read::{ClusterReader, Clusters, Stream};
 use crate::cluster_set::ClusterSet;
 use crate::deleted::{DeletedEntry, DeletedRun, DeletedWalk, Found, FreeCounts, Listed, Volume};
 use crate::finding::PassedDeviations;
 use crate::path::is_hostile_component;
+use crate::utf16::Decoded;
 
 /// What a short name's lost first byte is written as: a character the format reserves in a
 /// short name, so it stands for a byte that is not known rather than for one that was there.
@@ -214,7 +215,11 @@ impl<R: Read + Seek> Reader<R> {
         field[0] = long.as_ref().map_or(LOST_BYTE, |long| long.first);
         let short_name = charset.decode(&render_short(&field, entry.case_flags, charset));
         let (name, has_long_name, name_end_seen) = match long {
-            Some(long) => (decode_utf16(&long.units).0, true, long.ends),
+            Some(long) => (
+                Decoded::from_utf16(&long.units).text.into_bytes(),
+                true,
+                long.ends,
+            ),
             None => (short_name.clone(), false, true),
         };
         if is_hostile_component(&name) {

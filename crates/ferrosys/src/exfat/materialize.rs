@@ -205,9 +205,7 @@ impl core::fmt::Debug for VolumeLabel {
     /// The label as text, so a failure quotes a name rather than eleven numbers. The units
     /// came from a `&str`, so they are always well-formed UTF-16.
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let text: String = char::decode_utf16(self.units().iter().copied())
-            .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
-            .collect();
+        let text = crate::utf16::Decoded::from_utf16(self.units()).text;
         write!(f, "VolumeLabel({text:?})")
     }
 }

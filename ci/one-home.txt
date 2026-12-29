@@ -74,6 +74,11 @@ rule|crates/ferrosys/src/source.rs|code|FileContent::for_each_window, or FileCon
 # entries apart that the model considers one path, and leaves both in the image.
 rule|crates/ferrosys/src/path.rs|all|path::canonical_parts|split\(\|&?b\| \*?b == b'/'\)
 
+# Whether a stored name was well-formed is said by name and not by a flag, since two flags for it
+# can mean opposite things. A label is held to the characters a name may not have from the same
+# text.
+rule|crates/ferrosys/src/utf16.rs|all|utf16::Decoded::from_utf16|decode_utf16\(
+
 # Which names a directory can hold is one rule with two strengths.
 rule|crates/ferrosys/src/path.rs|all|path::is_hostile_component|name == b"\.\." \|\| 
 

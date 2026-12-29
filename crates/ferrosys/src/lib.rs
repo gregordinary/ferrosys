@@ -251,11 +251,17 @@ mod held_names;
 // both follow chains an image supplies, so one set answers for both; what a repeat means, and
 // what it is reported as, stays with the family.
 #[cfg(any(feature = "fat", feature = "exfat"))]
+mod cluster_set;
+
+// How those two read what a volume keeps in clusters, and how their models give a tree some.
+#[cfg(any(feature = "fat", feature = "exfat"))]
 mod cluster_model;
 #[cfg(any(feature = "fat", feature = "exfat"))]
 mod cluster_read;
+
+// Names in UTF-16, which a FAT long name and every exFAT name are stored in.
 #[cfg(any(feature = "fat", feature = "exfat"))]
-mod cluster_set;
+mod utf16;
 
 // What a deleted entry's clusters are now. FAT and exFAT both record a deleted file as an entry
 // naming a first cluster and a length, so one type answers for both; how a family finds its
