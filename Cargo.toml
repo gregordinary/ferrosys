@@ -25,6 +25,13 @@ homepage = "https://gregordinary.github.io/ferrosys/"
 # inherited. A registry links it from every crate's page.
 repository = "https://github.com/gregordinary/ferrosys"
 
+# The program a build of this workspace makes, the static one a release holds among them. One
+# codegen unit and no symbols make it a quarter smaller. A profile is the workspace's own and is
+# in no published crate, so `cargo install` from a registry builds with Cargo's defaults.
+[profile.release]
+codegen-units = 1
+strip = true
+
 # The profile the test suite runs under.
 #
 # Optimized, because the host-tool gates build multi-gigabyte images and one tier streams
@@ -34,13 +41,14 @@ repository = "https://github.com/gregordinary/ferrosys"
 # would otherwise let a wrong length wrap silently into a plausible one. Both are turned
 # back on here, so speed costs no checking.
 #
-# A profile of its own rather than settings on `release`: `release` is what a consumer's
-# `cargo install` builds, and what the suite needs from a test run is not what a shipped
-# binary should carry.
+# What a suite needs is not what a shipped program carries, so the two are apart: this one is
+# built in many units, which is the faster build, and keeps the symbols a backtrace names.
 [profile.ci]
 inherits = "release"
 debug-assertions = true
 overflow-checks = true
+codegen-units = 16
+strip = false
 
 [workspace.dependencies]
 # Versions are pinned here; a crate lists one in its own [dependencies] only when
