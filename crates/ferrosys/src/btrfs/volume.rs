@@ -172,6 +172,57 @@ pub enum Mirror {
 }
 
 impl Mirror {
+    /// What is wrong with a copy in this state, and how it is graded, where the live copy is at
+    /// generation `live`: what a strict open refuses it for and what a scan says of it.
+    ///
+    /// Nothing is wrong with the live copy, nor with one the device has no room for, which was
+    /// never written.
+    pub(super) fn fault(self, live: u64) -> Option<(Severity, &'static str)> {
+        match self {
+            Mirror::OutsideDevice => None,
+            Mirror::Present { generation } if generation == live => None,
+            Mirror::Present { .. } => Some((
+                Severity::Conformance,
+                "a copy of the superblock is behind the live one",
+            )),
+            Mirror::Truncated => Some((
+                Severity::Structural,
+                "the source is shorter than the device it describes, so this copy is not in it",
+            )),
+            Mirror::Absent => Some((
+                Severity::Integrity,
+                "a copy of the superblock the device has room for is missing",
+            )),
+            Mirror::Damaged => Some((
+                Severity::Integrity,
+                "a copy of the superblock fails its own checksum",
+            )),
+            Mirror::Unverifiable { .. } => Some((
+                Severity::Integrity,
+                "a copy of the superblock names a checksum algorithm the format does not define",
+            )),
+            Mirror::Misplaced { .. } => Some((
+                Severity::Integrity,
+                "a copy of the superblock records another place as its own, which is what an image \
+                 carved out of a disk at the wrong offset looks like",
+            )),
+            Mirror::Diverged { .. } => Some((
+                Severity::Integrity,
+                "a copy of the superblock at the live generation differs from the live one outside \
+                 its checksum and its own location, so it is not a copy of it",
+            )),
+            Mirror::Foreign => Some((
+                Severity::Integrity,
+                "a copy of the superblock the device has room for belongs to another filesystem",
+            )),
+            Mirror::Unreadable { .. } => Some((
+                Severity::Integrity,
+                "a copy of the superblock is newer than the one the filesystem was read through, \
+                 and the trees it names cannot be read",
+            )),
+        }
+    }
+
     /// The transaction this copy of the filesystem records, or [`None`] where the location
     /// holds no copy of it whose record can be relied on.
     #[must_use]
@@ -595,30 +646,8 @@ impl<R: Read + Seek> Volume<R> {
                     if of_listed_bytes(&listed, index, state) {
                         continue;
                     }
-                    let fault = match state {
-                        Mirror::OutsideDevice => continue,
-                        Mirror::Present { generation } if generation == superblock.generation => {
-                            continue;
-                        }
-                        Mirror::Present { .. } => "a copy of the superblock is behind the live one",
-                        Mirror::Truncated => "the source is shorter than the device it describes",
-                        Mirror::Absent => "a copy of the superblock is missing",
-                        Mirror::Damaged => "a copy of the superblock fails its checksum",
-                        Mirror::Unverifiable { .. } => {
-                            "a copy of the superblock names a checksum algorithm the format \
-                             does not define"
-                        }
-                        Mirror::Misplaced { .. } => {
-                            "a copy of the superblock records another place as its own"
-                        }
-                        Mirror::Diverged { .. } => {
-                            "a copy of the superblock at the live generation is not a copy of \
-                             the live one"
-                        }
-                        Mirror::Foreign => "a copy of the superblock belongs to another filesystem",
-                        Mirror::Unreadable { .. } => {
-                            "a copy of the superblock names trees that cannot be read"
-                        }
+                    let Some((_, fault)) = state.fault(superblock.generation) else {
+                        continue;
                     };
                     return Err(ReadError::MirrorDisagreement {
                         mirror: index,

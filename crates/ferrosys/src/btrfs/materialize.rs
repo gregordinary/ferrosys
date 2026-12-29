@@ -1236,6 +1236,14 @@ fn encode(len: usize, fill: impl FnOnce(&mut [u8])) -> Vec<u8> {
     bytes
 }
 
+/// A record that names something: a head of `len` bytes, with `fill` run over them, and the
+/// name behind it.
+fn encode_named(len: usize, fill: impl FnOnce(&mut [u8]), name: &[u8]) -> Vec<u8> {
+    let mut bytes = encode(len, fill);
+    bytes.extend_from_slice(name);
+    bytes
+}
+
 // ---------------------------------------------------------------------------
 // Allocation
 
@@ -2286,6 +2294,35 @@ fn dev_tree_records(layout: &BtrfsLayout, options: &FormatOptions) -> Vec<Record
     sorted(records)
 }
 
+/// The inode of a directory the filesystem keeps for itself: empty, made when the filesystem was,
+/// and owned by the super-user, with one tree block to its count of bytes.
+fn own_directory_record(inode: u64, options: &FormatOptions, node_size: u32) -> Record {
+    Record {
+        key: DiskKey::new(inode, ItemType::INODE_ITEM, 0),
+        data: encode(InodeItem::SIZE, |buf| {
+            InodeItem {
+                generation: GENERATION,
+                transid: 0,
+                size: 0,
+                nbytes: u64::from(node_size),
+                block_group: 0,
+                nlink: 1,
+                uid: 0,
+                gid: 0,
+                mode: DIRECTORY_MODE,
+                rdev: 0,
+                flags: InodeFlags::NONE,
+                sequence: 0,
+                atime: options.time,
+                ctime: options.time,
+                mtime: options.time,
+                otime: options.time,
+            }
+            .write_to(buf);
+        }),
+    }
+}
+
 /// The data-relocation tree: a subvolume a balance copies extents through.
 ///
 /// It is created empty and stays empty on a filesystem nothing has balanced, which is every
@@ -2294,30 +2331,7 @@ fn dev_tree_records(layout: &BtrfsLayout, options: &FormatOptions) -> Vec<Record
 fn relocation_tree_records(options: &FormatOptions, node_size: u32) -> Vec<Record> {
     let root = objectid::FIRST_FREE;
     sorted(vec![
-        Record {
-            key: DiskKey::new(root, ItemType::INODE_ITEM, 0),
-            data: encode(InodeItem::SIZE, |buf| {
-                InodeItem {
-                    generation: GENERATION,
-                    transid: 0,
-                    size: 0,
-                    nbytes: u64::from(node_size),
-                    block_group: 0,
-                    nlink: 1,
-                    uid: 0,
-                    gid: 0,
-                    mode: DIRECTORY_MODE,
-                    rdev: 0,
-                    flags: InodeFlags::NONE,
-                    sequence: 0,
-                    atime: options.time,
-                    ctime: options.time,
-                    mtime: options.time,
-                    otime: options.time,
-                }
-                .write_to(buf);
-            }),
-        },
+        own_directory_record(root, options, node_size),
         parent_name_record(root),
     ])
 }
@@ -2392,9 +2406,10 @@ fn parent_name_record(root: u64) -> Record {
 
 /// A record that is an [`InodeRef`] followed by the name it declares.
 fn named_record(key: DiskKey, head: InodeRef, name: &[u8]) -> Record {
-    let mut data = encode(InodeRef::SIZE, |buf| head.write_to(buf));
-    data.extend_from_slice(name);
-    Record { key, data }
+    Record {
+        key,
+        data: encode_named(InodeRef::SIZE, |buf| head.write_to(buf), name),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2504,22 +2519,18 @@ fn name_records(object: &ModelObject, node_size: u32) -> Vec<Record> {
                 name_len: name.name.len() as u16,
             };
             if !data.is_empty() && data.len() + InodeRef::SIZE + name.name.len() > capacity {
-                let mut extended = encode(InodeExtref::SIZE, |buf| {
-                    InodeExtref {
-                        parent_objectid: parent,
-                        index: name.index,
-                        name_len: head.name_len,
-                    }
-                    .write_to(buf);
-                });
-                extended.extend_from_slice(&name.name);
+                let extended = InodeExtref {
+                    parent_objectid: parent,
+                    index: name.index,
+                    name_len: head.name_len,
+                };
                 records.push(Record {
                     key: DiskKey::new(
                         object.inode,
                         ItemType::INODE_EXTREF,
                         extref_hash(parent, &name.name),
                     ),
-                    data: extended,
+                    data: encode_named(InodeExtref::SIZE, |buf| extended.write_to(buf), &name.name),
                 });
                 continue;
             }
@@ -2600,8 +2611,7 @@ fn directory_records(inode: u64, entries: &[DirEntry]) -> Vec<Record> {
 
 /// A named record's bytes: the head, the name, and whatever value follows it.
 fn dir_item_data(head: &DirItem, name: &[u8], value: &[u8]) -> Vec<u8> {
-    let mut data = encode(DirItem::SIZE, |buf| head.write_to(buf));
-    data.extend_from_slice(name);
+    let mut data = encode_named(DirItem::SIZE, |buf| head.write_to(buf), name);
     data.extend_from_slice(value);
     data
 }
@@ -2943,7 +2953,6 @@ fn root_tree_records(
     options: &FormatOptions,
     compat_ro: CompatRoFlags,
 ) -> Vec<Record> {
-    let node_size = u64::from(layout.node_size);
     let mut records: Vec<Record> = root_item_trees(compat_ro, model)
         .into_iter()
         .map(|id| {
@@ -3021,11 +3030,9 @@ fn root_tree_records(
             (link.parent, ItemType::ROOT_REF, subvolume.id),
             (subvolume.id, ItemType::ROOT_BACKREF, link.parent),
         ] {
-            let mut data = encode(RootRef::SIZE, |buf| head.write_to(buf));
-            data.extend_from_slice(&link.name);
             records.push(Record {
                 key: DiskKey::new(objectid, kind, offset),
-                data,
+                data: encode_named(RootRef::SIZE, |buf| head.write_to(buf), &link.name),
             });
         }
     }
@@ -3050,50 +3057,20 @@ fn root_tree_records(
     // naming the top-level subvolume. There is no `DIR_INDEX` beside that entry — this
     // directory is never read in sequence, so it carries one record where a filesystem tree's
     // directory carries two.
-    records.push(Record {
-        key: DiskKey::new(objectid::ROOT_TREE_DIR, ItemType::INODE_ITEM, 0),
-        data: encode(InodeItem::SIZE, |buf| {
-            InodeItem {
-                generation: GENERATION,
-                transid: 0,
-                size: 0,
-                nbytes: node_size,
-                block_group: 0,
-                nlink: 1,
-                uid: 0,
-                gid: 0,
-                mode: DIRECTORY_MODE,
-                rdev: 0,
-                flags: InodeFlags::NONE,
-                sequence: 0,
-                atime: options.time,
-                ctime: options.time,
-                mtime: options.time,
-                otime: options.time,
-            }
-            .write_to(buf);
-        }),
-    });
-    records.push(named_record(
-        DiskKey::new(
-            objectid::ROOT_TREE_DIR,
-            ItemType::INODE_REF,
-            objectid::ROOT_TREE_DIR,
-        ),
-        InodeRef {
-            index: 0,
-            name_len: PARENT_NAME.len() as u16,
-        },
-        PARENT_NAME,
+    records.push(own_directory_record(
+        objectid::ROOT_TREE_DIR,
+        options,
+        layout.node_size,
     ));
+    records.push(parent_name_record(objectid::ROOT_TREE_DIR));
     records.push(Record {
         key: DiskKey::new(
             objectid::ROOT_TREE_DIR,
             ItemType::DIR_ITEM,
             name_hash(SUBVOLUME_NAME),
         ),
-        data: {
-            let entry = DirItem {
+        data: dir_item_data(
+            &DirItem {
                 // Where a mount that was told no subvolume goes. The top-level one is named with
                 // every bit of the offset set, which is how the format spells "the newest one"
                 // for a key whose offset counts transactions; a subvolume named here instead is
@@ -3111,11 +3088,10 @@ fn root_tree_records(
                 data_len: 0,
                 name_len: SUBVOLUME_NAME.len() as u16,
                 kind: DirEntryType::Dir,
-            };
-            let mut data = encode(DirItem::SIZE, |buf| entry.write_to(buf));
-            data.extend_from_slice(SUBVOLUME_NAME);
-            data
-        },
+            },
+            SUBVOLUME_NAME,
+            &[],
+        ),
     });
     sorted(records)
 }

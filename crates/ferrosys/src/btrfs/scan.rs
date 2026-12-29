@@ -225,54 +225,10 @@ impl Scan {
 
 /// What each superblock copy contributes to a scan.
 ///
-/// The live copy contributes nothing, and every other state is a deviation of its own kind: a
-/// copy the device has no room for was never written and is not a fault, one that is missing or
-/// fails its checksum is an integrity finding, and one recording another place as its own is
-/// what an image carved out at the wrong offset looks like.
+/// The live copy contributes nothing, and every other state is a deviation of its own kind, as
+/// [`Mirror::fault`] has it.
 pub(super) fn mirror_anomaly(index: usize, state: Mirror, live: u64) -> Option<Anomaly> {
-    let (severity, detail) = match state {
-        Mirror::OutsideDevice => return None,
-        Mirror::Present { generation } if generation == live => return None,
-        Mirror::Present { .. } => (
-            Severity::Conformance,
-            "a copy of the superblock is behind the live one",
-        ),
-        Mirror::Truncated => (
-            Severity::Structural,
-            "the source is shorter than the device it describes, so this copy is not in it",
-        ),
-        Mirror::Absent => (
-            Severity::Integrity,
-            "a copy of the superblock the device has room for is missing",
-        ),
-        Mirror::Damaged => (
-            Severity::Integrity,
-            "a copy of the superblock fails its own checksum",
-        ),
-        Mirror::Unverifiable { .. } => (
-            Severity::Integrity,
-            "a copy of the superblock names a checksum algorithm the format does not define",
-        ),
-        Mirror::Misplaced { .. } => (
-            Severity::Integrity,
-            "a copy of the superblock records another place as its own, which is what an image \
-             carved out of a disk at the wrong offset looks like",
-        ),
-        Mirror::Diverged { .. } => (
-            Severity::Integrity,
-            "a copy of the superblock at the live generation differs from the live one outside \
-             its checksum and its own location, so it is not a copy of it",
-        ),
-        Mirror::Foreign => (
-            Severity::Integrity,
-            "a copy of the superblock the device has room for belongs to another filesystem",
-        ),
-        Mirror::Unreadable { .. } => (
-            Severity::Integrity,
-            "a copy of the superblock is newer than the one the filesystem was read through, \
-             and the trees it names cannot be read",
-        ),
-    };
+    let (severity, detail) = state.fault(live)?;
     Some(Anomaly {
         category: Category::Superblock,
         severity,
