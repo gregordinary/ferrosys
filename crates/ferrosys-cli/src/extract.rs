@@ -122,6 +122,7 @@ use crate::bad_ranges::{self, BadList};
 use crate::dest::{Destination, Reads, Watched};
 use crate::json::Object;
 use crate::manifest::Recorded;
+use crate::paths::{self, Answer, PathList};
 use crate::region::Span;
 use crate::{Error, Outcome, emit, render};
 
@@ -281,6 +282,12 @@ pub fn run(mut args: ExtractArgs) -> Result<Outcome, Error> {
         Some(path) => Some(BadList::read(path)?),
         None => None,
     };
+    // And the one `--paths-from` names, whose every line has to be a path. It is read once, since
+    // it may be the standard input.
+    let paths = match &args.paths_from {
+        Some(from) => Some(PathList::read(from)?),
+        None => None,
+    };
     let recorded = match &args.mode {
         ExtractMode::Manifest(ManifestRequest::Check(path)) => {
             Some(crate::manifest::recorded(path)?.any_version())
@@ -345,7 +352,7 @@ pub fn run(mut args: ExtractArgs) -> Result<Outcome, Error> {
     // is written.
     let asked = |policy| -> Result<FsReader<File>, Error> {
         let mut reader = open(policy)?;
-        probe(&mut reader, &args, &caps, policy)?;
+        probe(&mut reader, &args, paths.as_ref(), &caps, policy)?;
         Ok(reader)
     };
     // The strict read is tried first whatever was asked for, and this is the one command
@@ -418,6 +425,7 @@ pub fn run(mut args: ExtractArgs) -> Result<Outcome, Error> {
         recorded,
         span,
         bad,
+        paths,
     };
     let ended = match reader {
         FsReader::Fat(mut reader) if args.deleted => recover(&mut reader, args, run),
@@ -448,7 +456,11 @@ fn recover<R>(reader: &mut R, args: ExtractArgs, run: Run) -> Result<Outcome, Er
 where
     R: deleted::Recovers<Node: Copy>,
 {
-    let view = deleted::Recovered::new(reader)?;
+    let mut view = deleted::Recovered::new(reader)?;
+    // Before anything is said of the entries, so what is said is of those chosen.
+    if let Some(paths) = &run.paths {
+        deleted::Family.choose(&mut view, paths)?;
+    }
     if writes_tree(&args.mode) {
         view.note_written();
     }
@@ -469,8 +481,15 @@ fn unreached(
     args: ExtractArgs,
     run: Run,
 ) -> Result<Outcome, Error> {
-    let tree = unreached::view(reader)?;
-    let unchecked = unreached::note(&tree, reads_content(&args.mode));
+    let mut tree = unreached::view(reader)?;
+    let given = match &run.paths {
+        Some(paths) => {
+            let answers = unreached::Family.choose(&mut tree, paths)?;
+            answers.iter().any(Answer::is_held)
+        }
+        None => true,
+    };
+    let unchecked = unreached::note(&tree, given && reads_content(&args.mode));
     let outcome = dispatch(tree, unreached::Family, args, run)?;
     Ok(if unchecked {
         Outcome::Deviated
@@ -591,16 +610,22 @@ struct Run {
     span: Span,
     /// The list `--bad-ranges` names, where one was given.
     bad: Option<BadList>,
+    /// The list `--paths-from` names, where one was given.
+    paths: Option<PathList>,
 }
 
-/// The files a run reads, which none of its destinations may be: the image, and the list
-/// `--bad-ranges` names.
+/// The files a run reads, which none of its destinations may be: the image, and the lists
+/// `--bad-ranges` and `--paths-from` name.
 fn files_read(args: &ExtractArgs) -> Result<Reads, Error> {
-    let image = Reads::file(&args.image)?;
-    Ok(match &args.bad_ranges {
-        Some(list) => image.and(Reads::file(list)?),
-        None => image,
-    })
+    let mut reads = Reads::file(&args.image)?;
+    let paths = match &args.paths_from {
+        Some(Stream::File(list)) => Some(list),
+        Some(Stream::Std) | None => None,
+    };
+    for list in args.bad_ranges.iter().chain(paths) {
+        reads = reads.and(Reads::file(list)?);
+    }
+    Ok(reads)
 }
 
 /// Ask of `reader` what `mode` will ask of it, but for a file's content, and write nothing:
@@ -610,6 +635,7 @@ fn files_read(args: &ExtractArgs) -> Result<Reads, Error> {
 fn probe(
     reader: &mut FsReader<File>,
     args: &ExtractArgs,
+    paths: Option<&PathList>,
     caps: &Caps,
     policy: ReadPolicy,
 ) -> Result<(), Error> {
@@ -617,11 +643,11 @@ fn probe(
         return match reader {
             FsReader::Fat(reader) => {
                 let mut view = deleted::Recovered::new(reader)?;
-                probe_with(&mut view, &deleted::Family, args, caps, policy)
+                probe_with(&mut view, &deleted::Family, args, paths, caps, policy)
             }
             FsReader::ExFat(reader) => {
                 let mut view = deleted::Recovered::new(reader)?;
-                probe_with(&mut view, &deleted::Family, args, caps, policy)
+                probe_with(&mut view, &deleted::Family, args, paths, caps, policy)
             }
             other => Err(not_deleted(other)),
         };
@@ -630,17 +656,17 @@ fn probe(
         return match reader {
             FsReader::Ext(reader) => {
                 let mut tree = unreached::view(reader)?;
-                probe_with(&mut tree, &unreached::Family, args, caps, policy)
+                probe_with(&mut tree, &unreached::Family, args, paths, caps, policy)
             }
             other => Err(not_unreached(other)),
         };
     }
     match reader {
-        FsReader::Ext(reader) => probe_with(reader, &ext::Family, args, caps, policy),
-        FsReader::Fat(reader) => probe_with(reader, &fat::Family, args, caps, policy),
-        FsReader::ExFat(reader) => probe_with(reader, &exfat::Family, args, caps, policy),
-        FsReader::Btrfs(reader) => probe_with(reader, &btrfs::Family, args, caps, policy),
-        FsReader::Apfs(reader) => probe_with(reader, &apfs::Family, args, caps, policy),
+        FsReader::Ext(reader) => probe_with(reader, &ext::Family, args, paths, caps, policy),
+        FsReader::Fat(reader) => probe_with(reader, &fat::Family, args, paths, caps, policy),
+        FsReader::ExFat(reader) => probe_with(reader, &exfat::Family, args, paths, caps, policy),
+        FsReader::Btrfs(reader) => probe_with(reader, &btrfs::Family, args, paths, caps, policy),
+        FsReader::Apfs(reader) => probe_with(reader, &apfs::Family, args, paths, caps, policy),
         _ => Err(Error::UnsupportedFamily),
     }
 }
@@ -650,9 +676,18 @@ fn probe_with<R: FsTree, D: Describe<R>>(
     reader: &mut R,
     family: &D,
     args: &ExtractArgs,
+    paths: Option<&PathList>,
     caps: &Caps,
     policy: ReadPolicy,
 ) -> Result<(), Error> {
+    if let Some(paths) = paths {
+        // A path that cannot be looked for is a place a strict read stops at.
+        let answers = family.choose(reader, paths)?;
+        let unread = answers.into_iter().find_map(Answer::into_unread);
+        if let Some(error) = unread.filter(|_| policy == ReadPolicy::Strict) {
+            return Err(error.into());
+        }
+    }
     let synthesis = &args.synthesis;
     match &args.mode {
         ExtractMode::ToTar(_) => {
@@ -930,6 +965,13 @@ pub trait Describe<R: FsTree> {
         Err(numbers_no_file(reader.family(), option))
     }
 
+    /// Hold every walk of `reader` to the paths `list` holds, and say what each of them names.
+    fn choose(&self, reader: &mut R, list: &PathList) -> Result<Vec<Answer>, Error> {
+        let chosen = ferrosys::choose(reader, &list.paths)?;
+        reader.keep_to(Some(chosen.part))?;
+        Ok(chosen.paths.into_iter().map(Answer::of).collect())
+    }
+
     /// Everything reported about every name in the tree, each handed to `visit` as a walk
     /// reaches it, with the node it leads to.
     ///
@@ -1066,7 +1108,15 @@ where
     let image = args.image.clone();
     let lenient = run.how.lenient;
     let bad = run.bad.take();
-    let ended = carry_out(&mut reader, family, args, run, bad.as_ref());
+    let answers = match &run.paths {
+        Some(list) => {
+            let answers = family.choose(&mut reader, list)?;
+            paths::note(&answers);
+            answers
+        }
+        None => Vec::new(),
+    };
+    let ended = carry_out(&mut reader, family, args, run, bad.as_ref(), &answers);
     // Said whether or not the run finished: what stopped it and what it had read past are
     // both about the image.
     let passed = reader.passed_deviations();
@@ -1075,7 +1125,8 @@ where
         bad.note(passed);
     }
     ended?;
-    if !lenient && passed.is_empty() {
+    let unread = answers.iter().any(Answer::is_unread);
+    if !lenient && passed.is_empty() && !unread {
         return Ok(Outcome::Sound);
     }
     noteln!(
@@ -1238,6 +1289,7 @@ fn carry_out<R, D>(
     args: ExtractArgs,
     run: Run,
     bad: Option<&BadList>,
+    answers: &[Answer],
 ) -> Result<(), Error>
 where
     R: FsTree,
@@ -1249,7 +1301,9 @@ where
         recorded,
         span,
         bad: _,
+        paths,
     } = run;
+    let answers = paths.as_ref().map(|_| answers);
     match args.mode {
         ExtractMode::Cat(target) => {
             let FoundFile { node, size, free } = file_at(&family, reader, &target)?;
@@ -1286,7 +1340,18 @@ where
         ExtractMode::List { form, inode } => {
             let mut names = 0u64;
             to_stdout(|out| {
-                names = list(&family, reader, &args.synthesis, form, inode, how, out)?;
+                names = list(
+                    &family,
+                    reader,
+                    &args.synthesis,
+                    &Lines {
+                        form,
+                        inode,
+                        answers,
+                    },
+                    how,
+                    out,
+                )?;
                 Ok(())
             })?;
             if let Some(inode) = inode
@@ -1303,6 +1368,7 @@ where
                 how,
                 budget,
                 bad,
+                paths: paths.as_ref().zip(answers),
             };
             record(&family, reader, &from, request, recorded)
         }
@@ -1364,6 +1430,8 @@ struct Recording<'a> {
     budget: u64,
     /// The list `--bad-ranges` names, where one was given.
     bad: Option<&'a BadList>,
+    /// The list `--paths-from` names, where one was given, and what each path of it names.
+    paths: Option<(&'a PathList, &'a [Answer])>,
 }
 
 /// Record the tree `reader` holds in a manifest, and write it where `request` says or hold it to
@@ -1402,8 +1470,9 @@ fn record<R: FsTree, D: Describe<R>>(
 /// the tree has that the image did not record and each entry the read went on past a deviation
 /// for. A write `out` refuses is reported under `name`.
 ///
-/// The lines: the arguments that asked for the read, the list `--bad-ranges` names, the bytes the
-/// filesystem is read from, the tree, each file by the SHA-256 of what `--to-tar` writes of it and by the digests
+/// The lines: the arguments that asked for the read, the lists `--bad-ranges` and `--paths-from`
+/// name, each path of the second that is not simply there, the bytes the filesystem is read from,
+/// the tree, each file by the SHA-256 of what `--to-tar` writes of it and by the digests
 /// `--digest` names, and how it was read, which is known once it has been. So a manifest names
 /// a run's result whole, and what the image held is held to it without the image or its
 /// contents being kept.
@@ -1428,6 +1497,20 @@ fn write_manifest<R: FsTree, D: Describe<R>>(
             manifest
                 .digest("bad_ranges", bad.bytes.as_slice())
                 .map_err(at_image)?;
+        }
+        if let Some((list, answers)) = from.paths {
+            manifest
+                .digest("paths_from", list.bytes.as_slice())
+                .map_err(at_image)?;
+            for answer in paths::listed(answers) {
+                manifest
+                    .record(|o| {
+                        let mut chosen = o.obj("chosen");
+                        answer.fields(&mut chosen);
+                        chosen.end();
+                    })
+                    .map_err(at_image)?;
+            }
         }
         // The region `--offset` and `--length` or `--partition` name, and the whole image where
         // they name none.
@@ -1519,6 +1602,15 @@ fn to_stdout(write: impl FnOnce(&mut dyn Write) -> Result<(), Error>) -> Result<
     })
 }
 
+/// What a listing is asked for.
+struct Lines<'a> {
+    form: Listing,
+    /// The one inode to list the names of, where `--list-inode` names one.
+    inode: Option<InodeId>,
+    /// What each path of `--paths-from` came to, where it is given.
+    answers: Option<&'a [Answer]>,
+}
+
 /// Write the listing to `out`, each name as the walk reaches it: a line per name for a person,
 /// one JSON document for a machine, written an entry at a time, or a line per name of the body
 /// file a timeline is built from. Answers how many names it listed.
@@ -1530,11 +1622,15 @@ fn list<R: FsTree, D: Describe<R>>(
     family: &D,
     reader: &mut R,
     synthesis: &Synthesis,
-    form: Listing,
-    inode: Option<InodeId>,
+    lines: &Lines<'_>,
     how: How,
     out: &mut dyn Write,
 ) -> Result<u64, Error> {
+    let &Lines {
+        form,
+        inode,
+        answers,
+    } = lines;
     let written = |e: io::Error| Error::Io {
         what: STANDARD_OUTPUT.to_string(),
         source: e,
@@ -1614,6 +1710,15 @@ fn list<R: FsTree, D: Describe<R>>(
         let tail = document.tail(|o| {
             how_read(o, how, reader.passed_deviations());
             family.total(reader, o);
+            if let Some(answers) = answers {
+                let mut chosen = o.arr("chosen");
+                for answer in paths::listed(answers) {
+                    let mut j = chosen.obj();
+                    answer.fields(&mut j);
+                    j.end();
+                }
+                chosen.end();
+            }
         });
         out.write_all(tail.as_bytes()).map_err(written)?;
     }

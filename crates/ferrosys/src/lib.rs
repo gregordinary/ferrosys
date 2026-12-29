@@ -238,8 +238,20 @@ mod bytes;
 // The blocks a reader returns to, held so the source is asked for each once. Which blocks
 // are worth holding is the family's; how many are held and which goes first is the same
 // answer for every reader that holds any.
-#[cfg(any(feature = "ext", feature = "btrfs", feature = "apfs"))]
+#[cfg(any(
+    feature = "ext",
+    feature = "fat",
+    feature = "exfat",
+    feature = "btrfs",
+    feature = "apfs"
+))]
 mod cache;
+
+// The names of the directories last looked in, for the two families whose directories are in no
+// order. How a directory is read, and which other spellings a name answers to, stays with the
+// family.
+#[cfg(any(feature = "fat", feature = "exfat"))]
+mod held_names;
 
 // Which clusters a read has been to. FAT and exFAT number a volume's storage the same way and
 // both follow chains an image supplies, so one set answers for both; what a repeat means, and
@@ -274,7 +286,7 @@ mod io;
 // output faces the same problem with the same names, and a second implementation of these
 // rules is a second place for them to drift.
 mod escape;
-pub use escape::{hex, printable, push_json_string};
+pub use escape::{EscapeError, from_printable, hex, printable, push_json_string};
 
 // Building a JSON document, as against escaping the strings that go into one. Comma
 // placement and value formatting are the same rules whatever document is being written, so
@@ -453,6 +465,19 @@ pub use tree::{
     Attributes, Bound, Child, CompressedForm, ContentRead, FsTree, NodeKind, Survey, TreeEntry,
     TreeError, Usage, survey, write_content,
 };
+
+// A part of a tree, for a walk to be held to. Finding the paths a person writes is a
+// resolution, so that half is compiled where a family is.
+mod part;
+#[cfg(any(
+    feature = "ext",
+    feature = "fat",
+    feature = "exfat",
+    feature = "btrfs",
+    feature = "apfs"
+))]
+pub use part::choose;
+pub use part::{Chosen, ChosenPath, Found, TreePart};
 
 // A tree this crate reads, handed back to the write side as a source.
 mod image_source;

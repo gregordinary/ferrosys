@@ -55,6 +55,7 @@ use std::hash::Hash;
 use std::rc::Rc;
 
 use crate::finding::PassedDeviations;
+use crate::part::TreePart;
 use crate::policy::MAX_PATH;
 
 /// What a depth-first walk needs of a filesystem's reader.
@@ -228,17 +229,27 @@ fn join(prefix: &[u8], name: &[u8]) -> Vec<u8> {
 /// after the mark go past, until the visitor is handed the entry, is what resolving, listing
 /// and classifying that entry met.
 ///
+/// Where `part` is named the walk is over the names whose paths it takes in. A name left out is
+/// dropped as its directory is listed: it is not resolved, nothing below it is read, no policy
+/// judges it, and it does not count against the cap.
+///
 /// # Errors
 ///
 /// Whatever `visit` returns, and the family's own errors converted into it.
 pub(crate) fn drive<W, E>(
     walk: &mut W,
+    part: Option<&TreePart>,
     mut visit: impl FnMut(&mut W, W::Entry) -> Result<(), E>,
 ) -> Result<(), E>
 where
     W: Walk,
     E: From<W::Error>,
 {
+    let keep = |batch: &mut Vec<Unjoined<W::Keep>>| {
+        if let Some(part) = part {
+            batch.retain(|pending| part.takes(&pending.joined()));
+        }
+    };
     let cap = walk.cap();
     let mut seen = 0usize;
 
@@ -248,6 +259,7 @@ where
     let mut visited: HashSet<W::Key> = HashSet::new();
     let (mut stack, seeded) = walk.seed().map_err(E::from)?;
     visited.extend(seeded);
+    keep(&mut stack);
     distinct(walk, &mut stack).map_err(E::from)?;
 
     // The root's own children are the first frontier, and answer to the bound below like
@@ -273,6 +285,7 @@ where
         if let Some(key) = walk.descend_key(&entry) {
             if visited.insert(key) {
                 let mut children = walk.children(&entry).map_err(E::from)?;
+                keep(&mut children);
                 distinct(walk, &mut children).map_err(E::from)?;
                 // The cap bounds the names *pushed*, not only the names popped — see the
                 // module documentation for why the difference matters.
@@ -568,10 +581,14 @@ mod tests {
     /// Every entry a walk of `graph` yields, in order.
     fn walked(graph: &mut Graph) -> Result<Vec<(Vec<u8>, u32)>, Vec<u8>> {
         let mut seen = Vec::new();
-        drive(graph, |_, entry: (Vec<u8>, u32)| -> Result<(), Vec<u8>> {
-            seen.push(entry);
-            Ok(())
-        })?;
+        drive(
+            graph,
+            None,
+            |_, entry: (Vec<u8>, u32)| -> Result<(), Vec<u8>> {
+                seen.push(entry);
+                Ok(())
+            },
+        )?;
         Ok(seen)
     }
 

@@ -737,6 +737,8 @@ pub struct ExtractArgs {
     pub unreached: bool,
     /// The list of the image's bytes that are not to be taken for the medium's own.
     pub bad_ranges: Option<PathBuf>,
+    /// The list of the paths the run is of, or `None` for the whole tree.
+    pub paths_from: Option<Stream>,
 }
 
 /// The one thing an extract produces. Exactly one is asked for.
@@ -1022,6 +1024,12 @@ pub enum UsageError {
     /// `--deleted` and `--unreached` were given together.
     #[error("extract: --deleted and --unreached each name the tree to read; give one")]
     UnreachedWithDeleted,
+    /// `--paths-from` was given with an option that names one node of its own.
+    #[error(
+        "extract: --paths-from chooses what of a tree is read, so it applies to --list, --to-tar, \
+         --to-dir, --manifest and --check-manifest"
+    )]
+    PathsWithoutTree,
     /// `--bodyfile` was given to an extract that lists nothing.
     #[error("extract: --bodyfile is a form of --list")]
     BodyfileWithoutList,
@@ -2666,6 +2674,7 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
     let mut deleted = false;
     let mut unreached = false;
     let mut bad_ranges: Option<PathBuf> = None;
+    let mut paths_from: Option<Stream> = None;
     let mut synthesis = Synthesis::new();
     let mut assumed = false;
     let mut choice = FamilyChoice::default();
@@ -2793,6 +2802,9 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
                     "bad-ranges" => {
                         let path = args.value(&flag, attached)?;
                         bad_ranges = Some(file_alone(CMD, "--bad-ranges", path)?);
+                    }
+                    "paths-from" => {
+                        paths_from = Some(Stream::from_value(args.value(&flag, attached)?));
                     }
                     // What to assume where the filesystem records nothing. Named "assume"
                     // rather than "set", because a value here never overrides what an image
@@ -2995,6 +3007,17 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
     if deleted && matches!(mode, ExtractMode::Cat(_) | ExtractMode::Stat { .. }) {
         return Err(UsageError::DeletedWithPath);
     }
+    // A list of paths is of a tree, and these name the one node they are of.
+    if paths_from.is_some()
+        && matches!(
+            mode,
+            ExtractMode::Cat(_)
+                | ExtractMode::Stat { .. }
+                | ExtractMode::List { inode: Some(_), .. }
+        )
+    {
+        return Err(UsageError::PathsWithoutTree);
+    }
     if unreached && deleted {
         return Err(UsageError::UnreachedWithDeleted);
     }
@@ -3032,6 +3055,7 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
         deleted,
         unreached,
         bad_ranges,
+        paths_from,
     }))
 }
 
@@ -3040,6 +3064,49 @@ mod tests {
     /// A path asked for by `--cat`.
     fn cat(path: &[u8]) -> ExtractMode {
         ExtractMode::Cat(Asked::Path(path.to_vec()))
+    }
+
+    #[test]
+    fn a_list_of_paths_is_a_file_or_the_standard_input_and_goes_with_a_tree() {
+        let list = |text: &str| match line(text) {
+            Ok(Command::Extract(a)) => a.paths_from,
+            other => panic!("expected extract, got {other:?}"),
+        };
+        assert_eq!(list("extract a.img --list"), None);
+        assert_eq!(
+            list("extract a.img --list --paths-from -"),
+            Some(Stream::Std)
+        );
+        for mode in [
+            "--list",
+            "--list --json",
+            "--to-tar -",
+            "--manifest -",
+            "--check-manifest m",
+            "--deleted --list",
+            "--unreached --list",
+        ] {
+            assert_eq!(
+                list(&format!("extract a.img --paths-from=x {mode}")),
+                Some(Stream::File("x".into())),
+                "{mode}"
+            );
+        }
+        for mode in [
+            "--cat /a",
+            "--stat /a",
+            "--cat-inode 2",
+            "--stat-inode 2",
+            "--list-inode 2",
+        ] {
+            assert!(
+                matches!(
+                    line(&format!("extract a.img --paths-from x {mode}")),
+                    Err(UsageError::PathsWithoutTree)
+                ),
+                "{mode}"
+            );
+        }
     }
 
     #[test]

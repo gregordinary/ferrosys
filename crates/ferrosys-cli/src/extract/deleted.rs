@@ -23,11 +23,12 @@ use std::fs::File;
 
 use ferrosys::{
     Attributes, Child, DeletedEntry, DeletedRun, DeletedUnread, DeletedWalk, Family as FsFamily,
-    FsTree, NodeKind, PassedDeviations, Synthesis, TreeEntry, TreeError, Usage,
+    FsTree, NodeKind, PassedDeviations, Synthesis, TreeEntry, TreeError, TreePart, Usage,
 };
 
 use crate::extract::{Describe, Described, NAMED_DEVIATIONS, Visit, gone_fields};
 use crate::json::Object;
+use crate::paths::{Answer, PathList};
 use crate::{Error, from_exfat_read, from_fat_read};
 
 /// What a listing or a manifest says of a deleted entry beyond what it says of a live one.
@@ -247,6 +248,9 @@ pub struct Recovered<'r, R: Recovers> {
     /// Each entry written under a name other than its own, and whether it is a live directory
     /// that holds its name.
     renamed: Vec<(usize, bool)>,
+    /// The part of the view that was chosen, where one was. What is walked, listed and said is
+    /// of that part.
+    part: Option<TreePart>,
 }
 
 /// The names each place holds, and whether a live directory holds the name.
@@ -278,6 +282,7 @@ where
             }],
             live: 0,
             renamed: Vec::new(),
+            part: None,
             found,
         };
         let mut taken = Taken::new();
@@ -390,29 +395,43 @@ where
         path
     }
 
+    /// Whether the entry at `index` is in the part of the view that was chosen.
+    fn is_chosen(&self, index: usize) -> bool {
+        self.part
+            .as_ref()
+            .is_none_or(|part| part.takes(&self.path(self.live + index)))
+    }
+
+    /// The entries in the part of the view that was chosen, by index and in the order found.
+    fn chosen(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.found.entries().len()).filter(|&index| self.is_chosen(index))
+    }
+
     /// Say, on the standard error, what of the deleted entries a tree written out does not show:
     /// each one written under a name other than its own, each directory whose files are under
     /// another entry that names the same cluster, each that was not read, each that may have held
     /// more, and each file whose clusters another deleted entry names too.
     pub fn note_written(&self) {
-        named(
-            &self.renamed,
-            "written under another name",
-            |&(index, live)| {
-                format!(
-                    "{} is written as {}: its directory holds {} of that name",
-                    crate::render::printable(&self.found.path(index)),
-                    crate::render::printable(&self.path(self.live + index)),
-                    if live {
-                        "a live directory"
-                    } else {
-                        "another deleted entry"
-                    }
-                )
-            },
-        );
-        let entries = || 0..self.found.entries().len();
-        let earlier: Vec<usize> = entries()
+        let renamed: Vec<(usize, bool)> = self
+            .renamed
+            .iter()
+            .copied()
+            .filter(|&(index, _)| self.is_chosen(index))
+            .collect();
+        named(&renamed, "written under another name", |&(index, live)| {
+            format!(
+                "{} is written as {}: its directory holds {} of that name",
+                crate::render::printable(&self.found.path(index)),
+                crate::render::printable(&self.path(self.live + index)),
+                if live {
+                    "a live directory"
+                } else {
+                    "another deleted entry"
+                }
+            )
+        });
+        let earlier: Vec<usize> = self
+            .chosen()
             .filter(|&i| self.read_under(i).is_some())
             .collect();
         named(&earlier, "one directory with another", |&index| {
@@ -423,7 +442,8 @@ where
                 crate::render::printable(&self.path(self.live + under)),
             )
         });
-        let unread: Vec<(usize, DeletedUnread)> = entries()
+        let unread: Vec<(usize, DeletedUnread)> = self
+            .chosen()
             .filter_map(|i| Some((i, self.found.entries()[i].unread?)))
             .collect();
         named(&unread, "a directory that was not read", |(index, why)| {
@@ -432,7 +452,7 @@ where
                 crate::render::printable(&self.path(self.live + index)),
             )
         });
-        let cut: Vec<usize> = entries().filter(|&i| self.is_cut(i)).collect();
+        let cut: Vec<usize> = self.chosen().filter(|&i| self.is_cut(i)).collect();
         named(&cut, "a directory that may have held more", |&index| {
             format!(
                 "{} may have held more than is written: what was read of it is full, and nothing \
@@ -440,7 +460,8 @@ where
                 crate::render::printable(&self.path(self.live + index)),
             )
         });
-        let shared: Vec<(usize, usize)> = entries()
+        let shared: Vec<(usize, usize)> = self
+            .chosen()
             .filter_map(|i| Some((i, self.shared(i)?)))
             .collect();
         named(
@@ -479,7 +500,8 @@ where
     /// one the volume holds less of than its entry records, and one with a cluster that is not
     /// free. Answers whether there was one.
     pub fn note_partial(&self) -> bool {
-        let partial: Vec<usize> = (0..self.found.entries().len())
+        let partial: Vec<usize> = self
+            .chosen()
             .filter(|&index| self.partial(index).is_some())
             .collect();
         named(&partial, "a file its clusters may not hold", |&index| {
@@ -605,7 +627,8 @@ where
         }
     }
 
-    fn child(&self, at: usize) -> Child<usize> {
+    /// The place at `at` as its directory lists it.
+    fn listed(&self, at: usize) -> Child<usize> {
         Child::new(self.places[at].name.clone(), self.kind(at), at)
     }
 }
@@ -643,10 +666,18 @@ where
     {
         let mut stack = vec![0usize];
         while let Some(at) = stack.pop() {
+            let path = self.path(at);
+            if self.part.as_ref().is_some_and(|part| !part.takes(&path)) {
+                continue;
+            }
             stack.extend(self.places[at].children.iter().rev());
-            let entry = TreeEntry::new(self.path(at), self.kind(at), at);
-            visit(self, entry)?;
+            visit(self, TreeEntry::new(path, self.kind(at), at))?;
         }
+        Ok(())
+    }
+
+    fn keep_to(&mut self, part: Option<TreePart>) -> Result<(), TreeError> {
+        self.part = part;
         Ok(())
     }
 
@@ -683,7 +714,7 @@ where
         let at = (0..self.places.len())
             .find(|&at| self.path(at) == path)
             .ok_or_else(|| TreeError::not_found(self.reader.family(), path))?;
-        Ok(self.child(at))
+        Ok(self.listed(at))
     }
 
     fn list(&mut self, dir: &usize) -> Result<Vec<Child<usize>>, TreeError> {
@@ -695,7 +726,7 @@ where
         Ok(self.places[*dir]
             .children
             .iter()
-            .map(|&c| self.child(c))
+            .map(|&c| self.listed(c))
             .collect())
     }
 
@@ -730,6 +761,9 @@ where
     ) -> Result<(), Error> {
         // Every deleted entry, by the path it was found at and in the order it was found.
         for index in 0..view.found.entries().len() {
+            if !view.is_chosen(index) {
+                continue;
+            }
             let entry = &view.found.entries()[index].entry;
             let node = R::node(entry);
             let (kind, size) = if R::is_dir(entry) {
@@ -762,6 +796,38 @@ where
             visit(view, node, described)?;
         }
         Ok(())
+    }
+
+    /// By the path a listing gives an entry, which more than one may have been found at, or by
+    /// the one the view has it at, which a tree written out gives. A live directory of the view
+    /// brings every deleted entry below it.
+    fn choose(&self, view: &mut Recovered<'r, R>, list: &PathList) -> Result<Vec<Answer>, Error> {
+        let mut places: HashMap<Vec<u8>, Vec<usize>> = HashMap::new();
+        for at in 0..view.places.len() {
+            places.entry(view.path(at)).or_default().push(at);
+        }
+        for index in 0..view.found.entries().len() {
+            let at = view.live + index;
+            let held = places.entry(view.found.path(index)).or_default();
+            if !held.contains(&at) {
+                held.push(at);
+            }
+        }
+        let answers: Vec<(&Vec<u8>, Vec<Vec<u8>>)> = list
+            .paths
+            .iter()
+            .map(|path| {
+                // As a lookup takes a path: what follows the last name is no part of it.
+                let end = path.iter().rposition(|&b| b != b'/').map_or(0, |at| at + 1);
+                let held = places.get(&path[..end]).into_iter().flatten();
+                (path, held.map(|&at| view.path(at)).collect())
+            })
+            .collect();
+        view.keep_to(Some(TreePart::new(answers.iter().flat_map(|(_, at)| at))))?;
+        Ok(answers
+            .into_iter()
+            .map(|(path, at)| Answer::at(path, at))
+            .collect())
     }
 
     fn record(&self, view: &Recovered<'r, R>, at: &usize, o: &mut Object<'_>) {

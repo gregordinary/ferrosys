@@ -70,7 +70,9 @@ use crate::clock::WriterClock;
 use crate::cluster_set::{ChainPlace, ClusterSet};
 use crate::fidelity::Synthesis;
 use crate::finding::{Family, Finding, Findings, PassedDeviations, Severity};
+use crate::held_names::{AS_STORED, HeldNames, Key, Names};
 use crate::io::{Bounded, offset_of, read_exact_at};
+use crate::part::TreePart;
 use crate::path::{is_hostile_component, is_reserved_name_char, read_alike};
 use crate::policy::MAX_PATH;
 use crate::policy::{Limits, ReadPolicy};
@@ -1405,6 +1407,62 @@ impl<R: Read + Seek> crate::resolve::Resolve for Reader<R> {
     }
 
     fn find_name(&mut self, dir: &Node, name: &[u8]) -> Result<Option<Node>, ReadError> {
+        Ok(self.find_stored(dir, name)?.map(|(_, node)| node))
+    }
+
+    fn not_found(&self, path: &[u8]) -> ReadError {
+        ReadError::NotFound {
+            path: path.to_vec(),
+        }
+    }
+
+    fn not_a_directory(&self, _node: &Node, path: &[u8]) -> ReadError {
+        ReadError::NotADirectory {
+            path: path.to_vec(),
+        }
+    }
+}
+
+impl<R: Read + Seek> Reader<R> {
+    /// What [`find_stored`](Self::find_stored) answers, from the directory's names as one read of
+    /// the whole of it gathers them, so that name after name of one directory costs one read.
+    fn find_held(&mut self, dir: &Node, name: &[u8]) -> Result<Option<(Vec<u8>, Node)>, ReadError> {
+        let at = match dir.storage {
+            Storage::Chain(first) => first,
+            Storage::RootRegion | Storage::None => 0,
+        };
+        if self.held_names.of(at, dir).is_none() {
+            let decoded = self.charset.interprets();
+            let mut names = Names::new();
+            self.holding(|reader, deviations| {
+                reader.parse_entries(dir, Placement::UNKNOWN, deviations, None, |_, e, _| {
+                    let keys = answers_to(&e, decoded);
+                    Ok(if names.add(e.name, e.node, keys) {
+                        ControlFlow::Continue(())
+                    } else {
+                        ControlFlow::Break(())
+                    })
+                })
+            })?;
+            self.held_names.hold(at, *dir, names);
+        }
+        let keys = asked_by(name);
+        let Some(names) = self.held_names.of(at, dir) else {
+            return self.find_stored(dir, name);
+        };
+        match names.find(&keys) {
+            Some((AS_STORED, name, node)) => Ok(Some((name, node))),
+            found if names.is_whole() => Ok(found.map(|(_, name, node)| (name, node))),
+            _ => self.find_stored(dir, name),
+        }
+    }
+
+    /// The entry of `dir` that answers to `name`, by the name it is found under and its node.
+    fn find_stored(
+        &mut self,
+        dir: &Node,
+        name: &[u8],
+    ) -> Result<Option<(Vec<u8>, Node)>, ReadError> {
         // An entry answers to its short name as well as to its long one: the 8.3 alias is a
         // name the volume holds for it, and the one a short-name consumer knows it by.
         //
@@ -1434,35 +1492,24 @@ impl<R: Read + Seek> crate::resolve::Resolve for Reader<R> {
         let mut folded_alias = None;
         self.holding(|reader, deviations| {
             reader.parse_entries(dir, Placement::UNKNOWN, deviations, None, |_, e, _| {
+                let stored = |e: &Entry| Some((e.name.clone(), e.node));
                 if e.name == name {
-                    exact = Some(e.node);
+                    exact = stored(&e);
                     return Ok(ControlFlow::Break(()));
                 }
                 if exact_alias.is_none() && e.short_name == name {
-                    exact_alias = Some(e.node);
+                    exact_alias = stored(&e);
                 }
                 if folded.is_none() && is_wanted(&e.name, e.has_long_name || decoded) {
-                    folded = Some(e.node);
+                    folded = stored(&e);
                 }
                 if folded_alias.is_none() && is_wanted(&e.short_name, decoded) {
-                    folded_alias = Some(e.node);
+                    folded_alias = stored(&e);
                 }
                 Ok(ControlFlow::Continue(()))
             })
         })?;
         Ok(exact.or(exact_alias).or(folded).or(folded_alias))
-    }
-
-    fn not_found(&self, path: &[u8]) -> ReadError {
-        ReadError::NotFound {
-            path: path.to_vec(),
-        }
-    }
-
-    fn not_a_directory(&self, _node: &Node, path: &[u8]) -> ReadError {
-        ReadError::NotADirectory {
-            path: path.to_vec(),
-        }
     }
 }
 
@@ -1847,6 +1894,10 @@ impl OpenOptions {
 /// whole-disk image — fixed at open time. Reads seek relative to that offset and return
 /// owned buffers, so nothing is borrowed from the source between calls.
 pub struct Reader<R> {
+    /// The part of the tree a walk through the shared surface is held to, where one was named.
+    part: Option<TreePart>,
+    /// The names of the directories [`FsTree::child`] last looked in.
+    held_names: HeldNames<Node>,
     /// The source, ending where the caller's region does.
     src: Bounded<R>,
     base: u64,
@@ -2150,6 +2201,8 @@ impl<R: Read + Seek> Reader<R> {
         }
 
         let mut reader = Self {
+            part: None,
+            held_names: HeldNames::new(),
             src,
             base: options.common.base,
             boot,
@@ -3861,11 +3914,22 @@ impl<R: Read + Seek> Reader<R> {
     /// Whatever `visit` returns, or the [`walk`](Self::walk) errors converted into it.
     pub fn walk_with<E: From<ReadError>>(
         &mut self,
+        visit: impl FnMut(&mut Self, WalkEntry) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.walk_within(None, visit)
+    }
+
+    /// [`walk_with`](Self::walk_with), over the names whose paths `part` takes in.
+    fn walk_within<E: From<ReadError>>(
+        &mut self,
+        part: Option<&TreePart>,
         mut visit: impl FnMut(&mut Self, WalkEntry) -> Result<(), E>,
     ) -> Result<(), E> {
         self.walk_dirs = Some(ClusterSet::new(self.layout.clusters));
         self.walk_clusters = 0;
-        let walked = crate::walk::drive(self, |reader, placed: Placed| visit(reader, placed.entry));
+        let walked = crate::walk::drive(self, part, |reader, placed: Placed| {
+            visit(reader, placed.entry)
+        });
         self.walk_dirs = None;
         walked
     }
@@ -5007,6 +5071,42 @@ fn fold_key(name: &[u8], text: bool) -> Vec<u8> {
     }
 }
 
+/// The kinds of spelling an entry answers to beside its name as stored, the one taken first
+/// lowest: its short name, its name in another case, and its short name in another case.
+const ALIAS: u8 = 1;
+const FOLDED: u8 = 2;
+const FOLDED_ALIAS: u8 = 3;
+
+/// `name` in the one case it is compared in, marked with whether that is a text's folding: a
+/// text and the bytes of a short name fold by rules of their own, so neither is held for the
+/// other.
+fn folded_key(kind: u8, name: &[u8], text: bool) -> Key {
+    let mut key = fold_key(name, text);
+    key.push(u8::from(text));
+    (kind, key)
+}
+
+/// What `entry` answers to beside its name as stored. `decoded` is whether short names are read
+/// under a code page.
+fn answers_to(entry: &Entry, decoded: bool) -> Vec<Key> {
+    let text = entry.has_long_name || decoded;
+    let mut keys = vec![folded_key(FOLDED, &entry.name, text)];
+    if entry.short_name != entry.name || text != decoded {
+        keys.push((ALIAS, entry.short_name.clone()));
+        keys.push(folded_key(FOLDED_ALIAS, &entry.short_name, decoded));
+    }
+    keys
+}
+
+/// What an entry that `name` finds may answer to.
+fn asked_by(name: &[u8]) -> Vec<Key> {
+    let mut keys = vec![(AS_STORED, name.to_vec()), (ALIAS, name.to_vec())];
+    for kind in [FOLDED, FOLDED_ALIAS] {
+        keys.extend([true, false].map(|text| folded_key(kind, name, text)));
+    }
+    keys
+}
+
 /// The names a driver finds `entry` by, each folded as it compares them: its name, and its
 /// short name where that is a second one. `decoded` is whether short names are read under a
 /// code page. A long name read with a replacement character stands for units the text does not
@@ -5119,7 +5219,8 @@ impl<R: Read + Seek> FsTree for Reader<R> {
         let root = self.root();
         visit(self, TreeEntry::new(Vec::new(), NodeKind::Directory, root))?;
 
-        let outcome = self.walk_with::<WalkFail<E>>(|reader, entry| {
+        let part = self.part.clone();
+        let outcome = self.walk_within::<WalkFail<E>>(part.as_ref(), |reader, entry| {
             let kind = node_kind(&entry.node);
             // No `shared`: the format has no second name for a node, so two paths are
             // always two nodes.
@@ -5135,6 +5236,11 @@ impl<R: Read + Seek> FsTree for Reader<R> {
             Err(WalkFail::Tree(e)) => Err(E::from(e)),
             Err(WalkFail::Visitor(e)) => Err(e),
         }
+    }
+
+    fn keep_to(&mut self, part: Option<TreePart>) -> Result<(), TreeError> {
+        self.part = part;
+        Ok(())
     }
 
     fn stat(&mut self, node: &Node, synthesis: &Synthesis) -> Result<Attributes, TreeError> {
@@ -5190,6 +5296,14 @@ impl<R: Read + Seek> FsTree for Reader<R> {
             .into_iter()
             .map(|(name, node)| Child::new(name, node_kind(&node), node))
             .collect())
+    }
+
+    fn child(&mut self, dir: &Node, name: &[u8]) -> Result<Option<Child<Node>>, TreeError> {
+        if !dir.is_dir() {
+            return Err(crate::tree::not_a_directory(Family::Fat));
+        }
+        let found = self.find_held(dir, name)?;
+        Ok(found.map(|(name, node)| Child::new(name, node_kind(&node), node)))
     }
 
     /// In clusters: the volume's cluster count, and the clusters its table marks free. The
@@ -5488,6 +5602,116 @@ mod tests {
             r.lookup("/Cafe.txt".as_bytes()),
             Err(ReadError::NotFound { .. })
         ));
+    }
+
+    /// Hold the names gathered of `/D` to a read of it, for each of `asked`.
+    fn hold_gathered_to_read(image: &[u8], charset: ShortNameCharset, asked: &[&[u8]]) {
+        let options = OpenOptions::new()
+            .policy(ReadPolicy::Lenient)
+            .charset(charset);
+        let mut r = Reader::open_with(Cursor::new(image), &options).expect("open");
+        let dir = r.lookup(b"/D").expect("the directory");
+        for name in asked {
+            let read = r.find_stored(&dir, name).expect("a read");
+            let gathered = r.find_held(&dir, name).expect("what was gathered");
+            assert_eq!(gathered, read, "{}", String::from_utf8_lossy(name));
+        }
+    }
+
+    #[test]
+    fn a_directorys_gathered_names_answer_as_a_read_of_it_does() {
+        let m = Metadata::new(0o644, TIME);
+        let mut source = TreeBuilder::new().directory("/D", Metadata::new(0o755, TIME));
+        let names = [
+            "XXA.TXT",
+            "A long name.text",
+            "A long name too.text",
+            "Caf\u{e9}.txt",
+            "\u{212a}elvin.dat",
+            "zzz.Bin",
+        ];
+        for (i, name) in names.iter().enumerate() {
+            source = source.file(format!("/D/{name}"), vec![b'x'; i + 1], m);
+        }
+        let image = format(source, 16 << 20, options())
+            .expect("format")
+            .into_bytes();
+        // The image with the short name `from` made `to`, and the slots of the long name before
+        // it, where it has one, given the checksum of the name it is beside.
+        let renamed = |from: &[u8; 11], to: &[u8]| {
+            let mut image = image.clone();
+            let at = image.windows(11).position(|w| w == from).expect("an entry");
+            image[at..at + to.len()].copy_from_slice(to);
+            let sum = DirEntry::read_from(&image[at..at + DIR_ENTRY_SIZE])
+                .expect("an entry")
+                .lfn_checksum();
+            let mut slot = at - DIR_ENTRY_SIZE;
+            while image[slot + 11] == 0x0f {
+                image[slot + 13] = sum;
+                slot -= DIR_ENTRY_SIZE;
+            }
+            image
+        };
+        let images = [
+            image.clone(),
+            // A short name with bytes above ASCII, which are each case of one letter in UTF-8.
+            renamed(b"XXA     TXT", "\u{c9}".as_bytes()),
+            renamed(b"XXA     TXT", "\u{e9}".as_bytes()),
+            // A short name that is another entry's, and one that is another's long name in
+            // another case, which no driver writes.
+            renamed(b"ALONGN~2TEX", b"ALONGN~1TEX"),
+            renamed(b"ALONGN~1TEX", b"ZZZ     BIN"),
+        ];
+
+        let spelled: &[&[u8]] = &[
+            b"A long name.text",
+            b"a LONG name.TEXT",
+            b"A long name too.text",
+            b"ALONGN~1.TEX",
+            b"alongn~1.tex",
+            b"ALONGN~2.TEX",
+            "Caf\u{e9}.txt".as_bytes(),
+            "CAF\u{c9}.TXT".as_bytes(),
+            b"Cafe.txt",
+            b"kelvin.dat",
+            b"KELVIN.DAT",
+            b"zzz.Bin",
+            b"ZZZ.BIN",
+            b"zzz.bin",
+            b"\xc3\x89A.TXT",
+            b"\xc3\x89a.txt",
+            b"\xc3\xa9A.TXT",
+            "\u{251c}\u{eb}A.TXT".as_bytes(),
+            "\u{251c}\u{cb}a.txt".as_bytes(),
+            b"absent",
+            b"",
+            b"\xff",
+        ];
+        for image in &images {
+            for charset in [ShortNameCharset::Verbatim, ShortNameCharset::Cp437] {
+                hold_gathered_to_read(image, charset, spelled);
+            }
+        }
+    }
+
+    #[test]
+    fn a_directory_of_more_names_than_are_gathered_answers_for_them_all() {
+        let m = Metadata::new(0o644, TIME);
+        let mut source = TreeBuilder::new().directory("/D", Metadata::new(0o755, TIME));
+        let names: Vec<_> = (0..100).map(|i| format!("Name number {i}.dat")).collect();
+        for name in &names {
+            source = source.file(format!("/D/{name}"), b"x".to_vec(), m);
+        }
+        let image = format(source, 16 << 20, options()).expect("format");
+        let upper: Vec<_> = names.iter().map(|name| name.to_uppercase()).collect();
+        let mut asked: Vec<_> = names.iter().chain(&upper).map(|n| n.as_bytes()).collect();
+        asked.push(b"Name number 100.dat");
+        hold_gathered_to_read(image.as_bytes(), ShortNameCharset::Verbatim, &asked);
+        let mut r = reader(&image);
+        let dir = r.lookup(b"/D").expect("the directory");
+        for name in asked.iter().take(200) {
+            assert!(r.find_held(&dir, name).expect("a name").is_some());
+        }
     }
 
     #[test]

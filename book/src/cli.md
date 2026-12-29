@@ -1538,9 +1538,10 @@ things:
 - A manifest of the image, with `--manifest`, or a check against one, with `--check-manifest`
 
 Whichever you choose, and whatever the family, the run covers the whole filesystem and not just one
-of its parts. This matters on a btrfs, which can have subvolumes. A subvolume is a filesystem tree
-of its own, and its inode numbers start again from the same value as the top-level tree's. Every
-mode goes into a subvolume the way it goes into a directory.
+of its parts, unless you [choose paths](#chosen-paths---paths-from). This matters on a btrfs, which
+can have subvolumes. A subvolume is a filesystem tree of its own, and its inode numbers start again
+from the same value as the top-level tree's. Every mode goes into a subvolume the way it goes into a
+directory.
 
 So `/home/user/notes` finds the file whether or not `/home` is a subvolume, and a listing of the
 image has everything in every subvolume once. Symbolic links are followed as well. On a tree where
@@ -1977,6 +1978,73 @@ see which files differ between the two, make a manifest of one and check the oth
 
 If a write didn't finish, its checkpoint isn't complete, and the option doesn't use it. It changes
 nothing if macOS loads the newest checkpoint.
+
+### Chosen paths, `--paths-from`
+
+To read part of an image, put the paths in a file, one on each line:
+
+```text
+/etc/ssh
+/var/log/syslog
+```
+
+Then give the file with `--paths-from`:
+
+```sh
+ferrosys extract disk.img --paths-from wanted.txt --to-tar wanted.tar
+```
+
+`-` reads the list from the standard input. The option goes with `--list`, `--to-tar`, `--to-dir`,
+`--manifest` and `--check-manifest`.
+
+Each line is a path in the form that `--list` prints it: from the root, with any
+[escapes](#a-listing). So you can cut paths out of a listing and give them back as they are. An empty
+line is passed over. If a line is not a path, the run stops with exit 8 before it writes anything,
+and names the line's number. There are no patterns.
+
+What you get for each path:
+
+- **A directory** brings everything below it.
+- **Every path** brings the directories above it, with the mode, ownership, times and attributes that
+  the filesystem records for them.
+- **A path through a symbolic link** brings the link, and the file at the place where it really is.
+  If `/bin` is a link to `usr/bin`, then `/bin/sh` gives you `/bin` and `/usr/bin/sh`. A path that
+  ends at a link brings what the link leads to as well.
+- **One name of a file with several** is written as a file, even if the name that comes first in the
+  image was not chosen.
+
+On a family that compares names without case, a path finds its file in any case, as `--cat` does. The
+file is written under the name that the image has.
+
+Only the directories on the way to a path are read. If another part of the image is damaged, that
+changes neither the output nor the exit status, even with `--strict`.
+
+The standard error names a path that didn't give you what is at that path:
+
+- **The image does not have it.** The run goes on, and the exit status is what it would be without
+  that path. If the directory it would be in was read past damage, the message says that the damage
+  could have lost it.
+- **It ends at a link that leads to nothing.** You get the link.
+- **It can't be looked for,** because something it goes through does not read. The run goes on and
+  exits 1. With `--strict` it stops there, with exit 4.
+
+A manifest records the list by its length and SHA-256. It also has a line for each path that leads
+somewhere else, or nowhere:
+
+```text
+{"arguments":["--paths-from","wanted.txt"]}
+{"paths_from":{"bytes":57,"sha256":"2f77668a..."}}
+{"chosen":{"path":"/bin/sh","at":[{"path":"/usr/bin/sh"}],"links":[{"path":"/bin"}]}}
+{"chosen":{"path":"/etc/shadow-","absent":true}}
+```
+
+`--list --json` has the same objects in an array named `chosen`, at the end of the document. The
+array is there whenever the option is given, and is empty if every path was simply there.
+
+With `--deleted`, the paths are the ones that `--deleted --list` prints. If several entries were
+found at one path, you get all of them. To get one, use the path it is written at, with `~` and its
+slot after the name. The entries you didn't choose are not reported, and don't change the exit
+status.
 
 ### Bad ranges and unreadable sectors
 
@@ -2535,6 +2603,8 @@ The lines are:
   order the image is walked. It has the same fields that `format --manifest` gives an entry of its
   source.
 - `read` says how the filesystem was read, as the end of a JSON listing does.
+
+With `--paths-from`, the manifest has only the [chosen paths](#chosen-paths---paths-from).
 
 Each line is written as the walk gets to its entry, so a manifest of any length needs only as much
 memory as a listing. To write it to the standard output, use `-`.

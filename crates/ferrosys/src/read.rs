@@ -72,6 +72,7 @@ use crate::path::is_hostile_entry;
 // The per-object checksum recipes, aliased because the local binding for a checksummer
 // is itself called `csum`: `recipe::inode(csum, ..)` reads as what it is.
 use crate::csum as recipe;
+use crate::part::TreePart;
 use crate::policy::{Limits, ReadPolicy};
 use crate::source::Metadata;
 use crate::tree::{Attributes, Bound, Child, FsTree, NodeKind, TreeEntry, TreeError, Usage};
@@ -3090,6 +3091,8 @@ pub struct WalkEntry {
 /// returns or how one fails: the source is read-only to a reader and is taken not to change
 /// under it.
 pub struct Reader<R> {
+    /// The part of the tree a walk through the shared surface is held to, where one was named.
+    part: Option<TreePart>,
     /// The source, ending where the caller's region does.
     src: Bounded<R>,
     base: u64,
@@ -3555,6 +3558,7 @@ impl<R: Read + Seek> Reader<R> {
         let needs_recovery = sb.feature_incompat & INCOMPAT_RECOVER != 0;
         let state_on_disk = sb.state;
         let mut reader = Self {
+            part: None,
             src,
             base,
             source_len,
@@ -11020,7 +11024,18 @@ impl<R: Read + Seek> Reader<R> {
         &mut self,
         mut visit: impl FnMut(&mut Self, WalkEntry) -> Result<(), E>,
     ) -> Result<(), E> {
-        crate::walk::drive(self, |reader, placed: Placed| visit(reader, placed.entry))
+        self.walk_within(None, &mut visit)
+    }
+
+    /// [`walk_with`](Self::walk_with), over the names whose paths `part` takes in.
+    fn walk_within<E: From<ReadError>>(
+        &mut self,
+        part: Option<&TreePart>,
+        mut visit: impl FnMut(&mut Self, WalkEntry) -> Result<(), E>,
+    ) -> Result<(), E> {
+        crate::walk::drive(self, part, |reader, placed: Placed| {
+            visit(reader, placed.entry)
+        })
     }
 }
 
@@ -11498,11 +11513,13 @@ impl<R: Read + Seek> FsTree for Reader<R> {
         // `ReadError`; the visitor here carries a `TreeError` instead. This holds both for
         // the length of the walk and unwraps them at the end, so a failure of the
         // filesystem and a failure of the sink each reach the caller as itself.
-        let outcome = self.walk_with::<WalkFail<E>>(|reader, entry| {
-            match reader.shown(entry).map_err(WalkFail::Tree)? {
-                Some(node) => visit(reader, node).map_err(WalkFail::Visitor),
-                None => Ok(()),
-            }
+        let part = self.part.clone();
+        let outcome = self.walk_within::<WalkFail<E>>(part.as_ref(), |reader, entry| match reader
+            .shown(entry)
+            .map_err(WalkFail::Tree)?
+        {
+            Some(node) => visit(reader, node).map_err(WalkFail::Visitor),
+            None => Ok(()),
         });
         match outcome {
             Ok(()) => Ok(()),
@@ -11510,6 +11527,11 @@ impl<R: Read + Seek> FsTree for Reader<R> {
             Err(WalkFail::Tree(e)) => Err(E::from(e)),
             Err(WalkFail::Visitor(e)) => Err(e),
         }
+    }
+
+    fn keep_to(&mut self, part: Option<TreePart>) -> Result<(), TreeError> {
+        self.part = part;
+        Ok(())
     }
 
     fn stat(&mut self, node: &Inode, _synthesis: &Synthesis) -> Result<Attributes, TreeError> {
@@ -11566,6 +11588,19 @@ impl<R: Read + Seek> FsTree for Reader<R> {
             out.push(Child::new(name, kind, inode));
         }
         Ok(out)
+    }
+
+    fn child(&mut self, dir: &Inode, name: &[u8]) -> Result<Option<Child<Inode>>, TreeError> {
+        if !is_dir(dir) {
+            return Err(crate::tree::not_a_directory(Family::Ext));
+        }
+        let dir = (dir.number, dir.clone());
+        let found = crate::resolve::Resolve::find_name(self, &dir, name)?;
+        let Some((number, inode)) = found else {
+            return Ok(None);
+        };
+        let kind = node_kind(self, number, &inode)?;
+        Ok(Some(Child::new(name.to_vec(), kind, inode)))
     }
 
     /// In blocks: the filesystem's block count, and the free blocks its group descriptors

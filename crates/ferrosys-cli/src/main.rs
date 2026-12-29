@@ -80,6 +80,7 @@ mod inspect;
 mod json;
 mod manifest;
 mod parse;
+mod paths;
 mod region;
 mod render;
 
@@ -175,6 +176,16 @@ pub enum Error {
         path: String,
         /// Which line, and what is wrong with it.
         source: ferrosys::BadRangesError,
+    },
+    /// The list `--paths-from` names holds a line that is no path.
+    #[error("{list}: line {line}: {fault}")]
+    PathList {
+        /// The list.
+        list: String,
+        /// Which line, counted from 1.
+        line: usize,
+        /// What is wrong with it.
+        fault: String,
     },
     /// Something is already at a format's destination, or at the one of a manifest, and
     /// `--force` was not given.
@@ -877,6 +888,7 @@ impl Error {
             Error::ManifestDiffers { .. } => exit::IMAGE_BAD,
             Error::Io { .. }
             | Error::BadRanges { .. }
+            | Error::PathList { .. }
             | Error::NotARegularFile(_)
             | Error::DestinationExists(_)
             | Error::DestinationIsSource(_)
@@ -1881,6 +1893,7 @@ usage:
   ferrosys extract [REGION] IMAGE --unreached --list|--to-tar|--to-dir ...
   ferrosys extract [REGION] IMAGE --manifest FILE|- [--force]
   ferrosys extract [REGION] IMAGE --check-manifest FILE
+  ferrosys extract [REGION] IMAGE --paths-from FILE|- --list|--to-tar|--to-dir ...
 
 REGION is --offset N [--length N], or --partition N, either with --block-size N.
 
@@ -2004,6 +2017,22 @@ options:
                        as ext, whatever else claims it. A run by a copy
                        names it on the standard error and exits 1, with --strict or
                        without it
+  --paths-from FILE|-  with --list, --to-tar, --to-dir, --manifest or --check-manifest, read the
+                       paths FILE lists and nothing else of the tree. `-` reads the list from
+                       the standard input. A line is one path as --list prints it, from the
+                       root and with its escapes, and an empty line is passed over. A
+                       directory brings all that is below it, and every path the directories
+                       above it, each as the filesystem records it. A path through a symbolic
+                       link brings the link and the file where it is, and one that ends at a
+                       link brings what it leads to as well. Only the directories on the way
+                       to a path are read, so damage anywhere else is not met. A path the
+                       image does not hold is named on the standard error, and the run goes
+                       on and exits as it would without it. One that cannot be looked for,
+                       because what it goes through does not read, is named too and the run
+                       exits 1; --strict refuses it. With --deleted a path is one that
+                       --deleted --list prints, or the one its entry is written at. A
+                       manifest records the list's length and SHA-256, and what each path
+                       that is not simply there came to
   --max-file-bytes N   refuse to read a file larger than N bytes. A file's size is the
                        image's own claim, and a sparse file legitimately dwarfs the
                        filesystem holding it, so nothing structural bounds one file's.
@@ -2160,7 +2189,9 @@ A JSON document ends by saying how the filesystem was read: `lenient` is whether
 would have refused the run, `deviations` how many deviations it read past, and
 `more_deviations` whether it met more than it counts. `bad_bytes` is how many bytes the run
 took from the ranges --bad-ranges lists, where it took any, and `spared_bytes` how many of them
-it read from another copy instead.
+it read from another copy instead. With --paths-from, `chosen` has each path of the list that is
+not simply there: where what it names is, as `at`, and the `links` it goes through, or that it is
+`dangling`, `absent` or `unread`.
 
 Every entry carries a `synthesized` list naming the properties the report filled in rather
 than read, in the same words `format --accept-loss` takes — so a property a listing shows

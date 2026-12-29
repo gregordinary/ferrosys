@@ -23,9 +23,12 @@ fn crosses_threads<T: Send + Sync>() {}
 #[test]
 fn the_errors_and_reports_every_build_carries_cross_threads() {
     crosses_threads::<ferrosys::AclError>();
+    crosses_threads::<ferrosys::Chosen>();
     crosses_threads::<ferrosys::DetectError>();
+    crosses_threads::<ferrosys::EscapeError>();
     crosses_threads::<ferrosys::RemovalError>();
     crosses_threads::<ferrosys::TreeError>();
+    crosses_threads::<ferrosys::TreePart>();
     crosses_threads::<ferrosys::FidelityReport>();
     crosses_threads::<ferrosys::FindingReport>();
     crosses_threads::<ferrosys::partition::LocateError>();

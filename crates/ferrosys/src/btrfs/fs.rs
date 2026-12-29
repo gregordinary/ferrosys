@@ -40,6 +40,7 @@ use crate::bad_ranges::{BadRange, BadRangeRead};
 use crate::compress::Algorithm;
 use crate::fidelity::Synthesis;
 use crate::finding::{Deviation, Family, PassedDeviations, Severity};
+use crate::part::TreePart;
 use crate::policy::MAX_PATH;
 use crate::source::Metadata;
 use crate::time::Timestamp;
@@ -225,6 +226,8 @@ pub struct WalkEntry {
 /// questions: which trees are there and does every block verify is the volume's, and what is at
 /// this path is this.
 pub struct Reader<R> {
+    /// The part of the tree a walk through the shared surface is held to, where one was named.
+    part: Option<TreePart>,
     volume: Volume<R>,
     subvolumes: Vec<Subvolume>,
     top: Subvolume,
@@ -499,6 +502,7 @@ impl<R: Read + Seek> Reader<R> {
             })?;
         let default_subvolume = read_default_subvolume(&mut volume)?.unwrap_or(objectid::FS_TREE);
         let mut reader = Self {
+            part: None,
             volume,
             subvolumes,
             top,
@@ -1123,8 +1127,9 @@ impl<R: Read + Seek> Reader<R> {
     /// The entry is found by the name's hash, which is one descent. Where two are found by one
     /// name the directory disagrees with itself about what the name is: a strict read refuses
     /// it, as a listing and a walk refuse a name listed twice, and a lenient read answers with
-    /// the one the directory lists first, which is the one they keep. Where the item under the
-    /// hash does not read, a lenient read answers from the listing as well.
+    /// the one the directory lists first, which is the one they keep. A lenient read answers from
+    /// the listing as well where the item under the hash does not read, and where the name is
+    /// not found by its hash and the directory lists it.
     ///
     /// # Errors
     ///
@@ -1140,10 +1145,17 @@ impl<R: Read + Seek> Reader<R> {
             Ok(found) => found,
             Err(e) => {
                 self.pass_unread(e)?;
-                let mut listed = self.listed(dir, None)?.into_iter();
-                return Ok(listed.find(|entry| entry.name == name));
+                return self.find_listed(dir, name);
             }
         };
+        if found.is_empty() && self.volume.policy() == ReadPolicy::Lenient {
+            let listed = self.find_listed(dir, name)?;
+            if listed.is_some() {
+                self.volume
+                    .pass(entry_copies(dir, name, LISTED_NOT_FOUND))?;
+            }
+            return Ok(listed);
+        }
         if found.len() > 1 {
             self.volume.pass(ReadError::RepeatedName {
                 tree: dir.tree,
@@ -1163,6 +1175,12 @@ impl<R: Read + Seek> Reader<R> {
             self.volume.pass(entry_copies(dir, name, fault))?;
         }
         Ok(found)
+    }
+
+    /// The entry directory `dir` lists first under `name`, or [`None`] where it lists none.
+    fn find_listed(&mut self, dir: &Node, name: &[u8]) -> Result<Option<Entry>, ReadError> {
+        let listed = self.listed(dir, None)?;
+        Ok(listed.into_iter().find(|entry| entry.name == name))
     }
 
     /// What is wrong with how directory `dir` lists `entry`, which was found by its name, or
@@ -1729,7 +1747,16 @@ impl<R: Read + Seek> Reader<R> {
     /// cannot be walked — including [`ReadError::RepeatedDirectory`] under
     /// [`ReadPolicy::Strict`] where an entry names a directory the tree already reaches, and
     /// [`ReadError::WalkTooLarge`] where the walk reaches the caller's cap.
-    pub fn walk_with<E, F>(&mut self, mut visit: F) -> Result<(), E>
+    pub fn walk_with<E, F>(&mut self, visit: F) -> Result<(), E>
+    where
+        E: From<ReadError>,
+        F: FnMut(&mut Self, WalkEntry) -> Result<(), E>,
+    {
+        self.walk_within(None, visit)
+    }
+
+    /// [`walk_with`](Self::walk_with), over the names whose paths `part` takes in.
+    fn walk_within<E, F>(&mut self, part: Option<&TreePart>, mut visit: F) -> Result<(), E>
     where
         E: From<ReadError>,
         F: FnMut(&mut Self, WalkEntry) -> Result<(), E>,
@@ -1745,7 +1772,7 @@ impl<R: Read + Seek> Reader<R> {
                 node: root,
             },
         )?;
-        crate::walk::drive(self, visit)
+        crate::walk::drive(self, part, visit)
     }
 
     /// Walk the whole filesystem and report every deviation, rather than stopping at the first.
@@ -4491,7 +4518,8 @@ impl<R: Read + Seek> FsTree for Reader<R> {
         // and a scheme that mixed the two into one integer would claim two unrelated files
         // were hard links to each other.
         let mut shared: BTreeMap<(u64, u64), u64> = BTreeMap::new();
-        let outcome = self.walk_with::<WalkFail<E>, _>(|reader, entry| {
+        let part = self.part.clone();
+        let outcome = self.walk_within::<WalkFail<E>, _>(part.as_ref(), |reader, entry| {
             let node = entry.node;
             let kind = match node_kind(&node) {
                 Ok(kind) => kind,
@@ -4531,6 +4559,11 @@ impl<R: Read + Seek> FsTree for Reader<R> {
             Err(WalkFail::Tree(e)) => Err(E::from(e)),
             Err(WalkFail::Visitor(e)) => Err(e),
         }
+    }
+
+    fn keep_to(&mut self, part: Option<TreePart>) -> Result<(), TreeError> {
+        self.part = part;
+        Ok(())
     }
 
     fn stat(&mut self, node: &Node, _synthesis: &Synthesis) -> Result<Attributes, TreeError> {
@@ -4590,6 +4623,23 @@ impl<R: Read + Seek> FsTree for Reader<R> {
             }
         }
         Ok(out)
+    }
+
+    fn child(&mut self, dir: &Node, name: &[u8]) -> Result<Option<Child<Node>>, TreeError> {
+        if !dir.is_dir() {
+            return Err(crate::tree::not_a_directory(Family::Btrfs));
+        }
+        let met = self.volume.passed_deviations().met();
+        let mut entry = self.find_entry(dir, name)?;
+        // The two copies of the entry may not be one, and a walk goes by what is listed.
+        if self.volume.passed_deviations().met() != met && !dir.stub {
+            entry = self.find_listed(dir, name)?;
+        }
+        let Some(entry) = entry else {
+            return Ok(None);
+        };
+        let node = self.step(dir, &entry)?;
+        Ok(Some(Child::new(name.to_vec(), node_kind(&node)?, node)))
     }
 
     /// In sectors: the device's size, and the superblock's account of what is free, which is
@@ -8011,6 +8061,54 @@ mod tests {
                 matches!(refused, Some(ReadError::EntryCopies { fault, .. }) if fault == FOUND_NOT_LISTED),
                 "{refused:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_lenient_read_finds_a_name_that_only_the_listing_holds() {
+        let image = hostile("a name the listing holds and a lookup does not find");
+        let mut strict = open(&image);
+        assert!(matches!(
+            strict.lookup(b"/listed"),
+            Err(ReadError::NotFound { .. })
+        ));
+        let mut reader = open_leniently(&image);
+        assert_eq!(reader.lookup(b"/listed").expect("listed").inode, 257);
+        assert_eq!(FsTree::passed_deviations(&reader).met(), 1);
+        assert!(passed(&reader)[0].contains(LISTED_NOT_FOUND));
+        // A name neither copy holds is absent, and there is nothing to go past.
+        assert!(matches!(
+            reader.lookup(b"/none"),
+            Err(ReadError::NotFound { .. })
+        ));
+        assert_eq!(FsTree::passed_deviations(&reader).met(), 1);
+    }
+
+    #[test]
+    fn a_child_is_the_one_a_walk_gives_where_the_copies_of_an_entry_disagree() {
+        for (named, name) in [
+            (
+                "a name the listing holds and a lookup does not find",
+                "listed",
+            ),
+            (
+                "a name a lookup finds and the listing does not hold",
+                "found",
+            ),
+            ("a name naming two files", "hello.txt"),
+        ] {
+            let image = hostile(named);
+            let walked = open_leniently(&image).walk().expect("a walk");
+            let walked = walked
+                .iter()
+                .find(|entry| entry.path == format!("/{name}").as_bytes())
+                .map(|entry| entry.node.inode);
+            let mut reader = open_leniently(&image);
+            let root = reader.root().expect("the root");
+            let child = reader.child(&root, name.as_bytes()).expect("an answer");
+            assert_eq!(child.map(|child| child.node.inode), walked, "{named}");
+            assert_eq!(walked.is_some(), name != "found", "{named}");
+            assert!(FsTree::passed_deviations(&reader).met() > 0, "{named}");
         }
     }
 

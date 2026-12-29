@@ -13810,6 +13810,540 @@ const EXT_COPY: &str = "8389632";
 /// what it took of them.
 const EVERY_BYTE_BAD: &str = "bad";
 
+/// The list of paths [`every_read`] names: one the image holds and one it does not.
+const CHOSEN_PATHS: &str = "chosen";
+
+/// The entries of a listing's lines, each by its path alone.
+fn paths_of(listing: &[u8]) -> Vec<String> {
+    let text = std::str::from_utf8(listing).expect("text");
+    let path = |line: &str| {
+        let from = line.find(" /").map_or(0, |at| at + 1);
+        line[from..]
+            .split(" -> ")
+            .next()
+            .expect("a path")
+            .to_string()
+    };
+    text.lines().map(path).collect()
+}
+
+#[test]
+fn a_list_of_every_path_reads_what_no_list_reads() {
+    let dir = scratch();
+    let list = at(&dir, "list");
+    let l = list.to_str().expect("a text path");
+    let archive = at(&dir, "tree.tar");
+    let files = [
+        ("a/", Vec::new()),
+        ("a/one word.txt", b"one".to_vec()),
+        ("a/b/", Vec::new()),
+        ("a/b/two.txt", b"two".to_vec()),
+        ("top.txt", b"top".to_vec()),
+    ];
+    std::fs::write(&archive, archive_of(&files)).expect("write");
+    for (family, options) in every_family() {
+        let image = at(&dir, &format!("{family}.img"));
+        let lost = [
+            "--accept-loss",
+            "ownership,permissions,change-time,time-precision",
+        ];
+        let lost = if matches!(family, "fat32" | "exfat") {
+            &lost[..]
+        } else {
+            &[]
+        };
+        let out = format_with(family, &options, &archive, lost, &image);
+        assert_eq!(code(&out), OK, "{}", String::from_utf8_lossy(&out.stderr));
+        let i = image.to_str().expect("a text path");
+
+        // The list is a listing's own paths, and each mode gives what it gives without one.
+        let whole = ok(&["extract", i, "--list"]);
+        std::fs::write(&list, paths_of(&whole).join("\n")).expect("write");
+        for mode in [
+            &["--list"][..],
+            &["--list", "--bodyfile"],
+            &["--to-tar", "-"],
+        ] {
+            let out = run(&[&["extract", i, "--strict", "--paths-from", l], mode].concat());
+            let said = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(code(&out), OK, "{family}: {said}");
+            assert!(!said.contains("not in the image"), "{family}: {said}");
+            let want = ok(&[&["extract", i, "--strict"], mode].concat());
+            assert!(out.stdout == want, "{family}: {mode:?}");
+        }
+
+        // One path, by the standard input: it and what is above it, in each mode.
+        let one = |mode: &[&str]| {
+            let argv = [&["extract", i, "--paths-from", "-"], mode].concat();
+            let out = run_with_stdin(&argv, b"\n/a/b/two.txt\r\n");
+            assert_eq!(code(&out), OK, "{}", String::from_utf8_lossy(&out.stderr));
+            out.stdout
+        };
+        assert_eq!(paths_of(&one(&["--list"])), ["/a", "/a/b", "/a/b/two.txt"]);
+        let tar = one(&["--to-tar", "-"]);
+        let names: Vec<_> = tar::Archive::new(&tar[..])
+            .entries()
+            .expect("members")
+            .map(|e| e.expect("a member").path().expect("a path").into_owned())
+            .collect();
+        let want = ["./", "./a/", "./a/b/", "./a/b/two.txt"].map(PathBuf::from);
+        assert_eq!(names, want, "{family}");
+        let json = String::from_utf8(one(&["--list", "--json"])).expect("text");
+        assert!(json.ends_with(",\"chosen\":[]}\n"), "{family}: {json}");
+        let whole = String::from_utf8(ok(&["extract", i, "--list", "--json"])).expect("text");
+        assert!(!whole.contains("\"chosen\""), "{family}: {whole}");
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let tree = at(&dir, &format!("{family}.tree"));
+            one(&[
+                "--to-dir",
+                tree.to_str().expect("a text path"),
+                "--skip-privileged",
+                "--skip-unsupported",
+            ]);
+            assert_eq!(
+                std::fs::read(tree.join("a/b/two.txt")).expect("read"),
+                b"two"
+            );
+            assert!(!tree.join("top.txt").exists() && !tree.join("a/one word.txt").exists());
+        }
+    }
+}
+
+#[test]
+fn a_manifest_records_the_list_and_what_each_path_came_to() {
+    let dir = scratch();
+    let image = at(&dir, "fs.img");
+    let archive = at(&dir, "tree.tar");
+    let mut b = tar::Builder::new(Vec::new());
+    for (path, kind, link) in [
+        ("usr/", tar::EntryType::Directory, None),
+        ("usr/sh", tar::EntryType::Fifo, None),
+        ("bin", tar::EntryType::Symlink, Some("usr")),
+        ("gone", tar::EntryType::Symlink, Some("no/where")),
+    ] {
+        let mut h = tar::Header::new_ustar();
+        h.set_entry_type(kind);
+        h.set_mode(0o755);
+        h.set_uid(0);
+        h.set_gid(0);
+        h.set_mtime(1_700_000_000);
+        h.set_size(0);
+        h.set_path(path).expect("a path");
+        if let Some(link) = link {
+            h.set_link_name(link).expect("a link");
+        }
+        h.set_cksum();
+        b.append(&h, &[][..]).expect("append");
+    }
+    std::fs::write(&archive, b.into_inner().expect("finish")).expect("write");
+    let out = format(&image, "16M", Some(&archive));
+    assert_eq!(code(&out), OK, "{}", String::from_utf8_lossy(&out.stderr));
+    let i = image.to_str().expect("a text path");
+    let (list, manifest) = (at(&dir, "list"), at(&dir, "manifest"));
+    let (l, m) = (
+        list.to_str().expect("a text path"),
+        manifest.to_str().expect("a text path"),
+    );
+    std::fs::write(&list, "/usr\n/bin/sh\n/gone\n/absent\n").expect("write");
+
+    let out = run(&["extract", i, "--strict", "--paths-from", l, "--manifest", m]);
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(code(&out), OK, "{said}");
+    for line in [
+        "ferrosys: /absent: not in the image\n",
+        "ferrosys: /gone: a symbolic link that leads to nothing in the image, and the link alone \
+         is given\n",
+    ] {
+        assert_eq!(said.matches(line).count(), 1, "{said}");
+    }
+    let recorded = std::fs::read_to_string(&manifest).expect("read");
+    let chosen = [
+        r#"{"path":"/bin/sh","at":[{"path":"/usr/sh"}],"links":[{"path":"/bin"}]}"#,
+        r#"{"path":"/gone","links":[{"path":"/gone"}],"dangling":true}"#,
+        r#"{"path":"/absent","absent":true}"#,
+    ];
+    let digest = sha256_hex(&std::fs::read(&list).expect("read"));
+    let want: Vec<String> = std::iter::once(format!(
+        r#"{{"paths_from":{{"bytes":27,"sha256":"{digest}"}}}}"#
+    ))
+    .chain(chosen.map(|object| format!(r#"{{"chosen":{object}}}"#)))
+    .collect();
+    let lines: Vec<&str> = recorded.lines().collect();
+    assert_eq!(lines[2..6], want, "{recorded}");
+    let entries = lines.iter().filter(|line| line.starts_with(r#"{"entry""#));
+    assert_eq!(
+        entries.count(),
+        5,
+        "the root, two links and two of /usr: {recorded}"
+    );
+    // The same objects end a JSON listing.
+    let json = ok(&["extract", i, "--paths-from", l, "--list", "--json"]);
+    let json = String::from_utf8(json).expect("text");
+    let tail = format!(",\"chosen\":[{}]}}\n", chosen.join(","));
+    assert!(json.ends_with(&tail), "{json}");
+
+    // Held to the same list the image is what the manifest records. Held to another it is not,
+    // and held to none.
+    let check = |list: &[&str]| {
+        let out = run(&[&["extract", i, "--strict", "--check-manifest", m], list].concat());
+        (
+            code(&out),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    assert_eq!(check(&["--paths-from", l]).0, OK);
+    std::fs::write(&list, "/usr\n/bin/sh\n/gone\n/absent\n\n").expect("write");
+    let (exit, said) = check(&["--paths-from", l]);
+    assert_eq!(exit, IMAGE_BAD, "{said}");
+    assert!(said.contains(r#"+ {"paths_from":{"bytes":28,"#), "{said}");
+    assert_eq!(check(&[]).0, IMAGE_BAD);
+
+    // The list is one of the files the run reads, so it is never one the run writes.
+    let kept = std::fs::read(&list).expect("read");
+    for argv in [&["--manifest", l, "--force"][..], &["--to-tar", l]] {
+        let out = run(&[&["extract", i, "--paths-from", l], argv].concat());
+        assert_ne!(code(&out), OK, "{argv:?}");
+        assert_eq!(std::fs::read(&list).expect("read"), kept, "{argv:?}");
+    }
+}
+
+#[test]
+fn a_list_that_is_no_list_of_paths_is_refused_before_anything_is_written() {
+    let dir = scratch();
+    let image = at(&dir, "fs.img");
+    let archive = write_archive(&dir);
+    assert_eq!(code(&format(&image, "32M", Some(&archive))), OK);
+    let i = image.to_str().expect("a text path");
+    let tar = at(&dir, "out.tar");
+    let t = tar.to_str().expect("a text path");
+    for (list, said) in [
+        (
+            &b"/etc\netc/hostname\n"[..],
+            "standard input: line 2: a path here begins with /",
+        ),
+        (b"/a\\q\n", "standard input: line 1: "),
+        (b"/etc\n\n  /etc\n", "standard input: line 3: "),
+    ] {
+        let out = run_with_stdin(&["extract", i, "--paths-from", "-", "--to-tar", t], list);
+        assert_eq!(code(&out), OPERATIONAL);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(said), "{stderr}");
+        assert!(!tar.exists(), "{said}");
+    }
+    let missing = at(&dir, "missing");
+    let missing = missing.to_str().expect("a text path");
+    let out = run(&["extract", i, "--paths-from", missing, "--list"]);
+    assert_eq!(code(&out), OPERATIONAL);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("missing"));
+
+    // A list of nothing gives the root, and says that is all it gives.
+    let out = run_with_stdin(&["extract", i, "--paths-from", "-", "--to-tar", "-"], b"\n");
+    assert_eq!(code(&out), OK);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("--paths-from lists no path"), "{said}");
+    let mut members = tar::Archive::new(&out.stdout[..]);
+    assert_eq!(members.entries().expect("members").count(), 1);
+}
+
+#[test]
+fn a_chosen_part_is_read_past_the_damage_it_holds_and_no_other() {
+    let dir = scratch();
+    let image = at(&dir, "fs.img");
+    let archive = at(&dir, "tree.tar");
+    let files = [
+        ("bad/", Vec::new()),
+        ("bad/inside.txt", b"inside".to_vec()),
+        ("good/", Vec::new()),
+        ("good/kept.txt", b"kept".to_vec()),
+    ];
+    std::fs::write(&archive, archive_of(&files)).expect("write");
+    assert_eq!(code(&format(&image, "16M", Some(&archive))), OK);
+    let i = image.to_str().expect("a text path");
+    let good = ["extract", i, "--paths-from", "-", "--to-tar", "-"];
+    let want = run_with_stdin(&good, b"/good\n");
+
+    // The checksum that ends the block the names of `/bad` are in.
+    let mut bytes = std::fs::read(&image).expect("read");
+    let at = bytes
+        .windows(10)
+        .position(|w| w == b"inside.txt")
+        .expect("the name");
+    bytes[at / 4096 * 4096 + 4095] ^= 0xff;
+    std::fs::write(&image, &bytes).expect("write");
+    for strict in [&[][..], &["--strict"]] {
+        let out = run_with_stdin(&[&good[..], strict].concat(), b"/good\n");
+        assert_eq!(code(&out), OK, "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(out.stdout == want.stdout && out.stderr == want.stderr);
+        // The whole tree meets it, and so does a path in it.
+        let whole = run(&[&["extract", i, "--list"], strict].concat());
+        assert_ne!(code(&whole), OK);
+    }
+
+    // In the damaged directory, a lenient run gives what there is and says a name it does not
+    // find may have been lost. A strict one refuses the image.
+    let list = ["extract", i, "--paths-from", "-", "--list", "--json"];
+    let named = b"/bad/inside.txt\n/bad/none\n/good/none\n";
+    let out = run_with_stdin(&list, named);
+    assert_eq!(code(&out), DEVIATED);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        said.contains("ferrosys: /bad/none: not found, and the directories"),
+        "{said}"
+    );
+    assert!(
+        said.contains("ferrosys: /good/none: not in the image\n"),
+        "{said}"
+    );
+    assert_eq!(
+        said.matches("ferrosys: read past ").count(),
+        1,
+        "one deviation, named once: {said}"
+    );
+    let json = String::from_utf8(out.stdout).expect("text");
+    let tail = r#""chosen":[{"path":"/bad/none","absent":true,"read_past":true},{"path":"/good/none","absent":true}]}"#;
+    assert!(json.trim_end().ends_with(tail), "{json}");
+    let out = run_with_stdin(&[&list[..], &["--strict"]].concat(), named);
+    assert_eq!(code(&out), IMAGE_BAD);
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn a_path_that_cannot_be_looked_for_is_named_and_the_rest_is_read() {
+    let dir = scratch();
+    let image = at(&dir, "fs.img");
+    let archive = at(&dir, "tree.tar");
+    let files = [
+        ("lost/", Vec::new()),
+        ("lost/inside.txt", b"inside".to_vec()),
+        ("top.txt", b"top".to_vec()),
+    ];
+    std::fs::write(&archive, archive_of(&files)).expect("write");
+    assert_eq!(code(&format(&image, "16M", Some(&archive))), OK);
+    let i = image.to_str().expect("a text path");
+    let number = |path: &str| {
+        let json = String::from_utf8(ok(&["extract", i, "--stat", path, "--json"])).expect("text");
+        let rest = json.split("\"inode\":").nth(1).expect("a number");
+        let digits = rest.split(',').next().expect("its digits");
+        digits.parse::<usize>().expect("a number")
+    };
+    // The directory's inode, with a mode of no file type.
+    let mut bytes = std::fs::read(&image).expect("read");
+    let inode = inode_table_offset(&bytes) + (number("/lost") - 1) * 256;
+    bytes[inode + 1] = 0xf1;
+    std::fs::write(&image, &bytes).expect("write");
+
+    let argv = ["extract", i, "--paths-from", "-", "--list"];
+    let list = b"/lost/inside.txt\n/top.txt\n";
+    let out = run_with_stdin(&argv, list);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(code(&out), DEVIATED, "{said}");
+    assert!(paths_of(&out.stdout).contains(&"/top.txt".to_string()));
+    assert!(said.contains("ferrosys: /lost/inside.txt: "), "{said}");
+    let out = run_with_stdin(&[&argv[..], &["--strict"]].concat(), list);
+    assert_eq!(code(&out), IMAGE_BAD);
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn a_list_goes_with_a_run_of_a_tree_and_no_other() {
+    for mode in [
+        &["--cat", "/a"][..],
+        &["--stat", "/a"],
+        &["--cat-inode", "2"],
+        &["--stat-inode", "2"],
+        &["--list-inode", "2"],
+    ] {
+        let out = run(&[&["extract", "fs.img", "--paths-from", "list"], mode].concat());
+        assert_eq!(code(&out), USAGE, "{mode:?}");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(said.contains("--paths-from"), "{said}");
+    }
+}
+
+#[test]
+fn a_list_chooses_among_what_was_deleted() {
+    // Two files of one name deleted from one directory, which is a name taken twice, another
+    // beside them, and one whose clusters are a live file's, so a run that reads it exits 1.
+    let dir = scratch();
+    let archive = at(&dir, "tree.tar");
+    let files = [
+        ("AONE.TXT", b"first".to_vec()),
+        ("BONE.TXT", b"second".to_vec()),
+        ("CTWO.TXT", b"third".to_vec()),
+        ("DTAKEN.TXT", b"fourth".to_vec()),
+        ("LIVE.TXT", b"live!!".to_vec()),
+    ];
+    std::fs::write(&archive, archive_of(&files)).expect("write");
+    let image = at(&dir, "fat.img");
+    let (family, options) = every_family()
+        .into_iter()
+        .find(|(family, _)| *family == "fat32")
+        .expect("the table holds fat32");
+    let out = format_with(family, &options, &archive, &[], &image);
+    assert_eq!(code(&out), OK, "{}", String::from_utf8_lossy(&out.stderr));
+    let mut fat = Fat32::read(&image);
+    let live = fat.first(fat.entry(b"LIVE    TXT"));
+    for name in [
+        b"AONE    TXT",
+        b"BONE    TXT",
+        b"CTWO    TXT",
+        b"DTAKEN  TXT",
+    ] {
+        let at = fat.entry(name);
+        let own = fat.first(at);
+        fat.delete(at, own, 1);
+        if name == b"DTAKEN  TXT" {
+            fat.begin(at, live);
+        }
+    }
+    std::fs::write(&image, &fat.bytes).expect("write the image");
+    let i = image.to_str().expect("a text path");
+    let read = |list: &str, mode: &[&str]| {
+        let argv = [&["extract", i, "--deleted", "--paths-from", "-"], mode].concat();
+        let out = run_with_stdin(&argv, list.as_bytes());
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        (code(&out), out.stdout, said)
+    };
+    let members = |tar: &[u8]| -> Vec<(String, String)> {
+        use std::io::Read as _;
+        let mut archive = tar::Archive::new(tar);
+        let mut members = Vec::new();
+        for member in archive.entries().expect("members") {
+            let mut member = member.expect("a member");
+            if !member.header().entry_type().is_file() {
+                continue;
+            }
+            let path = member.path().expect("a path").display().to_string();
+            let mut content = String::new();
+            member.read_to_string(&mut content).expect("its content");
+            members.push((path, content));
+        }
+        members
+    };
+
+    // The whole reads the taken file, and exits 1 for it. A part without it does not.
+    let whole = run(&["extract", i, "--deleted", "--to-tar", "-"]);
+    assert_eq!(code(&whole), DEVIATED);
+    let every = members(&whole.stdout);
+    assert_eq!(every.len(), 4, "{every:?}");
+    let (exit, tar, said) = read("/?TWO.TXT\n", &["--to-tar", "-"]);
+    assert_eq!(exit, OK, "{said}");
+    assert!(!said.contains("TAKEN"), "{said}");
+    // The second of the name is written under another, and only a run that writes it says so.
+    let renamed = " is written as ";
+    assert!(String::from_utf8_lossy(&whole.stderr).contains(renamed));
+    assert!(!said.contains(renamed), "{said}");
+    let two = |(_, content): &&(String, String)| content == "third";
+    assert_eq!(
+        members(&tar),
+        every.iter().filter(two).cloned().collect::<Vec<_>>()
+    );
+
+    // The path both were found at brings both, and the one an entry is written at brings it.
+    let (exit, tar, said) = read("/?ONE.TXT\n", &["--to-tar", "-"]);
+    assert_eq!(exit, OK, "{said}");
+    let ones = members(&tar);
+    assert_eq!(ones.len(), 2, "{ones:?}");
+    assert!(said.contains(renamed), "{said}");
+    // A lookup takes a slash after the last name, and so does a list.
+    assert_eq!(read("/?ONE.TXT/\n", &["--to-tar", "-"]), (OK, tar, said));
+    let (slotted, content) = ones
+        .iter()
+        .find(|(path, _)| path.contains('~'))
+        .expect("a slot beside the second");
+    let (exit, tar, said) = read(
+        &format!("/{}\n", slotted.trim_start_matches("./")),
+        &["--to-tar", "-"],
+    );
+    assert_eq!(exit, OK, "{said}");
+    assert_eq!(members(&tar), [(slotted.clone(), content.clone())]);
+
+    // The listing is of the chosen, and a path nothing was found at is named.
+    let (exit, listed, said) = read("/?TWO.TXT\n/LIVE.TXT\n", &["--list"]);
+    assert_eq!(exit, OK, "{said}");
+    let listed = String::from_utf8(listed).expect("text");
+    assert_eq!(listed.lines().count(), 1, "{listed}");
+    assert!(listed.contains("/?TWO.TXT (deleted: "), "{listed}");
+    assert!(
+        said.contains("ferrosys: /LIVE.TXT: not in the image\n"),
+        "{said}"
+    );
+    let (_, json, _) = read("/?ONE.TXT\n", &["--list", "--json"]);
+    let json = String::from_utf8(json).expect("text");
+    assert_eq!(json.matches("\"deleted\":{").count(), 2, "{json}");
+}
+
+#[test]
+fn a_list_chooses_among_what_no_path_reaches() {
+    let dir = scratch();
+    let image = at(&dir, "fs.img");
+    let archive = at(&dir, "tree.tar");
+    let files = [
+        ("d/", Vec::new()),
+        ("d/one.txt", b"one".to_vec()),
+        ("d/two.txt", b"two".to_vec()),
+    ];
+    std::fs::write(&archive, archive_of(&files)).expect("write");
+    assert_eq!(code(&format(&image, "16M", Some(&archive))), OK);
+    let i = image.to_str().expect("a text path");
+    // The root's block, so that `/d` is a directory nothing names.
+    let mut bytes = std::fs::read(&image).expect("read");
+    let name = b"lost+found";
+    let root = bytes
+        .windows(name.len())
+        .position(|w| w == name)
+        .expect("the root's block");
+    bytes[root / 4096 * 4096..][..4096].fill(0);
+    std::fs::write(&image, &bytes).expect("write");
+    let out = run(&["extract", i, "--unreached", "--list"]);
+    let listed = String::from_utf8(out.stdout).expect("text");
+    let one = listed
+        .lines()
+        .find_map(|line| {
+            line.split_whitespace()
+                .find(|word| word.ends_with("/one.txt"))
+        })
+        .expect("the file");
+    let argv = [
+        "extract",
+        i,
+        "--unreached",
+        "--paths-from",
+        "-",
+        "--to-tar",
+        "-",
+    ];
+    let out = run_with_stdin(&argv, format!("{one}\n").as_bytes());
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(code(&out), DEVIATED, "{said}");
+    let files: Vec<_> = tar::Archive::new(&out.stdout[..])
+        .entries()
+        .expect("members")
+        .map(|e| {
+            e.expect("a member")
+                .path()
+                .expect("a path")
+                .display()
+                .to_string()
+        })
+        .filter(|path| path.ends_with(".txt"))
+        .collect();
+    assert_eq!(files, [format!(".{one}")], "{listed}");
+
+    // The content of a file is said to be unchecked, and a list that names none of them hands
+    // out no content.
+    let unchecked = "was not checked";
+    assert!(said.contains(unchecked), "{said}");
+    let out = run_with_stdin(&argv, b"/absent\n");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        said.contains("ferrosys: /absent: not in the image\n"),
+        "{said}"
+    );
+    assert!(!said.contains(unchecked), "{said}");
+}
+
 /// Every way the three reading commands read an image, as the arguments beside it. `out` is
 /// where a mode that writes a file or a tree writes it, `family` the image's own, and `file` a
 /// file it holds.
@@ -13851,6 +14385,7 @@ fn every_read(family: &str, file: &str, out: &Path) -> Vec<Vec<String>> {
 
     let (tar, manifest) = (named("tree.tar"), named("manifest"));
     let bad = named(EVERY_BYTE_BAD);
+    let chosen = named(CHOSEN_PATHS);
     for strict in [&[][..], &["--strict"]] {
         let mut extract = |argv: &[&str]| read(&[&["extract"], strict, argv].concat());
         extract(&["--list"]);
@@ -13868,6 +14403,10 @@ fn every_read(family: &str, file: &str, out: &Path) -> Vec<Vec<String>> {
         extract(&["--digest", "md5", "--list", "--bodyfile"]);
         extract(&["--bad-ranges", &bad, "--to-tar", &tar]);
         extract(&["--bad-ranges", &bad, "--manifest", &manifest, "--force"]);
+        extract(&["--paths-from", &chosen, "--list", "--json"]);
+        extract(&["--paths-from", &chosen, "--to-tar", &tar]);
+        extract(&["--paths-from", &chosen, "--manifest", &manifest, "--force"]);
+        extract(&["--paths-from", &chosen, "--check-manifest", &manifest]);
         #[cfg(any(target_os = "linux", target_os = "android"))]
         extract(&[
             "--to-dir",
@@ -13942,6 +14481,11 @@ fn read_every_way(name: &str, family: &str, image: &Path) {
     std::fs::write(
         out.path().join(EVERY_BYTE_BAD),
         format!("0 {} failed\n", u64::MAX),
+    )
+    .expect("write the list");
+    std::fs::write(
+        out.path().join(CHOSEN_PATHS),
+        format!("{file}\n/not-there\n"),
     )
     .expect("write the list");
     for argv in every_read(family, file, out.path()) {

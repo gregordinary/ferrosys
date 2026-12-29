@@ -42,6 +42,7 @@ use crate::finding::{Family, PassedDeviations};
 use crate::model::ROOT_INO;
 use crate::number_set::NumberSet;
 use crate::ondisk::{Inode, InodeFlags, get_u32};
+use crate::part::TreePart;
 use crate::policy::MAX_PATH;
 use crate::source::Metadata;
 use crate::time::Timestamp;
@@ -96,6 +97,8 @@ impl UnreachedNode {
 pub struct Unreached<'r, R> {
     reader: &'r mut Reader<R>,
     survey: Survey,
+    /// The part of the tree a walk is held to, where one was named.
+    part: Option<TreePart>,
 }
 
 /// What a filesystem's inodes and directory entries say between them.
@@ -156,6 +159,7 @@ impl<R: Read + Seek> Reader<R> {
     pub fn unreached(&mut self) -> Result<Unreached<'_, R>, ReadError> {
         let survey = Survey::of(self)?;
         Ok(Unreached {
+            part: None,
             reader: self,
             survey,
         })
@@ -1001,7 +1005,8 @@ impl<R: Read + Seek> FsTree for Unreached<'_, R> {
     {
         let root = TreeEntry::new(Vec::new(), NodeKind::Directory, UnreachedNode(None));
         visit(self, root)?;
-        let outcome = crate::walk::drive::<_, WalkFail<E>>(self, |tree, placed| {
+        let part = self.part.clone();
+        let outcome = crate::walk::drive::<_, WalkFail<E>>(self, part.as_ref(), |tree, placed| {
             let Some(entry) = tree.reader.shown(placed.entry).map_err(WalkFail::Tree)? else {
                 return Ok(());
             };
@@ -1014,6 +1019,11 @@ impl<R: Read + Seek> FsTree for Unreached<'_, R> {
             WalkFail::Tree(e) => E::from(e),
             WalkFail::Visitor(e) => e,
         })
+    }
+
+    fn keep_to(&mut self, part: Option<TreePart>) -> Result<(), TreeError> {
+        self.part = part;
+        Ok(())
     }
 
     /// An inode's own attributes, and for the root, which is none, the caller's: a directory
@@ -1084,6 +1094,21 @@ impl<R: Read + Seek> FsTree for Unreached<'_, R> {
             out.push(Child::new(name, self.kind(&node)?, node));
         }
         Ok(out)
+    }
+
+    fn child(
+        &mut self,
+        dir: &UnreachedNode,
+        name: &[u8],
+    ) -> Result<Option<Child<UnreachedNode>>, TreeError> {
+        if !dir.is_dir() {
+            return Err(crate::tree::not_a_directory(Family::Ext));
+        }
+        let Some(node) = crate::resolve::Resolve::find_name(self, dir, name)? else {
+            return Ok(None);
+        };
+        let kind = self.kind(&node)?;
+        Ok(Some(Child::new(name.to_vec(), kind, node)))
     }
 
     fn usage(&mut self) -> Result<Usage, TreeError> {

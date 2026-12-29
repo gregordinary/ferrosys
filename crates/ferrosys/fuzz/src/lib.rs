@@ -15,7 +15,8 @@ use std::mem::discriminant;
 use std::ops::Range;
 
 use ferrosys::{
-    Attributes, BadRanges, FsTree, Limits, NodeKind, OpenOptions, ReadPolicy, Synthesis, TreeError,
+    choose, Attributes, BadRanges, FsTree, Limits, NodeKind, OpenOptions, ReadPolicy, Synthesis,
+    TreeError,
 };
 
 /// The most of one file [`one_tree`] reads. A file's length is a number the image declares.
@@ -168,6 +169,35 @@ fn blames(error: &TreeError) -> bool {
     matches!(error, TreeError::Malformed { .. })
 }
 
+/// Hold a walk of the part that is every path of `whole` to `whole`.
+///
+/// More paths than [`LOOKUPS`] are not looked for, and a bound that stops a lookup says nothing
+/// of the image.
+fn choose_every<T: FsTree>(tree: &mut T, whole: &[Seen]) {
+    if whole.len() > LOOKUPS {
+        return;
+    }
+    // Last first, so that a directory is not simply whole before what is in it is looked for.
+    let below = whole.iter().rev().filter(|entry| !entry.path.is_empty());
+    let Ok(chosen) = choose(tree, below.map(|entry| &entry.path)) else {
+        return;
+    };
+    tree.keep_to(Some(chosen.part))
+        .expect("a reader takes a part");
+    let mut paths = Vec::new();
+    let walked = tree.walk_tree(|_, entry| -> Result<(), TreeError> {
+        paths.push(entry.path);
+        Ok(())
+    });
+    assert!(
+        walked.is_ok(),
+        "a part does not walk where the whole does: {walked:?}"
+    );
+    let whole: Vec<_> = whole.iter().map(|entry| shown(&entry.path)).collect();
+    let paths: Vec<_> = paths.iter().map(|path| shown(path)).collect();
+    assert_eq!(paths, whole, "a part of every path is not the whole");
+}
+
 /// Hold a reader's answers about one input to each other.
 ///
 /// `open` opens the filesystem at the options' base in the source it is given, and `clean`
@@ -179,6 +209,7 @@ fn blames(error: &TreeError) -> bool {
 /// - Where the scan finds nothing, a strict read opens the filesystem and walks it, refuses
 ///   nothing in it as damage, and reads each file to the length it declares. A lenient read
 ///   goes past nothing. Each path the walk made resolves to what the walk found there.
+/// - A lenient read held to every path the walk made gives those paths again.
 ///
 /// Two more lenient reads are made, and are only to end: one told that every byte is bad, and one
 /// told so of every other sector, which has records that another copy is read for.
@@ -236,6 +267,10 @@ pub fn one_tree<'d, T: FsTree>(
             "a lenient read goes past {:?} on an image the scan calls clean",
             past.findings()
         );
+    }
+
+    if let (Some(whole), Ok(mut tree)) = (&lenient, open(placed(0), options.clone())) {
+        choose_every(&mut tree, whole);
     }
 
     // Bytes listed as bad, which are asked about at each step and refuse nothing.

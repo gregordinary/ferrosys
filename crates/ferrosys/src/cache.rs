@@ -2,9 +2,10 @@
 //!
 //! Two readers return to blocks they have already read: the ext reader to its group
 //! descriptor and inode table blocks, which serve many inodes apiece, and the btrfs volume to
-//! its tree blocks, whose upper levels every descent passes through. One cache serves both.
-//! Which blocks are worth holding, and what a block is, stays with the caller; this keeps a
-//! bounded number of values under the address each was read from.
+//! its tree blocks, whose upper levels every descent passes through. FAT and exFAT return to a
+//! directory for each name looked for in it, and hold the names it was read to hold. One cache
+//! serves them all. Which blocks are worth holding, and what is made of one, stays with the
+//! caller; this keeps a bounded number of values under the address each was read from.
 //!
 //! Every value it hands back was put there by a caller that read it the way an uncached read
 //! would have, and the source does not change under a reader, so nothing it holds goes stale.
@@ -42,6 +43,7 @@ impl<V> BlockCache<V> {
 
     /// A cache holding `budget` bytes of blocks `block` bytes long, and never fewer than
     /// `floor` of them, so the largest block size a format defines still holds a working set.
+    #[cfg(any(feature = "ext", feature = "btrfs", feature = "apfs"))]
     pub(crate) fn within(budget: usize, block: usize, floor: usize) -> Self {
         Self::new((budget / block.max(1)).max(floor))
     }
@@ -133,6 +135,11 @@ mod tests {
         let mut cache = BlockCache::new(0);
         cache.insert(7, ());
         assert!(cache.get(7).is_none());
+    }
+
+    #[cfg(any(feature = "ext", feature = "btrfs", feature = "apfs"))]
+    #[test]
+    fn a_budget_is_a_count_of_blocks_and_never_too_few() {
         assert_eq!(BlockCache::<()>::within(4096, 65536, 4).capacity, 4);
         assert_eq!(BlockCache::<()>::within(256 << 10, 4096, 4).capacity, 64);
     }

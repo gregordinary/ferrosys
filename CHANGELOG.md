@@ -93,6 +93,20 @@ additions.
 - `WriterClock` and `ClockZone` are the same in the library, taken by `fat::OpenOptions::clock` and
   `exfat::OpenOptions::clock`. `Attributes::doubtful_times` and `FidelityReport::doubtful_times` give
   the times in doubt, each with a `ClockDoubt`.
+- `extract` takes `--paths-from FILE`, a list of paths to read in place of the whole tree. `-` is the
+  standard input. It goes with `--list`, `--to-tar`, `--to-dir`, `--manifest` and
+  `--check-manifest`, and with `--deleted` and `--unreached`. A line is a path as `--list` prints it.
+  - A directory brings everything below it, and each path the directories above it. A path through a
+    symbolic link brings the link and what it leads to.
+  - Only the directories on the way to a path are read, so damage elsewhere in the image changes
+    neither the output nor the exit status.
+  - A path the image does not have is named on the standard error and leaves the exit status alone.
+    One that cannot be looked for, because of damage on the way to it, is named and exits 1. A
+    manifest and the JSON listing record both.
+- `choose` is the same in the library. It finds paths in any `FsTree` and gives the `TreePart` they
+  come to, with what each one names. `FsTree::keep_to` holds every later walk of a reader to a part,
+  and so every sink. `FsTree::child` finds one name in a directory.
+- `from_printable` gives back the bytes of a path that `printable` escaped.
 - Seven proofs over arithmetic that reads or lays out an image, each for every value of its inputs:
   - what an accepted FAT or exFAT boot sector addresses is inside the volume;
   - a FAT's table has an entry for each cluster it is laid out with;
@@ -180,6 +194,10 @@ additions.
 
 ### Fixed
 
+- A lenient read of btrfs finds a name that its directory lists and that is not found by its hash,
+  and says so. `extract --cat` and `--stat` reported a file that `--list` showed as not there.
+- Looking for many names that an APFS directory does not hold reads the directory once. It was read
+  whole for each name.
 - A file on a FAT or exFAT volume whose cluster chain breaks is read in time that grows with its
   length. A lenient read in windows followed the chain from its start for each window past the
   break, so a file of 16 MiB in clusters of 512 bytes took 13 seconds.

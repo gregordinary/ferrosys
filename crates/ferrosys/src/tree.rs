@@ -6,9 +6,10 @@
 //! tar archive, a directory tree on this host, and a listing all want the same four things
 //! — walk the names, stat one, stream a file's bytes, resolve a link — and none of them
 //! wants to know which format is underneath. A caller answering one request at a time wants
-//! three more: find a path, list a directory, and report the room.
+//! more: find a path, list a directory, find one name in it, and report the room. And a caller
+//! after part of a tree holds the walk to that part.
 //!
-//! So this trait is exactly those seven, kept to what those consumers call. Anything one
+//! So this trait is those, kept to what those consumers call. Anything one
 //! family alone can answer stays on that family's concrete reader, where a caller reaches
 //! it by matching on what opening an image hands back.
 //!
@@ -24,6 +25,7 @@
 use crate::bad_ranges::RangesMet;
 use crate::fidelity::{DoubtfulTime, Property, Synthesis};
 use crate::finding::{Family, PassedDeviations};
+use crate::part::TreePart;
 use crate::source::Metadata;
 #[cfg(any(feature = "fat", feature = "exfat"))]
 use crate::time::ClockDoubt;
@@ -740,6 +742,40 @@ pub trait FsTree {
         E: From<TreeError>,
         F: FnMut(&mut Self, TreeEntry<Self::Node>) -> Result<(), E>;
 
+    /// Hold each later [`walk_tree`](Self::walk_tree) to the paths `part` takes in, or to the
+    /// whole tree again where it is [`None`]. `choose` makes a part from paths
+    /// as a person writes them.
+    ///
+    /// A path left out is dropped as its directory is listed, with everything below it: its node
+    /// is not read, so damage there neither stops a walk nor is met by one. What a walk does hand
+    /// out comes in the order, and as the entries, a walk of the whole gives, with the root first.
+    /// A sink, a listing and a manifest are each a walk, so each is of the part. The operations
+    /// that take a path or a node answer for the whole tree still.
+    ///
+    /// # Errors
+    ///
+    /// [`TreeError::Unsupported`] from a tree that is only walked whole, which is every tree's
+    /// answer unless it says otherwise. Each reader in this crate takes a part.
+    #[cfg_attr(
+        not(any(
+            feature = "ext",
+            feature = "fat",
+            feature = "exfat",
+            feature = "btrfs",
+            feature = "apfs"
+        )),
+        allow(unreachable_code)
+    )]
+    fn keep_to(&mut self, part: Option<TreePart>) -> Result<(), TreeError> {
+        if part.is_none() {
+            return Ok(());
+        }
+        Err(TreeError::Unsupported {
+            family: self.family(),
+            detail: "this tree is walked whole, and not a part at a time".to_string(),
+        })
+    }
+
     /// Everything recorded about one node: its ownership, mode, and times, and its extended
     /// attributes.
     ///
@@ -851,6 +887,29 @@ pub trait FsTree {
     /// A [`TreeError`] where the directory or a node it names cannot be read. Calling it on a
     /// node that is not a directory is a [`TreeError::Malformed`].
     fn list(&mut self, dir: &Self::Node) -> Result<Vec<Child<Self::Node>>, TreeError>;
+
+    /// What directory `dir` holds under `name`, by the rule the family's own `lookup` has for
+    /// which names are the same, or [`None`] where it holds no such name.
+    ///
+    /// The [`Child`]'s name is the one the directory stores, which on a family that compares names
+    /// without case may not be `name`. A symbolic link is handed back as itself.
+    ///
+    /// Each reader in this crate reads as much of the directory as finds the name, and the one
+    /// node it leads to. FAT and exFAT keep a directory in no order, so those two read it whole
+    /// and hold the names of the directories last asked after. A tree that takes the default
+    /// lists the directory and finds the name that is byte for byte `name`.
+    ///
+    /// # Errors
+    ///
+    /// As [`list`](Self::list).
+    fn child(
+        &mut self,
+        dir: &Self::Node,
+        name: &[u8],
+    ) -> Result<Option<Child<Self::Node>>, TreeError> {
+        let mut children = self.list(dir)?.into_iter();
+        Ok(children.find(|child| child.name == name))
+    }
 
     /// How much room the filesystem has, by its own account.
     ///
@@ -1568,6 +1627,26 @@ mod tests {
         fn read_on_past(&mut self, error: super::TreeError) -> Result<(), super::TreeError> {
             super::read_on_past(self.policy, &mut self.passed, error)
         }
+    }
+
+    #[cfg(feature = "ext")]
+    #[test]
+    fn a_tree_that_takes_no_part_says_so_and_is_still_walked_whole() {
+        use super::FsTree;
+
+        let mut tree = Holed {
+            policy: crate::policy::ReadPolicy::Strict,
+            error: super::TreeError::not_found(crate::finding::Family::Ext, b"/"),
+            passed: super::PassedDeviations::default(),
+            unit: 1,
+        };
+        let refused = tree.keep_to(Some(super::TreePart::new(["/a"])));
+        assert!(
+            matches!(&refused, Err(super::TreeError::Unsupported { detail, .. })
+                if detail.contains("walked whole")),
+            "{refused:?}"
+        );
+        assert_eq!(tree.keep_to(None), Ok(()));
     }
 
     #[cfg(feature = "ext")]

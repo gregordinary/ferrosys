@@ -69,7 +69,9 @@ use crate::clock::WriterClock;
 use crate::cluster_set::{ChainPlace, ClusterSet};
 use crate::fidelity::Synthesis;
 use crate::finding::{Family, Finding, Findings, PassedDeviations, Severity};
+use crate::held_names::{AS_STORED, HeldNames, Names};
 use crate::io::{Bounded, offset_of, read_exact_at};
+use crate::part::TreePart;
 use crate::path::{is_hostile_component, is_reserved_name_char, read_alike};
 use crate::policy::{Limits, MAX_PATH, ReadPolicy};
 use crate::time::{ClockDoubt, Timestamp};
@@ -1855,6 +1857,10 @@ impl OpenOptions {
 ///
 /// [`OpenOptions`] is how it is opened.
 pub struct Reader<R> {
+    /// The part of the tree a walk through the shared surface is held to, where one was named.
+    part: Option<TreePart>,
+    /// The names of the directories [`FsTree::child`] last looked in.
+    held_names: HeldNames<Node>,
     /// The source, ending where the caller's region does.
     src: Bounded<R>,
     base: u64,
@@ -2314,6 +2320,8 @@ impl<R: Read + Seek> Reader<R> {
         }
 
         let mut reader = Self {
+            part: None,
+            held_names: HeldNames::new(),
             src,
             base: options.common.base,
             boot: Box::new(boot),
@@ -4487,6 +4495,14 @@ impl<R: Read + Seek> Reader<R> {
         }
     }
 
+    /// [`fold_name`](Self::fold_name), as bytes.
+    fn fold_key(&self, name: &[u8]) -> Vec<u8> {
+        self.fold_name(name)
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect()
+    }
+
     // -- file contents ------------------------------------------------------------------
 
     /// Fill `buf` from `offset` in a regular file, returning how many bytes were placed.
@@ -4719,11 +4735,20 @@ impl<R: Read + Seek> Reader<R> {
     /// Whatever `visit` returns, or the [`walk`](Self::walk) errors converted into it.
     pub fn walk_with<E: From<ReadError>>(
         &mut self,
-        mut visit: impl FnMut(&mut Self, WalkEntry) -> Result<(), E>,
+        visit: impl FnMut(&mut Self, WalkEntry) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.walk_within(None, visit)
+    }
+
+    /// [`walk_with`](Self::walk_with), over the names whose paths `part` takes in.
+    fn walk_within<E: From<ReadError>>(
+        &mut self,
+        part: Option<&TreePart>,
+        visit: impl FnMut(&mut Self, WalkEntry) -> Result<(), E>,
     ) -> Result<(), E> {
         self.walk_dirs = Some(ClusterSet::new(self.layout.cluster_count));
         self.walk_clusters = 0;
-        let walked = crate::walk::drive(self, |reader, entry| visit(reader, entry));
+        let walked = crate::walk::drive(self, part, visit);
         self.walk_dirs = None;
         walked
     }
@@ -5301,6 +5326,63 @@ impl<R: Read + Seek> crate::resolve::Resolve for Reader<R> {
     }
 
     fn find_name(&mut self, dir: &Node, name: &[u8]) -> Result<Option<Node>, ReadError> {
+        Ok(self.find_stored(dir, name)?.map(|(_, node)| node))
+    }
+
+    fn not_found(&self, path: &[u8]) -> ReadError {
+        ReadError::NotFound {
+            path: path.to_vec(),
+        }
+    }
+
+    fn not_a_directory(&self, _node: &Node, path: &[u8]) -> ReadError {
+        ReadError::NotADirectory {
+            path: path.to_vec(),
+        }
+    }
+}
+
+impl<R: Read + Seek> Reader<R> {
+    /// What [`find_stored`](Self::find_stored) answers, from the directory's names as one read of
+    /// the whole of it gathers them, so that name after name of one directory costs one read.
+    fn find_held(&mut self, dir: &Node, name: &[u8]) -> Result<Option<(Vec<u8>, Node)>, ReadError> {
+        let at = dir.storage.first_cluster().unwrap_or(0);
+        if self.held_names.of(at, dir).is_none() {
+            let mut names = Names::new();
+            self.holding(|reader, deviations| {
+                reader.parse_entries(dir, None, deviations, None, |reader, e, _| {
+                    let folded = (FOLDED, reader.fold_key(&e.name));
+                    Ok(if names.add(e.name, e.node, [folded]) {
+                        ControlFlow::Continue(())
+                    } else {
+                        ControlFlow::Break(())
+                    })
+                })
+            })?;
+            self.held_names.hold(at, *dir, names);
+        }
+        let keys = [(AS_STORED, name.to_vec()), (FOLDED, self.fold_key(name))];
+        let Some(names) = self.held_names.of(at, dir) else {
+            return self.find_stored(dir, name);
+        };
+        let found = names.find(&keys);
+        if let Some((AS_STORED, name, node)) = found {
+            return Ok(Some((name, node)));
+        }
+        if !names.is_whole() {
+            return self.find_stored(dir, name);
+        }
+        // Any other answer is what the up-case table makes of the names, as in a lookup.
+        self.hold_folding()?;
+        Ok(found.map(|(_, name, node)| (name, node)))
+    }
+
+    /// The entry of `dir` that answers to `name`, by the name it stores and its node.
+    fn find_stored(
+        &mut self,
+        dir: &Node,
+        name: &[u8],
+    ) -> Result<Option<(Vec<u8>, Node)>, ReadError> {
         // One pass answers both questions: an exact match wins outright, and the first
         // up-case-folded match is remembered in case none is exact. The needle folds
         // once; each entry folds at most once, and only until a folded candidate is in
@@ -5316,11 +5398,11 @@ impl<R: Read + Seek> crate::resolve::Resolve for Reader<R> {
         self.holding(|reader, deviations| {
             reader.parse_entries(dir, None, deviations, None, |reader, e, _| {
                 if e.name == name {
-                    exact = Some(e.node);
+                    exact = Some((e.name, e.node));
                     return Ok(ControlFlow::Break(()));
                 }
                 if fallback.is_none() && reader.fold_name(&e.name) == folded {
-                    fallback = Some(e.node);
+                    fallback = Some((e.name, e.node));
                 }
                 Ok(ControlFlow::Continue(()))
             })
@@ -5331,19 +5413,11 @@ impl<R: Read + Seek> crate::resolve::Resolve for Reader<R> {
         }
         Ok(exact.or(fallback))
     }
-
-    fn not_found(&self, path: &[u8]) -> ReadError {
-        ReadError::NotFound {
-            path: path.to_vec(),
-        }
-    }
-
-    fn not_a_directory(&self, _node: &Node, path: &[u8]) -> ReadError {
-        ReadError::NotADirectory {
-            path: path.to_vec(),
-        }
-    }
 }
+
+/// The kind of spelling an entry answers to beside its name as stored: its name as the volume
+/// folds it.
+const FOLDED: u8 = 1;
 
 /// The exFAT family's half of the shared walk: a resolved entry on the frontier, a first
 /// cluster as the cycle key, and a directory listing as the children.
@@ -5448,7 +5522,8 @@ impl<R: Read + Seek> FsTree for Reader<R> {
         let root = self.root();
         visit(self, TreeEntry::new(Vec::new(), NodeKind::Directory, root))?;
 
-        let outcome = self.walk_with::<WalkFail<E>>(|reader, entry| {
+        let part = self.part.clone();
+        let outcome = self.walk_within::<WalkFail<E>>(part.as_ref(), |reader, entry| {
             let kind = node_kind(&entry.node);
             // No `shared`: the format has no second name for a node, so two paths are always
             // two nodes.
@@ -5463,6 +5538,11 @@ impl<R: Read + Seek> FsTree for Reader<R> {
             Err(WalkFail::Tree(e)) => Err(E::from(e)),
             Err(WalkFail::Visitor(e)) => Err(e),
         }
+    }
+
+    fn keep_to(&mut self, part: Option<TreePart>) -> Result<(), TreeError> {
+        self.part = part;
+        Ok(())
     }
 
     fn stat(&mut self, node: &Node, synthesis: &Synthesis) -> Result<Attributes, TreeError> {
@@ -5518,6 +5598,14 @@ impl<R: Read + Seek> FsTree for Reader<R> {
             .into_iter()
             .map(|(name, node)| Child::new(name, node_kind(&node), node))
             .collect())
+    }
+
+    fn child(&mut self, dir: &Node, name: &[u8]) -> Result<Option<Child<Node>>, TreeError> {
+        if !dir.is_dir() {
+            return Err(crate::tree::not_a_directory(Family::ExFat));
+        }
+        let found = self.find_held(dir, name)?;
+        Ok(found.map(|(name, node)| Child::new(name, node_kind(&node), node)))
     }
 
     /// In clusters: the volume's cluster count, and the clusters its allocation bitmap marks
@@ -6621,6 +6709,36 @@ mod tests {
             r.lookup(b"/DCIM/READY.TXT/nothing"),
             Err(ReadError::NotADirectory { .. })
         ));
+    }
+
+    #[test]
+    fn a_directorys_gathered_names_answer_as_a_read_of_it_does() {
+        // More names than are gathered of one directory, so that the last are found by a read.
+        let names: Vec<_> = (0..100).map(|i| format!("N\u{e4}me {i}.dat")).collect();
+        let mut source = TreeBuilder::new().directory(b"/d".to_vec(), meta(0o755));
+        for name in &names {
+            source = source.file(format!("/d/{name}").into_bytes(), b"x", meta(0o644));
+        }
+        let mut bytes = image_of(source);
+        let upper = names.iter().map(|name| name.to_uppercase());
+        let mut asked: Vec<_> = names.iter().cloned().chain(upper).collect();
+        for folds in [true, false] {
+            if !folds {
+                // A table that folds no letter above ASCII, so `\u{c4}` is another letter. The
+                // hashes the names were written with are of the other table, which a lenient
+                // read goes on past.
+                install_upcase_table(&mut bytes, &ascii_only_upcase_table());
+            }
+            asked.push("absent".to_string());
+            let mut r = lenient(&bytes);
+            let dir = r.lookup(b"/d").expect("the directory");
+            for (i, name) in asked.iter().enumerate() {
+                let read = r.find_stored(&dir, name.as_bytes()).expect("a read");
+                let gathered = r.find_held(&dir, name.as_bytes()).expect("a name");
+                assert_eq!(gathered, read, "{name}");
+                assert_eq!(read.is_some(), i < 100 || (folds && i < 200), "{name}");
+            }
+        }
     }
 
     #[test]

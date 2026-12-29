@@ -9,6 +9,7 @@
 #[non_exhaustive] pub enum ferrosys::Family
 #[non_exhaustive] pub enum ferrosys::FileContent
 #[non_exhaustive] pub enum ferrosys::Filesystem
+#[non_exhaustive] pub enum ferrosys::Found
 #[non_exhaustive] pub enum ferrosys::FsReader<R>
 #[non_exhaustive] pub enum ferrosys::ManifestError
 #[non_exhaustive] pub enum ferrosys::NodeKind
@@ -48,6 +49,7 @@
 #[non_exhaustive] pub ferrosys::DetectError::Io
 #[non_exhaustive] pub ferrosys::DetectError::NotClaimed
 #[non_exhaustive] pub ferrosys::DetectError::Partitioned
+#[non_exhaustive] pub ferrosys::Found::Absent
 #[non_exhaustive] pub ferrosys::ManifestError::Content
 #[non_exhaustive] pub ferrosys::ManifestError::Write
 #[non_exhaustive] pub ferrosys::OpenError::Refused
@@ -186,6 +188,8 @@
 #[non_exhaustive] pub struct ferrosys::BadRange
 #[non_exhaustive] pub struct ferrosys::BadRangeRead
 #[non_exhaustive] pub struct ferrosys::Child<N>
+#[non_exhaustive] pub struct ferrosys::Chosen
+#[non_exhaustive] pub struct ferrosys::ChosenPath
 #[non_exhaustive] pub struct ferrosys::Civil
 #[non_exhaustive] pub struct ferrosys::ClockZoneError
 #[non_exhaustive] pub struct ferrosys::CompressedFile
@@ -199,6 +203,7 @@
 #[non_exhaustive] pub struct ferrosys::DoubtfulTime
 #[non_exhaustive] pub struct ferrosys::EntryRanges
 #[non_exhaustive] pub struct ferrosys::EntryTimes
+#[non_exhaustive] pub struct ferrosys::EscapeError
 #[non_exhaustive] pub struct ferrosys::FidelityRecord
 #[non_exhaustive] pub struct ferrosys::Finding
 #[non_exhaustive] pub struct ferrosys::Limits
@@ -238,6 +243,8 @@ impl Clone for ferrosys::BadRangeRead
 impl Clone for ferrosys::BadRanges
 impl Clone for ferrosys::BadRangesError
 impl Clone for ferrosys::Bound
+impl Clone for ferrosys::Chosen
+impl Clone for ferrosys::ChosenPath
 impl Clone for ferrosys::Civil
 impl Clone for ferrosys::ClockDoubt
 impl Clone for ferrosys::ClockZone
@@ -257,6 +264,7 @@ impl Clone for ferrosys::DoubtfulTime
 impl Clone for ferrosys::EntryKind
 impl Clone for ferrosys::EntryRanges
 impl Clone for ferrosys::EntryTimes
+impl Clone for ferrosys::EscapeError
 impl Clone for ferrosys::Family
 impl Clone for ferrosys::FidelityRecord
 impl Clone for ferrosys::FidelityReport
@@ -265,6 +273,7 @@ impl Clone for ferrosys::FileRange
 impl Clone for ferrosys::Filesystem
 impl Clone for ferrosys::Finding
 impl Clone for ferrosys::FindingReport
+impl Clone for ferrosys::Found
 impl Clone for ferrosys::ImageFile
 impl Clone for ferrosys::LayeredSource
 impl Clone for ferrosys::Limits
@@ -287,6 +296,7 @@ impl Clone for ferrosys::Synthesis
 impl Clone for ferrosys::Timestamp
 impl Clone for ferrosys::TreeBuilder
 impl Clone for ferrosys::TreeError
+impl Clone for ferrosys::TreePart
 impl Clone for ferrosys::Usage
 impl Clone for ferrosys::WriterClock
 impl Clone for ferrosys::Xattr
@@ -353,6 +363,7 @@ impl Copy for ferrosys::DigestAlgorithm
 impl Copy for ferrosys::Direction
 impl Copy for ferrosys::DosTimestamp
 impl Copy for ferrosys::DoubtfulTime
+impl Copy for ferrosys::EscapeError
 impl Copy for ferrosys::Family
 impl Copy for ferrosys::Filesystem
 impl Copy for ferrosys::Limits
@@ -412,6 +423,8 @@ impl Debug for ferrosys::BadRangeRead
 impl Debug for ferrosys::BadRanges
 impl Debug for ferrosys::BadRangesError
 impl Debug for ferrosys::Bound
+impl Debug for ferrosys::Chosen
+impl Debug for ferrosys::ChosenPath
 impl Debug for ferrosys::Civil
 impl Debug for ferrosys::ClockDoubt
 impl Debug for ferrosys::ClockZone
@@ -432,6 +445,7 @@ impl Debug for ferrosys::DoubtfulTime
 impl Debug for ferrosys::EntryKind
 impl Debug for ferrosys::EntryRanges
 impl Debug for ferrosys::EntryTimes
+impl Debug for ferrosys::EscapeError
 impl Debug for ferrosys::Family
 impl Debug for ferrosys::FidelityRecord
 impl Debug for ferrosys::FidelityReport
@@ -440,6 +454,7 @@ impl Debug for ferrosys::FileRange
 impl Debug for ferrosys::Filesystem
 impl Debug for ferrosys::Finding
 impl Debug for ferrosys::FindingReport
+impl Debug for ferrosys::Found
 impl Debug for ferrosys::ImageFile
 impl Debug for ferrosys::LayeredSource
 impl Debug for ferrosys::Limits
@@ -462,6 +477,7 @@ impl Debug for ferrosys::Synthesis
 impl Debug for ferrosys::Timestamp
 impl Debug for ferrosys::TreeBuilder
 impl Debug for ferrosys::TreeError
+impl Debug for ferrosys::TreePart
 impl Debug for ferrosys::Usage
 impl Debug for ferrosys::WriterClock
 impl Debug for ferrosys::Xattr
@@ -554,6 +570,7 @@ impl Display for ferrosys::Civil
 impl Display for ferrosys::ClockZoneError
 impl Display for ferrosys::DeletedUnread
 impl Display for ferrosys::DetectError
+impl Display for ferrosys::EscapeError
 impl Display for ferrosys::Finding
 impl Display for ferrosys::ManifestError
 impl Display for ferrosys::OpenError
@@ -583,6 +600,8 @@ impl Eq for ferrosys::BadRangeRead
 impl Eq for ferrosys::BadRanges
 impl Eq for ferrosys::BadRangesError
 impl Eq for ferrosys::Bound
+impl Eq for ferrosys::Chosen
+impl Eq for ferrosys::ChosenPath
 impl Eq for ferrosys::Civil
 impl Eq for ferrosys::ClockDoubt
 impl Eq for ferrosys::ClockZone
@@ -602,6 +621,7 @@ impl Eq for ferrosys::DoubtfulTime
 impl Eq for ferrosys::EntryKind
 impl Eq for ferrosys::EntryRanges
 impl Eq for ferrosys::EntryTimes
+impl Eq for ferrosys::EscapeError
 impl Eq for ferrosys::Family
 impl Eq for ferrosys::FidelityRecord
 impl Eq for ferrosys::FidelityReport
@@ -610,6 +630,7 @@ impl Eq for ferrosys::FileRange
 impl Eq for ferrosys::Filesystem
 impl Eq for ferrosys::Finding
 impl Eq for ferrosys::FindingReport
+impl Eq for ferrosys::Found
 impl Eq for ferrosys::ImageFile
 impl Eq for ferrosys::Limits
 impl Eq for ferrosys::ManifestDifferences
@@ -630,6 +651,7 @@ impl Eq for ferrosys::Survey
 impl Eq for ferrosys::Synthesis
 impl Eq for ferrosys::Timestamp
 impl Eq for ferrosys::TreeError
+impl Eq for ferrosys::TreePart
 impl Eq for ferrosys::Usage
 impl Eq for ferrosys::WriterClock
 impl Eq for ferrosys::Xattr
@@ -685,6 +707,7 @@ impl Error for ferrosys::BadRangeRead
 impl Error for ferrosys::BadRangesError
 impl Error for ferrosys::ClockZoneError
 impl Error for ferrosys::DetectError
+impl Error for ferrosys::EscapeError
 impl Error for ferrosys::ManifestError
 impl Error for ferrosys::OpenError
 impl Error for ferrosys::RemovalError
@@ -758,6 +781,8 @@ impl PartialEq for ferrosys::BadRangeRead
 impl PartialEq for ferrosys::BadRanges
 impl PartialEq for ferrosys::BadRangesError
 impl PartialEq for ferrosys::Bound
+impl PartialEq for ferrosys::Chosen
+impl PartialEq for ferrosys::ChosenPath
 impl PartialEq for ferrosys::Civil
 impl PartialEq for ferrosys::ClockDoubt
 impl PartialEq for ferrosys::ClockZone
@@ -777,6 +802,7 @@ impl PartialEq for ferrosys::DoubtfulTime
 impl PartialEq for ferrosys::EntryKind
 impl PartialEq for ferrosys::EntryRanges
 impl PartialEq for ferrosys::EntryTimes
+impl PartialEq for ferrosys::EscapeError
 impl PartialEq for ferrosys::Family
 impl PartialEq for ferrosys::FidelityRecord
 impl PartialEq for ferrosys::FidelityReport
@@ -785,6 +811,7 @@ impl PartialEq for ferrosys::FileRange
 impl PartialEq for ferrosys::Filesystem
 impl PartialEq for ferrosys::Finding
 impl PartialEq for ferrosys::FindingReport
+impl PartialEq for ferrosys::Found
 impl PartialEq for ferrosys::ImageFile
 impl PartialEq for ferrosys::Limits
 impl PartialEq for ferrosys::ManifestDifferences
@@ -805,6 +832,7 @@ impl PartialEq for ferrosys::Survey
 impl PartialEq for ferrosys::Synthesis
 impl PartialEq for ferrosys::Timestamp
 impl PartialEq for ferrosys::TreeError
+impl PartialEq for ferrosys::TreePart
 impl PartialEq for ferrosys::Usage
 impl PartialEq for ferrosys::WriterClock
 impl PartialEq for ferrosys::Xattr
@@ -1188,6 +1216,11 @@ pub ferrosys::Bound::TotalBytes
 pub ferrosys::Child::kind: NodeKind
 pub ferrosys::Child::name: Vec<u8>
 pub ferrosys::Child::node: N
+pub ferrosys::Chosen::part: TreePart
+pub ferrosys::Chosen::paths: Vec<ChosenPath>
+pub ferrosys::ChosenPath::found: Found
+pub ferrosys::ChosenPath::links: Vec<Vec<u8>>
+pub ferrosys::ChosenPath::path: Vec<u8>
 pub ferrosys::Civil::day: u32
 pub ferrosys::Civil::hour: u32
 pub ferrosys::Civil::minute: u32
@@ -1262,6 +1295,7 @@ pub ferrosys::EntryRanges::path: Vec<u8>
 pub ferrosys::EntryRanges::ranges: crate::bad_ranges::RangesMet
 pub ferrosys::EntryTimes::path: Vec<u8>
 pub ferrosys::EntryTimes::times: Vec<DoubtfulTime>
+pub ferrosys::EscapeError::at: usize
 pub ferrosys::Family::ExFat
 pub ferrosys::FidelityRecord::direction: Direction
 pub ferrosys::FidelityRecord::path: Vec<u8>
@@ -1279,6 +1313,10 @@ pub ferrosys::Finding::detail: String
 pub ferrosys::Finding::family: Family
 pub ferrosys::Finding::offset: Option<u64>
 pub ferrosys::Finding::severity: Severity
+pub ferrosys::Found::Absent::read_past: bool
+pub ferrosys::Found::At(Vec<u8>)
+pub ferrosys::Found::Dangling
+pub ferrosys::Found::Unread(crate::tree::TreeError)
 pub ferrosys::FsReader::ExFat(crate::exfat::Reader<R>)
 pub ferrosys::Limits::max_file_bytes: u64
 pub ferrosys::Limits::max_findings: usize
@@ -1870,10 +1908,12 @@ pub fn ferrosys::FindingReport::worst_severity(&self) -> Option<Severity>
 pub fn ferrosys::FsReader::family(&self) -> crate::finding::Family in impl<R> ferrosys::FsReader<R>
 pub fn ferrosys::FsTree::bsd_flags(&mut self, node: &Self::Node) -> Result<u32, TreeError>
 pub fn ferrosys::FsTree::check_file_size(&self, path: &[u8], size: u64) -> Result<(), TreeError>
+pub fn ferrosys::FsTree::child(&mut self, dir: &Self::Node, name: &[u8]) -> Result<Option<Child<Self::Node>>, TreeError>
 pub fn ferrosys::FsTree::compressed_form(&mut self, node: &Self::Node) -> Result<Option<CompressedForm>, TreeError>
 pub fn ferrosys::FsTree::content_unit(&self) -> u64
 pub fn ferrosys::FsTree::family(&self) -> Family /* required */
 pub fn ferrosys::FsTree::find(&mut self, path: &[u8]) -> Result<Child<Self::Node>, TreeError> /* required */
+pub fn ferrosys::FsTree::keep_to(&mut self, part: Option<TreePart>) -> Result<(), TreeError>
 pub fn ferrosys::FsTree::link_target(&mut self, node: &Self::Node) -> Result<Vec<u8>, TreeError> /* required */
 pub fn ferrosys::FsTree::list(&mut self, dir: &Self::Node) -> Result<Vec<Child<Self::Node>>, TreeError> /* required */
 pub fn ferrosys::FsTree::max_file_bytes(&self) -> u64 /* required */
@@ -1952,7 +1992,10 @@ pub fn ferrosys::TreeBuilder::xattr(self, name: impl Into<Vec<u8>>, value: impl 
 pub fn ferrosys::TreeEntry::new(path: Vec<u8>, kind: NodeKind, node: N) -> Self in impl<N> ferrosys::TreeEntry<N>
 pub fn ferrosys::TreeEntry::shared(self, id: u64) -> Self in impl<N> ferrosys::TreeEntry<N>
 pub fn ferrosys::TreeError::not_found(family: Family, path: &[u8]) -> Self
+pub fn ferrosys::TreePart::new(paths: impl IntoIterator<Item = impl AsRef<[u8]>>) -> Self
+pub fn ferrosys::TreePart::takes(&self, path: &[u8]) -> bool
 pub fn ferrosys::Usage::new(unit: u64, total: u64, free: u64) -> Self
+pub fn ferrosys::choose<T: FsTree>(tree: &mut T, paths: impl IntoIterator<Item = impl AsRef<[u8]>>) -> Result<crate::part::Chosen, crate::tree::TreeError>
 pub fn ferrosys::crc32c(seed: u32, data: &[u8]) -> u32
 pub fn ferrosys::detect<R: Read + Seek>(src: R) -> Result<Filesystem, DetectError>
 pub fn ferrosys::detect_all<R: Read + Seek>(src: R, options: &DetectOptions) -> Result<Vec<Filesystem>, DetectError>
@@ -2029,6 +2072,7 @@ pub fn ferrosys::exfat::ondisk::write_checksum_sector(sector: &mut [u8], checksu
 pub fn ferrosys::exfat::ondisk::write_extended_boot_sector(sector: &mut [u8])
 pub fn ferrosys::exfat::ondisk::write_upcase_table(table: &[u16], buf: &mut [u8]) -> Result<(), super::ParseError>
 pub fn ferrosys::exfat::plan_layout(request: &PlanRequest) -> Result<ExfatLayout, GeometryError>
+pub fn ferrosys::from_printable(text: &[u8]) -> Result<Vec<u8>, EscapeError>
 pub fn ferrosys::hex(bytes: &[u8]) -> String
 pub fn ferrosys::json::Array::end(self) in impl<'a> ferrosys::json::Array<'a>
 pub fn ferrosys::json::Array::new(out: &'a mut String) -> Self in impl<'a> ferrosys::json::Array<'a>
@@ -2081,6 +2125,7 @@ pub struct ferrosys::RangesMet { /* private fields */ }
 pub struct ferrosys::ScanReport<A> { /* private fields */ }
 pub struct ferrosys::Timestamp
 pub struct ferrosys::TreeBuilder { /* private fields */ }
+pub struct ferrosys::TreePart(/* private */)
 pub struct ferrosys::Xattr
 pub struct ferrosys::exfat::FormatPlan { /* private fields */ }
 pub struct ferrosys::exfat::Image { /* private fields */ }

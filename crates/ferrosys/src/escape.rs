@@ -79,6 +79,75 @@ pub fn printable(bytes: &[u8]) -> String {
     out
 }
 
+/// The bytes [`printable`] wrote as `text`, for a name read back from where a person was shown it.
+///
+/// `from_printable(printable(name))` is `name`, whatever its bytes are. A byte that begins no
+/// escape stands for itself, so a name with no backslash in it may be given as it is, text or
+/// not.
+///
+/// # Errors
+///
+/// [`EscapeError`] at the first backslash that begins none of the escapes [`printable`] writes.
+///
+/// ```
+/// assert_eq!(ferrosys::from_printable(br"/a\x0ab\\c")?, b"/a\nb\\c");
+/// assert!(ferrosys::from_printable(br"C:\temp").is_err());
+/// # Ok::<_, ferrosys::EscapeError>(())
+/// ```
+pub fn from_printable(text: &[u8]) -> Result<Vec<u8>, EscapeError> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut rest = text;
+    while let Some((&byte, after)) = rest.split_first() {
+        if byte != b'\\' {
+            out.push(byte);
+            rest = after;
+            continue;
+        }
+        let at = text.len() - rest.len();
+        rest = escaped(after, &mut out).ok_or(EscapeError { at })?;
+    }
+    Ok(out)
+}
+
+/// Add to `out` what the escape after a backslash at the head of `text` stands for, and answer
+/// what follows it, or [`None`] where there is no such escape.
+fn escaped<'t>(text: &'t [u8], out: &mut Vec<u8>) -> Option<&'t [u8]> {
+    let number = |digits: &[u8]| {
+        let hex = digits.iter().all(u8::is_ascii_hexdigit) && matches!(digits.len(), 1..=6);
+        let digits = std::str::from_utf8(digits).ok().filter(|_| hex)?;
+        u32::from_str_radix(digits, 16).ok()
+    };
+    match text {
+        [b'\\', rest @ ..] => {
+            out.push(b'\\');
+            Some(rest)
+        }
+        [b'x', high, low, rest @ ..] => {
+            out.push(u8::try_from(number(&[*high, *low])?).ok()?);
+            Some(rest)
+        }
+        [b'u', b'{', rest @ ..] => {
+            let end = rest.iter().position(|&b| b == b'}')?;
+            let c = char::from_u32(number(&rest[..end])?)?;
+            out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+            Some(&rest[end + 1..])
+        }
+        _ => None,
+    }
+}
+
+/// Text [`from_printable`] was given holds a backslash that begins no escape.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, thiserror::Error)]
+#[error(
+    "the backslash at byte {at} begins none of the escapes a name is written with, \\\\, \\xNN and \
+     \\u{{NNNN}}; a backslash in a name is written twice"
+)]
+#[non_exhaustive]
+pub struct EscapeError {
+    /// Where the backslash is, counted from 0.
+    pub at: usize,
+}
+
 /// Text for a path on *this* host, escaped by [`printable`]'s rules.
 ///
 /// A host tree is untrusted input in exactly the way an image is: the trees a build points a
@@ -198,7 +267,7 @@ fn is_direction_control(c: char) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{hex, printable, push_json_string};
+    use super::{from_printable, hex, printable, push_json_string};
 
     #[test]
     fn hex_states_bytes_exactly_and_at_a_fixed_width() {
@@ -223,6 +292,62 @@ mod tests {
         assert_eq!(printable(b"/etc/passwd"), "/etc/passwd");
         assert_eq!(printable("naïve".as_bytes()), "naïve");
         assert_eq!(printable(b""), "");
+    }
+
+    #[test]
+    fn what_is_printed_reads_back_as_the_bytes_it_was() {
+        let there = |bytes: &[u8]| from_printable(printable(bytes).as_bytes());
+        // Every byte beside every other, which holds each byte alone, every pair that makes a
+        // character and every pair that does not.
+        for a in 0..=u8::MAX {
+            for b in 0..=u8::MAX {
+                assert_eq!(there(&[a, b]).as_deref(), Ok(&[a, b][..]), "{a:#x} {b:#x}");
+            }
+        }
+        for name in [
+            "\u{202e}gnp",
+            "\\x1b",
+            "\\\\u{41}",
+            "na\u{ef}ve",
+            "\u{9b}2J",
+            "\u{1f980}",
+        ] {
+            assert_eq!(
+                there(name.as_bytes()).as_deref(),
+                Ok(name.as_bytes()),
+                "{name:?}"
+            );
+        }
+        // Bytes that are no text are taken as they stand.
+        assert_eq!(from_printable(b"a\xffb\n").as_deref(), Ok(&b"a\xffb\n"[..]));
+        assert_eq!(
+            from_printable(br"\x4A\u{e9}").as_deref(),
+            Ok("J\u{e9}".as_bytes())
+        );
+    }
+
+    #[test]
+    fn a_backslash_that_begins_no_escape_is_refused_where_it_is() {
+        for (text, at) in [
+            (r"\", 0),
+            (r"ab\", 2),
+            (r"\\\t", 2),
+            (r"\x4", 0),
+            (r"\x4g", 0),
+            (r"\x+4", 0),
+            (r"\u41", 0),
+            (r"\u{}", 0),
+            (r"\u{41", 0),
+            (r"\u{+41}", 0),
+            (r"\u{d800}", 0),
+            (r"\u{0000041}", 0),
+            (r"\u{110000}", 0),
+        ] {
+            let error = from_printable(text.as_bytes()).expect_err(text);
+            assert_eq!(error.at, at, "{text}");
+        }
+        let said = from_printable(br"\t").expect_err("no escape").to_string();
+        assert!(said.contains(r"\\, \xNN and \u{NNNN}; a"), "{said}");
     }
 
     #[test]

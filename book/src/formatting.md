@@ -3443,6 +3443,24 @@ fn names_in<T: FsTree>(tree: &mut T, path: &[u8]) -> Result<Vec<Vec<u8>>, TreeEr
 }
 ```
 
+To read only part of a tree, use `choose` and `FsTree::keep_to`. `choose` finds each path, and
+follows any symbolic link in it. It gives you the `TreePart` that the paths come to, and what each
+path names. `keep_to` then holds every walk of the reader to that part, so a sink writes the part and
+nothing else. A directory outside the part is not read, so damage there is not met:
+
+```rust
+# extern crate ferrosys;
+use ferrosys::{Found, FsTree, TreeError, choose};
+
+fn keep_to_these<T: FsTree>(tree: &mut T, paths: &[&str]) -> Result<Vec<Vec<u8>>, TreeError> {
+    let chosen = choose(tree, paths)?;
+    tree.keep_to(Some(chosen.part))?;
+    // The paths that the tree does not have.
+    let absent = chosen.paths.into_iter().filter(|p| matches!(p.found, Found::Absent { .. }));
+    Ok(absent.map(|p| p.path).collect())
+}
+```
+
 `open_with` takes the crate's own `OpenOptions`, which has the inputs that every family uses:
 
 - The offset at which the filesystem begins, and its length

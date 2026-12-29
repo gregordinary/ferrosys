@@ -41,6 +41,7 @@ use std::rc::Rc;
 
 use crate::bad_ranges::BadRange;
 use crate::bytes::{get_u32, get_u32_be};
+use crate::cache::BlockCache;
 use crate::fidelity::Synthesis;
 use crate::finding::{Family, PassedDeviations, Severity};
 use crate::policy::MAX_PATH;
@@ -51,6 +52,8 @@ use crate::tree::{
 };
 use crate::xattr::Xattr;
 use crate::{Limits, ReadPolicy};
+
+use crate::part::TreePart;
 
 use super::btree::{self, Children, Order, Taken, TreeRoot};
 use super::container::{
@@ -69,6 +72,10 @@ use super::ondisk::{
     xattr_name,
 };
 use super::scan::{Category, Scan, ScanReport, classify};
+
+/// How many directories are remembered as filing every entry right. Each is a number and no
+/// more, and the paths of a list go from one directory to the next.
+const FILED_DIRECTORIES: usize = 256;
 
 /// Which volume of a container to read.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -353,6 +360,11 @@ pub struct WalkEntry {
 /// questions: which volumes are there and does every object verify is the container's, and
 /// what is at this path is this.
 pub struct Reader<R> {
+    /// The part of the tree a walk through the shared surface is held to, where one was named.
+    part: Option<TreePart>,
+    /// The directories last read whole for a name none of them holds and found to file each entry
+    /// under its own name's hash, so a name absent from there is absent.
+    filed: BlockCache<()>,
     container: Container<R>,
     /// Boxed: a volume superblock is a kilobyte, and every family's reader shares one enum.
     volume: Box<VolumeEntry>,
@@ -443,6 +455,8 @@ impl<R: Read + Seek> Reader<R> {
             max_xid: xid,
         };
         Ok(Self {
+            part: None,
+            filed: BlockCache::new(FILED_DIRECTORIES),
             container,
             volume: Box::new(volume),
             view: None,
@@ -482,6 +496,7 @@ impl<R: Read + Seek> Reader<R> {
             });
         }
         let copy = self.superblock_copy(snapshot.superblock, snapshot.xid)?;
+        self.filed = BlockCache::new(FILED_DIRECTORIES);
         self.fs_tree = TreeRoot {
             oid: copy.root_tree_oid,
             children: Children::Virtual {
@@ -1055,7 +1070,8 @@ impl<R: Read + Seek> Reader<R> {
     /// called absent, as it is for a name that is not UTF-8, which has no hash. That read is
     /// what holds an entry filed under another hash than its name's to the policy: a strict
     /// read refuses it where it meets it, and a lenient one finds it, so a name a read lists is
-    /// a name it finds.
+    /// a name it finds. One such read of a directory whose entries are all filed right answers
+    /// for the next names looked for there too.
     ///
     /// # Errors
     ///
@@ -1093,17 +1109,24 @@ impl<R: Read + Seek> Reader<R> {
                 self.container
                     .pass(Severity::Integrity, Some(dir.inode), err)?;
             }
-            if found.is_some() {
+            if found.is_some() || self.filed.get(dir.inode).is_some() {
                 return Ok(found);
             }
         }
+        let met = self.container.passed_deviations().met();
         let mut found = None;
-        self.for_each_entry((dir, None), None, usize::MAX, &mut |entry| {
+        let misfiled = self.for_each_entry((dir, None), None, usize::MAX, &mut |entry| {
             if is_it(&entry) {
                 found = Some(entry);
             }
             found.is_none()
         })?;
+        // Every entry was read, and nothing was said of any that a second read would say again.
+        let sound = !misfiled && self.container.passed_deviations().met() == met;
+        let told = self.container.judges() && !self.container.lists_bad_ranges();
+        if found.is_none() && sound && told {
+            self.filed.insert(dir.inode, ());
+        }
         Ok(found)
     }
 
@@ -2483,7 +2506,16 @@ impl<R: Read + Seek> Reader<R> {
     /// # Errors
     ///
     /// As [`walk`](Self::walk), and whatever `visit` returns.
-    pub fn walk_with<E, F>(&mut self, mut visit: F) -> Result<(), E>
+    pub fn walk_with<E, F>(&mut self, visit: F) -> Result<(), E>
+    where
+        E: From<ReadError>,
+        F: FnMut(&mut Self, WalkEntry) -> Result<(), E>,
+    {
+        self.walk_within(None, visit)
+    }
+
+    /// [`walk_with`](Self::walk_with), over the names whose paths `part` takes in.
+    fn walk_within<E, F>(&mut self, part: Option<&TreePart>, mut visit: F) -> Result<(), E>
     where
         E: From<ReadError>,
         F: FnMut(&mut Self, WalkEntry) -> Result<(), E>,
@@ -2496,7 +2528,7 @@ impl<R: Read + Seek> Reader<R> {
                 node: root,
             },
         )?;
-        crate::walk::drive(self, visit)
+        crate::walk::drive(self, part, visit)
     }
 
     /// Every record of the volume's file-system tree, in key order: what a gate comparing two
@@ -3112,7 +3144,7 @@ impl<R: Read + Seek> Reader<R> {
                     entry: None,
                 },
             )?;
-            crate::walk::drive(&mut walk, &mut visit)
+            crate::walk::drive(&mut walk, None, &mut visit)
         });
         self.container.set_policy(policy);
         // What a strict walk refuses the volume for, named as that walk names it.
@@ -4861,7 +4893,8 @@ impl<R: Read + Seek> FsTree for Reader<R> {
     {
         // Which nodes two names are both for, assigned as the walk meets them, by inode number.
         let mut shared: BTreeMap<u64, u64> = BTreeMap::new();
-        let outcome = self.walk_with::<WalkFail<E>, _>(|reader, entry| {
+        let part = self.part.clone();
+        let outcome = self.walk_within::<WalkFail<E>, _>(part.as_ref(), |reader, entry| {
             let node = entry.node;
             let kind = reader
                 .kind(&node)
@@ -4884,6 +4917,11 @@ impl<R: Read + Seek> FsTree for Reader<R> {
             Err(WalkFail::Tree(e)) => Err(E::from(e)),
             Err(WalkFail::Visitor(e)) => Err(e),
         }
+    }
+
+    fn keep_to(&mut self, part: Option<TreePart>) -> Result<(), TreeError> {
+        self.part = part;
+        Ok(())
     }
 
     fn stat(&mut self, node: &Node, _synthesis: &Synthesis) -> Result<Attributes, TreeError> {
@@ -4956,6 +4994,19 @@ impl<R: Read + Seek> FsTree for Reader<R> {
             out.push(Child::new(name, kind, node));
         }
         Ok(out)
+    }
+
+    fn child(&mut self, dir: &Node, name: &[u8]) -> Result<Option<Child<Node>>, TreeError> {
+        if !dir.is_dir() {
+            return Err(crate::tree::not_a_directory(Family::Apfs));
+        }
+        let Some(entry) = self.find_entry(dir, name)? else {
+            return Ok(None);
+        };
+        let node = self.inode(entry.file_id)?;
+        self.hold_parent(&node, dir.inode)?;
+        let kind = self.kind(&node)?;
+        Ok(Some(Child::new(entry.name, kind, node)))
     }
 
     /// In blocks: the container's block count, and the blocks its space manager counts free on
@@ -7548,10 +7599,44 @@ mod tests {
             );
             assert!(reader.walk().is_err());
             // A lenient one finds it by its stored bytes.
-            assert_eq!(
-                lenient(forge.image()).lookup(path).expect("found").inode,
-                16
-            );
+            let mut reader = lenient(forge.image());
+            assert_eq!(reader.lookup(path).expect("found").inode, 16);
+            // As it does after a name the directory does not hold, each of which is looked for
+            // past the entry and says so.
+            let mut reader = lenient(forge.image());
+            for name in [&b"/none"[..], b"/other"] {
+                let met = reader.container.passed_deviations().met();
+                assert!(matches!(
+                    reader.lookup(name),
+                    Err(ReadError::NotFound { .. })
+                ));
+                assert!(reader.container.passed_deviations().met() > met);
+            }
+            assert_eq!(reader.lookup(path).expect("found").inode, 16);
+        }
+    }
+
+    #[test]
+    fn a_directory_that_files_its_entries_right_is_read_whole_for_one_absent_name() {
+        let forge = Forge::with_snapshot();
+        for mut reader in [open(&forge), lenient(forge.image())] {
+            let root = reader.root().expect("the root");
+            assert!(reader.filed.get(root.inode).is_none());
+            // A name that is there is found by its hash, and says nothing of the others.
+            assert!(reader.lookup(b"/hello").is_ok());
+            assert!(reader.filed.get(root.inode).is_none());
+            for _ in 0..2 {
+                assert!(matches!(
+                    reader.lookup(b"/none"),
+                    Err(ReadError::NotFound { .. })
+                ));
+                assert!(reader.filed.get(root.inode).is_some());
+            }
+            assert!(reader.lookup(b"/hello").is_ok());
+            assert!(reader.lookup(b"/hard1").is_ok());
+            // The snapshot's directories are other ones, by the same numbers.
+            let mut past = reader.at_snapshot(b"before").expect("the snapshot");
+            assert!(past.filed.get(root.inode).is_none());
         }
     }
 
