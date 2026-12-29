@@ -32,8 +32,8 @@ use std::collections::{BTreeMap, HashMap};
 use crate::fidelity::FidelityReport;
 use crate::path::canonical_key;
 use crate::source::{
-    ClassifyError, Darwin, EntryKind, FileContent, MODE_TYPE_MASK, Metadata, PathFault,
-    SourceEntry, classify_paths,
+    ClassifyError, Darwin, EntryKind, FileContent, LinkEnd, LinkStep, LinkWalk, MODE_TYPE_MASK,
+    Metadata, PathFault, SourceEntry, classify_paths,
 };
 use crate::time::Timestamp;
 use crate::xattr::Xattr;
@@ -1185,8 +1185,9 @@ impl Builder {
 
     /// Fill in what every hard link names, now that every object it could name exists.
     fn resolve_links(&mut self) -> Result<(), ModelError> {
+        let mut walk = LinkWalk::default();
         for link in std::mem::take(&mut self.pending) {
-            let found = self.follow_link(&link.target, &link.path)?;
+            let found = self.follow_link(&mut walk, &link.target, &link.path)?;
             if found.subvolume != link.parent.subvolume {
                 return Err(ModelError::HardlinkCrossesSubvolume {
                     path: link.path,
@@ -1337,42 +1338,40 @@ impl Builder {
         Ok(())
     }
 
-    /// Where the chain of hard links beginning at `target` ends.
-    ///
-    /// A link may name another link, so this is a walk rather than a lookup, and one that has to
-    /// terminate on a source that names a cycle. Every step consumes one declared path, so a
-    /// walk longer than the source's own path count has come back to somewhere it has been.
+    /// The object at the end of the chain of hard links beginning at `target`.
     ///
     /// Run once every object exists, which is what lets a link name a target that sorts after
     /// it — `/also` before `/bin` — without a second classification of what each path holds.
-    fn follow_link(&self, target: &[u8], path: &[u8]) -> Result<Placed, ModelError> {
-        let mut at = canonical_key(target);
-        for _ in 0..=self.classes.len() {
-            match self.classes.get(&at) {
-                None => {
-                    return Err(ModelError::HardlinkTargetMissing {
-                        path: path.to_vec(),
-                        target: target.to_vec(),
-                    });
-                }
-                Some(Class::Directory) => {
-                    return Err(ModelError::HardlinkTargetIsDirectory {
-                        path: path.to_vec(),
-                        target: target.to_vec(),
-                    });
-                }
-                Some(Class::Link(next)) => at = next.clone(),
-                Some(Class::Object) => {
-                    return Ok(*self
-                        .placed
-                        .get(&at)
-                        .expect("every object was placed before any link was resolved"));
-                }
-            }
+    fn follow_link(
+        &self,
+        walk: &mut LinkWalk<Placed>,
+        target: &[u8],
+        path: &[u8],
+    ) -> Result<Placed, ModelError> {
+        match walk.follow(target, |at| match self.classes.get(at) {
+            None => LinkStep::Missing,
+            Some(Class::Directory) => LinkStep::Directory,
+            Some(Class::Link(next)) => LinkStep::Link(next.clone()),
+            Some(Class::Object) => LinkStep::File(
+                *self
+                    .placed
+                    .get(at)
+                    .expect("every object was placed before any link was resolved"),
+            ),
+        }) {
+            LinkEnd::File(placed) => Ok(placed),
+            LinkEnd::Missing | LinkEnd::Unrepresentable => Err(ModelError::HardlinkTargetMissing {
+                path: path.to_vec(),
+                target: target.to_vec(),
+            }),
+            LinkEnd::Directory => Err(ModelError::HardlinkTargetIsDirectory {
+                path: path.to_vec(),
+                target: target.to_vec(),
+            }),
+            LinkEnd::Cycle => Err(ModelError::HardlinkCycle {
+                path: path.to_vec(),
+            }),
         }
-        Err(ModelError::HardlinkCycle {
-            path: path.to_vec(),
-        })
     }
 
     /// Start a subvolume, with the root directory every one has.

@@ -45,8 +45,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use crate::fidelity::{Direction, FidelityReport, LossPolicy, Property, WRITE_BITS};
 use crate::path::canonical_key;
 use crate::source::{
-    ClassifyError, Darwin, EntryKind, FileContent, LinkEnd, LinkStep, Metadata, PathFault,
-    SourceEntry, classify_paths, follow_hard_link,
+    ClassifyError, Darwin, EntryKind, FileContent, LinkEnd, LinkStep, LinkWalk, Metadata,
+    PathFault, SourceEntry, classify_paths,
 };
 use crate::time::{DosTimestamp, Timestamp};
 
@@ -536,6 +536,8 @@ struct Builder<'a> {
     fidelity: FidelityReport,
     /// What every declared path holds, from the classifying pass.
     classes: BTreeMap<Vec<u8>, Class>,
+    /// Where each hard link among them ends.
+    links: LinkWalk<(usize, u32)>,
     /// Which directory each declared path is, so a child finds its parent in one lookup.
     dir_of: HashMap<Vec<u8>, usize>,
     /// The short names each directory has handed out.
@@ -562,6 +564,7 @@ impl<'a> Builder<'a> {
             contents: Vec::new(),
             fidelity: FidelityReport::new(),
             classes: BTreeMap::new(),
+            links: LinkWalk::default(),
             dir_of: HashMap::from([(Vec::new(), 0usize)]),
             names: vec![DirNames::new()],
             reserved: HashMap::new(),
@@ -837,16 +840,20 @@ impl<'a> Builder<'a> {
 
     /// The file a hard link is a second name for, or `None` where what it names is itself
     /// something the format cannot hold.
-    fn resolve_link(&self, target: &[u8], path: &[u8]) -> Result<Option<(usize, u32)>, ModelError> {
-        match follow_hard_link(target, self.classes.len(), |key| {
-            match self.classes.get(key) {
+    fn resolve_link(
+        &mut self,
+        target: &[u8],
+        path: &[u8],
+    ) -> Result<Option<(usize, u32)>, ModelError> {
+        match self
+            .links
+            .follow(target, |key| match self.classes.get(key) {
                 Some(Class::File { content, size }) => LinkStep::File((*content, *size)),
                 Some(Class::Dir) => LinkStep::Directory,
                 Some(Class::Unrepresentable) => LinkStep::Unrepresentable,
                 Some(Class::Link(next)) => LinkStep::Link(next.clone()),
                 None => LinkStep::Missing,
-            }
-        }) {
+            }) {
             LinkEnd::File(found) => Ok(Some(found)),
             LinkEnd::Unrepresentable => Ok(None),
             LinkEnd::Directory => Err(ModelError::HardlinkTargetIsDirectory {

@@ -62,8 +62,8 @@ use crate::Timestamp;
 use crate::fidelity::FidelityReport;
 use crate::path::canonical_key;
 use crate::source::{
-    ClassifyError, CompressedFile, Darwin, EntryKind, FileContent, LinkEnd, LinkStep,
-    MODE_TYPE_MASK, Metadata, PathFault, SourceEntry, classify_paths, follow_hard_link,
+    ClassifyError, CompressedFile, Darwin, EntryKind, FileContent, LinkEnd, LinkStep, LinkWalk,
+    MODE_TYPE_MASK, Metadata, PathFault, SourceEntry, classify_paths,
 };
 use crate::xattr::{Xattr, repeated_name, same_xattrs};
 
@@ -900,12 +900,13 @@ impl Builder {
 
         // What each hard link names, at the end of its chain.
         let mut object_of: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+        let mut links = LinkWalk::default();
         for entry in &entries {
             let key = canonical_key(&entry.path);
             let Some(Class::Link(target)) = classes.get(&key) else {
                 continue;
             };
-            let end = follow_hard_link(target, classes.len(), |at| match classes.get(at) {
+            let end = links.follow(target, |at| match classes.get(at) {
                 None => LinkStep::Missing,
                 Some(Class::Directory) => LinkStep::Directory,
                 Some(Class::Object) => LinkStep::File(at.to_vec()),

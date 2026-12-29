@@ -12,7 +12,7 @@
 //! there, never a silently dropped or truncated entry.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1176,6 +1176,9 @@ pub struct LayeredSource {
     /// Entries by canonical path, so a later layer's entry replaces an earlier one and the
     /// ordered keys make a subtree a contiguous range.
     entries: BTreeMap<Vec<u8>, SourceEntry>,
+    /// The hard links among `entries` by the canonical path each names, so the links to a
+    /// name that goes are found without reading every entry.
+    links: BTreeMap<Vec<u8>, BTreeSet<Vec<u8>>>,
 }
 
 impl LayeredSource {
@@ -1210,6 +1213,12 @@ impl LayeredSource {
                 .is_some_and(|old| !matches!(old.kind, EntryKind::Directory))
             {
                 self.drop_names(std::slice::from_ref(&key));
+            }
+            if let EntryKind::HardLink { target } = &entry.kind {
+                self.links
+                    .entry(canonical_key(target))
+                    .or_default()
+                    .insert(key.clone());
             }
             self.entries.insert(key, entry);
         }
@@ -1285,41 +1294,29 @@ impl LayeredSource {
     /// links past it name the file directly. A link whose chain ends at nothing, at a
     /// directory, or back on itself is left as written, for the model to refuse naming it.
     fn drop_names(&mut self, doomed: &[Vec<u8>]) {
-        if doomed.is_empty() {
-            return;
-        }
-        let doomed: std::collections::BTreeSet<&[u8]> = doomed.iter().map(Vec::as_slice).collect();
         // Each file a surviving link reaches through a doomed name, with those links in path
         // order.
         let mut reached: BTreeMap<Vec<u8>, Vec<Vec<u8>>> = BTreeMap::new();
-        for (key, entry) in &self.entries {
-            let EntryKind::HardLink { target } = &entry.kind else {
-                continue;
+        let mut walk = LinkWalk::default();
+        let going: BTreeSet<&[u8]> = doomed.iter().map(Vec::as_slice).collect();
+        for key in self.links_through(&going) {
+            let EntryKind::HardLink { target } = &self.entries[&key].kind else {
+                unreachable!("only hard links are indexed");
             };
-            if doomed.contains(key.as_slice()) {
-                continue;
-            }
-            let through = std::cell::Cell::new(false);
-            let end = follow_hard_link(target, self.entries.len(), |at| {
-                if doomed.contains(at) {
-                    through.set(true);
-                }
-                match self.entries.get(at).map(|e| &e.kind) {
-                    None => LinkStep::Missing,
-                    Some(EntryKind::Directory) => LinkStep::Directory,
-                    Some(EntryKind::HardLink { target }) => LinkStep::Link(canonical_key(target)),
-                    Some(_) => LinkStep::File(at.to_vec()),
-                }
+            let end = walk.follow(target, |at| match self.entries.get(at).map(|e| &e.kind) {
+                None => LinkStep::Missing,
+                Some(EntryKind::Directory) => LinkStep::Directory,
+                Some(EntryKind::HardLink { target }) => LinkStep::Link(canonical_key(target)),
+                Some(_) => LinkStep::File(at.to_vec()),
             });
-            if let LinkEnd::File(file) = end
-                && through.get()
-            {
-                reached.entry(file).or_default().push(key.clone());
+            if let LinkEnd::File(file) = end {
+                reached.entry(file).or_default().push(key);
             }
         }
         for (file, links) in reached {
-            let target = if doomed.contains(file.as_slice()) {
+            let named = if going.contains(file.as_slice()) {
                 let held = self.entries[&file].clone();
+                self.unindex(&links[0]);
                 let holder = self
                     .entries
                     .get_mut(&links[0])
@@ -1328,22 +1325,62 @@ impl LayeredSource {
                 holder.meta = held.meta;
                 holder.xattrs = held.xattrs;
                 holder.darwin = held.darwin;
-                holder.path.clone()
+                links[0].clone()
             } else {
-                self.entries[&file].path.clone()
+                file
             };
-            for link in &links {
-                let entry = self
-                    .entries
-                    .get_mut(link)
-                    .expect("a surviving link is composed");
-                if let EntryKind::HardLink { target: named } = &mut entry.kind {
-                    named.clone_from(&target);
+            let target = self.entries[&named].path.clone();
+            for link in links {
+                if link == named {
+                    continue;
                 }
+                self.unindex(&link);
+                self.entries
+                    .get_mut(&link)
+                    .expect("a surviving link is composed")
+                    .kind = EntryKind::HardLink {
+                    target: target.clone(),
+                };
+                self.links.entry(named.clone()).or_default().insert(link);
             }
         }
         for key in doomed {
+            self.unindex(key);
             self.entries.remove(key);
+        }
+    }
+
+    /// The links outside `doomed` whose chains pass through a name in it, in path order.
+    fn links_through(&self, doomed: &BTreeSet<&[u8]>) -> BTreeSet<Vec<u8>> {
+        let mut through = BTreeSet::new();
+        if self.links.is_empty() {
+            return through;
+        }
+        let mut next: Vec<&Vec<u8>> = doomed
+            .iter()
+            .filter_map(|name| self.links.get(*name))
+            .flatten()
+            .collect();
+        while let Some(link) = next.pop() {
+            // The links to a doomed name are among those the walk began with.
+            if !doomed.contains(link.as_slice()) && through.insert(link.clone()) {
+                next.extend(self.links.get(link).into_iter().flatten());
+            }
+        }
+        through
+    }
+
+    /// Take the entry at `key` out of the index of links, where it is one.
+    fn unindex(&mut self, key: &[u8]) {
+        let Some(EntryKind::HardLink { target }) = self.entries.get(key).map(|e| &e.kind) else {
+            return;
+        };
+        let target = canonical_key(target);
+        if let Some(links) = self.links.get_mut(&target) {
+            links.remove(key);
+            if links.is_empty() {
+                self.links.remove(&target);
+            }
         }
     }
 
@@ -1493,6 +1530,7 @@ pub(crate) enum LinkStep<T> {
 }
 
 /// Where a chain of hard links ends.
+#[derive(Clone)]
 pub(crate) enum LinkEnd<T> {
     /// A file, with what the caller keeps of it.
     File(T),
@@ -1506,42 +1544,66 @@ pub(crate) enum LinkEnd<T> {
     Cycle,
 }
 
-/// Follow the chain of hard links beginning at `target` to whatever is at its end.
+/// Follows chains of hard links, each to whatever is at its end.
 ///
-/// A link may name another link, so this is a walk rather than a lookup — and one that has to
-/// terminate on a source that names a cycle. `declared` is how many paths the source declares,
-/// which is what bounds it: every step consumes one declared path, so a walk longer than that
-/// has come back to somewhere it has been.
+/// A link may name another link, so this is a walk rather than a lookup. Every link crossed
+/// has its end kept, so following each link of a source takes one step a link, however long
+/// the chains they make. One value answers for one set of declared paths: a caller that
+/// changes what a path holds begins another.
 ///
 /// One walk for every family and for [`LayeredSource`], which follows a link to the file a
 /// removed name leaves. What a caller does with each outcome is its own — the refusals are a
 /// family's error taxonomy, and what it keeps of a file is its own value — but *which*
-/// outcomes there are, and the bound that makes a cycle terminate rather than hang, are
-/// properties of a source and not of any format.
+/// outcomes there are, and that a cycle ends the walk, are properties of a source and not of
+/// any format.
 ///
-/// Nothing here reads a file or resolves a path outside the source: `target` names something
+/// Nothing here reads a file or resolves a path outside the source: a target names something
 /// the same source declared, which is why a hard link can be written as a second copy at all.
-pub(crate) fn follow_hard_link<T>(
-    target: &[u8],
-    declared: usize,
-    step: impl Fn(&[u8]) -> LinkStep<T>,
-) -> LinkEnd<T> {
-    let mut at = canonical_key(target);
-    let mut seen = 0usize;
-    loop {
-        match step(&at) {
-            LinkStep::File(found) => return LinkEnd::File(found),
-            LinkStep::Directory => return LinkEnd::Directory,
-            LinkStep::Unrepresentable => return LinkEnd::Unrepresentable,
-            LinkStep::Missing => return LinkEnd::Missing,
-            LinkStep::Link(next) => {
-                seen += 1;
-                if seen > declared {
-                    return LinkEnd::Cycle;
-                }
-                at = next;
-            }
+pub(crate) struct LinkWalk<T> {
+    /// Where each link crossed ends, by its canonical path. `None` is a link the walk under
+    /// way has crossed, so meeting one is a chain that has come back to itself.
+    ends: HashMap<Vec<u8>, Option<LinkEnd<T>>>,
+}
+
+impl<T> Default for LinkWalk<T> {
+    fn default() -> Self {
+        Self {
+            ends: HashMap::new(),
         }
+    }
+}
+
+impl<T: Clone> LinkWalk<T> {
+    /// What is at the end of the chain beginning at `target`, where `step` says what the
+    /// source declares at a canonical path.
+    pub(crate) fn follow(
+        &mut self,
+        target: &[u8],
+        step: impl Fn(&[u8]) -> LinkStep<T>,
+    ) -> LinkEnd<T> {
+        let mut at = canonical_key(target);
+        let mut crossed = Vec::new();
+        let end = loop {
+            match self.ends.get(&at) {
+                Some(Some(end)) => break end.clone(),
+                Some(None) => break LinkEnd::Cycle,
+                None => {}
+            }
+            match step(&at) {
+                LinkStep::File(found) => break LinkEnd::File(found),
+                LinkStep::Directory => break LinkEnd::Directory,
+                LinkStep::Unrepresentable => break LinkEnd::Unrepresentable,
+                LinkStep::Missing => break LinkEnd::Missing,
+                LinkStep::Link(next) => {
+                    self.ends.insert(at.clone(), None);
+                    crossed.push(std::mem::replace(&mut at, next));
+                }
+            }
+        };
+        for link in crossed {
+            self.ends.insert(link, Some(end.clone()));
+        }
+        end
     }
 }
 
@@ -1771,6 +1833,172 @@ mod tests {
             !message.contains('\x1b'),
             "the path is escaped: {message:?}"
         );
+    }
+
+    /// Every link of a source followed once takes one step a path, whichever end of a chain
+    /// is asked about first.
+    #[test]
+    fn following_every_link_of_a_chain_steps_on_each_path_once() {
+        let declared = 2_000usize;
+        let name = |n: usize| format!("{n:05}").into_bytes();
+        for backward in [false, true] {
+            let steps = std::cell::Cell::new(0usize);
+            let mut walk = LinkWalk::default();
+            for link in 0..declared {
+                let link = if backward { declared - 1 - link } else { link };
+                // Path `n` links to path `n + 1`, and the last path is the file.
+                let end = walk.follow(&name(link), |at| {
+                    steps.set(steps.get() + 1);
+                    let at: usize = std::str::from_utf8(at).unwrap().parse().unwrap();
+                    if at == declared {
+                        LinkStep::File(at)
+                    } else {
+                        LinkStep::Link(name(at + 1))
+                    }
+                });
+                assert!(matches!(end, LinkEnd::File(file) if file == declared));
+            }
+            assert_eq!(steps.get(), declared + 1);
+        }
+    }
+
+    /// A chain that comes back to itself has no end, and neither has one that leads into it,
+    /// whichever is followed first.
+    #[test]
+    fn a_cycle_is_a_cycle_from_every_link_that_reaches_it() {
+        let step = |at: &[u8]| match at {
+            b"into" => LinkStep::Link(b"a".to_vec()),
+            b"a" => LinkStep::Link(b"b".to_vec()),
+            b"b" => LinkStep::Link(b"a".to_vec()),
+            b"self" => LinkStep::Link(b"self".to_vec()),
+            b"file" => LinkStep::File(()),
+            _ => LinkStep::Missing,
+        };
+        for order in [["into", "a", "b"], ["b", "into", "a"], ["a", "b", "into"]] {
+            let mut walk = LinkWalk::default();
+            for link in order {
+                assert!(matches!(walk.follow(link.as_bytes(), step), LinkEnd::Cycle));
+            }
+            assert!(matches!(walk.follow(b"self", step), LinkEnd::Cycle));
+            assert!(matches!(walk.follow(b"file", step), LinkEnd::File(())));
+            assert!(matches!(walk.follow(b"gone", step), LinkEnd::Missing));
+        }
+    }
+
+    /// What a composition is once the names `doomed` go, worked out by reading every entry.
+    fn dropped_by_reading_all(
+        entries: &BTreeMap<Vec<u8>, SourceEntry>,
+        doomed: &[Vec<u8>],
+    ) -> BTreeMap<Vec<u8>, SourceEntry> {
+        let mut out = entries.clone();
+        let mut holders: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+        for (key, entry) in entries {
+            if doomed.contains(key) || !matches!(entry.kind, EntryKind::HardLink { .. }) {
+                continue;
+            }
+            let (mut at, mut through) = (key.clone(), false);
+            for _ in 0..=entries.len() {
+                let Some(EntryKind::HardLink { target }) = entries.get(&at).map(|e| &e.kind) else {
+                    break;
+                };
+                at = canonical_key(target);
+                through |= doomed.contains(&at);
+            }
+            let ends_at_a_file = entries.get(&at).is_some_and(|e| {
+                !matches!(e.kind, EntryKind::HardLink { .. } | EntryKind::Directory)
+            });
+            if !(through && ends_at_a_file) {
+                continue;
+            }
+            let link = out.get_mut(key).unwrap();
+            if !doomed.contains(&at) {
+                link.kind = EntryKind::HardLink {
+                    target: entries[&at].path.clone(),
+                };
+            } else if let Some(holder) = holders.get(&at) {
+                link.kind = EntryKind::HardLink {
+                    target: entries[holder].path.clone(),
+                };
+            } else {
+                *link = SourceEntry {
+                    path: link.path.clone(),
+                    ..entries[&at].clone()
+                };
+                holders.insert(at, key.clone());
+            }
+        }
+        out.retain(|key, _| !doomed.contains(key));
+        out
+    }
+
+    /// Layers and removals over a few names, thick with links, links to links, cycles and
+    /// links that name nothing, compose what reading every entry at each step composes.
+    #[test]
+    fn a_composition_with_links_is_the_one_reading_every_entry_gives() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut pick = |below: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % below
+        };
+        // Written with a leading slash, and some of them beneath another.
+        let names = ["/a", "/b", "/c", "/d", "/d/e", "/d/f", "/g", "/g/h"];
+        let mut moved = 0;
+        for _ in 0..3_000 {
+            let mut composed = LayeredSource::new();
+            let mut expected: BTreeMap<Vec<u8>, SourceEntry> = BTreeMap::new();
+            for step in 0..14u64 {
+                let path = names[pick(8) as usize].as_bytes().to_vec();
+                let key = canonical_key(&path);
+                let beneath: Vec<Vec<u8>> = expected
+                    .keys()
+                    .filter(|k| k.starts_with(&[&key[..], b"/"].concat()))
+                    .cloned()
+                    .collect();
+                let kind = match pick(8) {
+                    0 => EntryKind::Directory,
+                    1..=2 => EntryKind::File(step.to_string().into_bytes().into()),
+                    3..=6 => EntryKind::HardLink {
+                        target: names[pick(8) as usize].as_bytes().to_vec(),
+                    },
+                    _ => {
+                        let mut doomed = beneath;
+                        doomed.extend(expected.contains_key(&key).then(|| key.clone()));
+                        if !doomed.is_empty() {
+                            expected = dropped_by_reading_all(&expected, &doomed);
+                            composed = composed.remove(&path).expect("held");
+                        }
+                        continue;
+                    }
+                };
+                let entry = SourceEntry::new(path, kind, meta());
+                if !matches!(entry.kind, EntryKind::Directory) {
+                    expected = dropped_by_reading_all(&expected, &beneath);
+                }
+                if expected
+                    .get(&key)
+                    .is_some_and(|old| !matches!(old.kind, EntryKind::Directory))
+                {
+                    let dropped = dropped_by_reading_all(&expected, std::slice::from_ref(&key));
+                    moved += usize::from(dropped.len() + 1 == expected.len());
+                    expected = dropped;
+                }
+                expected.insert(key, entry.clone());
+                composed = composed.layer(vec![entry]);
+
+                assert_eq!(composed.entries, expected);
+                let mut links: BTreeMap<Vec<u8>, BTreeSet<Vec<u8>>> = BTreeMap::new();
+                for (key, entry) in &expected {
+                    if let EntryKind::HardLink { target } = &entry.kind {
+                        let named = links.entry(canonical_key(target)).or_default();
+                        named.insert(key.clone());
+                    }
+                }
+                assert_eq!(composed.links, links, "the index names every link");
+            }
+        }
+        assert!(moved > 1_000, "names were replaced: {moved}");
     }
 
     #[test]
