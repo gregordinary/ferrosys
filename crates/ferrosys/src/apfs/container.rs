@@ -134,6 +134,47 @@ impl std::ops::Deref for Block {
 /// few trees, and every object map lookup through its root.
 const OBJECT_CACHE_BYTES: usize = 1 << 20;
 
+/// How many answers of the object maps a container holds. A volume's tree asks its map for each
+/// node a search steps down to, so the same few are asked for by every search.
+const RESOLVED: usize = 4096;
+
+/// What [`Container::resolve`] answered of one object, and what was asked.
+#[derive(Clone, Copy)]
+struct Resolved {
+    /// The mapping tree searched, by its root and the newest transaction its root may record.
+    map: (u64, u64),
+    asked: MapKey,
+    found: (MapKey, MapValue),
+    /// How many objects the search looked at.
+    looked_at: u64,
+}
+
+/// The answers of the object maps last found, each of an identifier in the one place it can be.
+#[derive(Default)]
+struct ResolvedAnswers(Vec<Option<Resolved>>);
+
+impl ResolvedAnswers {
+    /// The place an answer about `oid` is held in: nodes written together have identifiers next
+    /// to each other, so those of one tree take places of their own.
+    fn place(oid: u64) -> usize {
+        (oid % RESOLVED as u64) as usize
+    }
+
+    /// What was found of `asked` in the mapping tree `map`, where it is still held.
+    fn get(&self, map: (u64, u64), asked: MapKey) -> Option<Resolved> {
+        let held = (*self.0.get(Self::place(asked.oid))?)?;
+        (held.map == map && held.asked == asked).then_some(held)
+    }
+
+    /// Hold `answer`, in place of the one held there.
+    fn put(&mut self, answer: Resolved) {
+        if self.0.is_empty() {
+            self.0.resize(RESOLVED, None);
+        }
+        self.0[Self::place(answer.asked.oid)] = Some(answer);
+    }
+}
+
 /// One volume the container lists.
 #[derive(Clone, PartialEq, Eq, Debug)]
 #[non_exhaustive]
@@ -260,6 +301,8 @@ pub struct Container<R> {
     policy: ReadPolicy,
     limits: Limits,
     cache: BlockCache<Object>,
+    /// What the object maps answered. See [`resolve`](Self::resolve).
+    resolved: ResolvedAnswers,
     /// The live checkpoint's mappings of its ephemeral objects, read when first asked for.
     ephemeral: Option<Arc<[CheckpointMapping]>>,
     /// The same mappings' identifiers and addresses, sorted, so finding the one naming an
@@ -789,6 +832,7 @@ impl<R: Read + Seek> Container<R> {
             policy: options.policy,
             limits: options.limits,
             cache: BlockCache::within(OBJECT_CACHE_BYTES, block_size, 64),
+            resolved: ResolvedAnswers::default(),
             ephemeral: None,
             ephemeral_by_oid: None,
             passed: PassedDeviations::new(),
@@ -1490,6 +1534,9 @@ impl<R: Read + Seek> Container<R> {
     /// The newest version of virtual object `oid` no later than transaction `xid`, in the object
     /// map whose mapping tree is `map`.
     ///
+    /// An answer that passed every check is held, and answers the next read that asks the same.
+    /// The object it leads to is read and verified each time.
+    ///
     /// # Errors
     ///
     /// [`ReadError::MissingObject`] where the map holds no such version,
@@ -1497,6 +1544,36 @@ impl<R: Read + Seek> Container<R> {
     /// encryption generation, and [`ReadError::BadGeometry`] where it maps an object of another
     /// size than one block.
     pub(crate) fn resolve(
+        &mut self,
+        map: &TreeRoot,
+        oid: u64,
+        xid: u64,
+    ) -> Result<(MapKey, MapValue), ReadError> {
+        // Where a record lies in listed bytes is judged by every read that rests on it, so an
+        // answer stands for a search only where there are none.
+        let holds = !self.lists_bad_ranges();
+        let (map_root, asked) = ((map.oid, map.max_xid), MapKey { oid, xid });
+        if holds && let Some(held) = self.resolved.get(map_root, asked) {
+            // An answer costs a budget counted in objects what the search for it did.
+            self.looked_at = self.looked_at.wrapping_add(held.looked_at);
+            return Ok(held.found);
+        }
+        let before = self.looked_at;
+        let found = self.search_map(map, oid, xid)?;
+        if holds {
+            self.resolved.put(Resolved {
+                map: map_root,
+                asked,
+                found,
+                looked_at: self.looked_at.wrapping_sub(before),
+            });
+        }
+        Ok(found)
+    }
+
+    /// The search [`resolve`](Self::resolve) answers from: down the mapping tree `map`, holding
+    /// each node of it and the record found to every rule.
+    fn search_map(
         &mut self,
         map: &TreeRoot,
         oid: u64,
@@ -2985,6 +3062,93 @@ io_error!(ReadError);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::apfs::forge::{BLOCK, Forge};
+
+    #[test]
+    fn a_held_answer_of_an_object_map_costs_and_refuses_what_a_search_does() {
+        let mut container = Container::open(Forge::populated().cursor()).expect("opens");
+        let (map, xid) = (container.container_map(), container.xid());
+        let oid = container.volumes()[0].superblock.header.oid;
+        container.resolved = ResolvedAnswers::default();
+        let mut cost = || {
+            let before = container.looked_at;
+            let found = container
+                .resolve(&map, oid, xid)
+                .expect("the volume is mapped");
+            (found, container.looked_at - before)
+        };
+        // The same answer, and the same charge to a budget counted in objects looked at.
+        let searched = cost();
+        assert!(searched.1 > 0, "a search looks at the map's nodes");
+        assert_eq!(cost(), searched);
+        // An object that is mapped and is not what is asked for is refused behind a held answer
+        // as behind a search, and one the map does not hold is refused each time.
+        for _ in 0..2 {
+            let wrong = container.read_virtual(&map, oid, xid, &[kind::OBJECT_MAP], None);
+            assert!(matches!(wrong, Err(ReadError::WrongObject { .. })));
+            let missing = container.resolve(&map, 0x7777, xid);
+            assert!(
+                matches!(missing, Err(ReadError::MissingObject { .. })),
+                "{missing:?}"
+            );
+        }
+        // Asked for as of a transaction before the object's own, it is no answer.
+        let written = searched.0.0.xid;
+        let earlier = container.resolve(&map, oid, written - 1);
+        assert!(
+            matches!(earlier, Err(ReadError::MissingObject { .. })),
+            "{earlier:?}"
+        );
+        // Another identifier that takes the same place is answered for itself, and this one again.
+        let beside = container.resolve(&map, oid + RESOLVED as u64, xid);
+        assert!(
+            matches!(beside, Err(ReadError::MissingObject { .. })),
+            "{beside:?}"
+        );
+        assert_eq!(container.resolve(&map, oid, xid).ok(), Some(searched.0));
+    }
+
+    #[test]
+    fn a_record_of_an_object_map_in_listed_bytes_is_named_by_every_read_that_rests_on_it() {
+        let forge = Forge::populated();
+        let mut container = Container::open(forge.cursor()).expect("opens");
+        let (map, xid) = (container.container_map(), container.xid());
+        let oid = container.volumes()[0].superblock.header.oid;
+        let target = MapKey { oid, xid };
+        let (_, _, place) = btree::find_placed(&mut container, &map, &|key: &[u8]| {
+            MapKey::read_from(key).map(|k| k.cmp(&target))
+        })
+        .expect("reads")
+        .expect("the volume is mapped");
+        let at = place.block * BLOCK as u64 + place.value.0 as u64;
+        let list = format!("{at} 4 unreadable");
+        let bad = crate::BadRanges::parse(list.as_bytes()).expect("a list");
+        let options = OpenOptions::new()
+            .policy(ReadPolicy::Lenient)
+            .bad_ranges(bad);
+        let mut container =
+            Container::open_at(forge.cursor(), &options, CheckpointChoice::default())
+                .expect("a lenient read goes on");
+        // An answer found with the list put aside says nothing of where its record lies.
+        container
+            .with_list_aside(|container, _| container.resolve(&map, oid, xid))
+            .expect("resolves");
+        for _ in 0..3 {
+            let met = container.passed.met();
+            container
+                .resolve(&map, oid, xid)
+                .expect("a lenient read goes on");
+            assert_eq!(container.passed.met(), met + 1);
+        }
+        container.policy = ReadPolicy::Strict;
+        for _ in 0..2 {
+            let refused = container.resolve(&map, oid, xid);
+            assert!(
+                matches!(refused, Err(ReadError::BadRange { .. })),
+                "{refused:?}"
+            );
+        }
+    }
 
     #[test]
     fn a_refused_compression_names_the_feature_that_decodes_it() {
