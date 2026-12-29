@@ -58,6 +58,8 @@
 
 use std::io::{Read, Seek};
 
+use crate::io::ReadSeek;
+
 /// The filesystem family an image holds, as [`detect`] classifies it.
 ///
 /// This is the family-agnostic result of detection. Each variant names one family and
@@ -379,10 +381,10 @@ pub fn detect<R: Read + Seek>(src: R) -> Result<Filesystem, DetectError> {
 /// - [`DetectError::Partitioned`] when a partition table claims it and no family does.
 /// - [`DetectError::Ambiguous`] when more than one claim is made, of families or tables.
 pub fn detect_with<R: Read + Seek>(
-    src: R,
+    mut src: R,
     options: &DetectOptions,
 ) -> Result<Filesystem, DetectError> {
-    let mut claims = claimants(src, options)?;
+    let mut claims = claimants(&mut src, options)?;
     if claims.families.len() == 1 && claims.tables.is_empty() {
         return Ok(claims.families.remove(0));
     }
@@ -406,10 +408,10 @@ pub fn detect_with<R: Read + Seek>(
 /// [`DetectError::Partitioned`] where a table does, and [`DetectError::Ambiguous`] where two
 /// tables do. The list handed back holds at least one family.
 pub fn detect_all<R: Read + Seek>(
-    src: R,
+    mut src: R,
     options: &DetectOptions,
 ) -> Result<Vec<Filesystem>, DetectError> {
-    let claims = claimants(src, options)?;
+    let claims = claimants(&mut src, options)?;
     if claims.families.is_empty() {
         return Err(claims.refusal());
     }
@@ -440,7 +442,7 @@ impl Claimants {
 
 /// Ask every compiled-in family and the partition tables whether they claim the region
 /// `options` names, in the order the module documentation sets out.
-fn claimants<R: Read + Seek>(src: R, options: &DetectOptions) -> Result<Claimants, DetectError> {
+fn claimants(src: &mut dyn ReadSeek, options: &DetectOptions) -> Result<Claimants, DetectError> {
     #[allow(unused_mut)]
     let mut claims = Vec::new();
     // Every probe reads through the region, so a family measuring its source measures the
@@ -517,12 +519,12 @@ fn claimants<R: Read + Seek>(src: R, options: &DetectOptions) -> Result<Claimant
 /// A table claims the region only where it reads. Structures that refuse to — both of a GPT's
 /// headers failing, a map in a form this build does not read, a count past its bound — claim
 /// nothing, as a family's structures that are not its own claim nothing.
-fn tables<R: Read + Seek>(
-    src: R,
+fn tables(
+    src: &mut dyn ReadSeek,
     options: &DetectOptions,
 ) -> Result<Vec<crate::partition::Table>, DetectError> {
     use crate::partition::LocateError;
-    match crate::partition::locate_with(src, options) {
+    match crate::partition::locate_in(src, options) {
         Ok(table) => Ok(vec![table]),
         Err(LocateError::Ambiguous { tables }) => Ok(tables),
         Err(LocateError::Io { kind, message }) => Err(DetectError::Io { kind, message }),
@@ -545,6 +547,15 @@ fn tables<R: Read + Seek>(
 ///
 /// [`DetectError::Io`] when the source cannot be read, and [`DetectError::NotClaimed`] when
 /// `family` does not claim the image.
+pub fn detect_as<R: Read + Seek>(
+    family: crate::finding::Family,
+    mut src: R,
+    options: &DetectOptions,
+) -> Result<Filesystem, DetectError> {
+    claimed_by(family, &mut src, options)
+}
+
+/// [`detect_as`], over a source by what is asked of it.
 #[cfg_attr(
     not(any(
         feature = "ext",
@@ -555,9 +566,9 @@ fn tables<R: Read + Seek>(
     )),
     allow(unused_variables, unused_mut, unreachable_code)
 )]
-pub fn detect_as<R: Read + Seek>(
+fn claimed_by(
     family: crate::finding::Family,
-    src: R,
+    src: &mut dyn ReadSeek,
     options: &DetectOptions,
 ) -> Result<Filesystem, DetectError> {
     #[cfg(any(

@@ -144,6 +144,15 @@ impl<W: Write + Seek> ByteSink<W> {
     }
 }
 
+/// A source by what is asked of it and not by its type.
+///
+/// Detection and partition reading take one, so a build holds one copy of each however many
+/// types of source its callers hand over. Neither reads enough for the indirect call to be
+/// worth a copy a type, as a reader does.
+pub(crate) trait ReadSeek: Read + Seek {}
+
+impl<R: Read + Seek> ReadSeek for R {}
+
 /// Exactly `len` bytes at absolute byte `offset` in `src`.
 ///
 /// The read-side counterpart of `ByteSink::write_at`: seek, then move exactly that many

@@ -96,7 +96,7 @@ use std::io::{Read, Seek, SeekFrom};
 
 use crate::DetectOptions;
 use crate::finding::Severity;
-use crate::io::Bounded;
+use crate::io::{Bounded, ReadSeek};
 
 mod apm;
 mod gpt;
@@ -659,7 +659,18 @@ pub fn locate<R: Read + Seek>(src: R) -> Result<Table, LocateError> {
 ///   refuses them.
 /// - [`LocateError::Ambiguous`] when two tables claim the region.
 /// - [`LocateError::LimitExceeded`] when a count passes its bound.
-pub fn locate_with<R: Read + Seek>(src: R, options: &DetectOptions) -> Result<Table, LocateError> {
+pub fn locate_with<R: Read + Seek>(
+    mut src: R,
+    options: &DetectOptions,
+) -> Result<Table, LocateError> {
+    locate_in(&mut src, options)
+}
+
+/// [`locate_with`], over a source by what is asked of it.
+pub(crate) fn locate_in(
+    src: &mut dyn ReadSeek,
+    options: &DetectOptions,
+) -> Result<Table, LocateError> {
     let mut disk = Disk::open(src, options)?;
     let mut claims = Vec::new();
     let mut refusals = Vec::new();
