@@ -1540,7 +1540,7 @@ pub ferrosys::fat::ModelError::ParentNotDir::path: Vec<u8>
 pub ferrosys::fat::ModelError::RootDirectoryFull::capacity: u32
 pub ferrosys::fat::ModelError::RootDirectoryFull::needed: u32
 pub ferrosys::fat::ModelError::RootNotDirectory::path: Vec<u8>
-pub ferrosys::fat::ModelError::TimeOutOfRange::field: TimeField
+pub ferrosys::fat::ModelError::TimeOutOfRange::field: crate::cluster_model::TimeField
 pub ferrosys::fat::ModelError::TimeOutOfRange::max: i64
 pub ferrosys::fat::ModelError::TimeOutOfRange::min: i64
 pub ferrosys::fat::ModelError::TimeOutOfRange::path: Vec<u8>

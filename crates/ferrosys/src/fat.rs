@@ -113,10 +113,9 @@ pub mod table;
 
 pub(crate) use detect::claim;
 
+pub use crate::cluster_model::TimeField;
 pub use charset::ShortNameCharset;
-pub use model::{
-    MAX_DIRECTORY_BYTES, MAX_DIRECTORY_ENTRIES, MAX_FILE_BYTES, ModelError, TimeField,
-};
+pub use model::{MAX_DIRECTORY_BYTES, MAX_DIRECTORY_ENTRIES, MAX_FILE_BYTES, ModelError};
 pub use name::{MAX_NAME_UNITS, NameError};
 pub use read::{
     Anomaly, Category, Deleted, Entry, Location, Node, OpenOptions, ReadError, Reader, ScanReport,

@@ -151,6 +151,7 @@ pub mod ondisk;
 
 pub(crate) use detect::claim;
 
+pub use crate::cluster_model::TimeField;
 pub use geometry::{
     BootDefect, BoundaryAlign, ClusterSize, DEFAULT_BOUNDARY_ALIGN, ExfatLayout, FIRST_CLUSTER,
     GeometryError, MAX_BYTES_PER_CLUSTER, MAX_CLUSTER_COUNT, MIN_VOLUME_BYTES, PlanRequest,
@@ -160,7 +161,7 @@ pub use materialize::{
     FormatError, FormatOptions, FormatPlan, Image, LabelError, Piece, Pieces, Stage, StageKind,
     VolumeLabel, format, format_to,
 };
-pub use model::{MAX_DIRECTORY_BYTES, MAX_DIRECTORY_ENTRIES, ModelError, TimeField};
+pub use model::{MAX_DIRECTORY_BYTES, MAX_DIRECTORY_ENTRIES, ModelError};
 pub use name::{MAX_NAME_UNITS, NameError};
 pub use read::{
     Anomaly, Category, Deleted, Entry, Location, Node, OpenOptions, ReadError, Reader, ScanReport,

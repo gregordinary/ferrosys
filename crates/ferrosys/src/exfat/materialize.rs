@@ -36,6 +36,7 @@
 use std::borrow::Cow;
 use std::io::{Cursor, Seek, Write};
 
+use crate::cluster_model::ClusterRun;
 use crate::fidelity::{AcceptedLoss, FidelityReport, LossPolicy, Synthesis};
 use crate::image_source::ImageFile;
 use crate::io::ByteSink;
@@ -44,8 +45,8 @@ use crate::source::{FileContent, FileRange, Source};
 
 use super::geometry::{ExfatLayout, GeometryError, PlanRequest, plan_layout};
 use super::model::{
-    ClusterRun, ExfatModel, ModelConfig, ModelEntry, ModelError, Node, ROOT_DIR,
-    ROOT_LEADING_SLOTS, build_model, place_tree,
+    ExfatModel, ModelConfig, ModelEntry, ModelError, Node, ROOT_DIR, ROOT_LEADING_SLOTS,
+    build_model, place_tree,
 };
 use super::ondisk::{
     AllocationBitmapEntry, BOOT_CODE_LEN, BOOT_REGION_SECTORS, CHECKSUM_SECTOR, DIR_ENTRY_SIZE,

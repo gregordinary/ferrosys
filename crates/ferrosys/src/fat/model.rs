@@ -42,11 +42,13 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use crate::cluster_model::{Allocator, Class, ClusterRun, Full, TimeField};
+use crate::cluster_set::FIRST_CLUSTER;
 use crate::fidelity::{Direction, FidelityReport, LossPolicy, Property, WRITE_BITS};
 use crate::path::canonical_key;
 use crate::source::{
-    ClassifyError, Darwin, EntryKind, FileContent, LinkEnd, LinkStep, LinkWalk, Metadata,
-    PathFault, SourceEntry, classify_paths,
+    ClassifyError, Darwin, EntryKind, FileContent, LinkEnd, LinkWalk, Metadata, PathFault,
+    SourceEntry, classify_paths,
 };
 use crate::time::{DosTimestamp, Timestamp};
 
@@ -68,38 +70,6 @@ pub const MAX_DIRECTORY_BYTES: u64 = MAX_DIRECTORY_ENTRIES * DIR_ENTRY_SIZE as u
 
 /// Directory entries the largest directory holds.
 pub const MAX_DIRECTORY_ENTRIES: u64 = 1 << 16;
-
-/// Which of an entry's times a range refusal is about, so the message names a field rather
-/// than an instant.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[non_exhaustive]
-pub enum TimeField {
-    /// The modification time, which the entry records as its write time, and as its creation
-    /// time where no birth time is stated.
-    Modification,
-    /// The access time, which the entry records as a date.
-    Access,
-    /// The birth time, which the entry records as its creation time.
-    Birth,
-}
-
-impl TimeField {
-    /// The lowercase name of the field, for a message.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            TimeField::Modification => "modification time",
-            TimeField::Access => "access time",
-            TimeField::Birth => "birth time",
-        }
-    }
-}
-
-impl core::fmt::Display for TimeField {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
 
 /// An input a FAT volume cannot hold.
 ///
@@ -332,6 +302,15 @@ pub enum ModelError {
     },
 }
 
+impl From<Full> for ModelError {
+    fn from(full: Full) -> Self {
+        Self::VolumeFull {
+            needed: full.needed,
+            available: full.available,
+        }
+    }
+}
+
 /// The length field's value for a file of `bytes`.
 fn file_size(bytes: u64, path: &[u8]) -> Result<u32, ModelError> {
     u32::try_from(bytes).map_err(|_| ModelError::FileTooLarge {
@@ -343,28 +322,6 @@ fn file_size(bytes: u64, path: &[u8]) -> Result<u32, ModelError> {
 
 /// Which entry of [`FatModel::dirs`] the root directory is.
 pub(crate) const ROOT_DIR: usize = 0;
-
-/// A run of consecutive clusters: everything one entry occupies.
-///
-/// Every chain this crate writes is contiguous. A formatter builds a fresh filesystem in one
-/// pass with nothing to work around, so there is no fragmentation to represent and a chain is
-/// a first cluster and a count rather than a list — which is also what keeps the model's
-/// memory a function of the entry count rather than of the volume's size.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub(crate) struct ClusterRun {
-    /// The first cluster, or zero where the entry occupies none — an empty file, or the
-    /// fixed root region of a FAT12 or FAT16 volume.
-    pub first: u32,
-    /// How many clusters follow it, itself included.
-    pub count: u32,
-}
-
-impl ClusterRun {
-    /// Whether the run holds no clusters.
-    pub(crate) const fn is_empty(self) -> bool {
-        self.count == 0
-    }
-}
 
 /// The three times a directory entry records, already in the form it stores them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -506,28 +463,6 @@ pub(crate) fn build_model(
     Ok(placed.finish(used_clusters, next_free))
 }
 
-/// What a path holds, decided before anything is placed.
-///
-/// A hard link may name a target that sorts *after* it — `/also` before `/bin` — so what
-/// every path is has to be known before any of them is turned into an entry. This is that
-/// pass's answer.
-#[derive(Clone, PartialEq, Eq, Debug)]
-enum Class {
-    /// A directory.
-    Dir,
-    /// A regular file: which content it is, and how long.
-    File {
-        /// Index into [`FatModel::contents`], assigned in the order the sorted entries run.
-        content: usize,
-        /// Its length, which the entry records.
-        size: u32,
-    },
-    /// A hard link, by the canonical key of what it names.
-    Link(Vec<u8>),
-    /// Something the format has no field for, which leaves no entry behind.
-    Unrepresentable,
-}
-
 /// The tree under construction.
 struct Builder<'a> {
     config: &'a ModelConfig,
@@ -535,7 +470,7 @@ struct Builder<'a> {
     contents: Vec<FileContent>,
     fidelity: FidelityReport,
     /// What every declared path holds, from the classifying pass.
-    classes: BTreeMap<Vec<u8>, Class>,
+    classes: BTreeMap<Vec<u8>, Class<u32>>,
     /// Where each hard link among them ends.
     links: LinkWalk<(usize, u32)>,
     /// Which directory each declared path is, so a child finds its parent in one lookup.
@@ -847,13 +782,8 @@ impl<'a> Builder<'a> {
     ) -> Result<Option<(usize, u32)>, ModelError> {
         match self
             .links
-            .follow(target, |key| match self.classes.get(key) {
-                Some(Class::File { content, size }) => LinkStep::File((*content, *size)),
-                Some(Class::Dir) => LinkStep::Directory,
-                Some(Class::Unrepresentable) => LinkStep::Unrepresentable,
-                Some(Class::Link(next)) => LinkStep::Link(next.clone()),
-                None => LinkStep::Missing,
-            }) {
+            .follow(target, |key| Class::met_by_a_link(self.classes.get(key)))
+        {
             LinkEnd::File(found) => Ok(Some(found)),
             LinkEnd::Unrepresentable => Ok(None),
             LinkEnd::Directory => Err(ModelError::HardlinkTargetIsDirectory {
@@ -1106,24 +1036,7 @@ impl PlacedTree {
         config: &ModelConfig,
     ) -> Result<(u32, u32), ModelError> {
         let per_cluster = u64::from(layout.bytes_per_cluster());
-        let available = layout.clusters;
-        let mut next: u64 = 2;
-        let mut take = |count: u64| -> Result<ClusterRun, ModelError> {
-            let first = next;
-            next += count;
-            // Clusters number from 2, so the highest one a volume has is `clusters + 1`.
-            if next > u64::from(available) + 2 {
-                return Err(ModelError::VolumeFull {
-                    needed: next - 2,
-                    available,
-                });
-            }
-            Ok(ClusterRun {
-                first: if count == 0 { 0 } else { first as u32 },
-                count: count as u32,
-            })
-        };
-
+        let mut allocator = Allocator::new(FIRST_CLUSTER, layout.clusters);
         for index in 0..self.dirs.len() {
             // A FAT12 or FAT16 root is a fixed region rather than a chain, so it takes no
             // cluster. Every other directory takes at least one, an empty one included: it
@@ -1131,13 +1044,13 @@ impl PlacedTree {
             if index != ROOT_DIR || layout.fat32.is_some() {
                 let slots = self.dirs[index].slots(index, config.has_label);
                 let bytes = slots * DIR_ENTRY_SIZE as u64;
-                self.dirs[index].run = take(bytes.div_ceil(per_cluster).max(1))?;
+                self.dirs[index].run = allocator.take(bytes.div_ceil(per_cluster).max(1))?;
             }
             // The entries of this directory, in the order they will be written, so a file's
             // clusters follow the directory that names it.
             for at in 0..self.dirs[index].entries.len() {
                 if let Node::File { size, .. } = self.dirs[index].entries[at].node {
-                    let run = take(u64::from(size).div_ceil(per_cluster))?;
+                    let run = allocator.take(u64::from(size).div_ceil(per_cluster))?;
                     if let Node::File { run: slot, .. } = &mut self.dirs[index].entries[at].node {
                         *slot = run;
                     }
@@ -1154,8 +1067,8 @@ impl PlacedTree {
                 }
             }
         }
-        let used = (next - 2) as u32;
-        Ok((used, next as u32))
+        let used = allocator.used() as u32;
+        Ok((used, used + FIRST_CLUSTER))
     }
 }
 

@@ -42,15 +42,16 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use crate::cluster_model::{Allocator, Class, ClusterRun, Full, TimeField};
 use crate::fidelity::{Direction, FidelityReport, LossPolicy, Property, WRITE_BITS};
 use crate::path::canonical_key;
 use crate::source::{
-    ClassifyError, Darwin, EntryKind, FileContent, LinkEnd, LinkStep, LinkWalk, Metadata,
-    PathFault, SourceEntry, classify_paths,
+    ClassifyError, Darwin, EntryKind, FileContent, LinkEnd, LinkWalk, Metadata, PathFault,
+    SourceEntry, classify_paths,
 };
 use crate::time::{DosTimestamp, Timestamp};
 
-use super::geometry::{ExfatLayout, FIRST_CLUSTER};
+use super::geometry::ExfatLayout;
 use super::name::{NameError, PlacedName, place};
 use super::ondisk::{DIR_ENTRY_SIZE, FileAttributes, UpcaseTable};
 
@@ -75,38 +76,6 @@ pub(crate) const ROOT_LEADING_SLOTS: u32 = 4;
 
 /// Which entry of [`ExfatModel::dirs`] the root directory is.
 pub(crate) const ROOT_DIR: usize = 0;
-
-/// Which of an entry's times a range refusal is about, so the message names a field rather
-/// than an instant.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[non_exhaustive]
-pub enum TimeField {
-    /// The modification time, which the entry records as its modification time, and as its
-    /// creation time where no birth time is stated.
-    Modification,
-    /// The access time.
-    Access,
-    /// The birth time, which the entry records as its creation time.
-    Birth,
-}
-
-impl TimeField {
-    /// The lowercase name of the field, for a message.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            TimeField::Modification => "modification time",
-            TimeField::Access => "access time",
-            TimeField::Birth => "birth time",
-        }
-    }
-}
-
-impl core::fmt::Display for TimeField {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
 
 /// An input an exFAT volume cannot hold.
 ///
@@ -292,25 +261,12 @@ pub enum ModelError {
     },
 }
 
-/// A run of consecutive clusters: everything one entry occupies.
-///
-/// Every stream this crate writes is contiguous. A formatter builds a fresh filesystem in one
-/// pass with nothing to work around, so there is no fragmentation to represent and an
-/// allocation is a first cluster and a count rather than a list — which is also what lets every
-/// stream declare `NoFatChain`, and what keeps the model's memory a function of the entry count
-/// rather than of the volume's size.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub(crate) struct ClusterRun {
-    /// The first cluster, or zero where the entry occupies none — an empty file.
-    pub first: u32,
-    /// How many clusters follow it, itself included.
-    pub count: u32,
-}
-
-impl ClusterRun {
-    /// Whether the run holds no clusters.
-    pub(crate) const fn is_empty(self) -> bool {
-        self.count == 0
+impl From<Full> for ModelError {
+    fn from(full: Full) -> Self {
+        Self::VolumeFull {
+            needed: full.needed,
+            available: full.available,
+        }
     }
 }
 
@@ -460,28 +416,6 @@ pub(crate) fn place_tree(
     Builder::new(config).place_all(entries)
 }
 
-/// What a path holds, decided before anything is placed.
-///
-/// A hard link may name a target that sorts *after* it — `/also` before `/bin` — so what every
-/// path is has to be known before any of them is turned into an entry. This is that pass's
-/// answer.
-#[derive(Clone, PartialEq, Eq, Debug)]
-enum Class {
-    /// A directory.
-    Dir,
-    /// A regular file: which content it is, and how long.
-    File {
-        /// Index into [`ExfatModel::contents`], assigned in the order the sorted entries run.
-        content: usize,
-        /// Its length, which the stream extension records.
-        size: u64,
-    },
-    /// A hard link, by the canonical key of what it names.
-    Link(Vec<u8>),
-    /// Something the format has no field for, which leaves no entry behind.
-    Unrepresentable,
-}
-
 /// The tree under construction.
 struct Builder<'a> {
     config: &'a ModelConfig<'a>,
@@ -489,7 +423,7 @@ struct Builder<'a> {
     contents: Vec<FileContent>,
     fidelity: FidelityReport,
     /// What every declared path holds, from the classifying pass.
-    classes: BTreeMap<Vec<u8>, Class>,
+    classes: BTreeMap<Vec<u8>, Class<u64>>,
     /// Where each hard link among them ends.
     links: LinkWalk<(usize, u64)>,
     /// Which directory each declared path is, so a child finds its parent in one lookup.
@@ -717,13 +651,8 @@ impl<'a> Builder<'a> {
     ) -> Result<Option<(usize, u64)>, ModelError> {
         match self
             .links
-            .follow(target, |key| match self.classes.get(key) {
-                Some(Class::File { content, size }) => LinkStep::File((*content, *size)),
-                Some(Class::Dir) => LinkStep::Directory,
-                Some(Class::Unrepresentable) => LinkStep::Unrepresentable,
-                Some(Class::Link(next)) => LinkStep::Link(next.clone()),
-                None => LinkStep::Missing,
-            }) {
+            .follow(target, |key| Class::met_by_a_link(self.classes.get(key)))
+        {
             LinkEnd::File(found) => Ok(Some(found)),
             LinkEnd::Unrepresentable => Ok(None),
             LinkEnd::Directory => Err(ModelError::HardlinkTargetIsDirectory {
@@ -930,36 +859,18 @@ impl PlacedTree {
     /// because the root is where the tree begins and the planner has already placed it.
     fn allocate_clusters(&mut self, layout: &ExfatLayout) -> Result<u32, ModelError> {
         let per_cluster = u64::from(layout.bytes_per_cluster);
-        let available = layout.cluster_count;
-        let mut next = u64::from(layout.first_cluster_of_root);
-        let mut take = |count: u64| -> Result<ClusterRun, ModelError> {
-            let first = next;
-            next += count;
-            // Clusters number from `FIRST_CLUSTER`, so the highest one a volume has is
-            // `cluster_count + FIRST_CLUSTER - 1`.
-            if next > u64::from(available) + u64::from(FIRST_CLUSTER) {
-                return Err(ModelError::VolumeFull {
-                    needed: next - u64::from(FIRST_CLUSTER),
-                    available,
-                });
-            }
-            Ok(ClusterRun {
-                first: if count == 0 { 0 } else { first as u32 },
-                count: count as u32,
-            })
-        };
-
+        let mut allocator = Allocator::new(layout.first_cluster_of_root, layout.cluster_count);
         for index in 0..self.dirs.len() {
             // Every directory takes at least one cluster, an empty one included: the format
             // states a directory's length as a whole number of clusters and no driver reads a
             // directory that has none.
             let bytes = self.dirs[index].bytes(index);
-            self.dirs[index].run = take(bytes.div_ceil(per_cluster).max(1))?;
+            self.dirs[index].run = allocator.take(bytes.div_ceil(per_cluster).max(1))?;
             // The entries of this directory, in the order they will be written, so a file's
             // clusters follow the directory that names it.
             for at in 0..self.dirs[index].entries.len() {
                 if let Node::File { size, .. } = self.dirs[index].entries[at].node {
-                    let run = take(size.div_ceil(per_cluster))?;
+                    let run = allocator.take(size.div_ceil(per_cluster))?;
                     if let Node::File { run: slot, .. } = &mut self.dirs[index].entries[at].node {
                         *slot = run;
                     }
@@ -969,7 +880,7 @@ impl PlacedTree {
         // The root's first cluster is where allocation began, and everything the format itself
         // put in the heap is behind it — so what is in use is every cluster from the heap's
         // first up to the last one handed out.
-        Ok((next - u64::from(FIRST_CLUSTER)) as u32)
+        Ok(allocator.used() as u32)
     }
 }
 
@@ -994,7 +905,7 @@ impl ExfatModel {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::exfat::geometry::{PlanRequest, plan_layout};
+    use crate::exfat::geometry::{FIRST_CLUSTER, PlanRequest, plan_layout};
     use crate::fidelity::{AcceptedLoss, Synthesis};
     use crate::source::{Source, TreeBuilder};
 

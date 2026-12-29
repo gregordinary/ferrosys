@@ -12,7 +12,7 @@ use crate::bad_ranges::BadRange;
 use crate::number_set::NumberSet;
 
 /// The number both formats give a volume's first cluster.
-const FIRST_CLUSTER: u32 = 2;
+pub(crate) const FIRST_CLUSTER: u32 = 2;
 
 /// A set over a volume's clusters.
 ///

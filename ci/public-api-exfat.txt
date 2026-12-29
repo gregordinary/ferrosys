@@ -1527,7 +1527,7 @@ pub ferrosys::exfat::ModelError::Name::source: super::name::NameError
 pub ferrosys::exfat::ModelError::ParentMissing::path: Vec<u8>
 pub ferrosys::exfat::ModelError::ParentNotDir::path: Vec<u8>
 pub ferrosys::exfat::ModelError::RootNotDirectory::path: Vec<u8>
-pub ferrosys::exfat::ModelError::TimeOutOfRange::field: TimeField
+pub ferrosys::exfat::ModelError::TimeOutOfRange::field: crate::cluster_model::TimeField
 pub ferrosys::exfat::ModelError::TimeOutOfRange::max: i64
 pub ferrosys::exfat::ModelError::TimeOutOfRange::min: i64
 pub ferrosys::exfat::ModelError::TimeOutOfRange::path: Vec<u8>
