@@ -5,7 +5,7 @@
 
 UCD-DIR holds UnicodeData.txt, CaseFolding.txt and DerivedAge.txt of one Unicode version, as
 unicode.org publishes them under https://www.unicode.org/Public/<version>/ucd/. The output is
-four sorted tables:
+a lookup over each of four sorted tables:
 
 - every code point's full canonical decomposition, expanded to the end so a lookup takes one
   step (Hangul syllables are decomposed by the Unicode Standard's arithmetic, section 3.12,
@@ -40,6 +40,33 @@ def read(path):
     with open(path, "rb") as f:
         data = f.read()
     return data.decode("utf-8"), hashlib.sha256(data).hexdigest()
+
+
+def flat(w, table, to, mapped, which):
+    """Write `mapped`, from a code point to several, as two flat tables."""
+    runs, targets = [], []
+    for cp in sorted(mapped):
+        runs.append((cp, len(targets), len(mapped[cp])))
+        targets.extend(mapped[cp])
+    w("")
+    w(f"/// Every code point {which}, in code-point order, with where what it maps to")
+    w(f"/// starts in [`{to}`] and how many code points that is.")
+    w(f"static {table}: [(u32, u16, u8); {len(runs)}] = [")
+    for cp, start, count in runs:
+        w(f"    (0x{cp:X}, {start}, {count}),")
+    w("];")
+    w("")
+    w(f"/// What each entry of [`{table}`] maps to, one after another.")
+    w("#[rustfmt::skip]")
+    w(f"static {to}: [u32; {len(targets)}] = [")
+    line = "   "
+    for cp in targets:
+        if len(line) + len(f" 0x{cp:X},") > 100:
+            w(line)
+            line = "   "
+        line += f" 0x{cp:X},"
+    w(line)
+    w("];")
 
 
 def main(argv):
@@ -117,12 +144,12 @@ def main(argv):
     w("//! volume that folds case, the decomposition is case-folded and decomposed again first. The volume")
     w("//! stores each directory entry under a hash of that form. The rules are in")
     w("//! [`ferrosys`](https://crates.io/crates/ferrosys), whose `apfs` feature depends on this crate. The")
-    w("//! data is in four tables, each sorted by code point for a binary search:")
+    w("//! data is in four tables, each looked up by code point:")
     w("//!")
-    w("//! - [`DECOMPOSITION`]: every code point's full canonical decomposition")
-    w("//! - [`COMBINING_CLASS`]: every nonzero canonical combining class")
-    w("//! - [`CASE_FOLDING`]: every full case folding, statuses C and F")
-    w("//! - [`ASSIGNED`]: every range of assigned code points, with the version that assigned it")
+    w("//! - [`decomposition`]: a code point's full canonical decomposition")
+    w("//! - [`combining_class`]: a code point's canonical combining class")
+    w("//! - [`case_folding`]: a code point's full case folding, statuses C and F")
+    w("//! - [`assigned_in`]: the version of Unicode that assigned a code point")
     w("//!")
     w(f"//! `ci/apfs-unicode.py` generates them from the Unicode Character Database {major}.{minor}.{update}:")
     w(f"//! `UnicodeData.txt` (SHA-256 {unicode_digest}),")
@@ -141,36 +168,63 @@ def main(argv):
     w("#![warn(missing_docs)]")
     w("")
     w("/// The crate's README, compiled as a doctest so the example on its front page is the example")
-    w("/// this crate's tables give. The item exists only while rustdoc is collecting doctests.")
+    w("/// this crate's lookups give. The item exists only while rustdoc is collecting doctests.")
     w("#[cfg(doctest)]")
     w('#[doc = include_str!("../README.md")]')
     w("struct Readme;")
     w("")
-    w("/// Every code point's full canonical decomposition, in code-point order. A code point")
-    w("/// not listed is its own decomposition. Hangul syllables decompose by arithmetic.")
-    w("pub const DECOMPOSITION: &[(u32, &[u32])] = &[")
-    for cp in sorted(decomp):
-        w(f"    (0x{cp:X}, &[{', '.join(f'0x{c:X}' for c in full(cp))}]),")
-    w("];")
+    w("/// The code points `cp` decomposes to, its canonical decomposition taken as far as it goes, or")
+    w("/// `None` where it is its own decomposition. A Hangul syllable decomposes by arithmetic, which")
+    w("/// this leaves to the caller: it is `None` for one.")
+    w("#[must_use]")
+    w("pub fn decomposition(cp: u32) -> Option<&'static [u32]> {")
+    w("    mapped(&DECOMPOSITION, &DECOMPOSED, cp)")
+    w("}")
+    w("")
+    w("/// The code points `cp` folds to, by its full case folding, statuses C and F, or `None` where it")
+    w("/// folds to itself.")
+    w("#[must_use]")
+    w("pub fn case_folding(cp: u32) -> Option<&'static [u32]> {")
+    w("    mapped(&CASE_FOLDING, &FOLDED, cp)")
+    w("}")
+    w("")
+    w("/// The canonical combining class of `cp`, which is zero for most.")
+    w("#[must_use]")
+    w("pub fn combining_class(cp: u32) -> u8 {")
+    w("    COMBINING_CLASS")
+    w("        .binary_search_by_key(&cp, |&(c, _)| c)")
+    w("        .map_or(0, |at| COMBINING_CLASS[at].1)")
+    w("}")
+    w("")
+    w("/// The version of Unicode that assigned `cp`, as its major and minor numbers, or `None` for a")
+    w(f"/// code point {major}.{minor} leaves unassigned.")
+    w("#[must_use]")
+    w("pub fn assigned_in(cp: u32) -> Option<(u8, u8)> {")
+    w("    let at = ASSIGNED.partition_point(|&(_, last, _, _)| last < cp);")
+    w("    let &(first, _, major, minor) = ASSIGNED.get(at)?;")
+    w("    (first <= cp).then_some((major, minor))")
+    w("}")
+    w("")
+    w("/// What `table` maps `cp` to: a run of `to`, by where it starts and how many it has.")
+    w("fn mapped(table: &[(u32, u16, u8)], to: &'static [u32], cp: u32) -> Option<&'static [u32]> {")
+    w("    let at = table.binary_search_by_key(&cp, |&(c, _, _)| c).ok()?;")
+    w("    let (_, start, len) = table[at];")
+    w("    to.get(usize::from(start)..)?.get(..usize::from(len))")
+    w("}")
+    flat(w, "DECOMPOSITION", "DECOMPOSED", {cp: full(cp) for cp in decomp},
+         "with a canonical decomposition")
+    flat(w, "CASE_FOLDING", "FOLDED", fold, "that folds to something else")
     w("")
     w("/// Every code point whose canonical combining class is not zero, with the class, in")
     w("/// code-point order.")
-    w("pub const COMBINING_CLASS: &[(u32, u8)] = &[")
+    w(f"static COMBINING_CLASS: [(u32, u8); {len(ccc)}] = [")
     for cp in sorted(ccc):
         w(f"    (0x{cp:X}, {ccc[cp]}),")
     w("];")
     w("")
-    w("/// Every code point's full case folding, statuses C and F, in code-point order. A code")
-    w("/// point not listed folds to itself.")
-    w("pub const CASE_FOLDING: &[(u32, &[u32])] = &[")
-    for cp in sorted(fold):
-        w(f"    (0x{cp:X}, &[{', '.join(f'0x{c:X}' for c in fold[cp])}]),")
-    w("];")
-    w("")
     w("/// Every range of assigned code points, first and last, with the major and minor version")
-    w("/// of Unicode that assigned them, in code-point order. A code point in no range is")
-    w("/// unassigned in every version these tables cover.")
-    w("pub const ASSIGNED: &[(u32, u32, u8, u8)] = &[")
+    w("/// of Unicode that assigned them, in code-point order.")
+    w(f"static ASSIGNED: [(u32, u32, u8, u8); {len(assigned)}] = [")
     for first, last, age_major, age_minor in assigned:
         w(f"    (0x{first:X}, 0x{last:X}, {age_major}, {age_minor}),")
     w("];")

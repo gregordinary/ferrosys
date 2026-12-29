@@ -37,7 +37,7 @@
 //!
 //! This module is pure: it computes values and does no I/O.
 
-use ferrosys_ucd::{ASSIGNED, CASE_FOLDING, COMBINING_CLASS, DECOMPOSITION};
+use ferrosys_ucd::{assigned_in, case_folding, combining_class, decomposition};
 
 /// The bits a directory entry's hash takes.
 pub(crate) const HASH_MASK: u32 = 0x3F_FFFF;
@@ -73,9 +73,9 @@ fn form(text: &str, fold: bool) -> Vec<u32> {
     }
     let mut folded = Vec::with_capacity(decomposed.len());
     for cp in decomposed {
-        match CASE_FOLDING.binary_search_by_key(&cp, |(c, _)| *c) {
-            Ok(i) => folded.extend_from_slice(CASE_FOLDING[i].1),
-            Err(_) => folded.push(cp),
+        match case_folding(cp) {
+            Some(to) => folded.extend_from_slice(to),
+            None => folded.push(cp),
         }
     }
     decompose(folded.into_iter())
@@ -125,7 +125,7 @@ pub(crate) fn check(name: &[u8], version: UnicodeVersion) -> Result<(), NameFaul
         if is_noncharacter(cp) {
             return Err(NameFault::Noncharacter(cp));
         }
-        if !assigned_in(cp, version) {
+        if !assigned_in(cp).is_some_and(|assigned| assigned <= version) {
             return Err(NameFault::Unassigned(cp));
         }
     }
@@ -135,14 +135,6 @@ pub(crate) fn check(name: &[u8], version: UnicodeVersion) -> Result<(), NameFaul
 /// Whether `cp` is one of Unicode's noncharacters.
 const fn is_noncharacter(cp: u32) -> bool {
     (cp >= 0xFDD0 && cp <= 0xFDEF) || cp & 0xFFFE == 0xFFFE
-}
-
-/// Whether Unicode `version` assigns `cp`.
-fn assigned_in(cp: u32, version: UnicodeVersion) -> bool {
-    let at = ASSIGNED.partition_point(|(_, last, _, _)| *last < cp);
-    ASSIGNED
-        .get(at)
-        .is_some_and(|&(first, _, major, minor)| first <= cp && (major, minor) <= version)
 }
 
 /// The canonical decomposition of `code_points`, canonically ordered.
@@ -156,8 +148,8 @@ fn decompose(code_points: impl Iterator<Item = u32>) -> Vec<u32> {
             if !s.is_multiple_of(T_COUNT) {
                 out.push(T_BASE + s % T_COUNT);
             }
-        } else if let Ok(i) = DECOMPOSITION.binary_search_by_key(&cp, |(c, _)| *c) {
-            out.extend_from_slice(DECOMPOSITION[i].1);
+        } else if let Some(to) = decomposition(cp) {
+            out.extend_from_slice(to);
         } else {
             out.push(cp);
         }
@@ -166,24 +158,17 @@ fn decompose(code_points: impl Iterator<Item = u32>) -> Vec<u32> {
     // points with a nonzero combining class, sorted by class, stably.
     let mut i = 0;
     while i < out.len() {
-        if class(out[i]) == 0 {
+        if combining_class(out[i]) == 0 {
             i += 1;
             continue;
         }
         let start = i;
-        while i < out.len() && class(out[i]) != 0 {
+        while i < out.len() && combining_class(out[i]) != 0 {
             i += 1;
         }
-        out[start..i].sort_by_key(|cp| class(*cp));
+        out[start..i].sort_by_key(|cp| combining_class(*cp));
     }
     out
-}
-
-/// A code point's canonical combining class.
-fn class(cp: u32) -> u8 {
-    COMBINING_CLASS
-        .binary_search_by_key(&cp, |(c, _)| *c)
-        .map_or(0, |i| COMBINING_CLASS[i].1)
 }
 
 #[cfg(test)]
@@ -222,9 +207,12 @@ mod tests {
         // alone, and beside one of the other kind, since a form is of a whole name.
         for byte in 0..=0x7Fu8 {
             let cp = u32::from(byte);
-            assert_eq!(class(cp), 0, "{byte:#04x} is no combining mark");
+            assert_eq!(combining_class(cp), 0, "{byte:#04x} is no combining mark");
             assert!(!is_noncharacter(cp), "{byte:#04x}");
-            assert!(assigned_in(cp, (15, 0)), "{byte:#04x} is assigned");
+            assert!(
+                assigned_in(cp) <= Some((15, 0)) && assigned_in(cp).is_some(),
+                "{byte:#04x} is assigned"
+            );
             for name in [vec![byte], vec![byte, b'Q', b'q'], vec![b'Q', byte, byte]] {
                 let text = std::str::from_utf8(&name).expect("ASCII");
                 for fold in [false, true] {

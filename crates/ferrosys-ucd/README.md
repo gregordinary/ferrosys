@@ -1,20 +1,20 @@
 # ferrosys-ucd
 
-The Unicode tables needed to compare names on an APFS volume, as four sorted constants. If you
+The Unicode tables needed to compare names on an APFS volume, looked up by code point. If you
 use [`ferrosys`](https://crates.io/crates/ferrosys), its `apfs` feature adds this crate for you,
-and uses the tables to compare and hash names. There is one constant per table:
+and uses the tables to compare and hash names. There is one function per table:
 
-- `DECOMPOSITION`: every code point's full canonical decomposition
-- `COMBINING_CLASS`: every nonzero canonical combining class
-- `CASE_FOLDING`: every full case folding, statuses C and F
-- `ASSIGNED`: every range of assigned code points, with the version that assigned it
+- `decomposition`: a code point's full canonical decomposition
+- `combining_class`: a code point's canonical combining class
+- `case_folding`: a code point's full case folding, statuses C and F
+- `assigned_in`: the version of Unicode that assigned a code point
 
-Each table is sorted by code point, so you can look one up with a binary search:
+A code point that decomposes or folds to itself gives `None`:
 
 ```rust
-let table = ferrosys_ucd::DECOMPOSITION;
-let at = table.binary_search_by_key(&0xE9, |(cp, _)| *cp).expect("U+00E9 decomposes");
-assert_eq!(table[at].1, &[0x65, 0x301]);
+assert_eq!(ferrosys_ucd::decomposition(0xE9), Some(&[0x65, 0x301][..]));
+assert_eq!(ferrosys_ucd::case_folding(0x41), Some(&[0x61][..]));
+assert_eq!(ferrosys_ucd::case_folding(0x61), None);
 ```
 
 The tables are generated from `UnicodeData.txt`, `CaseFolding.txt` and `DerivedAge.txt` in
