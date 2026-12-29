@@ -331,8 +331,8 @@ pub enum ModelError {
     /// A symbolic link's target is empty, holds a NUL, or is longer than
     /// [`MAX_SYMLINK_TARGET`] bytes.
     #[error(
-        "{}: a link target of {bytes} bytes, empty, or holding a NUL; macOS creates targets of 1 \
-         to {MAX_SYMLINK_TARGET} bytes",
+        "{}: a link target {fault}; macOS creates targets of 1 to {MAX_SYMLINK_TARGET} bytes, \
+         and this one is {bytes}",
         crate::escape::printable(.path)
     )]
     #[non_exhaustive]
@@ -341,6 +341,8 @@ pub enum ModelError {
         path: Vec<u8>,
         /// How long the target is.
         bytes: usize,
+        /// Which of the three it is, in words.
+        fault: &'static str,
     },
     /// An attribute's name is empty, holds a NUL, or is the name the format keeps a symbolic
     /// link's target under.
@@ -1383,10 +1385,20 @@ impl Builder {
                 return Err(ModelError::ContentsNotHeld { path: path() });
             }
             EntryKind::Symlink(target) => {
-                if target.is_empty() || target.len() > MAX_SYMLINK_TARGET || target.contains(&0) {
+                let fault = if target.is_empty() {
+                    Some("that is empty")
+                } else if target.contains(&0) {
+                    Some("that holds a NUL")
+                } else if target.len() > MAX_SYMLINK_TARGET {
+                    Some("that is too long")
+                } else {
+                    None
+                };
+                if let Some(fault) = fault {
                     return Err(ModelError::SymlinkTarget {
                         path: path(),
                         bytes: target.len(),
+                        fault,
                     });
                 }
                 Class::Object

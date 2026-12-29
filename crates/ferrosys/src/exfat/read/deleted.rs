@@ -35,7 +35,6 @@ use super::{
     Anomaly, Category, Claim, FIRST_CLUSTER, Location, Node, OnDeviation, PendingSet, ReadError,
     Reader, Step, Storage, decode_utf16,
 };
-use crate::bad_ranges::BadRange;
 use crate::cluster_set::ClusterSet;
 use crate::deleted::{DeletedEntry, DeletedRun, DeletedWalk, Found, FreeCounts, Listed, Volume};
 use crate::finding::{Findings, PassedDeviations};
@@ -245,12 +244,11 @@ impl<R: Read + Seek> Reader<R> {
     /// file's, to the listed ranges.
     ///
     /// Any number of sets may name the same clusters, so of a list with many ranges in one run's
-    /// part of the bitmap the first are what is taken in.
+    /// part of the bitmap the first are what is taken in, and the account says that there are more.
     fn hold_free(&mut self, first: u32, clusters: u32) -> Result<(), ReadError> {
         let bit = u64::from(first - FIRST_CLUSTER);
         let bytes = bit / 8..(bit + u64::from(clusters)).div_ceil(8);
-        let met = self.listed_bitmap(bytes)?;
-        let met: Vec<BadRange> = met.take(PassedDeviations::MAX).collect();
+        let (met, more) = PassedDeviations::first_listed(self.listed_bitmap(bytes)?);
         let described = |err: &ReadError| Anomaly {
             category: Category::AllocationBitmap,
             location: Location::at_cluster(first),
@@ -259,7 +257,11 @@ impl<R: Read + Seek> Reader<R> {
         };
         let unit = self.layout.bytes_per_sector;
         self.passed
-            .hold_listed(self.policy, "the allocation bitmap", &met, described, unit)
+            .hold_listed(self.policy, "the allocation bitmap", &met, described, unit)?;
+        if more {
+            self.passed.leave_listed();
+        }
+        Ok(())
     }
 
     /// The clusters a deleted set's node names, declared where the stream is marked

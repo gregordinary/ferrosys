@@ -578,7 +578,10 @@ $ ferrosys format --size 64M --uuid "$(uuidgen)" --time 1 --json fs.img
 ```
 
 Every JSON document that this tool writes starts with the same `"schema"` field. It is the
-version of the document's shape, which is a contract separate from the command's options.
+version of the document's shape, which is a contract separate from the command's options. The
+number goes up when a field is removed or changes its meaning. A new field can appear without
+that, so your parser should ignore the fields that it doesn't know. A manifest has its own
+`"schema"` number, with the same rule.
 
 The receipt lists what the build lost under `fidelity`, as every family's does. It also has
 `free_blocks` and `free_inodes`, read back from the filesystem that was just written. They show
@@ -904,8 +907,9 @@ property a source can describe:
 - As many names per object as you give it
 - An extended attribute, as a record of its own
 
-A btrfs build therefore never refuses a tree because of something the format can't store, and this
-family doesn't accept `--accept-loss`. The format summary has a line that says nothing was lost.
+btrfs can store everything that an archive or a directory describes, so a build from either never
+refuses a tree for that reason. This family doesn't accept `--accept-loss`. The format summary has
+a line that says nothing was lost.
 
 `--size auto` makes the filesystem large enough for the contents, but never smaller than the
 minimum for its profiles.
@@ -1942,7 +1946,8 @@ manifest. The standard error lists only the first thousand files, with up to fou
 manifest has the parts of every file.
 
 In every family, the run also checks the records that a file is found by. If it relies on a listed
-one, it prints a line that says which, and exits with 1. A listing does this too:
+one, it prints a line that says which, and exits with 1. It prints every such line, up to ten
+thousand of them, because only this run knows your list. A listing does this too:
 
 ```text
 ferrosys: read past directory (integrity) at inode 13 block 264: /srv: the directory's block is read from the 512 bytes at 1081344 of the image, which are listed as bad: failed, so files may be missing from this directory
@@ -2051,7 +2056,8 @@ An APFS container keeps its records in trees as well, each kept once:
   is in the list, a newer state than the one you got can be missing, and the line says so.
 
 A tree block with a blank sector in it is treated as in a btrfs. If a checkpoint's superblock is
-blank, the run reads the checkpoint before it.
+blank, the run reads the checkpoint before it. It does the same if an object that the newest
+checkpoint needs doesn't verify. It then prints a line that names both, and exits with 1.
 
 ### A filesystem without its first superblock
 
@@ -2351,7 +2357,7 @@ what you see stands for exactly one value.
 
 A bidirectional formatting character is also escaped, as `\u{202e}`. It isn't a control character,
 but if it were printed as it is, it would reorder the rest of the line. A file called
-`photo\u{202e}gnp.exe` would show up as `photo exe.png`.
+`photo\u{202e}gnp.exe` would show up as `photoexe.png`.
 
 If you need the bytes themselves, use `--json`. A value that isn't text has a `value_hex` field
 beside it, with the exact bytes. If that field is there, the value is not text.
@@ -2684,7 +2690,7 @@ The same limit applies to three other forms of output, and each counts what it r
 - `--list --json` counts what it writes for the attributes: every name and value, under every name
   of the file.
 - A manifest counts the files it reads and the lines it writes together, with a line under every
-  name.
+  name. It doesn't count the `bad_ranges` in a line.
 - A body file with MD5s counts what it reads.
 
 The default is the same sixteen times the filesystem's length, and `--max-total-bytes N` sets
@@ -2763,9 +2769,11 @@ the lines:
   that claim is the answer, and the standard error lists the copies. For a whole disk, it lists
   each partition's copies, with the partition's number. It doesn't list the copies of a sound ext
   filesystem.
-- **`detect` looks only in the usual places**, a few hundred of them, for blocks of 1 KiB to 64
-  KiB. A filesystem made with groups of another length (`mke2fs -g`) can have its copies
-  elsewhere.
+- **`detect` looks only in the usual places**, fewer than a thousand of them, for blocks of 1 KiB
+  to 64 KiB. For some filesystems of 4 KiB blocks and up to 512 MiB, `mke2fs` shortens every group
+  so that the last one can hold its own tables. Those places are included. A filesystem made with
+  groups of another length (`mke2fs -g`), or with another number or size of inodes (`-N`, `-i`,
+  `-I`), can have its copies elsewhere.
 - **A copy is listed only if it's consistent.** Its fields must say that it lies where it does,
   and its checksum must match if it has one.
 

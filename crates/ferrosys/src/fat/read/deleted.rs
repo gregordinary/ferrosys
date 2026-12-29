@@ -51,7 +51,6 @@ use super::{
     DOT_NAMES, Location, Node, ReadError, Reader, Slot, Step, Storage, decode_utf16, first_cluster,
     node_of, raw_bytes, render_short,
 };
-use crate::bad_ranges::BadRange;
 use crate::cluster_set::ClusterSet;
 use crate::deleted::{DeletedEntry, DeletedRun, DeletedWalk, Found, FreeCounts, Listed, Volume};
 use crate::finding::PassedDeviations;
@@ -269,15 +268,19 @@ impl<R: Read + Seek> Reader<R> {
     /// file's, to the listed ranges.
     ///
     /// Any number of entries may name the same clusters, so of a list with many ranges in one
-    /// run's part of the table the first are what is taken in.
+    /// run's part of the table the first are what is taken in, and the account says that there are
+    /// more.
     fn hold_free(&mut self, first: u32, clusters: u32) -> Result<(), ReadError> {
-        let met = self.listed_links(first, clusters);
-        let met: Vec<BadRange> = met.take(PassedDeviations::MAX).collect();
+        let (met, more) = PassedDeviations::first_listed(self.listed_links(first, clusters));
         let at = Location {
             cluster: Some(first),
             ..Location::default()
         };
-        self.hold_table(&met, at, crate::deleted::FREE_IN_DOUBT)
+        self.hold_table(&met, at, crate::deleted::FREE_IN_DOUBT)?;
+        if more {
+            self.passed.leave_listed();
+        }
+        Ok(())
     }
 
     /// The clusters a deleted entry's node names, presumed contiguous, and how many of them

@@ -15,7 +15,9 @@
 /// A downstream parser depends on the shape, and no signature describes it, so the shape
 /// names its own version — and it is named the same thing in every document the tool emits,
 /// including the library's own findings report (`ferrosys::FINDINGS_SCHEMA_VERSION`), so a
-/// consumer reads one field wherever it looks. The tool's version says what wrote a
+/// consumer reads one field wherever it looks. It moves when a field is taken away or comes to
+/// mean something else, and not when one is added: a consumer passes over a field it does not
+/// know. The tool's version says what wrote a
 /// document; this says what the document *is*, and the two move independently.
 pub const SCHEMA_VERSION: u64 = 4;
 

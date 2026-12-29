@@ -18,6 +18,7 @@
 //! This module is pure: it holds values and renders them, and performs no I/O.
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 
 use crate::bad_ranges::{BadRange, RangesMet};
 #[cfg(any(
@@ -609,12 +610,21 @@ pub trait Deviation {
 /// is not here, and finding every one an image holds is a scan's work.
 /// [`FsTree::passed_deviations`](crate::FsTree::passed_deviations) hands it out.
 ///
-/// At most [`MAX`](Self::MAX) are held, and [`has_more`](Self::has_more) says where a read met
-/// another past them, so what an image can make a reader hold is bounded.
+/// At most [`MAX`](Self::MAX) are held of the image's own, and
+/// [`MAX_BAD_RECORDS`](Self::MAX_BAD_RECORDS) of the records that lie in bytes the caller said are
+/// bad, which no scan finds. [`has_more`](Self::has_more) says where a read met another past
+/// either bound, so what an image can make a reader hold is bounded.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct PassedDeviations {
     findings: Vec<Finding>,
+    /// The places in `findings` of those that are a record in listed bytes, ascending.
+    bad_records: Vec<usize>,
+    /// What each of `findings` is told by.
+    held: BTreeSet<Told>,
+    /// Whether a deviation of the image's own was met past those held.
     more: bool,
+    /// Whether a record in listed bytes was.
+    more_bad_records: bool,
     /// How many times a read went past a deviation, one met again counted again: what tells
     /// whether the reads between two looks at this account met any.
     met: u64,
@@ -631,16 +641,25 @@ pub struct PassedDeviations {
     content_from: Option<BadRange>,
 }
 
+/// What tells one finding of an account from another: its words, its offset and its coordinates.
+type Told = (String, Option<u64>, Vec<(Cow<'static, str>, u64)>);
+
 impl PassedDeviations {
-    /// The most deviations one account holds.
+    /// The most deviations of the image's own that one account holds.
     pub const MAX: usize = 100;
+
+    /// The most records in listed bytes that one account holds.
+    pub const MAX_BAD_RECORDS: usize = 10_000;
 
     /// An account of a read that has met none.
     #[must_use]
     pub const fn new() -> Self {
         Self {
             findings: Vec::new(),
+            bad_records: Vec::new(),
+            held: BTreeSet::new(),
             more: false,
+            more_bad_records: false,
             met: 0,
             reaching: 0,
             bad_content: RangesMet::new(),
@@ -681,16 +700,40 @@ impl PassedDeviations {
         &self.findings
     }
 
-    /// Whether a read met another deviation once [`MAX`](Self::MAX) were held.
+    /// Those of [`findings`](Self::findings) that are a record a read rests on and that lies in
+    /// the [`BadRanges`](crate::BadRanges) the reader was opened with. The filesystem may be
+    /// sound there, so a scan of the image names none of them.
+    pub fn bad_records(&self) -> impl Iterator<Item = &Finding> {
+        self.bad_records.iter().map(|&at| &self.findings[at])
+    }
+
+    /// Those of [`findings`](Self::findings) that are the image's own, which a scan of it finds.
+    pub fn of_the_image(&self) -> impl Iterator<Item = &Finding> {
+        let mut bad = self.bad_records.iter().peekable();
+        self.findings
+            .iter()
+            .enumerate()
+            .filter(move |(at, _)| bad.next_if_eq(&at).is_none())
+            .map(|(_, finding)| finding)
+    }
+
+    /// Whether a read met another deviation once as many of its kind were held as are.
     #[must_use]
     pub fn has_more(&self) -> bool {
-        self.more
+        self.more || self.more_bad_records
+    }
+
+    /// Whether a read met another of [`bad_records`](Self::bad_records) once
+    /// [`MAX_BAD_RECORDS`](Self::MAX_BAD_RECORDS) were held.
+    #[must_use]
+    pub fn has_more_bad_records(&self) -> bool {
+        self.more_bad_records
     }
 
     /// Whether the reads met none, and took nothing from the bytes the reader was told are bad.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.findings.is_empty() && !self.more && self.bad_bytes.is_empty()
+        self.findings.is_empty() && !self.has_more() && self.bad_bytes.is_empty()
     }
 
     /// The parts of a file that the last read of a file's content took from the
@@ -749,7 +792,6 @@ impl PassedDeviations {
 
     /// The first listed bytes of the image that the read of content in progress, or the last
     /// one, took any of it from.
-    #[cfg(any(feature = "ext", feature = "btrfs"))]
     pub(crate) fn content_from(&self) -> Option<&BadRange> {
         self.content_from.as_ref()
     }
@@ -764,6 +806,23 @@ impl PassedDeviations {
     ))]
     pub(crate) fn take_listed(&mut self, range: &BadRange) {
         self.bad_bytes.add(range);
+    }
+
+    /// The first [`MAX`](Self::MAX) of `met`, and whether there were more: for a read that an image
+    /// can ask for the same ranges again and again.
+    /// [`leave_listed`](Self::leave_listed) is what says there were.
+    #[cfg(any(feature = "fat", feature = "exfat"))]
+    pub(crate) fn first_listed(met: impl Iterator<Item = BadRange>) -> (Vec<BadRange>, bool) {
+        let mut met: Vec<BadRange> = met.take(Self::MAX + 1).collect();
+        let more = met.len() > Self::MAX;
+        met.truncate(Self::MAX);
+        (met, more)
+    }
+
+    /// Record that a read rested on listed bytes that [`bad_bytes`](Self::bad_bytes) does not hold.
+    #[cfg(any(feature = "fat", feature = "exfat"))]
+    pub(crate) fn leave_listed(&mut self) {
+        self.bad_bytes.leave_more();
     }
 
     /// Hold a read that gives the `length` bytes `at` bytes into the filesystem as a file's own
@@ -869,15 +928,8 @@ impl PassedDeviations {
     /// error where the policy refuses it, and otherwise one the read goes on past, recorded here.
     /// `unit` is the filesystem's addressing unit, as [`Deviation::to_finding`] takes it.
     ///
-    /// A FAT and an exFAT reader judge every deviation through it, and the others the records they
-    /// find in listed bytes.
-    #[cfg(any(
-        feature = "ext",
-        feature = "fat",
-        feature = "exfat",
-        feature = "btrfs",
-        feature = "apfs"
-    ))]
+    /// A FAT and an exFAT reader judge every deviation through it.
+    #[cfg(any(feature = "fat", feature = "exfat"))]
     pub(crate) fn hold<E>(
         &mut self,
         policy: crate::ReadPolicy,
@@ -920,7 +972,10 @@ impl PassedDeviations {
             range: first.clone(),
         });
         let anomaly = described(&err);
-        self.hold(policy, err, &anomaly, unit)?;
+        if policy.is_fatal(anomaly.severity()) {
+            return Err(err);
+        }
+        self.note_as(anomaly.to_finding(unit), true);
         for range in met {
             self.take_listed(range);
         }
@@ -993,16 +1048,47 @@ impl PassedDeviations {
         feature = "apfs"
     ))]
     pub(crate) fn note(&mut self, finding: Finding) {
+        self.note_as(finding, false);
+    }
+
+    /// [`note`](Self::note), for a finding that is a record in listed bytes where `listed` says
+    /// so.
+    #[cfg(any(
+        feature = "ext",
+        feature = "fat",
+        feature = "exfat",
+        feature = "btrfs",
+        feature = "apfs"
+    ))]
+    fn note_as(&mut self, finding: Finding, listed: bool) {
         if !crate::ReadPolicy::Strict.is_fatal(finding.severity) {
             return;
         }
         self.met = self.met.saturating_add(1);
-        if self.more || self.findings.contains(&finding) {
+        let listing = self.bad_records.len();
+        let (more, held, most) = if listed {
+            (&mut self.more_bad_records, listing, Self::MAX_BAD_RECORDS)
+        } else {
+            (&mut self.more, self.findings.len() - listing, Self::MAX)
+        };
+        if *more {
             return;
         }
-        if self.findings.len() == Self::MAX {
-            self.more = true;
+        let told = (
+            finding.detail.clone(),
+            finding.offset,
+            finding.coordinates.clone(),
+        );
+        if self.held.contains(&told) {
             return;
+        }
+        if held == most {
+            *more = true;
+            return;
+        }
+        self.held.insert(told);
+        if listed {
+            self.bad_records.push(self.findings.len());
         }
         self.findings.push(finding);
     }
@@ -1628,6 +1714,21 @@ mod tests {
         passed.note(at(u64::MAX));
         assert_eq!(passed.findings().len(), PassedDeviations::MAX);
         assert!(passed.has_more() && !passed.is_empty());
+
+        // Records in listed bytes have a bound of their own, and are told from the image's.
+        for block in 0..=PassedDeviations::MAX as u64 {
+            passed.note_as(at(1 << 32 | block), true);
+        }
+        assert_eq!(passed.bad_records().count(), PassedDeviations::MAX + 1);
+        assert_eq!(passed.of_the_image().count(), PassedDeviations::MAX);
+        assert!(passed.of_the_image().all(|f| f.coordinates[0].1 < 1 << 32));
+        assert!(!passed.has_more_bad_records());
+        for block in 0..=PassedDeviations::MAX_BAD_RECORDS as u64 {
+            passed.note_as(at(1 << 33 | block), true);
+        }
+        let held = passed.bad_records().count();
+        assert_eq!(held, PassedDeviations::MAX_BAD_RECORDS);
+        assert!(passed.has_more_bad_records());
     }
 
     #[test]

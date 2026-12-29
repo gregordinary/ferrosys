@@ -798,10 +798,19 @@ fn a_descriptor_is_read_from_the_copy_the_list_leaves() {
             .policy(ReadPolicy::Lenient)
             .superblock(copy)
             .bad_ranges(listed(bad));
-        let mut reader = Reader::open_with(Cursor::new(&image[..]), &options).expect("open");
-        entries(&mut reader, &mut BTreeMap::new()).expect("the tree reads");
-        let passed = reader.passed_deviations();
-        (passed.spared_bytes().bytes(), passed.bad_bytes().bytes())
+        let read = |scans: bool| {
+            let mut reader = Reader::open_with(Cursor::new(&image[..]), &options).expect("open");
+            if scans {
+                let _ = reader.scan();
+            }
+            entries(&mut reader, &mut BTreeMap::new()).expect("the tree reads");
+            let passed = reader.passed_deviations();
+            (passed.spared_bytes().bytes(), passed.bad_bytes().bytes())
+        };
+        // A scan reads the image as it stands, and leaves the reads after it to the list.
+        let is = read(false);
+        assert_eq!(read(true), is, "after a scan");
+        is
     };
     assert_eq!(read(&[]), (0, 0));
     // The first group's descriptor, in the first table, and then in every table there is.
@@ -1506,15 +1515,136 @@ fn what_the_second_fat_was_read_in_place_of_is_counted() {
     assert!(!volume.volume_dirty() && !volume.media_failure());
 
     // A scan says what the first table holds, which a list does not change.
-    image = kept;
-    image[sector(1)].fill(0);
-    let scanned = |bad: &[(u64, u64)]| {
-        let mut volume = open_fat(&image, ReadPolicy::Lenient, bad).expect("open");
-        volume.scan().anomalies().to_vec()
+    for blank in [0, 1] {
+        image = kept.clone();
+        image[sector(blank)].fill(0);
+        let scanned = |bad: &[(u64, u64)]| {
+            let mut volume = open_fat(&image, ReadPolicy::Lenient, bad).expect("open");
+            volume.scan().anomalies().to_vec()
+        };
+        let found = scanned(&[]);
+        assert!(found.len() > 1, "{found:?}");
+        let bad = [(sector(blank).start as u64, SECTOR as u64)];
+        assert_eq!(scanned(&bad), found, "sector {blank}");
+    }
+}
+
+/// A sector of the first table that the source fails in is not read where the list has it, whether
+/// for an entry, for the volume's state, or to hold the second table to the first.
+#[test]
+fn a_listed_sector_of_the_first_fat_that_does_not_read_costs_nothing() {
+    let image = fat16();
+    let table = tables(&image)[0].start;
+    let sound = fat(&image, ReadPolicy::Strict, &[]).expect("it reads");
+    // In front of the volume, what puts the table's first sector where a block begins.
+    let base = util::BAD_BLOCK as usize - table;
+    let mut disk = vec![0; base];
+    disk.extend(&image);
+    for block in [1, 2, 3] {
+        let bad = [(block * util::BAD_BLOCK, util::BAD_BLOCK)];
+        for policy in [ReadPolicy::Lenient, ReadPolicy::Strict] {
+            let (source, _) = util::BadBlock::new(Cursor::new(&disk[..]), Some(block));
+            let options = fat::OpenOptions::new()
+                .base(base as u64)
+                .policy(policy)
+                .bad_ranges(listed(&bad));
+            let mut volume = fat::Reader::open_with(source, &options)
+                .unwrap_or_else(|e| panic!("block {block}, {policy:?}: {e}"));
+            let given = entries(&mut volume, &mut BTreeMap::new());
+            let given = given.unwrap_or_else(|e| panic!("block {block}, {policy:?}: {e}"));
+            assert_eq!(given, sound.entries, "block {block}, {policy:?}");
+            assert!(volume.passed_deviations().is_empty());
+        }
+    }
+}
+
+/// What a file's chain was followed through is not said of the next file read, where that has no
+/// chain to follow.
+#[test]
+fn what_one_files_chain_rests_on_is_not_held_against_the_next() {
+    let image = fat16();
+    let link = {
+        let mut volume = open_fat(&image, ReadPolicy::Strict, &[]).expect("open");
+        let long = clusters(&mut volume, "/long");
+        link(&volume, long[3])
     };
-    let found = scanned(&[]);
-    assert!(found.len() > 1, "{found:?}");
-    assert_eq!(scanned(&[(first + SECTOR as u64, SECTOR as u64)]), found);
+    let mut volume =
+        open_fat(&image, ReadPolicy::Lenient, &in_both(&image, link, 2)).expect("open");
+    let mut next = volume.lookup(b"/short").expect("a file");
+    let past = volume.layout().clusters + 2;
+    for storage in [fat::Storage::Chain(past), fat::Storage::None] {
+        let long = volume.lookup(b"/long").expect("a file");
+        volume.read_data(&long).expect("its content");
+        assert!(!volume.passed_deviations().bad_content().is_empty());
+        next.storage = storage;
+        volume.read_data(&next).expect("zeros");
+        let doubted = volume.passed_deviations().bad_content();
+        assert!(doubted.is_empty(), "{storage:?}: {doubted:?}");
+    }
+
+    let image = fragmented(exfat_volume());
+    let places = Places::of(&image);
+    let mut volume = open_exfat(&image, ReadPolicy::Strict, &[]).expect("open");
+    let long = volume.lookup(b"/long").expect("a file");
+    let start = long.storage.first_cluster().expect("a cluster");
+    let link = places.link(places.chain(&image, start)[3]) as u64;
+    let mut volume = open_exfat(&image, ReadPolicy::Lenient, &[(link, 4)]).expect("open");
+    let mut next = volume.lookup(b"/short").expect("a file");
+    volume.read_data(&long).expect("its content");
+    assert!(!volume.passed_deviations().bad_content().is_empty());
+    next.storage = exfat::Storage::Chain(places.0.cluster_count + 2);
+    volume.read_data(&next).expect("zeros");
+    let doubted = volume.passed_deviations().bad_content();
+    assert!(doubted.is_empty(), "{doubted:?}");
+}
+
+/// Of many ranges in what a volume says is free, a read of the deleted files keeps the first, and
+/// its account says that there are more.
+#[test]
+fn an_account_of_a_deleted_file_says_where_it_holds_fewer_ranges_than_there_are() {
+    // Every other byte of what says that the clusters of `/long` are free.
+    let every_other = |at: u64, len: u64| (0..len).step_by(2).map(move |n| (at + n, 1));
+    let image = deleted(fat16(), &[("/long", b"LONG       ")]);
+    let first = {
+        let mut volume = open_fat(&image, ReadPolicy::Strict, &[]).expect("open");
+        let walk = volume.walk_deleted().expect("a walk");
+        let run = walk.entries()[0].entry.run.expect("a run");
+        assert_eq!(run.clusters, 293);
+        link(&volume, run.first)
+    };
+    for (len, more) in [(2 * 293, true), (100, false)] {
+        let [here, there] = in_both(&image, first, len);
+        let bad: Vec<_> = [here, there]
+            .into_iter()
+            .flat_map(|(at, len)| every_other(at, len))
+            .collect();
+        let mut volume = open_fat(&image, ReadPolicy::Lenient, &bad).expect("open");
+        volume.walk_deleted().expect("a walk");
+        let met = volume.passed_deviations().bad_bytes();
+        assert_eq!(met.has_more(), more, "{len} bytes");
+        assert_eq!(met.len() as u64, (len / 2).min(100), "{len} bytes");
+    }
+
+    // A bit a cluster, so a file of 1,600 clusters and more.
+    let size = 8 << 20;
+    let tree = TreeBuilder::new().file("/long", vec![7; 1 << 20], Metadata::new(0o644, TIME));
+    let plan = exfat::PlanRequest::new(size).cluster_size(exfat::ClusterSize::Bytes(512));
+    let options = exfat::FormatOptions::new(0x1234_abcd).plan(plan);
+    let image = exfat::format(tree, size, options).expect("format");
+    let image = exfat_without(image.into_bytes(), &["long"]);
+    let places = Places::of(&image);
+    let mut volume = open_exfat(&image, ReadPolicy::Strict, &[]).expect("open");
+    let walk = volume.walk_deleted().expect("a walk");
+    let run = walk.entries()[0].entry.run.expect("a run");
+    let at = places.cluster(places.0.bitmap_cluster) as u64 + u64::from(run.first - 2) / 8;
+    for (len, more) in [(2 * 110, true), (100, false)] {
+        let bad: Vec<_> = every_other(at, len).collect();
+        let mut volume = open_exfat(&image, ReadPolicy::Lenient, &bad).expect("open");
+        volume.walk_deleted().expect("a walk");
+        let met = volume.passed_deviations().bad_bytes();
+        assert_eq!(met.has_more(), more, "{len} bytes");
+        assert_eq!(met.len() as u64, (len / 2).min(100), "{len} bytes");
+    }
 }
 
 /// A FAT12 entry whose two bytes are in two sectors is read from a copy that has both.
@@ -2287,6 +2417,11 @@ fn btrfs(image: &[u8], policy: ReadPolicy, bad: &[(u64, u64)]) -> Result<Whole, 
 /// A btrfs filesystem of tree blocks of `node` bytes, its metadata kept `metadata`, with one of
 /// everything a record of its own is kept for and a subvolume.
 fn btrfs_volume(node: u32, metadata: btrfs::Profile) -> Vec<u8> {
+    btrfs_volume_of(tree(), node, metadata)
+}
+
+/// [`btrfs_volume`], of the files of `tree`.
+fn btrfs_volume_of(tree: TreeBuilder, node: u32, metadata: btrfs::Profile) -> Vec<u8> {
     let size = 256 << 20;
     let plan = btrfs::PlanRequest::new(size)
         .node_size(btrfs::NodeSize::Bytes(node))
@@ -2294,7 +2429,7 @@ fn btrfs_volume(node: u32, metadata: btrfs::Profile) -> Vec<u8> {
     let options = btrfs::FormatOptions::new([0x22; 16], TIME)
         .plan(plan)
         .subvolume(btrfs::SubvolumeRequest::new("/inner/most", [0x44; 16]));
-    let image = btrfs::format(tree(), size, options).expect("format");
+    let image = btrfs::format(tree, size, options).expect("format");
     image.into_bytes()
 }
 
@@ -2589,7 +2724,30 @@ fn a_btrfs_block_the_list_left_unreadable_is_named_by_the_list() {
 /// doubt by the listed bytes under it.
 #[test]
 fn what_an_unreadable_btrfs_block_kept_from_a_file_is_in_doubt() {
-    let mut image = util::unsparse(include_bytes!("fixtures/btrfs-kernel-inline.sparse"));
+    let kernels = [
+        &include_bytes!("fixtures/btrfs-kernel-inline.sparse")[..],
+        include_bytes!("fixtures/btrfs-kernel-unclean.sparse"),
+    ];
+    for sparse in kernels {
+        zeros_are_in_doubt(util::unsparse(sparse));
+    }
+    // The attributes fill the block that holds the file's inode, so the record of its run is in
+    // another.
+    let mut tree = tree().file("/zzz", vec![b'z'; 40_000], Metadata::new(0o644, TIME));
+    for name in ["user.a", "user.b", "user.c", "user.d"] {
+        tree = tree.xattr(name, vec![b'v'; 1500]);
+    }
+    let image = btrfs_volume_of(tree, 4096, btrfs::Profile::Single);
+    let changed = zeros_are_in_doubt(image);
+    assert!(
+        changed >= 40_000,
+        "a file was read past a block it needed: {changed}"
+    );
+}
+
+/// How many bytes of the files of `image` a block that does not read turned to zeros, each held
+/// to being in doubt.
+fn zeros_are_in_doubt(mut image: Vec<u8>) -> usize {
     let read = |image: &[u8], bad: &[(u64, u64)]| btrfs(image, ReadPolicy::Lenient, bad);
     let sound = read(&image, &[]).expect("the image reads");
     let mut changed = 0;
@@ -2613,7 +2771,7 @@ fn what_an_unreadable_btrfs_block_kept_from_a_file_is_in_doubt() {
             }
         }
     }
-    assert!(changed > 0, "a file was read past a block it needed");
+    changed
 }
 
 /// Metadata kept twice is read from the copy the list leaves, under either policy, and so is the
@@ -2651,6 +2809,24 @@ fn a_btrfs_record_is_read_from_the_copy_the_list_leaves() {
         assert!(said[0].1.contains(&named), "{said:?}");
         assert!(btrfs(&image, ReadPolicy::Strict, &both).is_err());
     }
+
+    // A listed copy that holds nothing, as an imager leaves a sector it could not read, is not one
+    // that the filesystem is missing. One that is not listed is.
+    for (n, at) in [64 << 10, 64 << 20].into_iter().enumerate() {
+        let mut blank = image.clone();
+        blank[at..][..4096].fill(0);
+        let list = [(at as u64, 4096)];
+        for policy in [ReadPolicy::Strict, ReadPolicy::Lenient] {
+            let mut reader = open_btrfs(&blank, policy, &list).expect("open");
+            entries(&mut reader, &mut Parts::new()).expect("the tree reads");
+            let passed = reader.passed_deviations();
+            assert!(passed.is_empty(), "copy {n}: {:?}", passed.findings());
+            assert_eq!(passed.spared_bytes().bytes(), [4096, 0][n], "copy {n}");
+            assert!(!reader.scan().is_clean(), "a scan is of the image");
+        }
+        assert_eq!(said_of_btrfs(&blank, &[]).0.len(), 1, "copy {n}");
+        assert!(btrfs(&blank, ReadPolicy::Strict, &[]).is_err());
+    }
 }
 
 /// A directory's entries are each kept twice, and the second copy is what a listing is checked
@@ -2676,6 +2852,104 @@ fn a_btrfs_directory_is_listed_where_the_copies_it_is_checked_against_do_not_rea
         let found = given.said.iter().any(|said| said.contains("tree block"));
         assert!(found, "{:?}", given.said);
         assert!(btrfs(&damaged, ReadPolicy::Strict, bad).is_err());
+        // Each of them is found by its path as well.
+        let mut reader = open_btrfs(&damaged, ReadPolicy::Lenient, bad).expect("open");
+        for path in sound.entries.keys() {
+            let found = reader.lookup_no_follow(path.as_bytes());
+            assert!(found.is_ok(), "{path}: {found:?}");
+        }
+        let absent = reader.lookup(b"/many/nothing of the name");
+        assert!(matches!(absent, Err(btrfs::ReadError::NotFound { .. })));
+    }
+}
+
+/// The blocks of `image` whose items are each of `tree` and of a kind that `kinds` has.
+fn leaves_of(image: &[u8], tree: u64, kinds: &[u8]) -> Vec<Range<usize>> {
+    let held = items(image);
+    let mut blocks = util::btrfs_blocks(image);
+    blocks.retain(|block| {
+        let mut within = held.iter().filter(|(.., at)| block.contains(&at.start));
+        within.clone().next().is_some()
+            && within.all(|(owner, (_, kind, _), _)| *owner == tree && kinds.contains(kind))
+    });
+    blocks
+}
+
+/// The checksums of a file's bytes are records apart from them, so one that does not read leaves
+/// nothing to hold the bytes to and takes none of them.
+#[test]
+fn a_btrfs_file_is_given_where_the_record_of_its_checksums_does_not_read() {
+    let image = btrfs_volume(4096, btrfs::Profile::Single);
+    let sound = btrfs(&image, ReadPolicy::Lenient, &[]).expect("it reads");
+    let leaves = leaves_of(&image, 7, &[EXTENT_CSUM]);
+    assert!(!leaves.is_empty());
+    let mut damaged = image;
+    for leaf in &leaves {
+        damaged[leaf.start + 200] ^= 1;
+    }
+    let mut reader = open_btrfs(&damaged, ReadPolicy::Lenient, &[]).expect("open");
+    let given = entries(&mut reader, &mut Parts::new()).expect("it reads");
+    assert!(given == sound.entries);
+    let said = findings(reader.passed_deviations());
+    let long = said.iter().find(|(_, detail)| {
+        detail.contains("the record of the checksum of the data at") && detail.contains("inode")
+    });
+    assert_eq!(long.expect("it is said").0, "data", "{said:?}");
+    let unverified = reader.unverified_data();
+    assert!(unverified.count() > 0, "no byte was held to a checksum");
+    let strict = btrfs(&damaged, ReadPolicy::Strict, &[]).err();
+    assert!(strict.expect("it is refused").contains("checksum"));
+}
+
+/// A block of a file's extended attributes that does not read costs a lenient read the attributes
+/// in it, and no more of the file or of the tree.
+#[test]
+fn a_btrfs_file_is_given_where_a_block_of_its_attributes_does_not_read() {
+    let size = 128 << 20;
+    let meta = || Metadata::new(0o644, TIME);
+    let names: Vec<String> = (0..6).map(|n| format!("user.attribute{n}")).collect();
+    let mut tree = TreeBuilder::new()
+        .file("/before", b"one".to_vec(), meta())
+        .file("/bearing", b"two".to_vec(), meta());
+    for name in &names {
+        tree = tree.xattr(name.as_bytes(), vec![b'v'; 1500]);
+    }
+    let tree = tree.file("/past", b"three".to_vec(), meta());
+    let plan = btrfs::PlanRequest::new(size)
+        .node_size(btrfs::NodeSize::Bytes(4096))
+        .metadata_profile(btrfs::Profile::Single);
+    let options = btrfs::FormatOptions::new([0x22; 16], TIME).plan(plan);
+    let image = btrfs::format(tree, size, options)
+        .expect("format")
+        .into_bytes();
+    let leaves = leaves_of(&image, FS_TREE, &[XATTR]);
+    assert!(!leaves.is_empty(), "a leaf of attributes alone");
+
+    let held = |image: &[u8]| {
+        let mut reader = open_btrfs(image, ReadPolicy::Lenient, &[]).expect("open");
+        let node = reader.lookup(b"/bearing").expect("the file");
+        let held = reader.xattrs(&node).expect("those that read");
+        (held.len(), findings(reader.passed_deviations()))
+    };
+    assert_eq!(held(&image), (names.len(), vec![]));
+    for leaf in leaves {
+        let mut damaged = image.clone();
+        damaged[leaf.start + 200] ^= 1;
+        let given = btrfs(&damaged, ReadPolicy::Lenient, &[]).expect("it reads");
+        let content = |path: &str| given.entries[path].1.clone();
+        assert_eq!(content("/before"), b"one");
+        assert_eq!(content("/bearing"), b"two");
+        assert_eq!(content("/past"), b"three");
+        let (left, said) = held(&damaged);
+        assert!(left < names.len());
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(
+            said[0]
+                .1
+                .ends_with("; the attributes that do not read are left out"),
+            "{said:?}"
+        );
+        assert!(btrfs(&damaged, ReadPolicy::Strict, &[]).is_err());
     }
 }
 

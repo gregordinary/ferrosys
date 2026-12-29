@@ -366,8 +366,8 @@ This crate reads a whole btrfs, and writes one from a source tree:
 
 This crate reads an APFS container, and writes one from a source tree:
 
-- **A container of volumes**. `Container` gives you the newest complete checkpoint, the object map,
-  and every volume the container lists. `Reader` reads one volume as files. Choose the volume by
+- **A container of volumes**. `Container` gives you the checkpoint that macOS mounts, the object
+  map, and every volume the container lists. `Reader` reads one volume as files. Choose the volume by
   name, slot, or identifier. Each volume is a separate filesystem, so you read one at a time.
 - **Verified objects**. The reader recomputes each object's checksum from the bytes that came off
   the source. It also checks the object's type, its identifier, and the transaction that wrote it

@@ -277,6 +277,8 @@ All of them are written by hand:
 - `past-the-end`: a range that goes past that byte.
 - `long-line`: a comment as long as a line can be, and one that is a byte longer.
 - `words`: ranges under one word more than a list can use.
+- `comments`: a comment with bytes that are not text, and one as long as a line can be that ends in a
+  carriage return and a newline.
 
 ### Archive seed
 

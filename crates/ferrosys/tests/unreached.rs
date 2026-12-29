@@ -694,23 +694,42 @@ fn a_slot_its_groups_descriptor_says_was_never_given_out_holds_no_file() {
     assert!(counted > 0 && flagged > 0, "{counted} and {flagged}");
 }
 
+/// A directory's size says how many blocks it has, and what names it holds is in the blocks
+/// themselves. One that is as large as the filesystem takes no name from a search.
 #[test]
-fn directories_that_claim_more_blocks_than_there_are_are_passed_over() {
+fn a_directorys_size_past_its_blocks_costs_no_name() {
     let image = own(Profile::Ext2);
-    // Sixteen thousand blocks, and three directories of ten thousand each.
-    let mut damaged = image.clone();
-    for path in ["/a", "/a/b", "/other"] {
-        let at = record(&image, number(&image, path)).start;
-        damaged[at + 4..at + 8].copy_from_slice(&(10_000u32 << 10).to_le_bytes());
+    let resized = |paths: &[(&str, u32)]| {
+        let mut resized = image.clone();
+        for &(path, blocks) in paths {
+            let at = record(&image, number(&image, path)).start;
+            resized[at + 4..at + 8].copy_from_slice(&(blocks << 10).to_le_bytes());
+        }
+        resized
+    };
+    // Sixteen thousand blocks. The root's size alone passes them, and so do the others together.
+    for sizes in [
+        &[("/", 20_000)][..],
+        &[("/a", 10_000), ("/a/b", 10_000), ("/other", 10_000)],
+    ] {
+        let damaged = resized(sizes);
+        let mut reader = lenient(&damaged).expect("open");
+        let mut tree = reader.unreached().expect("a lenient read");
+        assert_eq!(view(&mut tree), BTreeMap::new(), "{sizes:?}");
+        assert!(!tree.passed_deviations().is_empty());
+
+        // With the root's block lost as well, all that was below it is there by name.
+        let lost = block_of(&image, "/").expect("a block");
+        let (mut without, mut damaged) = (lose(&image, lost.clone()), lose(&damaged, lost));
+        let names = |image: &mut Vec<u8>| -> Vec<String> {
+            let mut reader = lenient(image).expect("open");
+            let mut tree = reader.unreached().expect("a lenient read");
+            view(&mut tree).into_keys().collect()
+        };
+        let held = names(&mut without);
+        assert!(held.len() > 5, "{held:?}");
+        assert_eq!(names(&mut damaged), held, "{sizes:?}");
     }
-    let mut reader = lenient(&damaged).expect("open");
-    let tree = reader.unreached().expect("a lenient read");
-    let passed = tree.passed_deviations().findings();
-    let over = passed
-        .iter()
-        .filter(|f| f.detail.contains("claim more blocks"))
-        .count();
-    assert!(over >= 1, "{passed:?}");
 }
 
 #[test]

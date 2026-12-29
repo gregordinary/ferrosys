@@ -892,6 +892,47 @@ fn every_copy_the_usual_layouts_place_is_found_and_opens_its_filesystem() {
     });
 }
 
+/// Where the last group would be too short to hold its tables, the pinned `mke2fs` makes every
+/// group shorter, so the copies are not where a full group's are.
+#[test]
+fn the_copies_of_a_filesystem_with_shortened_groups_are_found() {
+    if !available("mke2fs") {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("short.img");
+    let mut lengths = Vec::new();
+    for (kib, copies_held) in [(131_076u64, 1), (133_120, 1), (262_148, 1), (393_220, 2)] {
+        let size = kib * 1024;
+        let _ = std::fs::remove_file(&path);
+        std::fs::File::create(&path)
+            .and_then(|file| file.set_len(size))
+            .expect("a sparse file");
+        let out = tool("mke2fs")
+            .args(["-q", "-F", "-t", "ext4", "-b", "4096", "-L", "short"])
+            .args(["-E", "lazy_itable_init=1,lazy_journal_init=1"])
+            .arg(&path)
+            .output()
+            .expect("spawn mke2fs");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{kib} KiB: {said}");
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("open");
+        let sb = Reader::open(&file).expect("open").superblock().clone();
+        lengths.push(sb.blocks_per_group);
+        let expected = copies(&mut file, &sb);
+        assert_eq!(expected.len(), copies_held, "{kib} KiB: {expected:?}");
+        file.seek(std::io::SeekFrom::Start(0)).expect("seek");
+        std::io::Write::write_all(&mut file, &[LOST; 8192]).expect("write");
+        let lost = found(&file);
+        assert_eq!(places(&lost), [("short".to_string(), expected)]);
+    }
+    assert!(lengths.iter().all(|&l| l < 32768), "{lengths:?}");
+}
+
 #[test]
 fn a_filesystem_a_kernel_grew_is_one_filesystem_by_every_copy() {
     let dir = tempfile::tempdir().expect("temp dir");

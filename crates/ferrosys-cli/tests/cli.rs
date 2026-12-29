@@ -12936,6 +12936,15 @@ fn extract_unreached_reads_what_a_lost_directory_held() {
         "{stat}"
     );
 
+    // The root is this tree's own, and is recorded as the caller says.
+    let assumed = ["--assume-owner", "7:8", "--assume-modes", "600:711"];
+    let root = ["extract", l, "--unreached", "--stat", "/", "--json"];
+    let out = run(&[&root[..], &assumed].concat());
+    let stat = String::from_utf8(out.stdout).expect("text");
+    for field in [r#""mode_octal":"0711""#, r#""uid":7,"#, r#""gid":8,"#] {
+        assert!(stat.contains(field), "{field}: {stat}");
+    }
+
     // A manifest of the tree, held to by a second run, and the document's own account.
     let manifest = at(&dir, "unreached.jsonl");
     let m = manifest.to_str().expect("a text path");
@@ -13827,6 +13836,88 @@ fn a_file_read_from_bad_ranges_is_named_with_its_parts_in_every_family() {
         assert_eq!(status, DEVIATED, "{family}: {said}");
         assert!(!said.contains("differs"), "{family}: {said}");
     }
+}
+
+#[test]
+fn every_directory_a_bad_range_is_in_is_named_however_many_there_are() {
+    // More than a run names of what an image itself holds, for which it points at `inspect`.
+    let dir = scratch();
+    let mut tree = Vec::new();
+    for n in 0..40 {
+        tree.push((format!("dir{n:02}/"), Vec::new()));
+        tree.push((format!("dir{n:02}/within-{n:02}"), b"text".to_vec()));
+    }
+    let tree: Vec<(&str, Vec<u8>)> = tree.iter().map(|(n, b)| (&n[..], b.clone())).collect();
+    let archive = at(&dir, "dirs.tar");
+    std::fs::write(&archive, archive_of(&tree)).expect("write");
+    let (family, options) = &every_family()[0];
+    let image = at(&dir, "dirs.img");
+    assert_eq!(
+        code(&format_with(family, options, &archive, &[], &image)),
+        OK
+    );
+    let bytes = std::fs::read(&image).expect("read");
+    let mut list = String::new();
+    for n in 0..40 {
+        let name = format!("within-{n:02}");
+        let found = bytes.windows(name.len()).position(|w| w == name.as_bytes());
+        list += &format!("{} 9 failed\n", found.expect("the directory's block"));
+    }
+    let bad = at(&dir, "dirs.bad");
+    std::fs::write(&bad, list).expect("write");
+    let (i, l) = (image.to_str().expect("text"), bad.to_str().expect("text"));
+    let out = run(&["extract", i, "--bad-ranges", l, "--list"]);
+    assert_eq!(code(&out), DEVIATED);
+    let said = String::from_utf8_lossy(&out.stderr);
+    for n in 0..40 {
+        assert!(said.contains(&format!("/dir{n:02}: ")), "{n}: {said}");
+    }
+    assert!(!said.contains("inspect"), "{said}");
+}
+
+#[test]
+fn a_file_of_more_bad_ranges_than_a_run_holds_is_named_and_recorded_whole() {
+    let dir = scratch();
+    let body = |salt: u32| -> Vec<u8> {
+        (0..60_000u32)
+            .flat_map(|n| (n.wrapping_mul(2_654_435_761) ^ salt).to_le_bytes())
+            .collect()
+    };
+    let files = [("a.bin", body(1)), ("b.bin", body(2))];
+    let archive = at(&dir, "two.tar");
+    std::fs::write(&archive, archive_of(&files)).expect("write");
+    let (family, options) = &every_family()[1];
+    let image = at(&dir, "two.img");
+    assert_eq!(
+        code(&format_with(family, options, &archive, &[], &image)),
+        OK
+    );
+    // As many ranges in the first file as a run holds of all of them, and one in the second.
+    let bytes = std::fs::read(&image).expect("read");
+    let [first, second] = [0, 1].map(|n: usize| stored_at(&bytes, &files[n].1, 1024) - 1024);
+    let mut list = format!("{second} 1 failed\n");
+    for n in 0..100_000 {
+        list += &format!("{} 1 failed\n", first + 2 * n);
+    }
+    let bad = at(&dir, "two.bad");
+    std::fs::write(&bad, list).expect("write");
+    let (i, l) = (image.to_str().expect("text"), bad.to_str().expect("text"));
+
+    // The bound is on what the files declare, and the ranges are found by reading them: a run
+    // that begins under it ends under it.
+    let manifest = at(&dir, "two.manifest");
+    let m = manifest.to_str().expect("text");
+    let held = ["--max-total-bytes", "1000000", "--manifest", m];
+    for how in [&["--to-tar", "-"][..], &held] {
+        let out = run(&[&["extract", i, "--bad-ranges", l][..], how].concat());
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(code(&out), DEVIATED, "{said}");
+        assert!(said.contains("and 99996 more parts"), "{said}");
+        let other = "/b.bin: read from bad ranges: parts that a manifest names";
+        assert!(said.contains(other), "{said}");
+    }
+    let recorded = std::fs::read_to_string(&manifest).expect("read");
+    assert_eq!(recorded.matches(r#""why":"failed""#).count(), 100_001);
 }
 
 #[test]

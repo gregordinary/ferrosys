@@ -22,29 +22,29 @@
 #
 # format: <key>|<floor>
 
-# cargo test --workspace --all-features --profile ci --no-fail-fast  (3222 today)
-workspace|3061
+# cargo test --workspace --all-features --profile ci --no-fail-fast  (3233 today)
+workspace|3071
 
 # the same command inside a relatime mount namespace, less the namespace artifacts
-# preflight skips there  (3218 today)
-relatime|3058
+# preflight skips there  (3229 today)
+relatime|3067
 
 # cargo test -p ferrosys --no-default-features --lib  (193 today)
 base-lib|183
 
-# cargo test -p ferrosys --lib  (1699 today)
+# cargo test -p ferrosys --lib  (1701 today)
 default-lib|1616
 
-# cargo test -p ferrosys --no-default-features --features ext --lib  (832 today)
-ext-only|790
+# cargo test -p ferrosys --no-default-features --features ext --lib  (833 today)
+ext-only|791
 
-# cargo test -p ferrosys --no-default-features --features fat --lib  (522 today)
+# cargo test -p ferrosys --no-default-features --features fat --lib  (523 today)
 fat-only|496
 
-# cargo test -p ferrosys --no-default-features --features fat,dir --lib  (555 today)
+# cargo test -p ferrosys --no-default-features --features fat,dir --lib  (556 today)
 fat-dir|528
 
-# cargo test -p ferrosys --no-default-features --features exfat --lib  (489 today)
+# cargo test -p ferrosys --no-default-features --features exfat --lib  (490 today)
 exfat-only|465
 
 # cargo test -p ferrosys --no-default-features --features btrfs --lib  (594 today)
@@ -54,9 +54,9 @@ btrfs-only|567
 # cargo test -p ferrosys --no-default-features --features btrfs,zlib,lzo,zstd --lib  (620 today)
 btrfs-decoders|592
 
-# cargo test -p ferrosys --no-default-features --features apfs --lib  (588 today)
+# cargo test -p ferrosys --no-default-features --features apfs --lib  (589 today)
 apfs-only|561
 
 # the same with its decoders, where a compressed file is read rather than refused
-# cargo test -p ferrosys --no-default-features --features apfs,zlib,lzvn,lzfse,lzbitmap --lib  (624 today)
+# cargo test -p ferrosys --no-default-features --features apfs,zlib,lzvn,lzfse,lzbitmap --lib  (625 today)
 apfs-decoders|596

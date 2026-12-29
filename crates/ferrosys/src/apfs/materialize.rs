@@ -2975,6 +2975,7 @@ mod tests {
     use sha2::{Digest, Sha256};
 
     use super::*;
+    use crate::ReadPolicy;
     use crate::SourceEntry;
     use crate::apfs::ondisk::{inode_field, record_kind, verify};
     use crate::apfs::{BlockZero, Container, Reader};
@@ -5171,13 +5172,22 @@ mod tests {
         in_parallel(&sent, |image| {
             let (layout, written) = image.written();
             let blocks = image.sent(&layout, &written);
-            let container = Container::open(Held {
+            let source = Held {
                 size: image.block_size as usize,
                 len: image.bytes,
                 blocks,
                 pos: 0,
-            })
-            .unwrap_or_else(|e| panic!("{}: {e}", image.name));
+            };
+            // Where macOS mounts the older checkpoint, a strict open refuses it in the newest's
+            // place.
+            let policy = if image.expect == Expect::Refuse {
+                ReadPolicy::Lenient
+            } else {
+                ReadPolicy::Strict
+            };
+            let options = crate::OpenOptions::new().policy(policy);
+            let container = Container::open_with(source, &options)
+                .unwrap_or_else(|e| panic!("{}: {e}", image.name));
             let [first, newest] = &layout.checkpoints;
             let passed: Vec<_> = container.passed_over().iter().map(|p| p.reason).collect();
             let refused = match image.change {

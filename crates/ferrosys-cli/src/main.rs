@@ -2078,7 +2078,8 @@ options:
                        has the same under `bad_ranges` in a manifest. The image's bytes are
                        written as they are, and a run that wrote any exits 1. A part stored
                        compressed is named whole. A listing reads no content, so it names no
-                       file for it. The records a file is found by are held to the list as
+                       file for it, but for --list --bodyfile --digest md5, which reads
+                       every file. The records a file is found by are held to the list as
                        well: its directory, its inode or directory entry, the map or the
                        table entries of its content. --strict refuses at the first listed
                        byte a run would take

@@ -373,6 +373,8 @@ enum DataFault {
     Mismatch,
     /// Bytes no checksum is recorded for.
     Unrecorded,
+    /// Bytes for which the record of their checksum does not read.
+    Unread,
     /// Bytes whose first copy was passed over for a later one.
     ReadThrough,
 }
@@ -394,9 +396,19 @@ pub struct UnverifiedData {
     /// The logical address the sector begins at.
     pub logical: u64,
     /// Whether a checksum is recorded for the sector and its bytes do not match it. Where
-    /// this is `false`, the file is one whose data is checksummed and none is recorded for
-    /// the sector.
+    /// this is `false`, the file is one whose data is checksummed, and none is recorded for
+    /// the sector or the record of it does not read.
     pub mismatch: bool,
+}
+
+/// What the checksum tree has for a sector it does not vouch for.
+enum Recorded {
+    /// The checksum the sector's bytes do not match.
+    Field(ChecksumField),
+    /// None.
+    Nothing,
+    /// A record that does not read, and what reading it met.
+    Unread(ReadError),
 }
 
 impl UnverifiedData {
@@ -528,9 +540,17 @@ impl<R: Read + Seek> Reader<R> {
     ) -> Result<Option<T>, ReadError> {
         match self.unasked(check) {
             Ok(found) => Ok(Some(found)),
-            Err(e) if Anomaly::of(&e).is_source_failure() => Err(e),
-            Err(e) => self.volume.pass(e).map(|()| None),
+            Err(e) => self.pass_unread(e).map(|()| None),
         }
+    }
+
+    /// Go on past `err`, which stopped a read of a record that the answer can be given without,
+    /// where the policy does. A source that fails is an error whatever the policy.
+    fn pass_unread(&mut self, err: ReadError) -> Result<(), ReadError> {
+        if Anomaly::of(&err).is_source_failure() {
+            return Err(err);
+        }
+        self.volume.pass(err)
     }
 
     /// `pass`, over the filesystem as it stands: neither held to the ranges the reader was told
@@ -1103,7 +1123,8 @@ impl<R: Read + Seek> Reader<R> {
     /// The entry is found by the name's hash, which is one descent. Where two are found by one
     /// name the directory disagrees with itself about what the name is: a strict read refuses
     /// it, as a listing and a walk refuse a name listed twice, and a lenient read answers with
-    /// the one the directory lists first, which is the one they keep.
+    /// the one the directory lists first, which is the one they keep. Where the item under the
+    /// hash does not read, a lenient read answers from the listing as well.
     ///
     /// # Errors
     ///
@@ -1115,7 +1136,14 @@ impl<R: Read + Seek> Reader<R> {
         if dir.stub {
             return Ok(None);
         }
-        let mut found = self.entries_named(dir.tree, dir.inode, name)?;
+        let mut found = match self.entries_named(dir.tree, dir.inode, name) {
+            Ok(found) => found,
+            Err(e) => {
+                self.pass_unread(e)?;
+                let mut listed = self.listed(dir, None)?.into_iter();
+                return Ok(listed.find(|entry| entry.name == name));
+            }
+        };
         if found.len() > 1 {
             self.volume.pass(ReadError::RepeatedName {
                 tree: dir.tree,
@@ -1279,8 +1307,9 @@ impl<R: Read + Seek> Reader<R> {
     ///
     /// # Errors
     ///
-    /// Whatever a walk of the tree refuses, and under a strict read [`ReadError::BadXattr`]
-    /// where a record does not frame as a name and a value.
+    /// [`ReadError::Io`] where the source fails. Under a strict read, whatever else a walk of the
+    /// tree refuses, and [`ReadError::BadXattr`] where a record does not frame as a name and a
+    /// value.
     pub fn xattrs(&mut self, node: &Node) -> Result<Vec<Xattr>, ReadError> {
         if node.stub {
             return Ok(Vec::new());
@@ -1290,7 +1319,8 @@ impl<R: Read + Seek> Reader<R> {
         let mut out = Vec::new();
         let mut failure = None;
         let (listed, mut met) = (self.volume.asked(), Vec::new());
-        self.volume
+        let walked = self
+            .volume
             .tree(root)
             .for_each_placed_from(from, |key, data, place| {
                 if key.objectid != node.inode || key.kind != ItemType::XATTR_ITEM {
@@ -1312,9 +1342,26 @@ impl<R: Read + Seek> Reader<R> {
                     });
                 }
                 true
-            })?;
+            });
         let what = "an extended attribute";
         self.hold_record_of((node.tree, node.inode), what, &met, None, false)?;
+        if let Err(e) = walked {
+            // A tree block that does not read is the file's loss of what is in it, and of
+            // nothing else.
+            let anomaly = Anomaly::of(&e);
+            if anomaly.is_source_failure() || self.policy().is_fatal(anomaly.severity) {
+                return Err(e);
+            }
+            self.volume.note(&Anomaly {
+                tree: Some(node.tree),
+                detail: format!(
+                    "{}: inode {}: {e}; the attributes that do not read are left out",
+                    tree_name(node.tree),
+                    node.inode
+                ),
+                ..anomaly
+            });
+        }
         if let Some(fault) = failure {
             self.volume.pass(fault)?;
         }
@@ -2740,8 +2787,10 @@ impl<R: Read + Seek> Reader<R> {
             while logical < end {
                 let take = (end - logical).min(buf.len() as u64) as usize;
                 self.volume.read_at(logical, &mut buf[..take])?;
-                if let Some((first, _)) = self.unvouched(node, logical, &buf[..take], 1)?.first() {
-                    return Err(first.refusal());
+                match self.unvouched(node, logical, &buf[..take], 1)?.pop() {
+                    Some((_, Recorded::Unread(e))) => return Err(e),
+                    Some((first, _)) => return Err(first.refusal()),
+                    None => {}
                 }
                 logical += take as u64;
             }
@@ -2750,19 +2799,23 @@ impl<R: Read + Seek> Reader<R> {
     }
 
     /// The sectors of `bytes`, read from `logical`, that the checksum tree does not vouch for:
-    /// at most `most` of them, in address order, each with the checksum field the tree records
-    /// for it where it records one.
+    /// at most `most` of them, in address order, each with what the tree has for it.
     ///
     /// `bytes` begins on a sector boundary. One descent of the checksum tree serves every
     /// sector the record it finds covers, so a run of data costs a descent per checksum record
-    /// and a digest per sector.
+    /// and a digest per sector. Where a descent does not read, only its own sector goes without
+    /// a record: the next may be found by other blocks of the tree.
+    ///
+    /// # Errors
+    ///
+    /// A source that fails, and a record in listed bytes under a policy that refuses it.
     fn unvouched(
         &mut self,
         node: &Node,
         logical: u64,
         bytes: &[u8],
         most: usize,
-    ) -> Result<Vec<(UnverifiedData, Option<ChecksumField>)>, ReadError> {
+    ) -> Result<Vec<(UnverifiedData, Recorded)>, ReadError> {
         let sector = self.volume.superblock().sectorsize as usize;
         let checksum = self.volume.checksum_type();
         let digest = checksum.digest_len();
@@ -2777,7 +2830,21 @@ impl<R: Read + Seek> Reader<R> {
                 .is_none_or(|run| address < run.from || address >= run.to)
             {
                 self.hold_digests(run.take())?;
-                run = self.checksum_run(address)?;
+                run = match self.checksum_run(address) {
+                    Ok(run) => run,
+                    Err(e) if Anomaly::of(&e).is_source_failure() => return Err(e),
+                    Err(e) => {
+                        let sector = UnverifiedData {
+                            tree: node.tree,
+                            inode: node.inode,
+                            logical: address,
+                            mismatch: false,
+                        };
+                        found.push((sector, Recorded::Unread(e)));
+                        at += take;
+                        continue;
+                    }
+                };
             }
             let recorded = run.as_mut().and_then(|run| {
                 let index = ((address - run.from) / sector as u64) as usize * digest;
@@ -2794,7 +2861,7 @@ impl<R: Read + Seek> Reader<R> {
                     logical: address,
                     mismatch: recorded.is_some(),
                 };
-                found.push((sector, recorded));
+                found.push((sector, recorded.map_or(Recorded::Nothing, Recorded::Field)));
             }
             at += take;
         }
@@ -2861,9 +2928,12 @@ impl<R: Read + Seek> Reader<R> {
         };
         self.take_unlisted(node, logical, buf, checksummed, &mut from)?;
         if strict {
-            if checksummed && let Some((fault, _)) = self.unvouched(node, logical, buf, 1)?.first()
-            {
-                return Err(fault.refusal());
+            if checksummed {
+                match self.unvouched(node, logical, buf, 1)?.pop() {
+                    Some((_, Recorded::Unread(e))) => return Err(e),
+                    Some((fault, _)) => return Err(fault.refusal()),
+                    None => {}
+                }
             }
         } else if checksummed {
             self.hold_sectors(node, logical, buf, &mut from)?;
@@ -2885,12 +2955,12 @@ impl<R: Read + Seek> Reader<R> {
         for (fault, recorded) in self.unvouched(node, logical, buf, usize::MAX)? {
             let at = (fault.logical - logical) as usize;
             let bytes = at..buf.len().min(at + sector);
-            if let Some(recorded) = recorded
+            if let Recorded::Field(recorded) = &recorded
                 && from.places.len() > 1
             {
                 other.resize(bytes.len(), 0);
                 let copy =
-                    self.vouched_copy(&fault, &from.places, at, from.taken, &recorded, &mut other)?;
+                    self.vouched_copy(&fault, &from.places, at, from.taken, recorded, &mut other)?;
                 if let Some(copy) = copy {
                     from.elsewhere.insert(at, (bytes.len(), copy));
                     buf[bytes].copy_from_slice(&other);
@@ -2898,12 +2968,27 @@ impl<R: Read + Seek> Reader<R> {
                     continue;
                 }
             }
-            let (what, err) = if fault.mismatch {
-                (DataFault::Mismatch, fault.refusal())
-            } else {
-                (DataFault::Unrecorded, fault.refusal())
-            };
-            self.say_of_data(node, what, || data_anomaly(node, &err));
+            match recorded {
+                Recorded::Field(_) => self.say_of_data(node, DataFault::Mismatch, || {
+                    data_anomaly(node, &fault.refusal())
+                }),
+                Recorded::Nothing => self.say_of_data(node, DataFault::Unrecorded, || {
+                    data_anomaly(node, &fault.refusal())
+                }),
+                Recorded::Unread(e) => self.say_of_data(node, DataFault::Unread, || Anomaly {
+                    category: Category::Data,
+                    severity: Severity::Integrity,
+                    tree: Some(node.tree),
+                    logical: Some(fault.logical),
+                    detail: format!(
+                        "{}: inode {}: the record of the checksum of the data at {} does not \
+                         read ({e}), so nothing says whether that data is as it was written",
+                        tree_name(node.tree),
+                        node.inode,
+                        fault.logical
+                    ),
+                }),
+            }
             if self.unverified.len() < self.limits().max_findings {
                 self.unverified.insert(fault.logical, fault);
             }

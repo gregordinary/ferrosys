@@ -108,7 +108,8 @@ impl ChainCursor {
     ///
     /// # Errors
     ///
-    /// Whatever `next` returns, in which case `place` is left empty.
+    /// Whatever `next` returns. `place` then holds the cluster `next` failed after, so a read
+    /// further along the chain meets the same fault in one step rather than from the start.
     fn seek<E>(
         place: &mut Option<Self>,
         start: u32,
@@ -116,10 +117,10 @@ impl ChainCursor {
         clusters: u32,
         mut next: impl FnMut(u32) -> Result<Option<u32>, E>,
     ) -> Result<Sought, E> {
-        let mut cursor = match place.take() {
-            Some(cursor) if cursor.leads_to(start, index) => cursor,
-            _ => Self::at_start(start, clusters),
-        };
+        if !place.as_ref().is_some_and(|at| at.leads_to(start, index)) {
+            *place = None;
+        }
+        let cursor = place.get_or_insert_with(|| Self::at_start(start, clusters));
         let mut sought = Sought::At(cursor.cluster);
         while cursor.index < index {
             match next(cursor.cluster)? {
@@ -134,7 +135,6 @@ impl ChainCursor {
                 }
             }
         }
-        *place = Some(cursor);
         Ok(sought)
     }
 }
@@ -151,7 +151,9 @@ pub(crate) struct ChainPlace {
 
 impl ChainPlace {
     /// [`ChainCursor::seek`] from this place, `next` adding to the doubts it is handed those the
-    /// link it follows gives. Those kept are dropped where the chain is followed from its start.
+    /// link it follows gives. Those kept are dropped where the chain is followed from its start,
+    /// and so is the place where `start` is no cluster of the volume: a file recording such a one
+    /// follows no chain, and what led to another's clusters is nothing of its own.
     pub(crate) fn seek<E>(
         &mut self,
         start: u32,
@@ -159,6 +161,10 @@ impl ChainPlace {
         clusters: u32,
         mut next: impl FnMut(u32, &mut Vec<BadRange>) -> Result<Option<u32>, E>,
     ) -> Result<Sought, E> {
+        if start < 2 || start - 2 >= clusters {
+            *self = Self::default();
+            return Ok(Sought::Outside);
+        }
         let goes_on = self
             .cursor
             .as_ref()
@@ -182,6 +188,27 @@ pub(crate) enum Sought {
     /// The chain returns to a cluster it held before reaching the index, so it has no end
     /// and a read following it would go round.
     Repeats,
+    /// The chain begins at no cluster of the volume.
+    Outside,
+}
+
+impl Sought {
+    /// The cluster found, or [`None`] past the chain's end; `outside` of a chain that begins at
+    /// no cluster of the volume, and `repeats` of one that has no end.
+    pub(crate) fn cluster<E>(
+        self,
+        outside: impl FnOnce() -> E,
+        repeats: impl FnOnce() -> E,
+    ) -> Result<Option<u32>, E> {
+        match self {
+            Self::At(cluster) => Ok(Some(cluster)),
+            Self::Ended => Ok(None),
+            // A length long enough would follow such a chain round, so the repeat is where the
+            // read stops.
+            Self::Repeats => Err(repeats()),
+            Self::Outside => Err(outside()),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -232,6 +259,7 @@ mod tests {
             Sought::At(cluster) => Ok(Some(cluster)),
             Sought::Ended => Ok(None),
             Sought::Repeats => Err(()),
+            Sought::Outside => unreachable!("the start is a cluster"),
         };
         assert_eq!(at(&mut place, 5, 0), Ok(Some(5)));
         assert_eq!(at(&mut place, 5, 2), Ok(Some(3)));
@@ -248,6 +276,30 @@ mod tests {
         assert_eq!(at(&mut place, 20, 1), Ok(Some(21)));
         assert_eq!(at(&mut place, 20, 2), Err(()));
         assert_eq!(at(&mut place, 20, 1_000_000), Err(()));
+    }
+
+    #[test]
+    fn a_chain_that_breaks_is_not_followed_from_its_start_for_each_read_past_the_break() {
+        // 2 -> 3 -> ... -> 50, and the entry for 50 is no link.
+        let mut asked = 0u32;
+        let mut place = None;
+        for index in 0..10_000 {
+            let found = ChainCursor::seek(&mut place, 2, index, 100, |cluster| {
+                asked += 1;
+                if cluster == 50 {
+                    Err(())
+                } else {
+                    Ok(Some(cluster + 1))
+                }
+            });
+            match found {
+                Ok(Sought::At(cluster)) => assert_eq!(u64::from(cluster), index + 2),
+                Ok(_) => panic!("{index}: the chain neither ends nor returns"),
+                Err(()) => assert!(index > 48, "{index}"),
+            }
+        }
+        // One question for each of the 48 links, and one for each read past the last of them.
+        assert_eq!(asked, 48 + (10_000 - 49));
     }
 
     #[test]
@@ -276,7 +328,7 @@ mod tests {
         assert_eq!(doubts_at(5, 2), (true, 1));
         assert_eq!(doubts_at(5, 3), (true, 1), "on from there");
         assert_eq!(doubts_at(5, 4), (false, 1), "to the fault that ends it");
-        assert_eq!(doubts_at(5, 3), (true, 1), "from the start again, once");
+        assert_eq!(doubts_at(5, 3), (true, 1), "the place is before the fault");
         assert_eq!(doubts_at(5, 1), (true, 0), "behind the link");
         assert_eq!(doubts_at(7, 1), (true, 0), "another chain");
     }

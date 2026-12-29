@@ -7,10 +7,9 @@
 //! # What opening does, in order
 //!
 //! The procedure is the one Apple File System Reference gives on pp. 26-27, less the ephemeral
-//! objects a reader has no use for, and with one departure from its fifth step: a candidate's
-//! space manager is read to decide whether macOS loads the checkpoint (step 3 below), and a
-//! space manager that cannot be read or does not verify passes no checkpoint over, where the
-//! reference's step would mount from an older one. A scan reports such a space manager.
+//! objects a reader has no use for. Those are read to decide whether macOS loads a checkpoint
+//! (step 3 below), and their checksums are what is judged: one the source does not give passes
+//! no checkpoint over.
 //!
 //! 1. Read block zero, a copy of the container superblock, for the block size and where the
 //!    checkpoint descriptor area is. It may be stale; it is not the live superblock.
@@ -18,15 +17,21 @@
 //!    rather than a range, that is empty, that runs past the container's last block, or that is
 //!    larger than [`MAX_DESCRIPTOR_BYTES`].
 //! 3. Read every block of the descriptor area once, and take the container superblock with the
-//!    highest transaction whose checksum covers it and whose checkpoint is whole: the
-//!    checkpoint-mapping blocks before it in the ring, as many as it says it has, each at its
-//!    transaction, and each object of it recording the identity it is written with; and its
-//!    space manager giving each free queue the node limit a container of its size is formatted
-//!    with. An incomplete newer checkpoint is passed over for the one before it, which is what
-//!    the procedure prescribes after a write was cut short. So is one recording another
-//!    container's identifier than block zero's: block zero names the container. And so is one
-//!    whose space manager gives a queue another limit, which macOS 15, 26 and 27 pass over for
-//!    the checkpoint before it as well, though `fsck_apfs` passes it.
+//!    highest transaction whose checksum covers it, whose checkpoint is whole, and which macOS
+//!    loads. Whole is that the checkpoint-mapping blocks before it in the ring are as many as it
+//!    says it has, each at its transaction, and each object of it records the identity it is
+//!    written with. macOS 15, 26 and 27 load one whose space manager gives each free queue the
+//!    node limit a container of its size is formatted with, though `fsck_apfs` passes another,
+//!    and whose ephemeral objects, object map and volume superblocks each have a checksum that
+//!    covers them (observed). Where every whole checkpoint reaches an object that does not
+//!    verify, the newest of them is taken.
+//!
+//!    An incomplete newer checkpoint is passed over for the one before it, which is what the
+//!    procedure prescribes after a write was cut short, and so is one recording another
+//!    container's identifier than block zero's: block zero names the container. One passed over
+//!    for damage may be the state the container was left in, so a strict open refuses to read
+//!    another in its place, and a lenient one reads the one before and keeps the checkpoint
+//!    passed over among the deviations it read past.
 //! 4. Refuse a live superblock carrying an incompatible feature this crate does not implement,
 //!    Fusion among them, and under a strict policy one recording no format version.
 //! 5. Read the container's object map, and through it each volume's superblock, setting aside
@@ -53,8 +58,9 @@
 //! shown right from the image alone, the same transaction with other bytes or a newer
 //! transaction than any whole checkpoint. The read follows the live superblock either way, and
 //! a strict open refuses the last two. A newer transaction whose checkpoint opening passed over
-//! for its space manager is neither: block zero holds the checkpoint macOS does not load, and
-//! the live one is what macOS mounts.
+//! for its space manager or for an object it reaches is neither: block zero holds the checkpoint
+//! macOS does not load, and the live one is what macOS mounts. It is held to what step 3 says of
+//! a checkpoint passed over.
 //!
 //! # What every object read checks
 //!
@@ -70,7 +76,7 @@
 use std::io::{Read, Seek};
 use std::sync::{Arc, OnceLock};
 
-use crate::bad_ranges::{BadRange, Listed};
+use crate::bad_ranges::{BadRange, Listed, RangesMet};
 use crate::cache::BlockCache;
 use crate::finding::{Deviation, PassedDeviations, Severity};
 use crate::io::{Bounded, io_error, offset_of, read_exact_at};
@@ -266,10 +272,13 @@ pub struct Container<R> {
     asks: bool,
     /// The listed bytes that the read of a file's content in progress has rested on, beside the
     /// content itself. See [`begin_rests`](Self::begin_rests).
-    rests: Option<Vec<BadRange>>,
+    rests: Option<RangesMet>,
     /// Whether a scan is reading. A scan reports what it meets, so nothing it reads past is
     /// kept beside what the caller's own reads did.
     scanning: bool,
+    /// How many objects reads have looked at, the ones the cache held among them: what choosing
+    /// a checkpoint is charged by.
+    looked_at: u64,
 }
 
 /// Where the key and the value of a tree's record were read from.
@@ -453,12 +462,14 @@ fn macos_passes_over(reason: &str) -> bool {
     reason == QUEUE_LIMITS || reaches_damage(reason)
 }
 
-/// The most bytes of ephemeral objects one open reads to choose a checkpoint: 64 MiB.
+/// The most bytes one open reads to choose a checkpoint, past the descriptor area: 64 MiB.
 ///
-/// The checkpoints judged share it, newest first. A crafted descriptor area names thousands of
-/// checkpoints and as many objects of each as its mapping blocks hold, and this is what keeps an
-/// open from reading them all. An object past it is taken as one that verifies, and a scan
-/// reports it where it is the live checkpoint's.
+/// The checkpoints judged share it, newest first: the ephemeral objects of each, its object map,
+/// and the superblocks of its volumes, every block looked at counted each time it is, held in
+/// memory or not. A crafted descriptor area names thousands of checkpoints, each with as many
+/// objects as its mapping blocks hold and a hundred volumes, and this is what keeps an open, and
+/// detection, from reading them all. What is past it is taken as sound, and a scan reports it
+/// where it is the live checkpoint's.
 const MAX_JUDGED_BYTES: u64 = 64 << 20;
 
 /// The most bytes of one ephemeral object this crate reads: the space manager of the largest
@@ -634,9 +645,12 @@ impl<R: Read + Seek> Container<R> {
     /// [`SUPPORTED_CONTAINER_INCOMPAT`]; [`ReadError::UnsupportedCheckpoint`] for a checkpoint
     /// area described by a tree; [`ReadError::NoCheckpoint`] where no superblock in the
     /// descriptor area verifies with a whole checkpoint, or every one that does is passed over,
-    /// as of another container or geometry or as a checkpoint macOS does not load; under [`ReadPolicy::Strict`], [`ReadError::BadChecksum`] where
-    /// block zero does not verify, [`ReadError::BlockZeroDisagrees`] where it and the live
-    /// superblock cannot both be right, and [`ReadError::SourceEnds`] where the source holds
+    /// as of another container or geometry; under [`ReadPolicy::Strict`],
+    /// [`ReadError::BadChecksum`] where block zero does not verify,
+    /// [`ReadError::BlockZeroDisagrees`] where it and the live superblock cannot both be right,
+    /// [`ReadError::CheckpointPassedOver`] where a checkpoint passed over for damage may be the
+    /// container's newest state, which a lenient open reads the one before and keeps among the
+    /// deviations it reads past, and [`ReadError::SourceEnds`] where the source holds
     /// fewer blocks than the container records, which a lenient open keeps among the deviations
     /// it reads past; and whatever reading the object map fails on, which under
     /// a strict policy is a read of every node of it. A volume superblock that cannot be read is
@@ -684,14 +698,14 @@ impl<R: Read + Seek> Container<R> {
             }
         }
         if container.block_zero.disagrees() {
-            // Where a strict open stops, so what a lenient one keeps. A checkpoint passed over
-            // is what either reads past, and is a scan's to report.
+            // Where a strict open stops, so what a lenient one keeps.
             let err = ReadError::BlockZeroDisagrees {
                 block_zero: container.block_zero,
                 live: container.xid(),
             };
             container.pass(Severity::Integrity, None, err)?;
         }
+        container.hold_passed_over()?;
         container.read_object_map()?;
         container.read_volumes()?;
         Ok(container)
@@ -725,6 +739,7 @@ impl<R: Read + Seek> Container<R> {
             listed: Listed::of(options),
             asks: true,
             rests: None,
+            looked_at: 0,
             scanning: false,
         }
     }
@@ -941,21 +956,21 @@ impl<R: Read + Seek> Container<R> {
     /// beside the content itself: what the zeros that stand for the content are owed to, where
     /// the read fails.
     pub(crate) fn begin_rests(&mut self) {
-        self.rests = self.lists_bad_ranges().then(Vec::new);
+        self.rests = self.lists_bad_ranges().then(RangesMet::new);
     }
 
     /// The listed bytes that the read [`begin_rests`](Self::begin_rests) began has rested on.
     pub(crate) fn end_rests(&mut self) -> Vec<BadRange> {
-        self.rests.take().unwrap_or_default()
+        self.rests
+            .take()
+            .map_or_else(Vec::new, |met| met.iter().collect())
     }
 
     /// Keep `met` among the listed bytes the read of content in progress rests on.
     pub(crate) fn rest_on(&mut self, met: &[BadRange]) {
         if let Some(rests) = &mut self.rests {
             for range in met {
-                if !rests.contains(range) {
-                    rests.push(range.clone());
-                }
+                rests.add(range);
             }
         }
     }
@@ -1179,24 +1194,27 @@ impl<R: Read + Seek> Container<R> {
                 ),
             ),
         }
+        out.extend(self.passed_over_anomalies().into_iter().map(|(_, a)| a));
+        out
+    }
+
+    /// Each checkpoint opening passed over, as the deviation it is.
+    fn passed_over_anomalies(&self) -> Vec<(PassedOver, Anomaly)> {
+        let live = self.xid();
         // A checkpoint block zero was written after is one a write finished, so one passed
         // over at or below block zero's transaction is damage rather than an interrupted write.
-        let written = match block_zero {
+        let written = match self.block_zero {
             BlockZero::Newer { xid } | BlockZero::NotLoaded { xid } => xid,
             _ => live,
         };
-        for passed in &self.passed_over {
+        let judged = |passed: &PassedOver| {
             if passed.reason == SAME_TRANSACTION {
-                at(
-                    Severity::Integrity,
-                    passed.address,
-                    format!(
-                        "two whole checkpoints record transaction {}, so which one the container \
-                         is at is not known; it is read at the one in the lower slot",
-                        passed.xid
-                    ),
+                let detail = format!(
+                    "two whole checkpoints record transaction {}, so which one the container is \
+                     at is not known; it is read at the one in the lower slot",
+                    passed.xid
                 );
-                continue;
+                return (Severity::Integrity, detail);
             }
             let (severity, what) = if passed.reason == FOREIGN {
                 // Every checkpoint passed over is newer than the live one, so a read taking the
@@ -1215,17 +1233,53 @@ impl<R: Read + Seek> Container<R> {
             } else {
                 (Severity::Cosmetic, crate::finding::NOT_CLEANLY_UNMOUNTED)
             };
-            at(
-                severity,
-                passed.address,
-                format!(
-                    "the checkpoint at transaction {} is not whole ({}) and {what}; the \
-                     container is read at transaction {live}",
-                    passed.xid, passed.reason
-                ),
+            let detail = format!(
+                "the checkpoint at transaction {} is not whole ({}) and {what}; the container is \
+                 read at transaction {live}",
+                passed.xid, passed.reason
             );
+            (severity, detail)
+        };
+        self.passed_over
+            .iter()
+            .map(|passed| {
+                let (severity, detail) = judged(passed);
+                let anomaly = Anomaly {
+                    category: Category::Checkpoint,
+                    severity,
+                    block: Some(passed.address),
+                    inode: None,
+                    detail,
+                };
+                (passed.clone(), anomaly)
+            })
+            .collect()
+    }
+
+    /// Hold the state the container is read at to being its newest. A checkpoint passed over for
+    /// damage, or a second one of the live transaction, may be the state it was left in, so a
+    /// strict open refuses the older one in its place and a lenient one keeps that it reads it.
+    ///
+    /// The checkpoint of a write that did not finish leaves the one before it the newest the
+    /// container has, and another container's is no state of this one: both are a scan's to
+    /// report.
+    fn hold_passed_over(&mut self) -> Result<(), ReadError> {
+        let live = self.xid();
+        for (passed, anomaly) in self.passed_over_anomalies() {
+            if passed.reason == FOREIGN {
+                continue;
+            }
+            if self.policy.is_fatal(anomaly.severity) {
+                return Err(ReadError::CheckpointPassedOver {
+                    block: passed.address,
+                    xid: passed.xid,
+                    reason: passed.reason,
+                    live,
+                });
+            }
+            self.keep(&anomaly);
         }
-        out
+        Ok(())
     }
 
     /// The caps this read is held to.
@@ -1287,6 +1341,7 @@ impl<R: Read + Seek> Container<R> {
 
     /// [`read_object`](Self::read_object), saying nothing of the listed ranges.
     fn object_as_read(&mut self, address: u64, expect: &Expect) -> Result<Object, ReadError> {
+        self.looked_at = self.looked_at.wrapping_add(1);
         let object = match self.cache.get(address) {
             Some(held) => Arc::clone(held),
             None => {
@@ -1623,12 +1678,13 @@ impl<R: Read + Seek> Container<R> {
     /// refused, from zero to 65,535, either side of the one given and of two mebibytes of nodes,
     /// at 4 and 64 KiB blocks, while `fsck_apfs` passed each. A container `diskutil` shrinks or
     /// grows is given the limits of its new size. A space manager this does not find, of
-    /// another size than a container of `sb`'s size has, or that does not read or verify is not
-    /// judged here. That size bounds what each candidate costs to one or two blocks.
+    /// another size than a container of `sb`'s size has, that does not read or verify, or that is
+    /// more than `budget`, the bytes this open may still read, is not judged here.
     fn space_manager_loads(
         &mut self,
         sb: &ContainerSuperblock,
         mapped: &[Vec<CheckpointMapping>],
+        budget: &mut u64,
     ) -> Result<(), &'static str> {
         let found = manager_of(sb, mapped);
         let bs = u64::from(sb.block_size);
@@ -1640,6 +1696,10 @@ impl<R: Read + Seek> Container<R> {
         let Some(mapping) = found.filter(|mapping| u64::from(mapping.size) == size) else {
             return Ok(());
         };
+        let Some(left) = budget.checked_sub(size) else {
+            return Ok(());
+        };
+        *budget = left;
         let Some(sm) = self
             .read_ephemeral(&mapping, kind::SPACE_MANAGER, sb.header.xid)
             .ok()
@@ -1662,7 +1722,7 @@ impl<R: Read + Seek> Container<R> {
     /// Whether every object the checkpoint `sb` ends reaches verifies, a whole checkpoint: each
     /// ephemeral object its mapping blocks name, its object map, and the superblock of each
     /// volume it lists, with the map's nodes on the way to it. `mapped` is each ring block's
-    /// mappings, and `budget` the bytes of ephemeral objects this open may still read.
+    /// mappings, and `budget` the bytes this open may still read; what is past it is taken as sound.
     ///
     /// macOS 15, 26 and 27 load no checkpoint one of these fails for, and mount the container at
     /// the newest one before it none fails for (observed). One byte was inverted in the space
@@ -1673,7 +1733,7 @@ impl<R: Read + Seek> Container<R> {
     ///
     /// Only a checksum is judged. An object recorded as another than the one asked for, one this
     /// crate does not read, and one the source does not give are for the read that needs it.
-    fn reached_verifies(
+    pub(crate) fn reached_verifies(
         &mut self,
         sb: &ContainerSuperblock,
         mapped: &[Vec<CheckpointMapping>],
@@ -1695,7 +1755,13 @@ impl<R: Read + Seek> Container<R> {
             len: bs,
         };
         let xid = sb.header.xid;
-        let tree = match self.object_map_at(sb.object_map_oid, xid) {
+        if *budget < bs {
+            return Ok(());
+        }
+        let found = self.charged(budget, |container| {
+            container.object_map_at(sb.object_map_oid, xid)
+        });
+        let tree = match found {
             Ok((_, tree)) => tree,
             Err(ReadError::BadChecksum { block, .. }) => {
                 return Err(damaged(OBJECT_MAP_DAMAGED, block));
@@ -1703,20 +1769,34 @@ impl<R: Read + Seek> Container<R> {
             Err(_) => return Ok(()),
         };
         for (_, oid) in sb.volumes() {
-            let found = match self.resolve(&tree, oid, xid) {
+            if *budget < bs {
+                return Ok(());
+            }
+            let found = match self.charged(budget, |container| container.resolve(&tree, oid, xid)) {
                 Ok(found) => found,
                 Err(ReadError::BadChecksum { block, .. }) => {
                     return Err(damaged(OBJECT_MAP_DAMAGED, block));
                 }
                 Err(_) => continue,
             };
-            if let Err(ReadError::BadChecksum { block, .. }) =
-                self.read_resolved(found, &[kind::VOLUME_SUPERBLOCK], None)
-            {
+            let volume = self.charged(budget, |container| {
+                container.read_resolved(found, &[kind::VOLUME_SUPERBLOCK], None)
+            });
+            if let Err(ReadError::BadChecksum { block, .. }) = volume {
                 return Err(damaged(VOLUME_DAMAGED, block));
             }
         }
         Ok(())
+    }
+
+    /// `read`, with a block taken from `budget` for each object it looks at, one the cache holds
+    /// among them.
+    fn charged<T>(&mut self, budget: &mut u64, read: impl FnOnce(&mut Self) -> T) -> T {
+        let before = self.looked_at;
+        let out = read(self);
+        let objects = self.looked_at.wrapping_sub(before);
+        *budget = budget.saturating_sub(objects.saturating_mul(u64::from(self.block_size())));
+        out
     }
 
     /// Whether the checksum of the ephemeral object `mapping` names covers it, reading no more
@@ -1875,7 +1955,7 @@ impl<R: Read + Seek> Container<R> {
                         then: String::new(),
                     });
                 }
-                self.space_manager_loads(&sb, &mapped)
+                self.space_manager_loads(&sb, &mapped, &mut budget)
             });
             let reason = match (whole, &live) {
                 (Ok(()), Some(_)) => SAME_TRANSACTION,
@@ -2179,7 +2259,7 @@ fn mappings_of<'a>(
 }
 
 /// An object a checkpoint reaches whose checksum does not cover it.
-struct Unverified {
+pub(crate) struct Unverified {
     /// Which it is, as why the checkpoint is passed over.
     reason: &'static str,
     /// The block it begins in.
@@ -2396,6 +2476,23 @@ pub enum ReadError {
         /// How block zero stands to the live superblock.
         block_zero: BlockZero,
         /// The live checkpoint's transaction.
+        live: u64,
+    },
+    /// A checkpoint that may be the container's newest state was passed over, so what would be
+    /// read is another one: an earlier state, or the other of two of one transaction.
+    #[error(
+        "the checkpoint at transaction {xid}, in block {block}, is passed over: {reason}; what \
+         is left to read is the checkpoint at transaction {live}"
+    )]
+    #[non_exhaustive]
+    CheckpointPassedOver {
+        /// The block of its container superblock.
+        block: u64,
+        /// Its transaction.
+        xid: u64,
+        /// Why it was passed over.
+        reason: &'static str,
+        /// The transaction of the checkpoint a lenient read takes in its place.
         live: u64,
     },
     /// The container or a volume carries an incompatible feature this crate does not read.

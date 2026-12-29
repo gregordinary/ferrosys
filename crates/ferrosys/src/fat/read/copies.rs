@@ -15,6 +15,7 @@ use std::io::{Read, Seek};
 
 use crate::bad_ranges::BadRange;
 use crate::fat::table;
+use crate::io::read_exact_at;
 
 use super::{ReadError, Reader};
 
@@ -93,12 +94,14 @@ impl<R: Read + Seek> Reader<R> {
             self.listed_entries.doubted = listed;
             return Ok(());
         }
-        let (second, doubted) = split(&listed, &self.listed_in_copy(SECOND));
+        let in_second = self.listed_in_copy(SECOND);
+        let (second, doubted) = split(&listed, &in_second);
         // Entries 0 and 1 are no cluster's.
         let followed = second.last().is_some_and(|span| span.1 >= 2);
         self.listed_entries = ListedEntries { second, doubted };
-        let batch = table_batch_sectors(self.layout.bytes_per_sector);
-        if followed && let Some(err) = self.second_differs(live, batch)? {
+        let sectors = table_batch_sectors(self.layout.bytes_per_sector);
+        let batch = sectors * self.layout.bytes_per_sector / 4;
+        if followed && let Some(err) = self.second_differs(live, [&listed, &in_second], batch)? {
             let mut anomaly = err.anomaly();
             anomaly.detail = format!(
                 "{err}, and table {SECOND} is read where bad ranges take in table {live}, so what \
@@ -140,51 +143,77 @@ impl<R: Read + Seek> Reader<R> {
     }
 
     /// The first cluster that the second copy of the table says something else of than the live one
-    /// does, with neither entry in listed bytes, as the error that names it. The two are read `batch`
-    /// sectors at a time, which hold a FAT12 table whole.
-    fn second_differs(&mut self, live: u32, batch: u32) -> Result<Option<ReadError>, ReadError> {
+    /// does, as the error that names it. `listed` are the clusters whose entries each of the two has
+    /// in listed bytes, and none of those is read: a source may fail there. The two are read `batch`
+    /// entries at a time.
+    fn second_differs(
+        &mut self,
+        live: u32,
+        listed: [&[Span]; 2],
+        batch: u32,
+    ) -> Result<Option<ReadError>, ReadError> {
         let fat_type = self.layout.fat_type;
-        let highest = self.layout.clusters + 1;
-        let (Some((_, len)), Some(live_start), Some(second_start)) = (
-            self.entries_place(live, 0, highest + 1),
-            self.layout.fat_start_sector(live),
-            self.layout.fat_start_sector(SECOND),
-        ) else {
-            return Ok(None);
-        };
-        let sectors = len.div_ceil(u64::from(self.layout.bytes_per_sector)) as u32;
-        // No entry is in two batches, since the widths of a FAT16 and a FAT32 entry divide one.
-        let mut s = 0;
-        while s < sectors {
-            let count = batch.min(sectors - s);
-            let ours = self.read_sectors(live_start + s, count)?;
-            let theirs = self.read_sectors(second_start + s, count)?;
-            let base = u64::from(s) * u64::from(self.layout.bytes_per_sector);
-            s += count;
-            if ours == theirs {
-                continue;
-            }
-            let first = table::entries_at(fat_type, base).0;
-            let last = table::entries_at(fat_type, base + ours.len() as u64 - 1).1;
-            for cluster in first.max(2)..=last.min(highest) {
-                let of = |bytes| table::read_entry(fat_type, bytes, cluster - first);
-                let (Some(held), Some(other)) = (of(&ours), of(&theirs)) else {
+        // Entries 0 and 1 are no cluster's.
+        let all = [(2, self.layout.clusters + 1)];
+        let (here, _) = split(&all, listed[0]);
+        let (both, _) = split(&here, listed[1]);
+        for (start, last) in both {
+            let mut first = start;
+            while first <= last {
+                let count = batch.min(last - first + 1);
+                let ours = self.entries_bytes(live, first, count)?;
+                let theirs = self.entries_bytes(SECOND, first, count)?;
+                let clusters = first..first + count;
+                first += count;
+                if ours == theirs {
                     continue;
-                };
-                if held != other
-                    && !self.entry_is_listed(live, cluster)
-                    && !self.entry_is_listed(SECOND, cluster)
-                {
-                    return Ok(Some(ReadError::TableMismatch {
-                        copy: SECOND,
-                        cluster,
-                        first: held,
-                        other,
-                    }));
+                }
+                for cluster in clusters.clone() {
+                    let from = table::entry_offset(fat_type, cluster)
+                        - table::entry_offset(fat_type, clusters.start);
+                    let of = |bytes: &[u8]| {
+                        table::read_entry_at(fat_type, &bytes[from as usize..], cluster)
+                    };
+                    if let (Some(held), Some(other)) = (of(&ours), of(&theirs))
+                        && held != other
+                    {
+                        return Ok(Some(ReadError::TableMismatch {
+                            copy: SECOND,
+                            cluster,
+                            first: held,
+                            other,
+                        }));
+                    }
                 }
             }
         }
         Ok(None)
+    }
+
+    /// The bytes copy `copy` of the table has the entries for the `count` clusters from `first` in,
+    /// and no others.
+    fn entries_bytes(&mut self, copy: u32, first: u32, count: u32) -> Result<Vec<u8>, ReadError> {
+        let place = self.entries_place(copy, first, count);
+        let (at, len) = place.ok_or(ReadError::ClusterOutOfRange { cluster: first })?;
+        let unit = u64::from(self.layout.bytes_per_sector);
+        // The last of the sectors they are in, which the source has to hold.
+        let last = u32::try_from((at + len - 1) / unit).unwrap_or(u32::MAX);
+        if last >= self.held_sectors {
+            return Err(self.source_ends(last));
+        }
+        let at = self.base.checked_add(at);
+        let at = at.ok_or(ReadError::ClusterOutOfRange { cluster: first })?;
+        Ok(read_exact_at(&mut self.src, at, len as usize)?)
+    }
+
+    /// The copies of the table in the order their first entries are to be read in, those that have
+    /// it outside the listed ranges before those that do not, each with whether it does.
+    pub(super) fn first_entries(&self) -> Vec<(u32, bool)> {
+        let mut copies: Vec<(u32, bool)> = (0..self.layout.fats)
+            .map(|copy| (copy, !self.entry_is_listed(copy, 0)))
+            .collect();
+        copies.sort_by_key(|&(_, sound)| !sound);
+        copies
     }
 
     /// Whether copy `copy` of the table has the entry for `cluster` in listed bytes.
@@ -323,18 +352,18 @@ mod tests {
         for cluster in [2, 255, 256, 257, 1000, highest] {
             let mut image = image.clone();
             image[places[1] as usize + (cluster as usize) * 2 - 6] ^= 1;
-            for batch in [1, 3, 2048] {
+            for batch in [1, 3, 256, 1 << 18] {
                 let found = read(&image, &[])
-                    .second_differs(0, batch)
+                    .second_differs(0, [&[], &[]], batch)
                     .expect("it reads");
                 let Some(ReadError::TableMismatch { cluster: at, .. }) = found else {
-                    panic!("{cluster}, {batch} sectors at a time: {found:?}")
+                    panic!("{cluster}, {batch} entries at a time: {found:?}")
                 };
-                assert_eq!(at, cluster, "{batch} sectors at a time");
+                assert_eq!(at, cluster, "{batch} entries at a time");
             }
         }
-        let found = read(&image, &[]).second_differs(0, 1).expect("it reads");
-        assert_eq!(found, None);
+        let found = read(&image, &[]).second_differs(0, [&[], &[]], 1);
+        assert_eq!(found, Ok(None));
     }
 
     #[test]

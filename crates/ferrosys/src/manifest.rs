@@ -34,8 +34,10 @@ use crate::tree::{Budget, FsTree, Part, TreeError, write_part};
 
 /// The version of a manifest's shape, carried as `schema` on its first line.
 ///
-/// It names the shape of the text [`Manifest`] writes, and moves when that shape does,
-/// independently of the crate's own version, which the same line also carries.
+/// It names the shape of the text [`Manifest`] writes, and moves when a field is taken away or
+/// comes to mean something else, independently of the crate's own version, which the same line
+/// also carries. A field may be added without moving it, so a reader of a manifest passes over
+/// a field it does not know.
 pub const MANIFEST_SCHEMA_VERSION: u64 = 1;
 
 /// The most bytes a manifest reads at once, of a file's content or of an image.
@@ -404,7 +406,10 @@ fn first_line() -> String {
 /// or went past.
 ///
 /// `budget` counts each file and fork before it is read and each line before it is handed on.
-/// Where `contents` is false no content is read, and each digest stands in at its length.
+/// Where `contents` is false no content is read, and each digest stands in at its length. What
+/// only reading a file's content says of it is not counted, so the two come to the same: the
+/// parts of it from the reader's listed ranges, no more of them than the bytes counted for the
+/// file, and whether the read went past a deviation.
 fn each_line<T: FsTree>(
     tree: &mut T,
     synthesis: &Synthesis,
@@ -424,6 +429,7 @@ fn each_line<T: FsTree>(
             mut read_past,
         } = gathered;
         let mut recorded = Recorded::default();
+        let reached_past = read_past;
         if let Some(file) = file {
             let mut taken = |part: Part, len: u64| -> Result<Run, TreeError> {
                 budget.declare(|| tree.family(), &entry.path, len)?;
@@ -455,10 +461,16 @@ fn each_line<T: FsTree>(
             fidelity.record(Direction::Synthesized, &entry.path, property);
         }
         recorded.synthesized = synthesized;
-        recorded.read_past = read_past;
-        let line = entry_line(None, &entry, &recorded, |o| add(tree, &node, o));
+        recorded.read_past = reached_past;
+        let met = recorded.take_bad_ranges();
+        let mut line = entry_line(None, &entry, &recorded, |o| add(tree, &node, o));
         // And the newline that ends it.
         budget.declare(|| tree.family(), &entry.path, line.len() as u64 + 1)?;
+        if read_past != reached_past || met.iter().any(|met| !met.is_empty()) {
+            recorded.read_past = read_past;
+            recorded.put_bad_ranges(met);
+            line = entry_line(None, &entry, &recorded, |o| add(tree, &node, o));
+        }
         put(line)
     })?;
     fidelity.note_reader(tree.passed_deviations());
@@ -557,6 +569,31 @@ struct Recorded {
     synthesized: Vec<Property>,
     /// Whether a reader went on past a deviation to reach the entry or to read it.
     read_past: bool,
+}
+
+impl Recorded {
+    /// The runs of bytes the entry holds.
+    fn runs(&mut self) -> [Option<&mut Run>; 2] {
+        [self.content.as_mut(), self.fork.as_mut()]
+    }
+
+    /// The parts of each run that came from listed ranges, leaving it with none.
+    fn take_bad_ranges(&mut self) -> [RangesMet; 2] {
+        self.runs().map(|run| {
+            run.map_or_else(RangesMet::new, |run| {
+                std::mem::replace(&mut run.bad_ranges, RangesMet::new())
+            })
+        })
+    }
+
+    /// Give each run back what [`take_bad_ranges`](Self::take_bad_ranges) took from it.
+    fn put_bad_ranges(&mut self, met: [RangesMet; 2]) {
+        for (run, met) in self.runs().into_iter().zip(met) {
+            if let Some(run) = run {
+                run.bad_ranges = met;
+            }
+        }
+    }
 }
 
 /// The digests of one run of bytes as it is read: its SHA-256, and those recorded beside it.

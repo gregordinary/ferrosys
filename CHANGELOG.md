@@ -134,17 +134,39 @@ additions.
 - An APFS container is read at the checkpoint macOS mounts where the newest one reaches damage:
   - A checkpoint is passed over where the checksum fails for an object its mapping blocks name (the
     space manager, the reaper or a free queue), for its object map, or for the superblock of a
-    volume it lists. The container opens at the newest one before it that has no such damage, under
-    either policy. A read of it was refused where the object map or the volume was damaged, and was
+    volume it lists. A lenient open is at the newest one before it that has no such damage, and a
+    strict one refuses. A read was refused where the object map or the volume was damaged, and was
     at the newest checkpoint where the rest was.
   - `Container::passed_over` names the checkpoint, and a scan reports it as damage.
   - Where no checkpoint is free of it, the newest is read, as before.
+- A strict open of an APFS container refuses with `ReadError::CheckpointPassedOver` where a newer
+  checkpoint was passed over for damage, for its space manager's queue limits, or where two whole
+  checkpoints record one transaction. A lenient one reads the checkpoint that is left and has the
+  other among its `passed_deviations`, so `extract` names both and exits 1. Either read said nothing
+  of it, though the files of an older state are not those the container was left with. A checkpoint
+  that a write did not finish is passed over as before, and a scan reports it.
+- A lenient read of a btrfs file whose checksums' record does not read gives the file's data as it
+  is stored, and says that nothing vouches for it. It gave zeros. One block of that record could
+  empty every file whose checksums it held.
+- A lenient read of a btrfs inode goes on past a tree block that holds some of its attributes and
+  does not read, with the attributes that do, where the file was not given.
+- An APFS `ModelError::SymlinkTarget` has a `fault`, and says which of the three it is: a target that
+  is empty, holds a NUL, or is too long.
+- `PassedDeviations` holds up to `MAX_BAD_RECORDS` records that lie in the reader's bad ranges beside
+  its `MAX` other deviations. `bad_records` gives the first, `of_the_image` the others, and
+  `has_more_bad_records` says where there were more.
 - The READMEs, the guide and the crate documentation are rewritten in plainer English, and many of
   the guide's headings are different. `ferrosys-lzfse` 0.10.2 and `ferrosys-ucd` 0.9.1 are that
   change to their documentation, with the same code. `ferrosys-lzfse` 0.10.3 corrects one comment.
 
 ### Fixed
 
+- A file on a FAT or exFAT volume whose cluster chain breaks is read in time that grows with its
+  length. A lenient read in windows followed the chain from its start for each window past the
+  break, so a file of 16 MiB in clusters of 512 bytes took 13 seconds.
+- The size an ext directory's inode records past the blocks it maps costs no name. A lenient walk
+  counted a directory by that size, so one damaged size could use up what the walk allows for the
+  whole filesystem and leave out directories that were sound.
 - A scan of an APFS volume holds the uncompressed size in an inode to the flag that says it is
   recorded, as `fsck_apfs` does. A compressed file whose inode records none, as `hfs_convert`
   writes every one, is no finding, where it was reported as recording 0 bytes. A size held without

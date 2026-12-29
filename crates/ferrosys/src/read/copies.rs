@@ -9,10 +9,12 @@
 //! A copy is at the start of its block group, and how long a group is follows from the block
 //! size. Observed, the pinned `mke2fs` gives a group eight blocks for each byte of a block, up
 //! to the 65528 it stops at from 8 KiB blocks on, and sixteen times that under `bigalloc`, whose
-//! clusters are sixteen blocks. Group 1 and the powers of 3, 5 and 7 hold copies (documented,
-//! the ext4 Block Groups page). That is a few hundred places at every size a filesystem has. A
-//! filesystem made with groups of another length has its copies elsewhere, and they are found
-//! only where one of them falls on such a place.
+//! clusters are sixteen blocks. In some filesystems of 2 to 4 groups of 4 KiB blocks it makes
+//! every group a little shorter, and each length it can give one is looked at. Group 1 and the
+//! powers of 3, 5 and 7 hold copies (documented, the ext4 Block Groups page). That is fewer than
+//! a thousand places at every size a filesystem has. A filesystem made with groups of another
+//! length has its copies elsewhere, and they are found only where one of them falls on such a
+//! place.
 
 use std::io::{Read, Seek, SeekFrom};
 
@@ -82,6 +84,15 @@ const GROUP_BLOCKS_MAX: u64 = 65528;
 /// pinned `mke2fs` at every block size).
 const CLUSTER_BLOCKS: u64 = 16;
 
+/// The block size at which a formatter given no layout makes every group shorter than its bitmap
+/// has room for, where the last would be too short to hold its own tables, and the least blocks
+/// it gives one, which is a multiple of 8 (observed: the pinned `mke2fs` with its default
+/// settings, on filesystems of 2 to 4 groups, gives 31,672 blocks and up).
+const SHORT_GROUPS: (u64, u64) = (4096, 31_600);
+
+/// The groups past the first that hold a copy in a filesystem of 4 groups.
+const SHORT_COPIES: [u64; 2] = [1, 3];
+
 /// Every byte a copy is looked for at in a region of `len` bytes, ascending.
 fn places(len: u64) -> Vec<u64> {
     let powers = |base: u64| std::iter::successors(Some(base), move |g| g.checked_mul(base));
@@ -102,6 +113,13 @@ fn places(len: u64) -> Vec<u64> {
             }
         }
     }
+    let (block, least) = SHORT_GROUPS;
+    let short = (least..8 * block).step_by(8);
+    out.extend(
+        short
+            .flat_map(|blocks| SHORT_COPIES.map(|group| group * blocks * block))
+            .filter(|at| at + SuperBlock::SIZE as u64 <= len),
+    );
     out.sort_unstable();
     out.dedup();
     out
@@ -189,7 +207,7 @@ mod tests {
             (65536, 65528, Some(1_048_448)),
         ];
         let all = places(u64::MAX);
-        assert!(all.len() < 700, "{}", all.len());
+        assert!(all.len() < 1000, "{}", all.len());
         assert!(all.is_sorted_by(|a, b| a < b));
         for (block, plain, bigalloc) in first {
             for group in [Some(plain), bigalloc].into_iter().flatten() {
@@ -199,6 +217,11 @@ mod tests {
                     assert!(all.binary_search(&at).is_ok(), "{block}: group {g}");
                 }
             }
+        }
+        // And the first copies of the shorter groups the pinned `mke2fs` made of 131,076 KiB,
+        // of 130 MiB, and of 393,220 KiB, whose group 3 holds one too.
+        for (group, g) in [(31_672, 1), (32_168, 1), (32_216, 1), (32_216, 3)] {
+            assert!(all.binary_search(&(g * group * 4096)).is_ok(), "{group}");
         }
         // One is looked for where all of it is in the region.
         let at = 8193 * 1024;

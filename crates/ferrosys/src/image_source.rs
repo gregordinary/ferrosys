@@ -33,6 +33,7 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
+use crate::BadRangeRead;
 use crate::fidelity::{Direction, FidelityReport, Property, Synthesis};
 use crate::source::{
     CompressedFile, Darwin, EntryKind, FileContent, Metadata, Source, SourceEntry,
@@ -110,7 +111,19 @@ where
         let filled = part.read(&mut self.tree, &self.nodes[index], offset, buf)?;
         // What a lenient reader gives by going on past a deviation is not the file's content
         // as the image holds it, and a format writing it would call it that.
-        if self.tree.passed_deviations().met() != before {
+        let passed = self.tree.passed_deviations();
+        if passed.met() != before {
+            // The caller's list says where the bytes came from, and nothing of the filesystem.
+            if let Some(range) = passed.content_from() {
+                let read = BadRangeRead {
+                    what: "the file's content",
+                    range: range.clone(),
+                };
+                return Err(TreeError::BadRange {
+                    detail: read.to_string(),
+                    family: self.tree.family(),
+                });
+            }
             return Err(TreeError::Malformed {
                 family: self.tree.family(),
                 detail: "the content reads only by going on past a deviation from the format"
@@ -142,7 +155,8 @@ impl ImageFile {
     /// file's end; [`std::io::ErrorKind::UnexpectedEof`] if the image yields fewer bytes than
     /// the file's length says it holds; and otherwise the reader's own failure, as
     /// [`std::io::ErrorKind::InvalidData`] for a malformed image, a reader that gives the bytes
-    /// only by going on past a deviation from its format among them, or the kind of the
+    /// only by going on past a deviation from its format among them, and for bytes in the
+    /// [`BadRanges`](crate::BadRanges) the reader was opened with, or the kind of the
     /// underlying i/o error.
     pub fn read_at(&self, at: u64, buf: &mut [u8]) -> std::io::Result<()> {
         let end = at.checked_add(buf.len() as u64);

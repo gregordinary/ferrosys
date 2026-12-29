@@ -966,18 +966,23 @@ fn maps_data(inode: &Inode) -> bool {
     }
 }
 
+/// The most blocks that a directory's size covers and its map leaves out which are given a place.
+/// A sound directory has none, and a size can say that there are as many as the image has blocks.
+const HOLES_PLACED: usize = 1024;
+
 /// The blocks of a directory, as its map gives them and as its size counts them.
 struct DirectoryMap {
     /// The physical block of each logical block the size covers, and zero for one that maps
-    /// to none. An index addresses these by their position.
+    /// to none, up to the [`HOLES_PLACED`] of those. An index addresses these by their position.
     blocks: Vec<u64>,
-    /// The physical blocks mapped past the size, in logical order: none, on a directory
-    /// whose size is right.
+    /// The physical blocks mapped past those, in logical order: none, on a directory whose size
+    /// is right.
     past: Vec<u64>,
     /// Where the two disagree, or where the map does not read.
     fault: Option<ReadError>,
-    /// The blocks this directory claims, its own and the ones its map is kept in: what is
-    /// held to the blocks the filesystem has.
+    /// The blocks this directory maps, and the ones its map is kept in: what is held to the
+    /// blocks the filesystem has. Its size is no part of it, so a size that is wrong costs the
+    /// other directories nothing.
     claimed: u64,
     /// Where a block the size covers was found by listed bytes.
     doubts: Vec<Doubt>,
@@ -2031,10 +2036,10 @@ pub enum ReadError {
         /// The block named again.
         block: u64,
     },
-    /// The directories claim more blocks between them than the filesystem holds, so a block
-    /// belongs to more than one directory, or a directory names blocks it does not have.
-    /// Directory inode `inode` is where the sum passes the filesystem's blocks. A directory
-    /// has no holes and no block belongs to two, so on a sound filesystem the sum cannot. A
+    /// The directories name more blocks between them than the filesystem holds, so a block
+    /// belongs to more than one directory, or to more than one place in one. Directory inode
+    /// `inode` is where the sum passes the filesystem's blocks. No block belongs to two
+    /// directories, so on a sound filesystem the sum cannot. A
     /// scan reports it once, walks that directory's content, and walks the content of no
     /// directory after it. A walk of the tree is refused there, under either policy.
     #[error(
@@ -4251,7 +4256,16 @@ impl<R: Read + Seek> Reader<R> {
     /// filesystem's records and hands back nothing that rests on them.
     fn unasked<T>(&mut self, read: impl FnOnce(&mut Self) -> T) -> T {
         let listed = std::mem::replace(&mut self.listed, Listed::none());
+        // A descriptor chosen with the list and one chosen without it may lie in different
+        // places.
+        let forget = |reader: &mut Self| {
+            if let (Some(by), false) = (&mut reader.by_copy, listed.is_empty()) {
+                by.chosen = None;
+            }
+        };
+        forget(self);
         let out = read(self);
+        forget(self);
         self.listed = listed;
         out
     }
@@ -4809,8 +4823,8 @@ impl<R: Read + Seek> Reader<R> {
     /// descriptor is then taken where it holds to its checksum, which the filesystem's own
     /// identifier seeds, or where the journal holds its block. Otherwise it is the first of the
     /// copies that holds. Where none does, a strict read refuses the first of them for its
-    /// checksum, and a lenient one goes on with it. Where descriptors have no checksum the first table's cannot be told from
-    /// what was written over it, so the copy's is taken.
+    /// checksum, and a lenient one goes on with it. Where descriptors have no checksum the first
+    /// table's cannot be told from what was written over it, so the copy's is taken.
     fn chosen_descriptor(&mut self, group: u32) -> Result<(Vec<u8>, Written), ReadError> {
         let first = self.descriptor_place(group);
         let Chosen {
@@ -8356,6 +8370,9 @@ impl<R: Read + Seek> Reader<R> {
     /// on past the fault still reaches every entry the directory's blocks hold. A map that
     /// stops reading part-way gives the blocks before it does, and the same is true of them.
     ///
+    /// A map that leaves out more than [`HOLES_PLACED`] of the blocks the size covers has the
+    /// ones after them among those mapped past it: listed, and at no place of an index.
+    ///
     /// An inline directory has no blocks, and its size is what it keeps inline.
     fn directory_map(&mut self, inode: &Inode) -> DirectoryMap {
         if is_inline(inode) {
@@ -8378,16 +8395,22 @@ impl<R: Read + Seek> Reader<R> {
                 doubts: Vec::new(),
             };
         }
-        let mut blocks = vec![0u64; self.logical_block_count(inode)];
-        let covered = blocks.len() as u64;
+        let size_covers = self.logical_block_count(inode);
+        let covered = size_covers as u64;
         // A sound directory maps no more blocks than there are, so this many and one more is
         // as far as a map is worth following.
         let most = usize::try_from(self.materialized_block_bound()).unwrap_or(usize::MAX);
         let mapped = self.mapped_from(inode, 0, most.saturating_add(1), None);
         let mut doubts = mapped.doubts;
         doubts.retain(|doubt| doubt.blocks.start < covered);
+        // The size is a number the image gives, and what is built here follows the blocks that
+        // are there.
+        let claimed = mapped.blocks.len() as u64 + mapped.nodes;
+        let mut blocks = vec![0u64; size_covers.min(mapped.blocks.len() + HOLES_PLACED)];
         let mut past = Vec::new();
+        let mut past_size = false;
         for (logical, phys) in mapped.blocks {
+            past_size |= logical >= covered;
             match blocks.get_mut(usize::try_from(logical).unwrap_or(usize::MAX)) {
                 Some(place) => *place = phys,
                 None => past.push(phys),
@@ -8402,9 +8425,9 @@ impl<R: Read + Seek> Reader<R> {
                 "is no whole number of blocks, which a directory's is"
             } else if !whole {
                 "is more than the filesystem's blocks hold, and a directory has no holes"
-            } else if !past.is_empty() {
+            } else if past_size {
                 "ends before a block the directory maps"
-            } else if blocks.contains(&0) {
+            } else if blocks.len() < size_covers || blocks.contains(&0) {
                 "covers a block the directory maps to none"
             } else {
                 return None;
@@ -8412,7 +8435,7 @@ impl<R: Read + Seek> Reader<R> {
             Some(ReadError::SizeDisagreesWithMap { size, fault })
         });
         DirectoryMap {
-            claimed: covered + past.len() as u64 + mapped.nodes,
+            claimed,
             blocks,
             past,
             fault,
@@ -8798,11 +8821,10 @@ impl<R: Read + Seek> Reader<R> {
     /// Add the blocks a directory claims to `spent`, and say whether the sum is still within
     /// the blocks the image holds.
     ///
-    /// A directory has no holes and no block belongs to two, so on a sound filesystem the
-    /// directories together claim no more blocks than there are. A sum past that is
-    /// directories sharing their blocks or claiming blocks they do not map, and reading each
-    /// costs what it claims: a map slot per logical block, and a read per block it names.
-    /// Held to the sum, what every directory of an image costs together is the image.
+    /// No block belongs to two directories, so on a sound filesystem they together claim no
+    /// more blocks than there are. A sum past that is directories sharing their blocks, and
+    /// reading each costs what it claims: a read per block it names. Held to the sum, what
+    /// every directory of an image costs together is the image.
     fn spend_directory_blocks(&mut self, spent: &mut u64, claimed: u64) -> bool {
         *spent = spent.saturating_add(claimed);
         *spent <= self.materialized_block_bound()
@@ -15387,19 +15409,11 @@ mod tests {
         // The blocks it names hold no directory tail, so each is one finding — and there
         // are as many findings as there are blocks, not as many as there are offsets. Their
         // records do not frame either, which a listing refuses at the first of them, and
-        // that is one finding for the whole directory rather than one per block. And it
-        // claims every block the image holds, which with the root's is more than the image
-        // has: that is one finding too, and the directory is still walked.
-        let shared = ReadError::DirectoryBlocksShared { inode: 3 }.to_string();
-        assert!(
-            report.anomalies().iter().any(|a| a.detail == shared),
-            "the claim past the image is reported"
-        );
+        // that is one finding for the whole directory rather than one per block.
         let directory: Vec<_> = report
             .anomalies()
             .iter()
             .filter(|a| a.category == Category::Directory && a.location.inode == Some(3))
-            .filter(|a| a.detail != shared)
             .collect();
         let per_block = directory
             .iter()
@@ -16147,17 +16161,13 @@ mod tests {
         let _ = r.scan();
     }
 
-    #[test]
-    fn a_walk_is_refused_where_its_directories_claim_more_blocks_than_the_image_holds() {
-        // Three directories below the root, each with its size raised to the largest a
-        // directory's size field holds: each then claims every block of the image, and
-        // reading one costs a map slot per block it claims. A walk reads every directory, so
-        // what they claim together is held to the blocks the image has, and the walk is
-        // refused where the sum passes it, under either policy. The scan names the same
-        // directory.
+    /// Three directories below the root, each with a file, on a filesystem of 4,096 blocks, and
+    /// the directories' numbers in the order of their names.
+    fn three_directories() -> (Vec<u8>, [u32; 3]) {
         let time = Timestamp::from_secs(1_700_000_000);
+        let names = [&b"/a"[..], b"/b", b"/c"];
         let mut src = TreeBuilder::new();
-        for name in [&b"/a"[..], b"/b", b"/c"] {
+        for name in names {
             src = src
                 .directory(name.to_vec(), Metadata::new(0o755, time))
                 .file(
@@ -16166,53 +16176,91 @@ mod tests {
                     Metadata::new(0o644, time),
                 );
         }
-        let pristine = format(src, 16 * MIB, opts_no_csum()).unwrap().into_bytes();
-        let first = {
-            let mut r = Reader::open(std::io::Cursor::new(&pristine)).unwrap();
-            assert_eq!(
-                r.walk().unwrap().len(),
-                7,
-                "three directories, three files, lost+found"
-            );
-            r.lookup(b"/a").unwrap().0
-        };
-        let mut bytes = pristine.clone();
-        for name in [&b"/a"[..], b"/b", b"/c"] {
-            let number = Reader::open(std::io::Cursor::new(&pristine))
-                .unwrap()
-                .lookup(name)
-                .unwrap()
-                .0;
-            // `i_size_lo` is four bytes into the inode.
-            let at = inode_offset(&bytes, number) + 4;
-            bytes[at..at + 4].copy_from_slice(&0xffff_f000u32.to_le_bytes());
+        let bytes = format(src, 16 * MIB, opts_no_csum()).unwrap().into_bytes();
+        let mut r = Reader::open(std::io::Cursor::new(&bytes)).unwrap();
+        let numbers = names.map(|name| r.lookup(name).unwrap().0);
+        assert_eq!(
+            r.walk().unwrap().len(),
+            7,
+            "three directories, three files, lost+found"
+        );
+        (bytes, numbers)
+    }
+
+    #[test]
+    fn a_directorys_size_past_its_blocks_costs_no_name_of_the_tree() {
+        // A size is one number of an inode, and what a directory holds is in the blocks its map
+        // names. So a size as large as the field holds, or as the image, leaves every name to a
+        // lenient walk, whichever directories record one.
+        let (pristine, [a, b, c]) = three_directories();
+        let whole = leniently(&pristine).walk().unwrap();
+        for damaged in [&[a][..], &[ROOT_INO], &[a, b, c], &[ROOT_INO, a, b, c]] {
+            for size in [0xffff_f000, 16 * MIB, 16 * MIB - 4096, 8192] {
+                let mut bytes = pristine.clone();
+                for &number in damaged {
+                    set_size(&mut bytes, number, size);
+                }
+                let mut r = leniently(&bytes);
+                let given = r.walk().unwrap_or_else(|e| panic!("{size}: {e}"));
+                let paths = |walk: &[WalkEntry]| -> Vec<Vec<u8>> {
+                    walk.iter().map(|entry| entry.path.clone()).collect()
+                };
+                assert_eq!(paths(&given), paths(&whole), "{damaged:?}, {size}");
+                let named = format!("a size of {size} bytes");
+                let passed = r.passed_deviations().findings().iter();
+                let named = passed.filter(|found| found.detail.contains(&named));
+                assert_eq!(named.count(), 1.min(damaged.len()), "{damaged:?}, {size}");
+                let strict = Reader::open(std::io::Cursor::new(&bytes)).unwrap().walk();
+                assert!(matches!(
+                    strict,
+                    Err(ReadError::SizeDisagreesWithMap { .. })
+                ));
+            }
         }
-        for policy in [ReadPolicy::Strict, ReadPolicy::Lenient] {
-            let mut r = Reader::open_with(
-                std::io::Cursor::new(&bytes),
-                &OpenOptions::new().policy(policy),
-            )
-            .unwrap();
-            assert!(
-                matches!(
-                    r.walk(),
-                    Err(ReadError::DirectoryBlocksShared { inode }) if inode == first
-                ),
-                "{policy:?}"
-            );
-            // A second walk through the same reader starts its count again.
-            assert!(matches!(
-                r.walk_with(|_, _| Ok::<(), ReadError>(())),
-                Err(ReadError::DirectoryBlocksShared { inode }) if inode == first
-            ));
-            let shared = ReadError::DirectoryBlocksShared { inode: first }.to_string();
-            let report = r.scan();
-            assert!(
-                report.anomalies().iter().any(|a| a.detail == shared),
-                "{policy:?}: {:?}",
-                report.anomalies()
-            );
+    }
+
+    #[test]
+    fn a_walk_is_refused_where_its_directories_claim_more_blocks_than_the_image_holds() {
+        // Each of the three names the same thousand blocks in four places, which is nearly every
+        // block of the image, and reading one costs a read for each. A walk reads every
+        // directory, so what they claim together is held to the blocks the image has, and the
+        // walk is refused where the sum passes it, under either policy. The scan names the same
+        // directory.
+        let (mut bytes, [a, b, c]) = three_directories();
+        for number in [a, b, c] {
+            craft_extent_inode(&mut bytes, number, 0o040755, 4, 1000, 2000, 4000 * 4096);
         }
+        let mut r = leniently(&bytes);
+        assert!(matches!(
+            r.walk(),
+            Err(ReadError::DirectoryBlocksShared { inode }) if inode == b
+        ));
+        // A second walk through the same reader starts its count again.
+        assert!(matches!(
+            r.walk_with(|_, _| Ok::<(), ReadError>(())),
+            Err(ReadError::DirectoryBlocksShared { inode }) if inode == b
+        ));
+        let shared = ReadError::DirectoryBlocksShared { inode: b }.to_string();
+        let report = r.scan();
+        assert!(
+            report.anomalies().iter().any(|a| a.detail == shared),
+            "{:?}",
+            report.anomalies()
+        );
+        assert!(
+            Reader::open(std::io::Cursor::new(&bytes))
+                .unwrap()
+                .walk()
+                .is_err()
+        );
+        // A search for what no path reaches passes the directory over, and says so.
+        let mut r = leniently(&bytes);
+        let tree = r.unreached().expect("a lenient read");
+        let passed = tree.passed_deviations().findings();
+        assert!(
+            passed.iter().any(|found| found.detail.contains(&shared)),
+            "{passed:?}"
+        );
     }
 
     /// What one case of a test does to an image.
@@ -16838,23 +16886,16 @@ mod tests {
 
     #[test]
     fn directories_claiming_more_blocks_than_the_image_holds_stop_being_walked() {
-        // Eight directories each claim every block of the image and name the same thousand,
-        // which only a crafted image does. Walking each one's content costs its claim, so a
-        // scan walks the directory whose claim passes the image's blocks, reports that once,
-        // and walks no directory after it. Without the bound the cost is directories times
-        // blocks, and a block map makes both as large as the image allows.
+        // Eight directories each name the same thousand blocks in four places, which only a
+        // crafted image does, and the fifth takes what they name past the 16,384 blocks the
+        // image has. Walking each one's content costs what it names, so a scan walks the
+        // directory that passes the image's blocks, reports that once, and walks no directory
+        // after it. Without the bound the cost is directories times blocks, and a block map
+        // makes both as large as the image allows.
         let image = format(TreeBuilder::new(), 64 * MIB, opts()).unwrap();
         let mut bytes = image.into_bytes();
         for number in 3u32..=10 {
-            craft_extent_inode(
-                &mut bytes,
-                number,
-                0o040755,
-                1,
-                1000,
-                2000,
-                u64::from(u32::MAX),
-            );
+            craft_extent_inode(&mut bytes, number, 0o040755, 4, 1000, 2000, 4000 * 4096);
         }
         let mut r = Reader::open_with(
             std::io::Cursor::new(&bytes),
@@ -16871,7 +16912,7 @@ mod tests {
             })
             .collect();
         assert_eq!(shared.len(), 1, "{shared:?}");
-        assert_eq!(shared[0].location.inode, Some(3));
+        assert_eq!(shared[0].location.inode, Some(7));
         let walked = |n: u32| {
             report
                 .anomalies()
@@ -16879,12 +16920,11 @@ mod tests {
                 .filter(|a| a.location.inode == Some(n) && a.location.block.is_some())
                 .count()
         };
-        assert_eq!(
-            walked(3),
-            1000,
+        assert!(
+            (3..=7).all(|n| walked(n) == 1000),
             "the directory that passes the bound is walked"
         );
-        assert!((4..=10).all(|n| walked(n) == 0), "and none after it");
+        assert!((8..=10).all(|n| walked(n) == 0), "and none after it");
     }
 
     #[test]

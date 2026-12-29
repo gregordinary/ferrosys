@@ -80,6 +80,7 @@ fn described(
     tree: &mut Unreached<'_, File>,
     path: Vec<u8>,
     node: &UnreachedNode,
+    synthesis: &Synthesis,
 ) -> Result<Described, Error> {
     let Some(inode) = node.inode() else {
         // The root is the tree's own, and no inode says anything of it.
@@ -87,7 +88,7 @@ fn described(
             path,
             kind: Some(NodeKind::Directory),
             size: 0,
-            attrs: tree.stat(node, &Synthesis::new())?,
+            attrs: tree.stat(node, synthesis)?,
             number: None,
             subvolume: None,
             links: None,
@@ -114,16 +115,16 @@ impl<'r> Describe<Unreached<'r, File>> for Family {
         &self,
         tree: &mut Unreached<'r, File>,
         path: &[u8],
-        _synthesis: &Synthesis,
+        synthesis: &Synthesis,
     ) -> Result<Described, Error> {
         let node = tree.lookup_no_follow(path).map_err(from_read)?;
-        described(tree, path.to_vec(), &node)
+        described(tree, path.to_vec(), &node, synthesis)
     }
 
     fn each(
         &self,
         tree: &mut Unreached<'r, File>,
-        _synthesis: &Synthesis,
+        synthesis: &Synthesis,
         _xattrs: bool,
         visit: &mut Visit<'_, Unreached<'r, File>>,
     ) -> Result<(), Error> {
@@ -131,7 +132,7 @@ impl<'r> Describe<Unreached<'r, File>> for Family {
             if entry.path.is_empty() {
                 return Ok(());
             }
-            let described = described(tree, entry.path, &entry.node)?;
+            let described = described(tree, entry.path, &entry.node, synthesis)?;
             visit(tree, Some((&entry.node, entry.kind)), described)
         })
     }

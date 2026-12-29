@@ -123,15 +123,17 @@ const PARTITION_READS: u64 = 2 << 30;
 /// reads is bounded as one answered by a few large ones is.
 const READ_AT_LEAST: u64 = 2048;
 
-/// A file whose reads stop with an error once `left` is spent.
+/// A file whose reads stop with an error once `left` is spent, which `refused` then says.
 struct Metered<'a> {
     file: &'a File,
     left: &'a Cell<u64>,
+    refused: &'a Cell<bool>,
 }
 
 impl Read for Metered<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.left.get() == 0 {
+            self.refused.set(true);
             return Err(io::Error::other("the bound on reading partitions is spent"));
         }
         let read = self.file.read(buf)?;
@@ -169,6 +171,8 @@ struct Partitions<'a> {
     /// Whether the run's answer is a document.
     json: bool,
     left: Cell<u64>,
+    /// Whether a read was refused because nothing was left.
+    refused: Cell<bool>,
     asked: HashMap<(u64, u64), Held>,
 }
 
@@ -178,6 +182,7 @@ impl<'a> Partitions<'a> {
             file,
             json,
             left: Cell::new(bound),
+            refused: Cell::new(false),
             asked: HashMap::new(),
         }
     }
@@ -196,11 +201,12 @@ impl<'a> Partitions<'a> {
         let metered = || Metered {
             file: self.file,
             left: &self.left,
+            refused: &self.refused,
         };
         let options = span.detect_options();
         let found = ferrosys::detect_with(metered(), &options);
-        // An answer made as the bound ran out may rest on a read that was refused, so it is none.
-        if self.left.get() == 0 {
+        // An answer made after a read was refused may rest on it, so it is none.
+        if self.refused.get() {
             return Ok(None);
         }
         let Some(claims) = claims(&found) else {
@@ -211,7 +217,7 @@ impl<'a> Partitions<'a> {
         let copies = wants_copies(&claims, self.json)
             .then(|| superblock_copies(metered(), &options).ok())
             .flatten();
-        if self.left.get() == 0 {
+        if self.refused.get() {
             return Ok(None);
         }
         let held = Held { claims, copies };
@@ -609,7 +615,14 @@ mod tests {
             "the same region is answered from what was read of it"
         );
 
-        // Room for one region and part of the next: the second has no answer, and says so. The first keeps its own.
+        // Room for one region and no more: it is answered, since nothing of it was refused.
+        let mut inside = Partitions::new(&file, false, one);
+        assert_eq!(inside.held(region(0)).expect("read"), mbr);
+        assert_eq!(inside.left.get(), 0);
+        assert_eq!(inside.held(region(128)).expect("read"), None);
+
+        // Room for one region and part of the next: the second has no answer, and says so. The
+        // first keeps its own.
         let mut inside = Partitions::new(&file, false, one + READ_AT_LEAST);
         assert_eq!(inside.held(region(0)).expect("read"), mbr);
         assert_eq!(inside.held(region(128)).expect("read"), None);

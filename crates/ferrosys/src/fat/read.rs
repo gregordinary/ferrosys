@@ -65,8 +65,8 @@ use std::ops::ControlFlow;
 use std::rc::Rc;
 
 use crate::bad_ranges::{BadRange, Listed};
-use crate::bytes::{get_u16, get_u32};
-use crate::cluster_set::{ChainPlace, ClusterSet, Sought};
+use crate::bytes::get_u32;
+use crate::cluster_set::{ChainPlace, ClusterSet};
 use crate::fidelity::Synthesis;
 use crate::finding::{Family, Finding, Findings, PassedDeviations, Severity};
 use crate::io::{Bounded, offset_of, read_exact_at};
@@ -1835,13 +1835,12 @@ pub struct Reader<R> {
     /// The deviations found while validating the parameter block, kept so a scan reports
     /// them without re-deriving the geometry and a lenient caller can see them without one.
     open_anomalies: Vec<Anomaly>,
-    /// A two-sector window on the file allocation table, at the sector it was read from in
-    /// whichever copy that is.
+    /// A window on the file allocation table, at the sector it was read from in whichever copy
+    /// that is: one sector, or two where a FAT12 entry in both was read last.
     ///
     /// Following a chain reads one entry at a time and the entries of a chain are usually
     /// near each other, so a window turns a walk of a large file from one seek per cluster
-    /// into one per sector. Two sectors rather than one because a FAT12 entry may straddle
-    /// the boundary between them. The image is read-only, so a cached window can never go
+    /// into one per sector. The image is read-only, so a cached window can never go
     /// stale.
     fat_window: Option<(u32, Vec<u8>)>,
     /// Whether the volume records that a driver did not put it down, read at open.
@@ -2154,7 +2153,7 @@ impl<R: Read + Seek> Reader<R> {
             Category::BootSector,
         )?;
         reader.place_listed_entries()?;
-        reader.read_volume_state();
+        (reader.volume_dirty, reader.media_failure) = reader.volume_state();
         reader.hold_media_entry()?;
         // A source ending before the sectors the block counts, which is where the volume's
         // layout ends and so the last thing an open holds it to.
@@ -2191,12 +2190,17 @@ impl<R: Read + Seek> Reader<R> {
     fn hold_media_entry(&mut self) -> Result<(), ReadError> {
         let mask = table::entry_mask(self.layout.fat_type);
         let mut first = None;
-        for copy in 0..self.layout.fats {
+        let copies = self.first_entries();
+        let any_sound = copies.iter().any(|&(_, sound)| sound);
+        for (copy, sound) in copies {
             match self.table_entry_in(copy, 0) {
                 Ok(found) if found | 0xF == mask => return Ok(()),
                 Ok(found) => {
                     first.get_or_insert(found);
                 }
+                // A listed sector may be one the source fails in, and a copy outside the list
+                // has answered.
+                Err(ReadError::Io { .. }) if !sound && any_sound => {}
                 Err(e @ ReadError::Io { .. }) => return Err(e),
                 Err(_) => {}
             }
@@ -2238,15 +2242,15 @@ impl<R: Read + Seek> Reader<R> {
         out
     }
 
-    /// Read how the last driver to have the volume put it down, from the two places a FAT
-    /// volume records it: the boot sector's reserved byte, and the status bits of table
-    /// entry 1.
+    /// How the last driver to have the volume put it down, from the two places a FAT volume
+    /// records it, the boot sector's reserved byte and the status bits of table entry 1:
+    /// whether it is dirty, and whether its medium failed.
     ///
     /// The byte is read only where the extended boot signature says the record holding it is
     /// present. An entry 1 that cannot be read leaves its two states unrecorded rather than
     /// failing the open: a table that cannot be read fails the first chain that needs it, and
     /// a scan reports it as what it is.
-    fn read_volume_state(&mut self) {
+    fn volume_state(&mut self) -> (bool, bool) {
         let volume = self.boot.tail.volume();
         let marked = volume.ext_boot_signature == super::ondisk::EXTENDED_BOOT_SIGNATURE
             && volume.reserved & VOLUME_DIRTY != 0;
@@ -2255,8 +2259,7 @@ impl<R: Read + Seek> Reader<R> {
             Ok(entry) => (entry & clean != clean, entry & no_error != no_error),
             Err(_) => (false, false),
         };
-        self.volume_dirty = marked || cleared;
-        self.media_failure = failed;
+        (marked || cleared, failed)
     }
 
     /// The volume's geometry, as its parameter block describes it.
@@ -2519,20 +2522,24 @@ impl<R: Read + Seek> Reader<R> {
         }
     }
 
-    /// How many sectors a read must cover to hold the whole entry at `sector_in_table`,
-    /// counted from the start of whichever copy of the table is being read.
+    /// How many sectors a read must cover to hold the whole entry `within` bytes into
+    /// `sector_in_table`, counted from the start of whichever copy of the table is being read.
     ///
-    /// Two, because a FAT12 entry may begin in the last byte of one sector and end in the
-    /// first of the next. One where the copy has no next sector — which is an entry the
-    /// caller's own bound already refused, or one wholly inside the last sector.
+    /// One, but for a FAT12 entry that begins in the last byte of a sector and ends in the
+    /// first of the next. One there too where the copy has no next sector, which is an entry
+    /// the caller's own bound already refused. A sector the entry is not in is not read, since
+    /// a source may fail there.
     ///
     /// The end is the copy's own, not the first copy's. The copies are laid end to end, so
     /// reading one sector past the live table would splice the *next* copy's first entry
     /// onto a FAT12 entry that straddles the boundary, and the value read would belong to
     /// neither. Refusing there is what makes the two ways of reading an entry — the windowed
     /// walk and the copy-by-copy comparison — agree on every entry they both reach.
-    const fn table_window_sectors(&self, sector_in_table: u32) -> u32 {
-        if sector_in_table.saturating_add(1) < self.layout.fat_sectors {
+    const fn table_window_sectors(&self, sector_in_table: u32, within: usize) -> u32 {
+        let end = within as u64 + table::entry_span(self.layout.fat_type);
+        if end > self.layout.bytes_per_sector as u64
+            && sector_in_table.saturating_add(1) < self.layout.fat_sectors
+        {
             2
         } else {
             1
@@ -2542,7 +2549,7 @@ impl<R: Read + Seek> Reader<R> {
     /// The file allocation table's entry for `cluster`, from the copy the volume says is
     /// live, or from another that holds it outside the listed ranges where that one does not.
     ///
-    /// Read through the two-sector window, so a chain walk pays one read per table sector
+    /// Read through the window, so a chain walk pays one read per table sector
     /// rather than one per cluster.
     fn table_entry(&mut self, cluster: u32) -> Result<u32, ReadError> {
         let fat_type = self.layout.fat_type;
@@ -2563,7 +2570,7 @@ impl<R: Read + Seek> Reader<R> {
             .checked_add(sector_in_table)
             .ok_or(ReadError::ClusterOutOfRange { cluster })?;
 
-        let window_sectors = self.table_window_sectors(sector_in_table);
+        let window_sectors = self.table_window_sectors(sector_in_table, within);
         let need_reload = match &self.fat_window {
             Some((at, buf)) => {
                 *at != sector || buf.len() < window_sectors as usize * bytes_per_sector as usize
@@ -2575,20 +2582,8 @@ impl<R: Read + Seek> Reader<R> {
             self.fat_window = Some((sector, buf));
         }
         let (_, buf) = self.fat_window.as_ref().expect("just loaded");
-        table::read_entry(fat_type, &buf[within..], 0).map_or(
-            Err(ReadError::ClusterOutOfRange { cluster }),
-            |raw| {
-                // `read_entry` at index 0 of a slice beginning mid-table reads the low
-                // twelve bits of the pair there, which is the even-cluster packing. An odd
-                // FAT12 cluster owns the high twelve of the same pair.
-                if fat_type == FatType::Fat12 && cluster & 1 == 1 {
-                    let pair = u32::from(get_u16(buf, within));
-                    Ok(pair >> 4)
-                } else {
-                    Ok(raw)
-                }
-            },
-        )
+        table::read_entry_at(fat_type, &buf[within..], cluster)
+            .ok_or(ReadError::ClusterOutOfRange { cluster })
     }
 
     // -- the listed bytes -------------------------------------------------------------
@@ -2766,21 +2761,15 @@ impl<R: Read + Seek> Reader<R> {
     /// in order costs one pass over its chain rather than one per call.
     fn cluster_at(&mut self, start: u32, index: u64) -> Result<Option<u32>, ReadError> {
         let clusters = self.layout.clusters;
-        if start < 2 || start - 2 >= clusters {
-            return Err(ReadError::ClusterOutOfRange { cluster: start });
-        }
         let mut place = std::mem::take(&mut self.chain_place);
         let sought = place.seek(start, index, clusters, |cluster, doubts| {
             self.next_of_contents(cluster, doubts)
         });
         self.chain_place = place;
-        match sought? {
-            Sought::At(cluster) => Ok(Some(cluster)),
-            Sought::Ended => Ok(None),
-            // A length long enough would follow such a chain round, so the repeat is where
-            // the read stops.
-            Sought::Repeats => Err(ReadError::ChainTooLong { start, clusters }),
-        }
+        sought?.cluster(
+            || ReadError::ClusterOutOfRange { cluster: start },
+            || ReadError::ChainTooLong { start, clusters },
+        )
     }
 
     /// The whole chain beginning at `start`, in order.
@@ -3689,7 +3678,10 @@ impl<R: Read + Seek> Reader<R> {
                     // read from an offset lands here without walking the earlier clusters, so
                     // where exactly the chain ends is not known, only that it ends before the
                     // byte that was asked for.
-                    self.hold_links(at, (want - done) as u64)?;
+                    // A file with no chain was reached through no link.
+                    if matches!(node.storage, Storage::Chain(_)) {
+                        self.hold_links(at, (want - done) as u64)?;
+                    }
                     let fault = fault.unwrap_or(ReadError::ChainTooShort {
                         start,
                         size,
@@ -4084,15 +4076,10 @@ impl<R: Read + Seek> Reader<R> {
         let sector = first
             .checked_add(sector_in_table)
             .ok_or(ReadError::ClusterOutOfRange { cluster })?;
-        let count = self.table_window_sectors(sector_in_table);
+        let count = self.table_window_sectors(sector_in_table, within);
         let bytes = self.read_sectors(sector, count)?;
-        let raw = table::read_entry(fat_type, &bytes[within..], 0)
-            .ok_or(ReadError::ClusterOutOfRange { cluster })?;
-        if fat_type == FatType::Fat12 && cluster & 1 == 1 {
-            Ok(u32::from(get_u16(&bytes, within)) >> 4)
-        } else {
-            Ok(raw)
-        }
+        table::read_entry_at(fat_type, &bytes[within..], cluster)
+            .ok_or(ReadError::ClusterOutOfRange { cluster })
     }
 
     /// Whether the parameter block says only one table is live.
@@ -4160,10 +4147,13 @@ impl<R: Read + Seek> Reader<R> {
         for anomaly in self.open_anomalies.clone() {
             findings.push(anomaly);
         }
-        if self.volume_dirty {
+        // Read again, since the open may have taken the entry from the second table where the
+        // list has the first one's, and a scan is of the image as it stands.
+        let (dirty, failed) = self.volume_state();
+        if dirty {
             findings.push(ReadError::VolumeDirty.anomaly());
         }
-        if self.media_failure {
+        if failed {
             findings.push(ReadError::MediaFailure.anomaly());
         }
         self.scan_reserved(&mut findings);
@@ -5305,18 +5295,24 @@ mod tests {
         // straddles the boundary, and the value would belong to neither copy. Both ways of
         // reading an entry — the chain walk's window and the mirror comparison — take the
         // rule from here, which is what makes them agree on every entry they both reach.
-        for (_, image) in each_type() {
+        for (fat_type, image) in each_type() {
             let r = reader(&image);
             let last = r.layout.fat_sectors - 1;
+            let end = r.layout.bytes_per_sector as usize;
             assert_eq!(
-                r.table_window_sectors(last),
+                r.table_window_sectors(last, end - 1),
                 1,
                 "the copy's last sector has no next sector of its own"
             );
-            assert_eq!(r.table_window_sectors(last.saturating_sub(1)), 2);
+            // Only a FAT12 entry is in two sectors, and only from a sector's last byte.
+            let width = table::entry_span(fat_type) as usize;
+            assert_eq!(r.table_window_sectors(0, end - width), 1);
+            if fat_type == FatType::Fat12 {
+                assert_eq!(r.table_window_sectors(0, end - 1), 2);
+            }
             // A sector index past the table entirely — which no bounded caller produces —
             // still asks for no second sector.
-            assert_eq!(r.table_window_sectors(u32::MAX), 1);
+            assert_eq!(r.table_window_sectors(u32::MAX, end - 1), 1);
         }
     }
 

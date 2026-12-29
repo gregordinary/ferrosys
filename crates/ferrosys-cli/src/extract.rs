@@ -84,7 +84,8 @@
 //! an image may store one value for any number of nodes. A JSON listing writes each node's
 //! attributes whole, names and values, under every name the node has, and what those take in
 //! the document is the whole of its sum. A manifest reads each file and writes a line for each
-//! name, and what the two come to is the whole of its own. A body file holding MD5s reads each
+//! name, and what the two come to is the whole of its own, but for the bad ranges a file's
+//! line lists, which only reading the file finds. A body file holding MD5s reads each
 //! file once, and what those files declare is the whole of its own. The sum is taken before
 //! anything is written, so a run past it writes nothing. The library defaults to no cap, which is right for a caller
 //! that knows what it opened; this tool is most often pointed at an image someone else
@@ -1126,7 +1127,7 @@ fn note_read_past(fidelity: &FidelityReport) {
         fidelity
             .bad_ranges()
             .iter()
-            .map(|entry| (&entry.path[..], &entry.ranges)),
+            .map(|entry| bad_ranges::file_line(&entry.path, &entry.ranges)),
         fidelity.has_more_bad_ranges(),
     );
 }
@@ -1151,18 +1152,31 @@ fn note_each_damaged(named: &[&[u8]], rest: usize, at_least: bool) {
 const NAMED_DEVIATIONS: usize = 16;
 
 /// Name, on the standard error, each deviation the read went on past, and count the rest.
+///
+/// Each record in a bad range is named, however many there are: the list is this run's, so there
+/// is nothing else to ask for the others.
 fn note_passed(passed: &PassedDeviations) {
     let tool = crate::args::TOOL;
-    let findings = passed.findings();
-    for finding in findings.iter().take(NAMED_DEVIATIONS) {
+    for finding in passed.of_the_image().take(NAMED_DEVIATIONS) {
         noteln!("{tool}: read past {finding}");
     }
-    let rest = findings.len().saturating_sub(NAMED_DEVIATIONS);
+    let held = passed.of_the_image().count();
+    let rest = held.saturating_sub(NAMED_DEVIATIONS);
     if rest > 0 {
         noteln!(
             "{tool}: and {}{rest} more; `{tool} inspect` reports every one the image holds",
-            if passed.has_more() { "at least " } else { "" }
+            if held == PassedDeviations::MAX && passed.has_more() {
+                "at least "
+            } else {
+                ""
+            }
         );
+    }
+    for finding in passed.bad_records() {
+        noteln!("{tool}: read past {finding}");
+    }
+    if passed.has_more_bad_records() {
+        noteln!("{tool}: and more records read from bad ranges");
     }
 }
 
@@ -1196,7 +1210,10 @@ where
             // The one file is all the run hands out, so whatever the reader went on past to
             // reach it, open it, or read it was gone past for this file.
             if !read.bad_ranges.is_empty() {
-                bad_ranges::note_file(&target.label(), &read.bad_ranges);
+                noteln!(
+                    "{}",
+                    bad_ranges::file_line(&target.label(), &read.bad_ranges)
+                );
             } else if !reader.passed_deviations().is_empty() {
                 note_damaged(&target.label());
             }
@@ -1496,7 +1513,8 @@ fn list<R: FsTree, D: Describe<R>>(
                     let read = ferrosys::write_content(reader, node, size, &mut digest)?;
                     if !read.bad_ranges.is_empty() {
                         if from_bad.len() < FidelityReport::MAX_READ_PAST {
-                            from_bad.push((e.path.clone(), read.bad_ranges));
+                            // The line, and not the ranges, of which a file may have many.
+                            from_bad.push(bad_ranges::file_line(&e.path, &read.bad_ranges));
                         } else {
                             more_from_bad = true;
                         }
@@ -1538,10 +1556,7 @@ fn list<R: FsTree, D: Describe<R>>(
     }
     let damaged: Vec<&[u8]> = damaged.iter().map(Vec::as_slice).collect();
     note_each_damaged(&damaged, more_damaged, false);
-    bad_ranges::note_files(
-        from_bad.iter().map(|(path, ranges)| (&path[..], ranges)),
-        more_from_bad,
-    );
+    bad_ranges::note_files(from_bad.into_iter(), more_from_bad);
     note_early(&early, more_early);
     Ok(names)
 }

@@ -32,6 +32,10 @@ fn given(line: &[u8]) -> Option<Option<Given<'_>>> {
     if line.len() > BadRanges::MAX_LINE {
         return None;
     }
+    // A comment may hold any bytes. Every other line is text.
+    if line.trim_ascii_start().first() == Some(&b'#') {
+        return Some(None);
+    }
     let line = std::str::from_utf8(line).ok()?;
     let fields: Vec<&str> = line
         .split(|c: char| c.is_ascii_whitespace())
@@ -39,7 +43,6 @@ fn given(line: &[u8]) -> Option<Option<Given<'_>>> {
         .collect();
     match fields[..] {
         [] => Some(None),
-        [first, ..] if first.starts_with('#') => Some(None),
         [offset, length, why] => {
             let offset = number(offset)?;
             Some(Some((offset, offset.checked_add(number(length)?)?, why)))
@@ -62,9 +65,12 @@ fuzz_target!(|data: &[u8]| {
 
     let mut lines: Vec<&[u8]> = list.split(|&b| b == b'\n').collect();
     // What follows the last newline is a line where it holds anything.
-    if lines.last().is_some_and(|last| last.is_empty()) {
-        lines.pop();
+    let last = lines.pop().filter(|last| !last.is_empty());
+    // A carriage return before a newline is part of the line's end.
+    for line in &mut lines {
+        *line = line.strip_suffix(b"\r").unwrap_or(line);
     }
+    lines.extend(last);
     let mut ranges: Vec<Given<'_>> = Vec::new();
     let mut words: Vec<&str> = Vec::new();
     for (at, line) in lines.iter().enumerate() {

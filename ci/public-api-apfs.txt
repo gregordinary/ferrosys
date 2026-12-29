@@ -124,6 +124,7 @@
 #[non_exhaustive] pub ferrosys::apfs::ReadError::BadRecord
 #[non_exhaustive] pub ferrosys::apfs::ReadError::BadTree
 #[non_exhaustive] pub ferrosys::apfs::ReadError::BlockZeroDisagrees
+#[non_exhaustive] pub ferrosys::apfs::ReadError::CheckpointPassedOver
 #[non_exhaustive] pub ferrosys::apfs::ReadError::Encrypted
 #[non_exhaustive] pub ferrosys::apfs::ReadError::EncryptionChanging
 #[non_exhaustive] pub ferrosys::apfs::ReadError::FileTooLarge
@@ -1076,6 +1077,7 @@ pub const ferrosys::MAX_SYMLINK_HOPS: u32
 pub const ferrosys::ManifestDifferences::MAX_TEXT: usize
 pub const ferrosys::NamedChoice::NAMES: &'static [Self]
 pub const ferrosys::PassedDeviations::MAX: usize
+pub const ferrosys::PassedDeviations::MAX_BAD_RECORDS: usize
 pub const ferrosys::Property::ALL: &'static [Property]
 pub const ferrosys::RangesMet::MAX: usize
 pub const ferrosys::Severity::NAMES: &'static [Self]
@@ -1733,6 +1735,7 @@ pub ferrosys::apfs::ModelError::ParentMissing::path: Vec<u8>
 pub ferrosys::apfs::ModelError::ParentNotDir::path: Vec<u8>
 pub ferrosys::apfs::ModelError::RootNotDirectory::path: Vec<u8>
 pub ferrosys::apfs::ModelError::SymlinkTarget::bytes: usize
+pub ferrosys::apfs::ModelError::SymlinkTarget::fault: &'static str
 pub ferrosys::apfs::ModelError::SymlinkTarget::path: Vec<u8>
 pub ferrosys::apfs::ModelError::TimeOutOfRange::nanos: u32
 pub ferrosys::apfs::ModelError::TimeOutOfRange::path: Vec<u8>
@@ -1803,6 +1806,10 @@ pub ferrosys::apfs::ReadError::BadTree::block: u64
 pub ferrosys::apfs::ReadError::BadTree::fault: &'static str
 pub ferrosys::apfs::ReadError::BlockZeroDisagrees::block_zero: BlockZero
 pub ferrosys::apfs::ReadError::BlockZeroDisagrees::live: u64
+pub ferrosys::apfs::ReadError::CheckpointPassedOver::block: u64
+pub ferrosys::apfs::ReadError::CheckpointPassedOver::live: u64
+pub ferrosys::apfs::ReadError::CheckpointPassedOver::reason: &'static str
+pub ferrosys::apfs::ReadError::CheckpointPassedOver::xid: u64
 pub ferrosys::apfs::ReadError::Encrypted::slot: usize
 pub ferrosys::apfs::ReadError::EncryptionChanging::slot: usize
 pub ferrosys::apfs::ReadError::FileTooLarge::inode: u64
@@ -2367,9 +2374,12 @@ pub fn ferrosys::NamedChoice::from_name(name: &str) -> Option<Self> /* required 
 pub fn ferrosys::OpenOptions::bad_ranges(self, ranges: BadRanges) -> Self
 pub fn ferrosys::PassedDeviations::bad_bytes(&self) -> &RangesMet
 pub fn ferrosys::PassedDeviations::bad_content(&self) -> &RangesMet
+pub fn ferrosys::PassedDeviations::bad_records(&self) -> impl Iterator<Item = &Finding>
 pub fn ferrosys::PassedDeviations::findings(&self) -> &[Finding]
 pub fn ferrosys::PassedDeviations::has_more(&self) -> bool
+pub fn ferrosys::PassedDeviations::has_more_bad_records(&self) -> bool
 pub fn ferrosys::PassedDeviations::is_empty(&self) -> bool
+pub fn ferrosys::PassedDeviations::of_the_image(&self) -> impl Iterator<Item = &Finding>
 pub fn ferrosys::PassedDeviations::spared_bytes(&self) -> &RangesMet
 pub fn ferrosys::RangesMet::bytes(&self) -> u64
 pub fn ferrosys::RangesMet::has_more(&self) -> bool

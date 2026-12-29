@@ -107,7 +107,8 @@ impl BadRanges {
     /// The most different words one list's ranges may be given under.
     pub const MAX_WORDS: usize = 64;
 
-    /// The longest line [`parse`](Self::parse) reads, in bytes, its end not counted.
+    /// The longest line [`parse`](Self::parse) reads, in bytes, its end not counted: a line
+    /// feed, or a carriage return and a line feed.
     pub const MAX_LINE: usize = 4096;
 
     /// No ranges: every byte is the medium's own.
@@ -119,8 +120,8 @@ impl BadRanges {
     /// Read a list, one range to a line: `OFFSET LENGTH WHY`, separated by spaces or tabs.
     ///
     /// The numbers are decimal and count bytes, the offset from the start of the image, and
-    /// `WHY` is one word. A line that is blank or begins with `#` says nothing. A range of no
-    /// bytes is taken and holds none.
+    /// `WHY` is one word. A line that is blank or begins with `#` says nothing, whatever bytes
+    /// follow the `#`. A range of no bytes is taken and holds none.
     ///
     /// # Errors
     ///
@@ -133,12 +134,15 @@ impl BadRanges {
         for number in 1u64.. {
             line.clear();
             // One byte past the longest line and its end, so a longer one shows as that.
-            let mut held = std::io::Read::take(&mut list, Self::MAX_LINE as u64 + 2);
+            let mut held = std::io::Read::take(&mut list, Self::MAX_LINE as u64 + 3);
             if held.read_until(b'\n', &mut line)? == 0 {
                 break;
             }
             if line.last() == Some(&b'\n') {
                 line.pop();
+                if line.last() == Some(&b'\r') {
+                    line.pop();
+                }
             }
             let refused = |fault| BadRangesError::Line {
                 line: number,
@@ -334,6 +338,12 @@ impl RangesMet {
         self.held += 1;
     }
 
+    /// Say that more ranges were met than are held.
+    #[cfg(any(feature = "fat", feature = "exfat"))]
+    pub(crate) fn leave_more(&mut self) {
+        self.more = true;
+    }
+
     /// Take in everything `other` holds.
     pub(crate) fn add_all(&mut self, other: &Self) {
         for range in other.iter() {
@@ -456,9 +466,12 @@ impl Listed {
 
 /// The offset, the length and the word of a line, or `None` where it says nothing.
 fn fields(line: &[u8]) -> Result<Option<(u64, u64, &str)>, &'static str> {
+    if line.trim_ascii_start().first() == Some(&b'#') {
+        return Ok(None);
+    }
     let line = std::str::from_utf8(line).map_err(|_| "it is not text")?;
     let mut fields = line.split_ascii_whitespace();
-    let Some(offset) = fields.next().filter(|first| !first.starts_with('#')) else {
+    let Some(offset) = fields.next() else {
         return Ok(None);
     };
     let offset = decimal(offset).ok_or("the offset is not a decimal number of bytes")?;
@@ -609,6 +622,9 @@ mod tests {
             BadRanges::parse(&b"1 1 \xff"[..]),
             Err(BadRangesError::Line { line: 1, .. })
         ));
+        // What follows a `#` is the list's own business, text or not.
+        let bad = BadRanges::parse(&b" # caf\xe9\n0 1 a\n"[..]).expect("a list");
+        assert_eq!(bad.iter().count(), 1);
     }
 
     #[test]
@@ -621,7 +637,7 @@ mod tests {
     #[test]
     fn a_line_is_read_up_to_the_longest_there_may_be() {
         let word = "w".repeat(BadRanges::MAX_LINE - 4);
-        for end in ["", "\n"] {
+        for end in ["", "\n", "\r\n"] {
             let bad = parse(&format!("0 1 {word}{end}")).expect("the longest line");
             assert_eq!(bad.iter().count(), 1);
             assert_eq!(fault(&format!("0 1 {word}w{end}")).0, 1);

@@ -92,8 +92,8 @@ fn least(met: &RangesMet) -> &'static str {
 /// How many parts of one file a line names before it counts the rest.
 const NAMED_PARTS: usize = 4;
 
-/// Name, on the standard error, the parts of the file at `path` that came from bad ranges.
-pub fn note_file(path: &[u8], ranges: &RangesMet) {
+/// The line that names the parts of the file at `path` that came from bad ranges.
+pub fn file_line(path: &[u8], ranges: &RangesMet) -> String {
     let mut parts: Vec<String> = ranges
         .iter()
         .take(NAMED_PARTS)
@@ -107,21 +107,27 @@ pub fn note_file(path: &[u8], ranges: &RangesMet) {
         })
         .collect();
     let rest = ranges.len() - parts.len();
-    if rest > 0 || ranges.has_more() {
+    if parts.is_empty() {
+        // The run holds no part of this one, having held as many of others as it holds.
+        parts.push("parts that a manifest names".to_string());
+    } else if rest > 0 {
         parts.push(format!("and {}{rest} more parts", least(ranges)));
+    } else if ranges.has_more() {
+        parts.push("and more parts".to_string());
     }
-    noteln!(
+    format!(
         "{}: {}: read from bad ranges: {}",
         crate::args::TOOL,
         render::printable(path),
         parts.join(", ")
-    );
+    )
 }
 
-/// [`note_file`], for each path and its parts in `entries`, saying that there are others where there are `more`.
-pub fn note_files<'a>(entries: impl Iterator<Item = (&'a [u8], &'a RangesMet)>, more: bool) {
-    for (path, ranges) in entries {
-        note_file(path, ranges);
+/// Write each of `lines`, a [`file_line`], on the standard error, saying that there are others
+/// where there are `more`.
+pub fn note_files(lines: impl Iterator<Item = String>, more: bool) {
+    for line in lines {
+        noteln!("{line}");
     }
     if more {
         noteln!(

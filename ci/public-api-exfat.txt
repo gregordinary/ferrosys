@@ -888,6 +888,7 @@ pub const ferrosys::MAX_SYMLINK_HOPS: u32
 pub const ferrosys::ManifestDifferences::MAX_TEXT: usize
 pub const ferrosys::NamedChoice::NAMES: &'static [Self]
 pub const ferrosys::PassedDeviations::MAX: usize
+pub const ferrosys::PassedDeviations::MAX_BAD_RECORDS: usize
 pub const ferrosys::Property::ALL: &'static [Property]
 pub const ferrosys::RangesMet::MAX: usize
 pub const ferrosys::Severity::NAMES: &'static [Self]
@@ -1848,9 +1849,12 @@ pub fn ferrosys::NamedChoice::from_name(name: &str) -> Option<Self> /* required 
 pub fn ferrosys::OpenOptions::bad_ranges(self, ranges: BadRanges) -> Self
 pub fn ferrosys::PassedDeviations::bad_bytes(&self) -> &RangesMet
 pub fn ferrosys::PassedDeviations::bad_content(&self) -> &RangesMet
+pub fn ferrosys::PassedDeviations::bad_records(&self) -> impl Iterator<Item = &Finding>
 pub fn ferrosys::PassedDeviations::findings(&self) -> &[Finding]
 pub fn ferrosys::PassedDeviations::has_more(&self) -> bool
+pub fn ferrosys::PassedDeviations::has_more_bad_records(&self) -> bool
 pub fn ferrosys::PassedDeviations::is_empty(&self) -> bool
+pub fn ferrosys::PassedDeviations::of_the_image(&self) -> impl Iterator<Item = &Finding>
 pub fn ferrosys::PassedDeviations::spared_bytes(&self) -> &RangesMet
 pub fn ferrosys::RangesMet::bytes(&self) -> u64
 pub fn ferrosys::RangesMet::has_more(&self) -> bool

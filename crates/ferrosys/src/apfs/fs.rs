@@ -7760,9 +7760,22 @@ mod tests {
         assert_eq!(reader.container().xid(), XID + 1);
         assert!(reader.container().passed_over().is_empty());
 
+        // A strict open refuses the older state in its place, and a lenient one reads it and
+        // says so.
         let mut image = after_a_newer_checkpoint(Some(2));
-        let mut reader = Reader::open(Cursor::new(image.clone())).expect("opens at the older");
+        let refused = ReadError::CheckpointPassedOver {
+            block: DESC_BASE + 3,
+            xid: XID + 1,
+            reason: super::super::container::QUEUE_LIMITS,
+            live: XID,
+        };
+        assert_eq!(
+            Reader::open(Cursor::new(image.clone())).err(),
+            Some(refused.clone())
+        );
+        let mut reader = lenient(image.clone());
         assert_eq!(reader.container().xid(), XID);
+        assert_eq!(kept(&reader), [DESC_BASE + 3]);
         assert_eq!(
             reader.container().passed_over()[0].reason,
             super::super::container::QUEUE_LIMITS
@@ -7782,12 +7795,17 @@ mod tests {
             .collect();
         assert_eq!(found, [(Severity::Integrity, Some(DESC_BASE + 3), true)]);
 
-        // Block zero written after it: macOS mounts the older checkpoint all the same, so a
-        // strict open opens it, and block zero is damage beside the checkpoint.
+        // Block zero written after it: macOS mounts the older checkpoint all the same, and block
+        // zero is damage beside the checkpoint.
         let at = (DESC_BASE + 3) as usize * BLOCK;
         let newer = image[at..at + BLOCK].to_vec();
         image[..BLOCK].copy_from_slice(&newer);
-        let mut reader = Reader::open(Cursor::new(image)).expect("opens strictly");
+        assert_eq!(
+            Reader::open(Cursor::new(image.clone())).err(),
+            Some(refused)
+        );
+        let mut reader = lenient(image);
+        assert_eq!(kept(&reader), [DESC_BASE + 3]);
         assert_eq!(reader.container().xid(), XID);
         assert_eq!(
             reader.container().block_zero(),
@@ -7804,6 +7822,17 @@ mod tests {
                 )
             ]
         );
+    }
+
+    /// The block each deviation the reads of `reader` went past is at.
+    fn kept(reader: &Reader<Cursor<Vec<u8>>>) -> Vec<u64> {
+        let passed = reader.passed_deviations().findings();
+        passed
+            .iter()
+            .flat_map(|f| f.coordinates.iter())
+            .filter(|(name, _)| name == "block")
+            .map(|(_, at)| *at)
+            .collect()
     }
 
     /// Where [`with_its_own_objects`] keeps the later checkpoint's space manager, object map,
@@ -7885,25 +7914,35 @@ mod tests {
                 Severity::Integrity,
                 Some(DESC_BASE + 3),
             );
-            let strict = Reader::open(Cursor::new(image.clone())).expect("opens at the older");
-            for mut reader in [strict, lenient(image.clone())] {
-                assert_eq!(reader.container().xid(), XID, "block {at}");
-                let passed: Vec<_> = reader.container().passed_over().to_vec();
-                assert_eq!(passed.len(), 1);
-                assert_eq!((passed[0].xid, passed[0].reason), (XID + 1, reason));
-                assert!(reader.lookup(b"/hello").is_ok());
-                let report = reader.scan();
-                assert!(
-                    report.anomalies()[0]
-                        .detail
-                        .contains("macOS passes it over")
-                );
-                assert_eq!(at_blocks(&mut reader), [newest]);
-            }
-            // Block zero written after it: a strict open opens the older one all the same.
+            // A strict open does not read the older state in its place, and a lenient one does
+            // and keeps that it did.
+            let refused = ReadError::CheckpointPassedOver {
+                block: DESC_BASE + 3,
+                xid: XID + 1,
+                reason,
+                live: XID,
+            };
+            let strict = |image: &[u8]| Reader::open(Cursor::new(image.to_vec())).err();
+            assert_eq!(strict(&image), Some(refused.clone()), "block {at}");
+            let mut reader = lenient(image.clone());
+            assert_eq!(reader.container().xid(), XID, "block {at}");
+            let passed: Vec<_> = reader.container().passed_over().to_vec();
+            assert_eq!(passed.len(), 1);
+            assert_eq!((passed[0].xid, passed[0].reason), (XID + 1, reason));
+            assert_eq!(kept(&reader), [DESC_BASE + 3]);
+            assert!(reader.lookup(b"/hello").is_ok());
+            let report = reader.scan();
+            assert!(
+                report.anomalies()[0]
+                    .detail
+                    .contains("macOS passes it over")
+            );
+            assert_eq!(at_blocks(&mut reader), [newest]);
+            // Block zero written after it, which is as macOS leaves a container it unmounts.
             let superblock = (DESC_BASE + 3) as usize * BLOCK;
             image.copy_within(superblock..superblock + BLOCK, 0);
-            let mut reader = Reader::open(Cursor::new(image)).expect("opens strictly");
+            assert_eq!(strict(&image), Some(refused));
+            let mut reader = lenient(image);
             assert_eq!(
                 reader.container().block_zero(),
                 BlockZero::NotLoaded { xid: XID + 1 }
@@ -7941,6 +7980,44 @@ mod tests {
         let mut headerless = mapping;
         headerless.type_word |= 0x2000_0000;
         assert!(container.ephemeral_verifies(&headerless, &mut (2 * size)));
+    }
+
+    #[test]
+    fn judging_a_checkpoint_looks_at_no_more_objects_than_it_may() {
+        // The volume's superblock is behind the object map and its root, so three objects lead
+        // to the damage, and the root is looked at again for the volume. The checkpoint is the
+        // newer of two, and the container is read at the other.
+        let mut image = with_its_own_objects(XID + 1);
+        let newer = lenient(image.clone()).container().superblock().clone();
+        assert_eq!(newer.header.xid, XID + 1);
+        damage(&mut image, LATER[3]);
+        let mut container = lenient(image).into_container();
+        assert_eq!(container.xid(), XID);
+        // A ring whose blocks map nothing, so only what the superblock leads to is judged.
+        let ring = vec![Vec::new(); 8];
+        let bs = BLOCK as u64;
+        let mut budget = 100 * bs;
+        assert!(
+            container
+                .reached_verifies(&newer, &ring, &mut budget)
+                .is_err()
+        );
+        let took = 100 - budget / bs;
+        assert!((3..=6).contains(&took), "{took} objects");
+        // The same objects are charged again, the cache holding them or not.
+        let mut budget = took * bs;
+        assert!(
+            container
+                .reached_verifies(&newer, &ring, &mut budget)
+                .is_err()
+        );
+        assert_eq!(budget, 0);
+        // With nothing left, nothing is looked at, and the checkpoint is taken as sound.
+        assert!(
+            container
+                .reached_verifies(&newer, &ring, &mut budget)
+                .is_ok()
+        );
     }
 
     #[test]
@@ -8102,11 +8179,12 @@ mod tests {
         reseal(&mut older, 0);
         assert_eq!(passed_over(&older).0, []);
 
-        // A finished checkpoint passed over for its space manager, and one a write cut short:
-        // a strict read goes past either, and a scan reports it.
+        // A finished checkpoint passed over for its space manager, whose state a strict read
+        // takes no older one for, and one a write cut short, which every read goes past and a
+        // scan reports.
         let unloaded = after_a_newer_checkpoint(Some(2));
         assert_eq!(lenient(unloaded.clone()).container().passed_over().len(), 1);
-        assert_eq!(passed_over(&unloaded).0, []);
+        assert_eq!(passed_over(&unloaded).0, [checkpoint(DESC_BASE + 3)]);
         let mut cut_short = after_a_newer_checkpoint(None);
         cut_short[(DESC_BASE + 2) as usize * BLOCK + 100] ^= 1;
         assert_eq!(

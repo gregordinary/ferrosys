@@ -118,8 +118,10 @@ You choose which directories of the source become subvolumes. You also choose wh
 get from a mount that doesn't ask for one. Everything is written in a single transaction.
 
 The btrfs writer is byte-reproducible too, and needs five inputs for it. btrfs has a field for
-everything a source tree can describe, so nothing is lost in either direction, and its fidelity
-report is always empty. For more, see [Reading a btrfs](./formatting.md#reading-a-btrfs) and
+everything that a tar archive or a directory can describe. Nothing is lost in either direction, and
+its fidelity report is always empty. The one thing it refuses is a file with the BSD flags of a
+Darwin filesystem. Only a tree read from an APFS volume has those. For more, see
+[Reading a btrfs](./formatting.md#reading-a-btrfs) and
 [Writing one](./formatting.md#writing-one).
 
 ## APFS
@@ -131,7 +133,8 @@ An APFS partition has one container, which is a pool of blocks under a checkpoin
 has a list of volumes, and each volume is a separate filesystem. You read one volume at a time:
 the one in the container's first slot, or another one that you name.
 
-The reader uses the newest complete checkpoint, and lists every volume with its role and its
+The reader uses the checkpoint that macOS mounts, which is the newest one whose objects all
+verify. It says so if that isn't the newest one in the container. It lists every volume with its role and its
 features. In a volume, it reads paths, extended attributes, hard links, and sparse files. If macOS
 compressed a file with zlib, LZVN, LZFSE or LZBITMAP, you get the file's original content. The same
 goes for a file stored whole behind a compression header.

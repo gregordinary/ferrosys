@@ -17,9 +17,12 @@ table from the tree.
 A filesystem's byte order is part of its format, and doesn't depend on the host. ext2, ext3, and
 ext4, FAT12 through FAT32, exFAT, btrfs, and APFS all store their structures little-endian.
 
-Two structures are big-endian. One is the jbd2 journal in an ext filesystem: its superblock, and
-every descriptor, commit, and revoke block in its log. The other is an Apple partition map. The
-other two partition tables, GPT and MBR, are little-endian.
+Three structures are big-endian:
+
+- The jbd2 journal in an ext filesystem: its superblock, and every descriptor, commit, and revoke
+  block in its log.
+- The header and the map of a resource fork, where a compressed APFS file is stored in one.
+- An Apple partition map. The other two partition tables, GPT and MBR, are little-endian.
 
 ferrosys reads and writes each on-disk structure one field at a time, through accessors that say
 which byte order they use. An image therefore comes out the same on every architecture. If you

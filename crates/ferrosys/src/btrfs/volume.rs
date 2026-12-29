@@ -277,6 +277,19 @@ pub(super) struct ReadThrough {
     pub(super) fault: String,
 }
 
+/// Whether superblock copy `index`, found as `state`, is what it is because its bytes are in the
+/// ranges the caller gave: a copy that is there and is not a sound one of the live record. One that
+/// the source ends before is in no range, and one passed over because what it names does not read
+/// was itself sound.
+fn of_listed_bytes(listed: &Listed, index: usize, state: Mirror) -> bool {
+    let faulted = !matches!(
+        state,
+        Mirror::OutsideDevice | Mirror::Truncated | Mirror::Unreadable { .. }
+    );
+    let place = listed.within(MIRRORS[index], SUPER_INFO_SIZE as u64);
+    faulted && place.into_iter().next().is_some()
+}
+
 impl ReadThrough {
     /// The tree block at `logical`, read this way, as a deviation.
     pub(super) fn anomaly(&self, logical: u64) -> Anomaly {
@@ -330,7 +343,9 @@ impl<R: Read + Seek> Volume<R> {
     ///
     /// Where the newest copy lies in one of the [`BadRanges`](crate::BadRanges) of `options`, the
     /// filesystem is opened through another copy of the same record that lies in none, under
-    /// either policy.
+    /// either policy. What is wrong with a copy that lies in one is no fault of the
+    /// filesystem's, since its bytes are not the medium's own: neither policy asks about it, and
+    /// [`mirrors`](Self::mirrors) has what is there.
     pub fn open_with(src: R, options: &OpenOptions) -> Result<Self, ReadError> {
         let base = options.base;
         let mut src = Bounded::new(src, base, options.len);
@@ -485,7 +500,12 @@ impl<R: Read + Seek> Volume<R> {
                     // A lenient open has gone on past each copy a strict one refuses.
                     let live = volume.superblock.generation;
                     for (index, state) in volume.mirrors.into_iter().enumerate() {
-                        if let Some(anomaly) = mirror_anomaly(index, state, live) {
+                        if of_listed_bytes(&listed, index, state) {
+                            // A copy before the live one is one the open would have taken.
+                            for range in in_list(index).filter(|_| index < chosen) {
+                                volume.passed.spare(&range);
+                            }
+                        } else if let Some(anomaly) = mirror_anomaly(index, state, live) {
                             volume.passed.note(anomaly.to_finding(0));
                         }
                     }
@@ -570,7 +590,11 @@ impl<R: Read + Seek> Volume<R> {
                 }
             }
             if options.policy == ReadPolicy::Strict {
+                let listed = Listed::of(options);
                 for (index, &state) in found.iter().enumerate() {
+                    if of_listed_bytes(&listed, index, state) {
+                        continue;
+                    }
                     let fault = match state {
                         Mirror::OutsideDevice => continue,
                         Mirror::Present { generation } if generation == superblock.generation => {
@@ -684,7 +708,8 @@ impl<R: Read + Seek> Volume<R> {
     /// gives them.
     ///
     /// A strict open has already refused anything but [`Mirror::OutsideDevice`] and a
-    /// [`Mirror::Present`] at the live generation, so this is what a lenient open is for.
+    /// [`Mirror::Present`] at the live generation, outside the
+    /// [`BadRanges`](crate::BadRanges) it was given, so this is what a lenient open is for.
     #[must_use]
     pub fn mirrors(&self) -> &[Mirror; MIRRORS.len()] {
         &self.mirrors

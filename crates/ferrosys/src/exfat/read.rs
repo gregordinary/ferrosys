@@ -65,7 +65,7 @@ use std::rc::Rc;
 
 use crate::bad_ranges::{BadRange, Listed};
 use crate::bytes::{get_u16, get_u32, get_u64};
-use crate::cluster_set::{ChainPlace, ClusterSet, Sought};
+use crate::cluster_set::{ChainPlace, ClusterSet};
 use crate::fidelity::Synthesis;
 use crate::finding::{Family, Finding, Findings, PassedDeviations, Severity};
 use crate::io::{Bounded, offset_of, read_exact_at};
@@ -3405,21 +3405,15 @@ impl<R: Read + Seek> Reader<R> {
     /// order costs one pass over its chain rather than one per call.
     fn chain_cluster(&mut self, start: u32, index: u64) -> Result<Option<u32>, ReadError> {
         let clusters = self.layout.cluster_count;
-        if start < FIRST_CLUSTER || start - FIRST_CLUSTER >= clusters {
-            return Err(ReadError::ClusterOutOfRange { cluster: start });
-        }
         let mut place = std::mem::take(&mut self.chain_place);
         let sought = place.seek(start, index, clusters, |cluster, doubts| {
             self.next_of_contents(cluster, doubts)
         });
         self.chain_place = place;
-        match sought? {
-            Sought::At(cluster) => Ok(Some(cluster)),
-            Sought::Ended => Ok(None),
-            // A length long enough would follow such a chain round, so the repeat is where
-            // the read stops.
-            Sought::Repeats => Err(ReadError::ChainTooLong { start, clusters }),
-        }
+        sought?.cluster(
+            || ReadError::ClusterOutOfRange { cluster: start },
+            || ReadError::ChainTooLong { start, clusters },
+        )
     }
 
     /// The cluster holding byte `index * bytes_per_cluster` of `storage`, or `None` where the

@@ -170,21 +170,33 @@ pub fn read_entry(fat_type: FatType, table: &[u8], cluster: u32) -> Option<u32> 
     if !fits(fat_type, cluster, table.len() as u64) {
         return None;
     }
-    let off = entry_offset(fat_type, cluster) as usize;
+    read_entry_at(
+        fat_type,
+        &table[entry_offset(fat_type, cluster) as usize..],
+        cluster,
+    )
+}
+
+/// The entry for `cluster`, read from `bytes`, which begin where the entry does. `None` where they
+/// are too few to hold it.
+pub(crate) fn read_entry_at(fat_type: FatType, bytes: &[u8], cluster: u32) -> Option<u32> {
+    if (bytes.len() as u64) < entry_span(fat_type) {
+        return None;
+    }
     Some(match fat_type {
         FatType::Fat12 => {
             // Two entries share three bytes. The even one is the low twelve bits of the pair
             // at its offset and the odd one is the high twelve, so the pair is read whole and
             // then shifted or masked.
-            let pair = u32::from(get_u16(table, off));
+            let pair = u32::from(get_u16(bytes, 0));
             if cluster & 1 == 0 {
                 pair & 0xFFF
             } else {
                 pair >> 4
             }
         }
-        FatType::Fat16 => u32::from(get_u16(table, off)),
-        FatType::Fat32 => get_u32(table, off) & entry_mask(FatType::Fat32),
+        FatType::Fat16 => u32::from(get_u16(bytes, 0)),
+        FatType::Fat32 => get_u32(bytes, 0) & entry_mask(FatType::Fat32),
     })
 }
 

@@ -541,6 +541,9 @@ pub(super) fn classify(err: &ReadError) -> (Category, Severity, Option<u64>) {
         ReadError::BlockZeroDisagrees { .. } => {
             (Category::Checkpoint, Severity::Integrity, Some(0))
         }
+        ReadError::CheckpointPassedOver { block, .. } => {
+            (Category::Checkpoint, Severity::Integrity, Some(*block))
+        }
         ReadError::BadExtent { block, .. } => (Category::Record, Severity::Structural, *block),
         ReadError::RepeatedDirectory { .. }
         | ReadError::RepeatedName { .. }

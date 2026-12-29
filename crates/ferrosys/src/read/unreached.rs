@@ -249,8 +249,7 @@ impl<R: Read + Seek> Reader<R> {
             }
             return Ok(listed);
         }
-        let covers = self.logical_block_count(inode) as u64;
-        let within = spent.saturating_add(covers) <= self.materialized_block_bound();
+        let within = *spent <= self.materialized_block_bound();
         let map = within.then(|| self.directory_map(inode));
         let map = match map {
             Some(map) if self.spend_directory_blocks(spent, map.claimed) => map,

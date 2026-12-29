@@ -3057,8 +3057,8 @@ partition has one container, and the container lists up to a hundred volumes. Ea
 separate filesystem, with its own tree of files and its own inode numbers, and none is inside
 another. So there are two entry points:
 
-- `Container` is the pool of blocks: its newest whole checkpoint, its object map, and every volume
-  it lists.
+- `Container` is the pool of blocks: the checkpoint that macOS mounts, its object map, and every
+  volume it lists.
 - `Reader` is one volume, read as files.
 
 ```rust,no_run
@@ -3099,6 +3099,14 @@ That is the newest one whose objects all verify: the space manager, the reaper, 
 the object map and the volume superblocks. `Container::passed_over` lists each newer one and why it
 isn't the live one, and a scan reports it. If every checkpoint leads to damage, the reader uses the
 newest.
+
+If a newer checkpoint was passed over for damage, it can be the state the container was left in.
+The one that you read is then older. Files that were deleted can be back, and new ones can be
+missing.
+So a strict open refuses with `ReadError::CheckpointPassedOver`. A lenient one goes on, and has the
+checkpoint among its `passed_deviations`, which makes `extract` print it and exit with 1. If a
+write just didn't finish, the checkpoint before it is the newest state there is, and neither
+happens.
 
 When you look up a path, each component finds the entry whose stored name is exactly the same. If
 there is none, it finds the one whose name the volume treats as the same. Two names are the same if
