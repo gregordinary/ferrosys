@@ -51,6 +51,7 @@
 //! tree block is stamped with, where it is to differ from the one a person sees — is an input
 //! too, and defaults to being the same value rather than a second one.
 
+use std::collections::HashMap;
 use std::io::{Cursor, Seek, Write};
 use std::sync::Arc;
 
@@ -68,7 +69,7 @@ use super::geometry::{
 };
 use super::model::{
     BtrfsModel, DirEntry, EntryTarget, MAX_EXTENT_BYTES, ModelError, ModelObject, ModelSubvolume,
-    ObjectKind, SubvolumeRequest, build_model,
+    ObjectKind, ObjectName, SubvolumeRequest, build_model,
 };
 use super::ondisk::{
     BACKREF_REV_MIXED, BACKREF_REV_SHIFT, BlockGroupFlags, BlockGroupItem, CSUM_FIELD_LEN,
@@ -996,24 +997,32 @@ fn modelled(
 /// leaf's capacity.
 fn names_past_one_record(object: &ModelObject, node_size: u32) -> Option<usize> {
     let capacity = record_capacity(node_size);
-    let mut per_parent: Vec<(u64, usize, usize)> = Vec::new();
-    for name in &object.names {
-        let bytes = InodeRef::SIZE + name.name.len();
-        match per_parent
-            .iter_mut()
-            .find(|(parent, ..)| *parent == name.parent)
-        {
-            Some((_, total, count)) => {
-                *total += bytes;
-                *count += 1;
-            }
-            None => per_parent.push((name.parent, bytes, 1)),
-        }
-    }
-    per_parent
+    names_by_parent(&object.names)
         .into_iter()
-        .find(|&(_, total, _)| total > capacity)
-        .map(|(_, _, count)| count)
+        .find(|(_, names)| {
+            let bytes = names.iter().map(|name| InodeRef::SIZE + name.name.len());
+            bytes.sum::<usize>() > capacity
+        })
+        .map(|(_, names)| names.len())
+}
+
+/// The names of one object by the directory that holds them, the directories in the order the
+/// names first reach each and each one's names in the order they are in.
+fn names_by_parent(names: &[ObjectName]) -> Vec<(u64, Vec<&ObjectName>)> {
+    // Nearly every object has the one name.
+    if let [name] = names {
+        return vec![(name.parent, vec![name])];
+    }
+    let mut groups: Vec<(u64, Vec<&ObjectName>)> = Vec::new();
+    let mut places: HashMap<u64, usize> = HashMap::new();
+    for name in names {
+        let place = *places.entry(name.parent).or_insert(groups.len());
+        if place == groups.len() {
+            groups.push((name.parent, Vec::new()));
+        }
+        groups[place].1.push(name);
+    }
+    groups
 }
 
 /// The most bytes one record holds: a leaf, less its header and the one item that describes
@@ -1041,7 +1050,7 @@ fn joined_records_fit(model: &BtrfsModel, node_size: u32) -> Result<u64, FormatE
     let capacity = record_capacity(node_size);
     let mut joined_bytes = 0u64;
     let mut check = |sizes: &mut dyn Iterator<Item = (u64, usize)>| {
-        let mut joined: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+        let mut joined: HashMap<u64, usize> = HashMap::new();
         for (hash, bytes) in sizes {
             let total = joined.entry(hash).or_default();
             if *total > 0 {
@@ -2485,17 +2494,11 @@ fn inode_record(object: &ModelObject, extents: &[DataExtent], directory_bytes: u
 /// by a hash of the directory and the name rather than by the directory alone — which is the
 /// whole reason that shape exists.
 fn name_records(object: &ModelObject, node_size: u32) -> Vec<Record> {
-    let capacity = node_size as usize - Header::SIZE - Item::SIZE;
+    let capacity = record_capacity(node_size);
     let mut records = Vec::new();
-    let mut parents: Vec<u64> = Vec::new();
-    for name in &object.names {
-        if !parents.contains(&name.parent) {
-            parents.push(name.parent);
-        }
-    }
-    for parent in parents {
+    for (parent, names) in names_by_parent(&object.names) {
         let mut data: Vec<u8> = Vec::new();
-        for name in object.names.iter().filter(|name| name.parent == parent) {
+        for name in names {
             let head = InodeRef {
                 index: name.index,
                 name_len: name.name.len() as u16,
@@ -3796,6 +3799,38 @@ mod tests {
                 .incompat_flags
                 .contains(IncompatFlags::DEFAULT_SUBVOL)
         );
+    }
+
+    #[test]
+    fn an_objects_names_are_grouped_in_the_order_they_first_reach_each_directory() {
+        let named = |parent, name: &[u8]| ObjectName {
+            parent,
+            index: 2,
+            name: name.to_vec(),
+        };
+        let names = [
+            named(300, b"a"),
+            named(256, b"b"),
+            named(300, b"c"),
+            named(299, b"d"),
+            named(256, b"e"),
+        ];
+        let grouped = |names: &[ObjectName]| -> Vec<(u64, Vec<Vec<u8>>)> {
+            names_by_parent(names)
+                .into_iter()
+                .map(|(parent, held)| (parent, held.iter().map(|name| name.name.clone()).collect()))
+                .collect()
+        };
+        assert_eq!(
+            grouped(&names),
+            [
+                (300, vec![b"a".to_vec(), b"c".to_vec()]),
+                (256, vec![b"b".to_vec(), b"e".to_vec()]),
+                (299, vec![b"d".to_vec()]),
+            ]
+        );
+        assert_eq!(grouped(&names[..1]), [(300, vec![b"a".to_vec()])]);
+        assert_eq!(grouped(&[]), []);
     }
 
     #[test]
