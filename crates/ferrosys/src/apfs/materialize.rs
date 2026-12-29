@@ -4904,7 +4904,7 @@ mod tests {
             let node = walked.node;
             let v = &node.value;
             let rel = walked.path.strip_prefix(b"/").unwrap_or(&walked.path);
-            let regular = v.mode & 0o170_000 == 0o100_000;
+            let regular = v.mode & crate::mode::TYPE_MASK == crate::mode::REG;
             let mut xattrs: Vec<serde_json::Value> = reader
                 .xattrs(&node)
                 .expect("attributes read")
@@ -4944,7 +4944,7 @@ mod tests {
                 if let Some(device) = node.device {
                     entry["rdev"] = device.into();
                 }
-                if v.mode & 0o170_000 == 0o100_000 {
+                if v.mode & crate::mode::TYPE_MASK == crate::mode::REG {
                     let data = reader.read_data(&node).expect("the file reads");
                     entry["size"] = data.len().into();
                     entry["sha256"] = sha(&data).into();
@@ -7851,8 +7851,9 @@ mod differential {
                             mine.base[..8].to_vec(),
                             mine.field(inode_field::NAME).cloned(),
                         );
-                        if (InodeValue::read_from(value).expect("an inode").mode & 0o170000)
-                            != 0o040000
+                        if (InodeValue::read_from(value).expect("an inode").mode
+                            & crate::mode::TYPE_MASK)
+                            != crate::mode::DIR
                             && links > 1
                             && own != theirs
                         {

@@ -60,10 +60,11 @@ use std::collections::HashMap;
 
 use crate::Timestamp;
 use crate::fidelity::FidelityReport;
+use crate::mode;
 use crate::path::canonical_key;
 use crate::source::{
     ClassifyError, CompressedFile, Darwin, EntryKind, FileContent, LinkEnd, LinkStep, LinkWalk,
-    MODE_TYPE_MASK, Metadata, PathFault, SourceEntry, classify_paths,
+    Metadata, PathFault, SourceEntry, classify_paths,
 };
 use crate::xattr::{Xattr, repeated_name, same_xattrs};
 
@@ -556,13 +557,13 @@ impl InodeKind {
     /// The bits of a mode that say what this is.
     pub(crate) const fn mode_bits(&self) -> u16 {
         match self {
-            Self::Directory(_) => 0o040_000,
-            Self::File { .. } => 0o100_000,
-            Self::Symlink(_) => 0o120_000,
-            Self::Device { block: true, .. } => 0o060_000,
-            Self::Device { block: false, .. } => 0o020_000,
-            Self::Fifo => 0o010_000,
-            Self::Socket => 0o140_000,
+            Self::Directory(_) => mode::DIR,
+            Self::File { .. } => mode::REG,
+            Self::Symlink(_) => mode::LNK,
+            Self::Device { block: true, .. } => mode::BLK,
+            Self::Device { block: false, .. } => mode::CHR,
+            Self::Fifo => mode::FIFO,
+            Self::Socket => mode::SOCK,
         }
     }
 
@@ -1305,7 +1306,7 @@ impl Builder {
                 secs: btime.secs,
             });
         }
-        if entry.meta.mode & MODE_TYPE_MASK != 0 {
+        if entry.meta.mode & mode::TYPE_MASK != 0 {
             return Err(ModelError::ModeCarriesFileType {
                 path: path(),
                 mode: entry.meta.mode,

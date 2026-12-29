@@ -4,8 +4,8 @@
 //! descriptor and inode table blocks, which serve many inodes apiece, and the btrfs volume to
 //! its tree blocks, whose upper levels every descent passes through. FAT and exFAT return to a
 //! directory for each name looked for in it, and hold the names it was read to hold. A btrfs
-//! read returns to a compressed extent for each part of it a caller asks for, and holds what
-//! the extent expands to. One cache serves them all. Which blocks are worth holding, and what
+//! read returns to a compressed extent for each part of it a caller asks for, and an APFS one
+//! to a chunk of a compressed file, and each holds what that decodes to. One cache serves them all. Which blocks are worth holding, and what
 //! is made of one, stays with the caller; this keeps a bounded number of values, each under
 //! the address it was read from or under whatever else tells it from the others.
 //!

@@ -1,6 +1,8 @@
 //! The file-type bits of a POSIX mode: the mask, and the value for each of the seven types.
 //!
-//! The ext, btrfs and APFS formats each store a mode with these bits in it. What a mode's type
+//! The ext, btrfs and APFS formats each store a mode with these bits in it. A source states
+//! permissions alone in [`Metadata::mode`](crate::Metadata::mode), and its entry's kind says what
+//! the bits are, so each of the three families' models refuses a mode with any of them set. What a mode's type
 //! makes of a node is [`NodeKind::from_mode`](crate::NodeKind::from_mode).
 
 /// The bits of a mode that say what a node is.

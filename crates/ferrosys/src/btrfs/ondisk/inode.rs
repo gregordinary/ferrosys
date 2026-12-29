@@ -18,6 +18,7 @@
 use crate::Timestamp;
 use crate::bytes::{get_u16, get_u32, get_u64, put_u16, put_u32, put_u64};
 use crate::flags::flag_set;
+use crate::mode;
 
 use super::{Packed, ParseError, read_timespec, write_timespec};
 
@@ -120,7 +121,7 @@ impl InodeItem {
 
     /// The file-type bits of [`mode`](Self::mode), which say what the inode is; the rest are
     /// the permission bits and the `setuid`, `setgid`, and sticky bits.
-    pub const MODE_TYPE_MASK: u32 = 0o170000;
+    pub const MODE_TYPE_MASK: u32 = mode::TYPE_MASK as u32;
 
     /// How many low bits of [`rdev`](Self::rdev) are a device's minor number.
     pub const MINOR_BITS: u32 = 20;

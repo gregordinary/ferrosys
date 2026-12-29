@@ -705,8 +705,8 @@ pub struct Metadata {
 /// entry's [`EntryKind`] supplies them. Every model that writes POSIX modes refuses a
 /// `mode` with any of these set, so a raw `st_mode` passed through whole is a typed error
 /// rather than an inode carrying two file types.
-#[cfg(any(feature = "ext", feature = "btrfs", feature = "apfs"))]
-pub(crate) const MODE_TYPE_MASK: u16 = 0o170000;
+#[cfg(feature = "ext")]
+pub(crate) const MODE_TYPE_MASK: u16 = crate::mode::TYPE_MASK;
 
 impl Metadata {
     /// Metadata with the given permission bits, owned by root, whose access,

@@ -41,6 +41,7 @@ use crate::cache::BlockCache;
 use crate::compress::Algorithm;
 use crate::fidelity::Synthesis;
 use crate::finding::{Deviation, Family, PassedDeviations, Severity};
+use crate::mode;
 use crate::number_set::NumberSet;
 use crate::part::TreePart;
 use crate::policy::MAX_PATH;
@@ -130,11 +131,11 @@ impl Node {
 }
 
 /// The `S_IFMT` value of a directory.
-const MODE_DIR: u32 = 0o040_000;
+const MODE_DIR: u32 = mode::DIR as u32;
 /// The `S_IFMT` value of a regular file.
-const MODE_REG: u32 = 0o100_000;
+const MODE_REG: u32 = mode::REG as u32;
 /// The `S_IFMT` value of a symbolic link.
-const MODE_LNK: u32 = 0o120_000;
+const MODE_LNK: u32 = mode::LNK as u32;
 
 /// One entry of a directory, as it is stored.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -4945,40 +4946,22 @@ impl<R: Read + Seek> FsTree for Reader<R> {
 /// What a node is, in the shared frame's words: the one projection a walk, a lookup and a
 /// listing all go through.
 fn node_kind(node: &Node) -> Result<NodeKind, ReadError> {
-    Ok(match node.item.mode_type() {
-        MODE_DIR => NodeKind::Directory,
-        MODE_REG => NodeKind::File {
-            size: node.item.size,
-        },
-        MODE_LNK => NodeKind::Symlink,
-        MODE_CHR => {
-            let (major, minor) = node.item.device();
-            NodeKind::CharDevice { major, minor }
-        }
-        MODE_BLK => {
-            let (major, minor) = node.item.device();
-            NodeKind::BlockDevice { major, minor }
-        }
-        MODE_FIFO => NodeKind::Fifo,
-        MODE_SOCK => NodeKind::Socket,
-        file_type => {
-            return Err(ReadError::BadInodeType {
-                tree: node.tree,
-                inode: node.inode,
-                file_type,
-            });
-        }
+    let item = &node.item;
+    NodeKind::from_mode(item.mode as u16, item.size, item.device()).ok_or(ReadError::BadInodeType {
+        tree: node.tree,
+        inode: node.inode,
+        file_type: item.mode_type(),
     })
 }
 
 /// The `S_IFMT` value of a character-special device node.
-const MODE_CHR: u32 = 0o020_000;
+const MODE_CHR: u32 = mode::CHR as u32;
 /// The `S_IFMT` value of a block-special device node.
-const MODE_BLK: u32 = 0o060_000;
+const MODE_BLK: u32 = mode::BLK as u32;
 /// The `S_IFMT` value of a named pipe.
-const MODE_FIFO: u32 = 0o010_000;
+const MODE_FIFO: u32 = mode::FIFO as u32;
 /// The `S_IFMT` value of a Unix-domain socket node.
-const MODE_SOCK: u32 = 0o140_000;
+const MODE_SOCK: u32 = mode::SOCK as u32;
 
 /// Whether an id in the root tree names a subvolume rather than one of the filesystem's own
 /// trees.

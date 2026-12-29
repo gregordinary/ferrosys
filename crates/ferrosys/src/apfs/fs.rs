@@ -44,6 +44,10 @@ use crate::bytes::{get_u32, get_u32_be};
 use crate::cache::BlockCache;
 use crate::fidelity::Synthesis;
 use crate::finding::{Family, PassedDeviations, Severity};
+use crate::mode::{
+    BLK as MODE_BLK, CHR as MODE_CHR, DIR as MODE_DIR, FIFO as MODE_FIFO, LNK as MODE_LNK,
+    REG as MODE_REG, SOCK as MODE_SOCK, TYPE_MASK as MODE_TYPE,
+};
 use crate::policy::MAX_PATH;
 use crate::source::{Darwin, Metadata};
 use crate::time::Timestamp;
@@ -378,8 +382,10 @@ pub struct Reader<R> {
     /// file's resource fork to its extents whole, and a file is read a window at a time.
     /// Boxed, as the volume is.
     last_table: Option<Box<(u64, ChunkTable)>>,
-    /// The chunk of a compressed file decoded last. See [`DecodedChunk`].
-    last_chunk: Option<DecodedChunk>,
+    /// The content of the chunk of a compressed file decoded last, under the file's inode and
+    /// which of its chunks it is, as a read that met no deviation decoded it: a file read a few
+    /// bytes at a time takes many windows of each chunk, and a chunk decodes only whole.
+    last_chunk: BlockCache<Vec<u8>, (u64, u64)>,
     /// The data stream last held to using no block twice across all of its extents. A read a
     /// window at a time asks for the extents its window meets, and a block two extents of a
     /// stream both use is a fault a window may meet one half of; so the first window of a
@@ -465,7 +471,7 @@ impl<R: Read + Seek> Reader<R> {
             map_tree,
             fs_tree,
             last_table: None,
-            last_chunk: None,
+            last_chunk: BlockCache::new(1),
             whole_stream: None,
         })
     }
@@ -513,7 +519,7 @@ impl<R: Read + Seek> Reader<R> {
         };
         self.view = Some(Box::new((snapshot, copy)));
         self.last_table = None;
-        self.last_chunk = None;
+        self.last_chunk = BlockCache::new(1);
         self.whole_stream = None;
         Ok(self)
     }
@@ -1865,11 +1871,8 @@ impl<R: Read + Seek> Reader<R> {
             // The next window begins in the last chunk of this one or after it. A chunk read past
             // a deviation is decoded again by each read, which names the deviation again.
             if holds && i == last && !deviates {
-                self.last_chunk = Some(DecodedChunk {
-                    inode,
-                    index: i,
-                    content: std::mem::take(&mut chunk),
-                });
+                self.last_chunk
+                    .insert((inode, i), std::mem::take(&mut chunk));
             }
         }
         Ok(want as usize)
@@ -1877,11 +1880,10 @@ impl<R: Read + Seek> Reader<R> {
 
     /// Chunk `index` of the content, `size` bytes long, of compressed file `inode`, where it is
     /// the one decoded last.
-    fn decoded(&self, inode: u64, index: u64, size: u64) -> Option<&[u8]> {
+    fn decoded(&mut self, inode: u64, index: u64, size: u64) -> Option<&[u8]> {
         self.last_chunk
-            .as_ref()
-            .filter(|held| (held.inode, held.index) == (inode, index))
-            .map(|held| held.content.as_slice())
+            .get((inode, index))
+            .map(Vec::as_slice)
             .filter(|content| content.len() as u64 == decmpfs::chunk_len(size, index))
     }
 
@@ -3532,16 +3534,6 @@ struct HashGroup {
     met: HashMap<Vec<u32>, Vec<u8>>,
 }
 
-/// The content of one chunk of a compressed file, as a read that met no deviation decoded it: a
-/// file read a few bytes at a time takes many windows of each chunk, and a chunk decodes only
-/// whole.
-struct DecodedChunk {
-    inode: u64,
-    /// Which chunk of the file it is.
-    index: u64,
-    content: Vec<u8>,
-}
-
 /// How far a stream's extents cover it from its first byte, each beginning where the one
 /// before it ends, and where they first fail to.
 #[derive(Clone, Copy, Default)]
@@ -4723,22 +4715,6 @@ const STREAM_BUFFER: usize = 1 << 20;
 /// The chunk-table entries a scan reads at once.
 const TABLE_WINDOW: u64 = 4096;
 
-/// The `S_IFMT` mask of a mode.
-const MODE_TYPE: u16 = 0o170_000;
-/// The `S_IFMT` value of a directory.
-const MODE_DIR: u16 = 0o040_000;
-/// The `S_IFMT` value of a regular file.
-const MODE_REG: u16 = 0o100_000;
-/// The `S_IFMT` value of a symbolic link.
-const MODE_LNK: u16 = 0o120_000;
-/// The `S_IFMT` value of a character-special device node.
-const MODE_CHR: u16 = 0o020_000;
-/// The `S_IFMT` value of a block-special device node.
-const MODE_BLK: u16 = 0o060_000;
-/// The `S_IFMT` value of a named pipe.
-const MODE_FIFO: u16 = 0o010_000;
-/// The `S_IFMT` value of a Unix-domain socket node.
-const MODE_SOCK: u16 = 0o140_000;
 /// Every file type a mode names.
 const FILE_TYPES: [u16; 7] = [
     MODE_DIR, MODE_REG, MODE_LNK, MODE_CHR, MODE_BLK, MODE_FIFO, MODE_SOCK,
@@ -5081,32 +5057,17 @@ fn typeless(kind: u16) -> String {
 
 /// What kind of node the shared frame calls `node`.
 fn node_kind(node: &Node) -> Result<NodeKind, ReadError> {
-    let device = || split_device(node.device.unwrap_or(0));
-    Ok(match node.file_type() {
-        MODE_DIR => NodeKind::Directory,
-        // A compressed file whose header could not be read has no size to give.
-        MODE_REG => match &node.compression {
-            Some(Err(e)) => return Err(e.clone()),
-            _ => NodeKind::File { size: node.size() },
-        },
-        MODE_LNK => NodeKind::Symlink,
-        MODE_CHR => {
-            let (major, minor) = device();
-            NodeKind::CharDevice { major, minor }
-        }
-        MODE_BLK => {
-            let (major, minor) = device();
-            NodeKind::BlockDevice { major, minor }
-        }
-        MODE_FIFO => NodeKind::Fifo,
-        MODE_SOCK => NodeKind::Socket,
-        other => {
-            return Err(ReadError::BadRecord {
-                id: node.inode,
-                kind: record_kind::INODE,
-                fault: typeless(other),
-            });
-        }
+    // A compressed file whose header could not be read has no size to give.
+    if node.is_file()
+        && let Some(Err(e)) = &node.compression
+    {
+        return Err(e.clone());
+    }
+    let device = split_device(node.device.unwrap_or(0));
+    NodeKind::from_mode(node.value.mode, node.size(), device).ok_or_else(|| ReadError::BadRecord {
+        id: node.inode,
+        kind: record_kind::INODE,
+        fault: typeless(node.file_type()),
     })
 }
 
