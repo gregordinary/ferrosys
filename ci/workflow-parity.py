@@ -185,8 +185,9 @@ MIRRORED = {
 # a new thing running on the runner that nothing here has read, and an input nothing here
 # names decides what it does: checkout given a `ref` tests another tree.
 ACTIONS = {
-    "actions/checkout": ("v5", set()),
-    "actions/cache": ("v5", {"path", "key"}),
+    # v5.1.0, each by its commit, since a tag can be moved.
+    "actions/checkout": ("fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09", set()),
+    "actions/cache": ("caa296126883cff596d87d8935842f9db880ef25", {"path", "key"}),
 }
 
 # What decides when the workflow runs, what its token may do, and what every step of it runs
@@ -640,6 +641,7 @@ def compare(workflow, registry):
 # replacement). A run makes each in turn and fails where one goes unreported, so a hole in
 # the reader shows here and not on the push that falls through it. Where the replacement is
 # None the text is appended.
+CHECKOUT = f"      - uses: actions/checkout@{ACTIONS['actions/checkout'][0]}\n"
 CLIPPY = "      - name: Clippy\n"
 JOB = "    name: fmt / clippy / test / doc\n"
 JOB_ENV = '      RUSTFLAGS: "-D warnings"\n'
@@ -675,9 +677,8 @@ EDITS = [
      "      - name: Toolchain\n        run: cargo test || true\n\n" + CLIPPY),
     ("a variable exported to the steps after", "        run: rustup show\n",
      '        run: |\n          rustup show\n          echo "RUSTFLAGS=" >> "$GITHUB_ENV"\n'),
-    ("another tree checked out", "      - uses: actions/checkout@v5\n",
-     "      - uses: actions/checkout@v5\n        with:\n          ref: other\n"),
-    ("another release of an action", "actions/cache@v5", "actions/cache@v4"),
+    ("another tree checked out", CHECKOUT, CHECKOUT + "        with:\n          ref: other\n"),
+    ("another release of an action", "actions/cache@" + ACTIONS["actions/cache"][0], "actions/cache@v5"),
     ("a version that is stated and not asserted",
      'echo "::error::e2fsprogs pin mismatch for $t"; exit 1 ;;', 'echo "$t" ;;'),
     ("a download that is not checked", "| sha256sum -c -", "| cat"),
