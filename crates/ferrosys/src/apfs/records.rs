@@ -1,5 +1,7 @@
 //! A volume's records: what its file-system and extent-reference trees hold, from its
-//! [`model`](super::model) and the blocks each of its streams was given.
+//! [`model`](super::model) and the blocks each of its streams was given. All but the records of
+//! its streams' extents follow from the model alone, and are made once for every size a
+//! container is tried at.
 //!
 //! Every field is one of three things. A value the source states (a name, an owner, a time, an
 //! attribute). A value the model or the placement decided (an identifier, a count, a block).
@@ -13,7 +15,7 @@ use std::collections::HashMap;
 use crate::bytes::put_u64;
 
 use super::btree::compare_records;
-use super::bulk::Record;
+use super::bulk::{Record, lengths};
 use super::model::{ApfsModel, Inode, InodeKind, ModelXattr, Stream, nanos_of};
 use super::names;
 use super::ondisk::{
@@ -61,178 +63,267 @@ pub(crate) const DT_DIR: u16 = 4;
 const PRIVATE_NAME: &[u8] = b"private-dir";
 const PRIVATE_MODE: u16 = 0o040_644;
 
-/// A volume's records, each tree's in the order it is built in.
+/// The lengths of a file extent's key and value.
+const FILE_EXTENT_LENGTHS: (usize, usize) = (16, 24);
+
+/// The lengths of a physical extent's key and value.
+const PHYSICAL_EXTENT_LENGTHS: (usize, usize) = (8, 20);
+
+/// What a volume records wherever its streams go: every record of its file-system tree but its
+/// streams' extents, and where among them those belong.
+///
+/// Built once for a volume. A container of any size takes the same records, so a search for a
+/// size asks each candidate how many blocks its trees take from [`fs_lengths`](Self::fs_lengths),
+/// and [`placed`](Self::placed) gives the records themselves for the one that is written.
+pub(crate) struct FixedRecords {
+    /// The records, in key order.
+    records: Vec<Record>,
+    /// Where in `records` the four a volume is made with are, in the order `newfs_apfs` inserts
+    /// them: the root directory's entry and inode, then the private directory's. No stream has
+    /// an identifier as low as theirs, so they are in the same places once the extents join.
+    made: [usize; 4],
+    /// Each stream by its place in the model's, in the order of their identifiers, after how
+    /// many of `records` its extents come.
+    streams: Vec<(usize, usize)>,
+}
+
+/// A volume's records, its streams placed.
 pub(crate) struct VolumeRecords {
-    /// The file-system tree's four records a volume is made with, in the order `newfs_apfs`
-    /// inserts them: the root directory's entry and inode, then the private directory's.
-    pub(crate) made: Vec<Record>,
-    /// The file-system tree's other records, in key order.
-    pub(crate) rest: Vec<Record>,
+    /// The file-system tree's records, in key order.
+    pub(crate) fs: Vec<Record>,
+    /// Where in `fs` the four records a volume is made with are, in the order `newfs_apfs`
+    /// inserts them.
+    made: [usize; 4],
     /// The extent-reference tree's records, in key order.
     pub(crate) extents: Vec<Record>,
-    /// Blocks every stream takes together.
-    pub(crate) stream_blocks: u64,
 }
 
 impl VolumeRecords {
-    /// Every file-system record, in key order.
-    pub(crate) fn sorted(&self) -> Vec<Record> {
-        let mut all: Vec<Record> = self.made.iter().chain(&self.rest).cloned().collect();
-        sort(&mut all);
-        all
+    /// The file-system tree's records in the order a tree of one leaf takes them: the four a
+    /// volume is made with, as `newfs_apfs` inserts them, then the rest in key order.
+    pub(crate) fn as_inserted(&self) -> Vec<Record> {
+        let rest = (0..self.fs.len()).filter(|at| !self.made.contains(at));
+        let order = self.made.into_iter().chain(rest);
+        order.map(|at| self.fs[at].clone()).collect()
     }
 }
 
-/// The records of the volume `model` describes, its streams in the blocks `runs` gives each by
-/// its identifier, every block `block_size` bytes, on a volume whose names `fold` case or keep
-/// it; `time` is the instant, in nanoseconds since 1970, the private directory records and every
-/// directory entry records as when it was added.
-pub(crate) fn volume_records(
-    model: &ApfsModel,
-    runs: &HashMap<u64, Vec<BlockRange>>,
-    block_size: u32,
-    fold: bool,
-    time: i64,
-) -> VolumeRecords {
-    let bs = u64::from(block_size);
-    let allocated = |stream: u64| -> u64 {
-        runs.get(&stream)
-            .map_or(0, |runs| runs.iter().map(|run| run.count).sum::<u64>())
-            * bs
-    };
-    let streams: HashMap<u64, &Stream> = model.streams.iter().map(|s| (s.id, s)).collect();
+/// The lengths of the extent-reference tree's records, for streams in `runs`.
+pub(crate) fn extent_lengths(runs: &[Vec<BlockRange>]) -> impl Iterator<Item = (usize, usize)> {
+    std::iter::repeat_n(PHYSICAL_EXTENT_LENGTHS, runs.iter().map(Vec::len).sum())
+}
 
-    // The two directories every volume is made with, under the root's parent.
-    let hash = |name: &[u8]| {
-        names::hash(&names::key(name, fold).expect("a directory the volume makes is UTF-8"))
-    };
-    let made = vec![
-        entry_record(
-            inode_number::ROOT_PARENT,
-            b"root",
-            hash(b"root"),
-            inode_number::ROOT,
-            DT_DIR,
-            None,
-            time,
-        ),
-        inode_record(&model.root, &streams, &allocated, time),
-        entry_record(
-            inode_number::ROOT_PARENT,
-            PRIVATE_NAME,
-            hash(PRIVATE_NAME),
-            inode_number::PRIVATE,
-            DT_DIR,
-            None,
-            time,
-        ),
-        private_directory(time),
-    ];
+impl FixedRecords {
+    /// The records of the volume `model` describes, in blocks of `block_size` bytes, on a volume
+    /// whose names `fold` case or keep it; `time` is the instant, in nanoseconds since 1970, the
+    /// private directory records and every directory entry records as when it was added.
+    pub(crate) fn new(model: &ApfsModel, block_size: u32, fold: bool, time: i64) -> Self {
+        let bs = u64::from(block_size);
+        let streams: HashMap<u64, &Stream> = model.streams.iter().map(|s| (s.id, s)).collect();
+        // A stream takes whole blocks.
+        let allocated = |stream: u64| streams[&stream].len.div_ceil(bs) * bs;
 
-    let mut rest = Vec::new();
-    for inode in std::iter::once(&model.root).chain(&model.inodes) {
-        if inode.id != inode_number::ROOT {
-            rest.push(inode_record(inode, &streams, &allocated, time));
-        }
-        for xattr in &inode.xattrs {
-            rest.push(xattr_record(inode.id, xattr, &streams, &allocated));
-        }
-        match &inode.kind {
-            InodeKind::Symlink(target) => {
-                let mut stored = target.clone();
-                stored.push(0);
-                rest.push((
-                    xattr_key(inode.id, SYMLINK_XATTR),
-                    XattrValue {
-                        flags: xattr_flags::EMBEDDED | xattr_flags::FILESYSTEM_OWNED,
-                        data: &stored,
-                    }
-                    .to_value(),
-                ));
+        // The two directories every volume is made with, under the root's parent.
+        let hash = |name: &[u8]| {
+            names::hash(&names::key(name, fold).expect("a directory the volume makes is UTF-8"))
+        };
+        let made = [
+            entry_record(
+                inode_number::ROOT_PARENT,
+                b"root",
+                hash(b"root"),
+                inode_number::ROOT,
+                DT_DIR,
+                None,
+                time,
+            ),
+            inode_record(&model.root, &allocated, time),
+            entry_record(
+                inode_number::ROOT_PARENT,
+                PRIVATE_NAME,
+                hash(PRIVATE_NAME),
+                inode_number::PRIVATE,
+                DT_DIR,
+                None,
+                time,
+            ),
+            private_directory(time),
+        ];
+        let made_keys = made.each_ref().map(|(key, _)| key.clone());
+
+        let mut records = Vec::from(made);
+        for inode in std::iter::once(&model.root).chain(&model.inodes) {
+            if inode.id != inode_number::ROOT {
+                records.push(inode_record(inode, &allocated, time));
             }
-            InodeKind::File {
-                stream: Some(stream),
-                ..
-            } => {
-                rest.push((
-                    KeyHeader {
-                        id: *stream,
-                        kind: record_kind::DATA_STREAM_ID,
-                    }
-                    .key(&[]),
-                    1u32.to_le_bytes().to_vec(),
-                ));
+            for xattr in &inode.xattrs {
+                records.push(xattr_record(inode.id, xattr, &streams, &allocated));
             }
-            InodeKind::Directory(children) => {
-                for child in children {
-                    rest.push(entry_record(
-                        inode.id,
-                        &child.name,
-                        child.hash,
-                        child.inode,
-                        child.entry_type,
-                        child.sibling,
-                        time,
+            match &inode.kind {
+                InodeKind::Symlink(target) => {
+                    let mut stored = target.clone();
+                    stored.push(0);
+                    records.push((
+                        xattr_key(inode.id, SYMLINK_XATTR),
+                        XattrValue {
+                            flags: xattr_flags::EMBEDDED | xattr_flags::FILESYSTEM_OWNED,
+                            data: &stored,
+                        }
+                        .to_value(),
                     ));
                 }
-            }
-            _ => {}
-        }
-        for sibling in &inode.siblings {
-            rest.push(
-                SiblingLink {
-                    sibling_id: sibling.id,
-                    parent_id: sibling.parent,
-                    name: &sibling.name,
+                InodeKind::File {
+                    stream: Some(stream),
+                    ..
+                } => {
+                    records.push((
+                        KeyHeader {
+                            id: *stream,
+                            kind: record_kind::DATA_STREAM_ID,
+                        }
+                        .key(&[]),
+                        1u32.to_le_bytes().to_vec(),
+                    ));
                 }
-                .to_record(inode.id),
-            );
-            rest.push(sibling_map_record(sibling.id, inode.id));
+                InodeKind::Directory(children) => {
+                    for child in children {
+                        records.push(entry_record(
+                            inode.id,
+                            &child.name,
+                            child.hash,
+                            child.inode,
+                            child.entry_type,
+                            child.sibling,
+                            time,
+                        ));
+                    }
+                }
+                _ => {}
+            }
+            for sibling in &inode.siblings {
+                records.push(
+                    SiblingLink {
+                        sibling_id: sibling.id,
+                        parent_id: sibling.parent,
+                        name: &sibling.name,
+                    }
+                    .to_record(inode.id),
+                );
+                records.push(sibling_map_record(sibling.id, inode.id));
+            }
+        }
+        sort(&mut records);
+
+        // A record is found by its key, and a stream's extents by the key they would sort at.
+        let sorts_before = |target: (u64, u8)| {
+            records.partition_point(|(key, _)| {
+                let header = KeyHeader::read_from(key).expect("a record this writer made parses");
+                (header.id, header.kind) < target
+            })
+        };
+        let made = made_keys.map(|key| {
+            records
+                .iter()
+                .position(|(k, _)| *k == key)
+                .expect("a volume holds the records it is made with")
+        });
+        let mut streams: Vec<(usize, usize)> = model
+            .streams
+            .iter()
+            .enumerate()
+            .map(|(at, stream)| (sorts_before((stream.id, record_kind::FILE_EXTENT)), at))
+            .collect();
+        streams.sort_by_key(|&(_, at)| model.streams[at].id);
+        assert!(
+            streams
+                .first()
+                .is_none_or(|(before, _)| made.iter().all(|at| at < before)),
+            "a stream's identifier is past the ones a volume is made with"
+        );
+        Self {
+            records,
+            made,
+            streams,
         }
     }
 
-    // Every stream's extents, and the extent-reference tree's record of each run.
-    let mut extents = Vec::new();
-    let mut stream_blocks = 0;
-    for stream in &model.streams {
-        let mut logical = 0;
-        for run in runs.get(&stream.id).map_or(&[][..], Vec::as_slice) {
-            rest.push(
-                FileExtent {
-                    logical,
-                    length: run.count * bs,
-                    flags: 0,
-                    physical_block: run.start,
-                    crypto_id: 0,
-                }
-                .to_record(stream.id),
-            );
-            extents.push(
-                PhysicalExtent {
-                    start: run.start,
-                    blocks: run.count,
-                    kind: RUN_AND_COUNT,
-                    owner: stream.owner,
-                    references: 1,
-                }
-                .to_record(),
-            );
-            logical += run.count * bs;
-            stream_blocks += run.count;
-        }
+    /// The lengths of the file-system tree's records, in key order, for streams in `runs`, each
+    /// at its place in the model's.
+    pub(crate) fn fs_lengths(
+        &self,
+        runs: &[Vec<BlockRange>],
+    ) -> impl Iterator<Item = (usize, usize)> {
+        let mut from = 0;
+        self.streams
+            .iter()
+            .flat_map(move |&(before, stream)| {
+                let fixed = &self.records[std::mem::replace(&mut from, before)..before];
+                let extents = std::iter::repeat_n(FILE_EXTENT_LENGTHS, runs[stream].len());
+                fixed.iter().map(lengths).chain(extents)
+            })
+            .chain(self.after_streams().iter().map(lengths))
     }
-    sort(&mut rest);
-    sort(&mut extents);
-    VolumeRecords {
-        made,
-        rest,
-        extents,
-        stream_blocks,
+
+    /// The records after every stream's extents.
+    fn after_streams(&self) -> &[Record] {
+        &self.records[self.streams.last().map_or(0, |(before, _)| *before)..]
+    }
+
+    /// Every record of the volume `model` describes, its streams in `runs`, each at its place in
+    /// the model's, in blocks of `block_size` bytes.
+    pub(crate) fn placed(
+        self,
+        model: &ApfsModel,
+        runs: &[Vec<BlockRange>],
+        block_size: u32,
+    ) -> VolumeRecords {
+        let bs = u64::from(block_size);
+        let count = runs.iter().map(Vec::len).sum::<usize>();
+        let mut fs = Vec::with_capacity(self.records.len() + count);
+        let mut extents = Vec::with_capacity(count);
+        let mut fixed = self.records.into_iter();
+        let mut taken = 0;
+        for (before, at) in self.streams {
+            fs.extend(fixed.by_ref().take(before - taken));
+            taken = before;
+            let stream = &model.streams[at];
+            let mut logical = 0;
+            for run in &runs[at] {
+                fs.push(
+                    FileExtent {
+                        logical,
+                        length: run.count * bs,
+                        flags: 0,
+                        physical_block: run.start,
+                        crypto_id: 0,
+                    }
+                    .to_record(stream.id),
+                );
+                extents.push(
+                    PhysicalExtent {
+                        start: run.start,
+                        blocks: run.count,
+                        kind: RUN_AND_COUNT,
+                        owner: stream.owner,
+                        references: 1,
+                    }
+                    .to_record(),
+                );
+                logical += run.count * bs;
+            }
+        }
+        fs.extend(fixed);
+        sort(&mut extents);
+        VolumeRecords {
+            fs,
+            made: self.made,
+            extents,
+        }
     }
 }
 
 /// Sort records by their keys, as a tree holds them.
-fn sort(records: &mut [Record]) {
+pub(super) fn sort(records: &mut [Record]) {
     records.sort_by(|a, b| {
         compare_records(&a.0, &b.0)
             .expect("a record this writer made parses")
@@ -301,12 +392,7 @@ pub(crate) const fn birth_time(mtime: i64, time: i64) -> i64 {
 
 /// The record of `inode`, written at `time`: its fields, then its name and, where it has them,
 /// its data stream and its device number as extended fields, in that order.
-fn inode_record(
-    inode: &Inode,
-    streams: &HashMap<u64, &Stream>,
-    allocated: &dyn Fn(u64) -> u64,
-    time: i64,
-) -> Record {
+fn inode_record(inode: &Inode, allocated: &dyn Fn(u64) -> u64, time: i64) -> Record {
     let meta = &inode.meta;
     let nanos = |t| nanos_of(t).expect("the model holds every time to the field");
     let mtime = nanos(meta.mtime);
@@ -381,7 +467,6 @@ fn inode_record(
             size,
             stream: Some(stream),
         } => {
-            debug_assert!(streams.contains_key(stream));
             DataStream {
                 size: *size,
                 allocated: allocated(*stream),

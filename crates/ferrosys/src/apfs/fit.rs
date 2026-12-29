@@ -18,13 +18,16 @@
 //! **A probe is the writer's own placement.** Each candidate is planned by the planner a format
 //! of that size uses, and every volume's model is placed into it by the same pass, so what
 //! the search carries out of its last fitting probe is the plan a format of that size makes.
-//! The models are built once, before the search, and nothing a probe does reads a file.
+//! The models and every record that does not depend on where a stream goes are built once,
+//! before the search. A probe asks how many nodes the volumes' trees take from the lengths of
+//! their records, and nothing it does reads a file.
 
 use super::geometry::{
     ApfsLayout, ContentPlanner, GeometryError, MAX_CONTAINER_BYTES, MIN_BLOCK_COUNT, macos_reserve,
 };
-use super::materialize::{FormatError, FormatOptions, PreparedVolume, place_volumes, plan_request};
+use super::materialize::{FormatError, FormatOptions, Placement, place_volumes, plan_request};
 use super::model::ApfsModel;
+use super::records::FixedRecords;
 use crate::sizing::{Probe, Slack};
 
 /// The container the search settled on: its size, the layout planned for it and where each
@@ -35,7 +38,7 @@ use crate::sizing::{Probe, Slack};
 pub(super) struct Fitted {
     pub(super) container_bytes: u64,
     pub(super) layout: ApfsLayout,
-    pub(super) volumes: Vec<PreparedVolume>,
+    pub(super) volumes: Vec<Placement>,
 }
 
 /// Which way a planning refusal points.
@@ -52,11 +55,12 @@ fn classify(e: GeometryError) -> Probe<Fitted, FormatError> {
     }
 }
 
-/// Plan a container of `blocks` blocks and place every volume of `models` into it.
+/// Plan a container of `blocks` blocks and place every volume of `models`, recording what
+/// `records` gives for it, into it.
 fn probe(
     models: &[ApfsModel],
+    records: &[FixedRecords],
     options: &FormatOptions,
-    time: i64,
     slack: Slack,
     blocks: u64,
 ) -> Probe<Fitted, FormatError> {
@@ -66,7 +70,7 @@ fn probe(
         Ok(planner) => planner,
         Err(e) => return classify(e),
     };
-    let volumes = match place_volumes(models, options, time, &mut planner) {
+    let volumes = match place_volumes(models, records, options, &mut planner) {
         Ok(volumes) => volumes,
         Err(FormatError::Geometry(e)) => return classify(e),
         Err(e) => return Probe::TooSmall(e),
@@ -92,8 +96,9 @@ fn leaves_room(layout: &ApfsLayout, slack: Slack, block_size: u64) -> bool {
                 + slack.required_free(layout.block_count, block_size)
 }
 
-/// A container that holds `models` with the room `slack` asks for, formatted with
-/// `options` at `time`, and what it planned: one block smaller does not hold them.
+/// A container that holds `models`, each recording what `records` gives for it, with the room
+/// `slack` asks for, formatted with `options`, and what it planned: one block smaller does not
+/// hold them.
 ///
 /// # Errors
 ///
@@ -102,8 +107,8 @@ fn leaves_room(layout: &ApfsLayout, slack: Slack, block_size: u64) -> bool {
 /// left too little room, and otherwise the failure the largest size tried met.
 pub(super) fn search(
     models: &[ApfsModel],
+    records: &[FixedRecords],
     options: &FormatOptions,
-    time: i64,
     slack: Slack,
 ) -> Result<Fitted, FormatError> {
     if let Some(hundredths) = slack.share_over_limit() {
@@ -128,7 +133,7 @@ pub(super) fn search(
         .max(MIN_BLOCK_COUNT)
         .min(ceiling);
     match crate::sizing::bracket(floor, ceiling, |blocks| {
-        probe(models, options, time, slack, blocks)
+        probe(models, records, options, slack, blocks)
     }) {
         Ok((_, fitted)) => Ok(fitted),
         Err(Some(e)) => Err(e),

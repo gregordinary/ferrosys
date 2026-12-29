@@ -57,6 +57,11 @@ const CHILD_BYTES: usize = 8;
 /// A key and its value.
 pub(crate) type Record = (Vec<u8>, Vec<u8>);
 
+/// The lengths of a record's key and value.
+pub(crate) fn lengths((key, value): &Record) -> (usize, usize) {
+    (key.len(), value.len())
+}
+
 /// How a tree's entries are sized.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Entries {
@@ -193,7 +198,7 @@ impl LevelEntries {
 }
 
 /// Which records each node of a tree holds, with nodes of `node_size` bytes and entries sized
-/// as `entries` says.
+/// as `entries` says, given the length of each record's key and of its value, in key order.
 ///
 /// Each level fills its nodes in order. A level too large for a root, which keeps room for
 /// the tree's information, and small enough for one node below it, is that one node under a
@@ -207,9 +212,13 @@ impl LevelEntries {
 /// longer than the longest of which a node other than the root holds two index entries, which
 /// no record this crate makes is: a tree of such records has a node no record fits, or levels
 /// of index nodes that never narrow to a root.
-pub(crate) fn shape(records: &[Record], node_size: usize, entries: Entries) -> Shape {
-    let mut sizes: Vec<usize> = records.iter().map(|(k, v)| k.len() + v.len()).collect();
-    let mut first_keys: Vec<usize> = records.iter().map(|(k, _)| k.len()).collect();
+pub(crate) fn shape(
+    lengths: impl Iterator<Item = (usize, usize)>,
+    node_size: usize,
+    entries: Entries,
+) -> Shape {
+    let (mut first_keys, mut sizes): (Vec<usize>, Vec<usize>) =
+        lengths.map(|(key, value)| (key, key + value)).unzip();
     let mut levels = Vec::new();
     loop {
         let level = LevelEntries::of(entries, levels.len());
@@ -612,7 +621,7 @@ mod tests {
             (MAP, fixed(20_000)),
         ] {
             for node_size in [4096, 16384, 65536] {
-                let tree = shape(&records, node_size, kind.entries);
+                let tree = shape(records.iter().map(lengths), node_size, kind.entries);
                 let placed = places(&tree, kind);
                 let nodes = render(&records, &tree, kind, node_size, 2, &placed);
                 let root = placed.last().unwrap().oid;
@@ -627,7 +636,7 @@ mod tests {
     #[test]
     fn every_node_but_a_levels_last_takes_records_until_the_next_would_not_fit() {
         let records = variable(5_000, 7);
-        let tree = shape(&records, 4096, Entries::Variable);
+        let tree = shape(records.iter().map(lengths), 4096, Entries::Variable);
         let leaves = &tree.levels[0];
         assert!(leaves.len() > 10);
         for node in &leaves[..leaves.len() - 1] {
@@ -672,7 +681,7 @@ mod tests {
                         (key, value)
                     })
                     .collect();
-                let tree = shape(&records, node_size, FS.entries);
+                let tree = shape(records.iter().map(lengths), node_size, FS.entries);
                 let placed = places(&tree, FS);
                 let nodes = render(&records, &tree, FS, node_size, 2, &placed);
                 let root = placed.last().unwrap().oid;
@@ -688,7 +697,11 @@ mod tests {
         // root: each level above it would be one node of one entry.
         let key = vec![0xA5; longest_key(4096) * 2];
         let value = vec![1; largest_entry(4096) - key.len()];
-        let _ = shape(&[(key, value)], 4096, Entries::Variable);
+        let _ = shape(
+            std::iter::once((key.len(), value.len())),
+            4096,
+            Entries::Variable,
+        );
     }
 
     #[test]
@@ -714,10 +727,10 @@ mod tests {
 
     #[test]
     fn a_fixed_root_leaf_holds_111_mappings_at_4_kib_and_a_non_root_leaf_112() {
-        assert!(shape(&fixed(111), 4096, MAP.entries).is_one_leaf());
-        let split = shape(&fixed(112), 4096, MAP.entries);
+        assert!(shape(fixed(111).iter().map(lengths), 4096, MAP.entries).is_one_leaf());
+        let split = shape(fixed(112).iter().map(lengths), 4096, MAP.entries);
         assert_eq!(split.level_sizes().collect::<Vec<_>>(), [1, 1]);
-        let two = shape(&fixed(113), 4096, MAP.entries);
+        let two = shape(fixed(113).iter().map(lengths), 4096, MAP.entries);
         assert_eq!(two.level_sizes().collect::<Vec<_>>(), [2, 1]);
         let placed = places(&two, MAP);
         let nodes = render(&fixed(113), &two, MAP, 4096, 2, &placed);
@@ -732,7 +745,7 @@ mod tests {
     #[test]
     fn a_root_records_the_longest_key_and_value_it_holds_and_an_empty_fixed_root_none() {
         let records = variable(1_000, 5);
-        let tree = shape(&records, 4096, FS.entries);
+        let tree = shape(records.iter().map(lengths), 4096, FS.entries);
         let nodes = render(&records, &tree, FS, 4096, 2, &places(&tree, FS));
         let held = info(&nodes);
         assert_eq!(
@@ -743,7 +756,7 @@ mod tests {
             held.longest_value as usize,
             records.iter().map(|(_, v)| v.len()).max().unwrap()
         );
-        let empty = shape(&[], 4096, MAP.entries);
+        let empty = shape(std::iter::empty(), 4096, MAP.entries);
         let nodes = render(&[], &empty, MAP, 4096, 1, &places(&empty, MAP));
         let held = info(&nodes);
         assert_eq!((held.longest_key, held.longest_value), (0, 0));

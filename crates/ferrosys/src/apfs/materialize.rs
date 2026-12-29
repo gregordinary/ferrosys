@@ -89,7 +89,7 @@
 //! would conventionally take from the clock or from a random source is an input: an identifier
 //! for the container and one for each volume, and one instant.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::io::{Cursor, Seek, Write};
 
 use crate::Timestamp;
@@ -104,8 +104,8 @@ use super::bulk::{self, Entries, Placed, Record, Shape, TreeKind};
 use super::firmlink::{self, Firmlinks};
 use super::geometry::{
     ApfsLayout, BlockSize, Checkpoint, ContentPlanner, FIRST_XID, GeometryError, MapPlace,
-    POOL_BITMAP_SLOTS, PlanRequest, SECOND_XID, SPACE_MANAGER_STRUCT_SIZE, VolumePlace, chunk_span,
-    narrow, to_index,
+    POOL_BITMAP_SLOTS, PlanRequest, SPACE_MANAGER_STRUCT_SIZE, VolumePlace, chunk_span, narrow,
+    to_index,
 };
 use super::model::{ApfsModel, ModelError, StreamBytes, build_model, nanos_of};
 use super::names::UnicodeVersion;
@@ -117,7 +117,7 @@ use super::ondisk::{
     VOLUME_NAME_LEN, VolumeSuperblock, container_incompat, inode_number, kind, node_flags, seal,
     snapshot_name_record, volume_flags, volume_incompat,
 };
-use super::records::{VolumeRecords, volume_records};
+use super::records::{FixedRecords, VolumeRecords, extent_lengths};
 
 // ---------------------------------------------------------------------------
 // What a caller states
@@ -929,13 +929,14 @@ impl FormatPlan {
     ) -> Result<Self, FormatError> {
         let time = checked_time(&options)?;
         let (models, firmlinked) = model_volumes(source, &mut options)?;
-        let fitted = super::fit::search(&models, &options, time, slack)?;
+        let records = fixed_records(&models, &options, time);
+        let fitted = super::fit::search(&models, &records, &options, slack)?;
         Ok(Self {
             layout: fitted.layout,
             container_bytes: fitted.container_bytes,
+            volumes: prepare(&models, records, fitted.volumes, &options),
             options,
             models,
-            volumes: fitted.volumes,
             firmlinked,
         })
     }
@@ -951,13 +952,14 @@ impl FormatPlan {
         let mut planner = ContentPlanner::new(&plan_request(&options, container_bytes))?;
         shape(&mut planner);
         let (models, firmlinked) = model_volumes(source, &mut options)?;
-        let volumes = place_volumes(&models, &options, time, &mut planner)?;
+        let records = fixed_records(&models, &options, time);
+        let volumes = place_volumes(&models, &records, &options, &mut planner)?;
         Ok(Self {
             layout: planner.finish(),
             container_bytes,
+            volumes: prepare(&models, records, volumes, &options),
             options,
             models,
-            volumes,
             firmlinked,
         })
     }
@@ -1011,7 +1013,7 @@ impl FormatPlan {
             sink.write_at(block * block_size, bytes)?;
         }
         for (model, volume) in self.models.iter().zip(&self.volumes) {
-            write_streams(&mut sink, model, volume, block_size)?;
+            write_streams(&mut sink, model, &volume.placement.runs, block_size)?;
         }
         sink.extend_to(self.container_bytes)?;
         Ok(())
@@ -1107,22 +1109,44 @@ pub fn format_to<W: Write + Seek>(
     Ok(plan.layout)
 }
 
-/// Where one volume's content goes in a container of one size, decided when the plan is made:
-/// the blocks of each of its streams, its records, and the place of every node of its three
-/// trees that has content.
-pub(super) struct PreparedVolume {
-    runs: HashMap<u64, Vec<BlockRange>>,
+/// A volume of a plan: where its content goes, and its records with its streams there.
+struct PreparedVolume {
+    placement: Placement,
     records: VolumeRecords,
+}
+
+/// Where one volume's content goes in a container of one size: the blocks of each of its
+/// streams, by the stream's place in the model's, and the place of every node of its three
+/// trees that has content.
+pub(super) struct Placement {
+    runs: Vec<Vec<BlockRange>>,
     fs: Built,
     extents: Built,
     map: Built,
     snapshot: Option<SnapshotPlace>,
 }
 
-/// A tree's records, how they divide among its nodes, and where each node goes: the leaves
-/// first, then each level above, the root last.
+impl Placement {
+    /// The blocks of every stream together.
+    fn stream_blocks(&self) -> u64 {
+        self.runs.iter().flatten().map(|run| run.count).sum()
+    }
+
+    /// What the volume's object map maps: each file-system node and the snapshot extension
+    /// object, by identifier, at the block it is written to.
+    fn mappings(&self) -> Vec<(u64, u64)> {
+        let extension = self.snapshot.iter().map(|s| &s.extension);
+        let mut mappings: Vec<(u64, u64)> = (self.fs.places.iter().chain(extension))
+            .map(|p| (p.oid, p.block))
+            .collect();
+        mappings.sort_unstable();
+        mappings
+    }
+}
+
+/// How a tree's records divide among its nodes, and where each node goes: the leaves first,
+/// then each level above, the root last.
 struct Built {
-    records: Vec<Record>,
     shape: Shape,
     places: Vec<Placed>,
 }
@@ -1245,24 +1269,52 @@ pub(super) fn model_volumes(
     Ok((models, firmlinked))
 }
 
-/// Place every volume `models` holds in the container `planner` plans, in slot order.
+/// What each volume of `models` records whatever the size of its container.
+fn fixed_records(models: &[ApfsModel], options: &FormatOptions, time: i64) -> Vec<FixedRecords> {
+    let block_size = options.block_size.bytes();
+    let volumes = models.iter().zip(&options.volumes);
+    volumes
+        .map(|(model, request)| FixedRecords::new(model, block_size, request.names.folds(), time))
+        .collect()
+}
+
+/// Every volume `placements` places, each with its records.
+fn prepare(
+    models: &[ApfsModel],
+    records: Vec<FixedRecords>,
+    placements: Vec<Placement>,
+    options: &FormatOptions,
+) -> Vec<PreparedVolume> {
+    let block_size = options.block_size.bytes();
+    let volumes = models.iter().zip(records).zip(placements);
+    volumes
+        .map(|((model, records), placement)| PreparedVolume {
+            records: records.placed(model, &placement.runs, block_size),
+            placement,
+        })
+        .collect()
+}
+
+/// Place every volume `models` holds, recording what `records` gives for it, in the container
+/// `planner` plans, in slot order.
 pub(super) fn place_volumes(
     models: &[ApfsModel],
+    records: &[FixedRecords],
     options: &FormatOptions,
-    time: i64,
     planner: &mut ContentPlanner,
-) -> Result<Vec<PreparedVolume>, FormatError> {
+) -> Result<Vec<Placement>, FormatError> {
     let mut next_oid = next_oid(models.len() as u64);
     let block_size = planner.block_size();
     let mut contents = Vec::with_capacity(models.len());
-    for (slot, (model, request)) in (0u64..).zip(models.iter().zip(&options.volumes)) {
+    for (slot, ((model, records), request)) in
+        (0u64..).zip(models.iter().zip(records).zip(&options.volumes))
+    {
         let place = planner.volume_place(slot);
         contents.push(place_content(
-            model,
+            (model, records),
             request,
             (slot, place),
             block_size,
-            time,
             &mut |blocks| planner.take(blocks),
             &mut next_oid,
         )?);
@@ -1290,8 +1342,7 @@ pub(super) fn place_volumes(
 /// What a volume holds placed, its object map aside: what [`place_content`] gives and
 /// [`place_map`] completes.
 struct Content {
-    runs: HashMap<u64, Vec<BlockRange>>,
-    records: VolumeRecords,
+    runs: Vec<Vec<BlockRange>>,
     fs: Built,
     extents: Built,
     snapshot: Option<SnapshotPlace>,
@@ -1311,33 +1362,28 @@ struct SnapshotPlace {
     extension: Placed,
 }
 
-/// Place the content of the volume in `slot`, at `place`, holding `model`: give each of its
-/// streams blocks from `take`, build its records, give every node of its trees past the roots a
-/// block from `take` and each node of its file-system tree past the root the next of
+/// Place the content of the volume in `slot`, at `place`, holding `model` and recording
+/// `records`: give each of its streams blocks from `take`, give every node of its trees past
+/// the roots a block from `take` and each node of its file-system tree past the root the next of
 /// `next_oid`, and give what its root snapshot adds a block each from `take`.
 fn place_content(
-    model: &ApfsModel,
+    (model, records): (&ApfsModel, &FixedRecords),
     request: &VolumeRequest,
     (slot, place): (u64, VolumePlace),
     block_size: u32,
-    time: i64,
     take: &mut Take<'_>,
     next_oid: &mut u64,
 ) -> Result<Content, FormatError> {
-    let fold = request.names.folds();
     let bs = u64::from(block_size);
     let size = to_index(bs);
 
-    let mut runs = HashMap::new();
-    for stream in &model.streams {
-        runs.insert(stream.id, take(stream.len.div_ceil(bs))?);
-    }
-    let records = volume_records(model, &runs, block_size, fold, time);
+    let runs = (model.streams.iter())
+        .map(|stream| take(stream.len.div_ceil(bs)))
+        .collect::<Result<Vec<_>, _>>()?;
 
     // The file-system tree: the root where the plan puts it, under the volume's identifier for
     // it, and every other node at the next block and the next identifier.
-    let fs_records = records.sorted();
-    let shape = bulk::shape(&fs_records, size, Entries::Variable);
+    let shape = bulk::shape(records.fs_lengths(&runs), size, Entries::Variable);
     let mut places: Vec<Placed> = blocks_of(&take(shape.node_count() as u64 - 1)?)
         .map(|block| {
             let oid = *next_oid;
@@ -1349,14 +1395,10 @@ fn place_content(
         oid: volume_oids(slot).1,
         block: place.root_tree,
     });
-    let fs = Built {
-        records: fs_records,
-        shape,
-        places,
-    };
+    let fs = Built { shape, places };
 
     let extents = physical_tree(
-        records.extents.clone(),
+        extent_lengths(&runs),
         Entries::Variable,
         place.extent_ref_tree,
         size,
@@ -1383,17 +1425,17 @@ fn place_content(
             let map_snapshots = block()?;
             let extension = block()?;
             Some(SnapshotPlace {
-                references: physical_tree(Vec::new(), Entries::Variable, references, size, take)?,
+                references: physical_tree(
+                    std::iter::empty(),
+                    Entries::Variable,
+                    references,
+                    size,
+                    take,
+                )?,
                 copy,
                 map_snapshots: physical_tree(
-                    vec![(
-                        SECOND_XID.to_le_bytes().to_vec(),
-                        vec![0; MAP_SNAPSHOT_VALUE],
-                    )],
-                    Entries::Fixed {
-                        key: MAP_SNAPSHOT_KEY,
-                        value: MAP_SNAPSHOT_VALUE,
-                    },
+                    std::iter::once((MAP_SNAPSHOT_KEY, MAP_SNAPSHOT_VALUE)),
+                    MAP_SNAPSHOT_TREE.entries,
                     map_snapshots,
                     size,
                     take,
@@ -1408,7 +1450,6 @@ fn place_content(
     };
     Ok(Content {
         runs,
-        records,
         fs,
         extents,
         snapshot,
@@ -1423,28 +1464,17 @@ fn place_map(
     place: VolumePlace,
     block_size: u32,
     take: &mut Take<'_>,
-) -> Result<PreparedVolume, FormatError> {
-    let mut mappings: Vec<(u64, u64)> = content
-        .fs
-        .places
-        .iter()
-        .chain(content.snapshot.iter().map(|s| &s.extension))
-        .map(|p| (p.oid, p.block))
-        .collect();
-    mappings.sort_unstable();
+) -> Result<Placement, FormatError> {
+    let mapped = content.fs.places.len() + usize::from(content.snapshot.is_some());
     let map = physical_tree(
-        map_records(&mappings, SECOND_XID, block_size),
-        Entries::Fixed {
-            key: MapKey::SIZE,
-            value: MapValue::SIZE,
-        },
+        std::iter::repeat_n((MapKey::SIZE, MapValue::SIZE), mapped),
+        map_tree(MAP_TREE_FLAGS).entries,
         place.object_map.root,
         to_index(u64::from(block_size)),
         take,
     )?;
-    Ok(PreparedVolume {
+    Ok(Placement {
         runs: content.runs,
-        records: content.records,
         fs: content.fs,
         extents: content.extents,
         map,
@@ -1452,16 +1482,16 @@ fn place_map(
     })
 }
 
-/// A physical tree of `records`, its root at block `root` and every other node at the next
-/// block `take` gives.
+/// A physical tree of records of these `lengths`, its root at block `root` and every other node
+/// at the next block `take` gives.
 fn physical_tree(
-    records: Vec<Record>,
+    lengths: impl Iterator<Item = (usize, usize)>,
     entries: Entries,
     root: u64,
     size: usize,
     take: &mut Take<'_>,
 ) -> Result<Built, FormatError> {
-    let shape = bulk::shape(&records, size, entries);
+    let shape = bulk::shape(lengths, size, entries);
     let mut places: Vec<Placed> = blocks_of(&take(shape.node_count() as u64 - 1)?)
         .map(|block| Placed { oid: block, block })
         .collect();
@@ -1469,11 +1499,7 @@ fn physical_tree(
         oid: root,
         block: root,
     });
-    Ok(Built {
-        records,
-        shape,
-        places,
-    })
+    Ok(Built { shape, places })
 }
 
 /// Every block of `runs`, in order.
@@ -1508,17 +1534,16 @@ fn map_records(entries: &[(u64, u64)], xid: u64, block_size: u32) -> Vec<Record>
         .collect()
 }
 
-/// Write each stream `model` holds into the blocks `volume` gives it: a file's bytes and its
+/// Write each stream `model` holds into the blocks `runs` gives it, by its place there: a file's bytes and its
 /// resource fork's a window at a time, any other attribute's at once. The rest of a stream's
 /// last block is left as the sink holds it, zero.
 fn write_streams<W: Write + Seek>(
     sink: &mut ByteSink<W>,
     model: &ApfsModel,
-    volume: &PreparedVolume,
+    runs: &[Vec<BlockRange>],
     block_size: u64,
 ) -> Result<(), FormatError> {
-    for stream in &model.streams {
-        let runs = &volume.runs[&stream.id];
+    for (stream, runs) in model.streams.iter().zip(runs) {
         // Where in the container each byte of the stream goes: run by run, each run's bytes
         // following the last's.
         let mut put = |at: u64, bytes: &[u8]| -> Result<(), FormatError> {
@@ -1945,6 +1970,7 @@ fn assemble(
         } else {
             volumes
                 .iter()
+                .map(|v| &v.placement)
                 .map(|v| v.fs.extra_nodes() + u64::from(v.snapshot.is_some()))
                 .sum()
         };
@@ -1962,7 +1988,11 @@ fn assemble(
             .collect();
         let records = map_records(&entries, cp.xid, layout.block_size);
         let size = blocks.size;
-        let shape = bulk::shape(&records, size, map_tree(CONTAINER_MAP_FLAGS).entries);
+        let shape = bulk::shape(
+            records.iter().map(bulk::lengths),
+            size,
+            map_tree(CONTAINER_MAP_FLAGS).entries,
+        );
         assert!(shape.is_one_leaf(), "a container's volumes fit one leaf");
         let root = Placed {
             oid: cp.object_map.root,
@@ -1974,10 +2004,10 @@ fn assemble(
             cp.xid,
             CONTAINER_MAP_FLAGS,
             &Built {
-                records,
                 shape,
                 places: vec![root],
             },
+            &records,
             None,
         );
     }
@@ -2414,8 +2444,8 @@ fn container_superblock(
     bytes
 }
 
-/// An object map at `place`, written in `xid`, with object-map flags `flags`, its tree as
-/// `tree` builds it, and the tree of the one snapshot it keeps versions for, at that
+/// An object map at `place`, written in `xid`, with object-map flags `flags`, its tree of
+/// `records` as `tree` builds it, and the tree of the one snapshot it keeps versions for, at that
 /// transaction, where `snapshots` gives one.
 fn write_object_map(
     blocks: &mut Blocks,
@@ -2423,6 +2453,7 @@ fn write_object_map(
     xid: u64,
     flags: u32,
     tree: &Built,
+    records: &[Record],
     snapshots: Option<&Built>,
 ) {
     let mut bytes = vec![0u8; blocks.size];
@@ -2444,16 +2475,17 @@ fn write_object_map(
     }
     .write_to(&mut bytes);
     blocks.put_object(place.object, bytes);
-    write_tree(blocks, tree, map_tree(MAP_TREE_FLAGS), xid);
+    write_tree(blocks, tree, records, map_tree(MAP_TREE_FLAGS), xid);
     if let Some(snapshots) = snapshots {
-        write_tree(blocks, snapshots, MAP_SNAPSHOT_TREE, xid);
+        let kept = (xid.to_le_bytes().to_vec(), vec![0; MAP_SNAPSHOT_VALUE]);
+        write_tree(blocks, snapshots, &[kept], MAP_SNAPSHOT_TREE, xid);
     }
 }
 
-/// Every node of `tree`, a tree of `kind`, written in `xid`.
-fn write_tree(blocks: &mut Blocks, tree: &Built, kind: TreeKind, xid: u64) {
+/// Every node of `tree`, a tree of `kind` holding `records`, written in `xid`.
+fn write_tree(blocks: &mut Blocks, tree: &Built, records: &[Record], kind: TreeKind, xid: u64) {
     let size = blocks.size;
-    for (block, bytes) in bulk::render(&tree.records, &tree.shape, kind, size, xid, &tree.places) {
+    for (block, bytes) in bulk::render(records, &tree.shape, kind, size, xid, &tree.places) {
         blocks.put_object(block, bytes);
     }
 }
@@ -2473,7 +2505,8 @@ fn write_volume(
 ) {
     let (volume_oid, root_oid) = volume_oids(slot);
     let physical_root = Storage::Physical.type_bits() | u32::from(kind::BTREE_ROOT);
-    let snapshot = prepared
+    let PreparedVolume { placement, records } = prepared;
+    let snapshot = placement
         .snapshot
         .as_ref()
         .zip(request.root_snapshot.as_ref());
@@ -2482,10 +2515,17 @@ fn write_volume(
         place.object_map,
         xid,
         0,
-        &prepared.map,
+        &placement.map,
+        &map_records(&placement.mappings(), xid, narrow(blocks.size as u64)),
         snapshot.map(|(placed, _)| &placed.map_snapshots),
     );
-    write_tree(blocks, &prepared.extents, EXTENT_REF_TREE, xid);
+    write_tree(
+        blocks,
+        &placement.extents,
+        &records.extents,
+        EXTENT_REF_TREE,
+        xid,
+    );
     // The snapshot tree: empty, or the root snapshot's two records, its metadata and then its
     // name, in the order macOS inserts them. The metadata names the extent-reference tree the
     // volume was written with, which the snapshot keeps.
@@ -2521,16 +2561,9 @@ fn write_volume(
             &snapshot_records,
         ),
     );
-    if prepared.fs.shape.is_one_leaf() {
+    if placement.fs.shape.is_one_leaf() {
         // One leaf: laid out as a tree grown from the four records a volume is made with, in
         // the order `newfs_apfs` inserts them, by inserting the rest in key order.
-        let records: Vec<Record> = prepared
-            .records
-            .made
-            .iter()
-            .chain(&prepared.records.rest)
-            .cloned()
-            .collect();
         blocks.put_object(
             place.root_tree,
             inserted_root_leaf(
@@ -2543,21 +2576,22 @@ fn write_volume(
                     kind::FS_TREE,
                 ),
                 FS_TREE,
-                &records,
+                &records.as_inserted(),
             ),
         );
     } else {
-        write_tree(blocks, &prepared.fs, FS_TREE, xid);
+        write_tree(blocks, &placement.fs, &records.fs, FS_TREE, xid);
     }
 
     // What the volume holds in blocks: its object map, every node of its trees, and its
     // streams; its superblock is not counted.
+    let stream_blocks = placement.stream_blocks();
     let allocated = 1
-        + prepared.map.places.len() as u64
-        + prepared.extents.places.len() as u64
+        + placement.map.places.len() as u64
+        + placement.extents.places.len() as u64
         + 1
-        + prepared.fs.places.len() as u64
-        + prepared.records.stream_blocks;
+        + placement.fs.places.len() as u64
+        + stream_blocks;
     let mut name = [0u8; VOLUME_NAME_LEN];
     name[..request.name.0.len()].copy_from_slice(request.name.0.as_bytes());
     // A member of a volume group records its role, the group's identifier, which is the Data
@@ -2609,7 +2643,7 @@ fn write_volume(
         symlink_count: model.counts.symlinks,
         other_count: model.counts.other,
         snapshot_count: 0,
-        total_blocks_allocated: prepared.records.stream_blocks,
+        total_blocks_allocated: stream_blocks,
         total_blocks_freed: 0,
         uuid: request.uuid,
         last_modified: time,
@@ -2694,7 +2728,7 @@ fn write_snapshot(
     .write_to(&mut bytes);
     blocks.put_object(placed.extension.block, bytes);
 
-    write_tree(blocks, &placed.references, EXTENT_REF_TREE, xid);
+    write_tree(blocks, &placed.references, &[], EXTENT_REF_TREE, xid);
     volume.allocated_blocks +=
         placed.references.places.len() as u64 + placed.map_snapshots.places.len() as u64 + 1;
     volume.extent_ref_tree_oid = placed
@@ -2997,21 +3031,21 @@ mod tests {
     ) -> (Vec<ApfsModel>, Vec<PreparedVolume>) {
         let time = checked_time(options).expect("a time");
         let (models, _) = model_volumes(nothing(), &mut options.clone()).expect("empty volumes");
+        let records = fixed_records(&models, options, time);
         let mut next = next_oid(layout.newest().volumes.len() as u64);
-        let volumes = (0u64..)
+        let placements = (0u64..)
             .zip(&layout.newest().volumes)
-            .zip(models.iter().zip(&options.volumes))
-            .map(|((slot, place), (model, request))| {
+            .zip(models.iter().zip(&records).zip(&options.volumes))
+            .map(|((slot, place), (volume, request))| {
                 let mut take = |blocks| {
                     assert_eq!(blocks, 0, "an empty volume takes no block");
                     Ok(Vec::new())
                 };
                 let content = place_content(
-                    model,
+                    volume,
                     request,
                     (slot, *place),
                     layout.block_size,
-                    time,
                     &mut take,
                     &mut next,
                 )
@@ -3019,6 +3053,7 @@ mod tests {
                 place_map(content, *place, layout.block_size, &mut take).expect("an empty volume")
             })
             .collect();
+        let volumes = prepare(&models, records, placements, options);
         (models, volumes)
     }
 
@@ -4935,11 +4970,11 @@ mod tests {
         };
         let mut inodes: BTreeMap<u64, serde_json::Value> = BTreeMap::new();
         let mut xattrs: BTreeMap<u64, Vec<serde_json::Value>> = BTreeMap::new();
-        for (key, value) in plan.volumes[slot].records.sorted() {
-            let header = KeyHeader::read_from(&key).expect("a key");
+        for (key, value) in &plan.volumes[slot].records.fs {
+            let header = KeyHeader::read_from(key).expect("a key");
             match header.kind {
                 record_kind::INODE => {
-                    let inode = InodeValue::read_from(&value).expect("an inode");
+                    let inode = InodeValue::read_from(value).expect("an inode");
                     let mut held = serde_json::json!({
                         "uid": inode.owner,
                         "gid": inode.group,
@@ -4956,8 +4991,8 @@ mod tests {
                     inodes.insert(header.id, held);
                 }
                 record_kind::XATTR => {
-                    let name = crate::apfs::ondisk::xattr_name(&key).expect("a name");
-                    let xattr = XattrValue::read_from(&value).expect("an attribute");
+                    let name = crate::apfs::ondisk::xattr_name(key).expect("a name");
+                    let xattr = XattrValue::read_from(value).expect("an attribute");
                     let mut held = serde_json::json!({
                         "name_hex": to_hex(name),
                         "flags": xattr.flags,
@@ -5415,7 +5450,7 @@ mod tests {
         assert_eq!(rows.len(), 7);
         for image in rows {
             let plan = image.planned();
-            let volume = &plan.volumes[0];
+            let volume = &plan.volumes[0].placement;
             let fs: Vec<usize> = volume.fs.shape.level_sizes().collect();
             let map: Vec<usize> = volume.map.shape.level_sizes().collect();
             // The tree the row names, and how many levels it has: a root over leaves, or over
@@ -5546,6 +5581,7 @@ mod populated {
     use super::*;
     use crate::SourceEntry;
     use crate::apfs::Reader;
+    use crate::apfs::geometry::SECOND_XID;
     use crate::source::EntryKind;
     use crate::xattr::Xattr;
 
@@ -5850,7 +5886,7 @@ mod populated {
     /// The nodes of each level of the first volume's file-system tree, its extent-reference
     /// tree's nodes and its object map's.
     fn depths(plan: &FormatPlan) -> (Vec<usize>, usize, usize) {
-        let volume = &plan.volumes[0];
+        let volume = &plan.volumes[0].placement;
         (
             volume.fs.shape.level_sizes().collect(),
             volume.extents.places.len(),
@@ -6091,6 +6127,7 @@ mod populated {
             let plan =
                 FormatPlan::new(entries.clone(), bytes, rooted(plain_of(profile))).expect("plans");
             let at = plan.volumes[0]
+                .placement
                 .snapshot
                 .as_ref()
                 .expect("a root snapshot")
@@ -6138,7 +6175,9 @@ mod populated {
         let entries = tree(2_000, 40, 2_000 * 7919);
         let bytes = 2u64 << 30;
         let plan = FormatPlan::new(entries.clone(), bytes, options.clone()).expect("plans");
-        let nodes: u64 = plan.volumes.iter().map(|v| v.fs.extra_nodes()).sum();
+        let nodes: u64 = (plan.volumes.iter())
+            .map(|v| v.placement.fs.extra_nodes())
+            .sum();
         assert!(nodes > 0, "the tree has nodes past its root");
         let first = next_oid(3) + nodes;
         let image = format(entries.clone(), bytes, options).expect("formats");
@@ -6745,6 +6784,72 @@ mod populated {
         let runs = &plan.layout.newest().content;
         assert!(runs.iter().all(|run| run.count <= 4), "every run is broken");
         hold(written(&plan, BlockSize::K4), &entries);
+    }
+
+    #[test]
+    fn a_tree_is_placed_for_the_records_it_is_written_with() {
+        // Each tree's nodes are given blocks from the lengths of its records, before a record
+        // that names a stream's blocks is made. Those lengths are the records', in key order,
+        // whether a stream is in one run or in many, and in a tree of one leaf or of levels.
+        let lengths_of =
+            |records: &[Record]| -> Vec<_> { records.iter().map(bulk::lengths).collect() };
+        for (n, dirs, every) in [
+            (0, 0, None),
+            (1, 0, None),
+            (800, 12, None),
+            (800, 12, Some(3)),
+        ] {
+            for names in [NameKind::CaseFolding, NameKind::CaseKeeping] {
+                let what = format!("{n} entries, {every:?} kept, {names:?}");
+                let entries = if n == 0 {
+                    Vec::new()
+                } else {
+                    tree(n, dirs, 4242)
+                };
+                let options = options(BlockSize::K4, names).volume(
+                    VolumeRequest::new(VolumeName::new("Two").expect("a name"), [0x33; 16])
+                        .contents(tree(30, 3, 7)),
+                );
+                let plan = FormatPlan::planned(entries, 1 << 30, options, |planner| {
+                    if let Some(every) = every {
+                        planner.keep_every(every);
+                    }
+                })
+                .expect("plans");
+                for ((model, volume), names) in
+                    (plan.models.iter().zip(&plan.volumes)).zip([names, NameKind::CaseFolding])
+                {
+                    let PreparedVolume { placement, records } = volume;
+                    let time = checked_time(&plan.options).expect("a time");
+                    let fixed = FixedRecords::new(model, 4096, names.folds(), time);
+                    let asked: Vec<_> = fixed.fs_lengths(&placement.runs).collect();
+                    assert_eq!(asked, lengths_of(&records.fs), "{what}");
+                    let asked: Vec<_> = extent_lengths(&placement.runs).collect();
+                    assert_eq!(asked, lengths_of(&records.extents), "{what}");
+                    for held in [&records.fs, &records.extents] {
+                        assert!(
+                            held.windows(2).all(|pair| {
+                                compare_records(&pair[0].0, &pair[1].0)
+                                    == Ok(Some(std::cmp::Ordering::Less))
+                            }),
+                            "{what}: records out of key order"
+                        );
+                    }
+                    // The four a volume is made with lead a tree of one leaf, and nothing is
+                    // lost or held twice in that order.
+                    let mut inserted = records.as_inserted();
+                    let first: Vec<u64> = (inserted[..4].iter())
+                        .map(|(key, _)| crate::apfs::ondisk::KeyHeader::read_from(key))
+                        .map(|header| header.expect("a key").id)
+                        .collect();
+                    assert_eq!(first, [1, 2, 1, 3], "{what}");
+                    crate::apfs::records::sort(&mut inserted);
+                    assert_eq!(inserted, records.fs, "{what}");
+                }
+                let most = (plan.volumes[0].placement.runs.iter()).map(Vec::len).max();
+                assert_eq!(most > Some(1), every.is_some(), "{what}: runs of a stream");
+            }
+        }
     }
 
     #[test]
