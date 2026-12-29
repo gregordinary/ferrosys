@@ -801,6 +801,8 @@ struct Parentage {
     references: References,
     /// The directories of which one half has been read and not the other.
     half: HashMap<u32, Half>,
+    /// The type of file each inode asked about is.
+    types: FileTypes,
 }
 
 /// One half of what ties a directory to its parent.
@@ -830,6 +832,49 @@ impl Parentage {
             found,
             expected,
         })
+    }
+}
+
+/// The file type each inode's mode records, for the inodes whose table blocks a scan has read to
+/// ask one.
+///
+/// An index puts a directory's names in the order of their hashes, so the inodes they name are
+/// all over the inode tables. What one table block holds is therefore taken from it whole, and
+/// a scan reads each at most once for this however the names are ordered. Four bits an inode, for
+/// the table blocks read, is a small part of what those blocks occupy on the source.
+#[derive(Default)]
+struct FileTypes(HashMap<u32, u64>);
+
+impl FileTypes {
+    /// The inodes one entry holds.
+    const EACH: u32 = 16;
+    /// What stands for an inode whose table block has not been read. It is no file type.
+    const UNREAD: u64 = 0xf;
+
+    /// Which entry inode `number` is in, and how far up it.
+    fn place(number: u32) -> (u32, u32) {
+        let at = number.saturating_sub(1);
+        (at / Self::EACH, at % Self::EACH * 4)
+    }
+
+    /// The type bits of inode `number`'s mode, or zero where they name no type of file, and
+    /// `None` where they are not known.
+    fn get(&self, number: u32) -> Option<u16> {
+        let (entry, up) = Self::place(number);
+        let held = self.0.get(&entry)? >> up & 0xf;
+        (held != Self::UNREAD).then_some((held as u16) << 12)
+    }
+
+    /// Keep what `mode`, which is inode `number`'s, says of its type.
+    fn set(&mut self, number: u32, mode: u16) {
+        let (entry, up) = Self::place(number);
+        let bits = if names_a_file_type(mode) {
+            u64::from(mode >> 12)
+        } else {
+            0
+        };
+        let held = self.0.entry(entry).or_insert(u64::MAX);
+        *held = *held & !(0xf << up) | bits << up;
     }
 }
 
@@ -6338,6 +6383,7 @@ impl<R: Read + Seek> Reader<R> {
             named: HashSet::from([ROOT_INO]),
             references: References::new(self.sb.inodes_per_group),
             half: HashMap::new(),
+            types: FileTypes::default(),
         };
         'inodes: for g in 0..self.group_count().min(group_bound) {
             if examined >= max_inodes {
@@ -7692,18 +7738,17 @@ impl<R: Read + Seek> Reader<R> {
             // to a walk. An inode that does not read, or that is no kind of file, is the inode
             // loop's to report.
             for (number, recorded) in named {
-                let Ok(raw) = self.inode_raw(number) else {
+                let Some(file_type) = self.file_type_of(number, &mut parentage.types) else {
                     continue;
                 };
-                let mode = get_u16(&raw, 0);
                 if !bad_type
-                    && names_a_file_type(mode)
-                    && let Some(fault) = self.entry_type_fault(number, recorded, mode)
+                    && names_a_file_type(file_type)
+                    && let Some(fault) = self.entry_type_fault(number, recorded, file_type)
                 {
                     bad_type = true;
                     met.push(fault);
                 }
-                if mode & 0o170000 != 0o040000 {
+                if file_type != 0o040000 {
                     continue;
                 }
                 if !parentage.named.insert(number) {
@@ -8127,6 +8172,38 @@ impl<R: Read + Seek> Reader<R> {
             }),
             other => other,
         }
+    }
+
+    /// The type bits of inode `number`'s mode as `types` has them, or as its table block does,
+    /// zero where they name no type of file, and `None` where the inode does not read.
+    ///
+    /// The block is taken whole into `types`, for the inodes beside this one. A block that is not
+    /// wholly there answers for this one alone, as [`inode_raw`](Self::inode_raw) reads it, so
+    /// what is known of an inode is what a read of it finds.
+    fn file_type_of(&mut self, number: u32, types: &mut FileTypes) -> Option<u16> {
+        if let Some(known) = types.get(number) {
+            return Some(known);
+        }
+        let place = self.inode_place(number).ok()?;
+        let size = usize::from(self.sb.inode_size);
+        let within = place % self.block_size as u64;
+        let slot = within / size as u64;
+        if let Ok(block) = self.table_bytes(place - within, self.block_size) {
+            // The first inode of a table is its block's first, so the inodes before this one in
+            // the block are the ones before it in number, and the ones after it follow to the
+            // end of the group.
+            let per_group = u64::from(self.sb.inodes_per_group);
+            let first = u64::from(number) - slot;
+            let left = per_group - (first - 1) % per_group;
+            let numbers = first..=(first + left - 1).min(u64::from(self.sb.inodes_count));
+            for (number, inode) in numbers.zip(block.chunks_exact(size)) {
+                types.set(number as u32, get_u16(inode, 0));
+            }
+        } else {
+            let raw = self.inode_raw(number).ok()?;
+            types.set(number, get_u16(&raw, 0));
+        }
+        types.get(number)
     }
 
     /// Resolve an inode's extent tree to its leaves, following index nodes to any
@@ -16970,6 +17047,79 @@ mod tests {
             "{kept:?}"
         );
         assert!(leniently(&image).lookup(b"/a").is_ok());
+    }
+
+    #[test]
+    fn a_scan_reads_an_inode_table_block_once_for_the_names_of_a_directory() {
+        // Six hundred names in the order of their hashes, over forty blocks of inodes. The scan
+        // reads the inodes in their own order too, so each table block is asked for by the names
+        // once and by that once, and the cache may give up a block in between.
+        let time = Timestamp::from_secs(1_700_000_000);
+        let mut src = TreeBuilder::new();
+        for i in 0..600u32 {
+            src = src.file(
+                format!("/f{i}").into_bytes(),
+                Vec::new(),
+                Metadata::new(0o644, time),
+            );
+        }
+        let image = format(src, 16 * MIB, opts_no_csum()).unwrap().into_bytes();
+        let table = leniently(&image).group_descriptor(0).unwrap().inode_table * 4096;
+        let (source, reads) = Counting::new(image.clone());
+        let mut r = Reader::open(source).unwrap().with_table_capacity(8);
+        reads.borrow_mut().clear();
+        assert!(r.scan().is_clean());
+        let mut each: HashMap<u64, u32> = HashMap::new();
+        for &(at, _) in reads.borrow().iter() {
+            if (table..table + 40 * 4096).contains(&at) {
+                *each.entry(at / 4096).or_default() += 1;
+            }
+        }
+        assert_eq!(each.len(), 39, "the blocks of the inodes in use");
+        let most = each.values().max().unwrap();
+        assert!(*most <= 6, "{each:?}");
+
+        // A type that is not the one its name records is found in a block taken for another
+        // name's inode, and so is a directory's second name.
+        let number = leniently(&image).lookup(b"/f300").unwrap().0;
+        let mut bytes = image.clone();
+        let at = inode_offset(&bytes, number);
+        put_u16(&mut bytes, at, 0o120777);
+        let report = leniently(&bytes).scan();
+        let fault = ReadError::DirEntryType {
+            inode: number,
+            recorded: FileType::RegFile.to_u8(),
+        };
+        assert!(
+            report
+                .anomalies()
+                .iter()
+                .any(|f| f.detail.contains(&fault.to_string())),
+            "{report:?}"
+        );
+    }
+
+    #[test]
+    fn the_types_a_scan_keeps_are_the_ones_the_modes_name() {
+        let mut types = FileTypes::default();
+        assert_eq!(types.get(17), None);
+        for (number, mode, held) in [
+            (17, 0o100644, 0o100000),
+            (18, 0o040755, 0o040000),
+            (32, 0o140777, 0o140000),
+            (16, 0o010000, 0o010000),
+            // No type of file, one of them the four bits that stand for an inode not read.
+            (20, 0o000644, 0),
+            (21, 0o170000, 0),
+            (u32::MAX, 0o120777, 0o120000),
+        ] {
+            types.set(number, mode);
+            assert_eq!(types.get(number), Some(held), "{number}");
+        }
+        assert_eq!(types.get(19), None);
+        types.set(17, 0o020600);
+        assert_eq!(types.get(17), Some(0o020000));
+        assert_eq!(types.get(18), Some(0o040000));
     }
 
     #[test]
