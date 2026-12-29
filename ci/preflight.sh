@@ -268,8 +268,9 @@ missing_host_tool() {
 
 # Every step in the workflow, and how this script covers it. A step named there and
 # absent here, or named here and gone from there, fails: the mirror rots silently
-# otherwise, which is the failure this script exists to prevent. Only `ci.yml` is pinned;
-# the docs workflow publishes a site and gates no push.
+# otherwise, which is the failure this script exists to prevent. `release.yml` is held whole,
+# since it runs on a tag alone and what it makes is downloaded. The docs workflow publishes a
+# site and gates no push.
 #
 # The mirror is checked in both directions, and by command. A workflow step must be
 # accounted for by a gate this run *registered*, because a list entry outlives the gate it
@@ -303,7 +304,8 @@ parity() {
         "\"sfdisk from util-linux $UTIL_LINUX\")"
     needle "Build parted, put it on PATH, assert the version" \
         "\"parted (GNU parted) $PARTED\")"
-    python3 "$root/ci/workflow-parity.py" "$root/.github/workflows/ci.yml" "$registry"
+    python3 "$root/ci/workflow-parity.py" "$root/.github/workflows/ci.yml" \
+        "$root/.github/workflows/release.yml" "$registry"
 }
 
 # The gap mirroring commands cannot close. A host that records access times moves a
@@ -350,6 +352,8 @@ gates preflight runs, mirroring .github/workflows/ci.yml:
   deps        cargo-deny $CARGO_DENY over this workspace and the fuzz package: advisories,
               licenses, and sources, against deny.toml
   cross       $(printf '%s, ' "${CROSS_TARGETS[@]%%|*}" | sed 's/, $//')
+  static      ci/static-build.sh: the static x86-64 Linux program and the archive a release
+              holds, built twice, checked, and run over an image of each family
   public-api  ci/public-api.sh, and ci/minimal-versions.sh, under $NIGHTLY, and
               cargo-semver-checks $CARGO_SEMVER_CHECKS against the newest release tag
   msrv        cargo +$MSRV check --all-targets --all-features
@@ -361,7 +365,7 @@ and two gates the workflow cannot express:
               access times is what the runner is and this machine may not be
   parity      every run: step in ci.yml is accounted for here, by the command it runs or
               by the digest of a script no gate mirrors, and every edit known to switch a
-              gate off is one the check reports
+              gate off is one the check reports. release.yml is the one that was read
 EOF
     exit 0
 fi
@@ -472,6 +476,11 @@ for entry in "${CROSS_TARGETS[@]}"; do
     fi
     gate "cross: $target" "${cross[@]}"
 done
+
+echo
+echo "static program"
+# Built from nothing the second time, so this takes a minute or two on any run.
+gate "static program" ci/static-build.sh
 
 echo
 echo "public API"

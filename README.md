@@ -131,6 +131,9 @@ Install the binary:
 cargo install --path crates/ferrosys-cli
 ```
 
+Each [release](https://github.com/gregordinary/ferrosys/releases) from 0.11.0 on also has the
+command as a static program for 64-bit x86 Linux.
+
 Write an ext4 image from a tar archive, inspect it, and read it back:
 
 ```sh

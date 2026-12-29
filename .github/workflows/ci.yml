@@ -635,6 +635,23 @@ jobs:
       - name: Check
         run: cargo check --workspace --all-features --target "${{ matrix.target }}" ${{ matrix.flags }}
 
+  static:
+    name: static program
+    runs-on: ${{ github.server_url == 'https://github.com' && 'ubuntu-24.04' || 'ubuntu-latest' }}
+    steps:
+      # actions/checkout v5.1.0
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+
+      - name: Toolchain
+        run: rustup show
+
+      # The program a release holds, built and packed on every push by the script the release
+      # runs, so a tag is not the first time it is built. It is built twice and the two are
+      # compared, and the archive is held to having every license the program needs. On an
+      # x86-64 runner the packed program writes and reads back an image of each family.
+      - name: The static program builds, twice alike, and works
+        run: ci/static-build.sh
+
   public-api:
     name: public API surface
     runs-on: ${{ github.server_url == 'https://github.com' && 'ubuntu-24.04' || 'ubuntu-latest' }}

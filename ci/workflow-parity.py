@@ -15,8 +15,12 @@ reads the workflow and the registry a preflight run wrote and fails where they p
   * an action, or a version of one, that nothing here has acknowledged;
   * a trigger, a permission, a runner or a workflow-wide variable other than the ones here.
 
-    workflow-parity.py <ci.yml> <registry>
+The release workflow runs on a tag, after the last push gate, so no gate mirrors it and it is
+held whole: each job, with its permissions and its condition, and each of its steps in order.
+
+    workflow-parity.py <ci.yml> <release.yml> <registry>
     workflow-parity.py --digests <ci.yml>      what to record for the steps no gate mirrors
+    workflow-parity.py --release <release.yml> what to record for the release workflow
 
 The registry is tab-separated, one line a record:
 
@@ -31,7 +35,8 @@ The workflow is read as the part of YAML it is written in, and a key or a constr
 does not model is reported and fails: a step that is never reached, a job whose failure is
 forgiven and a shell that ignores one each begin with a key, and a key passed over is a gate
 switched off in silence. Each run then makes the edits in `EDITS`, every one of which
-switches something off, and fails where one of them goes unreported.
+switches something off, and fails where one of them goes unreported. `RELEASE_EDITS` are the
+same for the release workflow.
 """
 
 import hashlib
@@ -53,7 +58,8 @@ NOT_APPLICABLE = {
     "Toolchain": (
         "rust-toolchain.toml pins the local channel, and the book gate names it for the "
         "rustdoc mdbook spawns outside the tree",
-        {"check": "75c0fa7b71e29a14", "deny": "75c0fa7b71e29a14", "book": "17dd2b7bcfa9d7f0"},
+        {"check": "75c0fa7b71e29a14", "deny": "75c0fa7b71e29a14", "static": "75c0fa7b71e29a14",
+         "book": "17dd2b7bcfa9d7f0"},
     ),
     "Toolchain and target": (
         "the cross gates install their own targets",
@@ -168,6 +174,7 @@ MIRRORED = {
         "fuzz archive seed parses and reproduces",
     "Rustdoc": "rustdoc (--document-private-items)",
     "Check": "cross: ",
+    "The static program builds, twice alike, and works": "static program",
     "Public API matches its snapshot": "public API matches its snapshot",
     "Every dependency floor builds": "every dependency floor builds",
     "A breaking API change comes with a breaking version":
@@ -197,6 +204,52 @@ WORKFLOW = {
     "on": {"push": {"branches": "[main]"}, "pull_request": None},
     "env": {"CARGO_TERM_COLOR": "always"},
     "permissions": {"contents": "read"},
+}
+
+# The release workflow, as it was read: what `--release` prints. One job holds a token that
+# writes to the repository, and it compiles nothing.
+RELEASE = {
+    "name": "Release",
+    "on": {"push": {"tags": "['v[0-9]+.[0-9]+.[0-9]+']"}},
+    "env": {"CARGO_TERM_COLOR": "always"},
+    "permissions": {"contents": "read"},
+    "job build": {
+        "name": "build and check",
+        "if": "github.server_url == 'https://github.com'",
+        "runs-on": "ubuntu-24.04",
+    },
+    "job build, step 1": {"uses": "actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09"},
+    "job build, step 2": {"name": "Toolchain", "run": "75c0fa7b71e29a14"},
+    "job build, step 3": {
+        "name": "The static program is what a release says it is",
+        "run": "63a1024224c2d784",
+    },
+    "job build, step 4": {
+        "uses": "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+        "with": {"name": "release", "path": "dist", "if-no-files-found": "error"},
+    },
+    "job draft": {
+        "name": "draft the release",
+        "needs": "build",
+        "runs-on": "ubuntu-24.04",
+        "permissions": {"contents": "write"},
+    },
+    "job draft, step 1": {
+        "uses": "actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333",
+        "with": {"name": "release", "path": "dist"},
+    },
+    "job draft, step 2": {
+        "name": "The archive is the one the build digested",
+        "run": "76ce49318e2e9448",
+    },
+    "job draft, step 3": {
+        "name": "Put it on a draft release",
+        "run": "64ffa0551a42e8d7",
+        "env": {
+            "GH_TOKEN": "${{ github.token }}",
+            "GH_REPO": "${{ github.repository }}",
+        },
+    },
 }
 
 # The runner every job names: GitHub's image pinned, and a self-hosted runner's own.
@@ -387,6 +440,41 @@ def read_workflow(text):
             })
         jobs[job_name] = job
     return jobs, problems
+
+
+def read_release(text):
+    """The release workflow as what is recorded of it: every key of the file and of each job,
+    and each step in order, an action by its version and inputs and a script by its digest."""
+    try:
+        reader = Reader(text)
+        workflow = reader.node(0)
+        if reader.peek():
+            raise Unread(reader.peek()[0], "a line after the workflow ends")
+    except Unread as error:
+        return None, [f"UNREAD: release.yml, {error}"]
+    out = {key: value for key, value in workflow.items() if key != "jobs"}
+    for name, body in (workflow.get("jobs") or {}).items():
+        if not isinstance(body, dict):
+            return None, [f"UNMODELLED: release.yml: the job {name!r} is no mapping"]
+        out[f"job {name}"] = {key: value for key, value in body.items() if key != "steps"}
+        for number, (_, step) in enumerate(body.get("steps") or [], 1):
+            held = dict(step)
+            if held.get("run") is not None:
+                held["run"] = hashlib.sha256(held["run"].encode()).hexdigest()[:16]
+            out[f"job {name}, step {number}"] = held
+    return out, []
+
+
+def compare_release(text):
+    """Where the release workflow is not the one recorded."""
+    found, problems = read_release(text)
+    if found is None:
+        return problems
+    return [
+        f"RELEASE: {key} is {found.get(key)!r}; {RELEASE.get(key)!r} was recorded here. "
+        f"Read it, then record it"
+        for key in dict.fromkeys([*RELEASE, *found]) if found.get(key) != RELEASE.get(key)
+    ] + ([] if list(found) == list(RELEASE) else ["RELEASE: the jobs or keys are in another order"])
 
 
 def digest(step, job):
@@ -694,15 +782,35 @@ EDITS = [
 ]
 
 
-def unreported(workflow, registry):
-    """A problem for each of `EDITS` that `compare` does not report."""
+# The same for the release workflow, whose worst edit gives a stranger's code the token.
+RELEASE_EDITS = [
+    ("a token that writes in the job that compiles", "    if: github.server_url",
+     "    permissions:\n      contents: write\n    if: github.server_url"),
+    ("a token that writes in every job", "permissions:\n  contents: read\n",
+     "permissions:\n  contents: write\n"),
+    ("a release on another tag", "tags: ['v[0-9]+.[0-9]+.[0-9]+']", "tags: ['*']"),
+    ("a release that is published unread", " --draft --verify-tag", " --verify-tag"),
+    ("a program that is not checked", "        run: ci/static-build.sh --release",
+     "        run: true || ci/static-build.sh --release"),
+    ("an archive that is not checked", "sha256sum -c SHA256SUMS", "true"),
+    ("a failure that is forgiven", "    needs: build\n",
+     "    needs: build\n    continue-on-error: true\n"),
+    ("a step that compiles beside the token", "      - name: Put it on a draft release\n",
+     "      - run: cargo build\n\n      - name: Put it on a draft release\n"),
+    ("another release of an action", "@cf430e030ddbb5b0abf93d22962f4752f3646cd9", "@v7"),
+]
+
+
+def unreported(name, workflow, edits, problems_of):
+    """A problem for each of `edits` to the workflow `name` that `problems_of` does not
+    report."""
     problems = []
-    for what, text, replacement in EDITS:
+    for what, text, replacement in edits:
         if text not in workflow:
-            problems.append(f"STALE EDIT: ci.yml no longer holds what {what!r} edits")
+            problems.append(f"STALE EDIT: {name} no longer holds what {what!r} edits")
             continue
         edited = workflow.replace(text, replacement) if text else workflow + replacement
-        if not compare(edited, registry)[0]:
+        if not problems_of(edited):
             problems.append(f"UNREPORTED: {what} passes")
     return problems
 
@@ -718,21 +826,36 @@ def print_digests(workflow):
     return 1 if problems else 0
 
 
+def print_release(workflow):
+    found, problems = read_release(workflow)
+    for problem in problems:
+        print(problem, file=sys.stderr)
+    for key, value in (found or {}).items():
+        print(f"    {key!r}: {value!r},")
+    return 1 if problems else 0
+
+
 def main(argv):
-    if len(argv) != 3:
+    if len(argv) == 3 and argv[1] == "--digests":
+        return print_digests(open(argv[2], encoding="utf-8").read())
+    if len(argv) == 3 and argv[1] == "--release":
+        return print_release(open(argv[2], encoding="utf-8").read())
+    if len(argv) != 4:
         print(__doc__, file=sys.stderr)
         return 2
-    if argv[1] == "--digests":
-        return print_digests(open(argv[2], encoding="utf-8").read())
     workflow = open(argv[1], encoding="utf-8").read()
-    registry = read_registry(open(argv[2], encoding="utf-8").read())
+    release = open(argv[2], encoding="utf-8").read()
+    registry = read_registry(open(argv[3], encoding="utf-8").read())
 
     problems, counts = compare(workflow, registry)
+    problems += compare_release(release)
+    counts["parts of release.yml, as recorded"] = len(RELEASE)
     # Only where the workflow itself is clean: an edit to one that is not reports whatever
     # was wrong already.
     if not problems:
-        problems = unreported(workflow, registry)
-        counts["edits that switch a gate off"] = len(EDITS)
+        problems = unreported("ci.yml", workflow, EDITS, lambda text: compare(text, registry)[0])
+        problems += unreported("release.yml", release, RELEASE_EDITS, compare_release)
+        counts["edits that switch a gate off"] = len(EDITS) + len(RELEASE_EDITS)
     for what, count in counts.items():
         print(f"    {what + ' ':.<34} {count}")
     for problem in problems:

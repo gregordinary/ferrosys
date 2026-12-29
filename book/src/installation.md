@@ -125,8 +125,8 @@ The [API reference](./api-reference.md) documents the public interface.
 
 ## The command line
 
-The `ferrosys` command writes, inspects, and reads back filesystems from a shell prompt. Install it
-from the registry:
+The `ferrosys` command writes, inspects, and reads back filesystems from a shell prompt. If you have
+Rust, install it from the registry:
 
 ```sh
 cargo install ferrosys-cli
@@ -137,6 +137,33 @@ or from a checkout of the workspace:
 ```sh
 cargo install --path crates/ferrosys-cli
 ```
+
+### A program to download
+
+On 64-bit x86 Linux, you can also download the program. Each
+[release](https://github.com/gregordinary/ferrosys/releases) from 0.11.0 on has an archive with it and
+a `SHA256SUMS` file. The program is static, so it runs on any distribution, and you don't need Rust or
+any library. Check the archive and unpack it:
+
+```sh
+sha256sum -c SHA256SUMS
+tar -xzf ferrosys-*-x86_64-unknown-linux-musl.tar.gz
+./ferrosys-*/ferrosys --version
+```
+
+The archive's `licenses` folder has the license of everything in the program.
+
+On 64-bit x86 Linux, you can build the same program byte for byte. To check a download, get the source
+of the same version, run `ci/static-build.sh`, and compare the SHA-256 that it prints with the
+program's. You need Git, Python, and `rustup`. A machine of another architecture builds the program
+too, but its bytes differ.
+
+The program uses the musl C library, whose memory allocator is slower than most distributions'. When
+storage is fast, an ext extraction can take up to twice as long: 0.17 seconds instead of 0.10 for 30,000
+small files. btrfs takes the same time with both. If that matters to you, build the command with
+`cargo install`.
+
+### What it does
 
 It writes to a regular file, takes its identifiers and timestamps as inputs, and uses `e2fsck`'s
 exit codes. See [the command-line chapter](./cli.md) for the details.

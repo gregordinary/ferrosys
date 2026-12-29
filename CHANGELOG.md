@@ -27,6 +27,10 @@ additions.
   standard error says that the names cannot be checked. `--json` gives the same as a document.
 - `ext::Reader::lost_names` is the same in the library. It gives an `ext::LostNames`, whose `search`
   finds each `ext::LostBlock` and whose `names` gives what one holds.
+- A release on GitHub holds the `ferrosys` command as a static program for 64-bit x86 Linux, which
+  needs nothing installed beside it. The archive has the license of everything in the program, and
+  `SHA256SUMS` has its digest. On 64-bit x86 Linux, `ci/static-build.sh` builds the same bytes from
+  the same version.
 - `inspect` and `extract` take `--newest-checkpoint`, which reads an APFS container at its newest
   whole checkpoint where macOS mounts an older one. Damage to the space manager, the reaper or a
   free queue costs no file, so the newest state may read in full. A run at a checkpoint macOS does
