@@ -24,7 +24,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::bad_ranges::{BadRange, Listed};
 use crate::cache::BlockCache;
@@ -1203,6 +1203,7 @@ impl<R: Read + Seek> Volume<R> {
             header,
             bytes: bytes.into(),
             place: physical,
+            ordered: Ordered::default(),
         })
     }
 
@@ -1385,7 +1386,30 @@ pub struct TreeBlock {
     bytes: Arc<[u8]>,
     /// Where on the device the copy it was read from begins.
     place: u64,
+    /// Whether a descent has held the block's own bytes to its packing and its key order.
+    ordered: Ordered,
 }
+
+/// Whether the bytes of one block have been held to the rules that rest on them alone: its
+/// items are packed, and each key is above the one before it.
+///
+/// Both pass over every entry of the block, and the upper blocks of a tree are on the way to
+/// each of its records, so they are asked once of each read of a block. Every clone of the
+/// block shares the answer with the bytes it is about, and a block read again has none. Only
+/// that both hold is kept: a block one of them refuses is held to them again each time, and
+/// refused in the same words.
+///
+/// Two blocks are equal whether or not either has been asked.
+#[derive(Clone, Default, Debug)]
+struct Ordered(Arc<OnceLock<()>>);
+
+impl PartialEq for Ordered {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for Ordered {}
 
 /// Where the data of an item was read from.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1578,19 +1602,53 @@ impl TreeBlock {
         first: Option<DiskKey>,
         below: Option<DiskKey>,
     ) -> Result<(), ReadError> {
-        let logical = self.header.bytenr;
-        let count = self.count()?;
+        self.check_key_order()?;
+        self.check_key_bounds(first, below)
+    }
+
+    /// [`check_leaf_packing`](Self::check_leaf_packing) and [`check_keys`](Self::check_keys),
+    /// which is what a descent holds every block it reaches to, whichever block led there.
+    ///
+    /// What rests on the block's bytes alone is asked once of each read of the block. The keys
+    /// the parent records are compared each time, since a second parent can record others.
+    pub(super) fn check_placed(
+        &self,
+        first: Option<DiskKey>,
+        below: Option<DiskKey>,
+    ) -> Result<(), ReadError> {
+        if self.ordered.0.get().is_none() {
+            self.check_leaf_packing()?;
+            self.check_key_order()?;
+            let _ = self.ordered.0.set(());
+        }
+        self.check_key_bounds(first, below)
+    }
+
+    /// Hold each of the block's keys to being above the one before it.
+    fn check_key_order(&self) -> Result<(), ReadError> {
         let mut previous: Option<DiskKey> = None;
-        for index in 0..count {
+        for index in 0..self.count()? {
             let key = self.key_at(index)?;
             if previous.is_some_and(|last| key <= last) {
                 return Err(ReadError::BadTreeBlock {
-                    logical,
+                    logical: self.header.bytenr,
                     fault: "a key is not above the one before it",
                 });
             }
             previous = Some(key);
         }
+        Ok(())
+    }
+
+    /// Hold the first and last of the block's keys, which are in order, to the keys its parent
+    /// records for it and for the block after it.
+    fn check_key_bounds(
+        &self,
+        first: Option<DiskKey>,
+        below: Option<DiskKey>,
+    ) -> Result<(), ReadError> {
+        let logical = self.header.bytenr;
+        let count = self.count()?;
         if let Some(first) = first
             && (count == 0 || self.key_at(0)? != first)
         {
@@ -1599,8 +1657,9 @@ impl TreeBlock {
                 fault: "the block's first key is not the key its parent records for it",
             });
         }
-        if let (Some(last), Some(below)) = (previous, below)
-            && last >= below
+        if let Some(below) = below
+            && let Some(last) = count.checked_sub(1)
+            && self.key_at(last)? >= below
         {
             return Err(ReadError::BadTreeBlock {
                 logical,

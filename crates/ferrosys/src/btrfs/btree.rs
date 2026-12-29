@@ -386,8 +386,7 @@ impl<'a, R: Read + Seek> Tree<'a, R> {
             });
         }
         self.check_owner(&child)?;
-        child.check_leaf_packing()?;
-        child.check_keys(Some(pointer.key), child_below)?;
+        child.check_placed(Some(pointer.key), child_below)?;
         Ok((child, child_below))
     }
 
@@ -445,8 +444,7 @@ impl<'a, R: Read + Seek> Tree<'a, R> {
             });
         }
         self.check_owner(&block)?;
-        block.check_leaf_packing()?;
-        block.check_keys(None, None)?;
+        block.check_placed(None, None)?;
         Ok(block)
     }
 
@@ -1046,6 +1044,94 @@ mod tests {
             .block(right, &leaf(right, objectid::ROOT_TREE, &items(10..20)))
             .root_node(1, &[(key(1), left), (key(10), right)]);
         assert_eq!(walk(&forge).expect("a well-formed tree").len(), 19);
+    }
+
+    #[test]
+    fn a_block_held_to_its_own_rules_is_held_to_each_parents_keys() {
+        // One leaf under three nodes, as a snapshot shares one: the first records the keys the
+        // leaf holds, the second another first key, and the third a key for the block after it
+        // that the leaf reaches. The first descent finds the leaf's own bytes sound, and what
+        // it found says nothing of the keys the other two record.
+        let step = NODE_SIZE as u64;
+        let (shared, after, wrong_first, reached) = (
+            FIRST_FREE_AT,
+            FIRST_FREE_AT + step,
+            FIRST_FREE_AT + 2 * step,
+            FIRST_FREE_AT + 3 * step,
+        );
+        let mut forge = Forge::new();
+        forge
+            .block(shared, &leaf(shared, objectid::ROOT_TREE, &items(1..10)))
+            .block(after, &leaf(after, objectid::ROOT_TREE, &items(10..20)))
+            .block(
+                wrong_first,
+                &node(
+                    wrong_first,
+                    objectid::ROOT_TREE,
+                    1,
+                    &[(key(0), shared), (key(10), after)],
+                ),
+            )
+            .block(
+                reached,
+                &node(
+                    reached,
+                    objectid::ROOT_TREE,
+                    1,
+                    &[(key(1), shared), (key(9), after)],
+                ),
+            )
+            .root_node(1, &[(key(1), shared), (key(10), after)]);
+        let mut volume = Volume::open(forge.source()).expect("the filesystem opens");
+        let root = volume.root_tree();
+        // Twice around, so each parent is asked after the others and again once it has been.
+        for _ in 0..2 {
+            let found = volume.tree(root).find_exact(key(5)).expect("a search");
+            assert!(found.is_some());
+            for (bytenr, says) in [
+                (wrong_first, "first key is not the key its parent records"),
+                (reached, "at or above the key its parent records"),
+            ] {
+                let other = TreeRoot { bytenr, ..root };
+                assert!(
+                    matches!(
+                        volume.tree(other).find_exact(key(5)),
+                        Err(ReadError::BadTreeBlock { logical, fault })
+                            if logical == shared && fault.contains(says)
+                    ),
+                    "{says}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_block_its_own_bytes_refuse_is_refused_the_same_way_each_time() {
+        for says in [
+            "not above the one before",
+            "does not end where the item before it",
+        ] {
+            let mut forge = Forge::new();
+            forge.root_leaf(&items(1..6));
+            forge.amend(ROOT_TREE_AT, |block| {
+                let at = Header::SIZE + 2 * Item::SIZE;
+                let mut third = Item::read_from(&block[at..]).expect("an item");
+                if says.contains("above") {
+                    third.key = key(0);
+                } else {
+                    third.offset -= 16;
+                }
+                third.write_to(&mut block[at..]);
+            });
+            let mut volume = Volume::open(forge.source()).expect("the filesystem opens");
+            let root = volume.root_tree();
+            let first = volume.tree(root).find_first(key(1)).expect_err(says);
+            assert!(first.to_string().contains(says), "{first}");
+            for _ in 0..2 {
+                let again = volume.tree(root).find_first(key(1)).expect_err(says);
+                assert_eq!(again.to_string(), first.to_string());
+            }
+        }
     }
 
     #[test]
