@@ -14,6 +14,8 @@
 //! zero-inode slot is correct either way: with a checksum the tail is such a slot
 //! and is skipped; without one there is a real entry to read there instead.
 
+use crate::mode;
+
 use super::{ParseError, get_u8, get_u16, get_u32, put_u8, put_u16, put_u32};
 
 /// Bytes occupied by the directory checksum tail (`struct ext4_dir_entry_tail`).
@@ -141,14 +143,14 @@ impl FileType {
     /// The file type implied by an inode mode's `S_IFMT` bits.
     #[must_use]
     pub const fn from_mode(mode: u16) -> Self {
-        match mode & 0o170000 {
-            0o100000 => FileType::RegFile,
-            0o040000 => FileType::Dir,
-            0o020000 => FileType::CharDev,
-            0o060000 => FileType::BlockDev,
-            0o010000 => FileType::Fifo,
-            0o140000 => FileType::Socket,
-            0o120000 => FileType::Symlink,
+        match mode & mode::TYPE_MASK {
+            mode::REG => FileType::RegFile,
+            mode::DIR => FileType::Dir,
+            mode::CHR => FileType::CharDev,
+            mode::BLK => FileType::BlockDev,
+            mode::FIFO => FileType::Fifo,
+            mode::SOCK => FileType::Socket,
+            mode::LNK => FileType::Symlink,
             _ => FileType::Unknown,
         }
     }

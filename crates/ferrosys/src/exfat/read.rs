@@ -5523,21 +5523,13 @@ impl<R: Read + Seek> FsTree for Reader<R> {
         visit(self, TreeEntry::new(Vec::new(), NodeKind::Directory, root))?;
 
         let part = self.part.clone();
-        let outcome = self.walk_within::<WalkFail<E>>(part.as_ref(), |reader, entry| {
+        self.walk_within::<WalkFail<E>>(part.as_ref(), |reader, entry| {
             let kind = node_kind(&entry.node);
             // No `shared`: the format has no second name for a node, so two paths are always
             // two nodes.
             visit(reader, TreeEntry::new(entry.path, kind, entry.node)).map_err(WalkFail::Visitor)
-        });
-        match outcome {
-            Ok(()) => Ok(()),
-            Err(WalkFail::Read(e)) => Err(E::from(TreeError::from(e))),
-            // Nothing above produces one: an exFAT node is a directory or a file, and both are
-            // kinds the shared frame has. The arm is here because the failure is the shared
-            // surface's rather than this family's.
-            Err(WalkFail::Tree(e)) => Err(E::from(e)),
-            Err(WalkFail::Visitor(e)) => Err(e),
-        }
+        })
+        .map_err(WalkFail::into_caller)
     }
 
     fn keep_to(&mut self, part: Option<TreePart>) -> Result<(), TreeError> {
@@ -5576,10 +5568,9 @@ impl<R: Read + Seek> FsTree for Reader<R> {
 
     fn find(&mut self, path: &[u8]) -> Result<Child<Node>, TreeError> {
         let node = self.lookup(path).map_err(|e| match e {
-            ReadError::NotFound { .. } | ReadError::NotADirectory { .. } => TreeError::NotFound {
-                family: Family::ExFat,
-                path: path.to_vec(),
-            },
+            ReadError::NotFound { .. } | ReadError::NotADirectory { .. } => {
+                TreeError::not_found(Family::ExFat, path)
+            }
             other => TreeError::from(other),
         })?;
         Ok(Child::new(

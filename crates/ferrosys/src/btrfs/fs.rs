@@ -4519,7 +4519,7 @@ impl<R: Read + Seek> FsTree for Reader<R> {
         // were hard links to each other.
         let mut shared: BTreeMap<(u64, u64), u64> = BTreeMap::new();
         let part = self.part.clone();
-        let outcome = self.walk_within::<WalkFail<E>, _>(part.as_ref(), |reader, entry| {
+        self.walk_within::<WalkFail<E>, _>(part.as_ref(), |reader, entry| {
             let node = entry.node;
             let kind = match node_kind(&node) {
                 Ok(kind) => kind,
@@ -4552,13 +4552,8 @@ impl<R: Read + Seek> FsTree for Reader<R> {
                 out = out.shared(*shared.entry((node.tree, node.inode)).or_insert(next));
             }
             visit(reader, out).map_err(WalkFail::Visitor)
-        });
-        match outcome {
-            Ok(()) => Ok(()),
-            Err(WalkFail::Read(e)) => Err(E::from(TreeError::from(e))),
-            Err(WalkFail::Tree(e)) => Err(E::from(e)),
-            Err(WalkFail::Visitor(e)) => Err(e),
-        }
+        })
+        .map_err(WalkFail::into_caller)
     }
 
     fn keep_to(&mut self, part: Option<TreePart>) -> Result<(), TreeError> {
@@ -4587,10 +4582,7 @@ impl<R: Read + Seek> FsTree for Reader<R> {
         let node = self.lookup(path).map_err(|e| match e {
             ReadError::NotFound { .. }
             | ReadError::NotADirectory { .. }
-            | ReadError::SymlinkLoop { .. } => TreeError::NotFound {
-                family: Family::Btrfs,
-                path: path.to_vec(),
-            },
+            | ReadError::SymlinkLoop { .. } => TreeError::not_found(Family::Btrfs, path),
             other => TreeError::from(other),
         })?;
         let kind = node_kind(&node)?;

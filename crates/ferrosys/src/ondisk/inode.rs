@@ -27,6 +27,7 @@
 
 use super::xattr::XATTR_MAGIC;
 use super::{ParseError, get_u16, get_u32, join64, put_u16, put_u32};
+use crate::mode;
 use crate::time::Timestamp;
 
 /// `S_IFDIR | 0755`, the mode of the root directory.
@@ -553,7 +554,7 @@ impl Inode {
         // everywhere would read a leftover word as four gigabytes of size per unit, and a
         // walk would then try to map it.
         let mode = get_u16(buf, 0x00);
-        let size_hi = if mode & 0o170000 == 0o100000 {
+        let size_hi = if mode & mode::TYPE_MASK == mode::REG {
             get_u32(buf, 0x6c)
         } else {
             0

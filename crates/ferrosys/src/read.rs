@@ -11571,19 +11571,13 @@ impl<R: Read + Seek> FsTree for Reader<R> {
         // the length of the walk and unwraps them at the end, so a failure of the
         // filesystem and a failure of the sink each reach the caller as itself.
         let part = self.part.clone();
-        let outcome = self.walk_within::<WalkFail<E>>(part.as_ref(), |reader, entry| match reader
-            .shown(entry)
-            .map_err(WalkFail::Tree)?
-        {
-            Some(node) => visit(reader, node).map_err(WalkFail::Visitor),
-            None => Ok(()),
-        });
-        match outcome {
-            Ok(()) => Ok(()),
-            Err(WalkFail::Read(e)) => Err(E::from(TreeError::from(e))),
-            Err(WalkFail::Tree(e)) => Err(E::from(e)),
-            Err(WalkFail::Visitor(e)) => Err(e),
-        }
+        self.walk_within::<WalkFail<E>>(part.as_ref(), |reader, entry| {
+            match reader.shown(entry).map_err(WalkFail::Tree)? {
+                Some(node) => visit(reader, node).map_err(WalkFail::Visitor),
+                None => Ok(()),
+            }
+        })
+        .map_err(WalkFail::into_caller)
     }
 
     fn keep_to(&mut self, part: Option<TreePart>) -> Result<(), TreeError> {
@@ -11770,10 +11764,7 @@ fn not_found_or(path: &[u8], err: ReadError) -> TreeError {
     match err {
         ReadError::NotFound { .. }
         | ReadError::NotADirectory { .. }
-        | ReadError::SymlinkLoop { .. } => TreeError::NotFound {
-            family: Family::Ext,
-            path: path.to_vec(),
-        },
+        | ReadError::SymlinkLoop { .. } => TreeError::not_found(Family::Ext, path),
         other => TreeError::from(other),
     }
 }

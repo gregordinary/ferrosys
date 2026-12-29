@@ -338,6 +338,9 @@ mod resolve;
 #[cfg(any(feature = "ext", feature = "fat", feature = "exfat", feature = "btrfs"))]
 mod flags;
 
+// The file-type bits of a POSIX mode, which three families store and the tree view reads.
+mod mode;
+
 // One table per named choice, generating the word a variant is written as, the list of
 // them, and the variant a word means. Every set of choices a caller names goes through it,
 // so a vocabulary cannot be spelled twice and drift. `NamedChoice` is public because the

@@ -13,7 +13,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use ferrosys::ext::ondisk::unpadded;
-use ferrosys::{Acl, AclQualifier, Timestamp};
+use ferrosys::{Acl, AclQualifier, NodeKind, Timestamp};
 
 use crate::args::os;
 
@@ -183,14 +183,14 @@ pub fn seconds(time: u64) -> i64 {
 /// execute positions as they are on a terminal.
 #[must_use]
 pub fn mode(mode: u16) -> String {
-    let kind = match mode & 0o170000 {
-        0o140000 => 's',
-        0o120000 => 'l',
-        0o100000 => '-',
-        0o060000 => 'b',
-        0o040000 => 'd',
-        0o020000 => 'c',
-        0o010000 => 'p',
+    let kind = match NodeKind::from_mode(mode, 0, (0, 0)) {
+        Some(NodeKind::Socket) => 's',
+        Some(NodeKind::Symlink) => 'l',
+        Some(NodeKind::File { .. }) => '-',
+        Some(NodeKind::BlockDevice { .. }) => 'b',
+        Some(NodeKind::Directory) => 'd',
+        Some(NodeKind::CharDevice { .. }) => 'c',
+        Some(NodeKind::Fifo) => 'p',
         _ => '?',
     };
     let mut out = String::with_capacity(10);

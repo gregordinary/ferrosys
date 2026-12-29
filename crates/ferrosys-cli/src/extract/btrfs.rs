@@ -133,16 +133,6 @@ fn describe(
     })
 }
 
-/// The file-type bits of a mode, and the types they name.
-const IFMT: u32 = 0o170000;
-const IFDIR: u32 = 0o040000;
-const IFREG: u32 = 0o100000;
-const IFLNK: u32 = 0o120000;
-const IFCHR: u32 = 0o020000;
-const IFBLK: u32 = 0o060000;
-const IFIFO: u32 = 0o010000;
-const IFSOCK: u32 = 0o140000;
-
 /// What a node is, as the shared vocabulary names it.
 ///
 /// A device node's numbers come out of the inode's `rdev`, which is where btrfs stores them, so
@@ -153,17 +143,9 @@ const IFSOCK: u32 = 0o140000;
 /// [`TreeError::Malformed`](ferrosys::TreeError::Malformed) from the library, and describing one
 /// is what tells a person why.
 fn kind_of(node: &Node) -> Option<NodeKind> {
-    let (major, minor) = node.item.device();
-    Some(match node.item.mode & IFMT {
-        IFDIR => NodeKind::Directory,
-        IFREG => NodeKind::File {
-            size: node.item.size,
-        },
-        IFLNK => NodeKind::Symlink,
-        IFCHR => NodeKind::CharDevice { major, minor },
-        IFBLK => NodeKind::BlockDevice { major, minor },
-        IFIFO => NodeKind::Fifo,
-        IFSOCK => NodeKind::Socket,
-        _ => return None,
-    })
+    NodeKind::from_mode(
+        node.item.mode_type() as u16,
+        node.item.size,
+        node.item.device(),
+    )
 }

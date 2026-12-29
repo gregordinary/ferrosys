@@ -2488,16 +2488,7 @@ fn kind_name(kind: Option<NodeKind>) -> &'static str {
 /// The file-type bits of a mode, which `Metadata` does not carry — it holds permission bits
 /// alone — and the symbolic rendering needs.
 fn file_type_bits(kind: Option<NodeKind>) -> u16 {
-    match kind {
-        Some(NodeKind::Directory) => 0o040000,
-        Some(NodeKind::File { .. }) => 0o100000,
-        Some(NodeKind::Symlink) => 0o120000,
-        Some(NodeKind::CharDevice { .. }) => 0o020000,
-        Some(NodeKind::BlockDevice { .. }) => 0o060000,
-        Some(NodeKind::Fifo) => 0o010000,
-        Some(NodeKind::Socket) => 0o140000,
-        _ => 0,
-    }
+    kind.map_or(0, |kind| kind.mode_type())
 }
 
 /// A device node's major and minor numbers, or `None` for anything else.

@@ -1035,19 +1035,15 @@ impl<R: Read + Seek> FsTree for Unreached<'_, R> {
         let root = TreeEntry::new(Vec::new(), NodeKind::Directory, UnreachedNode(None));
         visit(self, root)?;
         let part = self.part.clone();
-        let outcome = crate::walk::drive::<_, WalkFail<E>>(self, part.as_ref(), |tree, placed| {
+        crate::walk::drive::<_, WalkFail<E>>(self, part.as_ref(), |tree, placed| {
             let Some(entry) = tree.reader.shown(placed.entry).map_err(WalkFail::Tree)? else {
                 return Ok(());
             };
             let mut node = TreeEntry::new(entry.path, entry.kind, UnreachedNode(Some(entry.node)));
             node.shared = entry.shared;
             visit(tree, node).map_err(WalkFail::Visitor)
-        });
-        outcome.map_err(|fail| match fail {
-            WalkFail::Read(e) => E::from(TreeError::from(e)),
-            WalkFail::Tree(e) => E::from(e),
-            WalkFail::Visitor(e) => e,
         })
+        .map_err(WalkFail::into_caller)
     }
 
     fn keep_to(&mut self, part: Option<TreePart>) -> Result<(), TreeError> {

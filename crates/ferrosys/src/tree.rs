@@ -25,6 +25,7 @@
 use crate::bad_ranges::RangesMet;
 use crate::fidelity::{DoubtfulTime, Property, Synthesis};
 use crate::finding::{Family, PassedDeviations};
+use crate::mode;
 use crate::part::TreePart;
 use crate::source::Metadata;
 #[cfg(any(feature = "fat", feature = "exfat"))]
@@ -387,6 +388,53 @@ pub enum NodeKind {
     Fifo,
     /// A Unix-domain socket node.
     Socket,
+}
+
+impl NodeKind {
+    /// What a node whose POSIX mode is `mode` is, or `None` where the mode's file-type bits
+    /// name none of the seven types.
+    ///
+    /// `size` is the length a regular file has, and `device` the major and minor numbers a
+    /// device node names. Neither is read for a node of another kind.
+    ///
+    /// ```
+    /// # use ferrosys::NodeKind;
+    /// assert_eq!(NodeKind::from_mode(0o100_644, 5, (0, 0)), Some(NodeKind::File { size: 5 }));
+    /// assert_eq!(NodeKind::from_mode(0o644, 5, (0, 0)), None);
+    /// ```
+    #[must_use]
+    pub const fn from_mode(mode: u16, size: u64, device: (u32, u32)) -> Option<Self> {
+        let (major, minor) = device;
+        Some(match mode & mode::TYPE_MASK {
+            mode::DIR => Self::Directory,
+            mode::REG => Self::File { size },
+            mode::LNK => Self::Symlink,
+            mode::CHR => Self::CharDevice { major, minor },
+            mode::BLK => Self::BlockDevice { major, minor },
+            mode::FIFO => Self::Fifo,
+            mode::SOCK => Self::Socket,
+            _ => return None,
+        })
+    }
+
+    /// The file-type bits a POSIX mode has for a node of this kind.
+    ///
+    /// ```
+    /// # use ferrosys::NodeKind;
+    /// assert_eq!(NodeKind::Directory.mode_type(), 0o040_000);
+    /// ```
+    #[must_use]
+    pub const fn mode_type(&self) -> u16 {
+        match self {
+            Self::Directory => mode::DIR,
+            Self::File { .. } => mode::REG,
+            Self::Symlink => mode::LNK,
+            Self::CharDevice { .. } => mode::CHR,
+            Self::BlockDevice { .. } => mode::BLK,
+            Self::Fifo => mode::FIFO,
+            Self::Socket => mode::SOCK,
+        }
+    }
 }
 
 /// One name in a directory: what it is called, what is there, and the family's own handle to
@@ -1488,6 +1536,29 @@ pub(crate) enum WalkFail<R, E> {
     Tree(TreeError),
     /// The visitor's own failure, which is the sink's.
     Visitor(E),
+}
+
+#[cfg(any(
+    feature = "ext",
+    feature = "fat",
+    feature = "exfat",
+    feature = "btrfs",
+    feature = "apfs"
+))]
+impl<R, E> WalkFail<R, E>
+where
+    TreeError: From<R>,
+    E: From<TreeError>,
+{
+    /// The failure as the walk's caller takes it: the filesystem's through [`TreeError`], and
+    /// the visitor's as it is.
+    pub(crate) fn into_caller(self) -> E {
+        match self {
+            Self::Read(e) => E::from(TreeError::from(e)),
+            Self::Tree(e) => E::from(e),
+            Self::Visitor(e) => e,
+        }
+    }
 }
 
 #[cfg(test)]

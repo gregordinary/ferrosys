@@ -16,16 +16,6 @@ use crate::args::InodeId;
 use crate::extract::{Describe, Described, NotRead, Numbered, Standing, in_one_numbering};
 use crate::{Error, from_read};
 
-/// The file-type bits of a mode, and the types they name.
-const IFMT: u16 = 0o170000;
-const IFDIR: u16 = 0o040000;
-const IFREG: u16 = 0o100000;
-const IFLNK: u16 = 0o120000;
-const IFCHR: u16 = 0o020000;
-const IFBLK: u16 = 0o060000;
-const IFIFO: u16 = 0o010000;
-const IFSOCK: u16 = 0o140000;
-
 /// The ext family, as the extraction's per-family questions reach it.
 pub struct Family;
 
@@ -154,7 +144,7 @@ impl Describe<Reader<File>> for Family {
 /// Where the symbolic link `inode` leads, which is part of what a link's name means, or none
 /// for an inode that is no link.
 fn target_of(reader: &mut Reader<File>, inode: &Inode) -> Result<Option<Vec<u8>>, ReadError> {
-    (inode.mode & IFMT == IFLNK)
+    matches!(kind_of(reader, inode), Some(NodeKind::Symlink))
         .then(|| reader.read_symlink(inode))
         .transpose()
 }
@@ -194,20 +184,5 @@ fn describe(
 /// [`TreeError::Malformed`](ferrosys::TreeError::Malformed) from the library, and describing
 /// one is what tells a person why.
 fn kind_of(reader: &Reader<File>, inode: &Inode) -> Option<NodeKind> {
-    Some(match inode.mode & IFMT {
-        IFDIR => NodeKind::Directory,
-        IFREG => NodeKind::File { size: inode.size },
-        IFLNK => NodeKind::Symlink,
-        IFCHR => {
-            let (major, minor) = reader.device(inode);
-            NodeKind::CharDevice { major, minor }
-        }
-        IFBLK => {
-            let (major, minor) = reader.device(inode);
-            NodeKind::BlockDevice { major, minor }
-        }
-        IFIFO => NodeKind::Fifo,
-        IFSOCK => NodeKind::Socket,
-        _ => return None,
-    })
+    NodeKind::from_mode(inode.mode, inode.size, reader.device(inode))
 }
