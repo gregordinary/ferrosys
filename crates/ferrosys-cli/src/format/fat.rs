@@ -23,6 +23,7 @@ use std::fs::File;
 
 use crate::dest::Watched;
 use crate::format::{Made, Plan, Recording, Written};
+use crate::json::Object;
 use crate::{Error, render};
 
 impl Plan for FormatPlan {
@@ -155,10 +156,8 @@ fn receipt(
         // families share, the way the rendered `volume_serial` beside it already does.
         o.u64("volume_serial_number", u64::from(target.volume_id));
         o.str("volume_serial", &render::volume_serial(target.volume_id));
-        match &target.label {
-            Some(label) => o.bytes("volume_label", trim_label(label)),
-            None => o.raw("volume_label", "null"),
-        }
+        let label = target.label.as_ref().map(trim_label);
+        o.or_null("volume_label", label, Object::bytes);
         o.i64("created", args.stamp().secs);
         o.u64("bytes_per_sector", u64::from(layout.bytes_per_sector));
         o.u64("sectors_per_cluster", u64::from(layout.sectors_per_cluster));

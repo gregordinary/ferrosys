@@ -27,6 +27,7 @@ use ferrosys::exfat::{ExfatLayout, Reader};
 
 use crate::args::InspectArgs;
 use crate::inspect::{Dialect, Head, Report};
+use crate::json::Object;
 use crate::{Error, render};
 
 /// Describe the exFAT volume `reader` is open over.
@@ -184,13 +185,10 @@ fn table(layout: &ExfatLayout, state: &State, label: Option<&[u8]>) -> String {
 /// The description a machine reads: the object the envelope splices under `"exfat"`.
 fn json(layout: &ExfatLayout, state: &State, label: Option<&[u8]>) -> String {
     let mut out = String::new();
-    let mut exfat = crate::json::Object::new(&mut out);
+    let mut exfat = Object::new(&mut out);
 
     let mut b = exfat.obj("boot");
-    match label {
-        Some(bytes) => b.bytes("volume_label", bytes),
-        None => b.raw("volume_label", "null"),
-    }
+    b.or_null("volume_label", label, Object::bytes);
     b.bool("volume_dirty", state.volume_dirty);
     b.bool("media_failure", state.media_failure);
     // The byte, and separately whether it means anything: the field is a percentage or the
@@ -198,10 +196,8 @@ fn json(layout: &ExfatLayout, state: &State, label: Option<&[u8]>) -> String {
     // volume for a full one and a volume carrying a byte that was never a percentage for one
     // twice full. Both non-percentages are `null` and the value is repeated raw beside them,
     // so nothing is lost and nothing reads as a measurement.
-    match state.percent_in_use {
-        value @ 0..=PERCENT_IN_USE_MAX => b.u64("percent_in_use", u64::from(value)),
-        _ => b.raw("percent_in_use", "null"),
-    }
+    let percent = Some(state.percent_in_use).filter(|value| *value <= PERCENT_IN_USE_MAX);
+    b.or_null("percent_in_use", percent.map(u64::from), Object::u64);
     b.u64("percent_in_use_field", u64::from(state.percent_in_use));
     b.u64("partition_offset", state.partition_offset);
     b.u64("bytes_per_sector", u64::from(layout.bytes_per_sector));

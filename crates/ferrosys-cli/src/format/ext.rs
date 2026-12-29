@@ -26,6 +26,7 @@ use ferrosys::{FidelityReport, Slack, Source};
 use crate::args::{ExtTarget, FormatArgs};
 use crate::dest::Destination;
 use crate::format::{Made, Plan, Recording};
+use crate::json::Object;
 use crate::{Error, render};
 
 impl Plan for FormatPlan {
@@ -226,16 +227,9 @@ fn receipt(
         o.u64("blocks", layout.total_blocks);
         o.u64("inodes", u64::from(layout.total_inodes));
         // Absent on a dry run, which writes no filesystem to have free counts.
-        match usage {
-            Some(u) => {
-                o.u64("free_blocks", u.free_blocks);
-                o.u64("free_inodes", u64::from(u.free_inodes));
-            }
-            None => {
-                o.raw("free_blocks", "null");
-                o.raw("free_inodes", "null");
-            }
-        }
+        o.or_null("free_blocks", usage.map(|u| u.free_blocks), Object::u64);
+        let free_inodes = usage.map(|u| u64::from(u.free_inodes));
+        o.or_null("free_inodes", free_inodes, Object::u64);
         o.u64("blocks_per_group", u64::from(layout.blocks_per_group));
         o.u64("inodes_per_group", u64::from(layout.inodes_per_group));
         o.u64("groups", u64::from(layout.group_count));

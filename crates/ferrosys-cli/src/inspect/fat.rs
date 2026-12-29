@@ -23,6 +23,7 @@ use ferrosys::fat::{FatLayout, ReadError, Reader};
 
 use crate::args::InspectArgs;
 use crate::inspect::{Dialect, Head, Report};
+use crate::json::Object;
 use crate::{Error, render};
 
 /// Describe the FAT volume `reader` is open over.
@@ -244,16 +245,14 @@ fn json(
     let volume = boot.tail.volume();
 
     let mut out = String::new();
-    let mut fat = crate::json::Object::new(&mut out);
+    let mut fat = Object::new(&mut out);
 
     let mut b = fat.obj("boot");
-    match label {
-        Ok(Some(bytes)) => b.bytes("volume_label", bytes),
-        // No label and an unreadable one are both `null` here and told apart by
-        // `volume_label_readable` beside them, so a consumer that only wants the name reads
-        // one field and one that must not confuse the two reads both.
-        Ok(None) | Err(_) => b.raw("volume_label", "null"),
-    }
+    // No label and an unreadable one are both `null` here and told apart by
+    // `volume_label_readable` beside them, so a consumer that only wants the name reads
+    // one field and one that must not confuse the two reads both.
+    let name = label.ok().and_then(Option::as_deref);
+    b.or_null("volume_label", name, Object::bytes);
     b.bool("volume_label_readable", label.is_ok());
     b.u64("volume_serial_number", u64::from(volume.volume_id));
     b.str("volume_serial", &render::volume_serial(volume.volume_id));
@@ -289,16 +288,12 @@ fn json(
             let mut o = fat.obj("fat32");
             o.u64("root_cluster", u64::from(f.root_cluster));
             o.u64("fs_info_sector", u64::from(f.fs_info_sector));
-            match f.backup_boot_sector {
-                Some(n) => o.u64("backup_boot_sector", u64::from(n)),
-                // Legal: a reserved region with no room for one. Null rather than zero,
-                // which is a sector number.
-                None => o.raw("backup_boot_sector", "null"),
-            }
-            match f.backup_fs_info_sector {
-                Some(n) => o.u64("backup_fs_info_sector", u64::from(n)),
-                None => o.raw("backup_fs_info_sector", "null"),
-            }
+            // Null for a reserved region with no room for one, which is legal. Zero is a sector
+            // number.
+            let boot = f.backup_boot_sector.map(u64::from);
+            o.or_null("backup_boot_sector", boot, Object::u64);
+            let info = f.backup_fs_info_sector.map(u64::from);
+            o.or_null("backup_fs_info_sector", info, Object::u64);
             o.u64("ext_flags", u64::from(params.ext_flags));
             o.bool("mirrored", params.ext_flags & 0x80 == 0);
             o.u64("version", u64::from(params.version));
@@ -314,14 +309,10 @@ fn json(
         Ok(Some(info)) => {
             let mut o = fat.obj("fsinfo");
             o.bool("readable", true);
-            match info.free_clusters {
-                Some(n) => o.u64("free_clusters_hint", u64::from(n)),
-                None => o.raw("free_clusters_hint", "null"),
-            }
-            match info.next_free_cluster {
-                Some(n) => o.u64("next_free_cluster_hint", u64::from(n)),
-                None => o.raw("next_free_cluster_hint", "null"),
-            }
+            let free = info.free_clusters.map(u64::from);
+            o.or_null("free_clusters_hint", free, Object::u64);
+            let next = info.next_free_cluster.map(u64::from);
+            o.or_null("next_free_cluster_hint", next, Object::u64);
             o.end();
         }
         Ok(None) => fat.raw("fsinfo", "null"),

@@ -33,6 +33,7 @@ use std::fs::File;
 
 use crate::dest::Watched;
 use crate::format::{Made, Plan, Recording, Written};
+use crate::json::Object;
 use crate::{Error, render};
 
 impl Plan for FormatPlan {
@@ -238,20 +239,15 @@ fn receipt(
         o.str("family", "btrfs");
         o.str("variant", "btrfs");
         o.str("fsid", &render::uuid(&target.fsid));
-        match target.metadata_uuid {
-            Some(uuid) => o.str("metadata_uuid", &render::uuid(&uuid)),
-            None => o.raw("metadata_uuid", "null"),
-        }
+        let metadata_uuid = target.metadata_uuid.map(|uuid| render::uuid(&uuid));
+        o.or_null("metadata_uuid", metadata_uuid.as_deref(), Object::str);
         o.str("chunk_tree_uuid", &render::uuid(&target.chunk_tree_uuid));
         o.str("device_uuid", &render::uuid(&target.device_uuid));
         o.str("subvolume_uuid", &render::uuid(&target.subvolume_uuid));
         // The bytes, and their printable rendering beside them where they are not text: a
         // label the format records no encoding for is one a consumer may need to see exactly.
-        if label_text(&target.label).is_some() {
-            o.bytes("label", target.label.as_bytes());
-        } else {
-            o.raw("label", "null");
-        }
+        let label = Some(target.label.as_bytes()).filter(|label| !label.is_empty());
+        o.or_null("label", label, Object::bytes);
         o.i64("created", args.stamp().secs);
         o.u64("sector_size", u64::from(layout.sector_size));
         o.u64("node_size", u64::from(layout.node_size));
@@ -278,10 +274,8 @@ fn receipt(
             s.end();
         }
         subvolumes.end();
-        match &target.default_subvolume {
-            Some(path) => o.bytes("default_subvolume", path),
-            None => o.raw("default_subvolume", "null"),
-        }
+        let default = target.default_subvolume.as_deref();
+        o.or_null("default_subvolume", default, Object::bytes);
         crate::format::fidelity_receipt(o, fidelity);
         o.bool("written", written);
     })

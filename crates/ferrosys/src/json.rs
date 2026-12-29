@@ -86,6 +86,30 @@ impl<'a> Object<'a> {
         self.out.push_str(value);
     }
 
+    /// A field holding `value` as `put` writes one, or `null` where there is none.
+    ///
+    /// ```
+    /// use ferrosys::json::Object;
+    ///
+    /// let mut out = String::new();
+    /// let mut o = Object::new(&mut out);
+    /// o.or_null("free", Some(7), Object::u64);
+    /// o.or_null("label", None, Object::str);
+    /// o.end();
+    /// assert_eq!(out, r#"{"free":7,"label":null}"#);
+    /// ```
+    pub fn or_null<T>(
+        &mut self,
+        key: &str,
+        value: Option<T>,
+        put: impl FnOnce(&mut Self, &str, T),
+    ) {
+        match value {
+            Some(value) => put(self, key, value),
+            None => self.raw(key, "null"),
+        }
+    }
+
     /// A byte-string field — a filesystem name, a symbolic link's target — rendered as text.
     ///
     /// When the rendering is not the bytes themselves, a `<key>_hex` field carries them

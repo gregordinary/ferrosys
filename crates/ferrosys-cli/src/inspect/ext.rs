@@ -18,6 +18,7 @@ use ferrosys::ext::{
 
 use crate::args::InspectArgs;
 use crate::inspect::{Dialect, Head, Report};
+use crate::json::Object;
 use crate::{Error, render};
 
 /// Describe the ext filesystem `reader` is open over.
@@ -514,7 +515,7 @@ fn json(
     complete: bool,
 ) -> String {
     let mut out = String::new();
-    let mut ext = crate::json::Object::new(&mut out);
+    let mut ext = Object::new(&mut out);
 
     let mut s = ext.obj("superblock");
     s.bytes("volume_name", unpadded(&sb.volume_name));
@@ -522,10 +523,8 @@ fn json(
     s.u64("magic", u64::from(sb.magic));
     // A copy records neither, so they are null rather than what the format left in it.
     for (name, bit) in [("clean", STATE_CLEAN), ("errors", STATE_ERRORS)] {
-        match recovery.copy {
-            Some(_) => s.raw(name, "null"),
-            None => s.bool(name, recovery.state & bit != 0),
-        }
+        let set = recovery.copy.is_none().then_some(recovery.state & bit != 0);
+        s.or_null(name, set, Object::bool);
     }
     s.u64("errors_behavior", u64::from(sb.errors));
     s.u64("os", u64::from(sb.creator_os));
@@ -546,11 +545,9 @@ fn json(
     );
     s.u64("reserved_gdt_blocks", u64::from(sb.reserved_gdt_blocks));
     s.u64("first_meta_bg", u64::from(sb.first_meta_bg));
-    match flex_bg_size(sb, feature) {
-        Some(n) => s.u64("flex_bg_size", u64::from(n)),
-        // A shift a 32-bit count cannot hold: null rather than a fabricated size.
-        None => s.raw("flex_bg_size", "null"),
-    }
+    // Null for a shift a 32-bit count cannot hold.
+    let flex_bg_size = flex_bg_size(sb, feature).map(u64::from);
+    s.or_null("flex_bg_size", flex_bg_size, Object::u64);
     s.u64("groups", u64::from(group_count));
     s.u64("first_inode", u64::from(sb.first_ino));
     s.u64("journal_inode", u64::from(sb.journal_inum));

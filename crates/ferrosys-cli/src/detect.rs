@@ -463,10 +463,7 @@ fn put_copies(o: &mut Object<'_>, copies: Option<&SuperblockCopies>) {
 /// One claim, as `family` and `variant`.
 fn put_claim(o: &mut Object<'_>, (family, variant): Claim) {
     o.str("family", family);
-    match variant {
-        Some(name) => o.str("variant", name),
-        None => o.raw("variant", "null"),
-    }
+    o.or_null("variant", variant, Object::str);
 }
 
 /// A whole disk's table: its scheme and block, each partition in the table's own words with

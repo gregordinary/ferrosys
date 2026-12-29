@@ -28,6 +28,7 @@ use std::fs::File;
 
 use crate::dest::Watched;
 use crate::format::{Made, Plan, Recording, Written};
+use crate::json::Object;
 use crate::{Error, render};
 
 impl Plan for FormatPlan {
@@ -181,10 +182,8 @@ fn receipt(
             "volume_serial",
             &render::volume_serial(target.volume_serial),
         );
-        match label_text(&target.label) {
-            Some(label) => o.str("volume_label", &label),
-            None => o.raw("volume_label", "null"),
-        }
+        let label = label_text(&target.label);
+        o.or_null("volume_label", label.as_deref(), Object::str);
         o.u64("bytes_per_sector", u64::from(layout.bytes_per_sector));
         o.u64(
             "sectors_per_cluster",
