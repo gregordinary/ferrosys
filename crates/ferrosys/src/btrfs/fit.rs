@@ -15,7 +15,7 @@
 
 use crate::btrfs::geometry::{
     BtrfsLayout, GeometryError, PlanRequest, RESERVED_HEAD, block_sizes, chunk_steps,
-    minimum_volume_bytes, mirror_windows, plan_layout,
+    minimum_volume_bytes, plan_layout, window_bytes,
 };
 use crate::btrfs::materialize::FormatError;
 use crate::btrfs::ondisk::BlockGroupFlags;
@@ -39,13 +39,13 @@ fn classify(e: GeometryError) -> Probe<BtrfsLayout, FormatError> {
 /// chunks, less the windows superblock copies take from them, and the device space no chunk
 /// claims past the reserved head, shared out between the data profile's copies.
 fn free_bytes(layout: &BtrfsLayout, request: &PlanRequest) -> u64 {
-    let windows = |chunk: &crate::btrfs::MappedChunk| {
-        mirror_windows(chunk, &layout.superblock_mirrors).len() as u64
-            * crate::btrfs::geometry::STRIPE_LEN
-    };
     let capacity: u64 = layout
         .chunks_of(BlockGroupFlags::DATA)
-        .map(|chunk| chunk.length.saturating_sub(windows(chunk)))
+        .map(|chunk| {
+            chunk
+                .length
+                .saturating_sub(window_bytes(chunk, &layout.superblock_mirrors))
+        })
         .sum();
     let in_chunks = capacity.saturating_sub(request.content.data_bytes);
     let unallocated = layout

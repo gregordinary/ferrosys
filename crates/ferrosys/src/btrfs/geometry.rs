@@ -1282,7 +1282,7 @@ fn stripes_under(copy: u64, length: u64, at: u64) -> Range<u64> {
 }
 
 /// Bytes of `chunk` its mirror windows take.
-fn window_bytes(chunk: &MappedChunk, mirrors: &[u64]) -> u64 {
+pub(crate) fn window_bytes(chunk: &MappedChunk, mirrors: &[u64]) -> u64 {
     mirror_windows(chunk, mirrors).len() as u64 * MIRROR_WINDOW
 }
 
