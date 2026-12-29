@@ -1,5 +1,5 @@
-//! What a read of a file asks of the disk in the two families that keep files in clusters: which
-//! sectors, how many reads, and what one bad sector costs.
+//! What a read asks of the disk in the two families that keep files in clusters and directories in
+//! no order: which sectors, how many reads, and what one bad sector or one bad entry costs.
 #![cfg(all(feature = "fat", feature = "exfat"))]
 
 use std::cell::RefCell;
@@ -7,7 +7,7 @@ use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::rc::Rc;
 
-use ferrosys::{Family, FsTree, Metadata, Timestamp, TreeBuilder};
+use ferrosys::{Family, FsTree, Metadata, ReadPolicy, Timestamp, TreeBuilder};
 
 const TIME: Timestamp = Timestamp::from_secs(1_700_000_000);
 const SECTOR: u64 = 512;
@@ -56,7 +56,12 @@ fn content(len: usize) -> Vec<u8> {
 
 /// A volume of each family with `/file` holding `content` in clusters of [`CLUSTER`] bytes.
 fn volumes(content: &[u8]) -> [(Family, Vec<u8>); 2] {
-    let source = || TreeBuilder::new().file("/file", content.to_vec(), Metadata::new(0o644, TIME));
+    let meta = Metadata::new(0o644, TIME);
+    volumes_of(|| TreeBuilder::new().file("/file", content.to_vec(), meta))
+}
+
+/// A volume of each family holding what `source` gives, in clusters of [`CLUSTER`] bytes.
+fn volumes_of(source: impl Fn() -> TreeBuilder) -> [(Family, Vec<u8>); 2] {
     let fat = {
         use ferrosys::fat::{ClusterSize, FormatOptions, PlanRequest, format};
         let plan = PlanRequest::new(0).cluster_size(ClusterSize::Sectors(64));
@@ -81,10 +86,13 @@ fn volumes(content: &[u8]) -> [(Family, Vec<u8>); 2] {
     ]
 }
 
-/// A strict reader of `$image` for each family, bound to `$reader`, and what it asks of the image
-/// bound to `$asked`, with `$body` run over the two.
+/// A reader of `$image` for each family, strict or under `$policy`, bound to `$reader`, and what
+/// it asks of the image bound to `$asked`, with `$body` run over the two.
 macro_rules! with_reader {
-    ($family:expr, $image:expr, |$reader:ident, $asked:ident| $body:block) => {{
+    ($family:expr, $image:expr, |$reader:ident, $asked:ident| $body:block) => {
+        with_reader!($family, $image, ReadPolicy::Strict, |$reader, $asked| $body)
+    };
+    ($family:expr, $image:expr, $policy:expr, |$reader:ident, $asked:ident| $body:block) => {{
         let $asked = Rc::new(RefCell::new(Asked::default()));
         let disk = Disk {
             image: Cursor::new($image),
@@ -92,11 +100,15 @@ macro_rules! with_reader {
         };
         match $family {
             Family::Fat => {
-                let mut $reader = ferrosys::fat::Reader::open(disk).expect("a FAT volume");
+                let options = ferrosys::fat::OpenOptions::new().policy($policy);
+                let opened = ferrosys::fat::Reader::open_with(disk, &options);
+                let mut $reader = opened.expect("a FAT volume");
                 $body
             }
             _ => {
-                let mut $reader = ferrosys::exfat::Reader::open(disk).expect("an exFAT volume");
+                let options = ferrosys::exfat::OpenOptions::new().policy($policy);
+                let opened = ferrosys::exfat::Reader::open_with(disk, &options);
+                let mut $reader = opened.expect("an exFAT volume");
                 $body
             }
         }
@@ -280,6 +292,123 @@ fn a_bad_sector_fails_one_sector_of_a_deleted_file() {
                 if read.is_ok() {
                     assert_eq!(buf, held[at as usize..][..buf.len()], "{family:?} at {at}");
                 }
+            }
+        });
+    }
+}
+
+/// How many files [`crowded`] puts in its directory, which take more than one cluster of it in
+/// either family.
+const CROWD: usize = 1200;
+
+/// A volume of each family with `/D` holding [`CROWD`] files, named in the order they are held.
+fn crowded() -> [(Family, Vec<u8>); 2] {
+    volumes_of(|| {
+        let dir = TreeBuilder::new().directory("/D", Metadata::new(0o755, TIME));
+        (0..CROWD).fold(dir, |tree, i| {
+            tree.file(named(i), Vec::new(), Metadata::new(0o644, TIME))
+        })
+    })
+}
+
+/// The path of the file at `i` in [`crowded`]'s directory.
+fn named(i: usize) -> String {
+    format!("/D/F{i:04}.DAT")
+}
+
+/// `image` with the name of the last file of [`crowded`]'s directory made one no file may have.
+fn with_the_last_name_bad(family: Family, mut image: Vec<u8>) -> Vec<u8> {
+    let name = format!("F{:04}", CROWD - 1);
+    let held: Vec<u8> = match family {
+        Family::Fat => name.into_bytes(),
+        _ => name.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+    };
+    let found = image.windows(held.len()).position(|bytes| bytes == held);
+    image[found.expect("the name is in the image")] = b'/';
+    image
+}
+
+#[test]
+fn looking_up_every_file_of_a_directory_reads_it_a_few_times() {
+    for (family, image) in crowded() {
+        with_reader!(family, image, |reader, asked| {
+            asked.borrow_mut().reads.clear();
+            for i in 0..CROWD {
+                reader.lookup(named(i).as_bytes()).expect("found");
+                // By the case the volume folds, which only the end of the directory settles.
+                let folded = named(i).to_lowercase();
+                reader.lookup(folded.as_bytes()).expect("found");
+            }
+            assert!(reader.lookup(b"/D/absent").is_err());
+            let bytes: usize = asked.borrow().reads.iter().map(|&(_, len)| len).sum();
+            // The root directory and /D, each read as far as a name and then whole.
+            assert!(bytes <= 8 * 2 * CLUSTER as usize, "{family:?} read {bytes}");
+        });
+    }
+}
+
+#[test]
+fn a_bad_entry_fails_the_lookups_that_read_as_far_as_it_and_no_other() {
+    for (family, image) in crowded() {
+        let image = with_the_last_name_bad(family, image);
+        with_reader!(family, image.clone(), |reader, asked| {
+            let _ = asked;
+            for i in (0..CROWD - 1).step_by(9).chain((0..CROWD - 1).step_by(7)) {
+                let found = reader.lookup(named(i).as_bytes());
+                assert!(found.is_ok(), "{family:?}, {i}: {found:?}");
+            }
+            for _ in 0..3 {
+                let refused = reader.lookup(b"/D/absent").expect_err("the entry is read");
+                let detail = refused.to_string();
+                assert!(!detail.contains("absent"), "{family:?}: {detail}");
+            }
+        });
+        with_reader!(family, image, ReadPolicy::Lenient, |reader, asked| {
+            let _ = asked;
+            for i in (0..CROWD - 1).step_by(9).chain((0..CROWD - 1).step_by(7)) {
+                assert!(
+                    reader.lookup(named(i).as_bytes()).is_ok(),
+                    "{family:?}, {i}"
+                );
+            }
+            // Nothing those lookups rest on is at fault, so nothing is said of the entry.
+            assert!(reader.passed_deviations().is_empty(), "{family:?}");
+            assert!(reader.lookup(b"/D/absent").is_err());
+            assert!(!reader.passed_deviations().is_empty(), "{family:?}");
+        });
+    }
+}
+
+#[test]
+fn a_sector_of_a_directory_that_does_not_read_fails_the_lookups_that_come_to_it() {
+    for (family, image) in crowded() {
+        // The names begin a cluster of their own, and there are a few more than one holds.
+        let at = |i: usize| match family {
+            Family::Fat => 32 * i as u64,
+            _ => 96 * i as u64,
+        };
+        let first = match family {
+            Family::Fat => b"F0000   DAT".to_vec(),
+            _ => "F0000.DAT"
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect(),
+        };
+        let found = image.windows(first.len()).position(|bytes| bytes == first);
+        let cluster = found.expect("the first name is in the image") as u64 / SECTOR * SECTOR;
+        let holds = (0..CROWD).take_while(|&i| at(i) + 96 < CLUSTER).count() - 1;
+        with_reader!(family, image, |reader, asked| {
+            asked.borrow_mut().bad = cluster + CLUSTER..cluster + 2 * CLUSTER;
+            for i in (0..holds).step_by(9).chain((0..holds).step_by(7)) {
+                assert!(
+                    reader.lookup(named(i).as_bytes()).is_ok(),
+                    "{family:?}, {i}"
+                );
+            }
+            for _ in 0..3 {
+                let refused = reader.lookup(named(CROWD - 1).as_bytes());
+                let refused = refused.expect_err("its cluster does not read");
+                assert!(refused.to_string().contains("the medium failed"));
             }
         });
     }

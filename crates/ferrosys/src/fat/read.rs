@@ -73,7 +73,7 @@ use crate::cluster_read::{
 use crate::cluster_set::ClusterSet;
 use crate::fidelity::Synthesis;
 use crate::finding::{Family, Finding, Findings, PassedDeviations, Severity};
-use crate::held_names::{AS_STORED, HeldNames, Key, Names};
+use crate::held_names::{AS_STORED, HeldNames, Key, LookUp};
 use crate::io::{Bounded, offset_of, read_exact_at};
 use crate::part::TreePart;
 use crate::path::{is_hostile_component, is_reserved_name_char, read_alike};
@@ -1533,7 +1533,7 @@ impl<R: Read + Seek> crate::resolve::Resolve for Reader<R> {
     }
 
     fn find_name(&mut self, dir: &Node, name: &[u8]) -> Result<Option<Node>, ReadError> {
-        Ok(self.find_stored(dir, name)?.map(|(_, node)| node))
+        Ok(self.find_in_path(dir, name)?.map(|(_, node)| node))
     }
 
     fn not_found(&self, path: &[u8]) -> ReadError {
@@ -1549,38 +1549,31 @@ impl<R: Read + Seek> crate::resolve::Resolve for Reader<R> {
     }
 }
 
-impl<R: Read + Seek> Reader<R> {
-    /// What [`find_stored`](Self::find_stored) answers, from the directory's names as one read of
-    /// the whole of it gathers them, so that name after name of one directory costs one read.
-    fn find_held(&mut self, dir: &Node, name: &[u8]) -> Result<Option<(Vec<u8>, Node)>, ReadError> {
-        let at = match dir.storage {
-            Storage::Chain(first) => first,
-            Storage::RootRegion | Storage::None => 0,
-        };
-        if self.held_names.of(at, dir).is_none() {
-            let decoded = self.charset.interprets();
-            let mut names = Names::new();
-            self.holding(|reader, deviations| {
-                reader.parse_entries(dir, Placement::UNKNOWN, deviations, None, |_, e, _| {
-                    let keys = answers_to(&e, decoded);
-                    Ok(if names.add(e.name, e.node, keys) {
-                        ControlFlow::Continue(())
-                    } else {
-                        ControlFlow::Break(())
-                    })
-                })
-            })?;
-            self.held_names.hold(at, *dir, names);
-        }
-        let keys = asked_by(name);
-        let Some(names) = self.held_names.of(at, dir) else {
-            return self.find_stored(dir, name);
-        };
-        match names.find(&keys) {
-            Some((AS_STORED, name, node)) => Ok(Some((name, node))),
-            found if names.is_whole() => Ok(found.map(|(_, name, node)| (name, node))),
-            _ => self.find_stored(dir, name),
-        }
+impl<R: Read + Seek> LookUp for Reader<R> {
+    fn held_names(&mut self) -> &mut HeldNames<Node> {
+        &mut self.held_names
+    }
+
+    fn policy_mut(&mut self) -> &mut ReadPolicy {
+        &mut self.policy
+    }
+
+    fn each_name(
+        &mut self,
+        dir: &Node,
+        mut each: impl FnMut(Vec<u8>, Node, Vec<Key>) -> ControlFlow<()>,
+    ) -> Result<(), ReadError> {
+        let decoded = self.charset.interprets();
+        self.holding(|reader, deviations| {
+            reader.parse_entries(dir, Placement::UNKNOWN, deviations, None, |_, e, _| {
+                let keys = answers_to(&e, decoded);
+                Ok(each(e.name, e.node, keys))
+            })
+        })
+    }
+
+    fn asked_by(&self, name: &[u8]) -> Vec<Key> {
+        asked_by(name)
     }
 
     /// The entry of `dir` that answers to `name`, by the name it is found under and its node.
@@ -2022,7 +2015,7 @@ impl OpenOptions {
 pub struct Reader<R> {
     /// The part of the tree a walk through the shared surface is held to, where one was named.
     part: Option<TreePart>,
-    /// The names of the directories [`FsTree::child`] last looked in.
+    /// The names of the directories last looked in.
     held_names: HeldNames<Node>,
     /// The source, ending where the caller's region does.
     src: Bounded<R>,

@@ -72,7 +72,7 @@ use crate::cluster_read::{
 use crate::cluster_set::{ClusterRuns, ClusterSet};
 use crate::fidelity::Synthesis;
 use crate::finding::{Family, Finding, Findings, PassedDeviations, Severity};
-use crate::held_names::{AS_STORED, HeldNames, Names};
+use crate::held_names::{AS_STORED, HeldNames, Key, LookUp};
 use crate::io::{Bounded, offset_of, read_exact_at};
 use crate::part::TreePart;
 use crate::path::{is_hostile_component, is_reserved_name_char, read_alike};
@@ -1995,7 +1995,7 @@ impl OpenOptions {
 pub struct Reader<R> {
     /// The part of the tree a walk through the shared surface is held to, where one was named.
     part: Option<TreePart>,
-    /// The names of the directories [`FsTree::child`] last looked in.
+    /// The names of the directories last looked in.
     held_names: HeldNames<Node>,
     /// The source, ending where the caller's region does.
     src: Bounded<R>,
@@ -3160,19 +3160,6 @@ impl<R: Read + Seek> Reader<R> {
     /// read that is not a directory parse, whose deviations are its own.
     fn hold_directory(&mut self, rests: &Rests, path: Option<&[u8]>) -> Result<(), ReadError> {
         self.holding(|_, deviations| deviations.listed(rests, path))
-    }
-
-    /// Hold an answer that rests on how the volume folds names to the listed ranges.
-    fn hold_folding(&mut self) -> Result<(), ReadError> {
-        let described = |err: &ReadError| Anomaly {
-            category: Category::UpcaseTable,
-            detail: format!("{err}, so whether two names are one is in doubt"),
-            ..err.anomaly()
-        };
-        let unit = self.layout.bytes_per_sector;
-        let met = &self.upcase_listed;
-        self.passed
-            .hold_listed(self.policy, "the up-case table", met, described, unit)
     }
 
     /// The listed bytes that the bytes `asked` of the allocation bitmap are read from, and those
@@ -5137,7 +5124,7 @@ impl<R: Read + Seek> crate::resolve::Resolve for Reader<R> {
     }
 
     fn find_name(&mut self, dir: &Node, name: &[u8]) -> Result<Option<Node>, ReadError> {
-        Ok(self.find_stored(dir, name)?.map(|(_, node)| node))
+        Ok(self.find_in_path(dir, name)?.map(|(_, node)| node))
     }
 
     fn not_found(&self, path: &[u8]) -> ReadError {
@@ -5153,39 +5140,43 @@ impl<R: Read + Seek> crate::resolve::Resolve for Reader<R> {
     }
 }
 
-impl<R: Read + Seek> Reader<R> {
-    /// What [`find_stored`](Self::find_stored) answers, from the directory's names as one read of
-    /// the whole of it gathers them, so that name after name of one directory costs one read.
-    fn find_held(&mut self, dir: &Node, name: &[u8]) -> Result<Option<(Vec<u8>, Node)>, ReadError> {
-        let at = dir.storage.first_cluster().unwrap_or(0);
-        if self.held_names.of(at, dir).is_none() {
-            let mut names = Names::new();
-            self.holding(|reader, deviations| {
-                reader.parse_entries(dir, None, deviations, None, |reader, e, _| {
-                    let folded = (FOLDED, reader.fold_key(&e.name));
-                    Ok(if names.add(e.name, e.node, [folded]) {
-                        ControlFlow::Continue(())
-                    } else {
-                        ControlFlow::Break(())
-                    })
-                })
-            })?;
-            self.held_names.hold(at, *dir, names);
-        }
-        let keys = [(AS_STORED, name.to_vec()), (FOLDED, self.fold_key(name))];
-        let Some(names) = self.held_names.of(at, dir) else {
-            return self.find_stored(dir, name);
+impl<R: Read + Seek> LookUp for Reader<R> {
+    fn held_names(&mut self) -> &mut HeldNames<Node> {
+        &mut self.held_names
+    }
+
+    fn policy_mut(&mut self) -> &mut ReadPolicy {
+        &mut self.policy
+    }
+
+    fn each_name(
+        &mut self,
+        dir: &Node,
+        mut each: impl FnMut(Vec<u8>, Node, Vec<Key>) -> ControlFlow<()>,
+    ) -> Result<(), ReadError> {
+        self.holding(|reader, deviations| {
+            reader.parse_entries(dir, None, deviations, None, |reader, e, _| {
+                let folded = (FOLDED, reader.fold_key(&e.name));
+                Ok(each(e.name, e.node, vec![folded]))
+            })
+        })
+    }
+
+    fn asked_by(&self, name: &[u8]) -> Vec<Key> {
+        vec![(AS_STORED, name.to_vec()), (FOLDED, self.fold_key(name))]
+    }
+
+    /// Hold an answer that rests on how the volume folds names to the listed ranges.
+    fn hold_folding(&mut self) -> Result<(), ReadError> {
+        let described = |err: &ReadError| Anomaly {
+            category: Category::UpcaseTable,
+            detail: format!("{err}, so whether two names are one is in doubt"),
+            ..err.anomaly()
         };
-        let found = names.find(&keys);
-        if let Some((AS_STORED, name, node)) = found {
-            return Ok(Some((name, node)));
-        }
-        if !names.is_whole() {
-            return self.find_stored(dir, name);
-        }
-        // Any other answer is what the up-case table makes of the names, as in a lookup.
-        self.hold_folding()?;
-        Ok(found.map(|(_, name, node)| (name, node)))
+        let unit = self.layout.bytes_per_sector;
+        let met = &self.upcase_listed;
+        self.passed
+            .hold_listed(self.policy, "the up-case table", met, described, unit)
     }
 
     /// The entry of `dir` that answers to `name`, by the name it stores and its node.

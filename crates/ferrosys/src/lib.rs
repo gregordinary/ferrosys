@@ -238,13 +238,7 @@ mod bytes;
 // The blocks a reader returns to, held so the source is asked for each once. Which blocks
 // are worth holding is the family's; how many are held and which goes first is the same
 // answer for every reader that holds any.
-#[cfg(any(
-    feature = "ext",
-    feature = "fat",
-    feature = "exfat",
-    feature = "btrfs",
-    feature = "apfs"
-))]
+#[cfg(any(feature = "ext", feature = "btrfs", feature = "apfs"))]
 mod cache;
 
 // The names of the directories last looked in, for the two families whose directories are in no
