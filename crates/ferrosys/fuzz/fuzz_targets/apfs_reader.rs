@@ -18,7 +18,7 @@
 
 use std::io::Cursor;
 
-use ferrosys::apfs::{Container, OpenOptions, Reader, VolumeEntry};
+use ferrosys::apfs::{CheckpointChoice, Container, OpenOptions, Reader, VolumeEntry};
 use ferrosys::ReadPolicy;
 use ferrosys_fuzz::{one_tree, seals_in_apfs};
 use libfuzzer_sys::{fuzz_mutator, fuzz_target};
@@ -133,6 +133,19 @@ fuzz_target!(|data: &[u8]| {
                 }
             }
             let _ = reader.scan();
+        }
+    }
+
+    // At the newest whole checkpoint, where the reads above were of an older one: the one read
+    // through objects that do not verify.
+    let newest = || Container::open_at(Cursor::new(data), &lenient, CheckpointChoice::Newest);
+    if let Ok(container) = newest() {
+        if container.not_loaded().is_some() {
+            for volume in container.volumes().to_vec() {
+                if let Ok(mut reader) = newest().and_then(|again| Reader::over(again, volume)) {
+                    drive(&mut reader);
+                }
+            }
         }
     }
 

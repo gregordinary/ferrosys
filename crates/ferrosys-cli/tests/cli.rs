@@ -5800,6 +5800,108 @@ fn a_read_naming_no_volume_reads_the_first_occupied_slot_and_says_when_there_is_
     }
 }
 
+/// Invert one byte of an object of type `kind`, one the newest checkpoint of the container at
+/// `image` keeps an ephemeral object of in its mapping blocks.
+fn damage_an_object_of_the_newest_checkpoint(image: &Path, kind: u32) {
+    let mut bytes = std::fs::read(image).expect("read the image");
+    let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().expect("four bytes"));
+    let long = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().expect("eight bytes"));
+    // The descriptor area is `word(104)` blocks from `long(112)`, by block zero.
+    let (ring, base) = (word(104) as usize, long(112) as usize);
+    let newest = (0..ring)
+        .map(|slot| (base + slot) * 4096)
+        .filter(|&at| &bytes[at + 32..at + 36] == b"NXSB")
+        .max_by_key(|&at| long(at + 16))
+        .expect("a checkpoint");
+    let (first, held) = (word(newest + 136) as usize, word(newest + 140) as usize);
+    let object = (0..held - 1)
+        .map(|n| (base + (first + n) % ring) * 4096)
+        .flat_map(|map| (0..word(map + 36) as usize).map(move |n| map + 40 + 40 * n))
+        .find(|&mapping| word(mapping) & 0xffff == kind)
+        .map(|mapping| long(mapping + 32) as usize * 4096)
+        .expect("the object");
+    bytes[object + 60] ^= 0xff;
+    std::fs::write(image, bytes).expect("write the image");
+}
+
+#[test]
+fn the_newest_checkpoint_of_an_apfs_container_is_read_where_it_is_asked_for() {
+    // A container this tool wrote holds an empty state and then the one with the files. With an
+    // object of the second damaged that no file is read through, macOS and a plain read give the
+    // first, which has no volume.
+    let dir = scratch();
+    let archive = at(&dir, "tree.tar");
+    std::fs::write(&archive, archive_of(&[("kept.txt", b"kept".to_vec())])).expect("write");
+    let image = at(&dir, "newest.img");
+    let path = image.to_str().expect("a text path");
+    let archive = archive.to_str().expect("a text path");
+    let format = ["format", "-t", "apfs", "--size", "64M", "--time", TIME];
+    let named = ["--container-uuid", CONTAINER_UUID, "--volume", APFS_VOLUME];
+    ok(&[&format[..], &named, &["--from-tar", archive, path]].concat());
+    let newest = "--newest-checkpoint";
+    let sound = ok(&["extract", path, "--list"]);
+    // Of a sound container the newest is the one read either way, and nothing is said.
+    let out = run(&["extract", "--strict", newest, path, "--list"]);
+    assert_eq!((code(&out), &out.stdout), (OK, &sound));
+    assert!(out.stderr.is_empty());
+
+    for kind in [0x05, 0x11] {
+        let damaged = at(&dir, "damaged.img");
+        std::fs::copy(&image, &damaged).expect("copy");
+        damage_an_object_of_the_newest_checkpoint(&damaged, kind);
+        let before = (
+            AsItWas::of(&damaged),
+            std::fs::read(&damaged).expect("read"),
+        );
+        let path = damaged.to_str().expect("a text path");
+        assert_ne!(code(&run(&["extract", path, "--list"])), OK, "{kind:#x}");
+        assert_ne!(
+            code(&run(&["extract", path, "--cat", "/kept.txt"])),
+            DEVIATED
+        );
+
+        let out = run(&["extract", newest, path, "--list"]);
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(code(&out), DEVIATED, "{kind:#x}: {said}");
+        assert_eq!(out.stdout, sound, "{kind:#x}");
+        assert!(said.contains("macOS does not load it"), "{said}");
+        let out = run(&["extract", newest, path, "--cat", "/kept.txt"]);
+        assert_eq!((code(&out), &out.stdout[..]), (DEVIATED, &b"kept"[..]));
+        let strict = run(&["extract", "--strict", newest, path, "--list"]);
+        assert_eq!(code(&strict), IMAGE_BAD, "{kind:#x}");
+        assert!(strict.stdout.is_empty());
+
+        // The report says it with a scan and without one.
+        let out = run(&["inspect", newest, path]);
+        assert_eq!(code(&out), IMAGE_BAD, "{kind:#x}");
+        let quick = ok(&["inspect", newest, "--quick", path]);
+        for report in [out.stdout, quick] {
+            let report = String::from_utf8(report).expect("text");
+            assert!(report.contains("not one macOS loads: "), "{report}");
+        }
+        let json = ok(&["inspect", newest, "--quick", "--json", path]);
+        let json = String::from_utf8(json).expect("text");
+        assert!(json.contains(r#""checkpoint_not_loaded":"#), "{json}");
+        assert_eq!(AsItWas::of(&damaged), before.0, "{kind:#x}");
+        assert!(std::fs::read(&damaged).expect("read") == before.1);
+    }
+}
+
+#[test]
+fn the_newest_checkpoint_is_refused_for_a_family_that_keeps_none() {
+    let dir = scratch();
+    let volumes = one_volume_per_family(&dir);
+    for volume in volumes.iter().filter(|v| v.family != "apfs") {
+        let path = volume.image.to_str().expect("a text path");
+        for verb in [&["inspect", path][..], &["extract", path, "--list"]] {
+            let out = run(&[verb, &["--newest-checkpoint"]].concat());
+            assert_eq!(code(&out), OPERATIONAL, "{}: {verb:?}", volume.variant);
+            let said = String::from_utf8_lossy(&out.stderr);
+            assert!(said.contains("--newest-checkpoint"), "{said}");
+        }
+    }
+}
+
 #[test]
 fn a_volume_selection_is_refused_for_a_family_that_holds_one_filesystem() {
     // Choosing a volume or a snapshot is APFS's alone, and each family that holds one
@@ -13444,7 +13546,10 @@ fn every_read(family: &str, file: &str, out: &Path) -> Vec<Vec<String>> {
             read(&["inspect", "--superblock", EXT_COPY]);
         }
         "fat" => read(&["inspect", "--charset", "cp437"]),
-        "apfs" => read(&["inspect", "--volume", "0", "--snapshot", "before"]),
+        "apfs" => {
+            read(&["inspect", "--volume", "0", "--snapshot", "before"]);
+            read(&["inspect", "--newest-checkpoint"]);
+        }
         _ => {}
     }
 
@@ -13485,6 +13590,7 @@ fn every_read(family: &str, file: &str, out: &Path) -> Vec<Vec<String>> {
             "apfs" => {
                 extract(&["--volume", "0", "--list"]);
                 extract(&["--snapshot", "before", "--list"]);
+                extract(&["--newest-checkpoint", "--to-tar", &tar]);
             }
             _ => {}
         }

@@ -134,7 +134,7 @@ pub mod ondisk;
 pub(crate) use detect::claim;
 
 pub use container::{
-    BlockZero, Container, PassedOver, ReadError, SUPPORTED_CONTAINER_INCOMPAT,
+    BlockZero, CheckpointChoice, Container, PassedOver, ReadError, SUPPORTED_CONTAINER_INCOMPAT,
     SUPPORTED_VOLUME_INCOMPAT, UnreadableVolume, VolumeEntry,
 };
 pub use firmlink::{FIRMLINK_FLAG, FIRMLINK_XATTR, Firmlinks, FirmlinksError, MAX_FIRMLINK_TARGET};

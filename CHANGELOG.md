@@ -21,6 +21,13 @@ additions.
   that any sink takes. `Unreached::held` counts the inodes in use whose record holds, so a
   filesystem with nothing unreached is told from one whose inodes are all lost, and `extract` says
   which it is.
+- `inspect` and `extract` take `--newest-checkpoint`, which reads an APFS container at its newest
+  whole checkpoint where macOS mounts an older one. Damage to the space manager, the reaper or a
+  free queue costs no file, so the newest state may read in full. A run at a checkpoint macOS does
+  not load says so and exits 1, and `--strict` refuses it.
+- `apfs::CheckpointChoice` is the same in the library, taken by `apfs::OpenOptions::checkpoint` and
+  `Container::open_at`. `Container::not_loaded` says why macOS does not load the checkpoint read, and
+  a strict open refuses it as `ReadError::CheckpointNotLoaded`.
 - `detect` names the superblock copies of an ext filesystem whose first superblock is lost, with the
   offsets `--superblock` takes. Each filesystem that left some has a line after `unrecognized`, and
   a disk formatted twice shows both. Where another family or a partition table claims the image, the

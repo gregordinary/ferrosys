@@ -1,4 +1,5 @@
-//! Choosing which volume of an APFS container a read verb reads, and at which snapshot.
+//! Choosing which volume of an APFS container a read verb reads, at which snapshot, and at which
+//! checkpoint of the container.
 //!
 //! An APFS container holds several volumes, each a filesystem of its own, so `inspect` and
 //! `extract` take `--volume` and `--snapshot` for it. The selection is made when the container
@@ -17,7 +18,9 @@
 use std::cell::Cell;
 use std::fs::File;
 
-use ferrosys::apfs::{Container, ReadError, Reader, UnreadableVolume, VolumeEntry};
+use ferrosys::apfs::{
+    CheckpointChoice, Container, ReadError, Reader, UnreadableVolume, VolumeEntry,
+};
 
 use ferrosys::{DetectError, Family, FsReader};
 
@@ -95,6 +98,14 @@ pub fn open_choosing(
             reason,
         });
     }
+    if choice.newest_checkpoint && found != Family::Apfs {
+        return Err(Error::NotForFamily {
+            option: "--newest-checkpoint",
+            family: found.as_str(),
+            reason: "a checkpoint is a state an APFS container keeps, and an image of this family \
+                     has none",
+        });
+    }
     if let Some(charset) = choice.charset {
         if found != Family::Fat {
             return Err(Error::NotForFamily {
@@ -161,7 +172,8 @@ pub fn open_choosing(
         path: path.to_string(),
         source,
     };
-    let container = Container::open_with(file, options).map_err(|source| match &unclaimed {
+    let container = Container::open_at(file, options, checkpoint(choice));
+    let container = container.map_err(|source| match &unclaimed {
         Some(unclaimed) => not_one(unclaimed.clone()),
         None => refused(source),
     })?;
@@ -181,6 +193,15 @@ pub fn open_choosing(
         reader = reader.at_snapshot(name).map_err(crate::from_apfs_read)?;
     }
     Ok(FsReader::Apfs(reader))
+}
+
+/// The checkpoint `choice` reads an APFS container at.
+fn checkpoint(choice: &FamilyChoice) -> CheckpointChoice {
+    if choice.newest_checkpoint {
+        CheckpointChoice::Newest
+    } else {
+        CheckpointChoice::AsMounted
+    }
 }
 
 /// What a report of an APFS image falls back to where what `--volume` and `--snapshot` chose
@@ -216,7 +237,7 @@ pub fn without_its_volume(
     if !falls_back {
         return None;
     }
-    let open = || Container::open_with(File::open(image).ok()?, options).ok();
+    let open = || Container::open_at(File::open(image).ok()?, options, checkpoint(choice)).ok();
     let container = open()?;
     let chosen = match choice.volume.as_deref() {
         Some(wanted) => named(&container, wanted),

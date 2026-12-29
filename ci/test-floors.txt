@@ -22,12 +22,12 @@
 #
 # format: <key>|<floor>
 
-# cargo test --workspace --all-features --profile ci --no-fail-fast  (3233 today)
-workspace|3071
+# cargo test --workspace --all-features --profile ci --no-fail-fast  (3238 today)
+workspace|3076
 
 # the same command inside a relatime mount namespace, less the namespace artifacts
-# preflight skips there  (3229 today)
-relatime|3067
+# preflight skips there  (3234 today)
+relatime|3072
 
 # cargo test -p ferrosys --no-default-features --lib  (193 today)
 base-lib|183
@@ -54,9 +54,9 @@ btrfs-only|567
 # cargo test -p ferrosys --no-default-features --features btrfs,zlib,lzo,zstd --lib  (620 today)
 btrfs-decoders|592
 
-# cargo test -p ferrosys --no-default-features --features apfs --lib  (589 today)
+# cargo test -p ferrosys --no-default-features --features apfs --lib  (591 today)
 apfs-only|561
 
 # the same with its decoders, where a compressed file is read rather than refused
-# cargo test -p ferrosys --no-default-features --features apfs,zlib,lzvn,lzfse,lzbitmap --lib  (625 today)
+# cargo test -p ferrosys --no-default-features --features apfs,zlib,lzvn,lzfse,lzbitmap --lib  (627 today)
 apfs-decoders|596

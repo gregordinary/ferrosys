@@ -1354,7 +1354,10 @@ says why that one is not read. Its findings are about what the container keeps f
 volumes. The run exits 4, because the volume you asked about did not open.
 
 `--volume` and `--snapshot` are only for APFS, and are refused for an image of any other family.
-None of the others has more than one filesystem in it.
+None of the others has more than one filesystem in it. `--newest-checkpoint` is only for APFS too.
+With it, the report is about the container's newest state, as
+[Damaged APFS checkpoints](#damaged-apfs-checkpoints-and---newest-checkpoint) describes. If macOS
+doesn't load that state, a `Checkpoint:` line says why.
 
 An option for one family is refused for the others, rather than ignored. For example, `--groups`
 reports the block-group descriptors of an ext filesystem. A FAT or exFAT volume has one flat
@@ -1895,6 +1898,29 @@ ferrosys extract --manifest replayed.manifest disk.img
 ferrosys extract --no-replay --check-manifest replayed.manifest disk.img
 ```
 
+#### Damaged APFS checkpoints and `--newest-checkpoint`
+
+An APFS container keeps its last few states, each in a checkpoint. If the newest one leads to a
+damaged object, macOS mounts the one before it, and so does `extract`. That state is older: new
+files can be missing from it, and deleted ones can be back. The run says so and exits with 1, and a
+strict read refuses.
+
+The newest state can still have all its files. No file is read through the space manager, the reaper
+or a free queue, so damage in one of those costs you nothing. To read the newest state anyway, use
+`--newest-checkpoint`:
+
+```console
+ferrosys extract disk.img --newest-checkpoint --to-tar newest.tar
+```
+
+This run also exits with 1 and says why macOS doesn't load the checkpoint, and a strict read refuses
+it. If the damage is in the object map, or in the superblock of the volume you want, the newest state
+can't be read at all. Then the state before it, which you get without the option, is what's left. To
+see which files differ between the two, make a manifest of one and check the other against it.
+
+If a write didn't finish, its checkpoint isn't complete, and the option doesn't use it. It changes
+nothing if macOS loads the newest checkpoint.
+
 ### Bad ranges and unreadable sectors
 
 If an imager can't read a sector, it writes something in its place, often zeros, and nothing in the
@@ -2057,7 +2083,9 @@ An APFS container keeps its records in trees as well, each kept once:
 
 A tree block with a blank sector in it is treated as in a btrfs. If a checkpoint's superblock is
 blank, the run reads the checkpoint before it. It does the same if an object that the newest
-checkpoint needs doesn't verify. It then prints a line that names both, and exits with 1.
+checkpoint needs doesn't verify. It then prints a line that names both, and exits with 1. If you want
+the newest one anyway, use
+[`--newest-checkpoint`](#damaged-apfs-checkpoints-and---newest-checkpoint).
 
 ### A filesystem without its first superblock
 

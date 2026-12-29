@@ -1815,6 +1815,13 @@ options:
                        and the standard error says so
   --snapshot NAME      (apfs) the snapshot of that volume to scan instead of the volume as
                        it is
+  --newest-checkpoint  (apfs) read the container at its newest whole checkpoint, even where macOS
+                       does not load it. Without it, a newest checkpoint that reaches a
+                       damaged object is passed over for the one before it, as macOS does,
+                       and that state may lack new files and hold deleted ones. A file is
+                       not read through the space manager, the reaper or a free queue, so
+                       damage there costs none; a damaged object map leaves none to read.
+                       The report says so where macOS does not load the one read
   --fail-on SEVERITY|never
                        the severity at which the scan's findings make the filesystem bad:
                        cosmetic, conformance, integrity (the default), structural, or
@@ -2029,6 +2036,14 @@ options:
                        Mac's sealed system volume, is passed over, and the standard error
                        says so
   --snapshot NAME      (apfs) read that volume as its snapshot of this name keeps it
+  --newest-checkpoint  (apfs) read the container at its newest whole checkpoint, even where macOS
+                       does not load it. Without it, a newest checkpoint that reaches a
+                       damaged object is passed over for the one before it, as macOS does,
+                       and that state may lack new files and hold deleted ones. A file is
+                       not read through the space manager, the reaper or a free queue, so
+                       damage there costs none; a damaged object map leaves none to read.
+                       A run at one macOS does not load says so and exits 1, and
+                       --strict refuses it
   --force              with --manifest FILE, replace a file already there once the manifest
                        is whole. Where FILE is a link, the file it leads to is replaced
   --deleted            (fat, exfat) read the entries the volume holds for what was deleted

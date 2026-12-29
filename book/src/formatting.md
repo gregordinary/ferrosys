@@ -3108,6 +3108,12 @@ checkpoint among its `passed_deviations`, which makes `extract` print it and exi
 write just didn't finish, the checkpoint before it is the newest state there is, and neither
 happens.
 
+The files of the newest state can still be readable, because no file is read through the space manager, the
+reaper or a free queue. To read that state, open with `OpenOptions::checkpoint` and
+`CheckpointChoice::Newest`, or use `Container::open_at`. `Container::not_loaded` then gives the
+reason that macOS doesn't load it. A strict open refuses with `ReadError::CheckpointNotLoaded`, and a
+lenient one has it among its `passed_deviations`.
+
 When you look up a path, each component finds the entry whose stored name is exactly the same. If
 there is none, it finds the one whose name the volume treats as the same. Two names are the same if
 their canonical decompositions are. On a volume whose names fold case, the decompositions are

@@ -31,7 +31,8 @@
 //!    container's identifier than block zero's: block zero names the container. One passed over
 //!    for damage may be the state the container was left in, so a strict open refuses to read
 //!    another in its place, and a lenient one reads the one before and keeps the checkpoint
-//!    passed over among the deviations it read past.
+//!    passed over among the deviations it read past. [`CheckpointChoice::Newest`] takes the newest
+//!    whole one whether macOS loads it or not, and is held to that in the same way.
 //! 4. Refuse a live superblock carrying an incompatible feature this crate does not implement,
 //!    Fusion among them, and under a strict policy one recording no format version.
 //! 5. Read the container's object map, and through it each volume's superblock, setting aside
@@ -253,6 +254,8 @@ pub struct Container<R> {
     volumes: Vec<VolumeEntry>,
     unreadable: Vec<UnreadableVolume>,
     passed_over: Vec<PassedOver>,
+    /// Why macOS does not load the live checkpoint, where the newest was asked for and it does not.
+    not_loaded: Option<&'static str>,
     block_zero: BlockZero,
     policy: ReadPolicy,
     limits: Limits,
@@ -345,6 +348,40 @@ pub struct PassedOver {
     pub xid: u64,
     /// Why it is not live.
     pub reason: &'static str,
+}
+
+/// Which of a container's checkpoints is read, where the newest whole one is one macOS does not
+/// load.
+///
+/// A container keeps its last few checkpoints. macOS mounts the newest whole one unless that
+/// reaches an object that does not verify or its space manager is one macOS refuses, and then
+/// mounts the one before it. The files of the newest may read all the same: no file is read
+/// through the space manager, the reaper or a free queue.
+///
+/// ```
+/// # use ferrosys::ReadPolicy;
+/// # use ferrosys::apfs::{CheckpointChoice, OpenOptions};
+/// // The newest state, read leniently so the open goes ahead where macOS would not load it.
+/// let options = OpenOptions::new()
+///     .common(ferrosys::OpenOptions::new().policy(ReadPolicy::Lenient))
+///     .checkpoint(CheckpointChoice::Newest);
+/// # let _ = options;
+/// ```
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[non_exhaustive]
+pub enum CheckpointChoice {
+    /// The checkpoint macOS mounts, and the newest whole one where it mounts none for the damage
+    /// each of them reaches.
+    #[default]
+    AsMounted,
+    /// The newest whole checkpoint, whether macOS loads it or not.
+    ///
+    /// Where macOS does not, a strict open refuses it as [`ReadError::CheckpointNotLoaded`], and
+    /// a lenient one reads it and keeps that among the deviations it read past. What the damage
+    /// reaches still fails: a container whose object map does not verify has no volume to read.
+    /// A checkpoint that is not whole, as a write cut short leaves one, is passed over under
+    /// either choice, and so is another container's.
+    Newest,
 }
 
 /// How block zero's copy of the container superblock stands to the live one.
@@ -542,7 +579,7 @@ pub(crate) fn is_container<R: Read + Seek>(mut src: R, base: u64) -> Result<bool
     let options = OpenOptions::new().policy(ReadPolicy::Lenient);
     // Detection has bounded the source already, so this adds no end of its own.
     let mut container = Container::unread(Bounded::new(src, base, None), base, first, &options);
-    match container.find_checkpoint() {
+    match container.find_checkpoint(CheckpointChoice::AsMounted) {
         Ok(_) => Ok(true),
         Err(ReadError::Io { kind, message }) => Err(ReadError::Io { kind, message }),
         Err(_) => Ok(false),
@@ -657,6 +694,21 @@ impl<R: Read + Seek> Container<R> {
     /// no error here, short of the source failing: it is one of
     /// [`unreadable_volumes`](Self::unreadable_volumes).
     pub fn open_with(src: R, options: &OpenOptions) -> Result<Self, ReadError> {
+        Self::open_at(src, options, CheckpointChoice::AsMounted)
+    }
+
+    /// [`open_with`](Self::open_with), at the checkpoint `checkpoint` chooses.
+    ///
+    /// # Errors
+    ///
+    /// As [`open_with`](Self::open_with); and under [`ReadPolicy::Strict`],
+    /// [`ReadError::CheckpointNotLoaded`] where [`CheckpointChoice::Newest`] takes a checkpoint
+    /// macOS does not load, which a lenient open keeps among the deviations it reads past.
+    pub fn open_at(
+        src: R,
+        options: &OpenOptions,
+        checkpoint: CheckpointChoice,
+    ) -> Result<Self, ReadError> {
         let base = options.base;
         let mut src = Bounded::new(src, base, options.len);
         let (first, block_zero) = read_block_zero(&mut src, base)?;
@@ -675,7 +727,7 @@ impl<R: Read + Seek> Container<R> {
                 block: 0,
             });
         }
-        let live = container.find_checkpoint()?;
+        let live = container.find_checkpoint(checkpoint)?;
         container.check_live()?;
         // A source shorter than the container is what every read of it past the source's end
         // meets: a strict open refuses it here, whatever the rest of the container holds, and
@@ -706,6 +758,9 @@ impl<R: Read + Seek> Container<R> {
             container.pass(Severity::Integrity, None, err)?;
         }
         container.hold_passed_over()?;
+        if let Some(err) = container.not_loaded_error() {
+            container.pass(Severity::Integrity, None, err)?;
+        }
         container.read_object_map()?;
         container.read_volumes()?;
         Ok(container)
@@ -729,6 +784,7 @@ impl<R: Read + Seek> Container<R> {
             volumes: Vec::new(),
             unreadable: Vec::new(),
             passed_over: Vec::new(),
+            not_loaded: None,
             block_zero: BlockZero::Unverified,
             policy: options.policy,
             limits: options.limits,
@@ -788,6 +844,24 @@ impl<R: Read + Seek> Container<R> {
     #[must_use]
     pub fn passed_over(&self) -> &[PassedOver] {
         &self.passed_over
+    }
+
+    /// Why macOS does not load the live checkpoint, where the container was opened with
+    /// [`CheckpointChoice::Newest`] and macOS does not; [`None`] otherwise.
+    #[must_use]
+    pub fn not_loaded(&self) -> Option<&'static str> {
+        self.not_loaded
+    }
+
+    /// The live checkpoint as one macOS does not load, where [`not_loaded`](Self::not_loaded)
+    /// says it is.
+    fn not_loaded_error(&self) -> Option<ReadError> {
+        self.not_loaded
+            .map(|reason| ReadError::CheckpointNotLoaded {
+                block: self.checkpoint_address,
+                xid: self.xid(),
+                reason,
+            })
     }
 
     /// How block zero's copy of the container superblock stands to the live one.
@@ -1195,6 +1269,13 @@ impl<R: Read + Seek> Container<R> {
             ),
         }
         out.extend(self.passed_over_anomalies().into_iter().map(|(_, a)| a));
+        out.extend(self.not_loaded_error().map(|err| Anomaly {
+            category: Category::Checkpoint,
+            severity: Severity::Integrity,
+            block: Some(self.checkpoint_address),
+            inode: None,
+            detail: err.to_string(),
+        }));
         out
     }
 
@@ -1847,10 +1928,11 @@ impl<R: Read + Seek> Container<R> {
     /// What the choice rests on is held to the listed ranges: every block of the area, since a
     /// newer superblock may have been in one that no longer reads as such, the space manager each
     /// checkpoint was judged by, and what a newer one was passed over for.
-    fn find_checkpoint(&mut self) -> Result<Vec<u8>, ReadError> {
+    fn find_checkpoint(&mut self, choice: CheckpointChoice) -> Result<Vec<u8>, ReadError> {
         let mut rests = Vec::new();
-        let found = self
-            .with_list_aside(|container, listed| container.choose_checkpoint(listed, &mut rests));
+        let found = self.with_list_aside(|container, listed| {
+            container.choose_checkpoint(choice, listed, &mut rests)
+        });
         if self.lists_bad_ranges() && !matches!(found, Err(ReadError::Io { .. })) {
             for Rest {
                 what,
@@ -1870,6 +1952,7 @@ impl<R: Read + Seek> Container<R> {
     /// `listed`.
     fn choose_checkpoint(
         &mut self,
+        choice: CheckpointChoice,
         listed: &Listed,
         rests: &mut Vec<Rest>,
     ) -> Result<Vec<u8>, ReadError> {
@@ -1934,7 +2017,9 @@ impl<R: Read + Seek> Container<R> {
         // The newest whole checkpoint that loads, the lower slot of two at one transaction, and
         // the other of those two recorded beside the ones passed over: which one the container
         // is at is not known. The newest whole one a damaged object keeps from loading is kept
-        // beside how many were passed over before it, and is the live one where none loads.
+        // beside why and how many were passed over before it, and is the live one where none
+        // loads, or where the newest is asked for and no other of its transaction loads.
+        let newest = choice == CheckpointChoice::Newest;
         let mut live: Option<(u64, u64, ContainerSuperblock, Vec<u8>)> = None;
         let mut damaged = None;
         let mut budget = MAX_JUDGED_BYTES;
@@ -1942,6 +2027,10 @@ impl<R: Read + Seek> Container<R> {
         let mut lost = Vec::new();
         for (xid, index, sb, bytes) in candidates {
             if live.as_ref().is_some_and(|found| xid < found.0) {
+                break;
+            }
+            let unloaded: Option<&Unloaded> = damaged.as_ref();
+            if newest && unloaded.is_some_and(|found| xid < found.checkpoint.0) {
                 break;
             }
             let whole = self.checkpoint_is_whole(&sb, index, &slots).and_then(|()| {
@@ -1959,7 +2048,16 @@ impl<R: Read + Seek> Container<R> {
             });
             let reason = match (whole, &live) {
                 (Ok(()), Some(_)) => SAME_TRANSACTION,
-                (Err(reason), None) => reason,
+                (Err(reason), None) => {
+                    if newest && macos_passes_over(reason) {
+                        damaged.get_or_insert(Unloaded {
+                            reason,
+                            before: self.passed_over.len(),
+                            checkpoint: (xid, index, sb, bytes),
+                        });
+                    }
+                    reason
+                }
                 (Err(_), Some(_)) => continue,
                 (Ok(()), None) => match self.reached_verifies(&sb, &mapped, &mut budget) {
                     Ok(()) => {
@@ -1973,8 +2071,11 @@ impl<R: Read + Seek> Container<R> {
                             met: listed.within(self.place_of(block, 0), len).collect(),
                             then: format!("{NEWER_MISSING}, that of transaction {xid}"),
                         });
-                        let before = self.passed_over.len();
-                        damaged.get_or_insert((before, (xid, index, sb, bytes)));
+                        damaged.get_or_insert(Unloaded {
+                            reason,
+                            before: self.passed_over.len(),
+                            checkpoint: (xid, index, sb, bytes),
+                        });
                         reason
                     }
                 },
@@ -1986,20 +2087,25 @@ impl<R: Read + Seek> Container<R> {
             });
         }
         if live.is_none()
-            && let Some((before, newest)) = damaged
+            && let Some(Unloaded {
+                reason,
+                before,
+                checkpoint,
+            }) = damaged
         {
             let twins: Vec<PassedOver> = self
                 .passed_over
                 .drain(before..)
                 .skip(1)
-                .filter(|p| p.xid == newest.0 && reaches_damage(p.reason))
+                .filter(|p| p.xid == checkpoint.0 && macos_passes_over(p.reason))
                 .map(|p| PassedOver {
                     reason: SAME_TRANSACTION,
                     ..p
                 })
                 .collect();
             self.passed_over.extend(twins);
-            live = Some(newest);
+            live = Some(checkpoint);
+            self.not_loaded = newest.then_some(reason);
             // The newest is the one read, whatever it was passed over for.
             lost.clear();
         }
@@ -2258,6 +2364,16 @@ fn mappings_of<'a>(
     (0..len.saturating_sub(1)).flat_map(move |k| &mapped[((start + k) % ring) as usize])
 }
 
+/// A whole checkpoint macOS does not load.
+struct Unloaded {
+    /// Why it does not.
+    reason: &'static str,
+    /// How many checkpoints were passed over before it.
+    before: usize,
+    /// Its transaction, its slot in the ring, its superblock and that superblock's block.
+    checkpoint: (u64, u64, ContainerSuperblock, Vec<u8>),
+}
+
 /// An object a checkpoint reaches whose checksum does not cover it.
 pub(crate) struct Unverified {
     /// Which it is, as why the checkpoint is passed over.
@@ -2494,6 +2610,21 @@ pub enum ReadError {
         reason: &'static str,
         /// The transaction of the checkpoint a lenient read takes in its place.
         live: u64,
+    },
+    /// The checkpoint read is the newest whole one, asked for with
+    /// [`CheckpointChoice::Newest`], and macOS does not load it.
+    #[error(
+        "the checkpoint at transaction {xid}, in block {block}, is the newest whole one, and \
+         macOS does not load it: {reason}"
+    )]
+    #[non_exhaustive]
+    CheckpointNotLoaded {
+        /// The block of its container superblock.
+        block: u64,
+        /// Its transaction.
+        xid: u64,
+        /// Why macOS does not load it.
+        reason: &'static str,
     },
     /// The container or a volume carries an incompatible feature this crate does not read.
     #[error("unsupported {scope} features: {names} ({bits:#x})")]

@@ -22,6 +22,7 @@
 #[non_exhaustive] pub enum ferrosys::TreeError
 #[non_exhaustive] pub enum ferrosys::apfs::BlockZero
 #[non_exhaustive] pub enum ferrosys::apfs::Category
+#[non_exhaustive] pub enum ferrosys::apfs::CheckpointChoice
 #[non_exhaustive] pub enum ferrosys::apfs::CompressedFault
 #[non_exhaustive] pub enum ferrosys::apfs::FirmlinksError
 #[non_exhaustive] pub enum ferrosys::apfs::FormatError
@@ -227,6 +228,7 @@
 #[non_exhaustive] pub ferrosys::apfs::ReadError::BadRecord
 #[non_exhaustive] pub ferrosys::apfs::ReadError::BadTree
 #[non_exhaustive] pub ferrosys::apfs::ReadError::BlockZeroDisagrees
+#[non_exhaustive] pub ferrosys::apfs::ReadError::CheckpointNotLoaded
 #[non_exhaustive] pub ferrosys::apfs::ReadError::CheckpointPassedOver
 #[non_exhaustive] pub ferrosys::apfs::ReadError::Encrypted
 #[non_exhaustive] pub ferrosys::apfs::ReadError::EncryptionChanging
@@ -970,6 +972,7 @@ impl Clone for ferrosys::apfs::BlockSize
 impl Clone for ferrosys::apfs::BlockZero
 impl Clone for ferrosys::apfs::Category
 impl Clone for ferrosys::apfs::Checkpoint
+impl Clone for ferrosys::apfs::CheckpointChoice
 impl Clone for ferrosys::apfs::ChunkBitmap
 impl Clone for ferrosys::apfs::ChunkGeometry
 impl Clone for ferrosys::apfs::CompressedFault
@@ -1318,6 +1321,7 @@ impl Copy for ferrosys::Usage
 impl Copy for ferrosys::apfs::BlockSize
 impl Copy for ferrosys::apfs::BlockZero
 impl Copy for ferrosys::apfs::Category
+impl Copy for ferrosys::apfs::CheckpointChoice
 impl Copy for ferrosys::apfs::ChunkBitmap
 impl Copy for ferrosys::apfs::ChunkGeometry
 impl Copy for ferrosys::apfs::CompressedFault
@@ -1612,6 +1616,7 @@ impl Debug for ferrosys::apfs::BlockSize
 impl Debug for ferrosys::apfs::BlockZero
 impl Debug for ferrosys::apfs::Category
 impl Debug for ferrosys::apfs::Checkpoint
+impl Debug for ferrosys::apfs::CheckpointChoice
 impl Debug for ferrosys::apfs::ChunkBitmap
 impl Debug for ferrosys::apfs::ChunkGeometry
 impl Debug for ferrosys::apfs::CompressedFault
@@ -1965,6 +1970,7 @@ impl Default for ferrosys::Synthesis
 impl Default for ferrosys::Timestamp
 impl Default for ferrosys::TreeBuilder
 impl Default for ferrosys::apfs::BlockSize
+impl Default for ferrosys::apfs::CheckpointChoice
 impl Default for ferrosys::apfs::Firmlinks
 impl Default for ferrosys::apfs::Limits
 impl Default for ferrosys::apfs::NameKind
@@ -2183,6 +2189,7 @@ impl Eq for ferrosys::apfs::BlockSize
 impl Eq for ferrosys::apfs::BlockZero
 impl Eq for ferrosys::apfs::Category
 impl Eq for ferrosys::apfs::Checkpoint
+impl Eq for ferrosys::apfs::CheckpointChoice
 impl Eq for ferrosys::apfs::ChunkBitmap
 impl Eq for ferrosys::apfs::ChunkGeometry
 impl Eq for ferrosys::apfs::CompressedFault
@@ -2755,6 +2762,7 @@ impl PartialEq for ferrosys::apfs::BlockSize
 impl PartialEq for ferrosys::apfs::BlockZero
 impl PartialEq for ferrosys::apfs::Category
 impl PartialEq for ferrosys::apfs::Checkpoint
+impl PartialEq for ferrosys::apfs::CheckpointChoice
 impl PartialEq for ferrosys::apfs::ChunkBitmap
 impl PartialEq for ferrosys::apfs::ChunkGeometry
 impl PartialEq for ferrosys::apfs::CompressedFault
@@ -4735,6 +4743,8 @@ pub ferrosys::apfs::Checkpoint::space_manager: u64
 pub ferrosys::apfs::Checkpoint::superblock: u64
 pub ferrosys::apfs::Checkpoint::volumes: Vec<VolumePlace>
 pub ferrosys::apfs::Checkpoint::xid: u64
+pub ferrosys::apfs::CheckpointChoice::AsMounted
+pub ferrosys::apfs::CheckpointChoice::Newest
 pub ferrosys::apfs::ChunkBitmap::block: u64
 pub ferrosys::apfs::ChunkBitmap::chunk: u64
 pub ferrosys::apfs::ChunkGeometry::blocks_per_chunk: u64
@@ -4874,6 +4884,7 @@ pub ferrosys::apfs::Node::inode: u64
 pub ferrosys::apfs::Node::link_size: Option<u64>
 pub ferrosys::apfs::Node::stream: Option<super::ondisk::DataStream>
 pub ferrosys::apfs::Node::value: super::ondisk::InodeValue
+pub ferrosys::apfs::OpenOptions::checkpoint: super::container::CheckpointChoice
 pub ferrosys::apfs::OpenOptions::common: crate::OpenOptions
 pub ferrosys::apfs::OpenOptions::snapshot: Option<Vec<u8>>
 pub ferrosys::apfs::OpenOptions::volume: Option<VolumeSelector>
@@ -4916,6 +4927,9 @@ pub ferrosys::apfs::ReadError::BadTree::block: u64
 pub ferrosys::apfs::ReadError::BadTree::fault: &'static str
 pub ferrosys::apfs::ReadError::BlockZeroDisagrees::block_zero: BlockZero
 pub ferrosys::apfs::ReadError::BlockZeroDisagrees::live: u64
+pub ferrosys::apfs::ReadError::CheckpointNotLoaded::block: u64
+pub ferrosys::apfs::ReadError::CheckpointNotLoaded::reason: &'static str
+pub ferrosys::apfs::ReadError::CheckpointNotLoaded::xid: u64
 pub ferrosys::apfs::ReadError::CheckpointPassedOver::block: u64
 pub ferrosys::apfs::ReadError::CheckpointPassedOver::live: u64
 pub ferrosys::apfs::ReadError::CheckpointPassedOver::reason: &'static str
@@ -7494,7 +7508,9 @@ pub fn ferrosys::apfs::Container::block_size(&self) -> u32 in impl<R: Read + See
 pub fn ferrosys::apfs::Container::block_zero(&self) -> BlockZero in impl<R: Read + Seek> ferrosys::apfs::Container<R>
 pub fn ferrosys::apfs::Container::checkpoint_address(&self) -> u64 in impl<R: Read + Seek> ferrosys::apfs::Container<R>
 pub fn ferrosys::apfs::Container::limits(&self) -> Limits in impl<R: Read + Seek> ferrosys::apfs::Container<R>
+pub fn ferrosys::apfs::Container::not_loaded(&self) -> Option<&'static str> in impl<R: Read + Seek> ferrosys::apfs::Container<R>
 pub fn ferrosys::apfs::Container::open(src: R) -> Result<Self, ReadError> in impl<R: Read + Seek> ferrosys::apfs::Container<R>
+pub fn ferrosys::apfs::Container::open_at(src: R, options: &OpenOptions, checkpoint: CheckpointChoice) -> Result<Self, ReadError> in impl<R: Read + Seek> ferrosys::apfs::Container<R>
 pub fn ferrosys::apfs::Container::open_with(src: R, options: &OpenOptions) -> Result<Self, ReadError> in impl<R: Read + Seek> ferrosys::apfs::Container<R>
 pub fn ferrosys::apfs::Container::passed_over(&self) -> &[PassedOver] in impl<R: Read + Seek> ferrosys::apfs::Container<R>
 pub fn ferrosys::apfs::Container::policy(&self) -> ReadPolicy in impl<R: Read + Seek> ferrosys::apfs::Container<R>
@@ -7524,6 +7540,7 @@ pub fn ferrosys::apfs::Node::change_time(&self) -> Timestamp
 pub fn ferrosys::apfs::Node::metadata(&self) -> Metadata
 pub fn ferrosys::apfs::Node::modify_time(&self) -> Timestamp
 pub fn ferrosys::apfs::Node::size(&self) -> u64
+pub fn ferrosys::apfs::OpenOptions::checkpoint(self, checkpoint: CheckpointChoice) -> Self
 pub fn ferrosys::apfs::OpenOptions::common(self, common: crate::OpenOptions) -> Self
 pub fn ferrosys::apfs::OpenOptions::snapshot(self, name: Vec<u8>) -> Self
 pub fn ferrosys::apfs::OpenOptions::volume(self, selector: VolumeSelector) -> Self

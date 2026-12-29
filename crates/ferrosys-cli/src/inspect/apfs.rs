@@ -131,6 +131,8 @@ struct Described {
     block_count: u64,
     /// The transaction of the checkpoint the container is read at.
     xid: u64,
+    /// Why macOS does not load that checkpoint, where `--newest-checkpoint` chose one it does not.
+    not_loaded: Option<&'static str>,
     /// Newer checkpoints opening passed over because a write did not finish them.
     passed_over: usize,
     /// How block zero's copy of the container superblock stands to the live one.
@@ -162,6 +164,7 @@ impl Described {
             block_size: sb.block_size,
             block_count: sb.block_count,
             xid: container.xid(),
+            not_loaded: container.not_loaded(),
             passed_over: container.passed_over().len(),
             block_zero: container.block_zero(),
             features: [
@@ -273,6 +276,9 @@ fn table(described: &Described) -> String {
     line("Block count:", described.block_count.to_string());
     line("Block size:", described.block_size.to_string());
     line("Transaction:", described.xid.to_string());
+    if let Some(why) = described.not_loaded {
+        line("Checkpoint:", format!("not one macOS loads: {why}"));
+    }
     // Block zero holding an older transaction than the live checkpoint is a container a
     // driver did not unmount cleanly, as a checkpoint a write did not finish is.
     let dirty =
@@ -422,6 +428,9 @@ fn json(described: &Described) -> String {
     c.u64("block_count", described.block_count);
     c.u64("block_size", u64::from(described.block_size));
     c.u64("transaction", described.xid);
+    if let Some(why) = described.not_loaded {
+        c.str("checkpoint_not_loaded", why);
+    }
     c.u64("checkpoints_passed_over", described.passed_over as u64);
     c.str("block_zero", &described.block_zero.to_string());
     c.u64("max_volumes", u64::from(described.max_volumes));

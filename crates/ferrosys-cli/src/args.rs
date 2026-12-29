@@ -556,9 +556,24 @@ pub struct FamilyChoice {
     /// The byte of the superblock copy an ext filesystem is opened by, from its first byte.
     /// `None` opens by the first superblock.
     pub superblock: Option<u64>,
+    /// Read an APFS container at its newest whole checkpoint, whether macOS loads it or not.
+    pub newest_checkpoint: bool,
 }
 
 impl FamilyChoice {
+    /// Whether `name` is an option this holds.
+    fn is_one(name: &str) -> bool {
+        [
+            "volume",
+            "snapshot",
+            "charset",
+            "no-replay",
+            "superblock",
+            "newest-checkpoint",
+        ]
+        .contains(&name)
+    }
+
     /// The option that chose a volume or a snapshot of one, where either did.
     pub fn volume_option(&self) -> Option<&'static str> {
         if self.volume.is_some() {
@@ -570,8 +585,7 @@ impl FamilyChoice {
         }
     }
 
-    /// Read `--volume`, `--snapshot`, `--charset`, `--no-replay` or `--superblock`, which `name`
-    /// is.
+    /// Read the option `name` is, one of those [`is_one`](Self::is_one) takes.
     fn take(
         &mut self,
         args: &mut Args,
@@ -579,9 +593,14 @@ impl FamilyChoice {
         flag: &str,
         attached: Option<OsString>,
     ) -> Result<(), UsageError> {
-        if name == "no-replay" {
+        let alone = match name {
+            "no-replay" => Some(&mut self.no_replay),
+            "newest-checkpoint" => Some(&mut self.newest_checkpoint),
+            _ => None,
+        };
+        if let Some(given) = alone {
             Args::no_value(flag, attached)?;
-            self.no_replay = true;
+            *given = true;
             return Ok(());
         }
         let value = args.value(flag, attached)?;
@@ -2293,8 +2312,8 @@ fn inspect(args: &mut Args) -> Result<Command, UsageError> {
                         Args::no_value(&flag, attached)?;
                         return Ok(Command::Help(Topic::Inspect));
                     }
-                    "volume" | "snapshot" | "charset" | "no-replay" | "superblock" => {
-                        choice.take(args, &name, &flag, attached)?;
+                    name if FamilyChoice::is_one(name) => {
+                        choice.take(args, name, &flag, attached)?;
                     }
                     "offset" | "length" | "partition" | "block-size" => {
                         region.take(args, &name, &flag, attached)?;
@@ -2662,8 +2681,8 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
                     "offset" | "length" | "partition" | "block-size" => {
                         region.take(args, &name, &flag, attached)?;
                     }
-                    "volume" | "snapshot" | "charset" | "no-replay" | "superblock" => {
-                        choice.take(args, &name, &flag, attached)?;
+                    name if FamilyChoice::is_one(name) => {
+                        choice.take(args, name, &flag, attached)?;
                     }
                     "to-tar" => to_tar = Some(Stream::from_value(args.value(&flag, attached)?)),
                     "to-dir" => to_dir = Some(PathBuf::from(args.value(&flag, attached)?)),

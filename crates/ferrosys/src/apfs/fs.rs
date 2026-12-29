@@ -54,8 +54,8 @@ use crate::{Limits, ReadPolicy};
 
 use super::btree::{self, Children, Order, Taken, TreeRoot};
 use super::container::{
-    Container, Expect, Place, ReadError, TREE_BLOCK, UnreadableVolume, VolumeEntry, Xid,
-    map_is_changing_encryption, map_is_reverting,
+    CheckpointChoice, Container, Expect, Place, ReadError, TREE_BLOCK, UnreadableVolume,
+    VolumeEntry, Xid, map_is_changing_encryption, map_is_reverting,
 };
 use super::decmpfs::{self, ChunkError, Layout};
 use super::names;
@@ -96,7 +96,7 @@ impl std::fmt::Display for VolumeSelector {
 }
 
 /// How to open a volume: where the container begins, how strictly it is read, what one read
-/// may allocate, and which volume.
+/// may allocate, which volume, and at which checkpoint.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 #[non_exhaustive]
 pub struct OpenOptions {
@@ -108,16 +108,20 @@ pub struct OpenOptions {
     pub volume: Option<VolumeSelector>,
     /// The snapshot of that volume to read, by name, or [`None`] for the volume as it is.
     pub snapshot: Option<Vec<u8>>,
+    /// Which of the container's checkpoints to read, where the newest is one macOS does not load.
+    pub checkpoint: CheckpointChoice,
 }
 
 impl OpenOptions {
-    /// The first volume, at the start of the source, strictly, with the default limits.
+    /// The first volume, at the start of the source and at the checkpoint macOS mounts, strictly,
+    /// with the default limits.
     #[must_use]
     pub const fn new() -> Self {
         Self {
             common: crate::OpenOptions::new(),
             volume: None,
             snapshot: None,
+            checkpoint: CheckpointChoice::AsMounted,
         }
     }
 
@@ -139,6 +143,13 @@ impl OpenOptions {
     #[must_use]
     pub fn snapshot(mut self, name: Vec<u8>) -> Self {
         self.snapshot = Some(name);
+        self
+    }
+
+    /// Read the container at the checkpoint `checkpoint` chooses.
+    #[must_use]
+    pub fn checkpoint(mut self, checkpoint: CheckpointChoice) -> Self {
+        self.checkpoint = checkpoint;
         self
     }
 }
@@ -378,7 +389,7 @@ impl<R: Read + Seek> Reader<R> {
     ///
     /// # Errors
     ///
-    /// Whatever [`Container::open_with`] refuses; [`ReadError::NoSuchVolume`] where no volume
+    /// Whatever [`Container::open_at`] refuses; [`ReadError::NoSuchVolume`] where no volume
     /// answers the selection; for a selected volume whose superblock could not be read, why
     /// ([`Container::unreadable_volumes`]); and for the selected volume, [`ReadError::Encrypted`],
     /// [`ReadError::EncryptionChanging`], [`ReadError::RevertPending`] where the volume or its
@@ -387,7 +398,7 @@ impl<R: Read + Seek> Reader<R> {
     /// [`ReadError::UnhashedNames`], and under a strict policy whatever a read of every node
     /// of the volume's object map refuses.
     pub fn open_with(src: R, options: &OpenOptions) -> Result<Self, ReadError> {
-        let container = Container::open_with(src, &options.common)?;
+        let container = Container::open_at(src, &options.common, options.checkpoint)?;
         let volume = select(
             container.volumes(),
             container.unreadable_volumes(),
@@ -7959,6 +7970,103 @@ mod tests {
         let reader = Reader::open(Cursor::new(image)).expect("opens");
         assert_eq!(reader.container().xid(), XID + 1);
         assert_eq!(reader.container().passed_over(), []);
+    }
+
+    /// `image` read at its newest whole checkpoint, under `policy`.
+    fn at_the_newest(
+        image: &[u8],
+        policy: ReadPolicy,
+    ) -> Result<Reader<Cursor<Vec<u8>>>, ReadError> {
+        let options = OpenOptions::new()
+            .common(crate::OpenOptions::new().policy(policy))
+            .checkpoint(CheckpointChoice::Newest);
+        Reader::open_with(Cursor::new(image.to_vec()), &options)
+    }
+
+    #[test]
+    fn the_newest_checkpoint_is_read_where_it_is_asked_for_and_macos_loads_an_older_one() {
+        use crate::apfs::container::{
+            EPHEMERAL_DAMAGED, OBJECT_MAP_DAMAGED, QUEUE_LIMITS, VOLUME_DAMAGED,
+        };
+        let not_loaded = |reason| ReadError::CheckpointNotLoaded {
+            block: DESC_BASE + 3,
+            xid: XID + 1,
+            reason,
+        };
+        // What no file is read through: every file is there at the newest state.
+        let mut manager = with_its_own_objects(XID + 1);
+        damage(&mut manager, LATER[0]);
+        let limits = after_a_newer_checkpoint(Some(2));
+        for (image, reason) in [(manager, EPHEMERAL_DAMAGED), (limits, QUEUE_LIMITS)] {
+            assert_eq!(
+                at_the_newest(&image, ReadPolicy::Strict).err(),
+                Some(not_loaded(reason))
+            );
+            let mut reader = at_the_newest(&image, ReadPolicy::Lenient).expect("opens");
+            assert_eq!(reader.container().xid(), XID + 1);
+            assert_eq!(reader.container().not_loaded(), Some(reason));
+            assert_eq!(reader.container().passed_over(), []);
+            assert_eq!(kept(&reader), [DESC_BASE + 3]);
+            read_whole(&mut reader).expect("every file reads");
+            assert_eq!(kept(&reader), [DESC_BASE + 3], "and nothing else is met");
+            let said = not_loaded(reason).to_string();
+            let report = reader.scan();
+            let found = report.anomalies().iter().filter(|a| a.detail == said);
+            assert_eq!(found.count(), 1, "{:?}", report.anomalies());
+        }
+
+        // What the files are read through still fails, and names itself.
+        for (at, reason) in [
+            (LATER[1], OBJECT_MAP_DAMAGED),
+            (LATER[2], OBJECT_MAP_DAMAGED),
+            (LATER[3], VOLUME_DAMAGED),
+        ] {
+            let mut image = with_its_own_objects(XID + 1);
+            damage(&mut image, at);
+            assert_eq!(
+                at_the_newest(&image, ReadPolicy::Strict).err(),
+                Some(not_loaded(reason))
+            );
+            assert!(matches!(
+                at_the_newest(&image, ReadPolicy::Lenient),
+                Err(ReadError::BadChecksum { block, .. }) if block == at
+            ));
+        }
+    }
+
+    #[test]
+    fn asking_for_the_newest_checkpoint_changes_nothing_where_macos_loads_it() {
+        for policy in [ReadPolicy::Strict, ReadPolicy::Lenient] {
+            let sound = with_its_own_objects(XID + 1);
+            let reader = at_the_newest(&sound, policy).expect("opens");
+            assert_eq!(reader.container().xid(), XID + 1);
+            assert_eq!(reader.container().not_loaded(), None);
+            assert!(reader.passed_deviations().is_empty());
+
+            // One a write cut short is no whole checkpoint, and the one before it is the newest.
+            let mut cut_short = after_a_newer_checkpoint(None);
+            cut_short[(DESC_BASE + 2) as usize * BLOCK + 100] ^= 1;
+            let reader = at_the_newest(&cut_short, policy).expect("opens");
+            assert_eq!(reader.container().xid(), XID);
+            assert_eq!(reader.container().not_loaded(), None);
+            assert_eq!(reader.container().passed_over().len(), 1);
+        }
+
+        // Of two at the newest transaction, the one macOS loads is read, and the other is named.
+        let mut image = with_its_own_objects(XID);
+        damage(&mut image, forge::SPACE_MANAGER_AT);
+        let reader = at_the_newest(&image, ReadPolicy::Lenient).expect("opens");
+        assert_eq!(reader.container().checkpoint_address(), DESC_BASE + 3);
+        assert_eq!(reader.container().not_loaded(), None);
+        // Block zero is a copy of the other's superblock, so it is named beside it.
+        assert_eq!(kept(&reader), [0, DESC_BASE + 1]);
+
+        // Where it loads neither, the lower slot's is read, and both are said.
+        damage(&mut image, LATER[0]);
+        let reader = at_the_newest(&image, ReadPolicy::Lenient).expect("opens");
+        assert_eq!(reader.container().checkpoint_address(), DESC_BASE + 1);
+        assert!(reader.container().not_loaded().is_some());
+        assert_eq!(kept(&reader), [DESC_BASE + 3, DESC_BASE + 1]);
     }
 
     #[test]

@@ -541,7 +541,8 @@ pub(super) fn classify(err: &ReadError) -> (Category, Severity, Option<u64>) {
         ReadError::BlockZeroDisagrees { .. } => {
             (Category::Checkpoint, Severity::Integrity, Some(0))
         }
-        ReadError::CheckpointPassedOver { block, .. } => {
+        ReadError::CheckpointPassedOver { block, .. }
+        | ReadError::CheckpointNotLoaded { block, .. } => {
             (Category::Checkpoint, Severity::Integrity, Some(*block))
         }
         ReadError::BadExtent { block, .. } => (Category::Record, Severity::Structural, *block),
