@@ -771,6 +771,11 @@ pub enum ExtractMode {
         /// The one inode whose names are listed, or `None` for every name in the tree.
         inode: Option<InodeId>,
     },
+    /// List the names in an ext filesystem's directory blocks that no inode leads to.
+    LostNames {
+        /// Report as JSON rather than as text.
+        json: bool,
+    },
     /// Record the tree, and the bytes it is read from, in a manifest, or hold the run to one.
     Manifest(ManifestRequest),
 }
@@ -996,7 +1001,7 @@ pub enum UsageError {
     /// `extract` was told to produce nothing, or more than one thing.
     #[error(
         "extract: give exactly one of --to-tar, --to-dir, --cat, --cat-inode, --stat, \
-         --stat-inode, --list, --list-inode, --manifest, or --check-manifest"
+         --stat-inode, --list, --list-inode, --lost-names, --manifest, or --check-manifest"
     )]
     ExtractMode,
     /// `--skip-privileged` was given to an extract that writes no tree it could apply to.
@@ -1006,7 +1011,7 @@ pub enum UsageError {
     #[error("extract: --skip-unsupported applies to --to-dir")]
     SkipUnsupportedWithoutDir,
     /// `--json` was given to an extract that produces bytes, which have no JSON form.
-    #[error("extract: --json applies to --list and --stat")]
+    #[error("extract: --json applies to --list, --stat and --lost-names")]
     JsonWithoutReport,
     /// `--deleted` was given with an option that names one node, by a path or by its number.
     #[error(
@@ -1024,6 +1029,12 @@ pub enum UsageError {
     /// `--deleted` and `--unreached` were given together.
     #[error("extract: --deleted and --unreached each name the tree to read; give one")]
     UnreachedWithDeleted,
+    /// `--lost-names` was given with an option that names or chooses a tree.
+    #[error(
+        "extract: --lost-names lists names that are in no tree, so --deleted, --unreached and \
+         --paths-from do not go with it"
+    )]
+    LostNamesWithTree,
     /// `--paths-from` was given with an option that names one node of its own.
     #[error(
         "extract: --paths-from chooses what of a tree is read, so it applies to --list, --to-tar, \
@@ -1112,8 +1123,8 @@ pub enum UsageError {
     },
     /// `--max-file-bytes` was given to an extract that reads no file.
     #[error(
-        "extract: --max-file-bytes bounds a file that is read, and --stat and --list without \
-         --digest read none"
+        "extract: --max-file-bytes bounds a file that is read, and --stat, --lost-names and --list \
+         without --digest read none"
     )]
     FileBytesWithoutFile,
     /// `--assume-owner` or `--assume-modes` was given to an extract that writes one file's bytes.
@@ -2673,6 +2684,7 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
     let mut strict = false;
     let mut deleted = false;
     let mut unreached = false;
+    let mut lost_names = false;
     let mut bad_ranges: Option<PathBuf> = None;
     let mut paths_from: Option<Stream> = None;
     let mut synthesis = Synthesis::new();
@@ -2799,6 +2811,10 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
                         Args::no_value(&flag, attached)?;
                         unreached = true;
                     }
+                    "lost-names" => {
+                        Args::no_value(&flag, attached)?;
+                        lost_names = true;
+                    }
                     "bad-ranges" => {
                         let path = args.value(&flag, attached)?;
                         bad_ranges = Some(file_alone(CMD, "--bad-ranges", path)?);
@@ -2892,6 +2908,8 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
     // bytes, one path's metadata, or a listing, or the run writes a manifest or holds the
     // image to one, and the tool is told which.
     let mode = match (to_tar, to_dir, cat, stat, list, manifest) {
+        (None, None, None, None, false, None) if lost_names => ExtractMode::LostNames { json },
+        _ if lost_names => return Err(UsageError::ExtractMode),
         (Some(stream), None, None, None, false, None) => ExtractMode::ToTar(stream),
         (None, Some(path), None, None, false, None) => ExtractMode::ToDir {
             path,
@@ -2920,7 +2938,12 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
     }
     // JSON is a rendering of a report, so it goes with the two modes that produce one. A
     // tar stream and a file's bytes are not reports and have no JSON form.
-    if json && !matches!(mode, ExtractMode::List { .. } | ExtractMode::Stat { .. }) {
+    if json
+        && !matches!(
+            mode,
+            ExtractMode::List { .. } | ExtractMode::Stat { .. } | ExtractMode::LostNames { .. }
+        )
+    {
         return Err(UsageError::JsonWithoutReport);
     }
     // A digest is recorded by a manifest, or by a body file, which has a field for the MD5 and
@@ -2966,6 +2989,7 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
         && matches!(
             mode,
             ExtractMode::Stat { .. }
+                | ExtractMode::LostNames { .. }
                 | ExtractMode::List {
                     form: Listing::Text | Listing::Json | Listing::Bodyfile { md5: false },
                     ..
@@ -2974,9 +2998,9 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
     {
         return Err(UsageError::FileBytesWithoutFile);
     }
-    // An assumed owner or mode is reported or written beside a name, and one file's bytes have
-    // neither.
-    if assumed && matches!(mode, ExtractMode::Cat(_)) {
+    // An assumed owner or mode is reported or written beside a file, and one file's bytes have
+    // neither, and nor has a name that is all there is of one.
+    if assumed && matches!(mode, ExtractMode::Cat(_) | ExtractMode::LostNames { .. }) {
         return Err(UsageError::AssumedWithoutMetadata);
     }
     // So with a clock, which is of an entry's times.
@@ -3006,6 +3030,11 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
     // a deleted entry held is not one a path resolves.
     if deleted && matches!(mode, ExtractMode::Cat(_) | ExtractMode::Stat { .. }) {
         return Err(UsageError::DeletedWithPath);
+    }
+    if matches!(mode, ExtractMode::LostNames { .. })
+        && (deleted || unreached || paths_from.is_some())
+    {
+        return Err(UsageError::LostNamesWithTree);
     }
     // A list of paths is of a tree, and these name the one node they are of.
     if paths_from.is_some()
@@ -3064,6 +3093,38 @@ mod tests {
     /// A path asked for by `--cat`.
     fn cat(path: &[u8]) -> ExtractMode {
         ExtractMode::Cat(Asked::Path(path.to_vec()))
+    }
+
+    #[test]
+    fn lost_names_is_a_mode_of_its_own_and_goes_with_no_tree() {
+        for (text, json) in [("--lost-names", false), ("--json --lost-names", true)] {
+            match line(&format!("extract a.img --superblock 8192 {text}")) {
+                Ok(Command::Extract(a)) => assert_eq!(a.mode, ExtractMode::LostNames { json }),
+                other => panic!("{text}: {other:?}"),
+            }
+        }
+        let refused =
+            |more: &str| line(&format!("extract a.img --lost-names {more}")).expect_err("refused");
+        for more in [
+            "--list",
+            "--to-tar -",
+            "--cat /a",
+            "--stat /a",
+            "--manifest -",
+        ] {
+            assert_eq!(refused(more), UsageError::ExtractMode, "{more}");
+        }
+        for more in ["--deleted", "--unreached", "--paths-from x"] {
+            assert_eq!(refused(more), UsageError::LostNamesWithTree, "{more}");
+        }
+        for (more, error) in [
+            ("--bodyfile", UsageError::BodyfileWithoutList),
+            ("--max-file-bytes 1M", UsageError::FileBytesWithoutFile),
+            ("--max-total-bytes 1M", UsageError::TotalBytesWithoutTree),
+            ("--assume-owner 1:1", UsageError::AssumedWithoutMetadata),
+        ] {
+            assert_eq!(refused(more), error, "{more}");
+        }
     }
 
     #[test]

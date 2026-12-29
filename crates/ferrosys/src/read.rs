@@ -79,7 +79,10 @@ use crate::tree::{Attributes, Bound, Child, FsTree, NodeKind, TreeEntry, TreeErr
 use crate::xattr::Xattr;
 
 mod copies;
+mod lost_names;
 pub use copies::{CopiedFilesystem, SuperblockCopies, superblock_copies};
+use lost_names::Claims;
+pub use lost_names::{LostBlock, LostName, LostNames};
 mod unreached;
 pub use unreached::{Unreached, UnreachedNode, UnreachedTop};
 
@@ -739,6 +742,8 @@ struct MappedBlocks<'a> {
     /// The cluster the last block of data is in. Two runs of one file are in one cluster where
     /// they are neighbours in it.
     last: Option<u64>,
+    /// Where each block the map names is kept, for a walk that asks which blocks are a file's.
+    claims: Option<&'a mut Claims>,
 }
 
 impl MappedBlocks<'_> {
@@ -762,12 +767,18 @@ impl MappedBlocks<'_> {
     fn hold_own(&mut self, block: u64) {
         self.hold(block, 1);
         self.clusters = self.clusters.saturating_add(1);
+        if let Some(claims) = &mut self.claims {
+            claims.maps.push(block);
+        }
     }
 
     /// Hold the `len` blocks from `start` to being none of the filesystem's own.
     fn hold(&mut self, start: u64, len: u64) {
         if self.met.is_none() {
             self.met = self.structures.first_in(start..start.saturating_add(len));
+        }
+        if let Some(claims) = &mut self.claims {
+            claims.add(start, len);
         }
     }
 }
@@ -1088,6 +1099,69 @@ fn index_count_offset(logical: u64, root_indexed: bool, interior: &HashSet<u64>)
     } else {
         None
     }
+}
+
+/// A directory block's checksum as it is stored, and the runs of bytes it covers, in the order it
+/// covers them.
+type DirBlockChecksum<'b> = (u32, [&'b [u8]; 3]);
+
+/// The checksum the directory block `block` stores, with what it covers, or `None` for a block too short to hold one. `count_offset` is where a hash-tree index
+/// block keeps its entry count, and `None` for a block of entries.
+///
+/// # Errors
+///
+/// [`ReadError::Parse`] for an index block whose count or limit puts what is covered, or the
+/// checksum, past the block.
+fn dir_block_checksum(
+    block: &[u8],
+    count_offset: Option<usize>,
+) -> Result<Option<DirBlockChecksum<'_>>, ReadError> {
+    let Some(count_offset) = count_offset else {
+        if block.len() < DIR_TAIL_LEN + 4 {
+            return Ok(None);
+        }
+        let covered = &block[..block.len() - DIR_TAIL_LEN];
+        return Ok(Some((get_u32(block, block.len() - 4), [covered, &[], &[]])));
+    };
+    let limit = usize::from(get_u16(block, count_offset));
+    let count = usize::from(get_u16(block, count_offset + 2));
+    let covered = count_offset + DX_ENTRY_LEN * count;
+    let tail = dx_tail_offset(count_offset, limit);
+    // The checksum sits in the last word of the `DX_TAIL_LEN`-byte tail, read
+    // at `tail + 4` as bytes [tail+4, tail+8), so the block must reach
+    // `tail + DX_TAIL_LEN`. A stored `limit` or `count` that puts either past
+    // the block is a fault, not a block to wave through: a tail that cannot be
+    // placed fails verification, and a clean answer here would leave every byte of
+    // the block unverified — the one corruption
+    // shape this pass would otherwise never speak to, since the fields that
+    // place the tail are inside what the checksum covers.
+    if covered > block.len() || tail + DX_TAIL_LEN > block.len() {
+        let (field, value) = if tail + DX_TAIL_LEN > block.len() {
+            ("limit", limit)
+        } else {
+            ("count", count)
+        };
+        return Err(ReadError::Parse(ParseError::InvalidField {
+            structure: "DxCountLimit",
+            field,
+            value: value as u64,
+        }));
+    }
+    // The tail is folded as its own bytes up to `dt_checksum`, then four
+    // zeros standing in for that field. Only the checksum word is treated as
+    // absent; `dt_reserved` before it is covered as it lies on disk, so an
+    // image that leaves anything there still verifies. That is why this is not
+    // one of `csum`'s shared recipes: the writer folds the tail it wrote, and
+    // one function could not be both without rejecting healthy foreign images.
+    const ABSENT: [u8; DX_TAIL_LEN - DX_CHECKSUM_OFFSET] = [0; DX_TAIL_LEN - DX_CHECKSUM_OFFSET];
+    Ok(Some((
+        get_u32(block, tail + DX_CHECKSUM_OFFSET),
+        [
+            &block[..covered],
+            &block[tail..tail + DX_CHECKSUM_OFFSET],
+            &ABSENT,
+        ],
+    )))
 }
 
 /// How many bytes of the extent node in `block` a read of it rests on: its header and the
@@ -1506,6 +1580,16 @@ fn anomaly_at_inode(err: &ReadError, ino: u32) -> Anomaly {
 fn redirect_block_ref(a: &mut Anomaly, err: &ReadError, category: Category) {
     if matches!(err, ReadError::OutOfRange { what: "block", .. }) {
         a.category = category;
+    }
+}
+
+/// What a map that does not read is a fault of: the extent tree of `inode`, or, for a classic
+/// map, the inode itself.
+fn map_category(inode: &Inode) -> Category {
+    if inode.flags.contains(InodeFlags::EXTENTS) {
+        Category::ExtentTree
+    } else {
+        Category::Inode
     }
 }
 
@@ -5682,35 +5766,32 @@ impl<R: Read + Seek> Reader<R> {
                 return;
             }
         };
-        let wide = self.desc_size() >= GroupDescriptor::SIZE_64;
-        let fold = |c: u32| if wide { c } else { c & 0xffff };
-
-        if self.is_earlier(g) {
-            // A copy's checksums are of the bitmaps as they were, so what is asked is that each
-            // reads.
-            if let Err(fault) = self.block(desc.block_bitmap) {
-                faults.push(fault);
-            }
-        } else if desc.flags & BG_BLOCK_UNINIT == 0 {
-            let len = recipe::block_bitmap_len(self.bitmap_bits_per_group());
-            match self.block(desc.block_bitmap) {
-                Ok(bmp) => {
-                    let computed = fold(recipe::bitmap(csum, &bmp[..len.min(bmp.len())]));
-                    if computed != desc.block_bitmap_csum {
-                        faults.push(ReadError::ChecksumMismatch {
-                            object: "block bitmap",
-                            index: u64::from(g),
-                            stored: desc.block_bitmap_csum,
-                            computed,
-                        });
-                    }
-                }
-                Err(e) => faults.push(e),
-            }
+        if let Err(fault) = self.block_bitmap_holds(g, &desc, csum) {
+            faults.push(fault);
         }
         if let Err(fault) = self.inode_bitmap_holds(g, &desc, csum) {
             faults.push(fault);
         }
+    }
+
+    /// Hold the block bitmap of group `g`, whose descriptor is `desc`, to the checksum the
+    /// descriptor records of it. One the descriptor marks uninitialized is not read, and one
+    /// whose descriptor is a copy's is only read, since the checksum is of the bitmap as it was.
+    fn block_bitmap_holds(
+        &mut self,
+        g: u32,
+        desc: &GroupDescriptor,
+        csum: &Crc32c,
+    ) -> Result<(), ReadError> {
+        let len = recipe::block_bitmap_len(self.bitmap_bits_per_group());
+        self.bitmap_holds(
+            g,
+            desc,
+            BG_BLOCK_UNINIT,
+            ("block bitmap", desc.block_bitmap, desc.block_bitmap_csum),
+            len,
+            csum,
+        )
     }
 
     /// Hold the inode bitmap of group `g`, whose descriptor is `desc`, to the checksum the
@@ -5722,20 +5803,44 @@ impl<R: Read + Seek> Reader<R> {
         desc: &GroupDescriptor,
         csum: &Crc32c,
     ) -> Result<(), ReadError> {
+        let len = recipe::inode_bitmap_len(self.sb.inodes_per_group);
+        self.bitmap_holds(
+            g,
+            desc,
+            BG_INODE_UNINIT,
+            ("inode bitmap", desc.inode_bitmap, desc.inode_bitmap_csum),
+            len,
+            csum,
+        )
+    }
+
+    /// What [`block_bitmap_holds`](Self::block_bitmap_holds) and
+    /// [`inode_bitmap_holds`](Self::inode_bitmap_holds) each ask of one bitmap: `bitmap` is what
+    /// it is called, the block it is in and the checksum the descriptor records, `uninit` the
+    /// flag that marks it uninitialized, and `len` how many of its bytes the checksum covers.
+    fn bitmap_holds(
+        &mut self,
+        g: u32,
+        desc: &GroupDescriptor,
+        uninit: u16,
+        bitmap: (&'static str, u64, u32),
+        len: usize,
+        csum: &Crc32c,
+    ) -> Result<(), ReadError> {
+        let (object, block, stored) = bitmap;
         if self.is_earlier(g) {
-            return self.block(desc.inode_bitmap).map(|_| ());
+            return self.block(block).map(|_| ());
         }
-        if desc.flags & BG_INODE_UNINIT != 0 {
+        if desc.flags & uninit != 0 {
             return Ok(());
         }
-        let bmp = self.block(desc.inode_bitmap)?;
-        let len = recipe::inode_bitmap_len(self.sb.inodes_per_group);
+        let bmp = self.block(block)?;
         let computed = recipe::bitmap(csum, &bmp[..len.min(bmp.len())]);
         let wide = self.desc_size() >= GroupDescriptor::SIZE_64;
         check_checksum(
-            "inode bitmap",
+            object,
             u64::from(g),
-            desc.inode_bitmap_csum,
+            stored,
             if wide { computed } else { computed & 0xffff },
         )
     }
@@ -5915,55 +6020,11 @@ impl<R: Read + Seek> Reader<R> {
         count_offset: Option<usize>,
         csum: &Crc32c,
     ) -> Result<(), ReadError> {
-        match count_offset {
-            None => {
-                if block.len() < DIR_TAIL_LEN + 4 {
-                    return Ok(());
-                }
-                let covered = block.len() - DIR_TAIL_LEN;
-                let computed = csum.crc32c(base, &block[..covered]);
-                let stored = get_u32(block, block.len() - 4);
-                check_checksum("directory block", phys, stored, computed)?;
-            }
-            Some(count_offset) => {
-                let limit = usize::from(get_u16(block, count_offset));
-                let count = usize::from(get_u16(block, count_offset + 2));
-                let covered = count_offset + DX_ENTRY_LEN * count;
-                let tail = dx_tail_offset(count_offset, limit);
-                // The checksum sits in the last word of the `DX_TAIL_LEN`-byte tail, read
-                // at `tail + 4` as bytes [tail+4, tail+8), so the block must reach
-                // `tail + DX_TAIL_LEN`. A stored `limit` or `count` that puts either past
-                // the block is a fault, not a block to wave through: a tail that cannot be
-                // placed fails verification, and a clean answer here would leave every byte of
-                // the block unverified — the one corruption
-                // shape this pass would otherwise never speak to, since the fields that
-                // place the tail are inside what the checksum covers.
-                if covered > block.len() || tail + DX_TAIL_LEN > block.len() {
-                    let (field, value) = if tail + DX_TAIL_LEN > block.len() {
-                        ("limit", limit)
-                    } else {
-                        ("count", count)
-                    };
-                    return Err(ReadError::Parse(ParseError::InvalidField {
-                        structure: "DxCountLimit",
-                        field,
-                        value: value as u64,
-                    }));
-                }
-                // The tail is folded as its own bytes up to `dt_checksum`, then four
-                // zeros standing in for that field. Only the checksum word is treated as
-                // absent; `dt_reserved` before it is covered as it lies on disk, so an
-                // image that leaves anything there still verifies. That is why this is not
-                // one of `csum`'s shared recipes: the writer folds the tail it wrote, and
-                // one function could not be both without rejecting healthy foreign images.
-                let mut c = csum.crc32c(base, &block[..covered]);
-                c = csum.crc32c(c, &block[tail..tail + DX_CHECKSUM_OFFSET]);
-                c = csum.crc32c(c, &[0u8; DX_TAIL_LEN - DX_CHECKSUM_OFFSET]);
-                let stored = get_u32(block, tail + 4);
-                check_checksum("directory block", phys, stored, c)?;
-            }
-        }
-        Ok(())
+        let Some((stored, covered)) = dir_block_checksum(block, count_offset)? else {
+            return Ok(());
+        };
+        let computed = covered.iter().fold(base, |c, part| csum.crc32c(c, part));
+        check_checksum("directory block", phys, stored, computed)
     }
 
     /// Verify the `h_checksum` of an inode's external attribute block, if it has one.
@@ -7121,6 +7182,7 @@ impl<R: Read + Seek> Reader<R> {
             data: 0,
             clusters: 0,
             last: None,
+            claims: None,
         };
         // The attribute block is the inode's as a block its map names is.
         if inode.file_acl != 0 {
@@ -8551,12 +8613,7 @@ impl<R: Read + Seek> Reader<R> {
                 (fault, anomaly)
             }
             Err(fault) => {
-                let owner = if inode.flags.contains(InodeFlags::EXTENTS) {
-                    Category::ExtentTree
-                } else {
-                    Category::Inode
-                };
-                let anomaly = anomaly_in_mapping(&fault, inode.number, owner);
+                let anomaly = anomaly_in_mapping(&fault, inode.number, map_category(inode));
                 (fault, anomaly)
             }
         };

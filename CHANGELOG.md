@@ -21,6 +21,12 @@ additions.
   that any sink takes. `Unreached::held` counts the inodes in use whose record holds, so a
   filesystem with nothing unreached is told from one whose inodes are all lost, and `extract` says
   which it is.
+- `extract` takes `--lost-names`, which lists the names left in an ext filesystem's directory
+  blocks where the inodes that led to them are lost. Each name has the inode number it led to, its
+  type, its block, and the directory it was in where that is known. No content is read, and the
+  standard error says that the names cannot be checked. `--json` gives the same as a document.
+- `ext::Reader::lost_names` is the same in the library. It gives an `ext::LostNames`, whose `search`
+  finds each `ext::LostBlock` and whose `names` gives what one holds.
 - `inspect` and `extract` take `--newest-checkpoint`, which reads an APFS container at its newest
   whole checkpoint where macOS mounts an older one. Damage to the space manager, the reaper or a
   free queue costs no file, so the newest state may read in full. A run at a checkpoint macOS does

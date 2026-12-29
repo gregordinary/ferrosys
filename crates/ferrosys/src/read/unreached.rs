@@ -41,7 +41,7 @@ use crate::fidelity::{Property, Synthesis};
 use crate::finding::{Family, PassedDeviations};
 use crate::model::ROOT_INO;
 use crate::number_set::NumberSet;
-use crate::ondisk::{Inode, InodeFlags, get_u32};
+use crate::ondisk::{GOOD_OLD_FIRST_INODE, Inode, InodeFlags, get_u32};
 use crate::part::TreePart;
 use crate::policy::MAX_PATH;
 use crate::source::Metadata;
@@ -116,7 +116,7 @@ struct Survey {
 }
 
 /// What an inode-table slot holds.
-enum Slot {
+pub(super) enum Slot {
     /// Zeros: an inode no file was given.
     Empty,
     /// A record that holds.
@@ -135,7 +135,7 @@ struct Listed {
 
 /// Whether `err` is the source failing to be read, which says nothing of the filesystem and
 /// stops a read under either policy.
-fn is_source(err: &ReadError) -> bool {
+pub(super) fn is_source(err: &ReadError) -> bool {
     err.anomaly().category == Category::Source
 }
 
@@ -166,7 +166,7 @@ impl<R: Read + Seek> Reader<R> {
     }
 
     /// What the slot of inode `number` holds.
-    fn slot(&mut self, number: u32) -> Result<Slot, ReadError> {
+    pub(super) fn slot(&mut self, number: u32) -> Result<Slot, ReadError> {
         let raw = match self.inode_raw(number) {
             Ok(raw) => raw,
             Err(e) if is_source(&e) => return Err(e),
@@ -395,71 +395,24 @@ impl Survey {
         // The inodes in use by their own records whose bitmap says otherwise, or says nothing.
         let mut marked_free = NumberSet::new();
         let mut unmarked = NumberSet::new();
-        // The groups the source has room for, and two more as a scan allows.
-        let blocks = reader.source_len() / reader.block_size as u64;
-        let room = blocks / u64::from(reader.sb.blocks_per_group.max(1)) + 2;
-        let groups = u64::from(reader.group_count()).min(room) as u32;
-        for group in 0..groups {
-            let marks = match reader.group_marks(group)? {
-                Some(marks) => marks,
-                None => continue,
-            };
-            let first = u64::from(group) * u64::from(reader.sb.inodes_per_group) + 1;
-            let judged: Vec<u32> = match &marks {
-                Marks::Vouched(numbers) => numbers.clone(),
-                Marks::Read { slots, .. } | Marks::Unknown { slots } => (first
-                    ..first + u64::from(*slots))
-                    .map_while(|number| u32::try_from(number).ok())
-                    .take_while(|&number| number <= reader.sb.inodes_count)
-                    .collect(),
-            };
-            for number in judged {
-                if !reader.is_ordinary(number) {
-                    continue;
-                }
-                let marked = marks.of(number);
-                let slot = reader.slot(number)?;
-                // What the slot of an inode in use holds decides what the tree is made of, and so
-                // does one that nothing else says is free.
-                if marked != Some(false) || matches!(slot, Slot::Held(_)) {
-                    let names = matches!(&slot, Slot::Held(inode) if is_dir(inode));
-                    reader.hold_inode_record(number, names, None)?;
-                }
-                match slot {
-                    Slot::Held(inode) if inode.flags.contains(InodeFlags::EA_INODE) => {}
-                    Slot::Held(inode) if inode.links_count == 0 => {
-                        survey.unlinked += u64::from(marked == Some(true));
-                    }
-                    Slot::Held(inode) => {
-                        survey.held.insert(number);
-                        if is_dir(&inode) {
-                            directories.insert(number);
-                        }
-                        match marked {
-                            Some(true) => {}
-                            Some(false) => _ = marked_free.insert(number),
-                            None => _ = unmarked.insert(number),
-                        }
-                    }
-                    Slot::Empty if marked == Some(true) => {
-                        survey.unread += 1;
-                        let fault = ReadError::BadInodeType {
-                            inode: number,
-                            file_type: 0,
-                        };
-                        reader.pass_at(fault, number)?;
-                    }
-                    Slot::Empty => {}
-                    // A slot the bitmap marks free holds what was left there. One the bitmap
-                    // says nothing of holds bytes that were an inode, or were written over one.
-                    Slot::Broken(fault) if marked != Some(false) => {
-                        survey.unread += 1;
-                        reader.pass_at(fault, number)?;
-                    }
-                    Slot::Broken(_) => {}
-                }
+        survey.unread = reader.each_held(&mut |inode, marked| {
+            if inode.flags.contains(InodeFlags::EA_INODE) {
+                return;
             }
-        }
+            if inode.links_count == 0 {
+                survey.unlinked += u64::from(marked == Some(true));
+                return;
+            }
+            survey.held.insert(inode.number);
+            if is_dir(inode) {
+                directories.insert(inode.number);
+            }
+            match marked {
+                Some(true) => {}
+                Some(false) => _ = marked_free.insert(inode.number),
+                None => _ = unmarked.insert(inode.number),
+            }
+        })?;
 
         let marked = |number: u32| {
             if marked_free.contains(number) {
@@ -502,7 +455,7 @@ impl Survey {
         }
         while let Some(number) = stack.pop() {
             for entry in self.names_of(reader, number, &mut spent)?.names {
-                if self.leads(reader, &entry)? {
+                if reader.leads(&self.held, &entry)? {
                     named.insert(entry.inode);
                     if directories.contains(entry.inode) && self.reached.insert(entry.inode) {
                         stack.push(entry.inode);
@@ -525,7 +478,7 @@ impl Survey {
             }
             let mut below = Vec::new();
             for entry in listed.names {
-                if entry.inode != number && self.leads(reader, &entry)? {
+                if entry.inode != number && reader.leads(&self.held, &entry)? {
                     named.insert(entry.inode);
                     if directories.contains(entry.inode) && !self.reached.contains(entry.inode) {
                         below.push(entry.inode);
@@ -584,21 +537,6 @@ impl Survey {
         let inode = reader.inode(number)?;
         reader.held_names(&inode, spent)
     }
-
-    /// Whether `entry` leads to an inode in use of the type the entry records.
-    fn leads<R: Read + Seek>(
-        &self,
-        reader: &mut Reader<R>,
-        entry: &Entry,
-    ) -> Result<bool, ReadError> {
-        if !self.held.contains(entry.inode) {
-            return Ok(false);
-        }
-        let mode = reader.inode(entry.inode)?.mode;
-        Ok(reader
-            .entry_type_fault(entry.inode, entry.file_type, mode)
-            .is_none())
-    }
 }
 
 /// What a group's inode bitmap says, and how far it is believed.
@@ -624,6 +562,101 @@ impl Marks {
 }
 
 impl<R: Read + Seek> Reader<R> {
+    /// The groups the source has room for, and two more as a scan allows.
+    pub(super) fn groups_in_reach(&self) -> u32 {
+        let blocks = self.source_len() / self.block_size as u64;
+        let room = blocks / u64::from(self.sb.blocks_per_group.max(1)) + 2;
+        u64::from(self.group_count()).min(room) as u32
+    }
+
+    /// Read each slot of the inode tables that may hold an inode a path leads to, and hand `held`
+    /// every record that holds, with whether the group's bitmap marks it in use. Answers how many
+    /// may have been in use and have no record that holds, each of which is kept as a deviation.
+    pub(super) fn each_held(
+        &mut self,
+        held: &mut dyn FnMut(&Inode, Option<bool>),
+    ) -> Result<u64, ReadError> {
+        let mut unread = 0;
+        for group in 0..self.groups_in_reach() {
+            let marks = match self.group_marks(group)? {
+                Some(marks) => marks,
+                None => continue,
+            };
+            let first = u64::from(group) * u64::from(self.sb.inodes_per_group) + 1;
+            let judged: Vec<u32> = match &marks {
+                Marks::Vouched(numbers) => numbers.clone(),
+                Marks::Read { slots, .. } | Marks::Unknown { slots } => (first
+                    ..first + u64::from(*slots))
+                    .map_while(|number| u32::try_from(number).ok())
+                    .take_while(|&number| number <= self.sb.inodes_count)
+                    .collect(),
+            };
+            for number in judged {
+                if !self.is_ordinary(number) {
+                    continue;
+                }
+                let marked = marks.of(number);
+                let slot = self.slot(number)?;
+                // What the slot of an inode in use holds decides what the tree is made of, and so
+                // does one that nothing else says is free.
+                if marked != Some(false) || matches!(slot, Slot::Held(_)) {
+                    let names = matches!(&slot, Slot::Held(inode) if is_dir(inode));
+                    self.hold_inode_record(number, names, None)?;
+                }
+                match slot {
+                    Slot::Held(inode) => held(&inode, marked),
+                    Slot::Empty if marked == Some(true) => {
+                        unread += 1;
+                        let fault = ReadError::BadInodeType {
+                            inode: number,
+                            file_type: 0,
+                        };
+                        self.pass_at(fault, number)?;
+                    }
+                    Slot::Empty => {}
+                    // A slot the bitmap marks free holds what was left there. One the bitmap
+                    // says nothing of holds bytes that were an inode, or were written over one.
+                    Slot::Broken(fault) if marked != Some(false) => {
+                        unread += 1;
+                        self.pass_at(fault, number)?;
+                    }
+                    Slot::Broken(_) => {}
+                }
+            }
+        }
+        Ok(unread)
+    }
+
+    /// The inodes the format keeps for itself, which [`each_held`](Self::each_held) leaves out.
+    pub(super) fn own_inodes(&self) -> Vec<u32> {
+        let first = self.sb.first_ino.min(GOOD_OLD_FIRST_INODE);
+        let mut own: Vec<u32> = (1..first).chain(self.own_past_the_first()).collect();
+        own.sort_unstable();
+        own.dedup();
+        own.retain(|&number| number != 0 && number != ROOT_INO);
+        own
+    }
+
+    /// The inodes the superblock names as the format's own, or zero for one it does not have.
+    fn own_past_the_first(&self) -> [u32; 3] {
+        [
+            self.sb.journal_inum,
+            self.sb.orphan_file_inum,
+            get_u32(&self.sb_raw, PROJECT_QUOTA_OFFSET),
+        ]
+    }
+
+    /// Whether `entry` leads to one of the inodes `held` that is of the type the entry records.
+    pub(super) fn leads(&mut self, held: &NumberSet, entry: &Entry) -> Result<bool, ReadError> {
+        if !held.contains(entry.inode) {
+            return Ok(false);
+        }
+        let mode = self.inode(entry.inode)?.mode;
+        Ok(self
+            .entry_type_fault(entry.inode, entry.file_type, mode)
+            .is_none())
+    }
+
     /// What the inode bitmap of group `group` says, or `None` for a group none of whose inodes
     /// were given out, or whose table no descriptor places.
     fn group_marks(&mut self, group: u32) -> Result<Option<Marks>, ReadError> {
@@ -676,12 +709,8 @@ impl<R: Read + Seek> Reader<R> {
     /// Whether inode `number` is one a path leads to where it is in use: the root, or one past
     /// those the format keeps for itself.
     fn is_ordinary(&self, number: u32) -> bool {
-        let own = [
-            self.sb.journal_inum,
-            self.sb.orphan_file_inum,
-            get_u32(&self.sb_raw, PROJECT_QUOTA_OFFSET),
-        ];
-        number == ROOT_INO || number >= self.sb.first_ino && !own.contains(&number)
+        number == ROOT_INO
+            || number >= self.sb.first_ino && !self.own_past_the_first().contains(&number)
     }
 }
 

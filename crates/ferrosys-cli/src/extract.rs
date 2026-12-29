@@ -97,6 +97,7 @@ mod deleted;
 mod exfat;
 mod ext;
 mod fat;
+mod lost_names;
 mod unreached;
 
 use std::collections::{HashMap, HashSet};
@@ -747,6 +748,9 @@ fn probe_with<R: FsTree, D: Describe<R>>(
         ExtractMode::Stat { target, .. } => {
             described_at(family, reader, target, synthesis).map(|_| ())
         }
+        // Every record the search rests on, and none of the blocks it reads: it meets nothing in
+        // those that a strict read refuses.
+        ExtractMode::LostNames { .. } => family.lost_names(reader).map(|_| ()),
         ExtractMode::Cat(target) => match file_at(family, reader, target)?.free {
             Some(inode) if policy == ReadPolicy::Strict => Err(Error::InodeNotInUse(inode)),
             _ => Ok(()),
@@ -985,6 +989,21 @@ pub trait Describe<R: FsTree> {
         xattrs: bool,
         visit: &mut Visit<'_, R>,
     ) -> Result<(), Error>;
+
+    /// The directory blocks no inode leads to, for the names in them. A family whose directories
+    /// are not kept in blocks of their own refuses the option.
+    fn lost_names<'r>(
+        &self,
+        reader: &'r mut R,
+    ) -> Result<ferrosys::ext::LostNames<'r, File>, Error> {
+        Err(Error::NotForFamily {
+            option: "--lost-names",
+            family: reader.family().as_str(),
+            reason: "it looks for the directory blocks of an ext filesystem, which are whole \
+                     without the directory's inode, and no other format keeps a directory's names \
+                     in such blocks",
+        })
+    }
 
     /// Add to a manifest's line for `node` what is known of it beyond what the tree says:
     /// nothing, unless a family's nodes hold more than one of a live tree.
@@ -1360,6 +1379,10 @@ where
                 noteln!("{}: no name leads to inode {inode}", crate::args::TOOL);
             }
             Ok(())
+        }
+        ExtractMode::LostNames { json } => {
+            let found = family.lost_names(reader)?;
+            to_stdout(|out| lost_names::write(found, json, how, out))
         }
         ExtractMode::Manifest(ref request) => {
             let from = Recording {

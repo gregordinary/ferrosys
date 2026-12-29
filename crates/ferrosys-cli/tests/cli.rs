@@ -13405,6 +13405,150 @@ fn extract_unreached_reads_what_a_lost_directory_held() {
     );
 }
 
+#[test]
+fn extract_lost_names_lists_what_directories_held_where_every_inode_is_lost() {
+    let dir = scratch();
+    let archive = write_archive(&dir);
+    let image = at(&dir, "whole.img");
+    assert_eq!(code(&format(&image, "32M", Some(&archive))), OK);
+    let i = image.to_str().expect("a text path");
+
+    // On a sound filesystem there is nothing to find, under either policy, and that is said.
+    for strict in [&[][..], &["--strict"]] {
+        let out = run(&[&["extract", i, "--lost-names"], strict].concat());
+        assert_eq!(code(&out), OK);
+        assert!(out.stdout.is_empty());
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            said.contains("which no inode in use leads to, holds a directory's names"),
+            "{said}"
+        );
+    }
+
+    // Each path of the whole filesystem, as its name, its inode, and its directory's.
+    let listed = String::from_utf8(ok(&["extract", i, "--list", "--json"])).expect("text");
+    let listed: serde_json::Value = serde_json::from_str(&listed).expect("a document");
+    let listed = listed["entries"].as_array().expect("entries");
+    let mut numbers = std::collections::HashMap::from([("", 2)]);
+    for entry in listed {
+        let path = entry["path"].as_str().expect("a path");
+        numbers.insert(path, entry["inode"].as_u64().expect("a number"));
+    }
+    let up = |path: &str| {
+        path.rsplit_once('/')
+            .expect("an absolute path")
+            .0
+            .to_string()
+    };
+    let mut expected: Vec<(String, u64, String, u64, u64)> = listed
+        .iter()
+        .map(|entry| {
+            let path = entry["path"].as_str().expect("a path");
+            let (above, name) = path.rsplit_once('/').expect("an absolute path");
+            let parent = if above.is_empty() {
+                2
+            } else {
+                numbers[&*up(above)]
+            };
+            (
+                name.to_string(),
+                numbers[path],
+                entry["type"].as_str().expect("a type").to_string(),
+                numbers[above],
+                parent,
+            )
+        })
+        .collect();
+    expected.sort_unstable();
+
+    let mut bytes = std::fs::read(&image).expect("read the image");
+    let table = inode_table_offset(&bytes);
+    let count = u32::from_le_bytes(bytes[1024..1028].try_into().expect("four bytes"));
+    bytes[table..table + count as usize * 256].fill(0xee);
+    let lost = at(&dir, "lost.img");
+    std::fs::write(&lost, bytes).expect("write");
+    let l = lost.to_str().expect("a text path");
+    let out = run(&["extract", l, "--lost-names", "--json"]);
+    assert_eq!(code(&out), DEVIATED);
+    let found: serde_json::Value = serde_json::from_slice(&out.stdout).expect("a document");
+    let names = found["names"].as_array().expect("names");
+    let mut said: Vec<(String, u64, String, u64, u64)> = names
+        .iter()
+        .map(|name| {
+            assert_eq!(name["inode_holds"], false);
+            assert_eq!(name["marked_in_use"], true);
+            (
+                name["name"].as_str().expect("a name").to_string(),
+                name["inode"].as_u64().expect("a number"),
+                name["type"].as_str().expect("a type").to_string(),
+                name["directory"].as_u64().expect("a number"),
+                name["parent"].as_u64().expect("a number"),
+            )
+        })
+        .collect();
+    said.sort_unstable();
+    assert_eq!(said, expected);
+    assert_eq!(found["lenient"], true);
+    assert_eq!(found["unsearched"], 0);
+    assert!(found["searched"].as_u64().expect("a count") > 0);
+
+    // The same by lines, and what is said of them all.
+    let out = run(&["extract", l, "--lost-names"]);
+    assert_eq!(code(&out), DEVIATED);
+    let rows = String::from_utf8(out.stdout).expect("text");
+    assert_eq!(rows.lines().count(), expected.len());
+    let row = |name: &str| {
+        let at = names.iter().find(|n| n["name"] == name).expect("the name");
+        let place = match (at["directory"].as_u64(), at["parent"].as_u64()) {
+            (Some(2), _) => "in the root".to_string(),
+            (Some(own), Some(2)) => format!("in inode {own}, which was in the root"),
+            (Some(own), Some(up)) => format!("in inode {own}, which was in inode {up}"),
+            other => panic!("{other:?}"),
+        };
+        format!(
+            "{:>10} {:<12} {name} ({place}; block {})",
+            at["inode"].as_u64().expect("a number"),
+            at["type"].as_str().expect("a type"),
+            at["block"]
+        )
+    };
+    for (name, ..) in &expected {
+        let row = row(name);
+        assert!(rows.lines().any(|line| line == row), "{row} in {rows}");
+    }
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        said.contains(&format!("{} names in ", expected.len())),
+        "{said}"
+    );
+    assert!(said.contains("the names were not checked"), "{said}");
+
+    // Every block in the list, and none is searched.
+    let list = at(&dir, "bad.txt");
+    std::fs::write(&list, format!("0 {} unread\n", u64::MAX)).expect("write");
+    let list = list.to_str().expect("a text path");
+    let out = run(&["extract", l, "--lost-names", "--bad-ranges", list]);
+    assert_eq!(code(&out), DEVIATED);
+    assert!(out.stdout.is_empty());
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("blocks were not searched"), "{said}");
+
+    // `--strict` refuses the damage, and another family has no such blocks.
+    let out = run(&["extract", l, "--lost-names", "--strict"]);
+    assert_eq!(code(&out), IMAGE_BAD);
+    let fat = at(&dir, "fat.img");
+    let f = fat.to_str().expect("a text path");
+    let id = ["--volume-id", "1234-5678", "--time", TIME, f];
+    ok(&[&["format", "-t", "fat16", "--size", "16M"][..], &id].concat());
+    let out = run(&["extract", f, "--lost-names"]);
+    assert_eq!(code(&out), OPERATIONAL);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        said.contains("--lost-names does not apply to a fat"),
+        "{said}"
+    );
+}
+
 /// A FAT32 volume, with where its tables and its clusters are, for a case that marks entries
 /// deleted and moves what they name.
 struct Fat32 {
@@ -14444,6 +14588,8 @@ fn every_read(family: &str, file: &str, out: &Path) -> Vec<Vec<String>> {
                 extract(&["--unreached", "--list", "--json"]);
                 extract(&["--unreached", "--to-tar", &tar]);
                 extract(&["--unreached", "--manifest", &manifest, "--force"]);
+                extract(&["--lost-names"]);
+                extract(&["--superblock", EXT_COPY, "--lost-names", "--json"]);
             }
             _ => {}
         }

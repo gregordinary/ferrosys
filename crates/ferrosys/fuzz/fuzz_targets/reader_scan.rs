@@ -124,6 +124,12 @@ fuzz_target!(|data: &[u8]| {
                 let _ = unreached.find(path);
             }
         }
+        // And the names in the blocks no inode leads to, which each inode's map is followed for.
+        if let Ok(mut lost) = reader.lost_names() {
+            for block in lost.search().unwrap_or_default() {
+                lost.names(&block).expect("a block a search found gives its names");
+            }
+        }
     }
 
     // The blocks as the image holds them, with a journal that needs recovery left unreplayed.
@@ -168,6 +174,7 @@ fuzz_target!(|data: &[u8]| {
             let _ = reader.verify_checksums();
             let _ = reader.walk();
             let _ = reader.unreached().map(|tree| tree.tops().len());
+            let _ = reader.lost_names().map(|mut lost| lost.search());
             for number in 0..64 {
                 let _ = reader.inode_allocation(number);
             }

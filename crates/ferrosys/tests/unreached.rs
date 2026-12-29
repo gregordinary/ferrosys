@@ -4,6 +4,9 @@
 //! directory's block, an inode, a block of the inode table, any block at all. What no path
 //! reaches afterwards is then the files whose way in went, each with the content and the
 //! metadata it had, under the names that are left.
+//!
+//! Where a directory's inode is what was lost, the names in its blocks are held to the ones the
+//! whole filesystem gives.
 #![cfg(feature = "ext")]
 
 mod util;
@@ -14,10 +17,10 @@ use std::path::Path;
 
 use ferrosys::ext::ondisk::InodeFlags;
 use ferrosys::ext::{
-    FormatOptions, OpenOptions, Profile, ReadError, ReadPolicy, Reader, Timestamp, TreeBuilder,
-    Unreached, format,
+    Checksummer, Compat, Crc32c, FormatOptions, LostBlock, OpenOptions, Profile, ReadError,
+    ReadPolicy, Reader, Timestamp, TreeBuilder, Unreached, format,
 };
-use ferrosys::{FsTree, Metadata, NodeKind, Synthesis, TreeEntry, TreeError};
+use ferrosys::{BadRanges, FsTree, Metadata, NodeKind, Synthesis, TreeEntry, TreeError};
 use util::{available, tool};
 
 /// What a lost byte holds.
@@ -341,17 +344,8 @@ fn a_lost_root_leaves_each_of_its_entries_under_its_number_and_all_below_under_t
 #[test]
 fn a_filesystem_whose_inode_tables_are_lost_holds_no_record() {
     for (what, image) in layouts() {
-        let mut reader = strict(&image).expect("open");
-        let sb = reader.superblock().clone();
-        let block = 1024usize << sb.log_block_size;
-        let table = sb.inodes_per_group as usize * usize::from(sb.inode_size);
         for fill in [LOST, 0] {
-            let mut damaged = image.clone();
-            for group in 0..reader.group_count() {
-                let desc = reader.group_descriptor(group).expect("a descriptor");
-                let at = desc.inode_table as usize * block;
-                damaged[at..at + table].fill(fill);
-            }
+            let damaged = without_tables(&image, fill);
             let mut reader = lenient(&damaged).expect("the superblock is whole");
             let tree = reader.unreached().expect("a lenient read");
             assert_eq!((tree.tops(), tree.held()), (&[][..], 0), "{what}");
@@ -861,4 +855,489 @@ fn a_file_deleted_while_it_was_open_is_counted_and_not_shown() {
         (tree.tops(), tree.unlinked(), tree.unread()),
         (&[][..], 1, 0)
     );
+}
+
+/// A name found in a directory block no inode leads to: the directory it was in, where that is
+/// known, the inode it led to, and itself.
+type Lost = (Option<u32>, u32, String);
+
+/// What `reader` finds of names no inode leads to, with the blocks that hold them. A name is
+/// found once.
+fn lost(reader: &mut Image<'_>) -> (Vec<LostBlock>, BTreeSet<Lost>) {
+    let mut tree = reader.lost_names().expect("a lenient read");
+    let blocks = tree.search().expect("a search");
+    let mut names = BTreeSet::new();
+    for block in &blocks {
+        let held = tree.names(block).expect("a block that was found");
+        assert!(!held.is_empty(), "{block:?} holds a name");
+        for name in held {
+            let text = String::from_utf8(name.name).expect("a name in ASCII");
+            let lost = (block.directory, name.inode, text);
+            assert!(names.insert(lost.clone()), "{lost:?} twice");
+        }
+    }
+    (blocks, names)
+}
+
+/// Every name the directories of a whole filesystem hold in blocks, with the number of the
+/// directory it is in.
+fn in_blocks(image: &[u8]) -> BTreeSet<Lost> {
+    let was = whole(image);
+    let mut out = BTreeSet::new();
+    for (&number, (paths, _)) in &was {
+        for path in paths.iter().filter(|path| !path.is_empty()) {
+            let (dir, name) = path.rsplit_once('/').expect("an absolute path");
+            let dir = format!("{dir}/");
+            if block_of(image, &dir).is_some() {
+                out.insert((Some(self::number(image, &dir)), number, name.to_string()));
+            }
+        }
+    }
+    out
+}
+
+/// `image` with every inode table filled with `fill`.
+fn without_tables(image: &[u8], fill: u8) -> Vec<u8> {
+    let mut reader = strict(image).expect("open");
+    let sb = reader.superblock().clone();
+    let table = sb.inodes_per_group as usize * usize::from(sb.inode_size);
+    let mut damaged = image.to_vec();
+    for group in 0..reader.group_count() {
+        let desc = reader.group_descriptor(group).expect("a descriptor");
+        let at = desc.inode_table as usize * (1024 << sb.log_block_size);
+        damaged[at..at + table].fill(fill);
+    }
+    damaged
+}
+
+#[test]
+fn a_sound_filesystem_with_nothing_deleted_has_no_lost_name() {
+    let mut images = layouts();
+    let encrypted = include_bytes!("fixtures/ext4-kernel-encrypt.sparse");
+    images.push(("a kernel's encrypt".to_string(), util::unsparse(encrypted)));
+    images.extend(clustered());
+    // A filesystem kept as a file in another has directory blocks of its own, which are a file's.
+    let inner = own(Profile::Ext4);
+    for profile in [Profile::Ext4, Profile::Ext2] {
+        let time = Timestamp::from_secs(1_700_000_000);
+        let mut options = FormatOptions::new([0x43; 16], time, [0u8; 16]).profile(profile);
+        options.feature = options.feature.with_block_size(1024);
+        let source =
+            TreeBuilder::new().file(b"/disk".to_vec(), inner.clone(), Metadata::new(0o600, time));
+        let outer = format(source, 40 << 20, options).expect("format");
+        images.push((format!("an image in a {profile:?}"), outer.into_bytes()));
+    }
+    for (what, image) in images {
+        let mut reader = strict(&image).expect("open");
+        let mut tree = reader
+            .lost_names()
+            .unwrap_or_else(|e| panic!("{what}: {e}"));
+        // What nothing claims is what the filesystem counts free, to the block. A cluster is
+        // given out whole, and what a file leaves of its last is nobody's.
+        let free = tree.reader().superblock().free_blocks_count;
+        if what.contains("bigalloc") {
+            assert!(tree.unclaimed() > free, "{what}");
+        } else {
+            assert_eq!(tree.unclaimed(), free, "{what}");
+        }
+        assert_eq!(tree.search().expect("a search"), [], "{what}");
+        assert_eq!(tree.unsearched(), 0, "{what}");
+        assert!(reader.passed_deviations().is_empty(), "{what}");
+    }
+}
+
+/// A filesystem that gives out its blocks four at a time, where `mke2fs` is here to make one.
+fn clustered() -> Option<(String, Vec<u8>)> {
+    let options = ["-t", "ext4", "-b", "4096", "-O", "bigalloc", "-C", "16384"];
+    available("mke2fs").then(|| {
+        let dir = tempfile::tempdir().expect("temp dir");
+        (format!("{options:?}"), mke2fs(dir.path(), &options))
+    })
+}
+
+#[test]
+fn every_name_is_found_where_the_inode_tables_are_lost() {
+    for (what, image) in layouts().into_iter().chain(clustered()) {
+        let sealed = strict(&image).expect("open").feature().has_metadata_csum();
+        let expected = in_blocks(&image);
+        assert!(!expected.is_empty(), "{what}");
+        for fill in [LOST, 0] {
+            let damaged = without_tables(&image, fill);
+            let mut reader = lenient(&damaged).expect("the superblock is whole");
+            let (blocks, mut found) = lost(&mut reader);
+            if !sealed {
+                // Nothing in a later block of a directory says whose it is.
+                let known: BTreeMap<(u32, String), Option<u32>> = expected
+                    .iter()
+                    .map(|(dir, number, name)| ((*number, name.clone()), *dir))
+                    .collect();
+                found = found
+                    .into_iter()
+                    .map(|(dir, number, name)| {
+                        let was = known.get(&(number, name.clone())).copied().flatten();
+                        (dir.or(was), number, name)
+                    })
+                    .collect();
+            }
+            assert!(found == expected, "{what}: {found:?}");
+            let mut tree = reader.lost_names().expect("a lenient read");
+            for block in &blocks {
+                let names = tree.names(block).expect("the block");
+                assert!(names.iter().all(|name| !name.inode_holds), "{what}");
+                assert_eq!(block.marked_in_use, Some(true), "{what}: {block:?}");
+                assert_eq!(block.parent.is_some(), block.directory.is_some(), "{what}");
+            }
+            assert!(!reader.passed_deviations().is_empty(), "{what}");
+            // A strict read refuses what a lenient one went past.
+            let mut reader = strict(&damaged).expect("open");
+            assert!(reader.lost_names().is_err(), "{what}");
+        }
+    }
+}
+
+#[test]
+fn a_lost_directory_gives_its_names_and_its_parent_and_the_files_they_lead_to_still_hold() {
+    for (what, image) in layouts() {
+        let was = in_blocks(&image);
+        for (&number, (paths, holds)) in &whole(&image) {
+            let path = format!("{}/", paths[0]);
+            if !holds.starts_with("Directory") || block_of(&image, &path).is_none() {
+                continue;
+            }
+            let damaged = lose(&image, record(&image, number));
+            let mut reader = lenient(&damaged).expect("open");
+            let (blocks, found) = lost(&mut reader);
+            let expected: BTreeSet<Lost> = was
+                .iter()
+                .filter(|(dir, ..)| *dir == Some(number))
+                .cloned()
+                .collect();
+            let names = |set: &BTreeSet<Lost>| -> BTreeSet<(u32, String)> {
+                set.iter().map(|(_, n, name)| (*n, name.clone())).collect()
+            };
+            assert_eq!(names(&found), names(&expected), "{what}: {path}");
+            let parent = match paths[0].rsplit_once('/') {
+                Some((up, _)) => self::number(&image, &format!("{up}/")),
+                None => 2,
+            };
+            for block in blocks.iter().filter(|block| block.directory.is_some()) {
+                assert_eq!(block.directory, Some(number), "{what}: {path}");
+                assert_eq!(block.parent, Some(parent), "{what}: {path}");
+            }
+            let mut tree = reader.lost_names().expect("a lenient read");
+            for block in &blocks {
+                for name in tree.names(block).expect("the block") {
+                    assert!(name.inode_holds, "{what}: {path}{name:?}");
+                }
+            }
+        }
+    }
+}
+
+/// An ext4 whose root holds one directory, of several blocks and with no index.
+fn long(profile: Profile) -> Vec<u8> {
+    let time = Timestamp::from_secs(1_700_000_000);
+    let mut options = FormatOptions::new([0x44; 16], time, [0u8; 16]).profile(profile);
+    options.feature = options.feature.with_block_size(1024);
+    options.feature.compat = options.feature.compat.without(Compat::DIR_INDEX);
+    let mut source = TreeBuilder::new().directory(b"/long".to_vec(), Metadata::new(0o755, time));
+    for i in 0..60 {
+        let path = format!("/long/{i:02}-{}", "n".repeat(60)).into_bytes();
+        source = source.file(path, vec![1; 10], Metadata::new(0o644, time));
+    }
+    let image = format(source, 16 << 20, options).expect("format");
+    image.into_bytes()
+}
+
+/// Give inode `number` of `image` the record `change` makes of its own, under a checksum that
+/// holds.
+fn rewrite(image: &mut [u8], number: u32, change: impl FnOnce(&mut [u8])) {
+    let at = record(image, number);
+    let sb = strict(image).expect("open").superblock().clone();
+    let raw = &mut image[at];
+    change(raw);
+    raw[0x7c..0x7e].fill(0);
+    raw[0x82..0x84].fill(0);
+    let csum = Crc32c::new(&sb.uuid);
+    let seed = csum.crc32c(csum.base_seed(), &number.to_le_bytes());
+    let sum = csum
+        .crc32c(csum.crc32c(seed, &raw[0x64..0x68]), raw)
+        .to_le_bytes();
+    raw[0x7c..0x7e].copy_from_slice(&sum[..2]);
+    raw[0x82..0x84].copy_from_slice(&sum[2..]);
+}
+
+#[test]
+fn a_block_a_directory_does_not_map_is_its_own_by_the_seed_of_its_checksum() {
+    let image = long(Profile::Ext4);
+    let directory = number(&image, "/long");
+    // The directory as one block, by a record that holds.
+    let mut damaged = image.clone();
+    rewrite(&mut damaged, directory, |raw| {
+        raw[4..8].copy_from_slice(&1024u32.to_le_bytes());
+        // The first extent's length, past the header and its logical block.
+        raw[0x28 + 12 + 4..][..2].copy_from_slice(&1u16.to_le_bytes());
+    });
+    let mut reader = strict(&damaged).expect("open");
+    let (blocks, found) = lost(&mut reader);
+    assert!(blocks.len() > 3, "{blocks:?}");
+    for block in &blocks {
+        assert_eq!((block.directory, block.parent), (Some(directory), None));
+    }
+    let left = whole(&damaged).len() - 1;
+    assert_eq!(found.len() + left, whole(&image).len() - 1);
+
+    // A byte of one of them changed, and it is a directory's block still and not that one's.
+    let at = blocks[0].block as usize * 1024 + 9;
+    damaged[at] ^= 1;
+    let mut reader = strict(&damaged).expect("open");
+    let (again, _) = lost(&mut reader);
+    assert_eq!(again.len(), blocks.len());
+    assert_eq!(again[0].directory, None);
+    assert_eq!(again[1..], blocks[1..]);
+}
+
+#[test]
+fn a_block_that_is_not_whole_as_a_directorys_gives_no_name() {
+    for profile in [Profile::Ext4, Profile::Ext2] {
+        let image = own(profile);
+        let block = first_block(&image, "/a");
+        let damaged = lose(&image, record(&image, number(&image, "/a")));
+        let one = entry_at(&image, "/a", "one");
+        type Change = fn(&mut [u8]);
+        let changes: [(&str, usize, Change); 6] = [
+            ("a record that does not frame", one, |raw| raw[4] = 9),
+            ("an inode past the last", one, |raw| raw[3] = 0x7f),
+            ("a name with a separator in it", one, |raw| raw[8] = b'/'),
+            ("a type the format does not define", one, |raw| raw[7] = 9),
+            ("a second entry that is not `..`", block.start + 12, |raw| {
+                raw[8] = b'x'
+            }),
+            ("no tail", block.end - 12, |raw| raw[7] = 0),
+        ];
+        let find = |image: &[u8]| lost(&mut lenient(image).expect("open")).1.len();
+        assert_eq!(find(&damaged), 3);
+        for (what, at, change) in changes {
+            // A filesystem without checksums has no tail to miss.
+            if what == "no tail" && profile == Profile::Ext2 {
+                continue;
+            }
+            let mut damaged = damaged.clone();
+            change(&mut damaged[at..]);
+            assert_eq!(find(&damaged), 0, "{profile:?}: {what}");
+        }
+    }
+}
+
+/// A lenient reader of `image` told that the ranges `bad` are not the medium's own.
+fn told<'a>(image: &'a [u8], bad: &[(u64, u64)]) -> Image<'a> {
+    let list: String = bad
+        .iter()
+        .map(|(offset, length)| format!("{offset} {length} unread\n"))
+        .collect();
+    let options = OpenOptions::new()
+        .policy(ReadPolicy::Lenient)
+        .bad_ranges(BadRanges::parse(list.as_bytes()).expect("a list"));
+    Reader::open_with(Cursor::new(image), &options).expect("open")
+}
+
+#[test]
+fn a_lost_block_says_what_the_bitmap_says_of_it() {
+    for profile in [Profile::Ext4, Profile::Ext2] {
+        let image = own(profile);
+        let damaged = lose(&image, record(&image, number(&image, "/a")));
+        let block = first_block(&image, "/a").start / 1024;
+        let mut reader = strict(&image).expect("open");
+        let bitmap = reader.group_descriptor(0).expect("group 0").block_bitmap as usize * 1024;
+        let mut cleared = damaged.clone();
+        cleared[bitmap + (block - 1) / 8] &= !(1 << ((block - 1) % 8));
+        let marked = |image: &[u8], bad: &[(u64, u64)]| {
+            let mut reader = told(image, bad);
+            let (blocks, _) = lost(&mut reader);
+            assert_eq!(blocks.len(), 1);
+            blocks[0].marked_in_use
+        };
+        assert_eq!(marked(&damaged, &[]), Some(true), "{profile:?}");
+        // One that does not hold to its checksum says nothing, and nor does one that was not read.
+        let sealed = profile == Profile::Ext4;
+        assert_eq!(marked(&cleared, &[]), (!sealed).then_some(false));
+        assert_eq!(marked(&damaged, &[(bitmap as u64, 512)]), None);
+    }
+    // One bit of a bitmap is a cluster's, and the last block here is in one that is free.
+    if let Some((_, mut image)) = clustered() {
+        let block = first_block(&image, "/d0");
+        let last = image.len() - block.len();
+        image.copy_within(block, last);
+        let (blocks, _) = lost(&mut strict(&image).expect("open"));
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].marked_in_use, Some(false));
+    }
+}
+
+#[test]
+fn a_block_in_a_listed_range_is_left_out_and_counted() {
+    let image = own(Profile::Ext4);
+    let damaged = lose(&image, record(&image, number(&image, "/a")));
+    let block = first_block(&image, "/a");
+    let mut reader = told(&damaged, &[(block.end as u64 - 1, 1)]);
+    let mut tree = reader.lost_names().expect("a lenient read");
+    assert_eq!(tree.search().expect("a search"), []);
+    assert_eq!(tree.unsearched(), 1);
+}
+
+#[test]
+fn a_deleted_directory_of_an_ext2_is_found_though_its_inode_keeps_its_map() {
+    // What a deletion leaves: no link, a time of deletion, and the bits of both bitmaps clear.
+    let image = own(Profile::Ext2);
+    let directory = number(&image, "/a/b/c");
+    let mut damaged = image.clone();
+    let at = record(&image, directory).start;
+    damaged[at + 0x1a..at + 0x1c].fill(0);
+    damaged[at + 0x14..at + 0x18].fill(1);
+    let desc = strict(&image)
+        .expect("open")
+        .group_descriptor(0)
+        .expect("group 0");
+    let block = first_block(&image, "/a/b/c").start / 1024 - 1;
+    for (bitmap, bit) in [
+        (desc.block_bitmap, block),
+        (desc.inode_bitmap, directory as usize - 1),
+    ] {
+        damaged[bitmap as usize * 1024 + bit / 8] &= !(1 << (bit % 8));
+    }
+    let (blocks, found) = lost(&mut lenient(&damaged).expect("open"));
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].marked_in_use, Some(false));
+    let three = number(&image, "/a/b/c/three");
+    let expected = (Some(directory), three, "three".to_string());
+    assert_eq!(found, BTreeSet::from([expected]));
+}
+
+#[test]
+fn the_journal_is_not_searched_though_its_inode_is_lost() {
+    // Directory blocks as a kernel logged them, which the journal of this one still holds.
+    let image = util::unsparse(KERNEL_USED);
+    let sb = strict(&image).expect("open").superblock().clone();
+    assert_eq!((sb.journal_inum, sb.jnl_backup_type), (8, 1));
+    let expected = in_blocks(&image);
+    let damaged = without_tables(&image, LOST);
+    assert_eq!(lost(&mut lenient(&damaged).expect("open")).1, expected);
+
+    // With the superblock's copy of its map gone as well, they are searched, and say more.
+    let mut forgotten = damaged.clone();
+    let sum = 0x400 + 0x3fc;
+    forgotten[0x400 + 0xfd] = 0;
+    let csum = Crc32c::new(&sb.uuid).crc32c(!0, &forgotten[0x400..sum]);
+    forgotten[sum..sum + 4].copy_from_slice(&csum.to_le_bytes());
+    let mut reader = lenient(&forgotten).expect("open");
+    let mut tree = reader.lost_names().expect("a lenient read");
+    let more = tree.search().expect("a search").len();
+    let mut reader = lenient(&damaged).expect("open");
+    let mut tree = reader.lost_names().expect("a lenient read");
+    assert!(more > tree.search().expect("a search").len());
+}
+
+#[test]
+fn a_name_whose_inode_is_of_another_type_by_now_leads_to_nothing_that_holds() {
+    let image = own(Profile::Ext4);
+    let mut damaged = lose(&image, record(&image, number(&image, "/a")));
+    // The entry of `/a/one`, a file, as a directory's.
+    damaged[entry_at(&image, "/a", "one") + 7] = 2;
+    let mut reader = lenient(&damaged).expect("open");
+    let mut tree = reader.lost_names().expect("a lenient read");
+    let blocks = tree.search().expect("a search");
+    let held: BTreeMap<String, bool> = tree
+        .names(&blocks[0])
+        .expect("the block")
+        .into_iter()
+        .map(|name| {
+            (
+                String::from_utf8(name.name).expect("ASCII"),
+                name.inode_holds,
+            )
+        })
+        .collect();
+    let expected = [("b", true), ("link", true), ("one", false)];
+    assert_eq!(
+        held,
+        expected.map(|(name, held)| (name.to_string(), held)).into()
+    );
+}
+
+#[test]
+fn a_map_that_does_not_read_or_was_read_from_a_listed_range_is_said() {
+    // `/a/b/two` is seventy blocks, so an ext2 maps the ones past the twelfth by a block.
+    let image = own(Profile::Ext2);
+    let at = record(&image, number(&image, "/a/b/two")).start + 0x28 + 12 * 4;
+    let map = u32::from_le_bytes(image[at..at + 4].try_into().expect("four bytes")) as usize * 1024;
+
+    let mut reader = told(&image, &[(map as u64 + 40, 4)]);
+    let mut tree = reader.lost_names().expect("a lenient read");
+    assert_eq!(tree.search().expect("a search"), []);
+    let said: Vec<String> = reader
+        .passed_deviations()
+        .bad_records()
+        .map(|finding| finding.to_string())
+        .collect();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("the map of the file's blocks"), "{said:?}");
+
+    let mut damaged = image.clone();
+    damaged[map + 40..map + 44].fill(0x7f);
+    assert!(strict(&damaged).expect("open").lost_names().is_err());
+    let mut reader = lenient(&damaged).expect("open");
+    let free = reader.superblock().free_blocks_count;
+    // The blocks past the one that does not read are nobody's, and none is a directory's.
+    let mut tree = reader.lost_names().expect("a lenient read");
+    assert!(tree.unclaimed() > free);
+    assert_eq!(tree.search().expect("a search"), []);
+    assert!(!reader.passed_deviations().is_empty());
+}
+
+#[test]
+fn a_block_of_a_group_whose_bitmap_was_never_written_is_one_that_was_given_up() {
+    if !available("mke2fs") {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut image = mke2fs(dir.path(), &["-t", "ext4", "-b", "1024", "-g", "1024"]);
+    let mut reader = strict(&image).expect("open");
+    let group = (0..reader.group_count())
+        .rfind(|&group| reader.group_descriptor(group).expect("a descriptor").flags & 2 != 0)
+        .expect("a group with no bitmap yet");
+    let table = reader.group_descriptor(0).expect("group 0").inode_table as usize;
+    // A directory an earlier filesystem left in the last block but one of the group.
+    let left = 1 + (group as usize + 1) * 1024 - 2;
+    let block = first_block(&image, "/d0");
+    image.copy_within(block.clone(), left * 1024);
+    let (blocks, _) = lost(&mut strict(&image).expect("open"));
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].block, left as u64);
+    assert_eq!(blocks[0].marked_in_use, Some(false));
+
+    // One of the filesystem's own structures is no place for a directory, whatever it holds.
+    image[left * 1024..][..1024].fill(0);
+    image.copy_within(block, (table + 40) * 1024);
+    let (blocks, _) = lost(&mut lenient(&image).expect("open"));
+    assert_eq!(blocks, []);
+}
+
+#[test]
+fn an_image_cut_short_is_searched_as_far_as_it_goes() {
+    let image = own(Profile::Ext2);
+    let damaged = lose(&image, record(&image, number(&image, "/a")));
+    let (whole, _) = lost(&mut lenient(&damaged).expect("open"));
+    assert_eq!(whole.len(), 1);
+    // To the middle of a block, past every directory and the first group's structures.
+    let end = damaged.len() - (1 << 20) + 300;
+    let (cut, _) = lost(&mut lenient(&damaged[..end]).expect("open"));
+    assert_eq!(cut, whole);
+
+    // A bitmap the source stops short of says nothing of its group's blocks, and hides none.
+    let past = (image.len() / 1024 - 10) as u32;
+    let mut damaged = damaged;
+    damaged[2048..2052].copy_from_slice(&past.to_le_bytes());
+    let (cut, _) = lost(&mut lenient(&damaged[..end]).expect("open"));
+    assert_eq!(cut.len(), 1);
+    assert_eq!((cut[0].block, cut[0].marked_in_use), (whole[0].block, None));
 }

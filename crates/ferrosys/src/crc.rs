@@ -81,6 +81,24 @@ pub(crate) fn update(tables: &Tables, seed: u32, data: &[u8]) -> u32 {
     crc
 }
 
+/// The CRC state before `data`, where `state` is the one after it: [`update`] undone.
+///
+/// A step of [`update`] over one byte shifts the state a byte along and folds in the entry of
+/// the first table that the byte chose. The shift leaves the most significant byte zero, and no
+/// two of that table's entries share theirs, since the polynomial has a constant term. So that
+/// byte of the state names the entry, and the entry gives back what was shifted out.
+#[cfg(any(test, feature = "ext"))]
+pub(crate) fn unwind(tables: &Tables, state: u32, data: &[u8]) -> u32 {
+    let mut entry_of = [0u8; 256];
+    for (index, entry) in (0..=u8::MAX).zip(&tables[0]) {
+        entry_of[(entry >> 24) as usize] = index;
+    }
+    data.iter().rev().fold(state, |state, &byte| {
+        let index = entry_of[(state >> 24) as usize];
+        ((state ^ tables[0][usize::from(index)]) << 8) | u32::from(index ^ byte)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -212,6 +230,23 @@ mod tests {
             let whole = update(tables, !0, b"ferrosys");
             let split = update(tables, update(tables, !0, b"ferro"), b"sys");
             assert_eq!(whole, split);
+        }
+    }
+
+    #[test]
+    fn a_state_unwound_over_what_it_was_folded_over_is_the_one_it_began_at() {
+        for (name, _, tables) in CRCS {
+            for len in [0, 1, 2, 7, 8, 9, 63, 1012, 4084] {
+                let data = noise(len, 0x9e37_79b9 ^ len as u64);
+                for seed in [0, 1, !0, 0x8000_0000, 0x1234_5678] {
+                    let state = update(tables, seed, &data);
+                    assert_eq!(
+                        unwind(tables, state, &data),
+                        seed,
+                        "{name} over {len} bytes"
+                    );
+                }
+            }
         }
     }
 }

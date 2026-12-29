@@ -2321,7 +2321,60 @@ In a JSON listing, an inode that nothing names has an `unreached` object. It has
 
 If the tree has nothing in it, the standard error says which of two causes it was. One is that every
 inode with a valid record has a path, as on a sound filesystem. The other is that no record is
-valid, for example because the inode tables are overwritten. No file can be found this way then.
+valid, for example because the inode tables are overwritten. No file can be found this way then, but
+its name can be left. The next section shows how to look for it.
+
+### Lost names
+
+If the inodes of an ext filesystem are overwritten, its files can't be found. The blocks of its
+directories can still be there, with every name in them. `--lost-names` looks for those blocks and
+lists the names:
+
+```console
+ferrosys extract damaged.img --lost-names
+```
+
+```text
+        12 directory    photos (in the root; block 1295)
+        31 file         notes.txt (in the root; block 1295)
+        14 file         barn.jpg (in inode 12, which was in the root; block 9511)
+        15 file         gate.jpg (in inode 12, which was in the root; block 9511)
+```
+
+Each row has the inode number that the name led to, the type, and the name. The part in parentheses
+says where the name was. To put a path together, look for the directory's inode number among the
+names. Here inode 12 is `photos`, so `barn.jpg` was `/photos/barn.jpg`.
+
+This tells you what the filesystem had, and it doesn't recover any content. The names are also
+weaker evidence than those in a directory that a path reaches:
+
+- **The names aren't checked**. A directory block's checksum depends on the directory's inode, which
+  is lost. The run only takes a block that is whole as a directory's, with valid inode numbers,
+  names and types.
+- **Some can be old**. A deleted directory leaves its block behind, and so does a filesystem that was
+  there before this one. If the group's bitmap marks the block as free, the row adds `which the
+  bitmap marks free`. If the bitmap can't be trusted, the row adds `whose bitmap does not hold`.
+- **The number can be another file's by now**. If the inode is still in use, with a valid record of the
+  same type, the row adds `the inode holds`. `--stat-inode N` shows it, and `--unreached` reads its
+  file if no path does.
+- **The directory isn't always known**. A directory's first block has the directory's inode number. The
+  other blocks don't, and the run matches them to the first by their checksums. Without checksums, the
+  row says `directory not known`.
+- **Some names go with the inode**. With the `inline_data` feature, a small directory is stored inside
+  its inode, so its names are lost when the inode is.
+
+The run reads the whole filesystem, except its own structures, its journal, and the blocks of files
+whose inodes are left. So an image that is stored as a file doesn't add its names. If that file's
+inode is lost too, it does. Blocks in the `--bad-ranges` list aren't searched, and the standard error
+counts them.
+
+If the start of the filesystem is lost, add `--superblock N`. With `--json`, each entry in `names` has
+`name`, `inode`, `type`, `inode_holds` and `block`, and has `directory`, `parent` and `marked_in_use`
+if they're known. The document ends with `directory_blocks`, `searched` and `unsearched`, which count
+blocks.
+
+The run exits with 0 if it read nothing that `--strict` refuses, even if it found names. On a damaged
+filesystem it nearly always exits with 1, because it went past the inodes that are lost.
 
 ### Assumed owners and modes
 

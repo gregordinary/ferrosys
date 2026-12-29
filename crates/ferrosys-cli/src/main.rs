@@ -1891,6 +1891,7 @@ usage:
   ferrosys extract [REGION] IMAGE --list-inode N [--json|--bodyfile]
   ferrosys extract [REGION] IMAGE --deleted --list|--to-tar|--to-dir ...
   ferrosys extract [REGION] IMAGE --unreached --list|--to-tar|--to-dir ...
+  ferrosys extract [REGION] IMAGE --lost-names [--json]
   ferrosys extract [REGION] IMAGE --manifest FILE|- [--force]
   ferrosys extract [REGION] IMAGE --check-manifest FILE
   ferrosys extract [REGION] IMAGE --paths-from FILE|- --list|--to-tar|--to-dir ...
@@ -1953,6 +1954,15 @@ exactly one of:
                        in use, and when one that is not was deleted. The blocks of an inode
                        not in use may be another file's by now: --cat-inode names it on the
                        standard error and exits 1, and --strict refuses it
+  --lost-names         (ext) list the names left in directory blocks that no inode in use
+                       leads to: what there is to find where the inodes were overwritten.
+                       Each is given with the inode number it led to, its type, the
+                       directory it was in where that is known, and the block it is in. No
+                       content is read. The names cannot be checked, and a deleted directory
+                       or a filesystem that was there before leaves the same blocks, so a row
+                       says where the bitmap marks its block free. The whole filesystem is
+                       read for them, but for the blocks of the files that are left. --json
+                       and --superblock N go with it
   --manifest FILE|-    record the image in FILE: the arguments that asked for the read, the
                        length and SHA-256 of the bytes the filesystem is read from, every
                        entry of the tree an extraction writes, each file with the SHA-256

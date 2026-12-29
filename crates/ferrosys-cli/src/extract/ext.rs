@@ -53,6 +53,13 @@ impl Describe<Reader<File>> for Family {
         Ok(describe(reader, path, inode, xattrs, target))
     }
 
+    fn lost_names<'r>(
+        &self,
+        reader: &'r mut Reader<File>,
+    ) -> Result<ferrosys::ext::LostNames<'r, File>, Error> {
+        reader.lost_names().map_err(from_read)
+    }
+
     fn describe_free(
         &self,
         reader: &mut Reader<File>,

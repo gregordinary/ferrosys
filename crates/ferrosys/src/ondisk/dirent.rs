@@ -288,6 +288,18 @@ pub fn write_dir_tail(buf: &mut [u8], checksum: u32) -> Result<(), ParseError> {
     Ok(())
 }
 
+/// Whether the last [`DIR_TAIL_LEN`] bytes of the directory block `block` are a checksum tail,
+/// as [`write_dir_tail`] writes one, whatever checksum it holds.
+pub(crate) fn has_dir_tail(block: &[u8]) -> bool {
+    let Some(at) = block.len().checked_sub(DIR_TAIL_LEN) else {
+        return false;
+    };
+    get_u32(block, at) == 0
+        && usize::from(get_u16(block, at + 4)) == DIR_TAIL_LEN
+        && get_u8(block, at + 6) == 0
+        && get_u8(block, at + 7) == DIR_TAIL_FT
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -374,6 +386,23 @@ mod tests {
         assert_eq!(entry.inode, 0);
         assert_eq!(rec_len, DIR_TAIL_LEN);
         assert!(entry.name.is_empty());
+    }
+
+    #[test]
+    fn a_block_has_a_tail_where_each_field_of_one_is_there() {
+        let mut block = [0xffu8; 64];
+        write_dir_tail(&mut block[64 - DIR_TAIL_LEN..], 0x1234_5678).unwrap();
+        assert!(has_dir_tail(&block));
+        // The checksum is what the tail holds and no part of what makes it one.
+        for at in 64 - DIR_TAIL_LEN..64 {
+            let mut changed = block;
+            changed[at] ^= 0x10;
+            assert_eq!(has_dir_tail(&changed), at >= 60, "byte {at}");
+        }
+        assert!(
+            !has_dir_tail(&block[64 - DIR_TAIL_LEN + 1..]),
+            "too short for one"
+        );
     }
 
     #[test]

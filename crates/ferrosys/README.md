@@ -203,6 +203,9 @@ print!("{}", String::from_utf8_lossy(&reader.read_data(&node)?));
 - **Files that no path leads to**. If a directory or the root is overwritten, `Reader::unreached`
   gives you the files it had, as a separate tree. Each file keeps its content and its metadata.
   It also keeps every name that a surviving directory still gives it.
+- **Names that outlived their inodes**. If the inode tables are overwritten,
+  `Reader::lost_names` finds the directory blocks that are left and gives you the names in them.
+  Each name comes with its inode number and, if it's known, the directory it was in.
 - **Files read from bad ranges**. Pass `OpenOptions::bad_ranges` the list of what an imager could
   not read. A read of any family then says which parts of a file came from those ranges. If a
   btrfs has another copy of a part, the read uses that copy. You get the same report for the

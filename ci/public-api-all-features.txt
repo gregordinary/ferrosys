@@ -855,6 +855,8 @@
 #[non_exhaustive] pub struct ferrosys::ext::Layout
 #[non_exhaustive] pub struct ferrosys::ext::Limits
 #[non_exhaustive] pub struct ferrosys::ext::Location
+#[non_exhaustive] pub struct ferrosys::ext::LostBlock
+#[non_exhaustive] pub struct ferrosys::ext::LostName
 #[non_exhaustive] pub struct ferrosys::ext::Metadata
 #[non_exhaustive] pub struct ferrosys::ext::ModelConfig
 #[non_exhaustive] pub struct ferrosys::ext::OpenOptions
@@ -1225,6 +1227,8 @@ impl Clone for ferrosys::ext::Layout
 impl Clone for ferrosys::ext::Limits
 impl Clone for ferrosys::ext::LinearDir
 impl Clone for ferrosys::ext::Location
+impl Clone for ferrosys::ext::LostBlock
+impl Clone for ferrosys::ext::LostName
 impl Clone for ferrosys::ext::Metadata
 impl Clone for ferrosys::ext::ModelConfig
 impl Clone for ferrosys::ext::ModelError
@@ -1516,6 +1520,7 @@ impl Copy for ferrosys::ext::JournalSuperblock
 impl Copy for ferrosys::ext::Limits
 impl Copy for ferrosys::ext::LinearDir
 impl Copy for ferrosys::ext::Location
+impl Copy for ferrosys::ext::LostBlock
 impl Copy for ferrosys::ext::Metadata
 impl Copy for ferrosys::ext::ModelConfig
 impl Copy for ferrosys::ext::NullCsum
@@ -1894,6 +1899,8 @@ impl Debug for ferrosys::ext::Layout
 impl Debug for ferrosys::ext::Limits
 impl Debug for ferrosys::ext::LinearDir
 impl Debug for ferrosys::ext::Location
+impl Debug for ferrosys::ext::LostBlock
+impl Debug for ferrosys::ext::LostName
 impl Debug for ferrosys::ext::Metadata
 impl Debug for ferrosys::ext::ModelConfig
 impl Debug for ferrosys::ext::ModelError
@@ -2466,6 +2473,8 @@ impl Eq for ferrosys::ext::JournalSuperblock
 impl Eq for ferrosys::ext::Layout
 impl Eq for ferrosys::ext::Limits
 impl Eq for ferrosys::ext::Location
+impl Eq for ferrosys::ext::LostBlock
+impl Eq for ferrosys::ext::LostName
 impl Eq for ferrosys::ext::Metadata
 impl Eq for ferrosys::ext::ModelError
 impl Eq for ferrosys::ext::OpenOptions
@@ -3054,6 +3063,8 @@ impl PartialEq for ferrosys::ext::JournalSuperblock
 impl PartialEq for ferrosys::ext::Layout
 impl PartialEq for ferrosys::ext::Limits
 impl PartialEq for ferrosys::ext::Location
+impl PartialEq for ferrosys::ext::LostBlock
+impl PartialEq for ferrosys::ext::LostName
 impl PartialEq for ferrosys::ext::Metadata
 impl PartialEq for ferrosys::ext::ModelError
 impl PartialEq for ferrosys::ext::OpenOptions
@@ -4315,6 +4326,7 @@ pub const fn ferrosys::ext::Limits::new() -> Self
 pub const fn ferrosys::ext::Location::at_group(group: u32) -> Self
 pub const fn ferrosys::ext::Location::at_inode(inode: u32) -> Self
 pub const fn ferrosys::ext::Location::or(self, other: Self) -> Self
+pub const fn ferrosys::ext::LostNames::unsearched(&self) -> u64 in impl<R: Read + Seek> ferrosys::ext::LostNames<'_, R>
 pub const fn ferrosys::ext::OpenOptions::base(self, base: u64) -> Self
 pub const fn ferrosys::ext::OpenOptions::csum_seed(self, seed: u32) -> Self
 pub const fn ferrosys::ext::OpenOptions::len(self, len: u64) -> Self
@@ -6631,6 +6643,14 @@ pub ferrosys::ext::LinearDir::tail_len: usize
 pub ferrosys::ext::Location::block: Option<u64>
 pub ferrosys::ext::Location::group: Option<u32>
 pub ferrosys::ext::Location::inode: Option<u32>
+pub ferrosys::ext::LostBlock::block: u64
+pub ferrosys::ext::LostBlock::directory: Option<u32>
+pub ferrosys::ext::LostBlock::marked_in_use: Option<bool>
+pub ferrosys::ext::LostBlock::parent: Option<u32>
+pub ferrosys::ext::LostName::file_type: crate::ondisk::FileType
+pub ferrosys::ext::LostName::inode: u32
+pub ferrosys::ext::LostName::inode_holds: bool
+pub ferrosys::ext::LostName::name: Vec<u8>
 pub ferrosys::ext::Metadata::atime: crate::time::Timestamp
 pub ferrosys::ext::Metadata::btime: Option<crate::time::Timestamp>
 pub ferrosys::ext::Metadata::ctime: crate::time::Timestamp
@@ -8135,6 +8155,10 @@ pub fn ferrosys::ext::Layout::is_flex_head(&self, index: u32) -> bool
 pub fn ferrosys::ext::Layout::metadata_regions(&self) -> Vec<BlockRange>
 pub fn ferrosys::ext::Layout::overhead_blocks(&self) -> u64
 pub fn ferrosys::ext::Layout::super_overhead_region(&self, index: u32) -> Option<BlockRange>
+pub fn ferrosys::ext::LostNames::names(&mut self, block: &LostBlock) -> Result<Vec<LostName>, ReadError> in impl<R: Read + Seek> ferrosys::ext::LostNames<'_, R>
+pub fn ferrosys::ext::LostNames::reader(&mut self) -> &mut Reader<R> in impl<R: Read + Seek> ferrosys::ext::LostNames<'_, R>
+pub fn ferrosys::ext::LostNames::search(&mut self) -> Result<Vec<LostBlock>, ReadError> in impl<R: Read + Seek> ferrosys::ext::LostNames<'_, R>
+pub fn ferrosys::ext::LostNames::unclaimed(&self) -> u64 in impl<R: Read + Seek> ferrosys::ext::LostNames<'_, R>
 pub fn ferrosys::ext::Metadata::new(mode: u16, mtime: Timestamp) -> Self
 pub fn ferrosys::ext::Metadata::owned_by(self, uid: u32, gid: u32) -> Self
 pub fn ferrosys::ext::Metadata::with_birth_time(self, btime: Timestamp) -> Self
@@ -8155,6 +8179,7 @@ pub fn ferrosys::ext::Reader::journal_replay(&self) -> Option<&JournalReplay> in
 pub fn ferrosys::ext::Reader::journal_superblock(&mut self) -> Result<Option<crate::journal::JournalSuperblock>, ReadError> in impl<R: Read + Seek> ferrosys::ext::Reader<R>
 pub fn ferrosys::ext::Reader::lookup(&mut self, path: &[u8]) -> Result<(u32, Inode), ReadError> in impl<R: Read + Seek> ferrosys::ext::Reader<R>
 pub fn ferrosys::ext::Reader::lookup_no_follow(&mut self, path: &[u8]) -> Result<(u32, Inode), ReadError> in impl<R: Read + Seek> ferrosys::ext::Reader<R>
+pub fn ferrosys::ext::Reader::lost_names(&mut self) -> Result<LostNames<'_, R>, ReadError> in impl<R: Read + Seek> ferrosys::ext::Reader<R>
 pub fn ferrosys::ext::Reader::metadata(&self, inode: &Inode) -> Metadata in impl<R: Read + Seek> ferrosys::ext::Reader<R>
 pub fn ferrosys::ext::Reader::needs_recovery(&self) -> bool in impl<R: Read + Seek> ferrosys::ext::Reader<R>
 pub fn ferrosys::ext::Reader::open(src: R) -> Result<Self, ReadError> in impl<R: Read + Seek> ferrosys::ext::Reader<R>
@@ -8526,6 +8551,7 @@ pub struct ferrosys::ext::Image { /* private fields */ }
 pub struct ferrosys::ext::Incompat(/* private */)
 pub struct ferrosys::ext::LayeredSource { /* private fields */ }
 pub struct ferrosys::ext::LinearDir
+pub struct ferrosys::ext::LostNames<'r, R> { /* private fields */ }
 pub struct ferrosys::ext::NullCsum
 pub struct ferrosys::ext::Reader<R> { /* private fields */ }
 pub struct ferrosys::ext::ReservedRatio { /* private fields */ }

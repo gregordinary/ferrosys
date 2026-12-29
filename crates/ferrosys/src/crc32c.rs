@@ -11,6 +11,8 @@
 //!
 //! This module is pure and allocates nothing.
 
+#[cfg(feature = "ext")]
+use crate::crc::unwind;
 use crate::crc::{Tables, tables, update};
 
 /// The reflected Castagnoli polynomial: `0x1EDC_6F41` reflected is `0x82F6_3B78`.
@@ -28,6 +30,15 @@ pub(crate) const TABLES: Tables = tables(POLY);
 #[must_use]
 pub fn crc32c(seed: u32, data: &[u8]) -> u32 {
     update(&TABLES, seed, data)
+}
+
+/// The state [`crc32c`] was continued from, where `state` is what it gave over `data`.
+///
+/// A block that records its checksum and holds every byte the checksum covers says by this what
+/// the checksum was seeded with, whether or not anything else still does.
+#[cfg(feature = "ext")]
+pub(crate) fn crc32c_seed(state: u32, data: &[u8]) -> u32 {
+    unwind(&TABLES, state, data)
 }
 
 #[cfg(test)]

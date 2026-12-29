@@ -181,6 +181,7 @@ name = "ferrosys-cli"
 version = "0.11.0"
 dependencies = [
  "ferrosys",
+ "serde_json",
  "sha2",
  "tar",
  "tempfile",

@@ -30,6 +30,7 @@ mod orphan;
 mod superblock;
 mod xattr;
 
+pub(crate) use dirent::has_dir_tail;
 pub use dirent::{
     DIR_TAIL_LEN, DirEntry, FileType, min_rec_len, rec_len_from_disk, rec_len_to_disk,
     write_dir_tail,
