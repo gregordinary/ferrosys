@@ -14,6 +14,7 @@
 - [Installation](./installation.md)
 - [Formatting and reading images](./formatting.md)
 - [The `ferrosys` command line](./cli.md)
+- [Recovering files from a damaged image](./recovery.md)
 
 ---
 

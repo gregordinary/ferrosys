@@ -20,8 +20,9 @@
 //!
 //! - `0` — the command did what it was asked, and any filesystem it read is sound.
 //! - `1` — the command did what it was asked, and the filesystem it read departs from its
-//!   format where a strict read stops, or was read by a copy of its superblock: what was
-//!   written out may not be what the filesystem was given.
+//!   format where a strict read stops, or something read of it is in doubt, as by a copy of its
+//!   superblock or from a range known to be bad: what was written out may not be what the
+//!   filesystem was given.
 //! - `4` — a filesystem was read and it is bad.
 //! - `8` — the command could not be carried out: the host got in the way, the bytes given
 //!   are not a filesystem any compiled-in family reads, or an option named a concept the
@@ -1362,9 +1363,10 @@ filesystems:
 exit codes (as e2fsck's):
   0   the command did what it was asked, and any filesystem it read is sound
   1   the command did what it was asked, by reading the filesystem on past what --strict
-      refuses, or by a copy of its superblock, or by reading deleted files that are not all
-      there, or whose clusters are not all known to be free, or the content of files no path
-      reaches
+      refuses, or by a copy of its superblock, or by bytes --bad-ranges lists, or by reading
+      deleted files that are not all there, or whose clusters are not all known to be free, or
+      the content of files no path reaches, or without a chosen path that damage kept it from
+      looking for
   4   a filesystem was read and it is bad, or a run wrote or read an image that is not the
       one --check-manifest records
   8   the command could not be carried out

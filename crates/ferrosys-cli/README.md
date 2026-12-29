@@ -43,6 +43,9 @@ ferrosys inspect disk.img
 ferrosys extract disk.img --volume Data --to-tar - | tar -tv
 ```
 
+Each [release](https://github.com/gregordinary/ferrosys/releases) from 0.11.0 on also has the command
+as a static program for 64-bit x86 Linux.
+
 ## Subcommands
 
 ### `format`
@@ -102,7 +105,7 @@ of the volume that the scan read, which you choose with `--volume`.
 
 ### `extract`
 
-`extract` reads the contents back, in one of seven forms:
+`extract` reads the contents back, in one of these forms:
 
 - A tar archive
 - A directory tree on your machine (`--to-dir`, the inverse of `--from-dir`)
@@ -114,6 +117,9 @@ of the volume that the scan read, which you choose with `--volume`.
   `--digest md5` to put each file's MD5 in the body file
 - A manifest of what is in the image (`--manifest`). `--check-manifest` checks a later read against
   it, by this version of the tool or another
+- The names left in an ext filesystem that lost its inodes (`--lost-names`)
+
+To read part of an image, list the paths you want in a file, and give it with `--paths-from`.
 
 A btrfs is read the same way, including its subvolumes. A path crosses into a subvolume the way it
 enters a directory.
@@ -121,10 +127,27 @@ enters a directory.
 An APFS container is read one volume at a time. Choose the volume with `--volume`, by name,
 identifier, or slot. To read one of its snapshots, name it with `--snapshot`.
 
+A FAT volume records its times without a time zone. If you know the zone and the error of the clock
+that wrote them, give them with `--clock-zone` and `--clock-error`.
+
+`extract` also reads damaged images and deleted files:
+
+- `--superblock N` opens an ext filesystem by a copy of its superblock.
+- `--unreached` reads the files of an ext filesystem that lost their path.
+- `--deleted` reads the deleted files that a FAT or exFAT volume still has.
+- `--newest-checkpoint` reads an APFS container at its newest state, if that is damaged and macOS
+  mounts an older one.
+- `--bad-ranges FILE` takes the list of the bytes that an imager couldn't read, and names each file
+  that has content from them.
+
+The guide's [chapter on recovery](https://gregordinary.github.io/ferrosys/recovery.html) goes
+through a damaged disk with these, step by step.
+
 ### `detect`
 
 `detect` says which filesystem is in an image, in one word. You can also give it an offset to look
-at. For a whole disk, it prints the partition table's scheme and a line for each partition.
+at. For a whole disk, it prints the partition table's scheme and a line for each partition. If an ext
+filesystem lost its first superblock, it lists the copies that are left.
 
 Every command that reads an image can read one of those partitions, with `--partition N`.
 `--block-size N` gives the size of the logical block that a GPT or an MBR counts in.
@@ -157,7 +180,7 @@ an opinion about a filesystem at all:
 | Code | Meaning |
 | ---- | ------- |
 | `0`  | The command did what you asked, and any filesystem it read is sound. |
-| `1`  | The command did what you asked, but at least one of these is true. It read on past something that `--strict` refuses. It used a copy of the superblock. It read deleted or unreached files whose content is not certain. |
+| `1`  | The command did what you asked, but something it read is in doubt. Only `extract` uses this code, and the standard error says why. |
 | `4`  | The command read a filesystem, and it is bad. Or a run wrote or read an image that is not the one `--check-manifest` records. |
 | `8`  | The command could not be carried out. The host got in the way, the bytes are not a filesystem, a cap stopped a read, or the request is beyond the build or family. |
 | `16` | The command line could not be understood. |

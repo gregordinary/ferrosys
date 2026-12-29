@@ -116,7 +116,11 @@ most, not for all of them together.
   SHA-1 if you ask for them. You can check a later run against it.
 - ferrosys reads the GPT, MBR or Apple partition map of a whole disk, and lists its partitions.
 - It lists the deleted files that a FAT or exFAT volume still has, and can write them out.
-- It finds the files of a damaged ext filesystem that no path leads to, by their inodes.
+- It opens an ext filesystem by a copy of its superblock, if the first one is lost.
+- It finds the files of a damaged ext filesystem that no path leads to, by their inodes. If the
+  inodes are lost, it lists the names that are left.
+- It reads the whole image, or only the paths you choose.
+- If you know how the clock of a FAT or exFAT volume was set, it corrects the volume's times.
 - If an imager couldn't read some sectors, ferrosys lists each file with content from them, and
   which parts of the file are affected.
 

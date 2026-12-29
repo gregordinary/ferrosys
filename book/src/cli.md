@@ -8,7 +8,7 @@ their contents back out, and change the identity of an ext filesystem.
 ```console
 $ ferrosys format  --size SIZE --uuid HEX --time SECS [options] OUT.img
 $ ferrosys inspect [options] IMAGE
-$ ferrosys extract [options] IMAGE (--to-tar F|- | --to-dir DIR | --cat PATH | --stat PATH | --list)
+$ ferrosys extract [options] IMAGE --list | --to-tar FILE | --to-dir DIR | --cat PATH | ...
 $ ferrosys detect  [options] IMAGE
 $ ferrosys identity [options] IMAGE
 ```
@@ -18,11 +18,15 @@ from any of them. When you write an image, `format -t` says which one you want. 
 different: its default build leaves APFS out, and a program that only wants one family turns the
 library's defaults off.
 
-Install it from the workspace:
+Install it from the workspace, or [download the program](./installation.md#a-program-to-download) for
+64-bit x86 Linux:
 
 ```console
 $ cargo install --path crates/ferrosys-cli
 ```
+
+If you have a damaged disk or image, start with [Recovering files from a damaged
+image](./recovery.md). It says which command to run first.
 
 ## Reproducible images: identity and time
 
@@ -66,10 +70,21 @@ form an opinion about a filesystem at all:
 | Code | Meaning                                                              |
 | ---- | -------------------------------------------------------------------- |
 | `0`  | The command did what you asked, and any filesystem it read is sound. |
-| `1`  | The command did what you asked, but at least one of these is true. It read on past something that `--strict` refuses. It used a copy of the superblock. It read deleted files that are not all there, or whose clusters are not all known to be free. It read the content of files that no path reaches. |
+| `1`  | The command did what you asked, but something it read is in doubt. Only `extract` uses this code. |
 | `4`  | The command read a filesystem, and it is bad. Or a run wrote or read an image that is not the one `--check-manifest` records. |
 | `8`  | The command could not be carried out. The host got in the way, the bytes are not a filesystem, a cap stopped a read, or the request is beyond what this build or this family can do. |
 | `16` | The command line could not be understood.                            |
+
+`extract` exits with 1 if at least one of these is true, and the standard error says which:
+
+- It read on past something that `--strict` refuses. That includes an APFS container read at another
+  checkpoint than the one macOS mounts, and a journal left unreplayed with `--no-replay`.
+- It opened an ext filesystem by a copy of the superblock.
+- It used a byte that is in the `--bad-ranges` list.
+- It couldn't look for one of the paths in the `--paths-from` list, because of damage on the way to
+  it.
+- It read deleted files that are not all there, or whose clusters are not all known to be free.
+- It read the content of files that no path reaches, or of an inode that isn't in use.
 
 ## Read-only commands
 
@@ -1527,14 +1542,16 @@ An Apple partition map records its own block size, so it doesn't need the option
 
 ## `extract`
 
-`extract` reads a filesystem's contents back out of an image. Each run gives you exactly one of six
-things:
+`extract` reads a filesystem's contents back out of an image. Each run gives you exactly one of
+these:
 
 - A tar archive, with `--to-tar`
 - A directory tree on your machine, with `--to-dir`
 - One file's bytes, with `--cat`
 - What the filesystem records about one path, with `--stat`
 - A listing, with `--list`
+- Any of those three for an inode number, with `--cat-inode`, `--stat-inode` or `--list-inode`
+- The names left in an ext filesystem that lost its inodes, with `--lost-names`
 - A manifest of the image, with `--manifest`, or a check against one, with `--check-manifest`
 
 Whichever you choose, and whatever the family, the run covers the whole filesystem and not just one
@@ -1806,9 +1823,8 @@ The exit code tells you how the read went:
 
 - **0**: everything the run read matched the format. The standard error can still list what the
   output leaves out, such as a skipped entry.
-- **1**: the run finished, but what it read can differ from what the filesystem was given. It went
-  on past something that `--strict` refuses, or it read by a copy of the superblock. Or it read
-  content of deleted or unreached files that it can't vouch for. Every file that the read got to was
+- **1**: the run finished, but what it read can differ from what the filesystem was given. [Streams
+  and exit codes](#streams-and-exit-codes) lists the reasons. Every file that the read got to was
   written, except any listed as `Skipped:`.
 - **4**: the run stopped at something wrong in the filesystem, or, with `--strict`, at a byte in the
   `--bad-ranges` list. What it wrote is incomplete. `--check-manifest` also exits with 4 if what the

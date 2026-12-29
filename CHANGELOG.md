@@ -31,6 +31,8 @@ additions.
   needs nothing installed beside it. The archive has the license of everything in the program, and
   `SHA256SUMS` has its digest. On 64-bit x86 Linux, `ci/static-build.sh` builds the same bytes from
   the same version.
+- The guide has a chapter on recovering files from a damaged image, which goes through one disk from
+  finding its filesystem to listing the names of what is lost.
 - `inspect` and `extract` take `--newest-checkpoint`, which reads an APFS container at its newest
   whole checkpoint where macOS mounts an older one. Damage to the space manager, the reaper or a
   free queue costs no file, so the newest state may read in full. A run at a checkpoint macOS does

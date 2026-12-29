@@ -386,6 +386,9 @@ This crate reads an APFS container, and writes one from a source tree:
   their canonical decompositions are, with case folded if the volume folds case.
 - **Snapshots as views**. You can list a volume's snapshots, with their transactions and
   identifiers. Open any one of them to read the volume as that snapshot keeps it.
+- **An older checkpoint, or the newest**. If the newest checkpoint is damaged, macOS mounts the one
+  before it, and so does the reader. `CheckpointChoice::Newest` reads the newest one instead, because
+  the damage can be in a part that no file is read through.
 - **Compressed files**. If macOS compressed a file with zlib, LZVN, LZFSE or LZBITMAP, you get the
   file's original content. The same goes for a file it keeps as it is behind a one-byte marker.
   The content can follow the compression header or be in the resource fork. If this crate doesn't
@@ -420,6 +423,9 @@ This crate reads an APFS container, and writes one from a source tree:
 - **A manifest of an image**. `Manifest` records an image by its length and SHA-256, and every
   entry it was made from or contains, as one JSON object per line. You can check a later run
   against it.
+- **A chosen part of a tree**. `choose` takes a list of paths and gives a `TreePart`, and
+  `FsTree::keep_to` holds a reader to it. A sink then writes those paths, and the directories above
+  them.
 - **File digests**. `Digest` computes the SHA-256, SHA-1 or MD5 of the bytes written to it. These
   are the digests that a record can identify a file by.
 - **The partitions of a whole disk**. `partition::locate` reads a GPT, an MBR or an Apple partition

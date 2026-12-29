@@ -1144,6 +1144,89 @@ A copy doesn't record that a journal needs replaying, so the reader checks the j
 the journal can't be read, that's `ReadError::JournalUnread`. `ReadPolicy::Strict` refuses the
 filesystem for it. Under `ReadPolicy::Lenient`, a scan reports it.
 
+### Files that no path leads to
+
+If a directory of an ext filesystem is overwritten, a walk no longer finds the files that were in it.
+Their inodes can still be there. `Reader::unreached` gives you those files as an `Unreached`, which is
+an `FsTree` of its own. You can walk it, or pass it to a sink or a manifest, as you would the
+filesystem's own tree. Open the reader with `ReadPolicy::Lenient`, because a strict one stops at the
+damage:
+
+```rust
+# extern crate ferrosys;
+use ferrosys::ext::{FormatOptions, OpenOptions, Reader, format};
+use ferrosys::{FsTree, Metadata, ReadPolicy, Timestamp, TreeBuilder};
+
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+let time = Timestamp::from_secs(1_700_000_000);
+let source = TreeBuilder::new()
+    .directory("/photos", Metadata::new(0o755, time))
+    .file("/photos/barn.jpg", b"a barn".to_vec(), Metadata::new(0o644, time));
+let options = FormatOptions::new([0x42; 16], time, [0x24; 16]);
+let mut image = format(source, 16 << 20, options)?.into_bytes();
+
+// Overwrite the root directory's block, which is where the name `photos` is.
+let name = image.windows(6).position(|w| w == b"photos").unwrap();
+let block = name / 4096 * 4096;
+image[block..block + 4096].fill(0);
+
+let options = OpenOptions::new().policy(ReadPolicy::Lenient);
+let mut reader = Reader::open_with(std::io::Cursor::new(image), &options)?;
+let mut tree = reader.unreached()?;
+
+let photos = tree.tops().iter().find(|top| top.inode != 11).unwrap();
+assert_eq!(photos.parent, Some(2));     // it was in the root
+let path = format!("/#{}", photos.inode);
+let dir = tree.find(path.as_bytes())?;
+assert_eq!(tree.list(&dir.node)?[0].name, b"barn.jpg");
+# Ok(())
+# }
+```
+
+An inode that no directory names is in this tree's root, as `#` and its number. Below a directory that
+is left, each file keeps its name. In the example, inode 11 is `/lost+found`, which also lost its path.
+
+`Unreached` also tells you what it couldn't give you:
+
+- `held` is the number of inodes in use that have a valid record. If it's zero, the inodes are lost as
+  well, and an empty tree doesn't mean that nothing was lost.
+- `unread` is the number of inodes that can have been in use and have no valid record.
+- `unlinked` is the number of files that were deleted while they were open.
+
+An ext filesystem has no checksum of a file's content. So nothing here tells you whether a file's
+blocks still have what was written to them.
+
+### Names without their files
+
+If the inodes are overwritten too, the files can't be read, but directory blocks with their names can
+be left. `Reader::lost_names` finds those blocks. It reads the whole filesystem, except the blocks
+that a valid inode or the filesystem itself uses:
+
+```rust
+# extern crate ferrosys;
+use std::io::{Read, Seek};
+use ferrosys::ext::{ReadError, Reader};
+
+/// Each name that is left, with the number of the directory it was in.
+fn names_left<R: Read + Seek>(
+    reader: &mut Reader<R>,
+) -> Result<Vec<(Option<u32>, Vec<u8>)>, ReadError> {
+    let mut lost = reader.lost_names()?;
+    let mut names = Vec::new();
+    for block in lost.search()? {
+        for name in lost.names(&block)? {
+            names.push((block.directory, name.name));
+        }
+    }
+    Ok(names)
+}
+```
+
+Treat a name found this way as a clue. A directory that was deleted leaves the same kind of block, and
+so does a filesystem that was on the device before this one. `LostBlock::marked_in_use` is
+`Some(false)` if the block bitmap marks the block as free. `LostName::inode_holds` says whether the
+inode that the name led to is in use now, but it can be another file's by then.
+
 ### Extracting to a directory
 
 On Linux, with the `dir` feature, `DirectorySink` does the same as `ArchiveSink`, but writes a

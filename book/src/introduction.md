@@ -162,6 +162,7 @@ all inputs. A container with one empty volume matches what `newfs_apfs` writes t
 - [Installation](./installation.md) shows how to add the crate to a project.
 - [Formatting and reading images](./formatting.md) walks through the API.
 - [The command line](./cli.md) covers the `ferrosys` command.
+- [Recovering files from a damaged image](./recovery.md) goes through a damaged disk step by step.
 - Four short chapters explain what the crate guarantees: [Safe by
   construction](./design/safety.md), [Deterministic output](./design/determinism.md),
   [Rootless and cross-platform](./design/rootless.md), and [Resize-safe
