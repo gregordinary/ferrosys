@@ -8357,17 +8357,7 @@ impl<R: Read + Seek> Reader<R> {
         inode: &Inode,
         path: Option<&[u8]>,
     ) -> Result<(), ReadError> {
-        // An encrypt flag the filesystem's features give no meaning is a fault in the inode,
-        // met where the inode is reached rather than where its content is first read.
-        if inode.flags.contains(InodeFlags::ENCRYPT)
-            && self.feature.incompat.bits() & INCOMPAT_ENCRYPT == 0
-        {
-            let fault = ReadError::FlagWithoutFeature {
-                inode: number,
-                flag: "encrypt",
-            };
-            self.pass_named(fault, number, path)?;
-        }
+        self.hold_flags(number, inode, path)?;
         let fault = if !names_a_file_type(inode.mode) {
             ReadError::BadInodeType {
                 inode: number,
@@ -8379,6 +8369,39 @@ impl<R: Read + Seek> Reader<R> {
             return Ok(());
         };
         self.pass_named(fault, number, path)
+    }
+
+    /// The root directory, held to what every other inode a walk or a lookup reaches is held to
+    /// for its own sake. No entry leads to it, so there is no recorded type to hold it to, and
+    /// what it has to be is a directory, which each caller asks. `path` is the root's own, empty,
+    /// where the read names what it keeps by path.
+    ///
+    /// Every read that begins at the root begins here.
+    fn root_inode(&mut self, path: Option<&[u8]>) -> Result<Inode, ReadError> {
+        let root = self.inode_reached(ROOT_INO, path)?;
+        self.hold_flags(ROOT_INO, &root, path)?;
+        Ok(root)
+    }
+
+    /// Hold inode `number`, which is `inode`, to carrying no encrypt flag where the
+    /// filesystem's features give the flag no meaning. It is a fault in the inode, met where
+    /// the inode is reached rather than where its content is first read.
+    fn hold_flags(
+        &mut self,
+        number: u32,
+        inode: &Inode,
+        path: Option<&[u8]>,
+    ) -> Result<(), ReadError> {
+        if inode.flags.contains(InodeFlags::ENCRYPT)
+            && self.feature.incompat.bits() & INCOMPAT_ENCRYPT == 0
+        {
+            let fault = ReadError::FlagWithoutFeature {
+                inode: number,
+                flag: "encrypt",
+            };
+            self.pass_named(fault, number, path)?;
+        }
+        Ok(())
     }
 
     /// Where the type `recorded` by an entry naming inode `inode` is not the one its `mode`
@@ -11106,7 +11129,7 @@ impl<R: Read + Seek> crate::resolve::Resolve for Reader<R> {
     type Error = ReadError;
 
     fn root_node(&mut self) -> Result<Self::Node, ReadError> {
-        let root = self.inode(ROOT_INO)?;
+        let root = self.root_inode(None)?;
         // A root that is not a directory is a filesystem with no tree, which is a fault in
         // it and not a path that names nothing.
         if !is_dir(&root) {
@@ -11252,7 +11275,7 @@ impl<R: Read + Seek> crate::walk::Walk for Reader<R> {
     }
 
     fn seed(&mut self) -> Result<crate::walk::Seed<Self>, ReadError> {
-        let root = self.inode_reached(ROOT_INO, Some(b""))?;
+        let root = self.root_inode(Some(b""))?;
         // The root is descended into like any other directory, so it is checked to be one
         // like any other — as every child below it is, and as each component `resolve`
         // walks through is.
@@ -11551,7 +11574,7 @@ impl<R: Read + Seek> FsTree for Reader<R> {
         // otherwise is what a sink has to be told about rather than shown a kind the bytes
         // do not carry.
         let root = self
-            .inode_reached(ROOT_INO, Some(b""))
+            .root_inode(Some(b""))
             .map_err(|e| E::from(TreeError::from(e)))?;
         let root_entry = WalkEntry {
             path: Vec::new(),
@@ -16907,6 +16930,46 @@ mod tests {
             );
             assert!(!met.contains(&b"/a".to_vec()), "{policy:?}");
         }
+    }
+
+    #[test]
+    fn the_root_is_held_to_the_flags_every_inode_is() {
+        // An encrypt flag on the root of a filesystem without `encrypt`, which the scan names.
+        // Every read that begins at the root meets it there, as it meets one on any other inode:
+        // a strict one refuses, and a lenient one keeps it and reads on.
+        let time = Timestamp::from_secs(1_700_000_000);
+        let src =
+            TreeBuilder::new().file(b"/a".to_vec(), b"x".to_vec(), Metadata::new(0o644, time));
+        let mut image = format(src, 16 * MIB, opts_no_csum()).unwrap().into_bytes();
+        let at = inode_offset(&image, ROOT_INO) + 0x20;
+        let flags = get_u32(&image, at) | InodeFlags::ENCRYPT.bits();
+        crate::ondisk::put_u32(&mut image, at, flags);
+        let fault = ReadError::FlagWithoutFeature {
+            inode: ROOT_INO,
+            flag: "encrypt",
+        };
+
+        let strict = || Reader::open(std::io::Cursor::new(&image)).unwrap();
+        assert!(!strict().scan().is_clean());
+        assert_eq!(strict().walk().unwrap_err(), fault);
+        assert_eq!(strict().lookup(b"/").unwrap_err(), fault);
+        assert_eq!(strict().lookup(b"/a").unwrap_err(), fault);
+        let mut met = 0;
+        let walked = strict().walk_tree::<TreeError, _>(|_, _| {
+            met += 1;
+            Ok(())
+        });
+        assert_eq!(walked, Err(TreeError::from(fault.clone())));
+        assert_eq!(met, 0, "nothing is given of a tree whose root is refused");
+
+        let mut r = leniently(&image);
+        assert_eq!(r.walk().unwrap().len(), 2);
+        let kept = r.passed_deviations().findings();
+        assert!(
+            kept.iter().any(|f| f.detail.contains(&fault.to_string())),
+            "{kept:?}"
+        );
+        assert!(leniently(&image).lookup(b"/a").is_ok());
     }
 
     #[test]
