@@ -55,6 +55,7 @@ use crate::geometry::carries_superblock;
 use crate::hash::HashSignedness;
 use crate::io::{Bounded, offset_of, read_exact_at};
 use crate::materialize::RESIZE_INO;
+use crate::mode;
 use crate::model::{MAX_LINKS, ROOT_INO};
 #[cfg(test)]
 use crate::ondisk::parse_inline;
@@ -534,20 +535,17 @@ pub const MIN_DIRENT_LEN: u64 = 12;
 
 /// Whether an inode is a directory (`S_IFDIR`).
 fn is_dir(inode: &Inode) -> bool {
-    inode.mode & 0o170000 == 0o040000
+    inode.mode & mode::TYPE_MASK == mode::DIR
 }
 
 /// Whether an inode is a symbolic link (`S_IFLNK`).
 fn is_symlink(inode: &Inode) -> bool {
-    inode.mode & 0o170000 == 0o120000
+    inode.mode & mode::TYPE_MASK == mode::LNK
 }
 
 /// Whether a mode's type bits name one of the seven file types an inode can be.
 fn names_a_file_type(mode: u16) -> bool {
-    matches!(
-        mode & 0o170000,
-        0o040000 | 0o100000 | 0o120000 | 0o020000 | 0o060000 | 0o010000 | 0o140000
-    )
+    NodeKind::from_mode(mode, 0, (0, 0)).is_some()
 }
 
 /// Which inodes the inode bitmaps mark in use, group by group, as a scan read them.
@@ -902,7 +900,7 @@ struct ScannedInodes<'a> {
 /// Whether an inode is a regular file (`S_IFREG`). `large_file` is the feature of a *file*
 /// past 2 GiB (the documentation's Super Block page), so it is asked of these alone.
 fn is_regular(inode: &Inode) -> bool {
-    inode.mode & 0o170000 == 0o100000
+    inode.mode & mode::TYPE_MASK == mode::REG
 }
 
 /// Whether an inode keeps its content inline, in its block area and `system.data` attribute.
@@ -1028,9 +1026,9 @@ fn maps_data(inode: &Inode) -> bool {
     if is_inline(inode) {
         return false;
     }
-    match inode.mode & 0o170000 {
-        0o100000 | 0o040000 => true,              // regular file, directory
-        0o120000 => !target_in_block_area(inode), // a target in a data block
+    match inode.mode & mode::TYPE_MASK {
+        mode::REG | mode::DIR => true,             // regular file, directory
+        mode::LNK => !target_in_block_area(inode), // a target in a data block
         _ => false,
     }
 }
@@ -6451,7 +6449,7 @@ impl<R: Read + Seek> Reader<R> {
                         // An inode in use is one of the seven kinds of file, and the root
                         // is a directory. The inodes below the first ordinary one are the
                         // format's own, most of them unused and recording no type.
-                        let file_type = inode.mode & 0o170000;
+                        let file_type = inode.mode & mode::TYPE_MASK;
                         if (n == ROOT_INO || n >= self.sb.first_ino)
                             && !names_a_file_type(inode.mode)
                         {
@@ -7277,7 +7275,7 @@ impl<R: Read + Seek> Reader<R> {
         // The format's own inodes that nothing uses record no type. The pinned `e2fsck` passes
         // the count in all but one of them, whatever it says (observed).
         if let Some(values) = value_clusters
-            && inode.mode & 0o170000 != 0
+            && inode.mode & mode::TYPE_MASK != 0
         {
             let sectors = mapped.cluster * (self.block_size as u64 / 512);
             let found = mapped
@@ -7745,7 +7743,7 @@ impl<R: Read + Seek> Reader<R> {
                     bad_type = true;
                     met.push(fault);
                 }
-                if file_type != 0o040000 {
+                if file_type != mode::DIR {
                     continue;
                 }
                 if !parentage.named.insert(number) {
@@ -8432,7 +8430,7 @@ impl<R: Read + Seek> Reader<R> {
         let fault = if !names_a_file_type(inode.mode) {
             ReadError::BadInodeType {
                 inode: number,
-                file_type: inode.mode & 0o170000,
+                file_type: inode.mode & mode::TYPE_MASK,
             }
         } else if let Some(fault) = self.entry_type_fault(number, recorded, inode.mode) {
             fault
@@ -10486,7 +10484,7 @@ impl<R: Read + Seek> Reader<R> {
         let fault = if !names_a_file_type(inode.mode) {
             ReadError::BadInodeType {
                 inode: number,
-                file_type: inode.mode & 0o170000,
+                file_type: inode.mode & mode::TYPE_MASK,
             }
         } else if self.policy == ReadPolicy::Lenient && is_symlink(inode) {
             match self.read_symlink(inode) {
@@ -11205,7 +11203,7 @@ impl<R: Read + Seek> crate::resolve::Resolve for Reader<R> {
         // it and not a path that names nothing.
         if !is_dir(&root) {
             return Err(ReadError::RootNotADirectory {
-                file_type: root.mode & 0o170000,
+                file_type: root.mode & mode::TYPE_MASK,
             });
         }
         Ok((ROOT_INO, root))
@@ -11357,7 +11355,7 @@ impl<R: Read + Seek> crate::walk::Walk for Reader<R> {
         // reached by a plain `walk()` with no sink involved.
         if !is_dir(&root) {
             return Err(ReadError::RootNotADirectory {
-                file_type: root.mode & 0o170000,
+                file_type: root.mode & mode::TYPE_MASK,
             });
         }
         self.walk_dir_blocks = 0;
@@ -11689,14 +11687,14 @@ impl<R: Read + Seek> FsTree for Reader<R> {
         // A directory and a slow symlink map blocks too, holding entries and a target rather
         // than file contents, so the question asked of the node is its kind and not whether
         // it maps anything.
-        if node.mode & 0o170000 != 0o100000 {
+        if node.mode & mode::TYPE_MASK != mode::REG {
             return Ok(0);
         }
         Ok(Reader::read_into(self, node, offset, buf)?)
     }
 
     fn link_target(&mut self, node: &Inode) -> Result<Vec<u8>, TreeError> {
-        if node.mode & 0o170000 != 0o120000 {
+        if node.mode & mode::TYPE_MASK != mode::LNK {
             return Err(TreeError::Malformed {
                 family: Family::Ext,
                 detail: "the node is not a symbolic link".to_string(),
@@ -11811,29 +11809,19 @@ fn node_kind<R: Read + Seek>(
     number: u32,
     inode: &Inode,
 ) -> Result<NodeKind, TreeError> {
-    Ok(match inode.mode & 0o170000 {
-        0o040000 => NodeKind::Directory,
-        0o100000 => NodeKind::File {
-            size: reader.file_len(inode),
-        },
-        0o120000 => NodeKind::Symlink,
-        0o020000 => {
-            let (major, minor) = reader.device(inode);
-            NodeKind::CharDevice { major, minor }
-        }
-        0o060000 => {
-            let (major, minor) = reader.device(inode);
-            NodeKind::BlockDevice { major, minor }
-        }
-        0o010000 => NodeKind::Fifo,
-        0o140000 => NodeKind::Socket,
-        other => {
-            return Err(TreeError::Malformed {
-                family: Family::Ext,
-                detail: format!(
-                    "inode {number} records file type {other:#o}, which names no file type"
-                ),
-            });
+    // Asked of a file alone: for another inode kept inline it is a read of what it holds.
+    let size = if is_regular(inode) {
+        reader.file_len(inode)
+    } else {
+        0
+    };
+    NodeKind::from_mode(inode.mode, size, reader.device(inode)).ok_or_else(|| {
+        let other = inode.mode & mode::TYPE_MASK;
+        TreeError::Malformed {
+            family: Family::Ext,
+            detail: format!(
+                "inode {number} records file type {other:#o}, which names no file type"
+            ),
         }
     })
 }

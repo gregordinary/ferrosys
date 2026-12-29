@@ -145,6 +145,17 @@ rule|crates/ferrosys/src/fidelity.rs|code|fidelity::WRITE_BITS|0o222
 # a test states the outcome it expects without asking the rule it tests.
 rule|crates/ferrosys/src/time.rs|code|Timestamp::has_proper_fraction|nanos (<|>=) (Timestamp|Self)::NANOS_PER_SEC
 
+# A stored fraction can hold whole seconds, and both sinks carry them the same way before they
+# write the time. A second carry is where one of the two would lose or double a second.
+rule|crates/ferrosys/src/time.rs|code|Timestamp::normalized|nanos [/%] (Timestamp|Self)::NANOS_PER_SEC
+
+# What a mode's file-type bits are is one mask and seven values, which three formats store, the
+# tree view reads and the program shows. A copy cannot avoid spelling the mask. Scope `code`, as
+# a test states the octal it expects.
+rule|crates/ferrosys/src/mode.rs|code|NodeKind::from_mode, or mode::TYPE_MASK|0o170_?000
+# The forge writes a container without the writer it checks, so it states the values itself.
+skip|crates/ferrosys/src/apfs/forge.rs:mode & 0o170_000|the forge states the format's values so that it stays independent of the code it is read by
+
 # --- extended attributes --------------------------------------------------------------
 
 # An inode holds one value under each attribute name, and every family with attributes refuses

@@ -19,14 +19,13 @@ use std::collections::{BTreeMap, HashMap};
 
 use crate::feature::{FeatureSet, LARGE_FILE_MIN_SIZE};
 use crate::fidelity::{AcceptedLoss, Direction, FidelityReport, Property};
+use crate::mode;
 use crate::ondisk::{
     FileType, Inode, has_empty_name, has_indexed_namespace, is_the_formats_own,
     longest_stored_name, split_for_storage, xattr_block_len,
 };
 use crate::path::canonical_parts;
-use crate::source::{
-    Darwin, EntryKind, FileContent, MODE_TYPE_MASK, Metadata, Source, SourceEntry,
-};
+use crate::source::{Darwin, EntryKind, FileContent, Metadata, Source, SourceEntry};
 use crate::time::Timestamp;
 use crate::xattr::Xattr;
 
@@ -82,7 +81,7 @@ fn account_for_darwin(
 /// the write would accept and every checker and driver would read as corruption. Every
 /// other unrepresentable input here is a typed refusal, and so is this.
 fn validate_mode(path: &[u8], mode: u16) -> Result<(), ModelError> {
-    if mode & MODE_TYPE_MASK != 0 {
+    if mode & mode::TYPE_MASK != 0 {
         return Err(ModelError::ModeCarriesFileType {
             path: path.to_vec(),
             mode,
@@ -612,12 +611,12 @@ impl ModelInode {
             Content::Directory(_) => FileType::Dir,
             Content::File(_) => FileType::RegFile,
             Content::FastSymlink(_) | Content::SlowSymlink(_) => FileType::Symlink,
-            Content::Device { .. } => match self.mode & MODE_TYPE_MASK {
-                0o020000 => FileType::CharDev,
+            Content::Device { .. } => match self.mode & mode::TYPE_MASK {
+                mode::CHR => FileType::CharDev,
                 _ => FileType::BlockDev,
             },
-            Content::Special => match self.mode & MODE_TYPE_MASK {
-                0o140000 => FileType::Socket,
+            Content::Special => match self.mode & mode::TYPE_MASK {
+                mode::SOCK => FileType::Socket,
                 _ => FileType::Fifo,
             },
         }
@@ -1206,7 +1205,7 @@ pub fn build_model(source: impl Source, config: ModelConfig) -> Result<FsModel, 
                 &mut fidelity,
             )?;
             validate_xattrs(&entry.path, &xattrs, &config)?;
-            let mut root = dir_inode(ROOT_INO, 0o040000 | mode, times, xattrs);
+            let mut root = dir_inode(ROOT_INO, mode::DIR | mode, times, xattrs);
             root.uid = entry.meta.uid;
             root.gid = entry.meta.gid;
             root
@@ -1317,7 +1316,7 @@ pub fn build_model(source: impl Source, config: ModelConfig) -> Result<FsModel, 
                         path: n.entry.path.clone(),
                     },
                 );
-                (0o040000 | mode, 2, Content::Directory(Vec::new()))
+                (mode::DIR | mode, 2, Content::Directory(Vec::new()))
             }
             EntryKind::File(content) => {
                 if matches!(content, FileContent::Declared { .. }) {
@@ -1327,7 +1326,7 @@ pub fn build_model(source: impl Source, config: ModelConfig) -> Result<FsModel, 
                 // describe is refused here — naming its path — whether its bytes are in
                 // memory or still on the host.
                 validate_file_size(&n.entry.path, content.len(), &config)?;
-                (0o100000 | mode, 1, Content::File(content))
+                (mode::REG | mode, 1, Content::File(content))
             }
             EntryKind::Symlink(target) => {
                 if target.is_empty() {
@@ -1358,14 +1357,14 @@ pub fn build_model(source: impl Source, config: ModelConfig) -> Result<FsModel, 
             }
             EntryKind::CharDevice { major, minor } => {
                 check_device(&n.entry.path, major, minor)?;
-                (0o020000 | mode, 1, Content::Device { major, minor })
+                (mode::CHR | mode, 1, Content::Device { major, minor })
             }
             EntryKind::BlockDevice { major, minor } => {
                 check_device(&n.entry.path, major, minor)?;
-                (0o060000 | mode, 1, Content::Device { major, minor })
+                (mode::BLK | mode, 1, Content::Device { major, minor })
             }
-            EntryKind::Fifo => (0o010000 | mode, 1, Content::Special),
-            EntryKind::Socket => (0o140000 | mode, 1, Content::Special),
+            EntryKind::Fifo => (mode::FIFO | mode, 1, Content::Special),
+            EntryKind::Socket => (mode::SOCK | mode, 1, Content::Special),
             EntryKind::HardLink { .. } => unreachable!("hard links handled in the second pass"),
         };
         let inode = ModelInode {

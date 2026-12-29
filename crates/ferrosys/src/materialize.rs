@@ -2988,7 +2988,7 @@ mod tests {
             };
             let writes = |bytes: Vec<u8>| {
                 let mut sink = Writes(std::io::Cursor::new(Vec::new()), 0);
-                format_to(file(bytes), 32 * MIB, options, &mut sink).expect("format");
+                format_to(&mut sink, file(bytes), 32 * MIB, options).expect("format");
                 (sink.0, sink.1)
             };
             let (image, with) = writes(content.clone());

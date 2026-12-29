@@ -39,6 +39,7 @@ use super::{
 use crate::extent::{ExtentNode, parse_node};
 use crate::fidelity::{Property, Synthesis};
 use crate::finding::{Family, PassedDeviations};
+use crate::mode;
 use crate::model::ROOT_INO;
 use crate::number_set::NumberSet;
 use crate::ondisk::{GOOD_OLD_FIRST_INODE, Inode, InodeFlags, get_u32};
@@ -179,7 +180,7 @@ impl<R: Read + Seek> Reader<R> {
         if !names_a_file_type(inode.mode) {
             return Ok(Slot::Broken(ReadError::BadInodeType {
                 inode: number,
-                file_type: inode.mode & 0o170000,
+                file_type: inode.mode & mode::TYPE_MASK,
             }));
         }
         if self.feature.has_metadata_csum() {
@@ -441,7 +442,7 @@ impl Survey {
             let fault = match reader.slot(ROOT_INO)? {
                 Slot::Broken(fault) => fault,
                 Slot::Held(inode) => ReadError::RootNotADirectory {
-                    file_type: inode.mode & 0o170000,
+                    file_type: inode.mode & mode::TYPE_MASK,
                 },
                 Slot::Empty => ReadError::RootNotADirectory { file_type: 0 },
             };

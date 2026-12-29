@@ -701,13 +701,6 @@ pub struct Metadata {
     pub btime: Option<Timestamp>,
 }
 
-/// The file-type bits of a mode (`S_IFMT`), which [`Metadata::mode`] must not carry: the
-/// entry's [`EntryKind`] supplies them. Every model that writes POSIX modes refuses a
-/// `mode` with any of these set, so a raw `st_mode` passed through whole is a typed error
-/// rather than an inode carrying two file types.
-#[cfg(feature = "ext")]
-pub(crate) const MODE_TYPE_MASK: u16 = crate::mode::TYPE_MASK;
-
 impl Metadata {
     /// Metadata with the given permission bits, owned by root, whose access,
     /// change, and modification times are all `mtime` — the common case where one
