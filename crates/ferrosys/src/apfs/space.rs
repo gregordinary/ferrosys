@@ -1344,7 +1344,7 @@ fn reach_volume<R: Read + Seek>(
             &mut |key, value| {
                 if KeyHeader::read_from(key)?.kind == record_kind::PHYSICAL_EXTENT {
                     let run = PhysicalExtent::read_from(key, value)?;
-                    data.push((run.start, run.blocks));
+                    data.push((run.start, run.start.saturating_add(run.blocks)));
                 }
                 Ok(true)
             },
@@ -1359,16 +1359,8 @@ fn reach_volume<R: Read + Seek>(
         }
     }
     // The trees of the volume and of each snapshot record the same run more than once.
-    data.sort_unstable();
-    let mut merged: Vec<(u64, u64)> = Vec::new();
-    for (start, blocks) in data {
-        let end = start.saturating_add(blocks);
-        match merged.last_mut() {
-            Some(last) if start <= last.1 => last.1 = last.1.max(end),
-            _ => merged.push((start, end)),
-        }
-    }
-    for (start, end) in merged {
+    merge_runs(&mut data);
+    for (start, end) in data {
         space.reach(scan, start, end - start, By::Volume(slot, Part::Data));
     }
     // What the volume counts as its own is everything above but its snapshots' copies of its
@@ -1452,9 +1444,9 @@ struct Chunks<'a> {
     free_total: u64,
     bitmap: Vec<u8>,
     /// Blocks in use that a bitmap marks free, and the first of them.
-    in_use_free: (u64, Option<u64>),
+    in_use_free: Disagreed,
     /// Blocks a bitmap marks in use that nothing reaches, and the first of them.
-    unreached: (u64, Option<u64>),
+    unreached: Disagreed,
     /// Every block the lists name and each chunk's bitmap, with what each is.
     pool: Vec<(u64, &'static str)>,
     /// The address, chunk-info and bitmap blocks read, each with what it was read as.
@@ -1696,12 +1688,6 @@ impl Chunks<'_> {
             }
             return true;
         }
-        let mut expected = vec![0u64; blocks.div_ceil(64) as usize];
-        for run in runs {
-            for n in run.0.max(first) - first..run.1.min(first + blocks) - first {
-                expected[(n / 64) as usize] |= 1 << (n % 64);
-            }
-        }
         if chunk.bitmap == 0 {
             self.bitmap.fill(0);
         } else {
@@ -1713,30 +1699,14 @@ impl Chunks<'_> {
                 return true;
             }
         }
-        let mut used = 0u64;
-        for (w, want) in expected.iter().enumerate() {
-            let mut have = crate::bytes::get_u64(&self.bitmap, w * 8);
-            let past = (w as u64 + 1) * 64;
-            if past > blocks {
-                have &= u64::MAX >> (past - blocks);
-            }
-            used += u64::from(have.count_ones());
-            let base = first + w as u64 * 64;
-            let missing = want & !have;
-            if missing != 0 {
-                self.in_use_free.0 += u64::from(missing.count_ones());
-                self.in_use_free
-                    .1
-                    .get_or_insert(base + u64::from(missing.trailing_zeros()));
-            }
-            let extra = have & !want;
-            if extra != 0 {
-                self.unreached.0 += u64::from(extra.count_ones());
-                self.unreached
-                    .1
-                    .get_or_insert(base + u64::from(extra.trailing_zeros()));
-            }
-        }
+        let used = compare_bitmap(
+            runs.iter().map(|run| (run.0, run.1)),
+            0,
+            (first, blocks),
+            &self.bitmap,
+            &mut self.in_use_free,
+            &mut self.unreached,
+        );
         if used + free != blocks {
             scan.at(
                 Category::Space,
@@ -1751,6 +1721,52 @@ impl Chunks<'_> {
         }
         true
     }
+}
+
+/// Blocks a bitmap disagrees about: how many, and the first of them.
+type Disagreed = (u64, Option<u64>);
+
+/// Hold `bitmap`, one bit for each of the `count` blocks from block `first`, set where the block
+/// is in use, to `runs`, the runs in use that meet them, each a first block and the block past its
+/// end. Adds the blocks in use that it marks free to `marked_free`, and the ones it marks in use
+/// that no run holds to `marked_used`, and answers how many it marks in use. Every block is
+/// counted from block `base` of the container.
+fn compare_bitmap(
+    runs: impl Iterator<Item = (u64, u64)>,
+    base: u64,
+    (first, count): (u64, u64),
+    bitmap: &[u8],
+    marked_free: &mut Disagreed,
+    marked_used: &mut Disagreed,
+) -> u64 {
+    let mut expected = vec![0u64; count.div_ceil(64) as usize];
+    for (start, end) in runs {
+        for n in start.max(first) - first..end.min(first + count) - first {
+            expected[(n / 64) as usize] |= 1 << (n % 64);
+        }
+    }
+    let mut used = 0u64;
+    for (w, want) in expected.iter().enumerate() {
+        let mut have = crate::bytes::get_u64(bitmap, w * 8);
+        let past = (w as u64 + 1) * 64;
+        if past > count {
+            have &= u64::MAX >> (past - count);
+        }
+        used += u64::from(have.count_ones());
+        let at = base + first + w as u64 * 64;
+        for (blocks, disagreed) in [
+            (want & !have, &mut *marked_free),
+            (have & !want, &mut *marked_used),
+        ] {
+            if blocks != 0 {
+                disagreed.0 += u64::from(blocks.count_ones());
+                disagreed
+                    .1
+                    .get_or_insert(at + u64::from(blocks.trailing_zeros()));
+            }
+        }
+    }
+    used
 }
 
 /// Hold every chunk's bitmap to the blocks `accounted` reaches or queues, every count to its
@@ -1988,33 +2004,17 @@ fn compare_pool<R: Read + Seek>(
         }
         let bits = per_block.min(size - first);
         let from = wanted.partition_point(|w| w.1 <= first);
-        let mut expected = vec![0u64; bits.div_ceil(64) as usize];
-        for w in wanted[from..].iter().take_while(|w| w.0 < first + bits) {
-            for n in w.0.max(first) - first..w.1.min(first + bits) - first {
-                expected[(n / 64) as usize] |= 1 << (n % 64);
-            }
-        }
-        for (k, want) in expected.iter().enumerate() {
-            let mut have = crate::bytes::get_u64(&block, k * 8);
-            let past = (k as u64 + 1) * 64;
-            if past > bits {
-                have &= u64::MAX >> (past - bits);
-            }
-            let at = base + first + k as u64 * 64;
-            let missing = want & !have;
-            if missing != 0 {
-                free.0 += u64::from(missing.count_ones());
-                free.1
-                    .get_or_insert(at + u64::from(missing.trailing_zeros()));
-            }
-            let extra = have & !want;
-            if extra != 0 {
-                unused.0 += u64::from(extra.count_ones());
-                unused
-                    .1
-                    .get_or_insert(at + u64::from(extra.trailing_zeros()));
-            }
-        }
+        compare_bitmap(
+            wanted[from..]
+                .iter()
+                .take_while(|w| w.0 < first + bits)
+                .map(|w| (w.0, w.1)),
+            base,
+            (first, bits),
+            &block,
+            &mut free,
+            &mut unused,
+        );
     }
     if let (n, Some(block)) = free {
         scan.at(
