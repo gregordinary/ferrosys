@@ -233,9 +233,9 @@ fn checkpoint(choice: &FamilyChoice) -> CheckpointChoice {
 /// does not open.
 pub enum Unopened {
     /// The container by itself: the volume chosen does not open, or the container lists none.
-    Container(Container<File>),
+    Container(Box<Container<File>>),
     /// The volume chosen as it is, which opens where the snapshot of it chosen does not.
-    Volume(Reader<File>),
+    Volume(Box<Reader<File>>),
 }
 
 /// What a report falls back to where opening the image as `choice` chose failed as `refused`
@@ -270,16 +270,16 @@ pub fn without_its_volume(
         None => first_read(&container, &Cell::new(true)),
     };
     let Ok(volume) = chosen else {
-        return Some((Unopened::Container(container), None));
+        return Some((Unopened::Container(Box::new(container)), None));
     };
     let slot = Some(volume.slot);
     if choice.snapshot.is_none() {
-        return Some((Unopened::Container(container), slot));
+        return Some((Unopened::Container(Box::new(container)), slot));
     }
     // A volume that opens is one whose snapshot is what did not.
     match Reader::over(container, volume) {
-        Ok(reader) => Some((Unopened::Volume(reader), slot)),
-        Err(_) => Some((Unopened::Container(open()?), slot)),
+        Ok(reader) => Some((Unopened::Volume(Box::new(reader)), slot)),
+        Err(_) => Some((Unopened::Container(Box::new(open()?)), slot)),
     }
 }
 

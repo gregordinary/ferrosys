@@ -378,6 +378,8 @@ pub struct Reader<R> {
     /// file's resource fork to its extents whole, and a file is read a window at a time.
     /// Boxed, as the volume is.
     last_table: Option<Box<(u64, ChunkTable)>>,
+    /// The chunk of a compressed file decoded last. See [`DecodedChunk`].
+    last_chunk: Option<DecodedChunk>,
     /// The data stream last held to using no block twice across all of its extents. A read a
     /// window at a time asks for the extents its window meets, and a block two extents of a
     /// stream both use is a fault a window may meet one half of; so the first window of a
@@ -463,6 +465,7 @@ impl<R: Read + Seek> Reader<R> {
             map_tree,
             fs_tree,
             last_table: None,
+            last_chunk: None,
             whole_stream: None,
         })
     }
@@ -510,6 +513,7 @@ impl<R: Read + Seek> Reader<R> {
         };
         self.view = Some(Box::new((snapshot, copy)));
         self.last_table = None;
+        self.last_chunk = None;
         self.whole_stream = None;
         Ok(self)
     }
@@ -1770,6 +1774,24 @@ impl<R: Read + Seek> Reader<R> {
         let bad = |fault: String| ReadError::BadCompressed { inode, fault };
         let first = offset / decmpfs::CHUNK;
         let last = (offset + want - 1) / decmpfs::CHUNK;
+        // What a chunk is decoded from is held to the listed ranges by every read of it, so a
+        // chunk decoded before stands for that only where there are none.
+        let holds = !self.container.lists_bad_ranges();
+        // The part of the window chunk `i`, whose content is `chunk`, gives.
+        let mut give = |i: u64, chunk: &[u8]| {
+            let chunk_start = i * decmpfs::CHUNK;
+            let lo = offset.max(chunk_start);
+            let hi = (offset + want).min(chunk_start + chunk.len() as u64);
+            buf[(lo - offset) as usize..(hi - offset) as usize]
+                .copy_from_slice(&chunk[(lo - chunk_start) as usize..(hi - chunk_start) as usize]);
+        };
+        if holds
+            && first == last
+            && let Some(chunk) = self.decoded(inode, first, size)
+        {
+            give(first, chunk);
+            return Ok(want as usize);
+        }
         let asking = self.container.asking();
         if asking {
             for (at, len) in (first..=last).filter_map(|i| table.entry(i)) {
@@ -1780,6 +1802,10 @@ impl<R: Read + Seek> Reader<R> {
         let runs = self.chunk_runs(inode, table, first, last - first + 1)?;
         let mut chunk = Vec::new();
         for (i, (start, end)) in (first..=last).zip(runs) {
+            if holds && let Some(chunk) = self.decoded(inode, i, size) {
+                give(i, chunk);
+                continue;
+            }
             // A chunk is found by the table's fixed words and its own entry, and decoded from all
             // it is stored in.
             let mut met = Vec::new();
@@ -1801,6 +1827,7 @@ impl<R: Read + Seek> Reader<R> {
                 .then(|| decmpfs::kept_inline(encoding, &stored))
                 .flatten()
                 .filter(|content| content.len() != expect);
+            let deviates = kept.is_some();
             let produced = match kept {
                 Some(content) => {
                     let fault = kept_at_another_length(content.len() as u64, size);
@@ -1834,10 +1861,28 @@ impl<R: Read + Seek> Reader<R> {
             let lo = offset.max(chunk_start);
             let hi = (offset + want).min(chunk_start + expect as u64);
             self.container.hold_made(CONTENT, met, lo, hi - lo)?;
-            buf[(lo - offset) as usize..(hi - offset) as usize]
-                .copy_from_slice(&chunk[(lo - chunk_start) as usize..(hi - chunk_start) as usize]);
+            give(i, &chunk);
+            // The next window begins in the last chunk of this one or after it. A chunk read past
+            // a deviation is decoded again by each read, which names the deviation again.
+            if holds && i == last && !deviates {
+                self.last_chunk = Some(DecodedChunk {
+                    inode,
+                    index: i,
+                    content: std::mem::take(&mut chunk),
+                });
+            }
         }
         Ok(want as usize)
+    }
+
+    /// Chunk `index` of the content, `size` bytes long, of compressed file `inode`, where it is
+    /// the one decoded last.
+    fn decoded(&self, inode: u64, index: u64, size: u64) -> Option<&[u8]> {
+        self.last_chunk
+            .as_ref()
+            .filter(|held| (held.inode, held.index) == (inode, index))
+            .map(|held| held.content.as_slice())
+            .filter(|content| content.len() as u64 == decmpfs::chunk_len(size, index))
     }
 
     /// Where a compressed file of `size` bytes of content keeps its chunks, laid out as
@@ -2197,7 +2242,9 @@ impl<R: Read + Seek> Reader<R> {
     pub fn read_data_to(&mut self, node: &Node, mut out: impl Write) -> Result<u64, ReadError> {
         self.within_cap(node.inode, node.size())?;
         self.container.passed_deviations_mut().begin_content();
-        let mut buf = vec![0u8; STREAM_BUFFER];
+        // A size this platform cannot hold is a file of more than one window.
+        let size = usize::try_from(node.size()).unwrap_or(usize::MAX);
+        let mut buf = vec![0u8; size.min(STREAM_BUFFER)];
         let mut offset = 0u64;
         loop {
             let got = self.fill_content(node, offset, &mut buf)?;
@@ -3483,6 +3530,16 @@ struct HashGroup {
     /// rather than against every name before it: names chosen to share a hash cost no more
     /// than any others.
     met: HashMap<Vec<u32>, Vec<u8>>,
+}
+
+/// The content of one chunk of a compressed file, as a read that met no deviation decoded it: a
+/// file read a few bytes at a time takes many windows of each chunk, and a chunk decodes only
+/// whole.
+struct DecodedChunk {
+    inode: u64,
+    /// Which chunk of the file it is.
+    index: u64,
+    content: Vec<u8>,
 }
 
 /// How far a stream's extents cover it from its first byte, each beginning where the one
@@ -6051,6 +6108,125 @@ mod tests {
                 lenient.read_data(&node),
                 Err(ReadError::BadCompressed { inode: 24, .. })
             ));
+        }
+    }
+
+    /// The reader's options, lenient or strict, with the bytes from `at` listed as bad.
+    fn listing(policy: ReadPolicy, at: u64, len: u64) -> OpenOptions {
+        let list = format!("{at} {len} unreadable");
+        let bad = crate::BadRanges::parse(list.as_bytes()).expect("a list");
+        let common = crate::OpenOptions::new().policy(policy).bad_ranges(bad);
+        OpenOptions::new().common(common)
+    }
+
+    #[test]
+    fn a_compressed_file_read_a_few_bytes_at_a_time_decodes_each_chunk_once() {
+        // Three chunks, each kept as its content, so every build reads them.
+        let chunk = decmpfs::CHUNK as usize;
+        let content = pattern(2 * chunk + 5_000, 9);
+        let chunks: Vec<Vec<u8>> = content.chunks(chunk).map(forge::stored).collect();
+        let fork = forge::offset_fork(&chunks, chunks.len() + 1);
+        let mut forge = Forge::populated();
+        let len = content.len() as u64;
+        forge.compressed_file(b"packed", 24, 10, len, &fork, DATA_AT + 10);
+        let (source, reads) = Counted::over(forge.image());
+        let mut reader = Reader::open(source).expect("opens");
+        let node = reader.lookup(b"/packed").expect("found");
+        reads.borrow_mut().clear();
+        // Windows that end inside a chunk, and ones that cross into the next.
+        let mut read = Vec::new();
+        let mut window = [0u8; 1_000];
+        loop {
+            let got = reader
+                .read_into(&node, read.len() as u64, &mut window)
+                .expect("reads");
+            if got == 0 {
+                break;
+            }
+            read.extend_from_slice(&window[..got]);
+        }
+        assert!(read == content, "the content is the file's");
+        // Each block past the table's is read for the chunk it is in, or for the two that share it.
+        let fork_at = DATA_AT + 10;
+        let most = (fork_at + 1..fork_at + fork.len().div_ceil(BLOCK) as u64)
+            .map(|block| reads.borrow().get(&block).copied().unwrap_or(0))
+            .max();
+        assert_eq!(most, Some(2));
+        // Behind the chunk held, and ahead of it: what is held answers for its own chunk alone.
+        for at in [2 * chunk + 10, 10, chunk + 10, 2 * chunk - 10, 20] {
+            let got = reader
+                .read_into(&node, at as u64, &mut window)
+                .expect("reads");
+            assert_eq!(&window[..got], &content[at..at + got], "from byte {at}");
+        }
+    }
+
+    #[test]
+    fn a_chunk_read_past_a_deviation_or_from_listed_bytes_says_so_at_every_read() {
+        let content = pattern(1_000, 5);
+        let mut window = [0u8; 100];
+        // One the header gives another length than it holds.
+        let mut forge = Forge::populated();
+        forge.inline_compressed_file(b"inline", 24, 9, 990, &forge::stored(&content), None);
+        let mut deviating = lenient(forge.image());
+        let node = deviating.lookup(b"/inline").expect("found");
+        for read in 1..=3u64 {
+            deviating
+                .read_into(&node, 100 * read, &mut window)
+                .expect("a lenient read goes on");
+            assert_eq!(deviating.container.passed_deviations().met(), read);
+        }
+        let mut strict = open(&forge);
+        for _ in 0..2 {
+            let refused = strict.read_into(&node, 0, &mut window);
+            assert!(
+                matches!(refused, Err(ReadError::BadCompressed { .. })),
+                "{refused:?}"
+            );
+        }
+
+        // One a byte of whose stored form is listed: the whole chunk is in doubt, whichever part
+        // of it a read takes.
+        let fork = forge::offset_fork(&[forge::stored(&content)], 2);
+        let mut forge = Forge::populated();
+        forge.compressed_file(b"packed", 24, 10, 1_000, &fork, DATA_AT + 10);
+        let at = (DATA_AT + 10) * BLOCK as u64 + 500;
+        let image = forge.image();
+        let options = listing(ReadPolicy::Lenient, at, 1);
+        let mut listed = Reader::open_with(Cursor::new(image.clone()), &options).expect("opens");
+        let node = listed.lookup(b"/packed").expect("found");
+        for from in [0u64, 100, 100, 900] {
+            assert_eq!(listed.read_into(&node, from, &mut window).ok(), Some(100));
+            let parts: Vec<_> = listed
+                .container
+                .passed_deviations()
+                .bad_content()
+                .iter()
+                .map(|range| (range.offset, range.length))
+                .collect();
+            assert_eq!(parts, [(from, 100)], "from byte {from}");
+        }
+        let options = listing(ReadPolicy::Strict, at, 1);
+        let mut strict = Reader::open_with(Cursor::new(image), &options).expect("opens");
+        for _ in 0..2 {
+            assert!(strict.read_into(&node, 0, &mut window).is_err());
+        }
+
+        // A chunk that does not decode is refused at every read, a sound one read in between.
+        let chunk = decmpfs::CHUNK as usize;
+        let content = pattern(chunk + 1_000, 7);
+        let mut chunks: Vec<Vec<u8>> = content.chunks(chunk).map(forge::stored).collect();
+        chunks[1][0] ^= 1;
+        let fork = forge::offset_fork(&chunks, 3);
+        let (mut reader, node) = packed(10, content.len() as u64, &fork);
+        for _ in 0..2 {
+            let refused = reader.read_into(&node, chunk as u64, &mut window);
+            assert!(
+                matches!(refused, Err(ReadError::BadCompressed { .. })),
+                "{refused:?}"
+            );
+            assert_eq!(reader.read_into(&node, 0, &mut window).ok(), Some(100));
+            assert_eq!(&window[..], &content[..100]);
         }
     }
 
