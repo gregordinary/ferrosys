@@ -1628,7 +1628,8 @@ impl<R: Read + Seek> Reader<R> {
             });
         }
         self.volume.passed_deviations_mut().begin_content();
-        let mut buf = vec![0u8; STREAM_BUFFER];
+        // As much as the file holds, up to the buffer's size: most files are far smaller than it.
+        let mut buf = vec![0u8; size.min(STREAM_BUFFER as u64) as usize];
         let mut at = 0u64;
         loop {
             let placed = self.fill_content(node, at, &mut buf)?;
@@ -2770,6 +2771,10 @@ impl<R: Read + Seek> Reader<R> {
             return Ok(());
         }
         let sector = u64::from(self.volume.superblock().sectorsize);
+        // A window at a time, so an extent of any length is read through a buffer of one size,
+        // which grows to the longest run the file has and serves every record.
+        let window = (VERIFY_WINDOW as u64).next_multiple_of(sector);
+        let mut buf = Vec::new();
         let records = self.extent_records(node, 0, u64::MAX)?;
         for ExtentRecord { at, item, .. } in records {
             if item.kind.is_inline() || item.is_hole() || item.kind == ExtentKind::Prealloc {
@@ -2809,10 +2814,11 @@ impl<R: Read + Seek> Reader<R> {
             };
             let mut logical = item.disk_bytenr.checked_add(from).ok_or_else(bad)?;
             let end = logical.checked_add(len).ok_or_else(bad)?;
-            // A window at a time, so an extent of any length is held in a buffer of one size.
-            let mut buf = vec![0u8; VERIFY_WINDOW.next_multiple_of(sector as usize)];
             while logical < end {
-                let take = (end - logical).min(buf.len() as u64) as usize;
+                let take = (end - logical).min(window) as usize;
+                if buf.len() < take {
+                    buf.resize(take, 0);
+                }
                 self.volume.read_at(logical, &mut buf[..take])?;
                 match self.unvouched(node, logical, &buf[..take], 1)?.pop() {
                     Some((_, Recorded::Unread(e))) => return Err(e),
