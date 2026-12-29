@@ -288,6 +288,11 @@ print!("{}", String::from_utf8_lossy(&reader.read_data(&node)?));
   therefore an input, and the reader never guesses it. By default, the reader interprets nothing
   and returns the bytes as they are. Five single-byte OEM pages are built in, and you can supply a
   table for any other.
+- **The clock that wrote the times**. A FAT volume records no time zone, so the reader takes its
+  times as UTC. If you know the zone, or how far the clock was out, a `WriterClock` corrects each
+  time. The zone can be a fixed offset, or a POSIX `TZ` rule with summer time. If a change of the
+  clock leaves a time in doubt, the reader says so. An exFAT time with no zone is read the same
+  way.
 
 ### The exFAT family
 

@@ -153,6 +153,20 @@ pub enum ValueError {
     /// Whether it is one the option takes is the option's own range.
     #[error("{0}: expected a percentage with at most two decimal places")]
     NotAPercent(String),
+    /// The value is not the zone of a clock.
+    #[error(
+        "{value}: {source}; expected an offset such as +01:00, or a POSIX TZ rule such as \
+         CET-1CEST,M3.5.0,M10.5.0/3"
+    )]
+    NotAClockZone {
+        /// What was given.
+        value: String,
+        /// What is wrong with it.
+        source: ferrosys::ClockZoneError,
+    },
+    /// The value is not a whole number of seconds, before or after a sign.
+    #[error("{0}: expected a whole number of seconds, negative for a clock that was behind")]
+    NotSeconds(String),
     /// A volume label longer than the sixteen-byte on-disk field.
     #[error("label is {len} bytes; the maximum is 16")]
     LabelTooLong {
@@ -857,6 +871,33 @@ pub fn charset(v: &OsStr) -> Result<ferrosys::fat::ShortNameCharset, ValueError>
             value: shown(v),
             expected: PAGES.map(ShortNameCharset::as_str).join(", "),
         })
+}
+
+/// The zone `--clock-zone` names, an offset or a POSIX rule.
+///
+/// # Errors
+///
+/// [`ValueError::NotAClockZone`] with the library's own reason.
+pub fn clock_zone(v: &OsStr) -> Result<ferrosys::ClockZone, ValueError> {
+    // A value that is not text is refused as the empty one is, as no zone's name.
+    text(v)
+        .unwrap_or_default()
+        .parse()
+        .map_err(|source| ValueError::NotAClockZone {
+            value: shown(v),
+            source,
+        })
+}
+
+/// How far a clock was ahead of the right time, in whole seconds, or behind it after a `-`.
+///
+/// # Errors
+///
+/// [`ValueError::NotSeconds`] if the text is no such number or does not fit in 64 bits.
+pub fn clock_error(v: &OsStr) -> Result<i64, ValueError> {
+    text(v)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| ValueError::NotSeconds(shown(v)))
 }
 
 /// Which family a read verb's `-t` names: the word `detect --json` gives as the family.

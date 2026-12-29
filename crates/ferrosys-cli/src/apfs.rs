@@ -106,23 +106,48 @@ pub fn open_choosing(
                      has none",
         });
     }
-    if let Some(charset) = choice.charset {
-        if found != Family::Fat {
-            return Err(Error::NotForFamily {
-                option: "--charset",
-                family: found.as_str(),
-                reason: "a code page is what a FAT volume's short names are read in, and this \
-                         family stores its names as text",
-            });
+    if let Some(option) = choice.clock_option()
+        && !matches!(found, Family::Fat | Family::ExFat)
+    {
+        return Err(Error::NotForFamily {
+            option,
+            family: found.as_str(),
+            reason: "the clock is for a time recorded as a date with no zone, and this family \
+                     records each time as an instant in UTC",
+        });
+    }
+    if choice.charset.is_some() && found != Family::Fat {
+        return Err(Error::NotForFamily {
+            option: "--charset",
+            family: found.as_str(),
+            reason: "a code page is what a FAT volume's short names are read in, and this \
+                     family stores its names as text",
+        });
+    }
+    if choice.charset.is_some() || choice.clock_option().is_some() {
+        if found == Family::Fat {
+            let fat = ferrosys::fat::OpenOptions::new()
+                .common(options.clone())
+                .charset(choice.charset.unwrap_or_default())
+                .clock(choice.clock());
+            return ferrosys::fat::Reader::open_with(file, &fat)
+                .map(FsReader::Fat)
+                .map_err(|source| match &unclaimed {
+                    Some(unclaimed) => not_one(unclaimed.clone()),
+                    None => Error::Fat {
+                        path: path.to_string(),
+                        source,
+                    },
+                });
         }
-        let fat = ferrosys::fat::OpenOptions::new()
+        let exfat = ferrosys::exfat::OpenOptions::new()
             .common(options.clone())
-            .charset(charset);
-        return ferrosys::fat::Reader::open_with(file, &fat)
-            .map(FsReader::Fat)
+            .clock(choice.clock());
+        return ferrosys::exfat::Reader::open_with(file, &exfat)
+            .map(FsReader::ExFat)
             .map_err(|source| match &unclaimed {
                 Some(unclaimed) => not_one(unclaimed.clone()),
-                None => Error::Fat {
+                None => Error::ExFat {
                     path: path.to_string(),
                     source,
                 },

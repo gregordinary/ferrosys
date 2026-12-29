@@ -32,6 +32,7 @@
 //! This module is pure: it holds values and renders them, and performs no I/O.
 
 use crate::bad_ranges::RangesMet;
+use crate::time::ClockDoubt;
 
 /// A property of an entry that a filesystem may or may not record.
 ///
@@ -283,6 +284,28 @@ pub struct EntryRanges {
     pub ranges: RangesMet,
 }
 
+/// A time whose instant is in doubt, and why.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[non_exhaustive]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct DoubtfulTime {
+    /// Which of the entry's times.
+    pub property: Property,
+    /// What a change of the clock leaves in doubt about it.
+    pub doubt: ClockDoubt,
+}
+
+/// An entry with a time whose instant is in doubt, and which times.
+#[derive(Clone, PartialEq, Eq, Debug)]
+#[non_exhaustive]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub struct EntryTimes {
+    /// The entry's path, in the spelling the image used.
+    pub path: Vec<u8>,
+    /// Its times that are in doubt.
+    pub times: Vec<DoubtfulTime>,
+}
+
 /// Everything a build could not carry and everything a read had to invent.
 ///
 /// An empty report is the whole claim a caller wants: what was written is what was offered,
@@ -310,6 +333,9 @@ pub struct FidelityReport {
     /// See [`bad_ranges`](Self::bad_ranges).
     bad_ranges: Vec<EntryRanges>,
     more_bad_ranges: bool,
+    /// See [`doubtful_times`](Self::doubtful_times).
+    doubtful_times: Vec<EntryTimes>,
+    more_doubtful_times: bool,
     /// Whether the reader the tree was read through went on past a deviation, whether or not
     /// an entry carries it.
     went_past: bool,
@@ -337,6 +363,9 @@ impl FidelityReport {
     /// The most ranges [`bad_ranges`](Self::bad_ranges) holds between its entries.
     pub const MAX_BAD_RANGES: usize = 100_000;
 
+    /// The most entries [`doubtful_times`](Self::doubtful_times) names.
+    pub const MAX_DOUBTFUL_TIMES: usize = 1_000;
+
     /// An empty report.
     #[must_use]
     pub fn new() -> Self {
@@ -348,6 +377,8 @@ impl FidelityReport {
             more_read_past: false,
             bad_ranges: Vec::new(),
             more_bad_ranges: false,
+            doubtful_times: Vec::new(),
+            more_doubtful_times: false,
             went_past: false,
         }
     }
@@ -396,6 +427,22 @@ impl FidelityReport {
         self.bad_ranges.push(EntryRanges {
             path: path.to_vec(),
             ranges: ranges.first(Self::MAX_BAD_RANGES - held),
+        });
+    }
+
+    /// Record that the instants of `times` of the entry at `path` are in doubt, where there are
+    /// any.
+    pub(crate) fn note_doubtful_times(&mut self, path: &[u8], times: Vec<DoubtfulTime>) {
+        if times.is_empty() {
+            return;
+        }
+        if self.doubtful_times.len() == Self::MAX_DOUBTFUL_TIMES {
+            self.more_doubtful_times = true;
+            return;
+        }
+        self.doubtful_times.push(EntryTimes {
+            path: path.to_vec(),
+            times,
         });
     }
 
@@ -448,7 +495,28 @@ impl FidelityReport {
         self.more_bad_ranges
     }
 
+    /// The entries with a time whose instant is in doubt, since the clock that wrote it was
+    /// changed over it, as [`Attributes::doubtful_times`](crate::Attributes::doubtful_times)
+    /// holds them. Empty but where a FAT or exFAT reader was told of such a clock.
+    ///
+    /// At most [`MAX_DOUBTFUL_TIMES`](Self::MAX_DOUBTFUL_TIMES) are here, and
+    /// [`has_more_doubtful_times`](Self::has_more_doubtful_times) says there are others.
+    #[must_use]
+    pub fn doubtful_times(&self) -> &[EntryTimes] {
+        &self.doubtful_times
+    }
+
+    /// Whether more entries have such a time than [`doubtful_times`](Self::doubtful_times)
+    /// names.
+    #[must_use]
+    pub fn has_more_doubtful_times(&self) -> bool {
+        self.more_doubtful_times
+    }
+
     /// Whether nothing was lost, nothing was invented, and nothing was read past a deviation.
+    ///
+    /// A time in doubt is no loss: the image holds what the clock showed, and what it showed is
+    /// what is read.
     ///
     /// A tree read through a reader that went on past a deviation is not faithful, whether or
     /// not an entry carries the deviation: one met opening the image, or reaching a name the

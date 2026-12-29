@@ -1776,6 +1776,48 @@ changes.
 Long names don't need a code page. They're UTF-16, which is unambiguous, so there's nothing to
 choose. A surrogate with no partner is replaced by U+FFFD and reported.
 
+### The clock of a FAT volume
+
+A FAT volume doesn't record the time zone of its times either. The reader takes each one as UTC. If
+you know the zone the clock was set to, or how far it was out, give the reader a `WriterClock`:
+
+```rust
+# extern crate ferrosys;
+use ferrosys::fat::{FormatOptions, OpenOptions, Reader, format};
+use ferrosys::{ClockDoubt, FsTree, Metadata, Synthesis, Timestamp, TreeBuilder, WriterClock};
+
+// 2024-10-27 02:30:00, as a clock in Paris showed it on the night it was put back.
+let shown = Timestamp::from_secs(1_729_996_200);
+let source = TreeBuilder::new().file("/PHOTO.JPG", "...", Metadata::new(0o644, shown));
+let image = format(source, 4 << 20, FormatOptions::new(0x1234_abcd, shown))?;
+
+let clock = WriterClock::new().zone("CET-1CEST,M3.5.0,M10.5.0/3".parse()?);
+let options = OpenOptions::new().clock(clock);
+let mut reader = Reader::open_with(std::io::Cursor::new(image.as_bytes()), &options)?;
+let photo = reader.lookup(b"/PHOTO.JPG")?;
+let attributes = reader.stat(&photo, &Synthesis::default())?;
+
+// Two hours ahead of UTC, the first time the clock showed it.
+assert_eq!(attributes.meta.mtime.secs, shown.secs - 2 * 3600);
+assert_eq!(attributes.doubtful_times[0].doubt, ClockDoubt::Ambiguous);
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+A `ClockZone` is an offset, or an offset with a rule for summer time. It parses from text such as
+`+01:00`, or from a POSIX `TZ` rule. In a rule, the sign is the other way round: `CET-1` is an hour
+ahead of UTC. The rule applies to every year. `WriterClock::ahead` is the number of seconds that the
+clock was ahead of the right time.
+
+If a clock was changed for summer time, the times near the change can be in doubt. A time that the
+clock showed twice is `ClockDoubt::Ambiguous`, and is read as the first of the two. A time that it
+never showed is `ClockDoubt::Impossible`, and is read as though the clock hadn't been put forward
+yet. `Attributes::doubtful_times` has the times of one entry, and `FidelityReport::doubtful_times`
+has the entries that a sink wrote.
+
+The access field is a date with no time of day, so it's read as the midnight that the day began
+with, by the clock. In a zone ahead of UTC, that is on the day before in UTC. No access time is in
+doubt.
+
 ### Checking a FAT volume
 
 `fat::Reader::scan` checks a whole FAT volume. FAT has no checksum over its allocation. The closest
@@ -2045,8 +2087,8 @@ so they're precise to ten milliseconds. A modification time therefore keeps an o
 access field doesn't have that byte, so it's only precise to two seconds.
 
 Each of the three times has a zone offset, and a volume that this crate writes records that its
-times are UTC. The format can also leave the zone unspecified, but then a reader has to guess a time
-zone it has no way to know.
+times are UTC. The format can also leave the zone unspecified. A reader then has to be told the zone,
+or assume one.
 
 A time outside 1980-2107 is refused, not wrapped around. The FAT family refuses one for the same
 reason. A year that overflowed the field's seven bits would turn into one in the 1980s and look
@@ -2300,6 +2342,11 @@ As in FAT, a `Node` has no number, because exFAT has no inodes and no second nam
 - No allocation at all
 
 Its `times` are an `Option`, because the root directory has no entry and so has no times to read.
+
+An entry can record a zone beside each of its times, and `Times` has it as an offset in minutes. If
+there is none, the time is by the `WriterClock` in `exfat::OpenOptions::clock`, which is set to UTC
+by default. [The clock of a FAT volume](#the-clock-of-a-fat-volume) describes the type. A time that
+has a zone keeps it, and only the clock's error is taken from it.
 
 ### Contiguous runs and cluster chains
 

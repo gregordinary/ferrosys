@@ -32,7 +32,7 @@ use ferrosys::ext::{
 };
 use ferrosys::fat::{FatTypeRequest, ShortNameCharset, VolumeLabel};
 use ferrosys::partition::LogicalBlock;
-use ferrosys::{AcceptedLoss, DigestAlgorithm, Family, Synthesis};
+use ferrosys::{AcceptedLoss, ClockZone, DigestAlgorithm, Family, Synthesis, WriterClock};
 
 use crate::parse::{self, BtrfsFeatures, FsType, ValueError};
 
@@ -540,7 +540,8 @@ pub struct InspectArgs {
 ///
 /// An APFS container holds several volumes, each a filesystem of its own, and none of the other
 /// families holds more than one. A FAT volume's short names are bytes of a code page it does
-/// not record. An ext filesystem's journal holds writes a read can apply or leave.
+/// not record. Its times are of a zone it does not record, as an exFAT volume's may be. An ext
+/// filesystem's journal holds writes a read can apply or leave.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct FamilyChoice {
     /// A volume by name, or by slot number where no volume has that name. `None` reads the
@@ -558,6 +559,10 @@ pub struct FamilyChoice {
     pub superblock: Option<u64>,
     /// Read an APFS container at its newest whole checkpoint, whether macOS loads it or not.
     pub newest_checkpoint: bool,
+    /// The zone the clock that wrote a FAT or exFAT volume's times was set to.
+    pub clock_zone: Option<ClockZone>,
+    /// How many seconds that clock was ahead of the right time.
+    pub clock_error: Option<i64>,
 }
 
 impl FamilyChoice {
@@ -583,6 +588,23 @@ impl FamilyChoice {
         } else {
             None
         }
+    }
+
+    /// The option that said something of the clock a volume's times were written by, where
+    /// either did.
+    pub fn clock_option(&self) -> Option<&'static str> {
+        if self.clock_zone.is_some() {
+            Some("--clock-zone")
+        } else {
+            self.clock_error.map(|_| "--clock-error")
+        }
+    }
+
+    /// The clock the two options describe.
+    pub fn clock(&self) -> WriterClock {
+        WriterClock::new()
+            .zone(self.clock_zone.unwrap_or_default())
+            .ahead(self.clock_error.unwrap_or_default())
     }
 
     /// Read the option `name` is, one of those [`is_one`](Self::is_one) takes.
@@ -1092,6 +1114,15 @@ pub enum UsageError {
          --cat and --cat-inode write a file's bytes alone"
     )]
     AssumedWithoutMetadata,
+    /// `--clock-zone` or `--clock-error` was given to an extract that writes one file's bytes.
+    #[error(
+        "extract: {option} is of the times a node is recorded with, and --cat and --cat-inode \
+         write a file's bytes alone"
+    )]
+    ClockWithoutTimes {
+        /// The option given.
+        option: &'static str,
+    },
     /// `inspect` was given both `--json` and `--sarif`, two different output formats.
     #[error("inspect: --sarif and --json are different output formats; give one")]
     SarifWithJson,
@@ -2684,6 +2715,15 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
                     name if FamilyChoice::is_one(name) => {
                         choice.take(args, name, &flag, attached)?;
                     }
+                    // What `inspect` does not take, since it reports no file's times.
+                    "clock-zone" => {
+                        let zone = parse::clock_zone(&args.value(&flag, attached)?);
+                        choice.clock_zone = Some(zone.map_err(value_err(&flag))?);
+                    }
+                    "clock-error" => {
+                        let error = parse::clock_error(&args.value(&flag, attached)?);
+                        choice.clock_error = Some(error.map_err(value_err(&flag))?);
+                    }
                     "to-tar" => to_tar = Some(Stream::from_value(args.value(&flag, attached)?)),
                     "to-dir" => to_dir = Some(PathBuf::from(args.value(&flag, attached)?)),
                     "skip-privileged" => {
@@ -2926,6 +2966,12 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
     // neither.
     if assumed && matches!(mode, ExtractMode::Cat(_)) {
         return Err(UsageError::AssumedWithoutMetadata);
+    }
+    // So with a clock, which is of an entry's times.
+    if let Some(option) = choice.clock_option()
+        && matches!(mode, ExtractMode::Cat(_))
+    {
+        return Err(UsageError::ClockWithoutTimes { option });
     }
     // `--atomic` is about what a destination holds when a run fails part-way, so it needs
     // a destination. Every other mode writes to the standard output, which has no rename
@@ -4038,6 +4084,70 @@ mod tests {
                 UsageError::AssumedWithoutMetadata,
                 "{spelling}"
             );
+        }
+        for (spelling, option) in [
+            (
+                "extract --cat /a --clock-zone +01:00 image.img",
+                "--clock-zone",
+            ),
+            (
+                "extract --cat-inode 12 --clock-error=-5 image.img",
+                "--clock-error",
+            ),
+        ] {
+            assert_eq!(
+                line(spelling).unwrap_err(),
+                UsageError::ClockWithoutTimes { option },
+                "{spelling}"
+            );
+        }
+    }
+
+    #[test]
+    fn extract_takes_the_zone_and_the_error_of_a_clock() {
+        let clock = |text: &str| match line(text).expect("parses") {
+            Command::Extract(a) => (a.choice.clock_option(), a.choice.clock()),
+            other => panic!("expected extract, got {other:?}"),
+        };
+        let paris = "CET-1CEST,M3.5.0,M10.5.0/3";
+        let zone = paris.parse().expect("a zone");
+        let list = "extract --list image.img";
+        assert_eq!(clock(list), (None, WriterClock::new()));
+        assert_eq!(
+            clock(&format!("{list} --clock-zone {paris} --clock-error 90")),
+            (
+                Some("--clock-zone"),
+                WriterClock::new().zone(zone).ahead(90)
+            )
+        );
+        // A value that opens on a hyphen is a value, and UTC and no error are still given.
+        assert_eq!(
+            clock(&format!("{list} --clock-error -90")),
+            (Some("--clock-error"), WriterClock::new().ahead(-90))
+        );
+        assert_eq!(
+            clock(&format!("{list} --clock-zone -00:00")),
+            (Some("--clock-zone"), WriterClock::new())
+        );
+        for (refused, why) in [
+            ("--clock-zone Europe/Paris", "a place is named"),
+            ("--clock-zone", "needs a value"),
+            ("--clock-error 1.5", "whole number of seconds"),
+            ("--clock-error 1h", "whole number of seconds"),
+            (
+                "--clock-error 9223372036854775808",
+                "whole number of seconds",
+            ),
+        ] {
+            let said = line(&format!("{list} {refused}")).unwrap_err().to_string();
+            assert!(said.contains(why), "{refused}: {said}");
+        }
+        // No other command reports a file's times.
+        for command in ["inspect", "detect", "identity"] {
+            assert!(matches!(
+                line(&format!("{command} --clock-zone +01:00 image.img")),
+                Err(UsageError::UnknownFlag { .. })
+            ));
         }
     }
 

@@ -66,6 +66,7 @@ use std::rc::Rc;
 
 use crate::bad_ranges::{BadRange, Listed};
 use crate::bytes::get_u32;
+use crate::clock::WriterClock;
 use crate::cluster_set::{ChainPlace, ClusterSet};
 use crate::fidelity::Synthesis;
 use crate::finding::{Family, Finding, Findings, PassedDeviations, Severity};
@@ -73,7 +74,7 @@ use crate::io::{Bounded, offset_of, read_exact_at};
 use crate::path::{is_hostile_component, is_reserved_name_char, read_alike};
 use crate::policy::MAX_PATH;
 use crate::policy::{Limits, ReadPolicy};
-use crate::time::{DosTimestamp, Timestamp};
+use crate::time::{ClockDoubt, DosTimestamp, Timestamp};
 use crate::tree::{Attributes, Bound, Child, FsTree, NodeKind, TreeEntry, TreeError, Usage};
 
 use super::charset::ShortNameCharset;
@@ -1607,6 +1608,9 @@ pub enum Storage {
 /// The root directory has none — the format stores no entry for it on any type — which is
 /// why [`Node::times`] is an [`Option`] rather than three fields that would have to hold
 /// something invented.
+///
+/// The format records what a clock showed and not the zone it was set to, so each instant is by
+/// the [`WriterClock`] the reader was opened with, which is UTC where the caller named none.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[non_exhaustive]
 pub struct Times {
@@ -1615,10 +1619,15 @@ pub struct Times {
     pub create: Option<Timestamp>,
     /// When it was last accessed, or `None` where the entry's access date is zero, which is
     /// how the format records a date not kept — the same rule the creation field follows. The
-    /// format stores a date and no time of day, so a date kept is always midnight UTC.
+    /// format stores a date and no time of day, so a date kept is the midnight it begins with,
+    /// by the clock. In a zone ahead of UTC, that is the day before in UTC.
     pub access: Option<Timestamp>,
     /// When it was last written, to two seconds.
     pub modify: Timestamp,
+    /// What is in doubt about [`create`](Self::create), where the clock was changed over it.
+    pub create_doubt: Option<ClockDoubt>,
+    /// What is in doubt about [`modify`](Self::modify), where the clock was changed over it.
+    pub modify_doubt: Option<ClockDoubt>,
 }
 
 /// A handle to one node: where its bytes are, what it is, how long it is, and when.
@@ -1715,14 +1724,15 @@ pub struct WalkEntry {
 }
 
 /// How a FAT volume is opened: where it begins, how strictly it is read, what it may
-/// allocate, and how the bytes of a short name above ASCII are interpreted.
+/// allocate, how the bytes of a short name above ASCII are interpreted, and which clock its
+/// times are by.
 ///
 /// Every input to [`Reader::open_with`] is a field here rather than a parameter, so a knob
 /// the reader grows arrives as a field a caller may ignore.
 ///
 /// The first three are the crate's family-agnostic [`OpenOptions`](crate::OpenOptions) and
-/// mean exactly what they mean there. The fourth is why this type exists: a FAT volume
-/// records no code page for its short names, and no other family has that question.
+/// mean exactly what they mean there. The other two are why this type exists: a FAT volume
+/// records neither the code page of its short names nor the zone of its times.
 ///
 /// ```
 /// # use ferrosys::fat::{OpenOptions, ShortNameCharset};
@@ -1755,6 +1765,11 @@ pub struct OpenOptions {
     /// a strict read stops at them, while bytes the caller has said how to read are a
     /// cosmetic remark and a strict read carries on.
     pub charset: ShortNameCharset,
+    /// The clock that wrote the volume's times. Defaults to one set to UTC, and right.
+    ///
+    /// It is a claim the caller is making, as the code page is: the volume records what a clock
+    /// showed, and nothing of its zone or of how far it was out.
+    pub clock: WriterClock,
 }
 
 impl OpenOptions {
@@ -1765,6 +1780,7 @@ impl OpenOptions {
         Self {
             common: crate::OpenOptions::new(),
             charset: ShortNameCharset::Verbatim,
+            clock: WriterClock::new(),
         }
     }
 
@@ -1816,6 +1832,13 @@ impl OpenOptions {
         self.charset = charset;
         self
     }
+
+    /// Read the volume's times as ones that `clock` wrote.
+    #[must_use]
+    pub const fn clock(mut self, clock: WriterClock) -> Self {
+        self.clock = clock;
+        self
+    }
 }
 
 /// A read-only handle over a FAT volume on any [`Read`] + [`Seek`] source.
@@ -1832,6 +1855,7 @@ pub struct Reader<R> {
     policy: ReadPolicy,
     limits: Limits,
     charset: ShortNameCharset,
+    clock: WriterClock,
     /// The deviations found while validating the parameter block, kept so a scan reports
     /// them without re-deriving the geometry and a lenient caller can see them without one.
     open_anomalies: Vec<Anomaly>,
@@ -2133,6 +2157,7 @@ impl<R: Read + Seek> Reader<R> {
             policy: options.common.policy,
             limits: options.common.limits,
             charset: options.charset,
+            clock: options.clock,
             open_anomalies,
             fat_window: None,
             volume_dirty: false,
@@ -3479,7 +3504,7 @@ impl<R: Read + Seek> Reader<R> {
             // legitimately empty file has, so the scan's size-against-chain comparison has no
             // chain to make it against and a read fails much later, at the cluster it cannot
             // follow.
-            let node = node_of(&entry, reader.layout.fat_type, slot.at);
+            let node = node_of(&entry, reader.layout.fat_type, &reader.clock, slot.at);
             if node.size != 0 && node.is_dir() {
                 // A directory's length is its chain, and the field it would record one in
                 // is zero (documented).
@@ -5012,9 +5037,30 @@ fn first_cluster(entry: &DirEntry, fat_type: FatType) -> u32 {
     }
 }
 
-/// The node a directory entry describes.
-fn node_of(entry: &DirEntry, fat_type: FatType, at: u64) -> Node {
+/// The node a directory entry describes, its times read by `clock`.
+fn node_of(entry: &DirEntry, fat_type: FatType, clock: &WriterClock, at: u64) -> Node {
     let first = first_cluster(entry, fat_type);
+    let create = Some(DosTimestamp {
+        date: entry.create_date,
+        time: entry.create_time,
+        tenth: entry.create_time_tenth,
+    })
+    .filter(|stamp| *stamp != DosTimestamp::default())
+    .map(|stamp| clock.instant(stamp));
+    // A date and no time of day, so what a change of the clock does to its midnight leaves
+    // nothing in doubt that the field states.
+    let access = (entry.access_date != 0).then(|| {
+        clock.instant(DosTimestamp {
+            date: entry.access_date,
+            time: 0,
+            tenth: 0,
+        })
+    });
+    let (modify, modify_doubt) = clock.instant(DosTimestamp {
+        date: entry.write_date,
+        time: entry.write_time,
+        tenth: 0,
+    });
     Node {
         storage: if first < 2 {
             Storage::None
@@ -5024,27 +5070,11 @@ fn node_of(entry: &DirEntry, fat_type: FatType, at: u64) -> Node {
         attributes: entry.attributes,
         size: entry.size,
         times: Some(Times {
-            create: Some(DosTimestamp {
-                date: entry.create_date,
-                time: entry.create_time,
-                tenth: entry.create_time_tenth,
-            })
-            .filter(|stamp| *stamp != DosTimestamp::default())
-            .map(DosTimestamp::decode),
-            access: (entry.access_date != 0).then(|| {
-                DosTimestamp {
-                    date: entry.access_date,
-                    time: 0,
-                    tenth: 0,
-                }
-                .decode()
-            }),
-            modify: DosTimestamp {
-                date: entry.write_date,
-                time: entry.write_time,
-                tenth: 0,
-            }
-            .decode(),
+            create: create.map(|(at, _)| at),
+            access: access.map(|(at, _)| at),
+            modify,
+            create_doubt: create.and_then(|(_, doubt)| doubt),
+            modify_doubt,
         }),
         entry_at: Some(at),
     }
@@ -5116,6 +5146,10 @@ impl<R: Read + Seek> FsTree for Reader<R> {
             node.is_dir(),
             node.attributes.contains(DirAttributes::READ_ONLY),
             node.times.map(|t| (t.access, t.modify, t.create)),
+        )
+        .with_doubts(
+            node.times
+                .map_or([None; 3], |t| [None, t.modify_doubt, t.create_doubt]),
         ))
     }
 

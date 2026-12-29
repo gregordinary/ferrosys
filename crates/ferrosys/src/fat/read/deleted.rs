@@ -251,7 +251,7 @@ impl<R: Read + Seek> Reader<R> {
         if is_hostile_component(&name) {
             return Ok(None);
         }
-        let node = node_of(entry, self.layout.fat_type, slot.at);
+        let node = node_of(entry, self.layout.fat_type, &self.clock, slot.at);
         let run = self.deleted_run(&node, free)?;
         Ok(Some(Deleted {
             name,

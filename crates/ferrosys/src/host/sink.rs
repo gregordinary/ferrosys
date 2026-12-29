@@ -667,13 +667,17 @@ impl Extraction<'_> {
     }
 
     /// Record every property the family invented rather than read, so an extraction says
-    /// what in the tree was policy rather than the image's.
+    /// what in the tree was policy rather than the image's, and every time whose instant is in
+    /// doubt.
     fn note_synthesis(&mut self, attrs: &Attributes, path: &[u8]) {
         for property in &attrs.synthesized {
             self.report
                 .fidelity
                 .record(Direction::Synthesized, path, *property);
         }
+        self.report
+            .fidelity
+            .note_doubtful_times(path, attrs.doubtful_times.clone());
     }
 
     /// Hold the BSD flags a node records to the destination, which holds none: an error naming

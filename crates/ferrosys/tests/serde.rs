@@ -16,7 +16,7 @@
 //! name. Runs only with the `serde` feature enabled, and each module only with its family.
 #![cfg(feature = "serde")]
 
-use ferrosys::{Direction, Property, Severity};
+use ferrosys::{ClockDoubt, Direction, Property, Severity};
 
 /// The value as a JSON document.
 fn json<T: serde::Serialize>(value: &T) -> serde_json::Value {
@@ -71,6 +71,13 @@ fn a_closed_domain_serializes_as_the_word_this_crate_writes_it_as() {
     }
     for severity in Severity::NAMES {
         assert_eq!(json(severity), serde_json::json!(severity.as_str()));
+    }
+    for (doubt, word) in [
+        (ClockDoubt::Ambiguous, "ambiguous"),
+        (ClockDoubt::Impossible, "impossible"),
+    ] {
+        assert_eq!(json(&doubt), serde_json::json!(word));
+        assert_eq!(doubt.as_str(), word);
     }
 }
 

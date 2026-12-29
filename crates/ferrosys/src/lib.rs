@@ -73,7 +73,8 @@ volume serial number and the times in a directory entry are inputs, and dates ar
 UTC, so nothing about the machine that wrote an image affects it. \
 \n\n The FAT reader reads any conformant volume with one or two allocation tables, whichever tool \
 wrote it. It has one input that no other family has, [`ShortNameCharset`](fat::ShortNameCharset), \
-because a volume does not record which code page its short names use. \
+because a volume does not record which code page its short names use. It records no time zone \
+either, and a [`WriterClock`] gives the reader the one its times are in. \
 [`Reader::walk_deleted`](fat::Reader::walk_deleted) finds what the volume still has of its \
 deleted files and directories."
 )]
@@ -87,7 +88,8 @@ different boot region, a different directory entry format, a different name enco
 allocation bitmap, which FAT has no equivalent of. Three of its structures have a checksum and a \
 fourth has a hash, and each one is recomputed rather than copied. Its images are \
 byte-reproducible. An empty volume needs only one input for that, the volume serial number, \
-because it does not record a time. \
+because it does not record a time. A volume that another tool wrote may record a time with no zone, \
+and a [`WriterClock`] gives the reader the one it is in. \
 [`Reader::walk_deleted`](exfat::Reader::walk_deleted) finds what a volume still has of its \
 deleted files and directories."
 )]
@@ -363,7 +365,12 @@ mod path;
 mod time;
 #[cfg(any(feature = "fat", feature = "exfat"))]
 pub use time::DosTimestamp;
-pub use time::{Civil, Timestamp};
+pub use time::{Civil, ClockDoubt, Timestamp};
+// The clock that wrote a time with no zone recorded beside it, which only the DOS date is.
+#[cfg(any(feature = "fat", feature = "exfat"))]
+mod clock;
+#[cfg(any(feature = "fat", feature = "exfat"))]
+pub use clock::{ClockZone, ClockZoneError, WriterClock};
 mod xattr;
 pub use xattr::Xattr;
 
@@ -435,7 +442,8 @@ pub use open::{FsReader, OpenError, open, open_as, open_with};
 // report, plus the values a read fills a missing field from.
 mod fidelity;
 pub use fidelity::{
-    AcceptedLoss, Direction, EntryRanges, FidelityRecord, FidelityReport, Property, Synthesis,
+    AcceptedLoss, Direction, DoubtfulTime, EntryRanges, EntryTimes, FidelityRecord, FidelityReport,
+    Property, Synthesis,
 };
 
 // The extraction surface: the four operations a sink needs of any family's reader, and the

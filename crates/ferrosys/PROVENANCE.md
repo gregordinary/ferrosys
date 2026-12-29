@@ -22,6 +22,7 @@ The last column lists the tools and kernels whose behavior was observed.
 | APFS | Apple File System Reference, and the Unicode Standard | None | `newfs_apfs`, `fsck_apfs` and the kernel of macOS 14, 15, 26 and 27 |
 | GPT and MBR | The UEFI specification, 2.10, and Microsoft's "How Basic Disks and Volumes Work" | None | util-linux 2.42.4, parted 3.8, a Linux kernel, macOS |
 | Apple partition map | *Inside Macintosh: Devices*, and Technical Note TN1189 | None | parted 3.8, a Linux kernel, macOS |
+| Time zone rules, for FAT and exFAT times | The `TZ` environment variable in POSIX.1-2024, and RFC 9636 | None | None |
 
 For exFAT, `ci/catalog/exfat.json` in the repository lists the rules one by one. Each rule has its
 clause in the specification or its observation, the code that applies it, and the test that checks

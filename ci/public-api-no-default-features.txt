@@ -58,7 +58,9 @@
 #[non_exhaustive] pub struct ferrosys::ContentRead
 #[non_exhaustive] pub struct ferrosys::Darwin
 #[non_exhaustive] pub struct ferrosys::DetectOptions
+#[non_exhaustive] pub struct ferrosys::DoubtfulTime
 #[non_exhaustive] pub struct ferrosys::EntryRanges
+#[non_exhaustive] pub struct ferrosys::EntryTimes
 #[non_exhaustive] pub struct ferrosys::FidelityRecord
 #[non_exhaustive] pub struct ferrosys::Finding
 #[non_exhaustive] pub struct ferrosys::Limits
@@ -85,6 +87,7 @@ impl Clone for ferrosys::BadRanges
 impl Clone for ferrosys::BadRangesError
 impl Clone for ferrosys::Bound
 impl Clone for ferrosys::Civil
+impl Clone for ferrosys::ClockDoubt
 impl Clone for ferrosys::CompressedFile
 impl Clone for ferrosys::CompressedForm
 impl Clone for ferrosys::ContentRead
@@ -93,8 +96,10 @@ impl Clone for ferrosys::DetectError
 impl Clone for ferrosys::DetectOptions
 impl Clone for ferrosys::DigestAlgorithm
 impl Clone for ferrosys::Direction
+impl Clone for ferrosys::DoubtfulTime
 impl Clone for ferrosys::EntryKind
 impl Clone for ferrosys::EntryRanges
+impl Clone for ferrosys::EntryTimes
 impl Clone for ferrosys::Family
 impl Clone for ferrosys::FidelityRecord
 impl Clone for ferrosys::FidelityReport
@@ -141,9 +146,11 @@ impl Copy for ferrosys::AclEntry
 impl Copy for ferrosys::AclQualifier
 impl Copy for ferrosys::Bound
 impl Copy for ferrosys::Civil
+impl Copy for ferrosys::ClockDoubt
 impl Copy for ferrosys::DetectOptions
 impl Copy for ferrosys::DigestAlgorithm
 impl Copy for ferrosys::Direction
+impl Copy for ferrosys::DoubtfulTime
 impl Copy for ferrosys::Family
 impl Copy for ferrosys::Filesystem
 impl Copy for ferrosys::Limits
@@ -174,6 +181,7 @@ impl Debug for ferrosys::BadRanges
 impl Debug for ferrosys::BadRangesError
 impl Debug for ferrosys::Bound
 impl Debug for ferrosys::Civil
+impl Debug for ferrosys::ClockDoubt
 impl Debug for ferrosys::CompressedFile
 impl Debug for ferrosys::CompressedForm
 impl Debug for ferrosys::ContentRead
@@ -183,8 +191,10 @@ impl Debug for ferrosys::DetectOptions
 impl Debug for ferrosys::Digest
 impl Debug for ferrosys::DigestAlgorithm
 impl Debug for ferrosys::Direction
+impl Debug for ferrosys::DoubtfulTime
 impl Debug for ferrosys::EntryKind
 impl Debug for ferrosys::EntryRanges
+impl Debug for ferrosys::EntryTimes
 impl Debug for ferrosys::Family
 impl Debug for ferrosys::FidelityRecord
 impl Debug for ferrosys::FidelityReport
@@ -269,6 +279,7 @@ impl Eq for ferrosys::BadRanges
 impl Eq for ferrosys::BadRangesError
 impl Eq for ferrosys::Bound
 impl Eq for ferrosys::Civil
+impl Eq for ferrosys::ClockDoubt
 impl Eq for ferrosys::CompressedFile
 impl Eq for ferrosys::CompressedForm
 impl Eq for ferrosys::ContentRead
@@ -277,8 +288,10 @@ impl Eq for ferrosys::DetectError
 impl Eq for ferrosys::DetectOptions
 impl Eq for ferrosys::DigestAlgorithm
 impl Eq for ferrosys::Direction
+impl Eq for ferrosys::DoubtfulTime
 impl Eq for ferrosys::EntryKind
 impl Eq for ferrosys::EntryRanges
+impl Eq for ferrosys::EntryTimes
 impl Eq for ferrosys::Family
 impl Eq for ferrosys::FidelityRecord
 impl Eq for ferrosys::FidelityReport
@@ -339,6 +352,7 @@ impl From<ImageFile> for ferrosys::ImageFile
 impl From<String> for ferrosys::FileContent
 impl From<Vec<u8>> for ferrosys::FileContent
 impl Hash for ferrosys::AcceptedLoss
+impl Hash for ferrosys::ClockDoubt
 impl Hash for ferrosys::DigestAlgorithm
 impl Hash for ferrosys::Direction
 impl Hash for ferrosys::Family
@@ -366,6 +380,7 @@ impl PartialEq for ferrosys::BadRanges
 impl PartialEq for ferrosys::BadRangesError
 impl PartialEq for ferrosys::Bound
 impl PartialEq for ferrosys::Civil
+impl PartialEq for ferrosys::ClockDoubt
 impl PartialEq for ferrosys::CompressedFile
 impl PartialEq for ferrosys::CompressedForm
 impl PartialEq for ferrosys::ContentRead
@@ -374,8 +389,10 @@ impl PartialEq for ferrosys::DetectError
 impl PartialEq for ferrosys::DetectOptions
 impl PartialEq for ferrosys::DigestAlgorithm
 impl PartialEq for ferrosys::Direction
+impl PartialEq for ferrosys::DoubtfulTime
 impl PartialEq for ferrosys::EntryKind
 impl PartialEq for ferrosys::EntryRanges
+impl PartialEq for ferrosys::EntryTimes
 impl PartialEq for ferrosys::Family
 impl PartialEq for ferrosys::FidelityRecord
 impl PartialEq for ferrosys::FidelityReport
@@ -454,6 +471,7 @@ pub const ferrosys::Darwin::COMPRESSED: u32
 pub const ferrosys::DigestAlgorithm::NAMES: &'static [Self]
 pub const ferrosys::FINDINGS_SCHEMA_VERSION: u32
 pub const ferrosys::FidelityReport::MAX_BAD_RANGES: usize
+pub const ferrosys::FidelityReport::MAX_DOUBTFUL_TIMES: usize
 pub const ferrosys::FidelityReport::MAX_READ_PAST: usize
 pub const ferrosys::FidelityReport::MAX_RECORDS: usize
 pub const ferrosys::FindingReport::MAX_FINDINGS: usize
@@ -474,6 +492,7 @@ pub const fn ferrosys::AcceptedLoss::without(self, property: Property) -> Self
 pub const fn ferrosys::BadRanges::new() -> Self
 pub const fn ferrosys::Civil::at_secs(secs: i64) -> Self
 pub const fn ferrosys::Civil::to_secs(self) -> i64
+pub const fn ferrosys::ClockDoubt::as_str(self) -> &'static str
 pub const fn ferrosys::CompressedFile::new(header: Vec<u8>, fork: Option<FileContent>) -> Self
 pub const fn ferrosys::CompressedForm::new(header: Vec<u8>, fork_len: Option<u64>) -> Self
 pub const fn ferrosys::Darwin::new(bsd_flags: u32) -> Self
@@ -526,6 +545,7 @@ pub const fn ferrosys::partition::LogicalBlock::new(bytes: u32) -> Option<Self>
 pub const fn ferrosys::partition::Role::as_str(self) -> &'static str
 pub const fn ferrosys::partition::Scheme::as_str(self) -> &'static str
 pub enum ferrosys::AclQualifier
+pub enum ferrosys::ClockDoubt
 pub enum ferrosys::Severity
 pub ferrosys::AclEntry::perm: u16
 pub ferrosys::AclEntry::who: AclQualifier
@@ -542,6 +562,7 @@ pub ferrosys::AclQualifier::Mask
 pub ferrosys::AclQualifier::Other
 pub ferrosys::AclQualifier::User(u32)
 pub ferrosys::AclQualifier::UserObj
+pub ferrosys::Attributes::doubtful_times: Vec<crate::fidelity::DoubtfulTime>
 pub ferrosys::Attributes::meta: crate::source::Metadata
 pub ferrosys::Attributes::synthesized: Vec<crate::fidelity::Property>
 pub ferrosys::Attributes::xattrs: Vec<crate::xattr::Xattr>
@@ -571,6 +592,8 @@ pub ferrosys::Civil::minute: u32
 pub ferrosys::Civil::month: u32
 pub ferrosys::Civil::second: u32
 pub ferrosys::Civil::year: i64
+pub ferrosys::ClockDoubt::Ambiguous
+pub ferrosys::ClockDoubt::Impossible
 pub ferrosys::CompressedFile::fork: Option<FileContent>
 pub ferrosys::CompressedFile::header: Vec<u8>
 pub ferrosys::CompressedForm::fork_len: Option<u64>
@@ -594,6 +617,8 @@ pub ferrosys::DigestAlgorithm::Sha1
 pub ferrosys::DigestAlgorithm::Sha256
 pub ferrosys::Direction::Dropped
 pub ferrosys::Direction::Synthesized
+pub ferrosys::DoubtfulTime::doubt: crate::time::ClockDoubt
+pub ferrosys::DoubtfulTime::property: Property
 pub ferrosys::EntryKind::BlockDevice
 pub ferrosys::EntryKind::BlockDevice::major: u32
 pub ferrosys::EntryKind::BlockDevice::minor: u32
@@ -609,6 +634,8 @@ pub ferrosys::EntryKind::Socket
 pub ferrosys::EntryKind::Symlink(Vec<u8>)
 pub ferrosys::EntryRanges::path: Vec<u8>
 pub ferrosys::EntryRanges::ranges: crate::bad_ranges::RangesMet
+pub ferrosys::EntryTimes::path: Vec<u8>
+pub ferrosys::EntryTimes::times: Vec<DoubtfulTime>
 pub ferrosys::FidelityRecord::direction: Direction
 pub ferrosys::FidelityRecord::path: Vec<u8>
 pub ferrosys::FidelityRecord::property: Property
@@ -807,7 +834,9 @@ pub fn ferrosys::Digest::finish(self) -> Vec<u8>
 pub fn ferrosys::DigestAlgorithm::from_name(name: &str) -> Option<Self>
 pub fn ferrosys::FidelityReport::bad_ranges(&self) -> &[EntryRanges]
 pub fn ferrosys::FidelityReport::count(&self, direction: Direction, property: Property) -> u64
+pub fn ferrosys::FidelityReport::doubtful_times(&self) -> &[EntryTimes]
 pub fn ferrosys::FidelityReport::has_more_bad_ranges(&self) -> bool
+pub fn ferrosys::FidelityReport::has_more_doubtful_times(&self) -> bool
 pub fn ferrosys::FidelityReport::has_more_read_past(&self) -> bool
 pub fn ferrosys::FidelityReport::is_faithful(&self) -> bool
 pub fn ferrosys::FidelityReport::is_truncated(&self) -> bool

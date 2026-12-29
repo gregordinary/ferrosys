@@ -65,13 +65,14 @@ use std::rc::Rc;
 
 use crate::bad_ranges::{BadRange, Listed};
 use crate::bytes::{get_u16, get_u32, get_u64};
+use crate::clock::WriterClock;
 use crate::cluster_set::{ChainPlace, ClusterSet};
 use crate::fidelity::Synthesis;
 use crate::finding::{Family, Finding, Findings, PassedDeviations, Severity};
 use crate::io::{Bounded, offset_of, read_exact_at};
 use crate::path::{is_hostile_component, is_reserved_name_char, read_alike};
 use crate::policy::{Limits, MAX_PATH, ReadPolicy};
-use crate::time::Timestamp;
+use crate::time::{ClockDoubt, Timestamp};
 use crate::tree::{Attributes, Bound, Child, FsTree, NodeKind, TreeEntry, TreeError, Usage};
 
 use super::geometry::{ExfatLayout, FIRST_CLUSTER, layout_from_boot};
@@ -1635,8 +1636,9 @@ impl Storage {
 /// The instants are absolute: exFAT stores a local time beside the offset it is local to, so
 /// the offset has already been applied here and two volumes written in two zones compare
 /// directly. The offsets are kept beside them because "no offset was recorded" is a fact about
-/// the volume — a reader has no choice but to read such a time as UTC, and a caller that cares
-/// which times were qualified can ask.
+/// the volume: such a time is by the zone of the [`WriterClock`] the reader was opened with,
+/// which is UTC where the caller named none, and a caller that cares which times were qualified
+/// can ask.
 ///
 /// The root directory has none — the format stores no entry for it — which is why
 /// [`Node::times`] is an [`Option`] rather than fields that would have to hold something
@@ -1660,6 +1662,13 @@ pub struct Times {
     /// The offset from UTC recorded beside the modification time, in minutes, or `None` where
     /// the entry recorded none.
     pub modify_offset: Option<i32>,
+    /// What is in doubt about [`create`](Self::create), where the clock was changed over it. A
+    /// time whose offset is recorded is in no doubt.
+    pub create_doubt: Option<ClockDoubt>,
+    /// What is in doubt about [`access`](Self::access), as for the creation time.
+    pub access_doubt: Option<ClockDoubt>,
+    /// What is in doubt about [`modify`](Self::modify), as for the creation time.
+    pub modify_doubt: Option<ClockDoubt>,
 }
 
 /// A handle to one node: where its bytes are, what it is, how long it is, and when.
@@ -1746,8 +1755,8 @@ pub struct WalkEntry {
     pub node: Node,
 }
 
-/// How a volume is opened: where it begins, how strictly it is read, and what one read may
-/// allocate.
+/// How a volume is opened: where it begins, how strictly it is read, what one read may
+/// allocate, and which clock its times are by.
 ///
 /// Every input to [`Reader::open_with`] is a field here rather than a parameter, so a knob
 /// the reader grows arrives as a field a caller may ignore.
@@ -1771,6 +1780,11 @@ pub struct OpenOptions {
     /// reaches every family at once. The builders below set through it, so a caller writes
     /// `OpenOptions::new().base(..)` either way.
     pub common: crate::OpenOptions,
+    /// The clock that wrote the volume's times. Defaults to one set to UTC, and right.
+    ///
+    /// Its zone is for a time the volume records no offset beside. A time that has one keeps it,
+    /// and is corrected by how far the clock was out alone.
+    pub clock: WriterClock,
 }
 
 impl OpenOptions {
@@ -1779,6 +1793,7 @@ impl OpenOptions {
     pub const fn new() -> Self {
         Self {
             common: crate::OpenOptions::new(),
+            clock: WriterClock::new(),
         }
     }
 
@@ -1823,6 +1838,13 @@ impl OpenOptions {
         self.common = common;
         self
     }
+
+    /// Read the volume's times as ones that `clock` wrote.
+    #[must_use]
+    pub const fn clock(mut self, clock: WriterClock) -> Self {
+        self.clock = clock;
+        self
+    }
 }
 
 /// A read-only handle over an exFAT volume on any [`Read`] + [`Seek`] source.
@@ -1845,6 +1867,7 @@ pub struct Reader<R> {
     layout: ExfatLayout,
     policy: ReadPolicy,
     limits: Limits,
+    clock: WriterClock,
     /// The volume's own case folding, decoded from the table its root directory names.
     ///
     /// Read at open because every name comparison goes through it, and folding through
@@ -2297,6 +2320,7 @@ impl<R: Read + Seek> Reader<R> {
             layout,
             policy: options.common.policy,
             limits: options.common.limits,
+            clock: options.clock,
             // Replaced below by the volume's own, once the root directory has been read and
             // where it describes one that reads.
             upcase: UpcaseTable::mandatory(),
@@ -4314,7 +4338,7 @@ impl<R: Read + Seek> Reader<R> {
             attributes: file.attributes,
             data_length: declared,
             valid_data_length: valid,
-            times: Some(times_of(file)),
+            times: Some(times_of(file, &self.clock)),
             entry_at: Some(place),
         })
     }
@@ -5451,7 +5475,10 @@ impl<R: Read + Seek> FsTree for Reader<R> {
             node.attributes.contains(FileAttributes::READ_ONLY),
             node.times
                 .map(|t| (Some(t.access), t.modify, Some(t.create))),
-        ))
+        )
+        .with_doubts(node.times.map_or([None; 3], |t| {
+            [t.access_doubt, t.modify_doubt, t.create_doubt]
+        })))
     }
 
     fn read_bytes(&mut self, node: &Node, offset: u64, buf: &mut [u8]) -> Result<usize, TreeError> {
@@ -5615,29 +5642,25 @@ impl PendingSet {
 /// The three instants a file entry records, with each one's recorded zone applied.
 ///
 /// The packed words are a *local* time and the byte beside them says which locality, so the
-/// instant is the decoded time less the offset. An entry recording no offset is read as UTC,
-/// which is the only thing a reader can do with a time whose zone the volume did not write
-/// down, and [`Times`] says which of the three that happened to.
-fn times_of(file: &FileEntry) -> Times {
+/// instant is the decoded time less the offset. An entry recording no offset is read by the zone
+/// of `clock`, and [`Times`] says which of the three that happened to.
+fn times_of(file: &FileEntry, clock: &WriterClock) -> Times {
     let at = |field: u32, tenth: u8, offset: u8| {
+        let stamp = unpack_timestamp(field, tenth);
         let minutes = utc_offset_minutes(offset);
-        let local = unpack_timestamp(field, tenth).decode();
-        let secs = local
-            .secs
-            .saturating_sub(i64::from(minutes.unwrap_or(0)) * 60);
-        (
-            Timestamp {
-                secs,
-                nanos: local.nanos,
-            },
-            minutes,
-        )
+        let (instant, doubt) = match minutes {
+            Some(minutes) => (clock.instant_in(stamp, minutes), None),
+            None => clock.instant(stamp),
+        };
+        (instant, minutes, doubt)
     };
-    let (create, create_offset) = at(file.create, file.create_tenth, file.create_utc_offset);
-    let (modify, modify_offset) = at(file.modify, file.modify_tenth, file.modify_utc_offset);
+    let (create, create_offset, create_doubt) =
+        at(file.create, file.create_tenth, file.create_utc_offset);
+    let (modify, modify_offset, modify_doubt) =
+        at(file.modify, file.modify_tenth, file.modify_utc_offset);
     // The access field has no hundredths byte, which is the whole of what "granular to two
     // seconds" means for it.
-    let (access, access_offset) = at(file.access, 0, file.access_utc_offset);
+    let (access, access_offset, access_doubt) = at(file.access, 0, file.access_utc_offset);
     Times {
         create,
         access,
@@ -5645,6 +5668,9 @@ fn times_of(file: &FileEntry) -> Times {
         create_offset,
         access_offset,
         modify_offset,
+        create_doubt,
+        access_doubt,
+        modify_doubt,
     }
 }
 
@@ -6084,18 +6110,18 @@ mod tests {
         file.create_utc_offset = UTC_OFFSET;
         file.modify_utc_offset = UTC_OFFSET;
         file.access_utc_offset = UTC_OFFSET;
-        assert_eq!(times_of(&file).modify, TIME);
+        assert_eq!(times_of(&file, &WriterClock::new()).modify, TIME);
 
         // One hour east: the local words say the same thing and the instant is an hour
         // earlier.
         file.modify_utc_offset = UTC_OFFSET_VALID | 0x04;
-        let east = times_of(&file);
+        let east = times_of(&file, &WriterClock::new());
         assert_eq!(east.modify.secs, TIME.secs - 3600);
         assert_eq!(east.modify_offset, Some(60));
 
         // Nothing recorded: read as UTC, and said to have been unqualified.
         file.modify_utc_offset = 0;
-        let bare = times_of(&file);
+        let bare = times_of(&file, &WriterClock::new());
         assert_eq!(bare.modify, TIME);
         assert_eq!(bare.modify_offset, None);
     }

@@ -25,7 +25,7 @@ pub use check::{ManifestCheck, ManifestDifferences};
 use crate::bad_ranges::RangesMet;
 use crate::digest::{Digest, DigestAlgorithm};
 use crate::escape::{hex, printable};
-use crate::fidelity::{Direction, FidelityReport, Property, Synthesis};
+use crate::fidelity::{Direction, DoubtfulTime, FidelityReport, Property, Synthesis};
 use crate::image_source::{Gathered, gather};
 use crate::json::Object;
 use crate::source::{EntryKind, FileContent, SourceEntry};
@@ -76,7 +76,9 @@ const READ_WINDOW: usize = 1 << 20;
 /// word each was listed under and then by place: an `offset` into the file, a `length`, and that
 /// word as `why`. `more_bad_ranges` is `true` where there were more than [`RangesMet::MAX`]. A
 /// compressed form has `fork_bad_ranges` and `more_fork_bad_ranges` for its fork, counted from
-/// the fork's start. Each is absent where it says nothing.
+/// the fork's start. `doubtful_times` holds each time whose instant is in doubt, by the same
+/// words, as `ambiguous` or `impossible`: see [`ClockDoubt`](crate::ClockDoubt). Each is absent
+/// where it says nothing.
 /// What a caller adds with [`tree_with`](Self::tree_with) comes after them.
 ///
 /// A line is written as it is recorded. A `W` that writes a line in several calls, as a file
@@ -426,6 +428,7 @@ fn each_line<T: FsTree>(
             entry,
             file,
             synthesized,
+            doubtful_times,
             mut read_past,
         } = gathered;
         let mut recorded = Recorded::default();
@@ -461,6 +464,8 @@ fn each_line<T: FsTree>(
             fidelity.record(Direction::Synthesized, &entry.path, property);
         }
         recorded.synthesized = synthesized;
+        fidelity.note_doubtful_times(&entry.path, doubtful_times.clone());
+        recorded.doubtful_times = doubtful_times;
         recorded.read_past = reached_past;
         let met = recorded.take_bad_ranges();
         let mut line = entry_line(None, &entry, &recorded, |o| add(tree, &node, o));
@@ -567,6 +572,8 @@ struct Recorded {
     fork: Option<Run>,
     /// The properties a reader filled in rather than read.
     synthesized: Vec<Property>,
+    /// The times whose instants are in doubt.
+    doubtful_times: Vec<DoubtfulTime>,
     /// Whether a reader went on past a deviation to reach the entry or to read it.
     read_past: bool,
 }
@@ -737,6 +744,13 @@ fn entry_line(
     if !recorded.synthesized.is_empty() {
         let keys: Vec<&str> = recorded.synthesized.iter().map(|p| p.key()).collect();
         x.strings("synthesized", &keys);
+    }
+    if !recorded.doubtful_times.is_empty() {
+        let mut d = x.obj("doubtful_times");
+        for time in &recorded.doubtful_times {
+            d.str(time.property.key(), time.doubt.as_str());
+        }
+        d.end();
     }
     if recorded.read_past {
         x.bool("read_past", true);

@@ -288,8 +288,9 @@ pub enum Error {
         #[source]
         source: OpenError,
     },
-    /// A FAT volume was opened to read its short names in the code page `--charset` named, and
-    /// the volume refused, in the words and the class an open naming none refuses it in.
+    /// A FAT volume was opened to read its short names in the code page `--charset` named, or its
+    /// times by the clock `--clock-zone` and `--clock-error` describe, and the volume refused,
+    /// in the words and the class an open naming neither refuses it in.
     #[error("{path}: fat image refused: {}", refusal(&TreeError::from(.source.clone())))]
     Fat {
         /// The file that was opened.
@@ -297,6 +298,16 @@ pub enum Error {
         /// What the volume refused.
         #[source]
         source: ferrosys::fat::ReadError,
+    },
+    /// An exFAT volume was opened to read its times by the clock `--clock-zone` and
+    /// `--clock-error` describe, and refused, as [`Fat`](Self::Fat) is.
+    #[error("{path}: exfat image refused: {}", refusal(&TreeError::from(.source.clone())))]
+    ExFat {
+        /// The file that was opened.
+        path: String,
+        /// What the volume refused.
+        #[source]
+        source: ferrosys::exfat::ReadError,
     },
     /// An ext filesystem was opened to read its blocks with its journal unapplied, as
     /// `--no-replay` asks, and refused, in the words and the class any other open refuses it in.
@@ -801,6 +812,7 @@ impl Error {
             Error::Apfs { source, .. } => read_verdict(&TreeError::from(source.clone())),
             Error::Ext { source, .. } => read_verdict(&TreeError::from(source.clone())),
             Error::Fat { source, .. } => read_verdict(&TreeError::from(source.clone())),
+            Error::ExFat { source, .. } => read_verdict(&TreeError::from(source.clone())),
             // What this build cannot read is a command it cannot carry out, as `e2fsck`
             // reports a filesystem whose features it does not support. So is a read a cap
             // stopped: the cap is the caller's, and a file may be that large and sound.
@@ -978,6 +990,7 @@ impl Error {
             Error::Apfs { source, .. } => refuses(&TreeError::from(source.clone())),
             Error::Ext { source, .. } => refuses(&TreeError::from(source.clone())),
             Error::Fat { source, .. } => refuses(&TreeError::from(source.clone())),
+            Error::ExFat { source, .. } => refuses(&TreeError::from(source.clone())),
             // What a read refused after the open, for the bytes it met: a lenient read of the
             // same image may read past them.
             Error::Tree(reason) | Error::Unsupported(reason) => refuses(reason),
@@ -1000,6 +1013,7 @@ impl Error {
             Error::Apfs { source, .. } => unsupported(&TreeError::from(source.clone())),
             Error::Ext { source, .. } => unsupported(&TreeError::from(source.clone())),
             Error::Fat { source, .. } => unsupported(&TreeError::from(source.clone())),
+            Error::ExFat { source, .. } => unsupported(&TreeError::from(source.clone())),
             Error::Unsupported(_) => true,
             _ => false,
         }
@@ -1011,6 +1025,7 @@ impl Error {
             Error::NotAFilesystem { source, .. } => source.to_string(),
             Error::Ext { source, .. } => refusal(&TreeError::from(source.clone())),
             Error::Fat { source, .. } => refusal(&TreeError::from(source.clone())),
+            Error::ExFat { source, .. } => refusal(&TreeError::from(source.clone())),
             Error::Apfs { source, .. } => refusal(&TreeError::from(source.clone())),
             Error::NoVolume { .. } => "the container holds no volume at all".to_string(),
             other => other.to_string(),
@@ -1968,6 +1983,17 @@ options:
                        cp437, cp850, cp852, cp865 or cp866. A FAT volume records no code
                        page, so without it such a name is read as the bytes it is, and a
                        strict read refuses it
+  --clock-zone ZONE    (fat, exfat) the zone of the clock that wrote the volume's times: hours
+                       and minutes ahead of UTC, as +01:00, or a POSIX TZ rule, as
+                       CET-1CEST,M3.5.0,M10.5.0/3. FAT records no zone, so without it a time is
+                       read as UTC, as is an exFAT time with none beside it. An exFAT time with
+                       a zone keeps it. A time in an hour the clock showed twice is read as the
+                       first of the two, and one in an hour it passed over as though it had not
+                       been put forward. The standard error names each entry with such a time,
+                       and --stat reports it
+  --clock-error N      (fat, exfat) how many seconds that clock was ahead of the right time,
+                       or behind it where N is negative. They are taken from every time the
+                       volume records, an exFAT one with a zone among them
   --no-replay          (ext) read each block as the image holds it, with a journal that
                        needs recovery left unapplied. Without it the journal is replayed
                        in memory, and the read is what a mount presents. What is read

@@ -1885,6 +1885,63 @@ ASCII. A lenient read takes the name as the bytes it is. If you know which page 
 written in, give it with `--charset PAGE`: `cp437`, `cp850`, `cp852`, `cp865` or `cp866`. A strict
 read then reads the name in that page.
 
+#### FAT and exFAT times, `--clock-zone` and `--clock-error`
+
+A FAT volume records the date and time that a clock showed, but not the clock's time zone.
+`extract` reads such a time as UTC. An exFAT volume can record a zone beside each time, and one with
+none is read as UTC too. If you know how the clock was set, there are two options for it:
+
+- `--clock-zone ZONE` is the zone the clock was set to. It applies to every FAT time, and to an exFAT
+  time with no zone. An exFAT time that has a zone keeps it.
+- `--clock-error SECONDS` is how far the clock was ahead of the right time, or behind it if the
+  number is negative. It applies to every time, including an exFAT time with a zone.
+
+For example, this reads a card from a camera that was set to Paris time and ran 90 seconds fast:
+
+```console
+ferrosys extract card.img --clock-zone CET-1CEST,M3.5.0,M10.5.0/3 --clock-error 90 --list
+```
+
+Every form of `extract` that writes a time uses the corrected one: a listing, a body file, an
+archive, a directory tree and a manifest. The other families record their times in UTC, so they
+refuse both options.
+
+`ZONE` is one of these:
+
+- An offset from UTC, such as `+01:00` or `-03:30`. Use it for a zone with no summer time, or for a
+  camera with a fixed offset.
+- A POSIX `TZ` rule, such as `CET-1CEST,M3.5.0,M10.5.0/3`. It has the offset, and when summer time
+  begins and ends. **The sign is the opposite of the first form's:** `CET-1` is one hour ahead of
+  UTC.
+
+The name of a place, such as `Europe/Paris`, is refused. On Linux, the last line of the place's file
+under `/usr/share/zoneinfo` is its rule: `tail -n 1 /usr/share/zoneinfo/Europe/Paris`. That is the
+rule of today, and `extract` applies it to every year. If the zone had another rule when the volume
+was written, use that one.
+
+Twice a year, the change to or from summer time leaves some times in doubt:
+
+- **A time the clock showed twice.** When the clock is put back, it shows one hour twice. The time is
+  read as the first of the two.
+- **A time the clock never showed.** When the clock is put forward, it passes over an hour. The time
+  is read as though the clock had not been put forward yet.
+
+The standard error names each entry with such a time:
+
+```text
+ferrosys: /DCIM/IMG_0412.JPG: modification-time, birth-time in doubt: the clock was put back and showed it twice, and it is read as the first
+```
+
+`--stat` shows it on a `Doubtful:` line instead. In JSON and in a manifest, the entry has the times
+under `doubtful_times`, each as `ambiguous` or `impossible`. A time in doubt doesn't change the exit
+status, and `--strict` doesn't refuse it.
+
+Two limits of the FAT format stay, whatever the clock was:
+
+- An access time is a date with no time of day. It's read as the midnight that the day began with, by
+  the clock. In UTC, that can be on the day before.
+- A write time counts in steps of two seconds.
+
 #### Journal replay and `--no-replay`
 
 If an ext filesystem was left needing recovery, `extract` replays its journal in memory, so you get
@@ -2492,7 +2549,8 @@ image can't give.
 
 An entry has `"read_past":true` if the read had to go past a deviation to get to it or to read it.
 The run then exits 1. If the family records less, an entry lists what the read filled in, under
-`synthesized`. Either field is absent if it has nothing to say.
+`synthesized`. Any [time in doubt](#fat-and-exfat-times---clock-zone-and---clock-error) is listed
+under `doubtful_times`. Each of the three fields is absent if it has nothing to say.
 
 With `--bad-ranges`, a file with content from a listed byte has the affected parts of the file
 under `bad_ranges`. If the file is stored compressed in a resource fork, the affected parts of the
@@ -3034,4 +3092,5 @@ $ ferrosys format --size auto --slack 20% --uuid "$(uuidgen)" --time 1700000000 
 $ ferrosys extract rootfs.img --to-dir unpacked --skip-privileged
 ```
 
-Every time is UTC, printed as `YYYY-MM-DDTHH:MM:SSZ`. The tool has no time zone and no locale.
+Every time is UTC, printed as `YYYY-MM-DDTHH:MM:SSZ`, whatever the zone and the locale of the
+machine the tool runs on.

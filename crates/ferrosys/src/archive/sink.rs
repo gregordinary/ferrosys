@@ -543,6 +543,7 @@ impl<N> Member<N> {
                         meta: attrs.meta,
                         xattrs: Vec::new(),
                         synthesized: attrs.synthesized.clone(),
+                        doubtful_times: attrs.doubtful_times.clone(),
                     };
                     named.insert(id, &path, kept);
                 }
@@ -552,6 +553,7 @@ impl<N> Member<N> {
         for property in &attrs.synthesized {
             fidelity.record(Direction::Synthesized, &path, *property);
         }
+        fidelity.note_doubtful_times(&path, attrs.doubtful_times.clone());
         // A tar header has no field a BSD flag goes in, so the archive does not carry one.
         if hardlink.is_none() && flags_not_carried(tree, &node)? != 0 {
             fidelity.record(Direction::Dropped, &path, Property::BsdFlags);

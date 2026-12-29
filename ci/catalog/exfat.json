@@ -408,14 +408,16 @@
   },
   {
     "id": "EXFAT-1.00:7.4.10#utc-offset",
-    "summary": "An offset is a signed count of quarter hours in seven bits, and the eighth says whether it is given. Where it is not, this crate reads the time as UTC.",
+    "summary": "An offset is a signed count of quarter hours in seven bits, and the eighth says whether it is given. Where it is not, this crate reads the time by the clock its caller named, which is set to UTC where the caller named none.",
     "direction": "both",
     "symbols": [
-      "src/exfat/ondisk/time.rs::utc_offset_minutes"
+      "src/exfat/ondisk/time.rs::utc_offset_minutes",
+      "src/exfat/read.rs::times_of"
     ],
     "tests": [
       "src/exfat/ondisk/time.rs::an_offset_is_a_signed_count_of_quarter_hours",
-      "src/exfat/read.rs::a_zone_offset_moves_the_instant_and_an_absent_one_reads_as_utc"
+      "src/exfat/read.rs::a_zone_offset_moves_the_instant_and_an_absent_one_reads_as_utc",
+      "tests/writer_clock.rs::an_exfat_time_with_no_zone_is_by_the_clock_and_one_with_a_zone_keeps_it"
     ],
     "status": "verified"
   },

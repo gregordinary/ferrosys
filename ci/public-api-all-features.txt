@@ -753,6 +753,7 @@
 #[non_exhaustive] pub struct ferrosys::BadRangeRead
 #[non_exhaustive] pub struct ferrosys::Child<N>
 #[non_exhaustive] pub struct ferrosys::Civil
+#[non_exhaustive] pub struct ferrosys::ClockZoneError
 #[non_exhaustive] pub struct ferrosys::CompressedFile
 #[non_exhaustive] pub struct ferrosys::CompressedForm
 #[non_exhaustive] pub struct ferrosys::ContentRead
@@ -761,7 +762,9 @@
 #[non_exhaustive] pub struct ferrosys::DeletedRun
 #[non_exhaustive] pub struct ferrosys::DeletedWalkEntry<E>
 #[non_exhaustive] pub struct ferrosys::DetectOptions
+#[non_exhaustive] pub struct ferrosys::DoubtfulTime
 #[non_exhaustive] pub struct ferrosys::EntryRanges
+#[non_exhaustive] pub struct ferrosys::EntryTimes
 #[non_exhaustive] pub struct ferrosys::ExtractReport
 #[non_exhaustive] pub struct ferrosys::FidelityRecord
 #[non_exhaustive] pub struct ferrosys::Finding
@@ -774,6 +777,7 @@
 #[non_exhaustive] pub struct ferrosys::Synthesis
 #[non_exhaustive] pub struct ferrosys::TreeEntry<N>
 #[non_exhaustive] pub struct ferrosys::Usage
+#[non_exhaustive] pub struct ferrosys::WriterClock
 #[non_exhaustive] pub struct ferrosys::apfs::Anomaly
 #[non_exhaustive] pub struct ferrosys::apfs::ApfsLayout
 #[non_exhaustive] pub struct ferrosys::apfs::Checkpoint
@@ -920,6 +924,9 @@ impl Clone for ferrosys::BadRanges
 impl Clone for ferrosys::BadRangesError
 impl Clone for ferrosys::Bound
 impl Clone for ferrosys::Civil
+impl Clone for ferrosys::ClockDoubt
+impl Clone for ferrosys::ClockZone
+impl Clone for ferrosys::ClockZoneError
 impl Clone for ferrosys::CompressedFile
 impl Clone for ferrosys::CompressedForm
 impl Clone for ferrosys::ContentRead
@@ -931,8 +938,10 @@ impl Clone for ferrosys::DetectOptions
 impl Clone for ferrosys::DigestAlgorithm
 impl Clone for ferrosys::Direction
 impl Clone for ferrosys::DosTimestamp
+impl Clone for ferrosys::DoubtfulTime
 impl Clone for ferrosys::EntryKind
 impl Clone for ferrosys::EntryRanges
+impl Clone for ferrosys::EntryTimes
 impl Clone for ferrosys::ExtractReport
 impl Clone for ferrosys::Family
 impl Clone for ferrosys::FidelityRecord
@@ -965,6 +974,7 @@ impl Clone for ferrosys::Timestamp
 impl Clone for ferrosys::TreeBuilder
 impl Clone for ferrosys::TreeError
 impl Clone for ferrosys::Usage
+impl Clone for ferrosys::WriterClock
 impl Clone for ferrosys::Xattr
 impl Clone for ferrosys::apfs::Anomaly
 impl Clone for ferrosys::apfs::ApfsLayout
@@ -1299,12 +1309,16 @@ impl Copy for ferrosys::AclEntry
 impl Copy for ferrosys::AclQualifier
 impl Copy for ferrosys::Bound
 impl Copy for ferrosys::Civil
+impl Copy for ferrosys::ClockDoubt
+impl Copy for ferrosys::ClockZone
+impl Copy for ferrosys::ClockZoneError
 impl Copy for ferrosys::DeletedRun
 impl Copy for ferrosys::DeletedUnread
 impl Copy for ferrosys::DetectOptions
 impl Copy for ferrosys::DigestAlgorithm
 impl Copy for ferrosys::Direction
 impl Copy for ferrosys::DosTimestamp
+impl Copy for ferrosys::DoubtfulTime
 impl Copy for ferrosys::Family
 impl Copy for ferrosys::Filesystem
 impl Copy for ferrosys::Limits
@@ -1318,6 +1332,7 @@ impl Copy for ferrosys::Survey
 impl Copy for ferrosys::Synthesis
 impl Copy for ferrosys::Timestamp
 impl Copy for ferrosys::Usage
+impl Copy for ferrosys::WriterClock
 impl Copy for ferrosys::apfs::BlockSize
 impl Copy for ferrosys::apfs::BlockZero
 impl Copy for ferrosys::apfs::Category
@@ -1562,6 +1577,9 @@ impl Debug for ferrosys::BadRanges
 impl Debug for ferrosys::BadRangesError
 impl Debug for ferrosys::Bound
 impl Debug for ferrosys::Civil
+impl Debug for ferrosys::ClockDoubt
+impl Debug for ferrosys::ClockZone
+impl Debug for ferrosys::ClockZoneError
 impl Debug for ferrosys::CompressedFile
 impl Debug for ferrosys::CompressedForm
 impl Debug for ferrosys::ContentRead
@@ -1574,8 +1592,10 @@ impl Debug for ferrosys::Digest
 impl Debug for ferrosys::DigestAlgorithm
 impl Debug for ferrosys::Direction
 impl Debug for ferrosys::DosTimestamp
+impl Debug for ferrosys::DoubtfulTime
 impl Debug for ferrosys::EntryKind
 impl Debug for ferrosys::EntryRanges
+impl Debug for ferrosys::EntryTimes
 impl Debug for ferrosys::ExtractReport
 impl Debug for ferrosys::Family
 impl Debug for ferrosys::FidelityRecord
@@ -1609,6 +1629,7 @@ impl Debug for ferrosys::Timestamp
 impl Debug for ferrosys::TreeBuilder
 impl Debug for ferrosys::TreeError
 impl Debug for ferrosys::Usage
+impl Debug for ferrosys::WriterClock
 impl Debug for ferrosys::Xattr
 impl Debug for ferrosys::apfs::Anomaly
 impl Debug for ferrosys::apfs::ApfsLayout
@@ -1950,6 +1971,7 @@ impl Debug for ferrosys::partition::Table
 impl Default for ferrosys::AcceptedLoss
 impl Default for ferrosys::AccountNames
 impl Default for ferrosys::BadRanges
+impl Default for ferrosys::ClockZone
 impl Default for ferrosys::ContentRead
 impl Default for ferrosys::Darwin
 impl Default for ferrosys::DetectOptions
@@ -1969,6 +1991,7 @@ impl Default for ferrosys::Survey
 impl Default for ferrosys::Synthesis
 impl Default for ferrosys::Timestamp
 impl Default for ferrosys::TreeBuilder
+impl Default for ferrosys::WriterClock
 impl Default for ferrosys::apfs::BlockSize
 impl Default for ferrosys::apfs::CheckpointChoice
 impl Default for ferrosys::apfs::Firmlinks
@@ -2061,6 +2084,7 @@ impl Display for ferrosys::ArchiveError
 impl Display for ferrosys::BadRangeRead
 impl Display for ferrosys::BadRangesError
 impl Display for ferrosys::Civil
+impl Display for ferrosys::ClockZoneError
 impl Display for ferrosys::DeletedUnread
 impl Display for ferrosys::DetectError
 impl Display for ferrosys::Finding
@@ -2139,6 +2163,9 @@ impl Eq for ferrosys::BadRanges
 impl Eq for ferrosys::BadRangesError
 impl Eq for ferrosys::Bound
 impl Eq for ferrosys::Civil
+impl Eq for ferrosys::ClockDoubt
+impl Eq for ferrosys::ClockZone
+impl Eq for ferrosys::ClockZoneError
 impl Eq for ferrosys::CompressedFile
 impl Eq for ferrosys::CompressedForm
 impl Eq for ferrosys::ContentRead
@@ -2150,8 +2177,10 @@ impl Eq for ferrosys::DetectOptions
 impl Eq for ferrosys::DigestAlgorithm
 impl Eq for ferrosys::Direction
 impl Eq for ferrosys::DosTimestamp
+impl Eq for ferrosys::DoubtfulTime
 impl Eq for ferrosys::EntryKind
 impl Eq for ferrosys::EntryRanges
+impl Eq for ferrosys::EntryTimes
 impl Eq for ferrosys::ExtractReport
 impl Eq for ferrosys::Family
 impl Eq for ferrosys::FidelityRecord
@@ -2182,6 +2211,7 @@ impl Eq for ferrosys::Synthesis
 impl Eq for ferrosys::Timestamp
 impl Eq for ferrosys::TreeError
 impl Eq for ferrosys::Usage
+impl Eq for ferrosys::WriterClock
 impl Eq for ferrosys::Xattr
 impl Eq for ferrosys::apfs::Anomaly
 impl Eq for ferrosys::apfs::ApfsLayout
@@ -2503,6 +2533,7 @@ impl Error for ferrosys::AclError
 impl Error for ferrosys::ArchiveError
 impl Error for ferrosys::BadRangeRead
 impl Error for ferrosys::BadRangesError
+impl Error for ferrosys::ClockZoneError
 impl Error for ferrosys::DetectError
 impl Error for ferrosys::HostError
 impl Error for ferrosys::ManifestError
@@ -2647,7 +2678,9 @@ impl From<TreeError> for ferrosys::HostError
 impl From<TreeError> for ferrosys::TreeError
 impl From<Vec<u8>> for ferrosys::FileContent
 impl From<Vec<u8>> for ferrosys::ext::FileContent
+impl FromStr for ferrosys::ClockZone
 impl Hash for ferrosys::AcceptedLoss
+impl Hash for ferrosys::ClockDoubt
 impl Hash for ferrosys::DeletedUnread
 impl Hash for ferrosys::DigestAlgorithm
 impl Hash for ferrosys::Direction
@@ -2712,6 +2745,9 @@ impl PartialEq for ferrosys::BadRanges
 impl PartialEq for ferrosys::BadRangesError
 impl PartialEq for ferrosys::Bound
 impl PartialEq for ferrosys::Civil
+impl PartialEq for ferrosys::ClockDoubt
+impl PartialEq for ferrosys::ClockZone
+impl PartialEq for ferrosys::ClockZoneError
 impl PartialEq for ferrosys::CompressedFile
 impl PartialEq for ferrosys::CompressedForm
 impl PartialEq for ferrosys::ContentRead
@@ -2723,8 +2759,10 @@ impl PartialEq for ferrosys::DetectOptions
 impl PartialEq for ferrosys::DigestAlgorithm
 impl PartialEq for ferrosys::Direction
 impl PartialEq for ferrosys::DosTimestamp
+impl PartialEq for ferrosys::DoubtfulTime
 impl PartialEq for ferrosys::EntryKind
 impl PartialEq for ferrosys::EntryRanges
+impl PartialEq for ferrosys::EntryTimes
 impl PartialEq for ferrosys::ExtractReport
 impl PartialEq for ferrosys::Family
 impl PartialEq for ferrosys::FidelityRecord
@@ -2755,6 +2793,7 @@ impl PartialEq for ferrosys::Synthesis
 impl PartialEq for ferrosys::Timestamp
 impl PartialEq for ferrosys::TreeError
 impl PartialEq for ferrosys::Usage
+impl PartialEq for ferrosys::WriterClock
 impl PartialEq for ferrosys::Xattr
 impl PartialEq for ferrosys::apfs::Anomaly
 impl PartialEq for ferrosys::apfs::ApfsLayout
@@ -3085,8 +3124,11 @@ impl PartialOrd for ferrosys::ext::DirHash
 impl PartialOrd for ferrosys::ext::Severity
 impl PartialOrd for ferrosys::fat::FatType
 impl Serialize for ferrosys::BadRange
+impl Serialize for ferrosys::ClockDoubt
 impl Serialize for ferrosys::Direction
+impl Serialize for ferrosys::DoubtfulTime
 impl Serialize for ferrosys::EntryRanges
+impl Serialize for ferrosys::EntryTimes
 impl Serialize for ferrosys::Family
 impl Serialize for ferrosys::FidelityRecord
 impl Serialize for ferrosys::FidelityReport
@@ -3251,6 +3293,7 @@ pub const ferrosys::Acl::READ: u16
 pub const ferrosys::Acl::WRITE: u16
 pub const ferrosys::BadRanges::MAX_LINE: usize
 pub const ferrosys::BadRanges::MAX_WORDS: usize
+pub const ferrosys::ClockZone::UTC: Self
 pub const ferrosys::Darwin::COMPRESSED: u32
 pub const ferrosys::DigestAlgorithm::NAMES: &'static [Self]
 pub const ferrosys::DosTimestamp::MAX_TENTH: u8
@@ -3260,6 +3303,7 @@ pub const ferrosys::ExtractReport::MAX_DROPPED_XATTRS: usize
 pub const ferrosys::ExtractReport::MAX_SKIPPED: usize
 pub const ferrosys::FINDINGS_SCHEMA_VERSION: u32
 pub const ferrosys::FidelityReport::MAX_BAD_RANGES: usize
+pub const ferrosys::FidelityReport::MAX_DOUBTFUL_TIMES: usize
 pub const ferrosys::FidelityReport::MAX_READ_PAST: usize
 pub const ferrosys::FidelityReport::MAX_RECORDS: usize
 pub const ferrosys::FindingReport::MAX_FINDINGS: usize
@@ -3896,6 +3940,7 @@ pub const fn ferrosys::AcceptedLoss::without(self, property: Property) -> Self
 pub const fn ferrosys::BadRanges::new() -> Self
 pub const fn ferrosys::Civil::at_secs(secs: i64) -> Self
 pub const fn ferrosys::Civil::to_secs(self) -> i64
+pub const fn ferrosys::ClockDoubt::as_str(self) -> &'static str
 pub const fn ferrosys::CompressedFile::new(header: Vec<u8>, fork: Option<FileContent>) -> Self
 pub const fn ferrosys::CompressedForm::new(header: Vec<u8>, fork_len: Option<u64>) -> Self
 pub const fn ferrosys::Darwin::new(bsd_flags: u32) -> Self
@@ -3945,6 +3990,9 @@ pub const fn ferrosys::Synthesis::new() -> Self
 pub const fn ferrosys::Synthesis::owner(self, uid: u32, gid: u32) -> Self
 pub const fn ferrosys::Timestamp::civil(self) -> Civil
 pub const fn ferrosys::Timestamp::from_secs(secs: i64) -> Self
+pub const fn ferrosys::WriterClock::ahead(self, seconds: i64) -> Self
+pub const fn ferrosys::WriterClock::new() -> Self
+pub const fn ferrosys::WriterClock::zone(self, zone: ClockZone) -> Self
 pub const fn ferrosys::apfs::ApfsLayout::newest(&self) -> &Checkpoint
 pub const fn ferrosys::apfs::BlockSize::bytes(self) -> u32
 pub const fn ferrosys::apfs::BlockSize::new(bytes: u32) -> Option<Self>
@@ -4138,6 +4186,7 @@ pub const fn ferrosys::exfat::FormatPlan::layout(&self) -> &ExfatLayout
 pub const fn ferrosys::exfat::FormatPlan::volume_bytes(&self) -> u64
 pub const fn ferrosys::exfat::Node::is_dir(&self) -> bool
 pub const fn ferrosys::exfat::OpenOptions::base(self, base: u64) -> Self
+pub const fn ferrosys::exfat::OpenOptions::clock(self, clock: WriterClock) -> Self
 pub const fn ferrosys::exfat::OpenOptions::len(self, len: u64) -> Self
 pub const fn ferrosys::exfat::OpenOptions::limits(self, limits: Limits) -> Self
 pub const fn ferrosys::exfat::OpenOptions::new() -> Self
@@ -4316,6 +4365,7 @@ pub const fn ferrosys::fat::Node::is_dir(&self) -> bool
 pub const fn ferrosys::fat::Node::is_volume_label(&self) -> bool
 pub const fn ferrosys::fat::OpenOptions::base(self, base: u64) -> Self
 pub const fn ferrosys::fat::OpenOptions::charset(self, charset: ShortNameCharset) -> Self
+pub const fn ferrosys::fat::OpenOptions::clock(self, clock: WriterClock) -> Self
 pub const fn ferrosys::fat::OpenOptions::len(self, len: u64) -> Self
 pub const fn ferrosys::fat::OpenOptions::limits(self, limits: Limits) -> Self
 pub const fn ferrosys::fat::OpenOptions::new() -> Self
@@ -4368,6 +4418,7 @@ pub const fn ferrosys::partition::LogicalBlock::new(bytes: u32) -> Option<Self>
 pub const fn ferrosys::partition::Role::as_str(self) -> &'static str
 pub const fn ferrosys::partition::Scheme::as_str(self) -> &'static str
 pub enum ferrosys::AclQualifier
+pub enum ferrosys::ClockDoubt
 pub enum ferrosys::Severity
 pub enum ferrosys::apfs::BlockSize
 pub enum ferrosys::apfs::ondisk::Storage
@@ -4420,6 +4471,7 @@ pub ferrosys::ArchiveError::Unrepresentable::path: Vec<u8>
 pub ferrosys::ArchiveError::Unsupported::path: Vec<u8>
 pub ferrosys::ArchiveError::XattrNameUnrepresentable::name: Vec<u8>
 pub ferrosys::ArchiveError::XattrNameUnrepresentable::path: Vec<u8>
+pub ferrosys::Attributes::doubtful_times: Vec<crate::fidelity::DoubtfulTime>
 pub ferrosys::Attributes::meta: crate::source::Metadata
 pub ferrosys::Attributes::synthesized: Vec<crate::fidelity::Property>
 pub ferrosys::Attributes::xattrs: Vec<crate::xattr::Xattr>
@@ -4449,6 +4501,9 @@ pub ferrosys::Civil::minute: u32
 pub ferrosys::Civil::month: u32
 pub ferrosys::Civil::second: u32
 pub ferrosys::Civil::year: i64
+pub ferrosys::ClockDoubt::Ambiguous
+pub ferrosys::ClockDoubt::Impossible
+pub ferrosys::ClockZoneError::fault: &'static str
 pub ferrosys::CompressedFile::fork: Option<FileContent>
 pub ferrosys::CompressedFile::header: Vec<u8>
 pub ferrosys::CompressedForm::fork_len: Option<u64>
@@ -4495,6 +4550,8 @@ pub ferrosys::Direction::Synthesized
 pub ferrosys::DosTimestamp::date: u16
 pub ferrosys::DosTimestamp::tenth: u8
 pub ferrosys::DosTimestamp::time: u16
+pub ferrosys::DoubtfulTime::doubt: crate::time::ClockDoubt
+pub ferrosys::DoubtfulTime::property: Property
 pub ferrosys::EntryKind::BlockDevice
 pub ferrosys::EntryKind::BlockDevice::major: u32
 pub ferrosys::EntryKind::BlockDevice::minor: u32
@@ -4510,6 +4567,8 @@ pub ferrosys::EntryKind::Socket
 pub ferrosys::EntryKind::Symlink(Vec<u8>)
 pub ferrosys::EntryRanges::path: Vec<u8>
 pub ferrosys::EntryRanges::ranges: crate::bad_ranges::RangesMet
+pub ferrosys::EntryTimes::path: Vec<u8>
+pub ferrosys::EntryTimes::times: Vec<DoubtfulTime>
 pub ferrosys::ExtractReport::dropped_xattrs: Vec<Vec<u8>>
 pub ferrosys::ExtractReport::fidelity: crate::fidelity::FidelityReport
 pub ferrosys::ExtractReport::more_dropped_xattrs: bool
@@ -4685,6 +4744,8 @@ pub ferrosys::TreeError::Unsupported::family: crate::finding::Family
 pub ferrosys::Usage::free: u64
 pub ferrosys::Usage::total: u64
 pub ferrosys::Usage::unit: u64
+pub ferrosys::WriterClock::ahead: i64
+pub ferrosys::WriterClock::zone: ClockZone
 pub ferrosys::Xattr::name: Vec<u8>
 pub ferrosys::Xattr::value: Vec<u8>
 pub ferrosys::apfs::Anomaly::block: Option<u64>
@@ -5999,6 +6060,7 @@ pub ferrosys::exfat::Node::data_length: u64
 pub ferrosys::exfat::Node::storage: Storage
 pub ferrosys::exfat::Node::times: Option<Times>
 pub ferrosys::exfat::Node::valid_data_length: u64
+pub ferrosys::exfat::OpenOptions::clock: crate::clock::WriterClock
 pub ferrosys::exfat::OpenOptions::common: crate::OpenOptions
 pub ferrosys::exfat::Piece::Bytes::bytes: std::borrow::Cow<'p, [u8]>
 pub ferrosys::exfat::Piece::Bytes::offset: u64
@@ -6162,10 +6224,13 @@ pub ferrosys::exfat::TimeField::Access
 pub ferrosys::exfat::TimeField::Birth
 pub ferrosys::exfat::TimeField::Modification
 pub ferrosys::exfat::Times::access: crate::time::Timestamp
+pub ferrosys::exfat::Times::access_doubt: Option<crate::time::ClockDoubt>
 pub ferrosys::exfat::Times::access_offset: Option<i32>
 pub ferrosys::exfat::Times::create: crate::time::Timestamp
+pub ferrosys::exfat::Times::create_doubt: Option<crate::time::ClockDoubt>
 pub ferrosys::exfat::Times::create_offset: Option<i32>
 pub ferrosys::exfat::Times::modify: crate::time::Timestamp
+pub ferrosys::exfat::Times::modify_doubt: Option<crate::time::ClockDoubt>
 pub ferrosys::exfat::Times::modify_offset: Option<i32>
 pub ferrosys::exfat::Timestamp::nanos: u32
 pub ferrosys::exfat::Timestamp::secs: i64
@@ -7070,6 +7135,7 @@ pub ferrosys::fat::Node::size: u32
 pub ferrosys::fat::Node::storage: Storage
 pub ferrosys::fat::Node::times: Option<Times>
 pub ferrosys::fat::OpenOptions::charset: super::charset::ShortNameCharset
+pub ferrosys::fat::OpenOptions::clock: crate::clock::WriterClock
 pub ferrosys::fat::OpenOptions::common: crate::OpenOptions
 pub ferrosys::fat::PlanRequest::bytes_per_sector: u32
 pub ferrosys::fat::PlanRequest::fat_type: FatTypeRequest
@@ -7200,7 +7266,9 @@ pub ferrosys::fat::TimeField::Birth
 pub ferrosys::fat::TimeField::Modification
 pub ferrosys::fat::Times::access: Option<crate::time::Timestamp>
 pub ferrosys::fat::Times::create: Option<crate::time::Timestamp>
+pub ferrosys::fat::Times::create_doubt: Option<crate::time::ClockDoubt>
 pub ferrosys::fat::Times::modify: crate::time::Timestamp
+pub ferrosys::fat::Times::modify_doubt: Option<crate::time::ClockDoubt>
 pub ferrosys::fat::Timestamp::nanos: u32
 pub ferrosys::fat::Timestamp::secs: i64
 pub ferrosys::fat::WalkEntry::node: Node
@@ -7384,7 +7452,9 @@ pub fn ferrosys::DirectorySource::times_from_modification(self) -> Self
 pub fn ferrosys::DosTimestamp::encode(time: Timestamp) -> Option<Self>
 pub fn ferrosys::FidelityReport::bad_ranges(&self) -> &[EntryRanges]
 pub fn ferrosys::FidelityReport::count(&self, direction: Direction, property: Property) -> u64
+pub fn ferrosys::FidelityReport::doubtful_times(&self) -> &[EntryTimes]
 pub fn ferrosys::FidelityReport::has_more_bad_ranges(&self) -> bool
+pub fn ferrosys::FidelityReport::has_more_doubtful_times(&self) -> bool
 pub fn ferrosys::FidelityReport::has_more_read_past(&self) -> bool
 pub fn ferrosys::FidelityReport::is_faithful(&self) -> bool
 pub fn ferrosys::FidelityReport::is_truncated(&self) -> bool
@@ -8271,6 +8341,7 @@ pub struct ferrosys::AclEntry
 pub struct ferrosys::ArchiveSink<W: Write> { /* private fields */ }
 pub struct ferrosys::ArchiveSource { /* private fields */ }
 pub struct ferrosys::BadRanges { /* private fields */ }
+pub struct ferrosys::ClockZone { /* private fields */ }
 pub struct ferrosys::DeletedWalk<N, E> { /* private fields */ }
 pub struct ferrosys::Digest(/* private */)
 pub struct ferrosys::DirectorySink { /* private fields */ }
@@ -8451,6 +8522,7 @@ pub trait ferrosys::btrfs::ondisk::Packed: Sized
 pub trait ferrosys::ext::Checksummer: crate::sealed::Sealed
 pub trait ferrosys::ext::DirLayout: crate::sealed::Sealed
 pub trait ferrosys::ext::Source
+pub type <ferrosys::ClockZone as FromStr>::Err = ClockZoneError
 pub type <ferrosys::apfs::Reader as FsTree>::Node = Node
 pub type <ferrosys::btrfs::Reader as FsTree>::Node = Node
 pub type <ferrosys::btrfs::ondisk::BlockGroupFlags as BitOr>::Output = BlockGroupFlags

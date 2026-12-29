@@ -9327,6 +9327,302 @@ fn a_code_page_is_refused_for_a_family_whose_names_are_text() {
     }
 }
 
+/// `image`, an exFAT volume, with no zone beside any time of any file.
+fn without_zones(image: &Path) {
+    let mut bytes = std::fs::read(image).expect("read the image");
+    let mut changed = 0;
+    for at in (0..bytes.len() - 32).step_by(32) {
+        if bytes[at] != 0x85 || bytes[at + 32] != 0xc0 {
+            continue;
+        }
+        let set = at..at + 32 * (1 + usize::from(bytes[at + 1]));
+        bytes[at + 22..at + 25].fill(0);
+        let sum = ferrosys::exfat::ondisk::entry_set_checksum(&bytes[set]);
+        bytes[at + 2..at + 4].copy_from_slice(&sum.to_le_bytes());
+        changed += 1;
+    }
+    assert!(changed > 0, "the volume holds a file");
+    std::fs::write(image, bytes).expect("write the image");
+}
+
+/// 2024-07-15 12:00:00, and 2024-10-27 02:30:00, the hour the clocks of Paris went back over,
+/// each as though it were UTC.
+const SHOWN: [u64; 2] = [1_721_044_800, 1_729_996_200];
+
+/// A volume of each family whose times have no zone, holding `summer` and `twice`, written when
+/// a clock showed the two times of [`SHOWN`].
+fn zoneless(dir: &tempfile::TempDir) -> [(&'static str, PathBuf); 2] {
+    let mut archive = tar::Builder::new(Vec::new());
+    for (name, shown) in ["summer", "twice"].into_iter().zip(SHOWN) {
+        let mut h = tar::Header::new_ustar();
+        h.set_mode(0o644);
+        h.set_uid(0);
+        h.set_gid(0);
+        h.set_mtime(shown);
+        h.set_size(4);
+        h.set_cksum();
+        let body = &b"body"[..];
+        archive.append_data(&mut h, name, body).expect("append");
+    }
+    let tar = at(dir, "zoneless.tar");
+    std::fs::write(&tar, archive.into_inner().expect("finish")).expect("write");
+    let accepted = ["--accept-loss", "change-time,time-precision"];
+    [
+        ("fat16", ["--size", "16M", "--volume-id", SERIAL]),
+        ("exfat", ["--size", "8M", "--volume-serial", EXFAT_SERIAL]),
+    ]
+    .map(|(family, options)| {
+        let image = at(dir, &format!("zoneless-{family}.img"));
+        let mut options = [&options[..], &accepted].concat();
+        if family == "fat16" {
+            options.extend(["--time", TIME]);
+        }
+        let out = format_with(family, &options, &tar, &[], &image);
+        assert_eq!(code(&out), OK, "{}", String::from_utf8_lossy(&out.stderr));
+        if family == "exfat" {
+            without_zones(&image);
+        }
+        (family, image)
+    })
+}
+
+#[test]
+fn every_form_of_extract_reads_the_times_by_the_clock_and_names_one_in_doubt() {
+    let dir = scratch();
+    let clock = [
+        "--clock-zone",
+        "CET-1CEST,M3.5.0,M10.5.0/3",
+        "--clock-error",
+        "90",
+    ];
+    // Two hours of summer time and the ninety seconds, off each.
+    let utc = SHOWN.map(|shown| (shown - 7200 - 90).to_string());
+    let shown = SHOWN.map(|shown| shown.to_string());
+    let tar = at(&dir, "out.tar");
+    let manifest = at(&dir, "manifest");
+    let (t, m) = (
+        tar.to_str().expect("text"),
+        manifest.to_str().expect("text"),
+    );
+    for (family, image) in zoneless(&dir) {
+        let i = image.to_str().expect("a text path");
+        let times = match family {
+            "exfat" => "access-time, modification-time, birth-time",
+            _ => "modification-time, birth-time",
+        };
+        let words: Vec<_> = times
+            .split(", ")
+            .map(|time| format!("\"{time}\":\"ambiguous\""))
+            .collect();
+        let object = format!("\"doubtful_times\":{{{}}}", words.join(","));
+        let named = format!(
+            "ferrosys: /twice: {times} in doubt: the clock was put back and showed it twice, and \
+             it is read as the first\n"
+        );
+        // A time in doubt is read, so the run is a whole one, and a strict one is as well.
+        let read = |argv: &[&str]| {
+            let out = run(&[&["extract", i, "--strict"], &clock[..], argv].concat());
+            let said = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert_eq!(code(&out), OK, "{family}: {argv:?}: {said}");
+            // `--stat` has it in the report it writes, and every other form names the entry.
+            let names = usize::from(argv[0] != "--stat");
+            assert_eq!(said.matches(&named).count(), names, "{argv:?}: {said}");
+            assert_eq!(said.matches("in doubt").count(), names, "{argv:?}: {said}");
+            String::from_utf8(out.stdout).expect("text")
+        };
+        // What the same read says with neither option, which has nothing of a clock in it.
+        let plain = |argv: &[&str]| {
+            let out = run(&[&["extract", i, "--strict"], argv].concat());
+            let said = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert_eq!(code(&out), OK, "{family}: {argv:?}: {said}");
+            assert!(!said.contains("doubt"), "{family}: {argv:?}: {said}");
+            let said = String::from_utf8(out.stdout).expect("text");
+            assert!(!said.contains("oubtful"), "{family}: {argv:?}: {said}");
+            said
+        };
+
+        let listed = read(&["--list"]);
+        assert!(listed.contains("2024-07-15T09:58:30Z /summer"), "{listed}");
+        assert!(listed.contains("2024-10-27T00:28:30Z /twice"), "{listed}");
+        let listed = plain(&["--list"]);
+        assert!(listed.contains("2024-07-15T12:00:00Z /summer"), "{listed}");
+        assert!(listed.contains("2024-10-27T02:30:00Z /twice"), "{listed}");
+
+        for argv in [&["--list", "--json"][..], &["--manifest", "-"]] {
+            for (said, times) in [(read(argv), &utc), (plain(argv), &shown)] {
+                for time in times {
+                    let field = format!("\"mtime\":{time},");
+                    assert!(said.contains(&field), "{family}: {field}: {said}");
+                }
+            }
+            assert_eq!(read(argv).matches(&object).count(), 1, "{family}");
+        }
+        let one = read(&["--stat", "/twice", "--json"]);
+        assert!(one.contains(&object), "{one}");
+        let one = read(&["--stat", "/twice"]);
+        let row = "Doubtful:               modification-time: ambiguous\n";
+        assert!(one.contains(row), "{one}");
+        plain(&["--stat", "/twice"]);
+
+        let body = |said: String| {
+            let mut fields = said.lines().map(|line| line.split('|').nth(8));
+            [fields.next(), fields.next()].map(|f| f.flatten().expect("a time").to_string())
+        };
+        assert_eq!(body(read(&["--list", "--bodyfile"])), utc);
+        assert_eq!(body(plain(&["--list", "--bodyfile"])), shown);
+
+        let members = || {
+            let bytes = std::fs::read(&tar).expect("read the archive");
+            let mut archive = tar::Archive::new(&bytes[..]);
+            let entries = archive.entries().expect("entries");
+            let files = entries.map(|e| e.expect("an entry").header().clone());
+            let files = files.filter(|h| h.entry_type().is_file());
+            let times = files.map(|h| h.mtime().expect("a time").to_string());
+            times.collect::<Vec<_>>()
+        };
+        read(&["--to-tar", t]);
+        assert_eq!(members(), utc);
+        plain(&["--to-tar", t]);
+        assert_eq!(members(), shown);
+
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let tree = at(&dir, &format!("{family}.tree"));
+            let to = tree.to_str().expect("a text path");
+            read(&["--to-dir", to, "--skip-privileged"]);
+            for (name, utc) in ["summer", "twice"].into_iter().zip(&utc) {
+                let held = std::fs::metadata(tree.join(name)).expect("a file");
+                assert_eq!(held.mtime().to_string(), *utc);
+            }
+        }
+
+        // A manifest holds the clock it was recorded with, and a read by another differs.
+        read(&["--manifest", m, "--force"]);
+        read(&["--check-manifest", m]);
+        let out = run(&["extract", i, "--check-manifest", m]);
+        assert_ne!(code(&out), OK, "{family}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("--clock-zone"));
+
+        // No time of the volume is at a change of a clock that has none.
+        let out = run(&["extract", i, "--list", "--clock-zone", "+05:30"]);
+        assert_eq!(code(&out), OK);
+        assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+        let said = String::from_utf8(out.stdout).expect("text");
+        assert!(said.contains("2024-07-15T06:30:00Z /summer"), "{said}");
+    }
+}
+
+#[test]
+fn a_run_names_a_thousand_entries_with_a_time_in_doubt_and_says_there_are_more() {
+    let dir = scratch();
+    let mut archive = tar::Builder::new(Vec::new());
+    for n in 0..1001 {
+        let mut h = tar::Header::new_ustar();
+        h.set_mode(0o644);
+        h.set_uid(0);
+        h.set_gid(0);
+        h.set_mtime(SHOWN[1]);
+        h.set_size(0);
+        h.set_cksum();
+        let name = format!("{n}");
+        archive
+            .append_data(&mut h, name, std::io::empty())
+            .expect("append");
+    }
+    let tar = at(&dir, "many.tar");
+    std::fs::write(&tar, archive.into_inner().expect("finish")).expect("write");
+    let image = at(&dir, "many.img");
+    let accepted = ["--accept-loss", "change-time,time-precision"];
+    let options = ["--size", "8M", "--volume-serial", EXFAT_SERIAL];
+    let options = [&options[..], &accepted].concat();
+    let out = format_with("exfat", &options, &tar, &[], &image);
+    assert_eq!(code(&out), OK, "{}", String::from_utf8_lossy(&out.stderr));
+    without_zones(&image);
+    let i = image.to_str().expect("a text path");
+    let clock = ["--clock-zone", "CET-1CEST,M3.5.0,M10.5.0/3"];
+    let more = "and more entries with a time in doubt; a manifest names every one\n";
+    for form in [&["--list"][..], &["--to-tar", "-"], &["--manifest", "-"]] {
+        let out = run(&[&["extract", i], &clock[..], form].concat());
+        assert_eq!(code(&out), OK, "{form:?}");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(said.matches("is read as the first").count(), 1000);
+        assert_eq!(said.matches(more).count(), 1, "{form:?}: {said}");
+        if form[0] == "--manifest" {
+            let lines = String::from_utf8_lossy(&out.stdout);
+            assert_eq!(lines.matches("\"doubtful_times\"").count(), 1001);
+        }
+    }
+}
+
+#[test]
+fn an_exfat_time_with_a_zone_keeps_it_and_the_clocks_error_is_taken_from_it() {
+    // The image a format writes, which records UTC beside each time.
+    let dir = scratch();
+    let archive = at(&dir, "tree.tar");
+    std::fs::write(&archive, manifest_archive(b"box\n")).expect("write");
+    let image = at(&dir, "exfat.img");
+    let (_, options) = &every_family()[2];
+    let out = format_with("exfat", options, &archive, &[], &image);
+    assert_eq!(code(&out), OK);
+    let i = image.to_str().expect("a text path");
+    let list = |argv: &[&str]| ok(&[&["extract", i, "--list"], argv].concat());
+    let plain = String::from_utf8(list(&[])).expect("text");
+    assert!(plain.contains("2023-11-14T22:13:20Z"), "{plain}");
+    let zoned = list(&["--clock-zone", "EST5EDT,M3.2.0,M11.1.0"]);
+    assert_eq!(String::from_utf8(zoned).expect("text"), plain);
+    let late = String::from_utf8(list(&["--clock-error=-20"])).expect("text");
+    let right = plain.replace("22:13:20Z", "22:13:40Z");
+    assert_eq!(late, right);
+}
+
+#[test]
+fn a_clock_is_refused_for_a_family_that_records_its_times_in_utc() {
+    let dir = scratch();
+    let archive = at(&dir, "tree.tar");
+    std::fs::write(&archive, manifest_archive(b"box\n")).expect("write");
+    for (family, options) in every_family() {
+        let image = at(&dir, &format!("{family}.img"));
+        let out = format_with(family, &options, &archive, &[], &image);
+        assert_eq!(code(&out), OK);
+        let i = image.to_str().expect("a text path");
+        let taken = matches!(family, "fat32" | "exfat");
+        for (option, value) in [("--clock-zone", "+00:00"), ("--clock-error", "0")] {
+            let out = run(&["extract", "--list", option, value, i]);
+            let said = String::from_utf8_lossy(&out.stderr);
+            if taken {
+                assert_eq!(code(&out), OK, "{family} {option}: {said}");
+            } else {
+                assert_eq!(code(&out), OPERATIONAL, "{family} {option}");
+                assert!(said.contains(option), "{family}: {said}");
+                assert!(said.contains("records each time as an instant"), "{said}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_volume_opened_with_a_clock_is_refused_in_the_words_of_one_opened_without() {
+    let dir = scratch();
+    for (family, image) in zoneless(&dir) {
+        let mut bytes = std::fs::read(&image).expect("read the image");
+        // The root directory's first cluster, past every cluster the volume has, and the length
+        // of a table, which is then past the volume's end.
+        let field = if family == "exfat" { 96..100 } else { 22..24 };
+        bytes[field].fill(0xf0);
+        std::fs::write(&image, bytes).expect("write the image");
+        let i = image.to_str().expect("a text path");
+        let plain = run(&["extract", "--list", i]);
+        let clocked = run(&["extract", "--list", "--clock-zone", "+01:00", i]);
+        assert_ne!(code(&plain), OK, "{family}");
+        assert_eq!(code(&clocked), code(&plain), "{family}");
+        assert_eq!(
+            String::from_utf8_lossy(&clocked.stderr),
+            String::from_utf8_lossy(&plain.stderr)
+        );
+    }
+}
+
 /// The number `extract --stat` reports for `path` in `image`, as the command line takes it.
 fn number_of(image: &str, path: &str) -> String {
     let stat = String::from_utf8(ok(&["extract", "--stat", path, image])).expect("text");
@@ -13586,6 +13882,13 @@ fn every_read(family: &str, file: &str, out: &Path) -> Vec<Vec<String>> {
                 extract(&["--deleted", "--list", "--bodyfile"]);
                 extract(&["--deleted", "--to-tar", &tar]);
                 extract(&["--deleted", "--manifest", &manifest, "--force"]);
+                extract(&[
+                    "--clock-zone",
+                    "+01:00",
+                    "--clock-error=9",
+                    "--to-tar",
+                    &tar,
+                ]);
             }
             "apfs" => {
                 extract(&["--volume", "0", "--list"]);

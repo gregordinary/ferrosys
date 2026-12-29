@@ -22,9 +22,11 @@
 //! knowing which family invented it.
 
 use crate::bad_ranges::RangesMet;
-use crate::fidelity::{Property, Synthesis};
+use crate::fidelity::{DoubtfulTime, Property, Synthesis};
 use crate::finding::{Family, PassedDeviations};
 use crate::source::Metadata;
+#[cfg(any(feature = "fat", feature = "exfat"))]
+use crate::time::ClockDoubt;
 use crate::xattr::Xattr;
 
 /// The most bytes of a file a sink asks [`FsTree::read_bytes`] for at a time. Large enough
@@ -578,6 +580,10 @@ pub struct Attributes {
     /// format has no field for them. Empty for a family that records everything, which
     /// costs nothing.
     pub synthesized: Vec<Property>,
+    /// The times in `meta` whose instant is in doubt: ones a FAT or exFAT volume records no zone
+    /// for, that fall where the clock the reader was told wrote them was changed. Empty but
+    /// where such a clock was named.
+    pub doubtful_times: Vec<DoubtfulTime>,
 }
 
 impl Attributes {
@@ -588,6 +594,7 @@ impl Attributes {
             meta,
             xattrs,
             synthesized: Vec::new(),
+            doubtful_times: Vec::new(),
         }
     }
 
@@ -658,7 +665,30 @@ impl Attributes {
             },
             xattrs: Vec::new(),
             synthesized,
+            doubtful_times: Vec::new(),
         }
+    }
+
+    /// These attributes, with what is in doubt about the access, modification and birth times
+    /// their node's entry records, in that order.
+    #[cfg(any(feature = "fat", feature = "exfat"))]
+    pub(crate) fn with_doubts(mut self, doubts: [Option<ClockDoubt>; 3]) -> Self {
+        let properties = [
+            Property::AccessTime,
+            Property::ModificationTime,
+            Property::BirthTime,
+        ];
+        self.doubtful_times = properties
+            .into_iter()
+            .zip(doubts)
+            .filter_map(|(property, doubt)| {
+                Some(DoubtfulTime {
+                    property,
+                    doubt: doubt?,
+                })
+            })
+            .collect();
+        self
     }
 }
 

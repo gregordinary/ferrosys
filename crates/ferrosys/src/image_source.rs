@@ -34,7 +34,7 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::BadRangeRead;
-use crate::fidelity::{Direction, FidelityReport, Property, Synthesis};
+use crate::fidelity::{Direction, DoubtfulTime, FidelityReport, Property, Synthesis};
 use crate::source::{
     CompressedFile, Darwin, EntryKind, FileContent, Metadata, Source, SourceEntry,
 };
@@ -273,6 +273,7 @@ impl ImageSource {
                     entry,
                     file,
                     synthesized,
+                    doubtful_times,
                     read_past,
                 } = gathered;
                 if read_past {
@@ -281,6 +282,7 @@ impl ImageSource {
                 for property in synthesized {
                     fidelity.record(Direction::Synthesized, &entry.path, property);
                 }
+                fidelity.note_doubtful_times(&entry.path, doubtful_times);
                 let content = file.map(|file| {
                     nodes.push(node);
                     Found {
@@ -350,6 +352,8 @@ pub(crate) struct Gathered<N> {
     pub(crate) file: Option<FileAt>,
     /// The properties the reader filled from the caller's [`Synthesis`] rather than read.
     pub(crate) synthesized: Vec<Property>,
+    /// The times the entry holds whose instants are in doubt.
+    pub(crate) doubtful_times: Vec<DoubtfulTime>,
     /// Whether the reads that reached the entry, or that read what it records, went on past a
     /// deviation from the format.
     pub(crate) read_past: bool,
@@ -399,6 +403,7 @@ where
                 entry: SourceEntry::new(path, link, *meta),
                 file: None,
                 synthesized: Vec::new(),
+                doubtful_times: Vec::new(),
                 read_past: reached,
             };
             return visit(tree, gathered);
@@ -441,6 +446,7 @@ where
             entry: source,
             file,
             synthesized: attributes.synthesized,
+            doubtful_times: attributes.doubtful_times,
             read_past,
         };
         visit(tree, gathered)

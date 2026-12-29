@@ -109,8 +109,9 @@ use ferrosys::ArchiveSink;
 use ferrosys::DirectorySink;
 use ferrosys::ext::SuperblockCopy;
 use ferrosys::{
-    Attributes, ContentRead, Direction, Family, FidelityReport, FsReader, FsTree, Limits, Manifest,
-    NodeKind, OpenOptions, PassedDeviations, Property, ReadPolicy, Synthesis, Timestamp, Xattr,
+    Attributes, ClockDoubt, ContentRead, Direction, DoubtfulTime, Family, FidelityReport, FsReader,
+    FsTree, Limits, Manifest, NodeKind, OpenOptions, PassedDeviations, Property, ReadPolicy,
+    Synthesis, Timestamp, Xattr,
 };
 use ferrosys::{Digest, DigestAlgorithm};
 
@@ -1132,6 +1133,56 @@ fn note_read_past(fidelity: &FidelityReport) {
     );
 }
 
+/// What `extract` says of a time by the clock's own doubt about it.
+const fn doubt_note(doubt: ClockDoubt) -> &'static str {
+    match doubt {
+        ClockDoubt::Ambiguous => {
+            "in doubt: the clock was put back and showed it twice, and it is read as the first"
+        }
+        ClockDoubt::Impossible => {
+            "in doubt: the clock was put forward and never showed it, and it is read as though \
+             the clock had not been"
+        }
+    }
+}
+
+/// Name, on the standard error, each entry with a time that a change of the clock `--clock-zone`
+/// names leaves in doubt, with those times and why, and say so where there are `more`.
+fn note_doubtful<'a>(named: impl Iterator<Item = (&'a [u8], &'a [DoubtfulTime])>, more: bool) {
+    let tool = crate::args::TOOL;
+    for (path, times) in named {
+        for doubt in [ClockDoubt::Ambiguous, ClockDoubt::Impossible] {
+            let of: Vec<Property> = times
+                .iter()
+                .filter(|time| time.doubt == doubt)
+                .map(|time| time.property)
+                .collect();
+            if !of.is_empty() {
+                noteln!(
+                    "{tool}: {}: {} {}",
+                    render::printable(path),
+                    property_list(&of),
+                    doubt_note(doubt)
+                );
+            }
+        }
+    }
+    if more {
+        noteln!("{tool}: and more entries with a time in doubt; a manifest names every one");
+    }
+}
+
+/// [`note_doubtful`], of what an extraction wrote.
+fn note_doubtful_times(fidelity: &FidelityReport) {
+    note_doubtful(
+        fidelity
+            .doubtful_times()
+            .iter()
+            .map(|entry| (entry.path.as_slice(), entry.times.as_slice())),
+        fidelity.has_more_doubtful_times(),
+    );
+}
+
 /// Name each of `named` as [`note_damaged`] does, and count the `rest`, which are at least that
 /// many where `at_least` says.
 fn note_each_damaged(named: &[&[u8]], rest: usize, at_least: bool) {
@@ -1269,6 +1320,7 @@ where
             )?;
             note!("{}", not_kept(&fidelity));
             note_read_past(&fidelity);
+            note_doubtful_times(&fidelity);
             Ok(())
         }
         ExtractMode::ToTar(Stream::File(ref path)) => {
@@ -1282,6 +1334,7 @@ where
             dest.commit()?;
             note!("{}", not_kept(&fidelity));
             note_read_past(&fidelity);
+            note_doubtful_times(&fidelity);
             Ok(())
         }
         ExtractMode::ToDir {
@@ -1409,6 +1462,7 @@ fn write_manifest<R: FsTree, D: Describe<R>>(
     let fidelity = wrote?;
     note!("{}", not_kept(&fidelity));
     note_read_past(&fidelity);
+    note_doubtful_times(&fidelity);
     Ok(())
 }
 
@@ -1470,7 +1524,8 @@ fn to_stdout(write: impl FnOnce(&mut dyn Write) -> Result<(), Error>) -> Result<
 /// file a timeline is built from. Answers how many names it listed.
 ///
 /// A body file holding MD5s names, on the standard error, each file whose content was read by
-/// going on past a deviation, and any body file names each entry with a time before 1970.
+/// going on past a deviation, and any body file names each entry with a time before 1970. Every
+/// form names each entry with a time in doubt.
 fn list<R: FsTree, D: Describe<R>>(
     family: &D,
     reader: &mut R,
@@ -1495,6 +1550,7 @@ fn list<R: FsTree, D: Describe<R>>(
     let (mut damaged, mut more_damaged) = (Vec::new(), 0usize);
     let (mut from_bad, mut more_from_bad) = (Vec::new(), false);
     let (mut early, mut more_early) = (Vec::new(), 0usize);
+    let (mut doubtful, mut more_doubtful) = (Vec::new(), false);
     each_name(
         family,
         reader,
@@ -1503,6 +1559,13 @@ fn list<R: FsTree, D: Describe<R>>(
         inode,
         &mut |reader, node, e| {
             names += 1;
+            if !e.attrs.doubtful_times.is_empty() {
+                if doubtful.len() < FidelityReport::MAX_DOUBTFUL_TIMES {
+                    doubtful.push((e.path.clone(), e.attrs.doubtful_times.clone()));
+                } else {
+                    more_doubtful = true;
+                }
+            }
             let mut md5 = None;
             if let Some(sums) = &mut sums
                 && let Some((node, NodeKind::File { size })) = node
@@ -1558,6 +1621,10 @@ fn list<R: FsTree, D: Describe<R>>(
     note_each_damaged(&damaged, more_damaged, false);
     bad_ranges::note_files(from_bad.into_iter(), more_from_bad);
     note_early(&early, more_early);
+    note_doubtful(
+        doubtful.iter().map(|(path, times)| (&path[..], &times[..])),
+        more_doubtful,
+    );
     Ok(names)
 }
 
@@ -1713,6 +1780,7 @@ fn to_dir<R: FsTree>(
     }
     note!("{}", rows.finish());
     note_read_past(&report.fidelity);
+    note_doubtful_times(&report.fidelity);
     Ok(())
 }
 
@@ -1828,6 +1896,19 @@ fn stat_table(report: &Report) -> String {
     // not record and this tool filled in from `--assume-owner` and `--assume-modes`.
     if !e.attrs.synthesized.is_empty() {
         line("Assumed:", property_list(&e.attrs.synthesized));
+    }
+    for DoubtfulTime {
+        property, doubt, ..
+    } in &e.attrs.doubtful_times
+    {
+        line(
+            "Doubtful:",
+            format!(
+                "{}: {}",
+                crate::parse::property_name(*property),
+                doubt.as_str()
+            ),
+        );
     }
     rows.finish()
 }
@@ -2156,6 +2237,17 @@ fn entry_fields(o: &mut Object<'_>, e: &Described) {
         .map(|p| crate::parse::property_name(*p))
         .collect();
     o.strings("synthesized", &names);
+    // Only where a clock was named, and a time falls at a change of it.
+    if !e.attrs.doubtful_times.is_empty() {
+        let mut d = o.obj("doubtful_times");
+        for time in &e.attrs.doubtful_times {
+            d.str(
+                crate::parse::property_name(time.property),
+                time.doubt.as_str(),
+            );
+        }
+        d.end();
+    }
 }
 
 /// An entry's extended attributes, each as a name, a value, and — for a POSIX ACL — the

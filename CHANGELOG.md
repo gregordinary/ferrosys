@@ -81,6 +81,18 @@ additions.
     the family.
   - A scan is of the image as it stands, and asks nothing of the list. `bad_ranges_unasked` of its
     `ScanReport` and `FindingReport` says so, and so does each rendering.
+- `extract` takes `--clock-zone ZONE` and `--clock-error SECONDS`, for a FAT or exFAT volume whose
+  clock you know. FAT records no zone for its times, and an exFAT time may have none beside it. Such a
+  time is read as UTC without the options. `ZONE` is an offset such as `+01:00`, or a POSIX `TZ` rule
+  such as `CET-1CEST,M3.5.0,M10.5.0/3`. The error is how far the clock was ahead of the right time.
+  Every form that gives a time has it corrected.
+  - An hour that the clock showed twice, or passed over, leaves a time in doubt. The run names each
+    entry with one. JSON and a manifest have it under `doubtful_times`. The exit status is what it
+    was.
+  - An exFAT time with a zone beside it keeps the zone, and is corrected by the error alone.
+- `WriterClock` and `ClockZone` are the same in the library, taken by `fat::OpenOptions::clock` and
+  `exfat::OpenOptions::clock`. `Attributes::doubtful_times` and `FidelityReport::doubtful_times` give
+  the times in doubt, each with a `ClockDoubt`.
 - Seven proofs over arithmetic that reads or lays out an image, each for every value of its inputs:
   - what an accepted FAT or exFAT boot sector addresses is inside the volume;
   - a FAT's table has an entry for each cluster it is laid out with;

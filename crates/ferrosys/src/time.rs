@@ -34,7 +34,7 @@ part stays in each family's own on-disk layer.\n"
 use core::fmt;
 
 /// Seconds in a day.
-const SECS_PER_DAY: i64 = 86_400;
+pub(crate) const SECS_PER_DAY: i64 = 86_400;
 
 /// Days in the 400-year Gregorian cycle, which is the period over which the leap rule
 /// repeats exactly.
@@ -228,6 +228,35 @@ impl fmt::Display for Civil {
     }
 }
 
+/// Why the instant a clock showed a time at is in doubt: the time falls at a change of the
+/// clock, to summer time or from it.
+///
+/// It is said of a time that a FAT or exFAT volume records no zone for, read by the clock its
+/// reader was told wrote it.
+///
+/// The set is exhaustive: a clock showed a time once, or more than once, or never.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum ClockDoubt {
+    /// The clock was put back, and showed the time twice. It is read as the first of the two.
+    Ambiguous,
+    /// The clock was put forward, and never showed the time. It is read by the offset in force
+    /// before the change, as though the clock had not been put forward yet.
+    Impossible,
+}
+
+impl ClockDoubt {
+    /// The lowercase name of this doubt, for a document.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ClockDoubt::Ambiguous => "ambiguous",
+            ClockDoubt::Impossible => "impossible",
+        }
+    }
+}
+
+crate::naming::serialize_as_name!(ClockDoubt);
+
 /// Seconds in one unit of the time word's seconds field.
 #[cfg(any(feature = "fat", feature = "exfat"))]
 const SECONDS_PER_UNIT: u32 = 2;
@@ -252,7 +281,8 @@ const SECONDS_PER_UNIT: u32 = 2;
 ///   format gives no hundredths to is granular to two seconds.
 /// - **Zone.** The words carry no zone. Every conversion here is UTC, so an image's bytes do
 ///   not depend on where the machine that wrote it thinks it is. A format that records an
-///   offset beside the words records it beside them, not in them.
+///   offset beside the words records it beside them, not in them. A volume written by another
+///   clock is read by it where [`WriterClock`](crate::WriterClock) says what it was.
 ///
 /// An instant outside the range is reported rather than wrapped: a year that overflowed seven
 /// bits would land in the 1980s and look entirely plausible.
