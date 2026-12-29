@@ -56,7 +56,7 @@
 //! tree at every block size, and macOS holds such a value in its record under names of 1, 10 and
 //! 120 bytes alike.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 use crate::Timestamp;
 use crate::fidelity::FidelityReport;
@@ -666,18 +666,11 @@ pub(crate) enum StreamBytes {
     Held(Vec<u8>),
 }
 
-/// An attribute's value as a source gives it.
-enum Value<'a> {
-    Held(&'a [u8]),
-    /// A compressed file's resource fork, read when it is placed.
-    Fork(&'a FileContent),
-}
-
-impl Value<'_> {
+impl StreamBytes {
     fn len(&self) -> u64 {
         match self {
-            Value::Held(bytes) => bytes.len() as u64,
-            Value::Fork(content) => content.len(),
+            Self::File(content) => content.len(),
+            Self::Held(bytes) => bytes.len() as u64,
         }
     }
 }
@@ -781,10 +774,16 @@ enum Class {
     Link(Vec<u8>),
 }
 
+/// What a path holds, and which of the source's entries states it, by its place among them.
+struct Stated {
+    at: usize,
+    class: Class,
+}
+
 /// One entry a directory will hold, before anything is numbered.
 struct Planned {
-    /// The entry's canonical key.
-    key: Vec<u8>,
+    /// Which of the source's entries it is, by its place among them.
+    at: usize,
     /// Its name.
     name: Vec<u8>,
     /// The hash its record is keyed by.
@@ -793,12 +792,11 @@ struct Planned {
     form: Vec<u32>,
 }
 
-/// A directory the walk has entered: the slot its inode is in, its entries in record order, and
-/// how many of them it has reached.
+/// A directory the walk has entered: the slot its inode is in, and its entries the walk has not
+/// reached, in record order.
 struct Frame {
     slot: Slot,
-    entries: Vec<Planned>,
-    next: usize,
+    entries: std::vec::IntoIter<Planned>,
 }
 
 /// Where an inode is: the root, or one of the others by index.
@@ -806,6 +804,22 @@ struct Frame {
 enum Slot {
     Root,
     At(usize),
+}
+
+/// Put the entries of one directory in the order their records sort, and refuse two whose names
+/// it compares as one, each named by its path among `entries`.
+fn put_in_order(list: &mut [Planned], entries: &[SourceEntry]) -> Result<(), ModelError> {
+    list.sort_by(|a, b| a.hash.cmp(&b.hash).then_with(|| a.name.cmp(&b.name)));
+    let mut seen: HashMap<&[u32], usize> = HashMap::with_capacity(list.len());
+    for planned in list.iter() {
+        if let Some(first) = seen.insert(&planned.form, planned.at) {
+            return Err(ModelError::NamesCompareEqual {
+                first: entries[first].path.clone(),
+                second: entries[planned.at].path.clone(),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// The tree under construction.
@@ -826,10 +840,15 @@ impl Builder {
         entries: Vec<SourceEntry>,
         root_meta: Metadata,
     ) -> Result<ApfsModel, ModelError> {
+        let mut places = 0..;
         let classes = classify_paths(
             &entries,
-            |entry, parts| self.class_of(entry, parts),
-            |class| *class == Class::Directory,
+            |entry, parts| {
+                let at = places.next().expect("an entry's place fits memory");
+                let class = self.class_of(entry, parts)?;
+                Ok(Stated { at, class })
+            },
+            |stated| stated.class == Class::Directory,
         )
         .map_err(|e| match e {
             ClassifyError::Path(PathFault::Traversal, path) => {
@@ -841,76 +860,76 @@ impl Builder {
             }
             ClassifyError::Class(e) => e,
         })?;
-        let by_key: HashMap<Vec<u8>, &SourceEntry> = entries
-            .iter()
-            .map(|entry| (canonical_key(&entry.path), entry))
-            .collect();
+        // Each entry's canonical key, by its place.
+        let mut keys: Vec<&[u8]> = vec![&[]; entries.len()];
+        for (key, stated) in &classes {
+            keys[stated.at] = key;
+        }
 
         // Every entry's directory, each directory's entries in record order, and every pair of
         // names a directory compares as one refused. Entries are met in the source's order, so
         // the error a source with two faults gets is the first's, every time.
-        let mut children: BTreeMap<Vec<u8>, Vec<Planned>> = BTreeMap::new();
-        for entry in &entries {
-            let key = canonical_key(&entry.path);
+        let mut top: Vec<Planned> = Vec::new();
+        let mut children: Vec<Vec<Planned>> = Vec::new();
+        children.resize_with(entries.len(), Vec::new);
+        for (at, (entry, key)) in entries.iter().zip(&keys).enumerate() {
             if key.is_empty() {
                 continue;
             }
-            let (parent, name) = match key.iter().rposition(|&b| b == b'/') {
-                Some(at) => (key[..at].to_vec(), key[at + 1..].to_vec()),
-                None => (Vec::new(), key.clone()),
-            };
-            if !parent.is_empty() {
-                match classes.get(&parent) {
+            let (directory, name) = match key.iter().rposition(|&b| b == b'/') {
+                Some(slash) => match classes.get(&key[..slash]) {
                     None => {
                         return Err(ModelError::ParentMissing {
                             path: entry.path.clone(),
                         });
                     }
-                    Some(Class::Directory) => {}
+                    Some(parent) if parent.class == Class::Directory => {
+                        (&mut children[parent.at], &key[slash + 1..])
+                    }
                     Some(_) => {
                         return Err(ModelError::ParentNotDir {
                             path: entry.path.clone(),
                         });
                     }
-                }
-            }
-            let form = names::key(&name, self.fold).expect("a name was held to UTF-8");
-            children.entry(parent).or_default().push(Planned {
-                key: key.clone(),
+                },
+                None => (&mut top, *key),
+            };
+            let form = names::key(name, self.fold).expect("a name was held to UTF-8");
+            directory.push(Planned {
+                at,
                 hash: names::hash(&form),
                 form,
-                name,
+                name: name.to_vec(),
             });
         }
         // Two names a directory compares as one, found by the form each compares as: computed
         // once per name above, and looked up rather than compared pair by pair, so a directory
-        // of names chosen to share a hash costs no more than one of names that do not.
-        for list in children.values_mut() {
-            list.sort_by(|a, b| a.hash.cmp(&b.hash).then_with(|| a.name.cmp(&b.name)));
-            let mut seen: HashMap<&[u32], &Planned> = HashMap::with_capacity(list.len());
-            for b in list.iter() {
-                if let Some(a) = seen.insert(&b.form, b) {
-                    return Err(ModelError::NamesCompareEqual {
-                        first: by_key[&a.key].path.clone(),
-                        second: by_key[&b.key].path.clone(),
-                    });
-                }
-            }
+        // of names chosen to share a hash costs no more than one of names that do not. The
+        // directories are taken in the order of their keys, the root first.
+        put_in_order(&mut top, &entries)?;
+        for stated in classes.values() {
+            put_in_order(&mut children[stated.at], &entries)?;
         }
 
-        // What each hard link names, at the end of its chain.
-        let mut object_of: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+        // What each hard link names, at the end of its chain, by its place; every other entry
+        // is its own.
+        let mut object_of: Vec<usize> = (0..entries.len()).collect();
         let mut links = LinkWalk::default();
-        for entry in &entries {
-            let key = canonical_key(&entry.path);
-            let Some(Class::Link(target)) = classes.get(&key) else {
+        for (at, (entry, key)) in entries.iter().zip(&keys).enumerate() {
+            let Some(Stated {
+                class: Class::Link(target),
+                ..
+            }) = classes.get(*key)
+            else {
                 continue;
             };
-            let end = links.follow(target, |at| match classes.get(at) {
+            let end = links.follow(target, |path| match classes.get(path) {
                 None => LinkStep::Missing,
-                Some(Class::Directory) => LinkStep::Directory,
-                Some(Class::Object) => LinkStep::File(at.to_vec()),
-                Some(Class::Link(next)) => LinkStep::Link(next.clone()),
+                Some(stated) => match &stated.class {
+                    Class::Directory => LinkStep::Directory,
+                    Class::Object => LinkStep::File(stated.at),
+                    Class::Link(next) => LinkStep::Link(next.clone()),
+                },
             });
             let object = match end {
                 LinkEnd::File(object) => object,
@@ -932,20 +951,27 @@ impl Builder {
                     });
                 }
             };
-            if !entry.xattrs.is_empty() && !same_xattrs(&entry.xattrs, &by_key[&object].xattrs) {
+            if !entry.xattrs.is_empty() && !same_xattrs(&entry.xattrs, &entries[object].xattrs) {
                 return Err(ModelError::LinkCarriesXattrs {
                     path: entry.path.clone(),
                 });
             }
-            object_of.insert(key, object);
+            object_of[at] = object;
         }
+        let root_at = classes.get(&[][..]).map(|stated| stated.at);
+        drop(keys);
+        drop(classes);
+
+        // Nothing is refused from here on, and each entry is taken when its inode is made, so
+        // what it holds is moved into the volume and never held twice.
+        let mut entries: Vec<Option<SourceEntry>> = entries.into_iter().map(Some).collect();
 
         // The root, whose attributes' streams take the first identifiers the walk does.
-        let (root_meta, root_xattrs, root_darwin) = match by_key.get(&Vec::new()) {
-            Some(entry) => (entry.meta, entry.xattrs.clone(), entry.darwin.clone()),
+        let (root_meta, root_xattrs, root_darwin) = match root_at.and_then(|at| entries[at].take())
+        {
+            Some(entry) => (entry.meta, entry.xattrs, entry.darwin),
             None => (root_meta, Vec::new(), None),
         };
-        let root_darwin = root_darwin.as_ref();
         let mut root = Inode {
             id: inode_number::ROOT,
             parent: inode_number::ROOT_PARENT,
@@ -955,40 +981,37 @@ impl Builder {
             xattrs: Vec::new(),
             links: 1,
             siblings: Vec::new(),
-            bsd_flags: root_darwin.map_or(0, Darwin::stated_flags),
+            bsd_flags: root_darwin.as_ref().map_or(0, Darwin::stated_flags),
             compressed: false,
         };
-        root.xattrs = self.xattrs(inode_number::ROOT, &root_xattrs, None);
+        root.xattrs = self.xattrs(inode_number::ROOT, root_xattrs, None);
 
         // The walk: each directory's entries in record order, a directory entered as soon as it
         // is met.
-        let mut placed: HashMap<Vec<u8>, usize> = HashMap::new();
+        // The inode each entry was given, by the entry's place.
+        let mut placed: Vec<Option<usize>> = vec![None; entries.len()];
         // Where each inode's first name is among its directory's entries, by the inode's place,
         // so a second name finds the first without a search of the directory.
         let mut first_entry: Vec<usize> = Vec::new();
         let mut stack = vec![Frame {
             slot: Slot::Root,
-            entries: children.remove(&Vec::new()).unwrap_or_default(),
-            next: 0,
+            entries: top.into_iter(),
         }];
         while let Some(frame) = stack.last_mut() {
-            let Some(planned) = frame.entries.get(frame.next) else {
+            let Some(planned) = frame.entries.next() else {
                 stack.pop();
                 continue;
             };
-            frame.next += 1;
             let parent_slot = frame.slot;
             let parent_id = match parent_slot {
                 Slot::Root => inode_number::ROOT,
                 Slot::At(i) => self.inodes[i].id,
             };
-            let object = object_of.get(&planned.key).unwrap_or(&planned.key).clone();
-            let name = planned.name.clone();
-            let hash = planned.hash;
-            let key = planned.key.clone();
+            let object = object_of[planned.at];
+            let Planned { name, hash, .. } = planned;
 
             let mut new_inode = None;
-            let child = if let Some(&at) = placed.get(&object) {
+            let child = if let Some(at) = placed[object] {
                 // Another name for an inode the walk has met: a sibling for its first name if
                 // this is its second, then one for this name.
                 if self.inodes[at].siblings.is_empty() {
@@ -1021,16 +1044,17 @@ impl Builder {
                     sibling: Some(id),
                 }
             } else {
-                let entry = by_key[&object];
+                let entry = entries[object].take().expect("an entry is given one inode");
                 let id = self.take();
-                let darwin = entry.darwin.as_ref();
-                let compressed = darwin.and_then(|d| d.compressed.as_ref());
-                let kind = match &entry.kind {
+                let stated_flags = entry.darwin.as_ref().map_or(0, Darwin::stated_flags);
+                let compressed = entry.darwin.and_then(|darwin| darwin.compressed);
+                let is_compressed = compressed.is_some();
+                let kind = match entry.kind {
                     EntryKind::Directory => {
                         self.counts.directories += 1;
                         InodeKind::Directory(Vec::new())
                     }
-                    EntryKind::File(content) if compressed.is_some() => {
+                    EntryKind::File(content) if is_compressed => {
                         // The stored form is the content; the decoded bytes are not written.
                         self.counts.files += 1;
                         InodeKind::File {
@@ -1047,7 +1071,7 @@ impl Builder {
                                 id,
                                 owner: id,
                                 len: size,
-                                bytes: StreamBytes::File(content.clone()),
+                                bytes: StreamBytes::File(content),
                                 written: size,
                             });
                         }
@@ -1055,7 +1079,7 @@ impl Builder {
                     }
                     EntryKind::Symlink(target) => {
                         self.counts.symlinks += 1;
-                        InodeKind::Symlink(target.clone())
+                        InodeKind::Symlink(target)
                     }
                     EntryKind::CharDevice { major, minor } => {
                         self.counts.other += 1;
@@ -1086,13 +1110,8 @@ impl Builder {
                 // A compressed file's stored form joins its attributes, and the flag a read takes
                 // its content through the form by is the form's to give: set on a file written
                 // compressed and on no other, whatever the source states of it.
-                let xattrs = self.xattrs(id, &entry.xattrs, compressed);
-                let bsd_flags = darwin.map_or(0, Darwin::stated_flags)
-                    | if compressed.is_some() {
-                        Darwin::COMPRESSED
-                    } else {
-                        0
-                    };
+                let xattrs = self.xattrs(id, entry.xattrs, compressed);
+                let bsd_flags = stated_flags | if is_compressed { Darwin::COMPRESSED } else { 0 };
                 let entry_type = kind.entry_type();
                 let is_directory = matches!(kind, InodeKind::Directory(_));
                 self.inodes.push(Inode {
@@ -1105,17 +1124,16 @@ impl Builder {
                     links: 1,
                     siblings: Vec::new(),
                     bsd_flags,
-                    compressed: compressed.is_some(),
+                    compressed: is_compressed,
                 });
                 let at = self.inodes.len() - 1;
-                placed.insert(object, at);
+                placed[object] = Some(at);
                 new_inode = Some(at);
                 if is_directory {
                     // Entered once this entry is recorded in its parent, below.
                     stack.push(Frame {
                         slot: Slot::At(at),
-                        entries: children.remove(&key).unwrap_or_default(),
-                        next: 0,
+                        entries: std::mem::take(&mut children[object]).into_iter(),
                     });
                 }
                 Child {
@@ -1187,56 +1205,54 @@ impl Builder {
     fn xattrs(
         &mut self,
         id: u64,
-        given: &[Xattr],
-        compressed: Option<&CompressedFile>,
+        given: Vec<Xattr>,
+        compressed: Option<CompressedFile>,
     ) -> Vec<ModelXattr> {
-        let mut sorted: Vec<(&[u8], Value<'_>)> = given
-            .iter()
-            .map(|xattr| (&xattr.name[..], Value::Held(&xattr.value)))
+        let is_compressed = compressed.is_some();
+        let mut sorted: Vec<(Vec<u8>, StreamBytes)> = given
+            .into_iter()
+            .map(|xattr| (xattr.name, StreamBytes::Held(xattr.value)))
             .collect();
         if let Some(form) = compressed {
-            sorted.push((DECMPFS_XATTR, Value::Held(&form.header)));
-            let fork = form.fork.as_ref();
-            sorted.extend(fork.map(|fork| (RESOURCE_FORK_XATTR, Value::Fork(fork))));
+            sorted.push((DECMPFS_XATTR.to_vec(), StreamBytes::Held(form.header)));
+            let fork = form.fork.map(StreamBytes::File);
+            sorted.extend(fork.map(|fork| (RESOURCE_FORK_XATTR.to_vec(), fork)));
         }
-        sorted.sort_by_key(|(name, _)| *name);
+        sorted.sort_by(|a, b| a.0.cmp(&b.0));
         sorted
             .into_iter()
             .map(|(name, value)| {
                 // A resource fork, and a compressed file's header, are kept as the file system
                 // keeps them: a fork always in a stream, a header in its record up to
                 // MAX_EMBEDDED_HEADER bytes, each stream recording its length as written.
-                let header = compressed.is_some() && name == DECMPFS_XATTR;
+                let header = is_compressed && name == DECMPFS_XATTR;
                 let fork = name == RESOURCE_FORK_XATTR || header;
                 let limit = if header {
                     MAX_EMBEDDED_HEADER
                 } else {
                     MAX_EMBEDDED_XATTR
                 };
-                if let Value::Held(value) = value
-                    && (header || !fork)
-                    && value.len() <= limit
-                {
-                    return ModelXattr::Embedded {
-                        name: name.to_vec(),
-                        value: value.to_vec(),
-                        flags: super::ondisk::xattr_flags::EMBEDDED,
-                    };
-                }
+                let bytes = match value {
+                    StreamBytes::Held(value) if (header || !fork) && value.len() <= limit => {
+                        return ModelXattr::Embedded {
+                            name,
+                            value,
+                            flags: super::ondisk::xattr_flags::EMBEDDED,
+                        };
+                    }
+                    bytes => bytes,
+                };
                 let stream = self.take();
-                let len = value.len();
+                let len = bytes.len();
                 self.attribute_streams.push(Stream {
                     id: stream,
                     owner: id,
                     len,
-                    bytes: match value {
-                        Value::Held(value) => StreamBytes::Held(value.to_vec()),
-                        Value::Fork(content) => StreamBytes::File(content.clone()),
-                    },
+                    bytes,
                     written: if fork { len } else { 0 },
                 });
                 ModelXattr::Stream {
-                    name: name.to_vec(),
+                    name,
                     stream,
                     flags: if fork {
                         super::ondisk::xattr_flags::STREAM
@@ -1421,6 +1437,8 @@ impl Builder {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
     use crate::{Source, TreeBuilder};
 
@@ -1520,6 +1538,43 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn what_a_source_holds_in_memory_is_moved_into_the_model_and_not_copied() {
+        // A source read from a pipe holds every file's bytes, so a copy would hold them twice.
+        let time = Timestamp::from_secs(1_700_000_000);
+        let (content, value, fork) = (vec![1u8; 9000], vec![2u8; 9000], vec![3u8; 9000]);
+        let held = [content.as_ptr(), value.as_ptr(), fork.as_ptr()];
+        let meta = Metadata::new(0o644, time);
+        let mut packed =
+            SourceEntry::new(&b"/packed"[..], EntryKind::File(vec![0; 9].into()), meta);
+        let header = [&b"fpmc"[..], &8u32.to_le_bytes(), &9u64.to_le_bytes()].concat();
+        let mut darwin = Darwin::new(0);
+        darwin.compressed = Some(CompressedFile::new(header, Some(fork.into())));
+        packed.darwin = Some(darwin);
+        let entries = vec![
+            SourceEntry::new(&b"/file"[..], EntryKind::File(content.into()), meta).with_xattrs(
+                vec![Xattr {
+                    name: b"user.large".to_vec(),
+                    value,
+                }],
+            ),
+            packed,
+        ];
+        let first = inode_number::FIRST_USER;
+        let model = build_model(entries, false, (17, 0), meta, first).expect("a model");
+        let streams: Vec<*const u8> = model
+            .streams
+            .iter()
+            .map(|stream| match &stream.bytes {
+                StreamBytes::File(FileContent::Owned(bytes)) | StreamBytes::Held(bytes) => {
+                    bytes.as_ptr()
+                }
+                other => panic!("{other:?} is held in memory"),
+            })
+            .collect();
+        assert_eq!(streams, held);
     }
 
     #[test]

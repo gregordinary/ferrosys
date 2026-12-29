@@ -924,11 +924,11 @@ impl FormatPlan {
     /// [`new`](Self::new) refuses that no size changes.
     pub fn fit(
         source: impl Source,
-        options: FormatOptions,
+        mut options: FormatOptions,
         slack: Slack,
     ) -> Result<Self, FormatError> {
         let time = checked_time(&options)?;
-        let (models, firmlinked) = model_volumes(source, &options)?;
+        let (models, firmlinked) = model_volumes(source, &mut options)?;
         let fitted = super::fit::search(&models, &options, time, slack)?;
         Ok(Self {
             layout: fitted.layout,
@@ -944,13 +944,13 @@ impl FormatPlan {
     fn planned(
         source: impl Source,
         container_bytes: u64,
-        options: FormatOptions,
+        mut options: FormatOptions,
         shape: impl FnOnce(&mut ContentPlanner),
     ) -> Result<Self, FormatError> {
         let time = checked_time(&options)?;
         let mut planner = ContentPlanner::new(&plan_request(&options, container_bytes))?;
         shape(&mut planner);
-        let (models, firmlinked) = model_volumes(source, &options)?;
+        let (models, firmlinked) = model_volumes(source, &mut options)?;
         let volumes = place_volumes(&models, &options, time, &mut planner)?;
         Ok(Self {
             layout: planner.finish(),
@@ -1210,22 +1210,26 @@ pub(super) fn plan_request(options: &FormatOptions, container_bytes: u64) -> Pla
 
 /// Model every volume `options` asks for: the first holding what `source` states, every other
 /// one what its request's contents state, or nothing, each with its firmlinks marked; and how
-/// many directories those mark. Nothing here depends on the container's size.
+/// many directories those mark. Nothing here depends on the container's size. Each request's
+/// contents are taken out of it, so what they hold is held once.
 pub(super) fn model_volumes(
     source: impl Source,
-    options: &FormatOptions,
+    options: &mut FormatOptions,
 ) -> Result<(Vec<ApfsModel>, usize), FormatError> {
-    let mut source = Some(source.into_entries());
     let mut firmlinked = 0;
+    let mut contents: Vec<Vec<SourceEntry>> = options
+        .volumes
+        .iter_mut()
+        .map(|request| request.contents.take().unwrap_or_default())
+        .collect();
+    if let Some(first) = contents.first_mut() {
+        *first = source.into_entries();
+    }
     let models = (0u32..)
-        .zip(&options.volumes)
-        .map(|(slot, request)| {
+        .zip(options.volumes.iter().zip(contents))
+        .map(|(slot, (request, mut entries))| {
             let root =
                 Metadata::new(0o755, options.time).owned_by(request.root_owner, request.root_group);
-            let mut entries = source
-                .take()
-                .or_else(|| request.contents.clone())
-                .unwrap_or_default();
             if let Some(links) = &request.firmlinks {
                 firmlinked += firmlink::mark(&mut entries, links, request.names.folds())?;
             }
@@ -2992,7 +2996,7 @@ mod tests {
         options: &FormatOptions,
     ) -> (Vec<ApfsModel>, Vec<PreparedVolume>) {
         let time = checked_time(options).expect("a time");
-        let (models, _) = model_volumes(nothing(), options).expect("empty volumes");
+        let (models, _) = model_volumes(nothing(), &mut options.clone()).expect("empty volumes");
         let mut next = next_oid(layout.newest().volumes.len() as u64);
         let volumes = (0u64..)
             .zip(&layout.newest().volumes)
