@@ -25,6 +25,11 @@ use super::ParseError;
 /// The modulus both running sums are kept under.
 const MODULUS: u64 = 0xFFFF_FFFF;
 
+/// The words a checksum takes between one reduction of its sums and the next. From sums below
+/// the modulus, the larger one is under 2^62 after this many words of all ones, so neither
+/// leaves its 64 bits.
+const WORDS_PER_REDUCTION: usize = 1 << 15;
+
 /// The object types this crate names, as the low 16 bits of the type word carry them
 /// (Apple File System Reference, pp. 14-19).
 ///
@@ -192,18 +197,14 @@ impl ObjectHeader {
 #[must_use]
 pub fn checksum(object: &[u8]) -> u64 {
     let (mut sum, mut sum_of_sums) = (0u64, 0u64);
-    for word in object.get(8..).unwrap_or_default().as_chunks::<4>().0 {
-        let word = u64::from(get_u32(word, 0));
-        // Each operand is below the modulus or equal to it, so one subtraction brings each
-        // sum back under it.
-        sum += word;
-        if sum >= MODULUS {
-            sum -= MODULUS;
+    let words = object.get(8..).unwrap_or_default().as_chunks::<4>().0;
+    for run in words.chunks(WORDS_PER_REDUCTION) {
+        for word in run {
+            sum += u64::from(get_u32(word, 0));
+            sum_of_sums += sum;
         }
-        sum_of_sums += sum;
-        if sum_of_sums >= MODULUS {
-            sum_of_sums -= MODULUS;
-        }
+        sum %= MODULUS;
+        sum_of_sums %= MODULUS;
     }
     let first = MODULUS - (sum + sum_of_sums) % MODULUS;
     let second = MODULUS - (sum + first) % MODULUS;
@@ -313,6 +314,27 @@ mod tests {
             b = (b + a) % MODULUS;
         }
         assert_eq!((a, b), (0, 0));
+    }
+
+    #[test]
+    fn a_checksum_is_the_one_sums_reduced_at_every_word_give() {
+        // The largest sums a run between reductions can reach, and lengths on each side of a
+        // run's end: an ephemeral object is many blocks long.
+        let run = 4 * WORDS_PER_REDUCTION;
+        for len in [32, 4096, 65_536, 8 + run - 4, 8 + run, 8 + run + 4, 3 * run] {
+            let ones = vec![0xFF; len];
+            let mixed: Vec<u8> = (0..len).map(|i| (i * 31 % 253) as u8).collect();
+            for object in [ones, mixed] {
+                let (mut a, mut b) = (0u64, 0u64);
+                for word in object[8..].as_chunks::<4>().0 {
+                    a = (a + u64::from(get_u32(word, 0))) % MODULUS;
+                    b = (b + a) % MODULUS;
+                }
+                let first = MODULUS - (a + b) % MODULUS;
+                let second = MODULUS - (a + first) % MODULUS;
+                assert_eq!(checksum(&object), (second << 32) | first, "{len} bytes");
+            }
+        }
     }
 
     #[test]

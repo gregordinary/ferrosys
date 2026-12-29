@@ -497,17 +497,14 @@ impl<'a> Node<'a> {
     /// What [`entry`](Self::entry) refuses for any entry, and [`NodeFault::Overlap`] where two
     /// keys or two values share a byte.
     pub fn check_layout(&self) -> Result<Unused, NodeFault> {
-        let mut taken = vec![0u64; self.bytes.len().div_ceil(64)];
+        let mut taken = TakenBytes::of(self.bytes.len());
         let mut held = Unused::default();
         let mut claim = |range: std::ops::Range<usize>, index: u32, part: &'static str| {
-            for at in range {
-                let (word, bit) = (at / 64, 1u64 << (at % 64));
-                if taken[word] & bit != 0 {
-                    return Err(NodeFault::Overlap { index, part });
-                }
-                taken[word] |= bit;
+            if taken.take(range) {
+                Ok(())
+            } else {
+                Err(NodeFault::Overlap { index, part })
             }
-            Ok(())
         };
         for index in 0..self.header.key_count {
             let (key, value) = self.locate(index)?;
@@ -609,6 +606,34 @@ impl<'a> Node<'a> {
     }
 }
 
+/// Which bytes of a node an entry holds, one bit for each.
+struct TakenBytes(Vec<u64>);
+
+impl TakenBytes {
+    /// None of `len` bytes.
+    fn of(len: usize) -> Self {
+        Self(vec![0; len.div_ceil(64)])
+    }
+
+    /// Take the bytes of `range`, and say whether every one of them was free.
+    fn take(&mut self, range: std::ops::Range<usize>) -> bool {
+        let mut at = range.start;
+        while at < range.end {
+            // The part of the range one word marks.
+            let bit = at % 64;
+            let count = (64 - bit).min(range.end - at);
+            let bits = (u64::MAX >> (64 - count)) << bit;
+            let word = &mut self.0[at / 64];
+            if *word & bits != 0 {
+                return false;
+            }
+            *word |= bits;
+            at += count;
+        }
+        true
+    }
+}
+
 /// The child identifier an index entry's value holds.
 ///
 /// # Errors
@@ -664,6 +689,25 @@ mod tests {
         put_u16(&mut node, 44, k as u16);
         put_u16(&mut node, 46, (value_end - v - key_area - k) as u16);
         node
+    }
+
+    #[test]
+    fn a_range_is_taken_where_every_byte_of_it_is_free() {
+        // Every pair of ranges over three words: the second is taken where it and the first
+        // share no byte, and an empty range always is.
+        let ranges: Vec<_> = (0..=192)
+            .step_by(7)
+            .flat_map(|start| [0, 1, 7, 63, 64, 65, 128].map(|len| start..(start + len).min(192)))
+            .chain([0..64, 64..128, 63..65, 127..129, 191..192])
+            .collect();
+        for a in &ranges {
+            for b in &ranges {
+                let mut taken = TakenBytes::of(192);
+                assert!(taken.take(a.clone()));
+                let share = a.clone().any(|at| b.contains(&at));
+                assert_eq!(taken.take(b.clone()), !share, "{a:?} and {b:?}");
+            }
+        }
     }
 
     #[test]
