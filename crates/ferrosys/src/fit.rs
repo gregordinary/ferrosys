@@ -30,7 +30,9 @@ use crate::geometry::{
     GeometryError, GrowReservation, InodeCount, Layout, MAX_32BIT_BLOCKS, MAX_EXTENT_BLOCKS,
     MIN_INODES_PER_GROUP,
 };
-use crate::materialize::{FormatError, FormatOptions, free_after_placing, plan_geometry};
+use crate::materialize::{
+    DirectoryBlocks, FormatError, FormatOptions, free_after_placing, plan_geometry,
+};
 use crate::model::{Content, FsModel};
 use crate::sizing::{Probe, Slack};
 
@@ -151,25 +153,28 @@ fn out_of_reach(
     options: &FormatOptions,
     slack: Slack,
     blocks: u64,
+    directories: &mut DirectoryBlocks,
     e: GeometryError,
 ) -> Probe<Fitted, FormatError> {
     let unreserved = FormatOptions {
         grow: GrowReservation::None,
         ..*options
     };
-    match probe(model, &unreserved, slack, blocks) {
+    match probe(model, &unreserved, slack, blocks, directories) {
         Probe::Fits(_) => Probe::Impossible(FormatError::Geometry(e)),
         Probe::Tight | Probe::TooSmall(_) => Probe::TooSmall(FormatError::Geometry(e)),
         settled @ (Probe::Exhausted(_) | Probe::Impossible(_)) => settled,
     }
 }
 
-/// Plan a filesystem of `blocks` blocks and place the model into it.
+/// Plan a filesystem of `blocks` blocks and place the model into it. `directories` is what the
+/// search's probes of this model found its directories to take.
 fn probe(
     model: &FsModel,
     options: &FormatOptions,
     slack: Slack,
     blocks: u64,
+    directories: &mut DirectoryBlocks,
 ) -> Probe<Fitted, FormatError> {
     let block_size = u64::from(options.feature.block_size);
     let size_bytes = blocks.saturating_mul(block_size);
@@ -180,7 +185,7 @@ fn probe(
         Ok(planned) => planned,
         // Planning is the one step whose refusals say which way they point.
         Err(FormatError::Geometry(e)) if is_out_of_reach(&e) => {
-            return out_of_reach(model, options, slack, blocks, e);
+            return out_of_reach(model, options, slack, blocks, directories, e);
         }
         Err(FormatError::Geometry(e)) => return classify(e, options.inodes),
         // A count the caller fixed is answered at every size by the same count, so a
@@ -203,7 +208,7 @@ fn probe(
     // nowhere to go — and a larger filesystem is what answers that. A directory that cannot
     // be laid out in blocks of this size, and a file longer than an extent tree maps, are
     // refused at every size alike.
-    let free = match free_after_placing(&layout, options, journal_blocks, model) {
+    let free = match free_after_placing(&layout, options, journal_blocks, model, directories) {
         Ok(free) => free,
         Err(e @ FormatError::EntryNotHeld { .. }) => return Probe::Impossible(e),
         Err(e) => return Probe::TooSmall(e),
@@ -226,7 +231,10 @@ fn probe(
 /// structures take is the format's answer here as it is in a probe.
 fn vacant(empty: &FsModel, options: &FormatOptions, blocks: u64) -> Option<(Layout, u64)> {
     let (layout, journal_blocks) = planned(empty, options, blocks)?;
-    let free = free_after_placing(&layout, options, journal_blocks, empty).ok()?;
+    // The two directories of an empty tree cost nothing to pack.
+    let mut directories = DirectoryBlocks::default();
+    let free =
+        free_after_placing(&layout, options, journal_blocks, empty, &mut directories).ok()?;
     Some((layout, free))
 }
 
@@ -350,6 +358,7 @@ fn lower(
     model: &FsModel,
     options: &FormatOptions,
     slack: Slack,
+    directories: &mut DirectoryBlocks,
     (mut blocks, mut fitted): (u64, Fitted),
 ) -> Fitted {
     let empty = model.without_entries();
@@ -360,14 +369,12 @@ fn lower(
         let least = used.and_then(|used| least_with_room(&empty, options, slack, used, blocks));
         // Where the size one below is still to be established, it is what is tried last.
         let below = (!below_fails).then(|| blocks - 1);
-        let found =
-            least
-                .into_iter()
-                .chain(below)
-                .find_map(|n| match probe(model, options, slack, n) {
-                    Probe::Fits(smaller) => Some((n, smaller)),
-                    _ => None,
-                });
+        let found = least.into_iter().chain(below).find_map(|n| {
+            match probe(model, options, slack, n, directories) {
+                Probe::Fits(smaller) => Some((n, smaller)),
+                _ => None,
+            }
+        });
         let Some(smaller) = found else {
             return fitted;
         };
@@ -412,8 +419,9 @@ pub(crate) fn search(
     // The bracket is the crate's; what this family supplies is where to start, where to
     // stop, and what a candidate turns out to be.
     let floor = content_floor(model, block_size).clamp(1, ceiling);
+    let mut directories = DirectoryBlocks::default();
     let probed = crate::sizing::bracket(floor, ceiling, |blocks| {
-        probe(model, options, slack, blocks)
+        probe(model, options, slack, blocks, &mut directories)
     });
 
     // The climb doubles, so it can pass over every size that holds the contents and does not
@@ -424,7 +432,8 @@ pub(crate) fn search(
         && let Err(FormatError::Geometry(e)) =
             plan_geometry(model, options, below.saturating_mul(block_size))
         && is_out_of_reach(&e)
-        && let Probe::Impossible(e) = out_of_reach(model, options, slack, below, e)
+        && let Probe::Impossible(e) =
+            out_of_reach(model, options, slack, below, &mut directories, e)
     {
         return Err(e);
     }
@@ -434,7 +443,7 @@ pub(crate) fn search(
     // perfectly well and was merely too tight failed at nothing — so it gets an answer of
     // its own rather than the failure some far smaller size met.
     match probed {
-        Ok(found) => Ok(lower(model, options, slack, found)),
+        Ok(found) => Ok(lower(model, options, slack, &mut directories, found)),
         Err(Some(e)) => Err(e),
         Err(None) => Err(FormatError::DoesNotFit { ceiling }),
     }
@@ -701,12 +710,13 @@ mod tests {
             let model = fitted_model(tree(3, 10_000), &options);
             // What every size leaves free, once the tree is placed.
             let free: Vec<Option<u64>> = (0..TOP)
-                .map(
-                    |blocks| match probe(&model, &options, Slack::None, blocks) {
+                .map(|blocks| {
+                    let mut directories = DirectoryBlocks::default();
+                    match probe(&model, &options, Slack::None, blocks, &mut directories) {
                         Probe::Fits(fitted) => Some(fitted.free),
                         _ => None,
-                    },
-                )
+                    }
+                })
                 .collect();
             let bytes = (0..).step_by(61).map(|blocks| Slack::Bytes(blocks * 1024));
             let shares = (0..=Slack::MAX_SHARE).step_by(250).map(Slack::Share);
@@ -732,6 +742,52 @@ mod tests {
                 steps > 2,
                 "{profile:?}: {steps} of them have a larger size that does not"
             );
+        }
+    }
+
+    #[test]
+    fn a_directory_packed_once_places_as_one_packed_at_every_size() {
+        // Three directories whose blocks are found three ways: one an index covers, one that is
+        // packed in order, and a `/lost+found` given room to grow. What a probe finds with the
+        // counts of the probes before it is what it finds with none, a size too small included.
+        let source = || {
+            tree(900, 10).file(
+                b"/lost+found/#77".to_vec(),
+                vec![b'x'; 10],
+                Metadata::new(0o644, time()),
+            )
+        };
+        for profile in [Profile::Ext2, Profile::Ext4] {
+            let mut options = opts().profile(profile);
+            options.feature = options.feature.with_block_size(1024);
+            let model = fitted_model(source(), &options);
+            let mut remembered = DirectoryBlocks::default();
+            let mut fitted = 0;
+            for blocks in [1, 900, 2_000, 4_000, 9_000, 40_000] {
+                let mut answer = |directories: &mut DirectoryBlocks| match probe(
+                    &model,
+                    &options,
+                    Slack::None,
+                    blocks,
+                    directories,
+                ) {
+                    Probe::Fits(found) => {
+                        fitted += 1;
+                        Ok(found.free)
+                    }
+                    Probe::Tight => Err("tight".to_string()),
+                    Probe::TooSmall(e) | Probe::Exhausted(e) | Probe::Impossible(e) => {
+                        Err(e.to_string())
+                    }
+                };
+                let fresh = answer(&mut DirectoryBlocks::default());
+                assert_eq!(
+                    answer(&mut remembered),
+                    fresh,
+                    "{profile:?}, {blocks} blocks"
+                );
+            }
+            assert!(fitted >= 4, "{profile:?}: {fitted}");
         }
     }
 

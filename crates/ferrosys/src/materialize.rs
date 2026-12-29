@@ -21,7 +21,7 @@
 //! thing that changes between the two, not this code.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Seek, Write};
 
 use crate::alloc::{AllocError, Allocator};
@@ -771,7 +771,8 @@ impl FormatPlan {
         options.validate_format_time()?;
         let model = model_of(source, &options)?;
         let (layout, journal_blocks) = plan_geometry(&model, &options, size_bytes)?;
-        free_after_placing(&layout, &options, journal_blocks, &model)?;
+        let mut directories = DirectoryBlocks::default();
+        free_after_placing(&layout, &options, journal_blocks, &model, &mut directories)?;
         let image_bytes = size_bytes.max(layout.total_blocks * u64::from(layout.block_size));
         Ok(Self {
             layout,
@@ -1046,9 +1047,10 @@ fn with_room_for_itself(
         return layout;
     }
     let empty = model.without_entries();
-    let holds = |layout: &Layout| {
+    let mut directories = DirectoryBlocks::default();
+    let mut holds = |layout: &Layout| {
         journal(layout)
-            .and_then(|log| free_after_placing(layout, options, log, &empty))
+            .and_then(|log| free_after_placing(layout, options, log, &empty, &mut directories))
             .is_ok()
     };
     if holds(&layout) {
@@ -1083,6 +1085,9 @@ fn with_room_for_itself(
 /// format would find, rather than an estimate that could drift from it. The count it
 /// returns is the one the superblock's `s_free_blocks_count` would carry.
 ///
+/// `directories` is what earlier placements of this `model` under these `options` found its
+/// directories to take, and is given what this one finds. An empty one is always right.
+///
 /// # Errors
 ///
 /// Whatever placing the model into this geometry fails with: out of space, a journal with
@@ -1092,9 +1097,11 @@ pub(crate) fn free_after_placing(
     options: &FormatOptions,
     journal_blocks: Option<u32>,
     model: &FsModel,
+    directories: &mut DirectoryBlocks,
 ) -> Result<u64, FormatError> {
     let feature = options.feature;
-    let mut writer = Writer::new(layout, &feature, *options, journal_blocks, Discard)?;
+    let sink = Discard(directories);
+    let mut writer = Writer::new(layout, &feature, *options, journal_blocks, sink)?;
     writer.place(model)?;
     Ok(writer.alloc.free_count())
 }
@@ -1495,6 +1502,15 @@ trait Sink {
     /// Make the destination as long as the filesystem, for the case where its final
     /// blocks hold nothing and so were never written.
     fn extend_to(&mut self, size: u64) -> Result<(), FormatError>;
+
+    /// How many blocks directory `ino` takes, where an earlier placement of the same tree
+    /// found it. A sink that keeps bytes answers `None`, since it is given the blocks.
+    fn directory_blocks(&self, _ino: u32) -> Option<u64> {
+        None
+    }
+
+    /// That directory `ino` takes `blocks` blocks, for a later placement of the same tree.
+    fn note_directory_blocks(&mut self, _ino: u32, _blocks: u64) {}
 }
 
 /// The sink that writes: bytes go to a seekable destination at absolute offsets, and
@@ -1517,11 +1533,24 @@ impl<W: Write + Seek> Sink for Bytes<W> {
     }
 }
 
+/// How many blocks each directory of one tree takes, as the placements made of it so far found.
+///
+/// Packing a directory hashes and sorts every name in it, and how many blocks that comes to
+/// follows from the names, the block size and the hash the options name. It does not follow from
+/// the size of the filesystem, so a search that places one tree at many sizes packs each
+/// directory once.
+///
+/// One of these is for one tree under one set of options, which may differ between placements
+/// in [`grow`](FormatOptions::grow) alone. A directory that does not pack is not remembered: each
+/// placement that reaches it finds the refusal again, in its own place among the others.
+#[derive(Default)]
+pub(crate) struct DirectoryBlocks(HashMap<u32, u64>);
+
 /// The sink that keeps nothing, so what a format decides can be found out without a
 /// destination to decide it into.
-struct Discard;
+struct Discard<'a>(&'a mut DirectoryBlocks);
 
-impl Sink for Discard {
+impl Sink for Discard<'_> {
     fn write_at(&mut self, _offset: u64, _bytes: &[u8]) -> Result<(), FormatError> {
         Ok(())
     }
@@ -1532,6 +1561,14 @@ impl Sink for Discard {
 
     fn extend_to(&mut self, _size: u64) -> Result<(), FormatError> {
         Ok(())
+    }
+
+    fn directory_blocks(&self, ino: u32) -> Option<u64> {
+        self.0.0.get(&ino).copied()
+    }
+
+    fn note_directory_blocks(&mut self, ino: u32, blocks: u64) {
+        self.0.0.insert(ino, blocks);
     }
 }
 
@@ -1696,6 +1733,13 @@ impl<'a, S: Sink> Writer<'a, S> {
 
         match &minode.content {
             Content::Directory(children) => {
+                // The count is all a placement that writes nothing asks of a directory.
+                if let Some(count) = self.sink.directory_blocks(minode.number) {
+                    self.map_data_blocks(minode.number, &mut inode, count, "file")?;
+                    inode.size = count * self.block_size as u64;
+                    self.encode_xattrs(&mut inode, &minode.xattrs)?;
+                    return Ok(inode);
+                }
                 let entries: Vec<DirEntry> = children
                     .iter()
                     .map(|c| DirEntry {
@@ -1724,6 +1768,8 @@ impl<'a, S: Sink> Writer<'a, S> {
                         });
                     }
                 }
+                self.sink
+                    .note_directory_blocks(minode.number, blocks.len() as u64);
                 self.write_dir_checksums(minode.number, &mut blocks);
                 let bytes: Vec<Vec<u8>> = blocks.into_iter().map(|b| b.bytes).collect();
                 self.place_blocks(minode.number, &mut inode, bytes.iter())?;
@@ -3346,7 +3392,9 @@ journal_blocks 1024
 
         let journal = journal_size(&layout, &options).expect("the journal size is realizable");
         // The refusal happens while placing, so no destination is needed to provoke it.
-        let mut writer = Writer::new(&layout, &feature, options, journal, Discard)
+        let mut directories = DirectoryBlocks::default();
+        let sink = Discard(&mut directories);
+        let mut writer = Writer::new(&layout, &feature, options, journal, sink)
             .expect("an allocator for a layout this size");
         let err = writer
             .materialize(&model)
@@ -3859,7 +3907,14 @@ mod headroom {
         let model = model_of(TreeBuilder::new(), &options).ok()?;
         let size_bytes = blocks * u64::from(feature.block_size);
         let (layout, journal) = plan_geometry(&model, &options, size_bytes).ok()?;
-        let free = free_after_placing(&layout, &options, journal, &model).ok()?;
+        let free = free_after_placing(
+            &layout,
+            &options,
+            journal,
+            &model,
+            &mut DirectoryBlocks::default(),
+        )
+        .ok()?;
         Some((layout, free))
     }
 
