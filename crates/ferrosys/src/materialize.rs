@@ -53,7 +53,7 @@ use crate::ondisk::{
     superblock_checksum, write_dir_tail, write_dx_tail,
 };
 use crate::sizing::Slack;
-use crate::source::Source;
+use crate::source::{CONTENT_WINDOW, Source};
 use crate::time::Timestamp;
 use crate::xattr::Xattr;
 
@@ -1746,16 +1746,10 @@ impl<'a, S: Sink> Writer<'a, S> {
                     // window of memory and the runs its blocks form, however large it is. A
                     // source that supplied them owned pays nothing extra — each window is
                     // lent from what it holds. The windows come in order and every one but
-                    // the last is a whole number of blocks, so one walk of the blocks serves
+                    // the last is a whole number of blocks, so one walk of the runs serves
                     // them all and only the file's final block is ever padded.
-                    let block_size = self.block_size;
-                    let mut blocks = physical.blocks();
-                    content.for_each_window(|_, window| {
-                        for (data, phys) in block_chunks(window, block_size).zip(&mut blocks) {
-                            self.write_block(phys, data.as_ref())?;
-                        }
-                        Ok::<(), FormatError>(())
-                    })?;
+                    let mut runs = physical.cursor();
+                    content.for_each_window(|_, window| self.write_runs(&mut runs, window))?;
                 }
                 inode.size = content.len();
             }
@@ -2327,11 +2321,19 @@ impl<'a, S: Sink> Writer<'a, S> {
         // afterwards, because the superblock's accounting still reads them.
         let inodes = std::mem::take(&mut self.inodes);
         let mut bytes = vec![0u8; isize];
+        // Inodes whose slots lie one after the other go out in one write, a window of them at
+        // most: `run` is what is gathered, and `from` is where it belongs.
+        let (mut run, mut from) = (Vec::new(), 0u64);
         for (&number, inode) in &inodes {
             let group = (number - 1) / ipg;
             let index = ((number - 1) % ipg) as usize;
             let table = self.layout.groups[group as usize].inode_table;
             let offset = table * u64::from(self.layout.block_size) + (index * isize) as u64;
+            if offset != from + run.len() as u64 || run.len() + isize > CONTENT_WINDOW {
+                self.write_at(from, &run)?;
+                run.clear();
+                from = offset;
+            }
             // On the block-mapped family an unused inode — no mode, no links —
             // serializes as all zeros, the way mke2fs leaves the reserved inodes it does
             // not fill: no `i_extra_isize`, and (there being no checksums) nothing else.
@@ -2339,8 +2341,7 @@ impl<'a, S: Sink> Writer<'a, S> {
             // the crc32c the checksum pass writes below, so the zeroing is confined to the
             // family that has no checksums to write.
             if !writes_checksums && inode.mode == 0 && inode.links_count == 0 {
-                bytes.iter_mut().for_each(|b| *b = 0);
-                self.write_at(offset, &bytes)?;
+                run.resize(run.len() + isize, 0);
                 continue;
             }
             inode.write_to(&mut bytes, inode_size)?;
@@ -2360,8 +2361,9 @@ impl<'a, S: Sink> Writer<'a, S> {
                     put_u16(&mut bytes, Inode::CHECKSUM_HI_OFFSET, (c >> 16) as u16);
                 }
             }
-            self.write_at(offset, &bytes)?;
+            run.extend_from_slice(&bytes);
         }
+        self.write_at(from, &run)?;
         self.inodes = inodes;
         Ok(())
     }
@@ -2700,6 +2702,29 @@ impl<'a, S: Sink> Writer<'a, S> {
         Ok(())
     }
 
+    /// Write `bytes`, the next of a file's contents, to the blocks `runs` gives next, each run
+    /// of adjacent blocks in one write. What the last block has left past the end of `bytes` is
+    /// zeros.
+    fn write_runs(&mut self, runs: &mut RunCursor<'_>, bytes: &[u8]) -> Result<(), FormatError> {
+        let block_size = self.block_size;
+        let mut rest = bytes;
+        while let Some(run) = runs.take(rest.len().div_ceil(block_size) as u64) {
+            // No longer than `rest` but for the padding of its last block, so it fits a `usize`.
+            let (now, later) = rest.split_at(rest.len().min(run.len as usize * block_size));
+            let whole = now.len() / block_size;
+            let (blocks, tail) = now.split_at(whole * block_size);
+            if whole > 0 {
+                self.write_block(run.start, blocks)?;
+            }
+            for last in block_chunks(tail, block_size) {
+                self.write_block(run.start + whole as u64, &last)?;
+            }
+            rest = later;
+        }
+        Ok(())
+    }
+
+    /// Write `data` from the start of block `block` on.
     fn write_block(&mut self, block: u64, data: &[u8]) -> Result<(), FormatError> {
         self.write_at(block * u64::from(self.layout.block_size), data)
     }
@@ -2762,6 +2787,42 @@ impl BlockRuns {
     /// Every block, in logical order.
     fn blocks(&self) -> impl Iterator<Item = u64> + '_ {
         self.runs.iter().flat_map(|run| run.start..run.end())
+    }
+
+    /// A walk of the same blocks as the runs they lie in.
+    fn cursor(&self) -> RunCursor<'_> {
+        RunCursor {
+            runs: self.runs.iter(),
+            left: BlockRange { start: 0, len: 0 },
+        }
+    }
+}
+
+/// A walk of a [`BlockRuns`] in logical order, giving out as much of a run at a time as is
+/// asked for.
+struct RunCursor<'a> {
+    runs: std::slice::Iter<'a, BlockRange>,
+    /// What is left of the run the walk is in.
+    left: BlockRange,
+}
+
+impl RunCursor<'_> {
+    /// The next adjacent blocks, at most `most` of them, or `None` where none is asked for or
+    /// none is left.
+    fn take(&mut self, most: u64) -> Option<BlockRange> {
+        if most == 0 {
+            return None;
+        }
+        while self.left.len == 0 {
+            self.left = *self.runs.next()?;
+        }
+        let taken = BlockRange {
+            start: self.left.start,
+            len: self.left.len.min(most),
+        };
+        self.left.start += taken.len;
+        self.left.len -= taken.len;
+        Some(taken)
     }
 }
 
@@ -2847,6 +2908,68 @@ mod tests {
         let runs = BlockRuns::from_ranges(ranges);
         assert_eq!(runs.len(), 5);
         assert!(runs.blocks().eq([7, 8, 9, 40, 41]));
+
+        // The same blocks a run at a time, a run cut where less of it is asked for.
+        let mut cursor = runs.cursor();
+        let mut take = |most| cursor.take(most).map(|run| (run.start, run.len));
+        assert_eq!(take(2), Some((7, 2)));
+        assert_eq!(take(0), None);
+        assert_eq!(take(9), Some((9, 1)));
+        assert_eq!(take(2), Some((40, 2)));
+        assert_eq!(take(1), None);
+    }
+
+    /// A destination that counts the writes it is given.
+    struct Writes(std::io::Cursor<Vec<u8>>, u32);
+
+    impl Write for Writes {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.1 += 1;
+            self.0.write(buf)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Seek for Writes {
+        fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.0.seek(pos)
+        }
+    }
+
+    #[test]
+    fn a_file_is_written_a_run_at_a_time_and_every_block_of_it_is_its_own() {
+        // Two windows and a part of a block, each block of it different, through an extent tree
+        // and through a block map, whose indirect blocks lie between the runs.
+        let time = Timestamp::from_secs(1_700_000_000);
+        let content: Vec<u8> = (0..(2 * CONTENT_WINDOW as u32 + 1_501) / 4)
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        for profile in [Profile::Ext2, Profile::Ext4] {
+            let mut options = opts().profile(profile);
+            options.feature = options.feature.with_block_size(1024);
+            let file = |bytes: Vec<u8>| {
+                TreeBuilder::new().file(
+                    b"/f".to_vec(),
+                    bytes,
+                    crate::source::Metadata::new(0o644, time),
+                )
+            };
+            let writes = |bytes: Vec<u8>| {
+                let mut sink = Writes(std::io::Cursor::new(Vec::new()), 0);
+                format_to(file(bytes), 32 * MIB, options, &mut sink).expect("format");
+                (sink.0, sink.1)
+            };
+            let (image, with) = writes(content.clone());
+            let (_, without) = writes(Vec::new());
+            // Eight indirect blocks and the double-indirect above them, and the runs they part.
+            assert!(with - without < 40, "{profile:?}: {}", with - without);
+            let mut reader = crate::read::Reader::open(image).expect("open");
+            let (_, inode) = reader.lookup(b"/f").expect("the file");
+            assert_eq!(reader.read_data(&inode).expect("read"), content);
+        }
     }
 
     #[test]

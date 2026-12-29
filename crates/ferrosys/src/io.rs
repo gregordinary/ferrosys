@@ -61,9 +61,11 @@ use std::io::{Read, Result, Seek, SeekFrom};
 ))]
 use std::io::Write;
 
-/// A seekable destination, and how far into it the writing has reached.
+/// A seekable destination, how far into it the writing has reached, and where it stands.
 ///
-/// The high-water mark is what [`extend_to`](Self::extend_to) needs: a filesystem whose last
+/// A write that begins where the one before it ended goes on without a seek, so a run of
+/// adjacent writes costs the destination its writes alone. The sink owns the destination, so
+/// nothing else moves it. The high-water mark is what [`extend_to`](Self::extend_to) needs: a filesystem whose last
 /// blocks hold nothing never writes them, so the destination would otherwise end short of
 /// the size the metadata claims.
 #[cfg(any(
@@ -77,6 +79,9 @@ pub(crate) struct ByteSink<W> {
     sink: W,
     /// One past the highest byte offset written.
     written_end: u64,
+    /// Where `sink` stands, or `None` before the first write and after one that failed, which
+    /// may have left it anywhere.
+    at: Option<u64>,
 }
 
 #[cfg(any(
@@ -92,6 +97,7 @@ impl<W: Write + Seek> ByteSink<W> {
         Self {
             sink,
             written_end: 0,
+            at: None,
         }
     }
 
@@ -106,8 +112,13 @@ impl<W: Write + Seek> ByteSink<W> {
                 "a write's end overflows the offset space",
             )
         })?;
-        self.sink.seek(SeekFrom::Start(offset))?;
-        self.sink.write_all(bytes)?;
+        if self.at != Some(offset) {
+            self.at = None;
+            self.sink.seek(SeekFrom::Start(offset))?;
+        }
+        let written = self.sink.write_all(bytes);
+        self.at = written.is_ok().then_some(end);
+        written?;
         self.written_end = self.written_end.max(end);
         Ok(())
     }
@@ -525,6 +536,86 @@ impl Seek for Counting {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    /// A destination that counts the seeks it takes, and refuses one write in the middle.
+    #[cfg(any(
+        feature = "ext",
+        feature = "fat",
+        feature = "exfat",
+        feature = "btrfs",
+        feature = "apfs"
+    ))]
+    #[derive(Default)]
+    struct Counting {
+        held: Cursor<Vec<u8>>,
+        seeks: u32,
+        refuse: bool,
+    }
+
+    #[cfg(any(
+        feature = "ext",
+        feature = "fat",
+        feature = "exfat",
+        feature = "btrfs",
+        feature = "apfs"
+    ))]
+    impl Write for Counting {
+        fn write(&mut self, buf: &[u8]) -> Result<usize> {
+            if std::mem::take(&mut self.refuse) {
+                // Half of it is taken, so the destination stands past where the write began.
+                self.held.write_all(&buf[..buf.len() / 2])?;
+                return Err(std::io::ErrorKind::StorageFull.into());
+            }
+            self.held.write(buf)
+        }
+
+        fn flush(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[cfg(any(
+        feature = "ext",
+        feature = "fat",
+        feature = "exfat",
+        feature = "btrfs",
+        feature = "apfs"
+    ))]
+    impl Seek for Counting {
+        fn seek(&mut self, pos: SeekFrom) -> Result<u64> {
+            self.seeks += 1;
+            self.held.seek(pos)
+        }
+    }
+
+    #[cfg(any(
+        feature = "ext",
+        feature = "fat",
+        feature = "exfat",
+        feature = "btrfs",
+        feature = "apfs"
+    ))]
+    #[test]
+    fn adjacent_writes_seek_once_and_every_write_lands_at_its_offset() {
+        // A destination that does not stand at its start: the first write seeks whatever its
+        // offset is.
+        let mut dest = Counting::default();
+        dest.held.set_position(3);
+        let mut sink = ByteSink::new(&mut dest);
+        sink.write_at(0, b"ab").expect("the first");
+        sink.write_at(2, b"cd").expect("adjacent");
+        sink.write_at(6, b"gh").expect("past a gap");
+        sink.write_at(4, b"ef").expect("back");
+        sink.write_at(6, b"GH").expect("adjacent to the one before");
+        // A write that fails leaves the destination anywhere, so the next one seeks though it
+        // begins where that one was to begin.
+        sink.sink.refuse = true;
+        sink.write_at(8, b"ijkl").expect_err("refused");
+        sink.write_at(8, b"IJ").expect("written again");
+        sink.extend_to(12).expect("the end");
+        assert_eq!(dest.held.get_ref(), b"abcdefGHIJ\0\0");
+        assert_eq!(dest.seeks, 5);
+    }
 
     #[cfg(any(feature = "ext", feature = "btrfs", feature = "apfs"))]
     #[test]
