@@ -37,8 +37,9 @@
 //!
 //! Backwards into what has already been produced, and never before its start; a distance of
 //! zero names nothing. A match may overlap the run it is producing — a distance of one repeats
-//! one byte — so the copy is a byte at a time and the overlapping case is ordinary. Every match
-//! is held to this, including the two that take their distance from the instruction before.
+//! one byte — so the copy gives what a byte at a time would, and the overlapping case is
+//! ordinary. Every match is held to this, including the two that take their distance from the
+//! instruction before.
 
 use core::hint::select_unpredictable;
 

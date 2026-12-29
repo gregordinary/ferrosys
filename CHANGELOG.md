@@ -141,7 +141,7 @@ additions.
   - Where no checkpoint is free of it, the newest is read, as before.
 - The READMEs, the guide and the crate documentation are rewritten in plainer English, and many of
   the guide's headings are different. `ferrosys-lzfse` 0.10.2 and `ferrosys-ucd` 0.9.1 are that
-  change to their documentation, with the same code.
+  change to their documentation, with the same code. `ferrosys-lzfse` 0.10.3 corrects one comment.
 
 ### Fixed
 
