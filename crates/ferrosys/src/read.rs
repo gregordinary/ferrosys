@@ -377,7 +377,7 @@ fn describe_unsupported_incompat(bits: u32) -> String {
 const DIRECT_BLOCKS: usize = 12;
 
 /// Levels of indirection the classic block map reaches: single, double, and triple.
-/// This bounds [`Reader::walk_indirect_window`]'s recursion by construction.
+/// This bounds [`Reader::indirect_in`]'s recursion by construction.
 const INDIRECT_LEVELS: u32 = 3;
 
 /// The most logical blocks one mapping window covers, which is what makes streaming a
@@ -1034,23 +1034,52 @@ struct Seal {
     seed: u32,
 }
 
-/// How far a read of a classic block map's tail goes: from logical block `from`, for at most
-/// `most` blocks, and for whose size check, where it is one.
-#[derive(Clone, Copy)]
+/// How much of a classic block map a read of it is after.
+#[derive(Clone)]
 struct Reach {
-    from: u64,
+    /// The logical blocks asked for. A mapping block whose span misses them is not read.
+    window: std::ops::Range<u64>,
+    /// How many of them holding data end the read, once found.
     most: usize,
+    /// The inode whose size check the read is, where it is one.
     tail_of: Option<u32>,
 }
 
-/// What a read of a classic block map's tail has found.
+/// Where in a file's classic block map a mapping block hangs: the first logical block its span
+/// covers, and how many levels above the data it is.
+type MapPlace = (u64, u32);
+
+/// What a read of a classic block map has found.
 struct Found<'f> {
-    /// The indirect blocks followed.
-    nodes: &'f mut HashSet<u64>,
-    /// Each logical block holding data, beside the physical block it is.
-    blocks: &'f mut Vec<(u64, u64)>,
+    /// Each indirect block followed, and where it was met.
+    nodes: &'f mut HashMap<u64, MapPlace>,
+    /// Given each logical block holding data and the physical block it is, in logical order.
+    place: &'f mut dyn FnMut(u64, u64),
+    /// How many more of them the read is after.
+    left: usize,
     /// What each slot in listed bytes maps.
     doubts: &'f mut Vec<Doubt>,
+}
+
+impl Found<'_> {
+    /// Take logical block `logical`, which holds data at `physical`.
+    fn take(&mut self, logical: u64, physical: u64) {
+        (self.place)(logical, physical);
+        self.left -= 1;
+    }
+}
+
+/// The indirect blocks the reads of one file's content have followed, and where each was met.
+///
+/// A file is read a window at a time, and a map that names one mapping block in two places may
+/// name it in two windows, neither of which sees the other. What the windows before it followed
+/// is what a window's own read is held to. It is kept for the file read last, so what it holds
+/// is bounded by that file's mapping blocks.
+#[derive(Default)]
+struct FollowedMap {
+    /// The inode's number and its block area, which is the root of its map.
+    of: Option<(u32, [u8; Inode::BLOCK_BYTES])>,
+    nodes: HashMap<u64, MapPlace>,
 }
 
 /// What one walk of an extent tree carries down it.
@@ -3235,6 +3264,9 @@ pub struct Reader<R> {
     /// Each mapping block a size check has read, beside the inode whose map named it
     /// ([`claim_tail_node`](Self::claim_tail_node)).
     tail_nodes: HashMap<u64, u32>,
+    /// The mapping blocks the reads of the file last read have followed, where it is mapped by a
+    /// classic block map.
+    followed: FollowedMap,
     /// What the size check of each regular file more than one name reaches answered, so that
     /// a tree reaching one file by many names reads its map's tail once.
     tail_verdicts: HashMap<u32, Result<Option<ReadError>, ReadError>>,
@@ -3671,6 +3703,7 @@ impl<R: Read + Seek> Reader<R> {
             listed: Listed::of(&options.common),
             whole_pass: false,
             tail_nodes: HashMap::new(),
+            followed: FollowedMap::default(),
             tail_verdicts: HashMap::new(),
             orphans: None,
         };
@@ -8748,18 +8781,19 @@ impl<R: Read + Seek> Reader<R> {
             doubts = walk.doubts;
             (read, walk.visited.len())
         } else {
-            let mut nodes = HashSet::new();
+            let mut nodes = HashMap::new();
             let reach = Reach {
-                from,
+                window: from..u64::MAX,
                 most,
                 tail_of,
             };
             let mut found = Found {
                 nodes: &mut nodes,
-                blocks: &mut blocks,
+                place: &mut |logical, physical| blocks.push((logical, physical)),
+                left: most,
                 doubts: &mut doubts,
             };
-            let read = self.block_map_from(inode, reach, &mut found);
+            let read = self.block_map_in(inode, &reach, &mut found);
             (read, nodes.len())
         };
         Mapped {
@@ -8770,72 +8804,86 @@ impl<R: Read + Seek> Reader<R> {
         }
     }
 
-    /// [`mapped_from`](Self::mapped_from), through a classic block map.
-    fn block_map_from(
+    /// Follow an inode's classic block map as far as `reach` asks: twelve direct pointers, then
+    /// one, two, and three levels of indirection, each level covering `per_block^level` logical
+    /// blocks after the last.
+    ///
+    /// A zero pointer is a hole, at every level — a hole in an indirect pointer means every
+    /// block that indirect block would have mapped is a hole too, which is how a sparse ext2
+    /// file stores a gigabyte of nothing in one word. A level whose span lies outside the
+    /// window is skipped without reading its blocks at all.
+    fn block_map_in(
         &mut self,
         inode: &Inode,
-        reach: Reach,
+        reach: &Reach,
         found: &mut Found<'_>,
     ) -> Result<(), ReadError> {
-        for i in usize::try_from(reach.from).unwrap_or(usize::MAX)..DIRECT_BLOCKS {
-            let ptr = u64::from(get_u32(&inode.block, i * 4));
-            if ptr != 0 && found.blocks.len() < reach.most {
+        let direct = DIRECT_BLOCKS as u64;
+        for i in reach.window.start..direct.min(reach.window.end) {
+            let ptr = u64::from(get_u32(&inode.block, i as usize * 4));
+            if ptr != 0 && found.left > 0 {
                 self.check_block(ptr)?;
-                found.blocks.push((i as u64, ptr));
+                found.take(i, ptr);
             }
         }
-        let mut base = DIRECT_BLOCKS as u64;
+        let mut base = direct;
         for level in 1..=INDIRECT_LEVELS {
             let slot = DIRECT_BLOCKS + level as usize - 1;
             let root = u64::from(get_u32(&inode.block, slot * 4));
-            self.indirect_from(root, level, base, reach, found)?;
+            self.indirect_in(root, level, base, reach, found)?;
             base = base.saturating_add((self.block_size as u64 / 4).saturating_pow(level));
         }
         Ok(())
     }
 
-    /// [`mapped_from`](Self::mapped_from), through the indirect block `block`, `level` levels
+    /// [`block_map_in`](Self::block_map_in), through the indirect block `block`, `level` levels
     /// deep, whose own span begins at logical block `base`.
-    fn indirect_from(
+    ///
+    /// The recursion is at most [`INDIRECT_LEVELS`] deep by construction, and a slot whose span
+    /// misses the window is skipped without descending into it — so a crafted map can neither
+    /// exhaust the stack nor drive reads without bound, and a window deep into a sparse file
+    /// costs one read per level rather than a walk of everything before it. A mapping block is
+    /// in one place of one map, so one met at a second is [`ReadError::MappingBlockShared`]
+    /// before it is read: what it maps at one of the two is not what the file holds there.
+    fn indirect_in(
         &mut self,
         block: u64,
         level: u32,
         base: u64,
-        reach: Reach,
+        reach: &Reach,
         found: &mut Found<'_>,
     ) -> Result<(), ReadError> {
-        let Reach {
-            from,
-            most,
-            tail_of,
-        } = reach;
         let per_block = self.block_size as u64 / 4;
-        let end = base.saturating_add(per_block.saturating_pow(level));
-        if block == 0 || end <= from || found.blocks.len() >= most {
+        let std::ops::Range { start, end } = reach.window;
+        let past = base.saturating_add(per_block.saturating_pow(level));
+        if block == 0 || past <= start || base >= end || found.left == 0 {
             return Ok(());
         }
-        if !found.nodes.insert(block) {
+        if *found.nodes.entry(block).or_insert((base, level)) != (base, level) {
             return Err(ReadError::MappingBlockShared { block });
         }
-        if let Some(owner) = tail_of {
+        if let Some(owner) = reach.tail_of {
             self.claim_tail_node(block, owner)?;
         }
         let buf = self.block(block)?;
+        // What one slot of this block covers: a slot of a single-indirect block is one
+        // logical block, and each further level multiplies by the pointers a block holds.
         let span = per_block.saturating_pow(level - 1);
-        // The first slot whose span reaches `from`; every one after it does too.
-        let first = from.saturating_sub(base) / span;
-        self.doubt_slots(block, first..per_block, base, span, found.doubts);
-        for i in first..per_block {
-            if found.blocks.len() >= most {
+        // The slots whose spans meet the window.
+        let slots = start.saturating_sub(base) / span
+            ..end.saturating_sub(base).div_ceil(span).min(per_block);
+        self.doubt_slots(block, slots.clone(), base, span, found.doubts);
+        for i in slots {
+            if found.left == 0 {
                 break;
             }
             let ptr = u64::from(get_u32(&buf, i as usize * 4));
             let lo = base.saturating_add(i.saturating_mul(span));
             if level > 1 {
-                self.indirect_from(ptr, level - 1, lo, reach, found)?;
+                self.indirect_in(ptr, level - 1, lo, reach, found)?;
             } else if ptr != 0 {
                 self.check_block(ptr)?;
-                found.blocks.push((lo, ptr));
+                found.take(lo, ptr);
             }
         }
         Ok(())
@@ -8984,14 +9032,12 @@ impl<R: Read + Seek> Reader<R> {
         Ok(())
     }
 
-    /// Place the part of an inode's classic block map that falls in the window: twelve
-    /// direct pointers, then one, two, and three levels of indirection, each level
-    /// covering `per_block^level` logical blocks after the last.
+    /// Place the part of an inode's classic block map that falls in the window, as
+    /// [`block_map_in`](Self::block_map_in) follows it. A hole is left as the zero the map
+    /// begins with.
     ///
-    /// A zero pointer is a hole, at every level — a hole in an indirect pointer means
-    /// every block that indirect block would have mapped is a hole too, which is how a
-    /// sparse ext2 file stores a gigabyte of nothing in one word. A level whose span lies
-    /// outside the window is skipped without reading its blocks at all.
+    /// Each mapping block is held to where the windows of this file before it met it, so a map
+    /// that names one twice is refused at the second place whichever window that is in.
     fn block_map_window(
         &mut self,
         inode: &Inode,
@@ -8999,81 +9045,30 @@ impl<R: Read + Seek> Reader<R> {
         map: &mut [u64],
         doubts: &mut Vec<Doubt>,
     ) -> Result<(), ReadError> {
-        let end = first.saturating_add(map.len());
-        for i in first..DIRECT_BLOCKS.min(end) {
-            let ptr = u64::from(get_u32(&inode.block, i * 4));
-            if ptr != 0 {
-                self.check_block(ptr)?;
-            }
-            map[i - first] = ptr;
+        let first = first as u64;
+        let mut followed = std::mem::take(&mut self.followed);
+        let of = Some((inode.number, inode.block));
+        if followed.of != of {
+            followed = FollowedMap {
+                of,
+                nodes: HashMap::new(),
+            };
         }
-        let per_block = self.block_size / 4;
-        let mut base = DIRECT_BLOCKS;
-        for level in 1..=INDIRECT_LEVELS {
-            if base >= end {
-                break;
-            }
-            let next = base.saturating_add(per_block.saturating_pow(level));
-            if next > first {
-                let slot = DIRECT_BLOCKS + level as usize - 1;
-                let root = u64::from(get_u32(&inode.block, slot * 4));
-                self.walk_indirect_window(root, level, base, first, map, doubts)?;
-            }
-            base = next;
-        }
-        Ok(())
-    }
-
-    /// Place the blocks an indirect block maps that fall in the window, `level` levels
-    /// deep, where the block's own span begins at logical block `base`.
-    ///
-    /// The recursion is at most [`INDIRECT_LEVELS`] deep by construction, one block is read
-    /// per level, and a slot whose span misses the window is skipped without descending
-    /// into it — so a crafted map can neither exhaust the stack nor drive reads without
-    /// bound, and a window deep into a sparse file costs one read per level rather than a
-    /// walk of everything before it.
-    fn walk_indirect_window(
-        &mut self,
-        block: u64,
-        level: u32,
-        base: usize,
-        first: usize,
-        map: &mut [u64],
-        doubts: &mut Vec<Doubt>,
-    ) -> Result<(), ReadError> {
-        // A hole this far up stands for every block below it, which the zero-filled map
-        // already records.
-        if block == 0 {
-            return Ok(());
-        }
-        let buf = self.block(block)?;
-        let per_block = self.block_size / 4;
-        // What one slot of this block covers: a slot of a single-indirect block is one
-        // logical block, and each further level multiplies by the pointers a block holds.
-        let span = per_block.saturating_pow(level - 1);
-        let end = first.saturating_add(map.len());
-        let slots = (first.saturating_sub(base) / span) as u64
-            ..(end.saturating_sub(base).div_ceil(span)).min(per_block) as u64;
-        self.doubt_slots(block, slots, base as u64, span as u64, doubts);
-        for i in 0..per_block {
-            let lo = base.saturating_add(i.saturating_mul(span));
-            if lo >= end {
-                break;
-            }
-            if lo.saturating_add(span) <= first {
-                continue;
-            }
-            let ptr = u64::from(get_u32(&buf, i * 4));
-            if level == 1 {
-                if ptr != 0 {
-                    self.check_block(ptr)?;
-                }
-                map[lo - first] = ptr;
-            } else {
-                self.walk_indirect_window(ptr, level - 1, lo, first, map, doubts)?;
-            }
-        }
-        Ok(())
+        let reach = Reach {
+            window: first..first.saturating_add(map.len() as u64),
+            most: map.len(),
+            tail_of: None,
+        };
+        let mut found = Found {
+            nodes: &mut followed.nodes,
+            // Inside the window, whose length is the map's.
+            place: &mut |logical, physical| map[(logical - first) as usize] = physical,
+            left: reach.most,
+            doubts,
+        };
+        let read = self.block_map_in(inode, &reach, &mut found);
+        self.followed = followed;
+        read
     }
 
     /// Validate every pointer in an inode's classic map without materializing it: each
@@ -20836,6 +20831,68 @@ mod tests {
         assert!(reads.borrow().len() <= 5, "{:?}", reads.borrow());
         let whole = r.read_data(&long).unwrap();
         assert_eq!(&buf[..], &whole[4096 * 3 + 7..4096 * 3 + 7 + (1 << 20)]);
+    }
+
+    #[test]
+    fn a_mapping_block_a_file_names_twice_is_refused_wherever_the_reads_meet_it() {
+        // A 6 MiB file at 1 KiB blocks, whose double-indirect block names its first
+        // single-indirect block again 20 slots on. The two places are 5,120 blocks apart, so no
+        // one window of a streamed read holds both, and the bytes at the second are the
+        // first's.
+        let time = Timestamp::from_secs(1_700_000_000);
+        let mut options = opts().profile(crate::feature::Profile::Ext3);
+        options.feature = options.feature.with_block_size(1024);
+        let content: Vec<u8> = (0..6u32 << 18).flat_map(u32::to_le_bytes).collect();
+        let source =
+            TreeBuilder::new().file(b"/f".to_vec(), content.clone(), Metadata::new(0o644, time));
+        let sound = format(source, 32 * MIB, options).unwrap().into_bytes();
+        let mut r = Reader::open(std::io::Cursor::new(&sound)).unwrap();
+        let (number, inode) = r.lookup(b"/f").unwrap();
+        let double = get_u32(&inode.block, 13 * 4) as usize * 1024;
+        let mut bytes = sound.clone();
+        let shared = get_u32(&bytes, double);
+        crate::ondisk::put_u32(&mut bytes, double + 20 * 4, shared);
+        let met = |e: &ReadError| matches!(e, ReadError::MappingBlockShared { block } if *block == u64::from(shared));
+
+        // The scan names it, and every read of the content refuses it: whole, streamed, and in
+        // pieces, forward and backward.
+        let second = (12 + 256 + 20 * 256) * 1024;
+        for policy in [ReadPolicy::Strict, ReadPolicy::Lenient] {
+            let options = OpenOptions::new().policy(policy);
+            let mut r = Reader::open_with(std::io::Cursor::new(&bytes), &options).unwrap();
+            assert!(!r.scan().is_clean());
+            let inode = r.inode(number).unwrap();
+            assert!(met(&r.read_data(&inode).unwrap_err()));
+            let mut out = Vec::new();
+            assert!(met(&r.read_data_to(&inode, &mut out).unwrap_err()));
+            assert!(out.len() < second && content.starts_with(&out));
+            for backward in [false, true] {
+                let mut r = Reader::open_with(std::io::Cursor::new(&bytes), &options).unwrap();
+                let mut offsets: Vec<u64> = (0..content.len() as u64).step_by(65_536).collect();
+                if backward {
+                    offsets.reverse();
+                }
+                let mut buf = vec![0; 65_536];
+                let mut refused = 0;
+                for at in offsets {
+                    match r.read_into(&inode, at, &mut buf) {
+                        Ok(_) => {}
+                        Err(e) if met(&e) => refused += 1,
+                        Err(e) => panic!("{at}: {e}"),
+                    }
+                }
+                // The 256 KiB the block maps, at one of its two places.
+                assert!((4..=5).contains(&refused), "{refused}");
+            }
+        }
+
+        // The sound file reads in any order and as often as it is asked for, its mapping blocks
+        // each met at the one place they have.
+        let mut buf = vec![0; 65_536];
+        for at in [5 << 20, 0, 3 << 20, 5 << 20, 1 << 20] {
+            let filled = r.read_into(&inode, at as u64, &mut buf).unwrap();
+            assert_eq!(&buf[..filled], &content[at..at + filled]);
+        }
     }
 
     #[test]
