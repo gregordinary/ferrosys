@@ -8,7 +8,29 @@ While the version is below `1.0`, the minor version is the breaking axis: a
 breaking change bumps the minor, and the patch covers backward-compatible fixes and
 additions.
 
-## [Unreleased]
+## [0.11.0] - 2026-12-29
+
+More is read from a damaged image, and what is in doubt is named. `extract` reads the files of an
+ext filesystem that no path reaches, takes a list of the bytes an imager could not read, extracts
+only the paths a list names, and reads the times of a FAT or exFAT volume by the clock that wrote
+them. The guide goes through a damaged disk from start to end. The `ferrosys` command is also a
+static program for 64-bit x86 Linux.
+
+A breaking release, and these are the changes a caller can see:
+
+- In the library, `OpenOptions` and the options of ext and FAT that hold it are `Clone` and not
+  `Copy`. `exfat::Reader::open_with` takes an `exfat::OpenOptions`, `btrfs::Volume::open_with` takes
+  its options by reference, and `write_content` returns a `ContentRead`.
+- `extract` exits 1 for an ext filesystem with a lost block in a directory, and gives the other
+  files. It exited 4 and gave none.
+- An APFS container whose newest checkpoint reaches damage is read at the one macOS mounts.
+  `extract` names both and exits 1, and `--strict` refuses.
+- `format` writes some ext and btrfs images with other bytes than 0.10.1, as e2fsprogs 1.47.4 and
+  btrfs-progs 7.3 do. An APFS volume names the version that wrote it, `ferrosys (0.11.0)`.
+- The findings document is schema 4.
+
+The minimum supported Rust version is 1.88, as before. `ferrosys` and `ferrosys-cli` move to `0.11.0`
+together, with `ferrosys-lzfse` `0.10.3` and `ferrosys-ucd` `0.9.1`.
 
 ### Added
 
@@ -4435,6 +4457,7 @@ Initial release of the `ferrosys` library and the `ferrosys` command line.
   back out as a tar archive, one file's bytes, or a listing. Exit codes mirror
   `e2fsck`'s.
 
+[0.11.0]: https://github.com/gregordinary/ferrosys/releases/tag/v0.11.0
 [0.10.1]: https://github.com/gregordinary/ferrosys/releases/tag/v0.10.1
 [0.10.0]: https://github.com/gregordinary/ferrosys/releases/tag/v0.10.0
 [0.9.0]: https://github.com/gregordinary/ferrosys/releases/tag/v0.9.0
