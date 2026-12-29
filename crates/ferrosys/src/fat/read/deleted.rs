@@ -184,12 +184,8 @@ impl<R: Read + Seek> Reader<R> {
             let cluster = run.first + (at / per) as u32;
             let within = (at % per) as usize;
             let take = (per as usize - within).min(want - done);
-            let (bytes, short) = self.read_cluster(cluster)?;
-            if let Some(short) = short {
-                self.pass_contents(&entry.node, short)?;
-            }
-            self.hold_contents(cluster, within, bytes.len(), take, at)?;
-            crate::io::fill_from(&mut buf[done..done + take], &bytes, within);
+            let out = &mut buf[done..done + take];
+            self.place_contents(&entry.node, cluster, within, out, at)?;
             done += take;
         }
         Ok(done)

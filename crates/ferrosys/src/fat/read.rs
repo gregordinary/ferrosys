@@ -2895,16 +2895,6 @@ impl<R: Read + Seek> Reader<R> {
         Ok(out)
     }
 
-    /// The bytes of cluster `n`, as far as the source holds them, beside what the rest is
-    /// refused with.
-    fn read_cluster(&mut self, n: u32) -> Result<(Vec<u8>, Option<ReadError>), ReadError> {
-        let first = self
-            .layout
-            .cluster_start_sector(n)
-            .ok_or(ReadError::ClusterOutOfRange { cluster: n })?;
-        self.read_held(first, self.layout.sectors_per_cluster)
-    }
-
     // -- directories ------------------------------------------------------------------
 
     /// Hand every 32-byte slot of a directory's storage to `visit`, in order.
@@ -3740,12 +3730,7 @@ impl<R: Read + Seek> Reader<R> {
             match ended {
                 Ok(cluster) => {
                     self.hold_links(at, take as u64)?;
-                    let (bytes, short) = self.read_cluster(cluster)?;
-                    if let Some(short) = short {
-                        self.pass_contents(node, short)?;
-                    }
-                    self.hold_contents(cluster, within, bytes.len(), take, at)?;
-                    crate::io::fill_from(&mut buf[done..done + take], &bytes, within);
+                    self.place_contents(node, cluster, within, &mut buf[done..done + take], at)?;
                     done += take;
                 }
                 // Nothing past the chain's end or a fault in it is reachable, so the rest of
@@ -3774,28 +3759,41 @@ impl<R: Read + Seek> Reader<R> {
         Ok(done)
     }
 
-    /// Hold the `take` bytes a file is given from `within` bytes into cluster `cluster`, of
-    /// which the source holds `held`, to the ranges the reader was told are bad. They are the
-    /// file's from byte `place` on.
-    fn hold_contents(
+    /// Fill `out` with the bytes `within` bytes into cluster `cluster`, which are those of `file`
+    /// from byte `place` on, and hold what the source has of them to the ranges the reader was
+    /// told are bad.
+    ///
+    /// The sectors those bytes are in are read, and no others: a sector of the cluster the
+    /// source fails at is no fault of a read that asks for none of it, and a caller reading a
+    /// cluster through a smaller buffer reads it once.
+    fn place_contents(
         &mut self,
+        file: &Node,
         cluster: u32,
         within: usize,
-        held: usize,
-        take: usize,
+        out: &mut [u8],
         place: u64,
     ) -> Result<(), ReadError> {
-        if self.listed.is_empty() {
-            return Ok(());
+        let first = self
+            .layout
+            .cluster_start_sector(cluster)
+            .ok_or(ReadError::ClusterOutOfRange { cluster })?;
+        let bytes_per_sector = self.layout.bytes_per_sector as usize;
+        let skip = within % bytes_per_sector;
+        // Both within one cluster, which is at most 128 sectors of 4096 bytes.
+        let from = first + (within / bytes_per_sector) as u32;
+        let sectors = (skip + out.len()).div_ceil(bytes_per_sector) as u32;
+        let (bytes, short) = self.read_held(from, sectors)?;
+        if let Some(short) = short {
+            self.pass_contents(file, short)?;
         }
-        let Some(first) = self.layout.cluster_start_sector(cluster) else {
-            return Ok(());
-        };
-        let at = u64::from(first) * u64::from(self.layout.bytes_per_sector) + within as u64;
-        let given = held.saturating_sub(within).min(take) as u64;
-        Ok(self
-            .passed
-            .hold_content(self.policy, &self.listed, at, given, place)?)
+        let at = u64::from(first) * bytes_per_sector as u64 + within as u64;
+        // What the file is given of them: the bytes the source holds from `skip` on.
+        let given = bytes.len().saturating_sub(skip).min(out.len()) as u64;
+        self.passed
+            .hold_content(self.policy, &self.listed, at, given, place)?;
+        crate::io::fill_from(out, &bytes, skip);
+        Ok(())
     }
 
     /// [`pass`](Self::pass), for a fault in the contents of `file`.
