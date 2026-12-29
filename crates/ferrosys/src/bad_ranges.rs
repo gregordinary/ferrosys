@@ -423,13 +423,6 @@ impl Listed {
     }
 
     /// No ranges, for a read that nothing is asked of.
-    #[cfg(any(
-        feature = "ext",
-        feature = "fat",
-        feature = "exfat",
-        feature = "btrfs",
-        feature = "apfs"
-    ))]
     pub(crate) fn none() -> Self {
         Self {
             ranges: BadRanges::new(),

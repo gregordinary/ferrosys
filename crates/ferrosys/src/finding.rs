@@ -674,21 +674,6 @@ impl PassedDeviations {
         self.met
     }
 
-    /// Mark where a walk begins to reach an entry: what it meets from here until it hands the
-    /// entry out is met resolving, listing and classifying that entry.
-    ///
-    /// Compiled where a family is: with none there is no walk to mark.
-    #[cfg(any(
-        feature = "ext",
-        feature = "fat",
-        feature = "exfat",
-        feature = "btrfs",
-        feature = "apfs"
-    ))]
-    pub(crate) fn reach(&mut self) {
-        self.reaching = self.met;
-    }
-
     /// What [`met`](Self::met) was when a walk last began to reach an entry.
     pub(crate) fn reaching(&self) -> u64 {
         self.reaching
@@ -774,14 +759,29 @@ impl PassedDeviations {
         &self.spared_bytes
     }
 
+    /// The first listed bytes of the image that the read of content in progress, or the last
+    /// one, took any of it from.
+    pub(crate) fn content_from(&self) -> Option<&BadRange> {
+        self.content_from.as_ref()
+    }
+}
+
+// What a family's reads record. A build with no family has no read to record one.
+#[cfg(any(
+    feature = "ext",
+    feature = "fat",
+    feature = "exfat",
+    feature = "btrfs",
+    feature = "apfs"
+))]
+impl PassedDeviations {
+    /// Mark where a walk begins to reach an entry: what it meets from here until it hands the
+    /// entry out is met resolving, listing and classifying that entry.
+    pub(crate) fn reach(&mut self) {
+        self.reaching = self.met;
+    }
+
     /// Begin a read of a file's content, whose account [`bad_content`](Self::bad_content) is.
-    #[cfg(any(
-        feature = "ext",
-        feature = "fat",
-        feature = "exfat",
-        feature = "btrfs",
-        feature = "apfs"
-    ))]
     pub(crate) fn begin_content(&mut self) {
         // Most reads follow one that met nothing.
         if !self.bad_content.is_empty() {
@@ -790,20 +790,7 @@ impl PassedDeviations {
         self.content_from = None;
     }
 
-    /// The first listed bytes of the image that the read of content in progress, or the last
-    /// one, took any of it from.
-    pub(crate) fn content_from(&self) -> Option<&BadRange> {
-        self.content_from.as_ref()
-    }
-
     /// Record that a read took what it handed back from `range`, or found it by what is there.
-    #[cfg(any(
-        feature = "ext",
-        feature = "fat",
-        feature = "exfat",
-        feature = "btrfs",
-        feature = "apfs"
-    ))]
     pub(crate) fn take_listed(&mut self, range: &BadRange) {
         self.bad_bytes.add(range);
     }
@@ -828,13 +815,6 @@ impl PassedDeviations {
     /// Hold a read that gives the `length` bytes `at` bytes into the filesystem as a file's own
     /// from byte `place` on to the ranges `listed`: refused under a policy that refuses
     /// damage, and otherwise kept as what the read took from them.
-    #[cfg(any(
-        feature = "ext",
-        feature = "fat",
-        feature = "exfat",
-        feature = "btrfs",
-        feature = "apfs"
-    ))]
     pub(crate) fn hold_content(
         &mut self,
         policy: crate::ReadPolicy,
@@ -856,13 +836,6 @@ impl PassedDeviations {
     /// [`hold_content`](Self::hold_content), for the `length` bytes of a file from `place` on
     /// where they are made from bytes that took in `met` of the ranges, or found by them, which
     /// leaves none of them out of doubt. `what` is what those bytes are, in words.
-    #[cfg(any(
-        feature = "ext",
-        feature = "fat",
-        feature = "exfat",
-        feature = "btrfs",
-        feature = "apfs"
-    ))]
     pub(crate) fn hold_made(
         &mut self,
         policy: crate::ReadPolicy,
@@ -883,13 +856,6 @@ impl PassedDeviations {
     }
 
     /// Go on past a read of `range` of the image for `part` of a file, or refuse it.
-    #[cfg(any(
-        feature = "ext",
-        feature = "fat",
-        feature = "exfat",
-        feature = "btrfs",
-        feature = "apfs"
-    ))]
     fn take_bad(
         &mut self,
         policy: crate::ReadPolicy,
@@ -948,13 +914,6 @@ impl PassedDeviations {
     /// none of the listed bytes, where `met` are those it was read from: an error where the
     /// policy refuses it, and otherwise a deviation the read goes on past, which `described`
     /// classifies and which names the first of them.
-    #[cfg(any(
-        feature = "ext",
-        feature = "fat",
-        feature = "exfat",
-        feature = "btrfs",
-        feature = "apfs"
-    ))]
     pub(crate) fn hold_listed<'m, E: From<BadRangeRead>, A: Deviation>(
         &mut self,
         policy: crate::ReadPolicy,
@@ -1038,28 +997,12 @@ impl PassedDeviations {
     /// Record `finding`, which the read in progress goes on past. One already held is the same
     /// place read again, and is held once. One a strict read goes on past as well is no
     /// departure from what such a read hands back, and is not held.
-    ///
-    /// Compiled where a family is: with none there is no read to meet one.
-    #[cfg(any(
-        feature = "ext",
-        feature = "fat",
-        feature = "exfat",
-        feature = "btrfs",
-        feature = "apfs"
-    ))]
     pub(crate) fn note(&mut self, finding: Finding) {
         self.note_as(finding, false);
     }
 
     /// [`note`](Self::note), for a finding that is a record in listed bytes where `listed` says
     /// so.
-    #[cfg(any(
-        feature = "ext",
-        feature = "fat",
-        feature = "exfat",
-        feature = "btrfs",
-        feature = "apfs"
-    ))]
     fn note_as(&mut self, finding: Finding, listed: bool) {
         if !crate::ReadPolicy::Strict.is_fatal(finding.severity) {
             return;
@@ -1252,47 +1195,6 @@ impl<A> ScanReport<A> {
 }
 
 impl<A: Deviation> ScanReport<A> {
-    /// A report holding what `met` records, from a scan that ran under `cap` over a
-    /// filesystem addressing in units of `unit` bytes, and stopped early if `truncated`.
-    ///
-    /// The source failures among `met` are held apart from the deviations, in the order they
-    /// were met, which is what keeps every family's scan from deciding it at each read.
-    ///
-    /// Compiled where a family is: with none there is no scan to produce one.
-    #[cfg(any(
-        feature = "ext",
-        feature = "fat",
-        feature = "exfat",
-        feature = "btrfs",
-        feature = "apfs"
-    ))]
-    pub(crate) fn new(met: Vec<A>, truncated: bool, cap: usize, unit: u32) -> Self {
-        let (source_failures, anomalies) = met.into_iter().partition(Deviation::is_source_failure);
-        Self {
-            anomalies,
-            source_failures,
-            truncated,
-            bad_ranges_unasked: false,
-            cap,
-            unit,
-        }
-    }
-
-    /// This report, of a scan by a reader that was `told` of bad ranges.
-    ///
-    /// Compiled where a family is: with none there is no scan to produce one.
-    #[cfg(any(
-        feature = "ext",
-        feature = "fat",
-        feature = "exfat",
-        feature = "btrfs",
-        feature = "apfs"
-    ))]
-    pub(crate) fn leaving(mut self, told: &crate::bad_ranges::Listed) -> Self {
-        self.bad_ranges_unasked = !told.is_empty();
-        self
-    }
-
     /// The severity of the most serious deviation, or `None` when the report is clean.
     #[must_use]
     pub fn worst_severity(&self) -> Option<Severity> {
@@ -1330,6 +1232,39 @@ impl<A: Deviation> ScanReport<A> {
             bad_ranges_unasked: self.bad_ranges_unasked,
             ..report
         }
+    }
+}
+
+// What a family's scan makes a report from. A build with no family has no scan.
+#[cfg(any(
+    feature = "ext",
+    feature = "fat",
+    feature = "exfat",
+    feature = "btrfs",
+    feature = "apfs"
+))]
+impl<A: Deviation> ScanReport<A> {
+    /// A report holding what `met` records, from a scan that ran under `cap` over a
+    /// filesystem addressing in units of `unit` bytes, and stopped early if `truncated`.
+    ///
+    /// The source failures among `met` are held apart from the deviations, in the order they
+    /// were met, which is what keeps every family's scan from deciding it at each read.
+    pub(crate) fn new(met: Vec<A>, truncated: bool, cap: usize, unit: u32) -> Self {
+        let (source_failures, anomalies) = met.into_iter().partition(Deviation::is_source_failure);
+        Self {
+            anomalies,
+            source_failures,
+            truncated,
+            bad_ranges_unasked: false,
+            cap,
+            unit,
+        }
+    }
+
+    /// This report, of a scan by a reader that was `told` of bad ranges.
+    pub(crate) fn leaving(mut self, told: &crate::bad_ranges::Listed) -> Self {
+        self.bad_ranges_unasked = !told.is_empty();
+        self
     }
 }
 

@@ -538,28 +538,14 @@ mod tests {
     use std::io::Cursor;
 
     /// A destination that counts the seeks it takes, and refuses one write in the middle.
-    #[cfg(any(
-        feature = "ext",
-        feature = "fat",
-        feature = "exfat",
-        feature = "btrfs",
-        feature = "apfs"
-    ))]
     #[derive(Default)]
-    struct Counting {
+    struct SeekCounter {
         held: Cursor<Vec<u8>>,
         seeks: u32,
         refuse: bool,
     }
 
-    #[cfg(any(
-        feature = "ext",
-        feature = "fat",
-        feature = "exfat",
-        feature = "btrfs",
-        feature = "apfs"
-    ))]
-    impl Write for Counting {
+    impl Write for SeekCounter {
         fn write(&mut self, buf: &[u8]) -> Result<usize> {
             if std::mem::take(&mut self.refuse) {
                 // Half of it is taken, so the destination stands past where the write began.
@@ -574,32 +560,18 @@ mod tests {
         }
     }
 
-    #[cfg(any(
-        feature = "ext",
-        feature = "fat",
-        feature = "exfat",
-        feature = "btrfs",
-        feature = "apfs"
-    ))]
-    impl Seek for Counting {
+    impl Seek for SeekCounter {
         fn seek(&mut self, pos: SeekFrom) -> Result<u64> {
             self.seeks += 1;
             self.held.seek(pos)
         }
     }
 
-    #[cfg(any(
-        feature = "ext",
-        feature = "fat",
-        feature = "exfat",
-        feature = "btrfs",
-        feature = "apfs"
-    ))]
     #[test]
     fn adjacent_writes_seek_once_and_every_write_lands_at_its_offset() {
         // A destination that does not stand at its start: the first write seeks whatever its
         // offset is.
-        let mut dest = Counting::default();
+        let mut dest = SeekCounter::default();
         dest.held.set_position(3);
         let mut sink = ByteSink::new(&mut dest);
         sink.write_at(0, b"ab").expect("the first");
@@ -832,16 +804,6 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
     }
 
-    // The unit addressing is reached by a reader rather than by a materializer, whose offsets
-    // come from a layout it planned rather than from a number an image supplied. So these two
-    // are compiled where a reader is, which today is every family and need not stay so.
-    #[cfg(any(
-        feature = "ext",
-        feature = "fat",
-        feature = "exfat",
-        feature = "btrfs",
-        feature = "apfs"
-    ))]
     #[test]
     fn an_offset_is_the_base_plus_as_many_units_as_asked_for() {
         assert_eq!(offset_of(1024, 3, 4096), Some(1024 + 3 * 4096));
@@ -851,13 +813,6 @@ mod tests {
         assert_eq!(offset_of(0, 5, 512), Some(2560));
     }
 
-    #[cfg(any(
-        feature = "ext",
-        feature = "fat",
-        feature = "exfat",
-        feature = "btrfs",
-        feature = "apfs"
-    ))]
     #[test]
     fn an_offset_that_leaves_the_range_is_no_offset_rather_than_a_small_one() {
         // Both halves are computed from numbers an image supplies, so both are checked. A

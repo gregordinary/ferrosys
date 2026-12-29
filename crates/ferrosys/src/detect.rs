@@ -954,13 +954,6 @@ mod every_family {
     /// Each family claims its own image and no other's, and one asked of another family's image
     /// answers that it does not claim it, so an open under its name says the same rather than
     /// calling a sound filesystem malformed.
-    #[cfg(any(
-        feature = "ext",
-        feature = "fat",
-        feature = "exfat",
-        feature = "btrfs",
-        feature = "apfs"
-    ))]
     #[test]
     fn a_family_asked_by_name_claims_its_own_image_and_no_other() {
         let images = images();
