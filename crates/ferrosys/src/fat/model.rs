@@ -582,7 +582,7 @@ impl<'a> Builder<'a> {
         // before its children, because a path sorts before every path it prefixes; a
         // directory's entries come out in one order whatever order the source yielded them;
         // and the numeric tails short names take are therefore reproducible.
-        entries.sort_by_key(|entry| canonical_key(&entry.path));
+        entries.sort_by_cached_key(|entry| canonical_key(&entry.path));
 
         self.classify(&entries)?;
         self.reserve_short_names(&entries);

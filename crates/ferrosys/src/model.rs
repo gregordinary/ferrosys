@@ -1188,7 +1188,7 @@ pub fn build_model(source: impl Source, config: ModelConfig) -> Result<FsModel, 
         let parts = components(&entry.path)?;
         normalized.push(Normalized { parts, entry });
     }
-    normalized.sort_by_key(|a| key(&a.parts));
+    normalized.sort_by_cached_key(|a| key(&a.parts));
 
     // Root and lost+found always exist. The root takes the source's root entry when it
     // has one, and the standard 0755 root-owned directory otherwise.

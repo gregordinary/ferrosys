@@ -805,7 +805,7 @@ impl Builder {
         // before its children, because a path sorts before every path it prefixes; a directory's
         // entries are numbered in one order whatever order the source yielded them; and a
         // subvolume is created before anything that goes in it.
-        entries.sort_by_key(|entry| canonical_key(&entry.path));
+        entries.sort_by_cached_key(|entry| canonical_key(&entry.path));
         self.classify(&entries)?;
         let filled = !entries.is_empty();
 

@@ -523,7 +523,7 @@ impl<'a> Builder<'a> {
         // Sorted by canonical path, which does two things at once: a parent is always seen
         // before its children, because a path sorts before every path it prefixes; and a
         // directory's entries come out in one order whatever order the source yielded them.
-        entries.sort_by_key(|entry| canonical_key(&entry.path));
+        entries.sort_by_cached_key(|entry| canonical_key(&entry.path));
 
         self.classify(&entries)?;
         for entry in entries {
