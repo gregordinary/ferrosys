@@ -9,45 +9,30 @@
 //! automatic request takes is derived from the volume's size, so a cluster is not a fixed
 //! quantity to search in.
 //!
-//! **An automatic cluster size makes the accepted sizes a list of bands.** The conventional
-//! cluster grows at 7 MiB, past 256 MiB and past 32 GiB, and a tree of many small files fits
-//! a volume just below a step that a volume just above it, with eight times the cluster,
-//! does not. A search over one range would climb past the smaller answer, so each band of one
-//! cluster size is searched in turn and the first that holds the tree wins. A pinned cluster
-//! size is one band.
+//! **An automatic cluster size steps up with the volume.** The conventional cluster grows at
+//! 7 MiB, past 256 MiB and past 32 GiB, and a tree of many small files fits a volume just below
+//! a step that a volume just above it, with eight times the cluster, does not. So the range is
+//! searched a band at a time, divided at those sizes. A stated cluster size is one band.
 
 use crate::exfat::geometry::{ClusterSize, ExfatLayout, GeometryError, PlanRequest, plan_layout};
 use crate::exfat::materialize::{FormatError, FormatOptions};
 use crate::exfat::model::{ModelError, PlacedTree};
 use crate::sizing::{Probe, Slack};
 
-/// One contiguous run of volume sizes, in sectors, that one cluster size covers.
-type Band = (u64, u64);
-
 /// The volume sizes, in bytes, at which the conventional cluster size changes: the first size
 /// that takes the next cluster.
 const CLUSTER_STEPS: [u64; 3] = [7 << 20, (256 << 20) + 1, (32 << 30) + 1];
 
-/// The bands of volume sizes this request could be satisfied within, in sectors, smallest
-/// first.
-fn bands(request: &PlanRequest, floor: u64) -> Vec<Band> {
+/// The sector counts at which this request takes the next cluster size, ascending. A cluster
+/// size that is stated has none.
+fn steps(request: &PlanRequest) -> impl Iterator<Item = u64> + use<> {
     let sector = u64::from(request.bytes_per_sector);
-    let ceiling = u64::MAX / sector;
-    if !matches!(request.cluster_size, ClusterSize::Auto) {
-        return vec![(floor, ceiling)];
-    }
-    let mut bands = Vec::new();
-    let mut low = floor;
-    for step in CLUSTER_STEPS {
+    let automatic = matches!(request.cluster_size, ClusterSize::Auto);
+    CLUSTER_STEPS
+        .into_iter()
+        .filter(move |_| automatic)
         // The first whole number of sectors that reaches the step.
-        let first = step.div_ceil(sector);
-        if first > low {
-            bands.push((low, first - 1));
-            low = first;
-        }
-    }
-    bands.push((low, ceiling));
-    bands
+        .map(move |step| step.div_ceil(sector))
 }
 
 /// Which way a planning refusal points.
@@ -128,30 +113,24 @@ pub(crate) fn search(
     }
     let sector = u64::from(options.plan.bytes_per_sector);
     let floor = tree.content_sectors(sector).max(1);
-    let mut refusal = None;
-    for (low, high) in bands(&options.plan, floor) {
-        match crate::sizing::bracket(low, high, |sectors| probe(tree, options, slack, sectors)) {
-            Ok((_, layout)) => {
-                // Every probe allocates into the one tree, and the bracket's last probe need
-                // not be its answer, so the answer is allocated again before the tree is read.
-                let used_clusters = tree.allocate(&layout)?;
-                return Ok(Fitted {
-                    layout,
-                    used_clusters,
-                });
-            }
-            // A band that could not hold the tree leaves the next one to try; a refusal no
-            // size changes ends the search.
-            Err(Some(FormatError::Model(e))) if !matches!(e, ModelError::VolumeFull { .. }) => {
-                return Err(FormatError::Model(e));
-            }
-            Err(Some(e)) => refusal = Some(e),
-            Err(None) => {}
+    let ceiling = u64::MAX / sector;
+    let found = crate::sizing::in_bands(floor, ceiling, steps(&options.plan), |sectors| {
+        probe(tree, options, slack, sectors)
+    });
+    match found {
+        Ok((_, layout)) => {
+            // Every probe allocates into the one tree, and the search's last probe need not be
+            // its answer, so the answer is allocated again before the tree is read.
+            let used_clusters = tree.allocate(&layout)?;
+            Ok(Fitted {
+                layout,
+                used_clusters,
+            })
         }
+        Err(refusal) => Err(refusal.unwrap_or(FormatError::DoesNotFit {
+            ceiling: ceiling.saturating_mul(sector),
+        })),
     }
-    Err(refusal.unwrap_or(FormatError::DoesNotFit {
-        ceiling: (u64::MAX / sector).saturating_mul(sector),
-    }))
 }
 
 #[cfg(test)]
@@ -182,25 +161,20 @@ mod tests {
     }
 
     #[test]
-    fn the_bands_follow_the_conventional_cluster_size() {
-        // Within a band the cluster is one size, and it changes at every band's start.
+    fn the_steps_follow_the_conventional_cluster_size() {
+        // Between two steps the cluster is one size, and it changes at each of them.
         let request = PlanRequest::new(0);
-        let bands = bands(&request, 1);
-        assert_eq!(bands.len(), 4);
-        for pair in bands.windows(2) {
-            assert_eq!(pair[0].1 + 1, pair[1].0, "the bands meet");
-            let below = conventional_cluster_size(pair[0].1 * 512);
-            let above = conventional_cluster_size(pair[1].0 * 512);
-            assert!(above > below, "{pair:?}");
+        let steps: Vec<u64> = steps(&request).collect();
+        assert_eq!(steps.len(), 3);
+        let size = |sectors: u64| conventional_cluster_size(sectors * 512);
+        for (at, step) in steps.iter().enumerate() {
+            assert!(size(*step) > size(step - 1), "{step}");
+            let next = steps.get(at + 1).copied().unwrap_or(1 << 40);
+            assert_eq!(size(*step), size(next - 1), "{step}");
         }
-        for (low, high) in &bands[..3] {
-            assert_eq!(
-                conventional_cluster_size(low * 512),
-                conventional_cluster_size(high * 512)
-            );
-        }
+        assert_eq!(size(1), size(steps[0] - 1));
         let pinned = PlanRequest::new(0).cluster_size(ClusterSize::Bytes(4096));
-        assert_eq!(super::bands(&pinned, 9).len(), 1);
+        assert_eq!(super::steps(&pinned).count(), 0);
     }
 
     #[test]

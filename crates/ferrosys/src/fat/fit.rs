@@ -10,19 +10,15 @@
 //! cluster is not a fixed quantity to search in, and a byte-granular search would bisect
 //! within one layout for no gain. A sector is the finest step that changes an answer.
 //!
-//! **The accepted sizes are a short list of bands rather than one range.** For most requests
-//! there is exactly one band. For [`FatTypeRequest::Auto`] there are two, because the type
-//! derivation changes at half a gibibyte: below it a volume may come out FAT12 or FAT16, and
-//! at or above it the request becomes FAT32 outright and must clear FAT32's cluster minimum.
-//! With a pinned cluster size those two bands do not meet — the sizes between the largest
-//! FAT16 a pinned cluster reaches and the smallest FAT32 it reaches are all refused — and a
-//! search that treated the domain as one range would climb straight through the gap and
-//! answer with a volume many times larger than the smallest one that works. Each band is
-//! searched separately and the smaller success wins.
+//! **The range is searched a band at a time**, divided where the layout changes
+//! ([`layout_steps`]). An automatic cluster size steps up as the volume grows, and a tree of
+//! many small files fits a volume just short of a step that a volume just past it, with
+//! clusters twice as long, does not. An automatic type changes at half a gibibyte: below it a
+//! volume may come out FAT12 or FAT16, and from it on the request is for a FAT32, which must
+//! clear that type's cluster minimum. With a pinned cluster size the two do not meet, and the
+//! sizes between the largest FAT16 it reaches and the smallest FAT32 are all refused.
 
-use crate::fat::geometry::{
-    FAT32_AUTO_THRESHOLD_BYTES, FatLayout, FatTypeRequest, GeometryError, PlanRequest, plan_layout,
-};
+use crate::fat::geometry::{FatLayout, GeometryError, PlanRequest, layout_steps, plan_layout};
 use crate::fat::materialize::{FormatError, FormatOptions};
 use crate::fat::model::{ModelError, PlacedTree};
 use crate::sizing::{Probe, Slack};
@@ -43,31 +39,9 @@ pub(crate) struct Fitted {
     pub(crate) next_free: u32,
 }
 
-/// One contiguous run of volume sizes, in sectors, that one type derivation covers.
-type Band = (u64, u64);
-
 /// The largest volume any FAT type addresses, in sectors — the sector count itself is a
 /// 32-bit field, so nothing beyond it is nameable however the clusters work out.
 const MAX_SECTORS: u64 = u32::MAX as u64;
-
-/// The bands of volume sizes this request could be satisfied within, in sectors.
-///
-/// One band for every request but [`FatTypeRequest::Auto`], which has two: the derivation
-/// changes at [`FAT32_AUTO_THRESHOLD_BYTES`], and with a pinned cluster size the two do not
-/// meet.
-fn bands(request: &PlanRequest, floor: u64) -> Vec<Band> {
-    let sector = u64::from(request.bytes_per_sector);
-    let threshold = FAT32_AUTO_THRESHOLD_BYTES.div_ceil(sector);
-    let whole: Band = (floor, MAX_SECTORS);
-    match request.fat_type {
-        // Below the threshold the derivation may reach FAT12 or FAT16; at or above it the
-        // request is rewritten to FAT32. Searched as two bands, smaller answer first.
-        FatTypeRequest::Auto if threshold > floor => {
-            vec![(floor, threshold - 1), (threshold, MAX_SECTORS)]
-        }
-        _ => vec![whole],
-    }
-}
 
 /// Which way a planning refusal points.
 ///
@@ -90,6 +64,28 @@ fn classify(e: GeometryError) -> Probe<FatLayout, FormatError> {
     }
 }
 
+/// The layout of a volume of `sectors` sectors.
+fn plan(options: &FormatOptions, sectors: u64) -> Result<FatLayout, GeometryError> {
+    let sector = u64::from(options.plan.bytes_per_sector);
+    plan_layout(&PlanRequest {
+        volume_bytes: sectors.saturating_mul(sector),
+        ..options.plan
+    })
+}
+
+/// Whether `layout` holds `used_clusters` and leaves `slack` beyond them. Slack is measured in
+/// the unit the volume's own free count carries, which for this family is a cluster.
+fn leaves(layout: &FatLayout, used_clusters: u32, slack: Slack) -> bool {
+    let required = slack.required_free(
+        u64::from(layout.clusters),
+        u64::from(layout.bytes_per_cluster()),
+    );
+    layout
+        .clusters
+        .checked_sub(used_clusters)
+        .is_some_and(|free| u64::from(free) >= required)
+}
+
 /// Plan one candidate and allocate the tree into it.
 ///
 /// Nothing is written and no file is read: the tree's clusters follow from each file's
@@ -100,11 +96,7 @@ fn probe(
     slack: Slack,
     sectors: u64,
 ) -> Probe<FatLayout, FormatError> {
-    let sector = u64::from(options.plan.bytes_per_sector);
-    let mut request = options.plan;
-    request.volume_bytes = sectors.saturating_mul(sector);
-
-    let layout = match plan_layout(&request) {
+    let layout = match plan(options, sectors) {
         Ok(layout) => layout,
         Err(e) => return classify(e),
     };
@@ -122,18 +114,11 @@ fn probe(
         Err(e) => return Probe::Impossible(FormatError::Model(e)),
     };
 
-    // Slack is measured in the unit the volume's own free count carries, which for this
-    // family is a cluster.
-    let free = u64::from(layout.clusters - used_clusters);
-    if free
-        < slack.required_free(
-            u64::from(layout.clusters),
-            u64::from(layout.bytes_per_cluster()),
-        )
-    {
-        return Probe::Tight;
+    if leaves(&layout, used_clusters, slack) {
+        Probe::Fits(layout)
+    } else {
+        Probe::Tight
     }
-    Probe::Fits(layout)
 }
 
 /// A volume that holds `tree` with `slack` free and a sector less of which does not, and what
@@ -161,24 +146,53 @@ pub(crate) fn search(
 
     let sector = u64::from(options.plan.bytes_per_sector);
     let floor = content_floor(tree, options).max(1);
-    let mut last: Option<FormatError> = None;
-
-    // Smallest band first, and the first success wins, so a tree that fits in one is not
-    // answered from a larger one. A band that refuses does not stop the search — the next one
-    // may hold the tree.
-    for (lo, hi) in bands(&options.plan, floor) {
-        match crate::sizing::bracket(lo, hi, |sectors| probe(tree, options, slack, sectors)) {
-            Ok((_, layout)) => return settle(tree, options, layout),
-            Err(Some(e @ FormatError::Model(ModelError::VolumeFull { .. }))) => last = Some(e),
-            // A refusal no size changes is the whole answer, whatever the other bands say.
-            Err(Some(e @ (FormatError::Geometry(_) | FormatError::Model(_)))) => last = Some(e),
-            Err(Some(e)) => return Err(e),
-            Err(None) => {}
+    let steps = layout_steps(&options.plan);
+    let found = crate::sizing::in_bands(floor, MAX_SECTORS, steps, |sectors| {
+        probe(tree, options, slack, sectors)
+    });
+    match found {
+        Ok((sectors, layout)) => {
+            // Allocated for what it takes of the layout found, and again only where a shorter
+            // volume turns out to hold it.
+            let fitted = settle(tree, options, layout)?;
+            let least = shorter(options, slack, fitted.used_clusters, sectors, layout);
+            if least == layout {
+                Ok(fitted)
+            } else {
+                settle(tree, options, least)
+            }
         }
+        Err(refusal) => Err(refusal.unwrap_or(FormatError::DoesNotFit {
+            ceiling: MAX_SECTORS.saturating_mul(sector),
+        })),
     }
-    Err(last.unwrap_or(FormatError::DoesNotFit {
-        ceiling: MAX_SECTORS.saturating_mul(sector),
-    }))
+}
+
+/// The least volume near `sectors`, which `layout` is planned at, that holds the tree as well.
+///
+/// Between two steps a longer volume has as many clusters as a shorter one, except where its
+/// tables take another unit: a table of whole clusters, twice over, takes two clusters for the
+/// one the volume gained. So a count of clusters can be reached, lost, and reached again two
+/// clusters' sectors further on, and the search may settle on the second. A volume is asked of
+/// here only for its clusters: at the same type and cluster size the tree takes as many of them
+/// as it does in `layout`, so nothing is allocated.
+fn shorter(
+    options: &FormatOptions,
+    slack: Slack,
+    used_clusters: u32,
+    sectors: u64,
+    layout: FatLayout,
+) -> FatLayout {
+    let near = 3 * u64::from(layout.sectors_per_cluster);
+    (sectors.saturating_sub(near)..sectors)
+        .filter_map(|sectors| plan(options, sectors).ok())
+        .find(|shorter| {
+            shorter.fat_type == layout.fat_type
+                && shorter.sectors_per_cluster == layout.sectors_per_cluster
+                && shorter.root_entries == layout.root_entries
+                && leaves(shorter, used_clusters, slack)
+        })
+        .unwrap_or(layout)
 }
 
 /// Leave the tree allocated against the layout that won.
@@ -226,7 +240,7 @@ fn content_floor(tree: &PlacedTree, options: &FormatOptions) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fat::geometry::{ClusterSize, FatType};
+    use crate::fat::geometry::{ClusterSize, FAT32_AUTO_THRESHOLD_BYTES, FatType, FatTypeRequest};
     use crate::fat::materialize::FormatPlan;
     use crate::fat::model::place_tree;
     use crate::fidelity::AcceptedLoss;
@@ -244,7 +258,7 @@ mod tests {
         let mut b = TreeBuilder::new().directory(b"/d".to_vec(), Metadata::new(0o755, TIME));
         for i in 0..files {
             b = b.file(
-                format!("/d/f{i:04}").into_bytes(),
+                format!("/d/f{i:05}").into_bytes(),
                 vec![0xAB; each],
                 Metadata::new(0o644, TIME),
             );
@@ -300,6 +314,102 @@ mod tests {
                 "a fitted volume has no tail past its last cluster ({files} files)"
             );
         }
+    }
+
+    /// `files` files of one byte, five hundred to a directory.
+    fn many_tiny(files: usize) -> TreeBuilder {
+        let mut b = TreeBuilder::new();
+        for i in 0..files {
+            let dir = format!("/d{:03}", i / 500);
+            if i % 500 == 0 {
+                b = b.directory(dir.clone().into_bytes(), Metadata::new(0o755, TIME));
+            }
+            let path = format!("{dir}/f{i:05}").into_bytes();
+            b = b.file(path, vec![0xAB], Metadata::new(0o644, TIME));
+        }
+        b
+    }
+
+    /// The least volume of no more than `last` sectors that holds `source`, found by asking
+    /// every one, and the one the search gives.
+    fn least_and_fitted(
+        source: TreeBuilder,
+        options: &FormatOptions,
+        slack: Slack,
+        last: u64,
+    ) -> (u64, u64) {
+        let config = options.model_config();
+        let mut placed = place_tree(source.into_entries(), &config).expect("place");
+        // What a tree takes follows from the type, the cluster size and the root region, so it
+        // is allocated once for each.
+        let mut taken = std::collections::BTreeMap::new();
+        let least = (1..=last)
+            .find(|&sectors| {
+                let Ok(layout) = plan(options, sectors) else {
+                    return false;
+                };
+                let shape = (
+                    layout.fat_type as u8,
+                    layout.sectors_per_cluster,
+                    layout.root_entries,
+                );
+                let used = *taken.entry(shape).or_insert_with(|| {
+                    let mut roomy = layout;
+                    roomy.clusters = u32::MAX - 2;
+                    let counts = placed.allocate(&roomy, &config);
+                    counts.map(|(used, _)| used).ok()
+                });
+                used.is_some_and(|used| leaves(&layout, used, slack))
+            })
+            .unwrap_or_else(|| panic!("no volume holds it: {taken:?}, {options:?}"));
+        let fitted = search(&mut placed, options, slack).expect("fits");
+        (least, u64::from(fitted.layout.total_sectors))
+    }
+
+    #[test]
+    fn no_smaller_size_fits_over_every_size_there_is() {
+        let asked = |request| opts().plan(PlanRequest::new(0).fat_type(request));
+        // Volumes whose tables take another sector for every hundred and twenty-eight clusters:
+        // a count of clusters is reached, lost to the tables, and reached again.
+        for files in 0..1_000 {
+            let options = asked(FatTypeRequest::UndersizedFat32);
+            let (least, fitted) = least_and_fitted(tree(files, 1), &options, Slack::None, 4_000);
+            assert_eq!(fitted, least, "{files} files");
+        }
+        // Trees on both sides of the steps: where the alignment begins, where a FAT12 takes a
+        // longer cluster, and where a FAT16 does.
+        for (request, files, each) in [
+            (FatTypeRequest::Auto, 3, 100),
+            (FatTypeRequest::Auto, 1_900, 1),
+            (FatTypeRequest::Auto, 2_020, 1),
+            (FatTypeRequest::Auto, 3_900, 1),
+            (FatTypeRequest::Auto, 4_200, 1),
+            (FatTypeRequest::Exactly(FatType::Fat12), 1_950, 3_000),
+            (FatTypeRequest::Exactly(FatType::Fat12), 3_850, 1),
+            (FatTypeRequest::Exactly(FatType::Fat12), 3_800, 3_000),
+            (FatTypeRequest::Exactly(FatType::Fat16), 20_000, 3_000),
+            (FatTypeRequest::Exactly(FatType::Fat16), 60_000, 1),
+        ] {
+            for slack in [Slack::None, Slack::Share(500)] {
+                let source = match each {
+                    1 => many_tiny(files),
+                    _ => tree(files, each),
+                };
+                let (least, fitted) = least_and_fitted(source, &asked(request), slack, 600_000);
+                assert_eq!(fitted, least, "{request:?}, {files} of {each}, {slack:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn many_small_files_are_not_fitted_past_a_cluster_step() {
+        // 60,000 files of one byte fit a FAT16 of 2 KiB clusters short of 128 MiB, and the
+        // sizes past it take clusters that hold half as many files each time.
+        let options =
+            opts().plan(PlanRequest::new(0).fat_type(FatTypeRequest::Exactly(FatType::Fat16)));
+        let fitted = fit(many_tiny(60_000), options, Slack::None).expect("fits");
+        assert_eq!(fitted.layout.sectors_per_cluster, 4);
+        assert!(fitted.layout.total_bytes() < 128 << 20);
     }
 
     #[test]

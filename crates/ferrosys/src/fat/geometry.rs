@@ -869,24 +869,224 @@ fn candidate(
     })
 }
 
-/// The cluster size convention starts from for a volume of `sectors` sectors.
+/// Whether a volume of `sectors` sectors has its regions aligned to whole clusters.
 ///
-/// FAT32 starts from the specification's table for it, `DskTableFAT32`, read by the volume's own
-/// sector count at every sector size, as the pinned `mkfs.fat` reads it (observed). The table
-/// refuses a volume below 66,600 sectors, where a FAT32 is undersized, and `mkfs.fat` starts at
-/// one sector there (observed). FAT12 and FAT16 start at four sectors, as they do there
-/// (observed). The planner doubles from here, so this is the least it tries.
-const fn starting_cluster_size(fat32: bool, sectors: u64) -> u32 {
+/// Alignment costs sectors, and on a small volume it costs a share of it that a cluster-aligned
+/// data region does not repay.
+const fn aligns(sectors: u32) -> bool {
+    sectors > ALIGNMENT_THRESHOLD_SECTORS
+}
+
+/// What a FAT volume's length does not decide: the regions laid down around its tables, before
+/// any alignment, the sector size, and the number of tables.
+#[derive(Clone, Copy)]
+struct Regions {
+    /// The sectors before the first table.
+    reserved: u32,
+    /// The entries asked of the fixed root directory region, none on a FAT32.
+    root_entries: u32,
+    /// The sectors that region takes.
+    root_dir_sectors: u32,
+    bytes_per_sector: u32,
+    fats: u32,
+}
+
+impl Regions {
+    /// The regions `request` asks for, of a FAT32 or of one of the smaller two types, whose
+    /// defaults differ.
+    fn of(request: &PlanRequest, fat32: bool) -> Result<Self, GeometryError> {
+        let reserved = match request.reserved_sectors {
+            ReservedSectors::Auto if fat32 => 32,
+            ReservedSectors::Auto => 1,
+            ReservedSectors::Count(n) => n,
+        };
+        let reserved_minimum = if fat32 { 2 } else { 1 };
+        if reserved < reserved_minimum {
+            return Err(GeometryError::ReservedSectorsTooFew {
+                reserved,
+                minimum: reserved_minimum,
+            });
+        }
+        // Bounded before it reaches the alignment arithmetic below, which multiplies it by a
+        // cluster size. The rounding can still carry a count just under the limit past it, which
+        // is checked again once the cluster size is settled.
+        if reserved > u32::from(u16::MAX) {
+            return Err(GeometryError::ReservedSectorsTooMany {
+                reserved,
+                limit: u32::from(u16::MAX),
+            });
+        }
+
+        let requested_entries = match request.root_entries {
+            RootEntries::Auto => None,
+            RootEntries::Count(n) => Some(n),
+        };
+        if fat32 && let Some(n) = requested_entries.filter(|&n| n != 0) {
+            return Err(GeometryError::RootEntriesOnFat32 { root_entries: n });
+        }
+        // The root region's size before alignment. FAT32 has none; the smaller two default to
+        // the 512 entries every formatter writes.
+        let root_entries_requested = if fat32 {
+            0
+        } else {
+            let n = requested_entries.unwrap_or(512);
+            if n == 0 || n > u32::from(u16::MAX) {
+                return Err(GeometryError::RootEntriesUnsupported {
+                    requested: n,
+                    root_entries: n,
+                    limit: u32::from(u16::MAX),
+                });
+            }
+            n
+        };
+        Ok(Self {
+            reserved,
+            root_entries: root_entries_requested,
+            root_dir_sectors: (root_entries_requested * 32).div_ceil(request.bytes_per_sector),
+            bytes_per_sector: request.bytes_per_sector,
+            fats: request.fats,
+        })
+    }
+
+    /// The least volume, in sectors, in which `kind` reaches `clusters` clusters of `spc`
+    /// sectors.
+    fn least_sectors(&self, kind: FatType, clusters: u32, spc: u32) -> u64 {
+        // The clusters alone are no longer than the volume, and no volume is longer than the
+        // field its length is in.
+        let (mut low, mut high) = (clusters.saturating_mul(spc), u32::MAX);
+        while low < high {
+            let mid = low + (high - low) / 2;
+            let reached = self.candidates(mid, spc)[kind as usize];
+            if reached.is_some_and(|c| c.clusters >= clusters) {
+                high = mid;
+            } else {
+                low = mid + 1;
+            }
+        }
+        u64::from(low)
+    }
+
+    /// What each type would reach in a volume of `total_sectors` sectors at `spc` sectors a
+    /// cluster, in the order [`FatType::Fat12`], [`FatType::Fat16`], [`FatType::Fat32`].
+    fn candidates(&self, total_sectors: u32, spc: u32) -> [Option<Candidate>; 3] {
+        let aligning = aligns(total_sectors);
+        let reach =
+            |space, bits| candidate(space, bits, self.bytes_per_sector, spc, self.fats, aligning);
+        // FAT32's tables follow the reserved region; FAT12's and FAT16's follow the fixed root
+        // directory region after it.
+        let spaces = total_sectors
+            .checked_sub(align(self.reserved, spc, aligning))
+            .and_then(|beyond_reserved| {
+                let root = align(self.root_dir_sectors, spc, aligning);
+                Some((beyond_reserved, beyond_reserved.checked_sub(root)?))
+            });
+        match spaces {
+            Some((beyond_reserved, beyond_root)) => [
+                reach(beyond_root, 12),
+                reach(beyond_root, 16),
+                reach(beyond_reserved, 32),
+            ],
+            None => [None, None, None],
+        }
+    }
+}
+
+/// The volume sizes, in sectors, at which an automatic cluster size or the type changes, or the
+/// alignment begins, ascending: the first count past each change.
+///
+/// Past one of these a volume can hold less than a shorter one does: a longer cluster rounds
+/// every file up further, a wider table entry takes sectors from the data, and so does the
+/// alignment. Between two of them a longer volume has the same clusters and no fewer of them,
+/// but for the one or two it loses where its tables take another unit.
+///
+/// A FAT32's automatic cluster follows a table of volume sizes. A FAT12's or a FAT16's is the
+/// least one at which the type fits, so it changes at the length where a cluster size passes a
+/// bound of a type.
+///
+/// A parameter [`plan_layout`] refuses at every size of a type leaves that type without steps.
+pub(crate) fn layout_steps(request: &PlanRequest) -> Vec<u64> {
+    let sector = u64::from(request.bytes_per_sector);
+    let mut steps = vec![u64::from(ALIGNMENT_THRESHOLD_SECTORS) + 1];
+    // The first length that is planned as a FAT32, where one is.
+    let fat32_from = match request.fat_type {
+        FatTypeRequest::Auto => Some(FAT32_AUTO_THRESHOLD_BYTES.div_ceil(sector)),
+        FatTypeRequest::Exactly(FatType::Fat32) | FatTypeRequest::UndersizedFat32 => Some(0),
+        FatTypeRequest::Exactly(_) => None,
+    };
+    let (least, largest) = match request.sectors_per_cluster {
+        ClusterSize::Auto => (
+            FAT16_LEAST_AUTOMATIC_CLUSTER,
+            largest_automatic_cluster(request.bytes_per_sector),
+        ),
+        ClusterSize::Sectors(n) => (n, n),
+    };
+    if let Some(from) = fat32_from {
+        steps.push(from);
+        if matches!(request.sectors_per_cluster, ClusterSize::Auto) {
+            let table = FAT32_CLUSTER_SIZES.map(|(last, _)| last + 1);
+            steps.extend(table.into_iter().filter(|&step| step > from));
+        }
+    }
+    let smaller_end = fat32_from.unwrap_or(u64::MAX);
+    if smaller_end > 0
+        && let Ok(regions) = Regions::of(request, false)
+    {
+        let sizes = std::iter::successors(Some(least), |spc| Some(spc * 2));
+        for spc in sizes.take_while(|&spc| spc <= largest) {
+            steps.extend(
+                [
+                    (FatType::Fat12, FatType::Fat12.max_clusters() + 1),
+                    (FatType::Fat16, FatType::Fat16.min_clusters()),
+                    (FatType::Fat16, FatType::Fat16.max_clusters() + 1),
+                ]
+                .map(|(kind, clusters)| regions.least_sectors(kind, clusters, spc))
+                .into_iter()
+                .filter(|&step| step < smaller_end),
+            );
+        }
+    }
+    steps.sort_unstable();
+    steps.dedup();
+    steps
+}
+
+/// The largest cluster an automatic size reaches, in sectors: the longest every driver is
+/// guaranteed to handle.
+const fn largest_automatic_cluster(bytes_per_sector: u32) -> u32 {
+    MAX_BYTES_PER_CLUSTER / bytes_per_sector
+}
+
+/// The least automatic cluster of a FAT12 or a FAT16, in sectors, where the pinned `mkfs.fat`
+/// starts (observed).
+const FAT16_LEAST_AUTOMATIC_CLUSTER: u32 = 4;
+
+/// The specification's table of FAT32 cluster sizes, `DskTableFAT32`: the last volume length
+/// that takes each, and the cluster, both in sectors. A longer volume takes
+/// [`FAT32_LARGEST_START`].
+///
+/// It is read by the volume's own sector count at every sector size, as the pinned `mkfs.fat`
+/// reads it (observed). The table refuses a volume below 66,600 sectors, where a FAT32 is
+/// undersized, and `mkfs.fat` starts at one sector there (observed).
+const FAT32_CLUSTER_SIZES: [(u64, u32); 4] = [
+    (532_480, 1),
+    (16_777_216, 8),
+    (33_554_432, 16),
+    (67_108_864, 32),
+];
+
+/// The cluster of a FAT32 longer than [`FAT32_CLUSTER_SIZES`] reaches, in sectors.
+const FAT32_LARGEST_START: u32 = 64;
+
+/// The cluster size convention starts from for a volume of `sectors` sectors. The planner
+/// doubles from here, so this is the least it tries.
+fn starting_cluster_size(fat32: bool, sectors: u64) -> u32 {
     if !fat32 {
-        return 4;
+        return FAT16_LEAST_AUTOMATIC_CLUSTER;
     }
-    match sectors {
-        0..=532_480 => 1,
-        532_481..=16_777_216 => 8,
-        16_777_217..=33_554_432 => 16,
-        33_554_433..=67_108_864 => 32,
-        _ => 64,
-    }
+    FAT32_CLUSTER_SIZES
+        .into_iter()
+        .find(|&(last, _)| sectors <= last)
+        .map_or(FAT32_LARGEST_START, |(_, spc)| spc)
 }
 
 /// Which reserved sector holds the backup boot sector, or `None` where the reserved region
@@ -930,9 +1130,8 @@ pub fn plan_layout(request: &PlanRequest) -> Result<FatLayout, GeometryError> {
         bytes_per_sector,
         sectors_per_cluster,
         fats,
-        root_entries,
-        reserved_sectors,
         fat_type,
+        ..
     } = request;
 
     request.validate()?;
@@ -955,62 +1154,16 @@ pub fn plan_layout(request: &PlanRequest) -> Result<FatLayout, GeometryError> {
         FatTypeRequest::Auto => volume_bytes >= FAT32_AUTO_THRESHOLD_BYTES,
     };
 
-    let reserved = match reserved_sectors {
-        ReservedSectors::Auto if fat32_intended => 32,
-        ReservedSectors::Auto => 1,
-        ReservedSectors::Count(n) => n,
-    };
-    let reserved_minimum = if fat32_intended { 2 } else { 1 };
-    if reserved < reserved_minimum {
-        return Err(GeometryError::ReservedSectorsTooFew {
-            reserved,
-            minimum: reserved_minimum,
-        });
-    }
-    // Bounded before it reaches the alignment arithmetic below, which multiplies it by a
-    // cluster size. The rounding can still carry a count just under the limit past it, which
-    // is checked again once the cluster size is settled.
-    if reserved > u32::from(u16::MAX) {
-        return Err(GeometryError::ReservedSectorsTooMany {
-            reserved,
-            limit: u32::from(u16::MAX),
-        });
-    }
+    let regions = Regions::of(request, fat32_intended)?;
 
-    let requested_entries = match root_entries {
-        RootEntries::Auto => None,
-        RootEntries::Count(n) => Some(n),
-    };
-    if fat32_intended && let Some(n) = requested_entries.filter(|&n| n != 0) {
-        return Err(GeometryError::RootEntriesOnFat32 { root_entries: n });
-    }
-    // The root region's size before alignment. FAT32 has none; the smaller two default to
-    // the 512 entries every formatter writes.
-    let root_entries_requested = if fat32_intended {
-        0
-    } else {
-        let n = requested_entries.unwrap_or(512);
-        if n == 0 || n > u32::from(u16::MAX) {
-            return Err(GeometryError::RootEntriesUnsupported {
-                requested: n,
-                root_entries: n,
-                limit: u32::from(u16::MAX),
-            });
-        }
-        n
-    };
-    let root_dir_sectors_unaligned = (root_entries_requested * 32).div_ceil(bytes_per_sector);
-
-    // Alignment costs sectors, and on a volume this small it costs a share of it that a
-    // cluster-aligned data region does not repay.
-    let aligning = total_sectors > ALIGNMENT_THRESHOLD_SECTORS;
+    let aligning = aligns(total_sectors);
 
     let (first_size, last_size) = match sectors_per_cluster {
         ClusterSize::Auto => {
             // The search stops where the allocation unit would pass what a driver is
             // guaranteed to handle. It is a ceiling on the search rather than a refusal,
             // since nothing was asked for that could be refused.
-            let ceiling = (MAX_BYTES_PER_CLUSTER / bytes_per_sector).clamp(1, 128);
+            let ceiling = largest_automatic_cluster(bytes_per_sector);
             (
                 starting_cluster_size(fat32_intended, volume_sectors).min(ceiling),
                 ceiling,
@@ -1035,24 +1188,7 @@ pub fn plan_layout(request: &PlanRequest) -> Result<FatLayout, GeometryError> {
     // geometry actually reached rather than only that it did not fit.
     let mut spc = first_size;
     let chosen = loop {
-        let reserved_aligned = align(reserved, spc, aligning);
-        let root_aligned = align(root_dir_sectors_unaligned, spc, aligning);
-        let candidates =
-            match total_sectors
-                .checked_sub(reserved_aligned)
-                .and_then(|after_reserved| {
-                    Some((after_reserved, after_reserved.checked_sub(root_aligned)?))
-                }) {
-                // FAT32's tables follow the reserved region; FAT12's and FAT16's follow the
-                // fixed root directory region after it.
-                Some((beyond_reserved, beyond_root)) => [
-                    candidate(beyond_root, 12, bytes_per_sector, spc, fats, aligning),
-                    candidate(beyond_root, 16, bytes_per_sector, spc, fats, aligning),
-                    candidate(beyond_reserved, 32, bytes_per_sector, spc, fats, aligning),
-                ],
-                None => [None, None, None],
-            };
-
+        let candidates = regions.candidates(total_sectors, spc);
         if let Some(chosen) = select(fat_type, &candidates) {
             break chosen;
         }
@@ -1071,8 +1207,8 @@ pub fn plan_layout(request: &PlanRequest) -> Result<FatLayout, GeometryError> {
     };
 
     let (fat_type, mut candidate) = chosen;
-    let reserved_aligned = align(reserved, spc, aligning);
-    let root_aligned = align(root_dir_sectors_unaligned, spc, aligning);
+    let reserved_aligned = align(regions.reserved, spc, aligning);
+    let root_aligned = align(regions.root_dir_sectors, spc, aligning);
 
     // The one place the filesystem is made smaller than the volume: a FAT12 whose count
     // lands where two drivers disagree is shortened to the largest count neither disputes.
@@ -1112,12 +1248,12 @@ pub fn plan_layout(request: &PlanRequest) -> Result<FatLayout, GeometryError> {
     let root_sectors = if aligning {
         root_aligned
     } else {
-        root_dir_sectors_unaligned
+        regions.root_dir_sectors
     };
     let root_entries = root_sectors * (bytes_per_sector / 32);
     if root_entries > u32::from(u16::MAX) {
         return Err(GeometryError::RootEntriesUnsupported {
-            requested: root_entries_requested,
+            requested: regions.root_entries,
             root_entries,
             limit: u32::from(u16::MAX),
         });
@@ -1590,6 +1726,58 @@ mod tests {
             r = r.fat_type(FatTypeRequest::Exactly(kind));
         }
         r
+    }
+
+    #[test]
+    fn every_change_of_type_and_cluster_size_is_a_step() {
+        // Each volume up to 150 MB is planned and compared with the one a sector shorter, so a
+        // change the steps leave out is found wherever it is.
+        let shape = |request: &PlanRequest, sectors: u64| {
+            let volume_bytes = sectors * u64::from(request.bytes_per_sector);
+            let layout = plan_layout(&PlanRequest {
+                volume_bytes,
+                ..*request
+            })
+            .ok()?;
+            Some((layout.fat_type, layout.sectors_per_cluster))
+        };
+        let base = PlanRequest::new(0);
+        for request in [
+            base,
+            base.fat_type(FatTypeRequest::Exactly(FatType::Fat12)),
+            base.fat_type(FatTypeRequest::Exactly(FatType::Fat16)),
+            base.cluster_size(ClusterSize::Sectors(2)),
+            base.bytes_per_sector(4096)
+                .root_entries(RootEntries::Count(64)),
+            base.reserved_sectors(ReservedSectors::Count(700)).fats(1),
+        ] {
+            let steps = layout_steps(&request);
+            assert!(steps.is_sorted(), "{steps:?}");
+            let mut last = shape(&request, 1);
+            let mut changes = 0;
+            for sectors in 2..=300_000u64 {
+                let here = shape(&request, sectors);
+                // Where the first volume plans at all is a floor, not a step.
+                if here != last && last.is_some() {
+                    assert!(
+                        steps.contains(&sectors),
+                        "{request:?}: {last:?} becomes {here:?} at {sectors}, not in {steps:?}"
+                    );
+                    changes += 1;
+                }
+                last = here;
+            }
+            assert!(changes > 0, "{request:?} changes {changes} times");
+        }
+        // A FAT32's steps are the table's, each a sector past the last volume of its row.
+        let fat32 = base.fat_type(FatTypeRequest::Exactly(FatType::Fat32));
+        for step in layout_steps(&fat32).into_iter().filter(|&s| s > 10_000) {
+            assert_ne!(shape(&fat32, step - 1), shape(&fat32, step), "{step}");
+        }
+        assert_eq!(
+            layout_steps(&fat32).iter().filter(|&&s| s > 10_000).count(),
+            4
+        );
     }
 
     #[test]

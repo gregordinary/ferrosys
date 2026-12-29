@@ -10,10 +10,8 @@
 //! arithmetic and the tree is built once.
 //!
 //! **The range is searched a step at a time.** A chunk's length steps up at a few volume sizes
-//! ([`chunk_steps`]), and past one a volume may not hold what a smaller volume does. So the
-//! sizes short of the first step are searched whole, then those up to the next, and the first
-//! range that holds a size is where the answer is: a search of all of them at once would climb
-//! over the sizes just short of a step and settle past it.
+//! ([`chunk_steps`]), and past one a volume may not hold what a smaller volume does, so the
+//! range is divided at those sizes.
 
 use crate::btrfs::geometry::{
     BtrfsLayout, GeometryError, PlanRequest, RESERVED_HEAD, block_sizes, chunk_steps,
@@ -102,25 +100,19 @@ pub(crate) fn search(request: &PlanRequest, slack: Slack) -> Result<BtrfsLayout,
         .max(request.content.data_bytes)
         .div_ceil(sector);
     let ceiling = u64::MAX / sector;
-    // The last count of sectors short of each step, and then the last there is.
-    let ends = chunk_steps(request.metadata_profile, request.data_profile)
+    // The first count of sectors that reaches each step.
+    let steps = chunk_steps(request.metadata_profile, request.data_profile)
         .into_iter()
-        .map(|step| (step - 1) / sector)
-        .chain([ceiling]);
-    let mut from = floor;
-    let mut refused = None;
-    for end in ends.filter(|&end| end >= floor) {
-        match crate::sizing::bracket(from, end, |sectors| probe(request, slack, sector, sectors)) {
-            Ok((_, layout)) => return Ok(layout),
-            Err(e) => refused = e,
-        }
-        // No size answers a refusal that does not depend on the size, so the next range would
-        // only repeat it; asking costs one probe, at the size it begins with.
-        from = end + 1;
-    }
-    Err(refused.unwrap_or(FormatError::DoesNotFit {
-        ceiling: ceiling.saturating_mul(sector),
-    }))
+        .map(|step| step.div_ceil(sector));
+    crate::sizing::in_bands(floor, ceiling, steps, |sectors| {
+        probe(request, slack, sector, sectors)
+    })
+    .map(|(_, layout)| layout)
+    .map_err(|refused| {
+        refused.unwrap_or(FormatError::DoesNotFit {
+            ceiling: ceiling.saturating_mul(sector),
+        })
+    })
 }
 
 #[cfg(test)]

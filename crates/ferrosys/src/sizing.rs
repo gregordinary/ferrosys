@@ -151,8 +151,66 @@ pub(crate) enum Probe<T, E> {
     Impossible(E),
 }
 
+/// Why a range of counts gave no fit.
+enum Miss<E> {
+    /// A probe met [`Probe::Impossible`], which no count changes.
+    Final(E),
+    /// No count tried fits, with what the last probe refused for, if it said.
+    Range(Option<E>),
+}
+
 /// A count in `floor ..= ceiling` that probes as [`Probe::Fits`], with the count one below it
-/// proven not to.
+/// proven not to: [`in_bands`] over a range with no steps in it.
+#[cfg_attr(not(any(feature = "ext", feature = "apfs")), allow(dead_code))]
+pub(crate) fn bracket<T, E, F>(floor: u64, ceiling: u64, probe: F) -> Result<(u64, T), Option<E>>
+where
+    F: FnMut(u64) -> Probe<T, E>,
+{
+    in_bands(floor, ceiling, [], probe)
+}
+
+/// A count in `floor ..= ceiling` that probes as [`Probe::Fits`], searched a band at a time.
+///
+/// Each of `steps` is the first count past a change in how the family lays a filesystem out,
+/// ascending: a longer cluster, or a longer chunk. Past one, a filesystem can hold less than a
+/// smaller one short of it, so a search over the whole range can climb past every size short of
+/// the step that fits and settle on one many times larger. Between two steps a larger
+/// filesystem holds what a smaller one does, give or take the rounding of its own structures.
+/// So each band is searched whole before the next is asked anything, and the first that holds a
+/// size has the answer. A step outside the range divides nothing.
+///
+/// A refusal no size changes ends the search in the band that met it. Otherwise the last band
+/// says why nothing fits, since it is the one no larger size is left beyond; the error is
+/// `None` where it was searched to its end without a fit and no probe had anything to say about
+/// why, which the caller renders as its own "does not fit".
+pub(crate) fn in_bands<T, E, F>(
+    floor: u64,
+    ceiling: u64,
+    steps: impl IntoIterator<Item = u64>,
+    mut probe: F,
+) -> Result<(u64, T), Option<E>>
+where
+    F: FnMut(u64) -> Probe<T, E>,
+{
+    let mut low = floor;
+    for step in steps {
+        if step <= low || step > ceiling {
+            continue;
+        }
+        match one_band(low, step - 1, &mut probe) {
+            Ok(found) => return Ok(found),
+            Err(Miss::Final(e)) => return Err(Some(e)),
+            Err(Miss::Range(_)) => low = step,
+        }
+    }
+    one_band(low, ceiling, &mut probe).map_err(|miss| match miss {
+        Miss::Final(e) => Some(e),
+        Miss::Range(e) => e,
+    })
+}
+
+/// A count in one band that probes as [`Probe::Fits`], with the count one below it proven not
+/// to, or `floor` itself.
 ///
 /// Brackets by doubling and then bisects. It brackets rather than solving because fit is not
 /// monotone in size for any family that has been measured: a filesystem one unit larger can
@@ -164,19 +222,12 @@ pub(crate) enum Probe<T, E> {
 /// ceiling on one would leave the ceiling naming a size that does not fit while the carried
 /// value describes a larger one — and a caller that sizes a destination from the first and
 /// writes the second has been handed two answers to one question.
-///
-/// The error is `None` when the range was searched to its end without a fit and no probe had
-/// anything to say about why; the caller renders that as its own "does not fit".
-pub(crate) fn bracket<T, E, F>(
-    floor: u64,
-    ceiling: u64,
-    mut probe: F,
-) -> Result<(u64, T), Option<E>>
+fn one_band<T, E, F>(floor: u64, ceiling: u64, probe: &mut F) -> Result<(u64, T), Miss<E>>
 where
     F: FnMut(u64) -> Probe<T, E>,
 {
     if floor > ceiling {
-        return Err(None);
+        return Err(Miss::Range(None));
     }
     // `lo` is a count proven not to fit, and stays one below the floor until something is:
     // the floor itself is a candidate, not a value already ruled out.
@@ -185,7 +236,7 @@ where
     let (mut hi, mut fitted) = 'climb: loop {
         match probe(candidate) {
             Probe::Fits(value) => break (candidate, value),
-            Probe::Impossible(e) => return Err(Some(e)),
+            Probe::Impossible(e) => return Err(Miss::Final(e)),
             Probe::Exhausted(e) => {
                 // Upward-closed: everything at or above `candidate` refuses this way, so
                 // a fit — if there is one — lies strictly between the last count proven
@@ -198,12 +249,12 @@ where
                 let mut refusal = e;
                 loop {
                     if above - lo <= 1 {
-                        return Err(Some(refusal));
+                        return Err(Miss::Range(Some(refusal)));
                     }
                     let mid = lo + (above - lo) / 2;
                     match probe(mid) {
                         Probe::Fits(value) => break 'climb (mid, value),
-                        Probe::Impossible(e) => return Err(Some(e)),
+                        Probe::Impossible(e) => return Err(Miss::Final(e)),
                         Probe::Exhausted(e) => {
                             above = mid;
                             refusal = e;
@@ -212,8 +263,8 @@ where
                     }
                 }
             }
-            Probe::Tight if candidate == ceiling => return Err(None),
-            Probe::TooSmall(e) if candidate == ceiling => return Err(Some(e)),
+            Probe::Tight if candidate == ceiling => return Err(Miss::Range(None)),
+            Probe::TooSmall(e) if candidate == ceiling => return Err(Miss::Range(Some(e))),
             Probe::Tight | Probe::TooSmall(_) => {
                 lo = candidate;
                 // Twice a count is more than it for every count but none, which a floor of
@@ -302,6 +353,63 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A probe over bands: a count fits where the `least` of the band holding it is no more
+    /// than the count.
+    fn stepped(leasts: &[(u64, u64)]) -> impl FnMut(u64) -> Probe<u64, &'static str> + '_ {
+        move |n| {
+            let (_, least) = leasts
+                .iter()
+                .rev()
+                .find(|(first, _)| *first <= n)
+                .expect("a band holds every count");
+            if n >= *least {
+                Probe::Fits(n)
+            } else {
+                Probe::TooSmall("below the threshold")
+            }
+        }
+    }
+
+    #[test]
+    fn a_fit_short_of_a_step_is_found_and_not_climbed_past() {
+        // What fits from 90 to 99 takes 1,500 from 100 on. One range climbs 1, 2, 4 .. 64,
+        // 128, and so on past the step; a band at a time answers 90.
+        let bands = [(1, 90), (100, 1500)];
+        assert_eq!(
+            bracket(1, 1 << 20, stepped(&bands)).expect("fits").0,
+            1500,
+            "the range has to climb past the smaller answer, or the bands prove nothing"
+        );
+        for steps in [vec![100], vec![0, 1, 100, 1 << 40], vec![50, 100, 700]] {
+            let (n, carried) = in_bands(1, 1 << 20, steps, stepped(&bands)).expect("fits");
+            assert_eq!((n, carried), (90, 90));
+        }
+        // A band that holds nothing leaves the next one to answer.
+        let bands = [(1, 200), (100, 1500)];
+        assert_eq!(
+            in_bands(1, 1 << 20, [100], stepped(&bands)).map(|(n, _)| n),
+            Ok(1500)
+        );
+    }
+
+    #[test]
+    fn the_last_band_says_why_nothing_fits_and_a_final_refusal_ends_the_search() {
+        let why = |low: Option<&'static str>, high: Option<&'static str>| {
+            in_bands(1, 40, [20], |n| match if n < 20 { low } else { high } {
+                Some(e) => Probe::<(), _>::TooSmall(e),
+                None => Probe::Tight,
+            })
+        };
+        assert_eq!(why(Some("low"), Some("high")), Err(Some("high")));
+        assert_eq!(why(Some("low"), None), Err(None));
+        let mut asked = 0;
+        let r: Result<(u64, ()), _> = in_bands(1, 40, [20], |_| {
+            asked += 1;
+            Probe::Impossible("no size")
+        });
+        assert_eq!((r, asked), (Err(Some("no size")), 1));
     }
 
     #[test]
