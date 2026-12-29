@@ -3566,9 +3566,6 @@ struct Placed {
 /// conformance option.
 const INODE_FIELD_TYPES: std::ops::RangeInclusive<u8> = 1..=17;
 
-/// The most UTF-16 units macOS makes a name of.
-const MAX_NAME_UNITS: usize = 255;
-
 /// The extended-field types a directory entry is known to carry (reference p. 109).
 const ENTRY_FIELD_TYPES: std::ops::RangeInclusive<u8> = 1..=1;
 
@@ -3877,7 +3874,8 @@ impl Held {
                 return;
             }
         };
-        let name = crate::escape::printable(key.name);
+        // The name in words, for a finding alone: most entries have none.
+        let name = || crate::escape::printable(key.name);
         self.named.push((parent, file_id));
         // What a read of the entry refuses, wherever it is: a name no directory can hold, and
         // extended fields that do not frame.
@@ -3886,7 +3884,8 @@ impl Held {
                 Severity::Structural,
                 file_id,
                 format!(
-                    "the entry {name} of directory {parent} is not a name a directory can hold"
+                    "the entry {} of directory {parent} is not a name a directory can hold",
+                    name()
                 ),
             );
         }
@@ -3896,22 +3895,24 @@ impl Held {
                 fault(
                     Severity::Structural,
                     file_id,
-                    format!("the entry {name} of directory {parent}: {e}"),
+                    format!("the entry {} of directory {parent}: {e}", name()),
                 );
             })
             .ok();
         // macOS refuses a name of more than 255 UTF-16 units, the 765 bytes of UTF-8 that many
         // three-byte characters take included (observed, macOS 15, 26 and 27).
         if let Ok(text) = std::str::from_utf8(key.name)
-            && text.encode_utf16().count() > MAX_NAME_UNITS
+            && text.encode_utf16().count() > names::MAX_NAME_UNITS
         {
             fault(
                 Severity::Conformance,
                 file_id,
                 format!(
-                    "the entry {name} of directory {parent} is {} UTF-16 units long, and macOS \
-                     makes no name longer than {MAX_NAME_UNITS}",
-                    text.encode_utf16().count()
+                    "the entry {} of directory {parent} is {} UTF-16 units long, and macOS \
+                     makes no name longer than {}",
+                    name(),
+                    text.encode_utf16().count(),
+                    names::MAX_NAME_UNITS
                 ),
             );
         }
@@ -3929,9 +3930,10 @@ impl Held {
                     Severity::Integrity,
                     file_id,
                     format!(
-                        "the entries {} and {name} of directory {parent} are one name to the \
+                        "the entries {} and {} of directory {parent} are one name to the \
                          volume, so a lookup by that name finds only one of them",
-                        crate::escape::printable(other)
+                        crate::escape::printable(other),
+                        name()
                     ),
                 );
             }
@@ -3944,7 +3946,7 @@ impl Held {
             fault(
                 severity,
                 file_id,
-                format!("the entry {name} of directory {parent} {problem}"),
+                format!("the entry {} of directory {parent} {problem}", name()),
             );
         }
         let rules = |f: &[ExtendedField<'_>]| field_rules(f, &ENTRY_FIELD_SIZES);
@@ -3956,7 +3958,7 @@ impl Held {
             fault(
                 severity,
                 file_id,
-                format!("the entry {name} of directory {parent}: {problem}"),
+                format!("the entry {} of directory {parent}: {problem}", name()),
             );
         }
     }
@@ -4688,8 +4690,8 @@ type Judged = (
 /// Nanoseconds since 1970 as a [`Timestamp`]; a time before 1970 is negative.
 fn timestamp(nanos: i64) -> Timestamp {
     Timestamp {
-        secs: nanos.div_euclid(1_000_000_000),
-        nanos: nanos.rem_euclid(1_000_000_000) as u32,
+        secs: nanos.div_euclid(i64::from(Timestamp::NANOS_PER_SEC)),
+        nanos: nanos.rem_euclid(i64::from(Timestamp::NANOS_PER_SEC)) as u32,
     }
 }
 
