@@ -74,6 +74,23 @@ impl Timestamp {
         self.nanos < Self::NANOS_PER_SEC
     }
 
+    /// The instant the two fields describe, with a fraction below a second.
+    ///
+    /// A filesystem's stored fraction need not divide a second: ext4's is a thirty-bit field.
+    /// Whole seconds in it are carried into the seconds.
+    #[cfg(any(
+        feature = "tar",
+        all(feature = "dir", any(target_os = "linux", target_os = "android"))
+    ))]
+    pub(crate) const fn normalized(self) -> Self {
+        Self {
+            secs: self
+                .secs
+                .saturating_add((self.nanos / Self::NANOS_PER_SEC) as i64),
+            nanos: self.nanos % Self::NANOS_PER_SEC,
+        }
+    }
+
     /// An instant at `secs` seconds past the epoch, with no sub-second part.
     #[must_use]
     pub const fn from_secs(secs: i64) -> Self {

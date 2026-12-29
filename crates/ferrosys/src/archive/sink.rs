@@ -66,8 +66,8 @@ use crate::fidelity::{Direction, FidelityReport, Property, Synthesis};
 use crate::source::Metadata;
 use crate::time::Timestamp;
 use crate::tree::{
-    Attributes, BODY_WINDOW, Budget, FirstNames, FsTree, NodeKind, Part, Survey, TreeEntry,
-    TreeError, attribute_bytes, flags_not_carried, read_part, walk_contents,
+    Attributes, Budget, FirstNames, FsTree, NodeKind, Part, Survey, TreeEntry, TreeError,
+    attribute_bytes, body_window, flags_not_carried, read_part, walk_contents,
 };
 
 /// Writes a filesystem's contents out as a tar archive with PAX extensions.
@@ -359,7 +359,7 @@ impl<W: Write> ArchiveSink<W> {
         // `tar` copies a body a few kilobytes at a time. Buffered to the window, each read of
         // the filesystem moves up to a mebibyte, which is what lets a reader fetch the
         // blocks of a contiguous file in one request rather than two at a time.
-        let window = usize::try_from(size).unwrap_or(usize::MAX).min(BODY_WINDOW);
+        let window = body_window(size);
         let mut body =
             std::io::BufReader::with_capacity(window, NodeData::new(tree, &m.node, size));
         match self.builder.append(&header, &mut body) {
@@ -670,12 +670,7 @@ fn member_name(path: &[u8], directory: bool) -> Vec<u8> {
 #[must_use]
 fn pax_time(t: Timestamp) -> String {
     // Normalize first: every case below assumes a fraction smaller than a second.
-    let t = Timestamp {
-        secs: t
-            .secs
-            .saturating_add(i64::from(t.nanos / Timestamp::NANOS_PER_SEC)),
-        nanos: t.nanos % Timestamp::NANOS_PER_SEC,
-    };
+    let t = t.normalized();
     if t.nanos == 0 {
         return t.secs.to_string();
     }

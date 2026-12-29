@@ -879,7 +879,7 @@ fn parse_pax_time(value: &[u8], path: &[u8]) -> Result<Option<Timestamp>, Archiv
             path: path.to_vec(),
             reason: "invalid PAX time seconds",
         })?;
-        nanos = 1_000_000_000 - nanos;
+        nanos = Timestamp::NANOS_PER_SEC - nanos;
     }
     Ok(Some(Timestamp { secs, nanos }))
 }

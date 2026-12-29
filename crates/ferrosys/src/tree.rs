@@ -40,6 +40,11 @@ use crate::xattr::Xattr;
 /// to move a few hundred bytes through it.
 pub(crate) const BODY_WINDOW: usize = 1 << 20;
 
+/// The buffer a file of `size` bytes is read through: its own size, up to [`BODY_WINDOW`].
+pub(crate) fn body_window(size: u64) -> usize {
+    usize::try_from(size).unwrap_or(usize::MAX).min(BODY_WINDOW)
+}
+
 /// A failure reading a filesystem through the extraction surface.
 ///
 /// The classification is shared: whether the source could not be read at all, whether the
@@ -1312,7 +1317,7 @@ pub(crate) fn write_part<T: FsTree>(
 ) -> Result<ContentRead, TreeError> {
     let before = tree.passed_deviations().met();
     let mut bad_ranges = RangesMet::new();
-    let window = usize::try_from(size).unwrap_or(usize::MAX).min(BODY_WINDOW);
+    let window = body_window(size);
     let mut buf = vec![0u8; window];
     let mut at = 0u64;
     while at < size {

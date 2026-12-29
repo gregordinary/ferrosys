@@ -117,8 +117,8 @@ use crate::path::{canonical_parts, is_hostile_component};
 use crate::source::Metadata;
 use crate::time::Timestamp;
 use crate::tree::{
-    Attributes, BODY_WINDOW, Budget, FirstNames, FsTree, NodeKind, Part, TreeEntry, TreeError,
-    attribute_bytes, flags_not_carried, read_part, walk_contents,
+    Attributes, Budget, FirstNames, FsTree, NodeKind, Part, TreeEntry, TreeError, attribute_bytes,
+    body_window, flags_not_carried, read_part, walk_contents,
 };
 use crate::xattr::Xattr;
 
@@ -890,7 +890,7 @@ impl Extraction<'_> {
         // The window is a ceiling, not the size: most entries in a root filesystem are a few
         // hundred bytes, and a mebibyte zeroed for a tree of them is the cost of the tree
         // rather than of the largest file in it.
-        let window = usize::try_from(size).unwrap_or(usize::MAX).min(BODY_WINDOW);
+        let window = body_window(size);
         let mut buf = std::mem::take(&mut self.window);
         if buf.len() < window {
             buf.resize(window, 0);
@@ -1720,11 +1720,8 @@ fn times_of(meta: &Metadata) -> Timestamps {
 /// `utimensat` refuses outright. The excess is carried into the seconds, so the time set is
 /// the instant the two fields describe, and the time read back is compared with that instant.
 fn instant(t: Timestamp) -> (i64, u32) {
-    let carry = i64::from(t.nanos / Timestamp::NANOS_PER_SEC);
-    (
-        t.secs.saturating_add(carry),
-        t.nanos % Timestamp::NANOS_PER_SEC,
-    )
+    let Timestamp { secs, nanos } = t.normalized();
+    (secs, nanos)
 }
 
 /// One recorded time as the host takes it.

@@ -25,7 +25,7 @@
 //! may contain any byte — a newline included, which a binary `system.posix_acl_*`
 //! attribute naming user or group 10 routinely does.
 
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 
 use tar::{EntryType, Header};
 
@@ -34,6 +34,9 @@ use super::ArchiveError;
 /// The size of a tar block. Every header is one block and every body is padded to a
 /// multiple of one.
 const BLOCK: usize = 512;
+
+/// The most bytes of an archive one read takes in while its members are framed.
+const HEADER_WINDOW: usize = 32 * 1024;
 
 /// The byte range a tar header's checksum field occupies, which is summed as eight
 /// spaces when the checksum is computed.
@@ -154,6 +157,9 @@ pub(super) fn read_members_seeking<R: Read + Seek>(
 ) -> Result<Vec<Member>, ArchiveError> {
     let end = reader.seek(SeekFrom::End(0))?;
     reader.seek(SeekFrom::Start(0))?;
+    // One read of the archive takes in the headers of a run of small members, and a step that
+    // stays inside what was read keeps it.
+    let reader = BufReader::with_capacity(HEADER_WINDOW, reader);
     read_members_with(reader, move |r, size| {
         let offset = r.stream_position()?;
         // Bodies are padded to a whole block, and the padding is part of the framing:
@@ -163,12 +169,12 @@ pub(super) fn read_members_seeking<R: Read + Seek>(
         // one near the top of the range up to a block is not representable — and a
         // wrapped round-up would name a body of zero padded bytes, passing the bound
         // below that exists to reject exactly this member.
-        let next = size
+        let step = size
             .checked_next_multiple_of(BLOCK as u64)
-            .and_then(|padded| offset.checked_add(padded))
-            .filter(|&next| next <= end)
+            .filter(|&padded| offset.checked_add(padded).is_some_and(|next| next <= end))
+            .and_then(|padded| i64::try_from(padded).ok())
             .ok_or(ENDS_IN_A_BODY)?;
-        r.seek(SeekFrom::Start(next))?;
+        r.seek_relative(step)?;
         Ok(MemberBody::Range { offset, len: size })
     })
 }
