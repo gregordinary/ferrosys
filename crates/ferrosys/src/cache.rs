@@ -3,9 +3,11 @@
 //! Two readers return to blocks they have already read: the ext reader to its group
 //! descriptor and inode table blocks, which serve many inodes apiece, and the btrfs volume to
 //! its tree blocks, whose upper levels every descent passes through. FAT and exFAT return to a
-//! directory for each name looked for in it, and hold the names it was read to hold. One cache
-//! serves them all. Which blocks are worth holding, and what is made of one, stays with the
-//! caller; this keeps a bounded number of values under the address each was read from.
+//! directory for each name looked for in it, and hold the names it was read to hold. A btrfs
+//! read returns to a compressed extent for each part of it a caller asks for, and holds what
+//! the extent expands to. One cache serves them all. Which blocks are worth holding, and what
+//! is made of one, stays with the caller; this keeps a bounded number of values, each under
+//! the address it was read from or under whatever else tells it from the others.
 //!
 //! Every value it hands back was put there by a caller that read it the way an uncached read
 //! would have, and the source does not change under a reader, so nothing it holds goes stale.
@@ -16,21 +18,22 @@
 //! The slots are searched in order. At the few hundred a reader holds, a search costs less
 //! than the read of any one block it saves.
 
-/// At most `capacity` values, each under the address it was read from.
-pub(crate) struct BlockCache<V> {
-    slots: Vec<Slot<V>>,
+/// At most `capacity` values, each under a key of its own: the address it was read from, unless
+/// the caller names another type of key.
+pub(crate) struct BlockCache<V, K = u64> {
+    slots: Vec<Slot<V, K>>,
     capacity: usize,
     /// Counts accesses, so a slot's `used` orders the slots by recency.
     clock: u64,
 }
 
-struct Slot<V> {
-    key: u64,
+struct Slot<V, K> {
+    key: K,
     used: u64,
     value: V,
 }
 
-impl<V> BlockCache<V> {
+impl<V, K: Copy + PartialEq> BlockCache<V, K> {
     /// A cache of at most `capacity` values. Zero holds nothing, and every read goes to the
     /// source.
     pub(crate) const fn new(capacity: usize) -> Self {
@@ -49,7 +52,7 @@ impl<V> BlockCache<V> {
     }
 
     /// The value held under `key`, which becomes the most recently used.
-    pub(crate) fn get(&mut self, key: u64) -> Option<&V> {
+    pub(crate) fn get(&mut self, key: K) -> Option<&V> {
         self.clock += 1;
         let clock = self.clock;
         let slot = self.slots.iter_mut().find(|slot| slot.key == key)?;
@@ -61,7 +64,7 @@ impl<V> BlockCache<V> {
     /// full. A key is held once: a value put under a key the cache already holds takes the
     /// place of the one held, which is what a caller that read the address again, and judged
     /// what it held unfit for the question it was asking, puts back.
-    pub(crate) fn insert(&mut self, key: u64, value: V) {
+    pub(crate) fn insert(&mut self, key: K, value: V) {
         if self.capacity == 0 {
             return;
         }
@@ -128,6 +131,17 @@ mod tests {
         cache.insert(2, "two");
         assert_eq!(cache.get(1), Some(&"fresh"));
         assert_eq!(cache.get(2), Some(&"two"));
+    }
+
+    #[test]
+    fn a_key_is_whatever_tells_one_value_from_another() {
+        // An address alone does not say what was made of what is there.
+        let mut cache = BlockCache::new(2);
+        cache.insert((7_u64, "zlib"), "one");
+        cache.insert((7, "zstd"), "other");
+        assert_eq!(cache.get((7, "zlib")), Some(&"one"));
+        assert_eq!(cache.get((7, "zstd")), Some(&"other"));
+        assert_eq!(cache.get((8, "zlib")), None);
     }
 
     #[test]

@@ -355,7 +355,7 @@ impl Forge {
         short
     }
 
-    fn physical(&self, logical: u64) -> u64 {
+    pub fn physical(&self, logical: u64) -> u64 {
         assert!(
             (CHUNK_LOGICAL..CHUNK_LOGICAL + CHUNK_LENGTH).contains(&logical),
             "a forged block sits inside the one chunk"
