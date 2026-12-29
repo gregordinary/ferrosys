@@ -1246,10 +1246,13 @@ pub fn build_model(source: impl Source, config: ModelConfig) -> Result<FsModel, 
             file_type: FileType::Dir,
         });
 
-    // Non-hard-link entries first: they create the inodes hard links later reference.
+    // Non-hard-link entries first: they create the inodes hard links later reference. Each
+    // gives its content and its attributes up to the inode it creates, so a source holding
+    // its files in memory is held once.
+    let mut hard_links: Vec<Normalized> = Vec::new();
     let mut next_ino = config.first_user_inode;
     let mut lost_found_stated = false;
-    for n in &normalized {
+    for n in normalized {
         // `/lost+found` is there whatever the source says, and a source naming it says what its
         // own was: its metadata, as the root's entry gives the root's. Observed: the pinned
         // `mke2fs -d` gives inode 11 the mode, owner, times and attributes of the source's.
@@ -1260,6 +1263,7 @@ pub fn build_model(source: impl Source, config: ModelConfig) -> Result<FsModel, 
             });
         }
         if matches!(n.entry.kind, EntryKind::HardLink { .. }) {
+            hard_links.push(n);
             continue;
         }
         let path_key = key(&n.parts);
@@ -1300,27 +1304,11 @@ pub fn build_model(source: impl Source, config: ModelConfig) -> Result<FsModel, 
         if !lost.is_empty() {
             not_held.insert(ino, lost);
         }
-        // Every kind but a directory shares this leaf construction; a directory's
-        // content and link count are filled in during finalization.
-        let leaf = |mode: u16, content: Content| ModelInode {
-            number: ino,
-            mode,
-            uid: meta.uid,
-            gid: meta.gid,
-            links_count: 1,
-            atime: times.atime,
-            ctime: times.ctime,
-            mtime: times.mtime,
-            crtime: times.crtime,
-            xattrs: xattrs.clone(),
-            content,
-        };
-        match &n.entry.kind {
+        // The file type the entry's kind gives, the mode and link count beside it, and what
+        // the inode holds. A directory's content and link count are filled in during
+        // finalization.
+        let (mode, links_count, content) = match n.entry.kind {
             EntryKind::Directory => {
-                let mut dir = dir_inode(ino, 0o040000 | mode, times, xattrs.clone());
-                dir.uid = meta.uid;
-                dir.gid = meta.gid;
-                inodes.insert(ino, dir);
                 dirs.insert(
                     ino,
                     DirBuild {
@@ -1329,32 +1317,27 @@ pub fn build_model(source: impl Source, config: ModelConfig) -> Result<FsModel, 
                         path: n.entry.path.clone(),
                     },
                 );
+                (0o040000 | mode, 2, Content::Directory(Vec::new()))
             }
             EntryKind::File(content) => {
                 if matches!(content, FileContent::Declared { .. }) {
-                    return Err(ModelError::ContentsNotHeld {
-                        path: n.entry.path.clone(),
-                    });
+                    return Err(ModelError::ContentsNotHeld { path: n.entry.path });
                 }
                 // The length is known without reading, so a file the feature set cannot
                 // describe is refused here — naming its path — whether its bytes are in
                 // memory or still on the host.
                 validate_file_size(&n.entry.path, content.len(), &config)?;
-                inodes.insert(ino, leaf(0o100000 | mode, Content::File(content.clone())));
+                (0o100000 | mode, 1, Content::File(content))
             }
             EntryKind::Symlink(target) => {
                 if target.is_empty() {
-                    return Err(ModelError::EmptySymlinkTarget {
-                        path: n.entry.path.clone(),
-                    });
+                    return Err(ModelError::EmptySymlinkTarget { path: n.entry.path });
                 }
                 // The kernel reads a symlink target as a C string, stopping at the first
                 // NUL. A target with an embedded NUL is rejected rather than stored to be
                 // silently truncated on read — the same guard a directory component gets.
                 if target.contains(&0) {
-                    return Err(ModelError::SymlinkTargetHasNul {
-                        path: n.entry.path.clone(),
-                    });
+                    return Err(ModelError::SymlinkTargetHasNul { path: n.entry.path });
                 }
                 // A slow symlink stores its target in a data block that must hold a
                 // terminating NUL within the block, so the longest representable target
@@ -1362,46 +1345,48 @@ pub fn build_model(source: impl Source, config: ModelConfig) -> Result<FsModel, 
                 // would fill the block with no room for the NUL and e2fsck faults it.
                 if target.len() >= config.block_size as usize {
                     return Err(ModelError::SymlinkTargetTooLong {
-                        path: n.entry.path.clone(),
+                        path: n.entry.path,
                         len: target.len(),
                     });
                 }
                 let content = if target.len() < FAST_SYMLINK_MAX {
-                    Content::FastSymlink(target.clone())
+                    Content::FastSymlink(target)
                 } else {
-                    Content::SlowSymlink(target.clone())
+                    Content::SlowSymlink(target)
                 };
-                inodes.insert(ino, leaf(0o120777, content));
+                (0o120777, 1, content)
             }
             EntryKind::CharDevice { major, minor } => {
-                check_device(&n.entry.path, *major, *minor)?;
-                let content = Content::Device {
-                    major: *major,
-                    minor: *minor,
-                };
-                inodes.insert(ino, leaf(0o020000 | mode, content));
+                check_device(&n.entry.path, major, minor)?;
+                (0o020000 | mode, 1, Content::Device { major, minor })
             }
             EntryKind::BlockDevice { major, minor } => {
-                check_device(&n.entry.path, *major, *minor)?;
-                let content = Content::Device {
-                    major: *major,
-                    minor: *minor,
-                };
-                inodes.insert(ino, leaf(0o060000 | mode, content));
+                check_device(&n.entry.path, major, minor)?;
+                (0o060000 | mode, 1, Content::Device { major, minor })
             }
-            EntryKind::Fifo => {
-                inodes.insert(ino, leaf(0o010000 | mode, Content::Special));
-            }
-            EntryKind::Socket => {
-                inodes.insert(ino, leaf(0o140000 | mode, Content::Special));
-            }
+            EntryKind::Fifo => (0o010000 | mode, 1, Content::Special),
+            EntryKind::Socket => (0o140000 | mode, 1, Content::Special),
             EntryKind::HardLink { .. } => unreachable!("hard links handled in the second pass"),
-        }
+        };
+        let inode = ModelInode {
+            number: ino,
+            mode,
+            uid: meta.uid,
+            gid: meta.gid,
+            links_count,
+            atime: times.atime,
+            ctime: times.ctime,
+            mtime: times.mtime,
+            crtime: times.crtime,
+            xattrs,
+            content,
+        };
+        let file_type = inode.file_type();
+        inodes.insert(ino, inode);
         if lost_found {
             // It has its name in the root already.
             continue;
         }
-        let file_type = inodes[&ino].file_type();
         path_ino.insert(path_key, ino);
         dirs.get_mut(&parent_ino)
             .expect("parent verified to be a directory")
@@ -1417,10 +1402,7 @@ pub fn build_model(source: impl Source, config: ModelConfig) -> Result<FsModel, 
     // them all before resolving any, so a link that targets another link resolves
     // whichever order the two names sort in.
     let mut links: BTreeMap<Vec<u8>, &Normalized> = BTreeMap::new();
-    for n in &normalized {
-        if !matches!(n.entry.kind, EntryKind::HardLink { .. }) {
-            continue;
-        }
+    for n in &hard_links {
         let path_key = key(&n.parts);
         if path_ino.contains_key(&path_key) || links.contains_key(&path_key) {
             return Err(ModelError::Duplicate {
@@ -1773,6 +1755,28 @@ mod tests {
         let lf = &m.inodes[&LOST_FOUND_INO];
         assert_eq!(lf.mode, 0o040700);
         assert_eq!(lf.links_count, 2);
+    }
+
+    #[test]
+    fn a_files_content_moves_into_the_model() {
+        // Contents and attribute values a source holds in memory are the model's afterwards,
+        // where they were: a copy would hold every file of the source twice at once.
+        let content = vec![7u8; 1 << 16];
+        let held = content.as_ptr();
+        let src = TreeBuilder::new()
+            .file(b"/f".to_vec(), content, meta(0o644))
+            .symlink(b"/s".to_vec(), vec![b't'; 200], meta(0o777));
+        let m = model(src);
+        let file = m
+            .inodes
+            .values()
+            .find_map(|inode| match &inode.content {
+                Content::File(FileContent::Owned(bytes)) => Some(bytes),
+                _ => None,
+            })
+            .expect("the file's inode");
+        assert_eq!(file.len(), 1 << 16);
+        assert!(std::ptr::eq(file.as_ptr(), held));
     }
 
     #[test]
