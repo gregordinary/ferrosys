@@ -1088,6 +1088,8 @@ pub const fn ferrosys::Manifest::new(out: W) -> Self in impl<W: Write> ferrosys:
 pub const fn ferrosys::ManifestCheck::any_version(self) -> Self in impl<R: BufRead> ferrosys::ManifestCheck<R>
 pub const fn ferrosys::ManifestDifferences::is_empty(&self) -> bool
 pub const fn ferrosys::ManifestDifferences::lines(&self) -> u64
+pub const fn ferrosys::NodeKind::from_mode(mode: u16, size: u64, device: (u32, u32)) -> Option<Self>
+pub const fn ferrosys::NodeKind::mode_type(&self) -> u16
 pub const fn ferrosys::OpenOptions::base(self, base: u64) -> Self
 pub const fn ferrosys::OpenOptions::len(self, len: u64) -> Self
 pub const fn ferrosys::OpenOptions::limits(self, limits: Limits) -> Self
@@ -1122,8 +1124,7 @@ pub const fn ferrosys::fat::FatType::label(self) -> [u8; 8]
 pub const fn ferrosys::fat::FatType::max_clusters(self) -> u32
 pub const fn ferrosys::fat::FatType::min_clusters(self) -> u32
 pub const fn ferrosys::fat::FatType::of_cluster_count(clusters: u32) -> FatType
-pub const fn ferrosys::fat::FormatOptions::accept_all_loss(self) -> Self
-pub const fn ferrosys::fat::FormatOptions::accept_loss(self, property: Property) -> Self
+pub const fn ferrosys::fat::FormatOptions::accepted_loss(self, accepted: AcceptedLoss) -> Self
 pub const fn ferrosys::fat::FormatOptions::boot_code(self, boot_code: BootCode) -> Self
 pub const fn ferrosys::fat::FormatOptions::disk_geometry(self, disk_geometry: DiskGeometry) -> Self
 pub const fn ferrosys::fat::FormatOptions::label(self, label: VolumeLabel) -> Self
@@ -2082,7 +2083,7 @@ pub fn ferrosys::fat::FormatPlan::fidelity(&self) -> &FidelityReport
 pub fn ferrosys::fat::FormatPlan::fit(source: impl Source, options: FormatOptions, slack: Slack) -> Result<Self, FormatError>
 pub fn ferrosys::fat::FormatPlan::layout(&self) -> &FatLayout
 pub fn ferrosys::fat::FormatPlan::new(source: impl Source, volume_bytes: u64, options: FormatOptions) -> Result<Self, FormatError>
-pub fn ferrosys::fat::FormatPlan::write_to(&self, sink: impl Write + Seek) -> Result<FatLayout, FormatError>
+pub fn ferrosys::fat::FormatPlan::write_to(&self, sink: impl Write + Seek) -> Result<(), FormatError>
 pub fn ferrosys::fat::Image::as_bytes(&self) -> &[u8]
 pub fn ferrosys::fat::Image::fidelity(&self) -> &FidelityReport
 pub fn ferrosys::fat::Image::into_bytes(self) -> Vec<u8>
@@ -2115,7 +2116,7 @@ pub fn ferrosys::fat::ShortNameCharset::decode(self, name: &[u8]) -> Vec<u8>
 pub fn ferrosys::fat::VolumeLabel::from_bytes(name: &[u8]) -> Result<Self, LabelError>
 pub fn ferrosys::fat::VolumeLabel::new(name: &str) -> Result<Self, LabelError>
 pub fn ferrosys::fat::format(source: impl Source, volume_bytes: u64, options: FormatOptions) -> Result<Image, FormatError>
-pub fn ferrosys::fat::format_to(source: impl Source, volume_bytes: u64, options: FormatOptions, sink: impl Write + Seek) -> Result<FormatPlan, FormatError>
+pub fn ferrosys::fat::format_to(sink: impl Write + Seek, source: impl Source, volume_bytes: u64, options: FormatOptions) -> Result<FormatPlan, FormatError>
 pub fn ferrosys::fat::ondisk::BootSector::fat_sectors(&self) -> u32
 pub fn ferrosys::fat::ondisk::BootSector::read_from(buf: &[u8]) -> Result<Self, ParseError>
 pub fn ferrosys::fat::ondisk::BootSector::total_sectors(&self) -> u32
@@ -2144,6 +2145,7 @@ pub fn ferrosys::json::Object::end(self) in impl<'a> ferrosys::json::Object<'a>
 pub fn ferrosys::json::Object::i64(&mut self, key: &str, value: i64) in impl<'a> ferrosys::json::Object<'a>
 pub fn ferrosys::json::Object::new(out: &'a mut String) -> Self in impl<'a> ferrosys::json::Object<'a>
 pub fn ferrosys::json::Object::obj(&mut self, key: &str) -> Object<'_> in impl<'a> ferrosys::json::Object<'a>
+pub fn ferrosys::json::Object::or_null<T>(&mut self, key: &str, value: Option<T>, put: impl FnOnce(&mut Self, &str, T)) in impl<'a> ferrosys::json::Object<'a>
 pub fn ferrosys::json::Object::raw(&mut self, key: &str, value: &str) in impl<'a> ferrosys::json::Object<'a>
 pub fn ferrosys::json::Object::str(&mut self, key: &str, value: &str) in impl<'a> ferrosys::json::Object<'a>
 pub fn ferrosys::json::Object::strings(&mut self, key: &str, values: &[&str]) in impl<'a> ferrosys::json::Object<'a>

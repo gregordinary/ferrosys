@@ -8,6 +8,79 @@ While the version is below `1.0`, the minor version is the breaking axis: a
 breaking change bumps the minor, and the patch covers backward-compatible fixes and
 additions.
 
+## [0.12.0] - Unreleased
+
+Reading, scanning and extracting take less time and fewer reads in every family, most of all on
+btrfs and APFS. `--size auto` finds the smallest FAT volume for a tree, and an ext scan and a strict
+read hold a filesystem to two rules they let pass. The `ferrosys` command is a third smaller.
+
+A breaking release, and these are the changes a caller can see:
+
+- In the library, every family's `format_to` is `format_to(sink, source, size, options)` and
+  returns the plan it wrote. Every `FormatPlan::write_to` borrows the plan and returns nothing.
+- The FAT format options take `accepted_loss` with a set, as the exFAT ones do. `accept_loss` and
+  `accept_all_loss` are gone.
+- `format -t fat16 --size auto`, and the other FAT types, can give a smaller volume than 0.11.0
+  gives.
+- An APFS volume names the version that wrote it, `ferrosys (0.12.0)`. Every other image of a size
+  you name has the bytes 0.11.0 writes.
+- `ferrosys-ucd` gives functions where it gave constants.
+- `fat::TimeField` and `exfat::TimeField` are one type, at both paths.
+
+The minimum supported Rust version is 1.88, as before. `ferrosys` and `ferrosys-cli` move to `0.12.0`
+together, with `ferrosys-lzfse` `0.10.3` and `ferrosys-ucd` `0.10.0`.
+
+### Added
+
+- `NodeKind::from_mode` gives the kind of file a POSIX mode names, and `NodeKind::mode_type` the
+  file-type bits a kind has.
+- `btrfs::FormatPlan::slack` gives the blocks a plan reserves and does not spend.
+- `ext::FormatOptions` has an `accepted_loss` method beside its field, as the other families' options
+  have one.
+- `json::Object::or_null` writes a field that may have no value.
+
+### Changed
+
+- Reading a btrfs filesystem takes a third to a quarter of the processor time: a tree block is held
+  to its packing and key order once for each time it is read from the disk, and to what its parent
+  records on every visit. `inspect` of 30,000 files takes 0.10 s, from 0.54 s.
+- `inspect --data` verifies btrfs data that files or snapshots share once. Sixteen subvolumes that
+  share 600 MiB take 0.26 s, from 3.8 s. A fault in shared data is reported for every file that
+  has it, as before.
+- Reading a compressed btrfs or APFS file in small pieces decodes each part of it once. Reading
+  100 MiB of zlib on btrfs 4 KiB at a time takes 0.48 s, from 8.3 s.
+- Reading an APFS container takes less than half the processor time. A name of ASCII characters is
+  compared without the Unicode tables, and what an object map answered is held for the next search.
+- An ext or APFS format from an archive on the standard input holds one copy of each file's
+  contents. A 600 MB archive peaks at 606 MB of memory, from 1206 MB.
+- The ext writer writes adjacent blocks in one call of up to a mebibyte, and every family seeks
+  its output only where a write does not follow the one before it.
+- An ext scan reads each block of the inode tables once.
+- `--size auto` works out once what does not change with the size. On APFS it takes about the time
+  and memory a size you name does: 0.24 s for 30,000 files, from 1.96 s.
+- A FAT or exFAT file is read up to a mebibyte at a time where its clusters lie together, and one
+  read from its end asks the allocation table once for each link. Looking up many paths in a
+  directory reads the directory a few times and not once for each. A file's chain is read from the
+  table 8 KiB at a time, and a count of a volume's free clusters reads a mebibyte of it at a time.
+- An archive opened by name is read through a buffer. An archive of 60,000 small files takes about
+  1,900 reads for its headers, from 60,000.
+- A source whose hard links name one another in a chain, a layer that replaces many files, and a
+  btrfs file linked from many directories all take time in proportion to their number, and not to
+  its square.
+- The `ferrosys` command is 6.6 MB, from 10 MB, on 64-bit x86 Linux.
+
+### Fixed
+
+- `--size auto` for a FAT volume gives the smallest size that holds the tree. It passed over every
+  size below the one its automatic cluster size steps up at: 60,000 files of one byte took a FAT16
+  volume of 1.97 GB, and take one of 127 MB.
+- A FAT file is read by the sector. A read took the whole cluster, so one bad sector lost up to 64
+  of them to a caller recovering a file a sector at a time.
+- A strict read of an ext file refuses a mapping block that the file's block map names twice, as a
+  scan reports it.
+- A strict read of an ext filesystem refuses a root directory with an encryption flag that the
+  filesystem's features give no meaning, as it does for any other inode.
+
 ## [0.11.0] - 2026-12-29
 
 More is read from a damaged image, and what is in doubt is named. `extract` reads the files of an

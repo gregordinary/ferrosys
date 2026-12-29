@@ -4013,6 +4013,8 @@ pub const fn ferrosys::Manifest::new(out: W) -> Self in impl<W: Write> ferrosys:
 pub const fn ferrosys::ManifestCheck::any_version(self) -> Self in impl<R: BufRead> ferrosys::ManifestCheck<R>
 pub const fn ferrosys::ManifestDifferences::is_empty(&self) -> bool
 pub const fn ferrosys::ManifestDifferences::lines(&self) -> u64
+pub const fn ferrosys::NodeKind::from_mode(mode: u16, size: u64, device: (u32, u32)) -> Option<Self>
+pub const fn ferrosys::NodeKind::mode_type(&self) -> u16
 pub const fn ferrosys::OpenOptions::base(self, base: u64) -> Self
 pub const fn ferrosys::OpenOptions::len(self, len: u64) -> Self
 pub const fn ferrosys::OpenOptions::limits(self, limits: Limits) -> Self
@@ -4305,6 +4307,7 @@ pub const fn ferrosys::ext::FeatureSet::with_inode_size(self, inode_size: u16) -
 pub const fn ferrosys::ext::FileRange::is_empty(&self) -> bool
 pub const fn ferrosys::ext::FileRange::len(&self) -> u64
 pub const fn ferrosys::ext::FileRange::offset(&self) -> u64
+pub const fn ferrosys::ext::FormatOptions::accepted_loss(self, accepted: crate::fidelity::AcceptedLoss) -> Self
 pub const fn ferrosys::ext::FormatOptions::plan_request(&self, size_bytes: u64) -> PlanRequest
 pub const fn ferrosys::ext::HashSignedness::as_str(self) -> &'static str
 pub const fn ferrosys::ext::HashSignedness::from_flags(flags: u32) -> Option<Self>
@@ -4391,8 +4394,7 @@ pub const fn ferrosys::fat::FatType::label(self) -> [u8; 8]
 pub const fn ferrosys::fat::FatType::max_clusters(self) -> u32
 pub const fn ferrosys::fat::FatType::min_clusters(self) -> u32
 pub const fn ferrosys::fat::FatType::of_cluster_count(clusters: u32) -> FatType
-pub const fn ferrosys::fat::FormatOptions::accept_all_loss(self) -> Self
-pub const fn ferrosys::fat::FormatOptions::accept_loss(self, property: Property) -> Self
+pub const fn ferrosys::fat::FormatOptions::accepted_loss(self, accepted: AcceptedLoss) -> Self
 pub const fn ferrosys::fat::FormatOptions::boot_code(self, boot_code: BootCode) -> Self
 pub const fn ferrosys::fat::FormatOptions::disk_geometry(self, disk_geometry: DiskGeometry) -> Self
 pub const fn ferrosys::fat::FormatOptions::label(self, label: VolumeLabel) -> Self
@@ -7720,7 +7722,7 @@ pub fn ferrosys::apfs::VolumeRequest::contents(self, source: impl Source) -> Sel
 pub fn ferrosys::apfs::VolumeRequest::firmlinks(self, links: Firmlinks) -> Self
 pub fn ferrosys::apfs::VolumeRequest::root_snapshot(self, snapshot: RootSnapshot) -> Self
 pub fn ferrosys::apfs::format(source: impl Source, container_bytes: u64, options: FormatOptions) -> Result<Image, FormatError>
-pub fn ferrosys::apfs::format_to<W: Write + Seek>(sink: W, source: impl Source, container_bytes: u64, options: FormatOptions) -> Result<super::geometry::ApfsLayout, FormatError>
+pub fn ferrosys::apfs::format_to(sink: impl Write + Seek, source: impl Source, container_bytes: u64, options: FormatOptions) -> Result<FormatPlan, FormatError>
 pub fn ferrosys::apfs::ondisk::BootDriver::read_from(buf: &[u8]) -> Result<Self, ParseError>
 pub fn ferrosys::apfs::ondisk::BootDriver::write_to(&self, buf: &mut [u8])
 pub fn ferrosys::apfs::ondisk::CheckpointMap::read_from(block: &[u8]) -> Result<(Self, Vec<CheckpointMapping>), ParseError>
@@ -7829,7 +7831,8 @@ pub fn ferrosys::btrfs::FormatPlan::fidelity(&self) -> &FidelityReport
 pub fn ferrosys::btrfs::FormatPlan::fit(source: impl Source, options: FormatOptions, slack: crate::Slack) -> Result<Self, FormatError>
 pub fn ferrosys::btrfs::FormatPlan::layout(&self) -> &BtrfsLayout
 pub fn ferrosys::btrfs::FormatPlan::new(source: impl Source, volume_bytes: u64, options: FormatOptions) -> Result<Self, FormatError>
-pub fn ferrosys::btrfs::FormatPlan::write_to(&self, sink: impl Write + Seek) -> Result<Slack, FormatError>
+pub fn ferrosys::btrfs::FormatPlan::slack(&self) -> Slack
+pub fn ferrosys::btrfs::FormatPlan::write_to(&self, sink: impl Write + Seek) -> Result<(), FormatError>
 pub fn ferrosys::btrfs::Image::as_bytes(&self) -> &[u8]
 pub fn ferrosys::btrfs::Image::fidelity(&self) -> &FidelityReport
 pub fn ferrosys::btrfs::Image::into_bytes(self) -> Vec<u8>
@@ -7909,7 +7912,7 @@ pub fn ferrosys::btrfs::VolumeLabel::from_bytes(name: &[u8]) -> Result<Self, Lab
 pub fn ferrosys::btrfs::VolumeLabel::new(name: &str) -> Result<Self, LabelError>
 pub fn ferrosys::btrfs::block_sizes(request: &PlanRequest) -> Result<(u32, u32), GeometryError>
 pub fn ferrosys::btrfs::format(source: impl Source, volume_bytes: u64, options: FormatOptions) -> Result<Image, FormatError>
-pub fn ferrosys::btrfs::format_to<W: Write + Seek>(sink: W, source: impl Source, volume_bytes: u64, options: FormatOptions) -> Result<super::geometry::BtrfsLayout, FormatError>
+pub fn ferrosys::btrfs::format_to(sink: impl Write + Seek, source: impl Source, volume_bytes: u64, options: FormatOptions) -> Result<FormatPlan, FormatError>
 pub fn ferrosys::btrfs::ondisk::BlockGroupItem::read_from(buf: &[u8]) -> Result<Self, ParseError>
 pub fn ferrosys::btrfs::ondisk::BlockGroupItem::write_to(&self, buf: &mut [u8])
 pub fn ferrosys::btrfs::ondisk::ChecksumType::field(self, covered: &[u8]) -> [u8; 32]
@@ -8000,7 +8003,7 @@ pub fn ferrosys::exfat::FormatPlan::fidelity(&self) -> &FidelityReport
 pub fn ferrosys::exfat::FormatPlan::fit(source: impl Source, options: FormatOptions, slack: Slack) -> Result<Self, FormatError>
 pub fn ferrosys::exfat::FormatPlan::new(source: impl Source, volume_bytes: u64, options: FormatOptions) -> Result<Self, FormatError>
 pub fn ferrosys::exfat::FormatPlan::stages(&self) -> [Stage<'_>; 5]
-pub fn ferrosys::exfat::FormatPlan::write_to(&self, sink: impl Write + Seek) -> Result<ExfatLayout, FormatError>
+pub fn ferrosys::exfat::FormatPlan::write_to(&self, sink: impl Write + Seek) -> Result<(), FormatError>
 pub fn ferrosys::exfat::Image::as_bytes(&self) -> &[u8]
 pub fn ferrosys::exfat::Image::fidelity(&self) -> &FidelityReport
 pub fn ferrosys::exfat::Image::into_bytes(self) -> Vec<u8>
@@ -8032,7 +8035,7 @@ pub fn ferrosys::exfat::Stage::pieces(&self) -> Pieces<'p> in impl<'p> ferrosys:
 pub fn ferrosys::exfat::VolumeLabel::new(name: &str) -> Result<Self, LabelError>
 pub fn ferrosys::exfat::VolumeLabel::units(&self) -> &[u16]
 pub fn ferrosys::exfat::format(source: impl Source, volume_bytes: u64, options: FormatOptions) -> Result<Image, FormatError>
-pub fn ferrosys::exfat::format_to<W: Write + Seek>(sink: W, source: impl Source, volume_bytes: u64, options: FormatOptions) -> Result<FormatPlan, FormatError>
+pub fn ferrosys::exfat::format_to(sink: impl Write + Seek, source: impl Source, volume_bytes: u64, options: FormatOptions) -> Result<FormatPlan, FormatError>
 pub fn ferrosys::exfat::ondisk::AllocationBitmapEntry::read_from(buf: &[u8]) -> Result<Self, ParseError>
 pub fn ferrosys::exfat::ondisk::AllocationBitmapEntry::write_to(&self, buf: &mut [u8]) -> Result<(), ParseError>
 pub fn ferrosys::exfat::ondisk::DirEntry::read_from(buf: &[u8]) -> Result<Self, ParseError>
@@ -8130,7 +8133,7 @@ pub fn ferrosys::ext::FormatPlan::layout(&self) -> &Layout
 pub fn ferrosys::ext::FormatPlan::new(source: impl Source, size_bytes: u64, options: FormatOptions) -> Result<Self, FormatError>
 pub fn ferrosys::ext::FormatPlan::size_bytes(&self) -> u64
 pub fn ferrosys::ext::FormatPlan::used_inodes(&self) -> u32
-pub fn ferrosys::ext::FormatPlan::write_to(self, sink: impl Write + Seek) -> Result<Layout, FormatError>
+pub fn ferrosys::ext::FormatPlan::write_to(&self, sink: impl Write + Seek) -> Result<(), FormatError>
 pub fn ferrosys::ext::FsModel::root(&self) -> &ModelInode
 pub fn ferrosys::ext::FsModel::used_inode_count(&self) -> u32
 pub fn ferrosys::ext::HashSignedness::from_name(name: &str) -> Option<Self>
@@ -8239,7 +8242,7 @@ pub fn ferrosys::ext::extent::parse_node(buf: &[u8]) -> Result<ExtentNode, crate
 pub fn ferrosys::ext::extent::plan_tree(leaves: usize, inline_capacity: usize, node_capacity: usize) -> Result<TreeShape, ExtentError>
 pub fn ferrosys::ext::extent::write_node(node: &ExtentNode, eh_max: usize, buf: &mut [u8]) -> Result<(), ExtentError>
 pub fn ferrosys::ext::format(source: impl Source, size_bytes: u64, options: FormatOptions) -> Result<Image, FormatError>
-pub fn ferrosys::ext::format_to(source: impl Source, size_bytes: u64, options: FormatOptions, sink: impl Write + Seek) -> Result<crate::geometry::Layout, FormatError>
+pub fn ferrosys::ext::format_to(sink: impl Write + Seek, source: impl Source, size_bytes: u64, options: FormatOptions) -> Result<FormatPlan, FormatError>
 pub fn ferrosys::ext::hash::dir_hash(name: &[u8], version: HashVersion, signedness: HashSignedness, seed: &[u8; 16]) -> DirHash
 pub fn ferrosys::ext::incompat_name(bit: u32) -> Option<&'static str>
 pub fn ferrosys::ext::journal::build_superblock(params: &JournalParams) -> Vec<u8>
@@ -8295,7 +8298,7 @@ pub fn ferrosys::fat::FormatPlan::fidelity(&self) -> &FidelityReport
 pub fn ferrosys::fat::FormatPlan::fit(source: impl Source, options: FormatOptions, slack: Slack) -> Result<Self, FormatError>
 pub fn ferrosys::fat::FormatPlan::layout(&self) -> &FatLayout
 pub fn ferrosys::fat::FormatPlan::new(source: impl Source, volume_bytes: u64, options: FormatOptions) -> Result<Self, FormatError>
-pub fn ferrosys::fat::FormatPlan::write_to(&self, sink: impl Write + Seek) -> Result<FatLayout, FormatError>
+pub fn ferrosys::fat::FormatPlan::write_to(&self, sink: impl Write + Seek) -> Result<(), FormatError>
 pub fn ferrosys::fat::Image::as_bytes(&self) -> &[u8]
 pub fn ferrosys::fat::Image::fidelity(&self) -> &FidelityReport
 pub fn ferrosys::fat::Image::into_bytes(self) -> Vec<u8>
@@ -8328,7 +8331,7 @@ pub fn ferrosys::fat::ShortNameCharset::decode(self, name: &[u8]) -> Vec<u8>
 pub fn ferrosys::fat::VolumeLabel::from_bytes(name: &[u8]) -> Result<Self, LabelError>
 pub fn ferrosys::fat::VolumeLabel::new(name: &str) -> Result<Self, LabelError>
 pub fn ferrosys::fat::format(source: impl Source, volume_bytes: u64, options: FormatOptions) -> Result<Image, FormatError>
-pub fn ferrosys::fat::format_to(source: impl Source, volume_bytes: u64, options: FormatOptions, sink: impl Write + Seek) -> Result<FormatPlan, FormatError>
+pub fn ferrosys::fat::format_to(sink: impl Write + Seek, source: impl Source, volume_bytes: u64, options: FormatOptions) -> Result<FormatPlan, FormatError>
 pub fn ferrosys::fat::ondisk::BootSector::fat_sectors(&self) -> u32
 pub fn ferrosys::fat::ondisk::BootSector::read_from(buf: &[u8]) -> Result<Self, ParseError>
 pub fn ferrosys::fat::ondisk::BootSector::total_sectors(&self) -> u32
@@ -8357,6 +8360,7 @@ pub fn ferrosys::json::Object::end(self) in impl<'a> ferrosys::json::Object<'a>
 pub fn ferrosys::json::Object::i64(&mut self, key: &str, value: i64) in impl<'a> ferrosys::json::Object<'a>
 pub fn ferrosys::json::Object::new(out: &'a mut String) -> Self in impl<'a> ferrosys::json::Object<'a>
 pub fn ferrosys::json::Object::obj(&mut self, key: &str) -> Object<'_> in impl<'a> ferrosys::json::Object<'a>
+pub fn ferrosys::json::Object::or_null<T>(&mut self, key: &str, value: Option<T>, put: impl FnOnce(&mut Self, &str, T)) in impl<'a> ferrosys::json::Object<'a>
 pub fn ferrosys::json::Object::raw(&mut self, key: &str, value: &str) in impl<'a> ferrosys::json::Object<'a>
 pub fn ferrosys::json::Object::str(&mut self, key: &str, value: &str) in impl<'a> ferrosys::json::Object<'a>
 pub fn ferrosys::json::Object::strings(&mut self, key: &str, values: &[&str]) in impl<'a> ferrosys::json::Object<'a>

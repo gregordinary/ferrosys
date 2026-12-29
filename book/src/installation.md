@@ -14,7 +14,7 @@ or by editing `Cargo.toml`:
 
 ```toml
 [dependencies]
-ferrosys = "0.11"
+ferrosys = "0.12"
 ```
 
 It is pure Rust, and its features decide what gets compiled. The first five in the table below are
@@ -26,7 +26,7 @@ To add APFS, turn it on along with the decoders for the files a Mac compresses:
 
 ```toml
 [dependencies]
-ferrosys = { version = "0.11", features = ["apfs", "lzvn", "lzfse", "lzbitmap"] }
+ferrosys = { version = "0.12", features = ["apfs", "lzvn", "lzfse", "lzbitmap"] }
 ```
 
 If you turn the default features off, you only get the families that you list. A project that only
@@ -88,7 +88,7 @@ If you want some families and not others, turn the default features off and list
 
 ```toml
 [dependencies]
-ferrosys = { version = "0.11", default-features = false, features = ["ext", "tar"] }
+ferrosys = { version = "0.12", default-features = false, features = ["ext", "tar"] }
 ```
 
 With `default-features = false` and no families, you still get a working build. It has the parts
@@ -108,7 +108,7 @@ If you want the default families and both sources, add the two features:
 
 ```toml
 [dependencies]
-ferrosys = { version = "0.11", features = ["tar", "dir"] }
+ferrosys = { version = "0.12", features = ["tar", "dir"] }
 ```
 
 ### Feature unification
