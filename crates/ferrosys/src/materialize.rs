@@ -28,7 +28,7 @@ use crate::alloc::{AllocError, Allocator};
 use crate::crc32c::crc32c;
 use crate::csum as recipe;
 use crate::csum::{Checksummer, Crc32c, CsumScheme, NullCsum};
-use crate::dir::{DirBlock, DirBlockKind, DirError, DirLayout, HtreeDir, LinearDir};
+use crate::dir::{DirBlock, DirBlockKind, DirError, DirLayout, HtreeDir, LinearDir, empty_block};
 use crate::escape::hex;
 use crate::extent::{
     ExtentError, build_leaves, build_tree, node_capacity, plan_tree, tail_offset, write_node,
@@ -50,7 +50,7 @@ use crate::ondisk::{
     DirEntry, GroupDescriptor, Inode, InodeFlags, ParseError, SuperBlock, XATTR_CHECKSUM_OFFSET,
     encode_block, encode_device, encode_inline, extra_isize_for, get_u16, get_u32,
     orphan_entries_len, orphan_tail_bytes, put_u16, put_u32, split_for_storage,
-    superblock_checksum, write_dir_tail, write_dx_tail,
+    superblock_checksum, write_dx_tail,
 };
 use crate::sizing::Slack;
 use crate::source::{CONTENT_WINDOW, Source};
@@ -1761,9 +1761,14 @@ impl<'a, S: Sink> Writer<'a, S> {
                     let min_blocks = (16 * 1024usize)
                         .div_ceil(self.block_size)
                         .min(DIRECT_BLOCKS);
+                    let tail_len = if self.csum.scheme().writes_object_checksums() {
+                        DIR_TAIL_LEN
+                    } else {
+                        0
+                    };
                     while blocks.len() < min_blocks {
                         blocks.push(DirBlock {
-                            bytes: self.empty_dir_block(),
+                            bytes: empty_block(self.block_size, tail_len)?,
                             kind: DirBlockKind::Entries,
                         });
                     }
@@ -2073,28 +2078,6 @@ impl<'a, S: Sink> Writer<'a, S> {
             .csum
             .crc32c(recipe::inode_seed(&*self.csum, ino, 0), &buf[..tail]);
         put_u32(buf, tail, c);
-    }
-
-    /// A directory block holding no entries: one empty slot spanning the block up to
-    /// the reserved checksum tail. Used to pad a preallocated directory.
-    fn empty_dir_block(&self) -> Vec<u8> {
-        // The block reserves a checksum tail only under `metadata_csum`; without it the
-        // empty slot spans the whole block, as mke2fs writes a non-checksummed directory.
-        let tail_len = if self.csum.scheme().writes_object_checksums() {
-            DIR_TAIL_LEN
-        } else {
-            0
-        };
-        let usable = self.block_size - tail_len;
-        let mut block = vec![0u8; self.block_size];
-        put_u32(&mut block, 0, 0); // inode 0 — an unused slot
-        put_u16(&mut block, 4, usable as u16); // rec_len spans to the tail (or block end)
-        if tail_len != 0 {
-            // The tail slice is exactly DIR_TAIL_LEN, so this cannot fail.
-            write_dir_tail(&mut block[usable..usable + DIR_TAIL_LEN], 0)
-                .expect("tail slice is exactly DIR_TAIL_LEN");
-        }
-        block
     }
 
     /// Fill each directory block's reserved tail checksum. Under `metadata_csum` the

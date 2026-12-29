@@ -401,6 +401,22 @@ fn super_overhead(gdt_blocks: u32, reserved_gdt_blocks: u32) -> u64 {
     1 + u64::from(gdt_blocks) + u64::from(reserved_gdt_blocks)
 }
 
+/// Per-group table slots a flex block group of `members` groups reserves for each bitmap: one
+/// a member, and a full `flex_bg_size` where it has a single member.
+const fn flex_slots(members: u64, flex_bg_size: u32) -> u64 {
+    if members == 1 {
+        flex_bg_size as u64
+    } else {
+        members
+    }
+}
+
+/// Blocks the packed bitmaps and inode tables of a flex block group of `members` groups span, if
+/// nothing displaced them, each inode table being `inode_table_blocks` long.
+const fn flex_meta_span(members: u64, flex_bg_size: u32, inode_table_blocks: u64) -> u64 {
+    2 * flex_slots(members, flex_bg_size) + members * inode_table_blocks
+}
+
 impl Layout {
     /// Whether group `index` begins a flex block group.
     #[must_use]
@@ -414,28 +430,18 @@ impl Layout {
         (self.group_count - head).min(self.flex_bg_size)
     }
 
-    /// Number of per-group table slots reserved in a flex head. A flex block group
-    /// with a single member reserves a full [`flex_bg_size`](Self::flex_bg_size)
-    /// slots; otherwise it reserves one per member.
-    #[must_use]
-    fn flex_slots(&self, head: u32) -> u32 {
-        let members = self.flex_members(head);
-        if members == 1 {
-            self.flex_bg_size
-        } else {
-            members
-        }
-    }
-
     /// Blocks the packed bitmaps and inode tables of the flex block group headed by
     /// `head` span, if nothing displaced them. The tables are placed around the
     /// backup superblocks they meet, so this is the reservation the head needs, not
     /// the run they occupy.
     #[must_use]
     fn flex_meta_span(&self, head: u32) -> u64 {
-        let slots = u64::from(self.flex_slots(head));
         let members = u64::from(self.flex_members(head));
-        2 * slots + members * u64::from(self.inode_table_blocks)
+        flex_meta_span(
+            members,
+            self.flex_bg_size,
+            u64::from(self.inode_table_blocks),
+        )
     }
 
     /// The superblock-plus-descriptor overhead run at the start of group `index`, or
@@ -1178,12 +1184,7 @@ fn plan_groups(
                 // packed tables; a non-head group needs just its backup copy.
                 if last.is_multiple_of(flex_bg_size) {
                     let members = group_count - u64::from(last);
-                    let slots = if members == 1 {
-                        u64::from(flex_bg_size)
-                    } else {
-                        members
-                    };
-                    required += 2 * slots + members * itb;
+                    required += flex_meta_span(members, flex_bg_size, itb);
                 }
             } else {
                 // The block-mapped family places each group's own block bitmap, inode
@@ -1248,12 +1249,7 @@ fn plan_groups(
         // Group 0 heads the first flex block group and holds every member's packed
         // bitmaps and tables; a single-member flex reserves a full set of table slots.
         let g0_members = group_count_u64.min(u64::from(flex_bg_size));
-        let g0_slots = if g0_members == 1 {
-            u64::from(flex_bg_size)
-        } else {
-            g0_members
-        };
-        2 * g0_slots + g0_members * u64::from(inode_table_blocks)
+        flex_meta_span(g0_members, flex_bg_size, u64::from(inode_table_blocks))
     } else {
         // The block-mapped family: group 0 holds only its own block bitmap, inode
         // bitmap, and inode table.
@@ -1331,7 +1327,7 @@ fn plan_groups(
             // A flex block group reserves a slot per member for each bitmap, so the two
             // bitmap runs and the tables keep their relative positions even when a group
             // is displaced.
-            let slots = u64::from(layout.flex_slots(head));
+            let slots = flex_slots(u64::from(members), layout.flex_bg_size);
             let overhead = layout.super_overhead_region(head).map_or(0, |r| r.len);
             let mut cursor = (layout.groups[head as usize].start_block + overhead).max(placed_end);
 

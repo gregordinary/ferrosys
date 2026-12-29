@@ -152,6 +152,15 @@ fn close_block(
     Ok(())
 }
 
+/// A block holding no entries: one unused slot over all of it but the reserved tail (`tail_len`
+/// bytes, zero without `metadata_csum`). A directory given blocks before it has names for them
+/// is padded with these.
+pub(crate) fn empty_block(block_size: usize, tail_len: usize) -> Result<Vec<u8>, DirError> {
+    let mut block = vec![0u8; block_size];
+    close_block(&mut block, 0, block_size - tail_len, tail_len)?;
+    Ok(block)
+}
+
 /// Write `entries` — which must fit — into one block, closed by the reserved tail if
 /// this filesystem carries one (`tail_len` bytes, zero without `metadata_csum`).
 fn pack_one_block(
@@ -463,6 +472,19 @@ mod tests {
             version: HashVersion::HalfMd4,
             signedness: HashSignedness::Unsigned,
             checksums: true,
+        }
+    }
+
+    #[test]
+    fn a_block_of_no_entries_is_one_unused_slot_up_to_the_tail() {
+        for tail_len in [0, DIR_TAIL_LEN] {
+            let block = empty_block(BS, tail_len).unwrap();
+            let usable = BS - tail_len;
+            assert_eq!(block.len(), BS);
+            assert_eq!(block[..4], [0; 4]);
+            assert_eq!(block[4..6], (usable as u16).to_le_bytes());
+            assert!(block[6..usable].iter().all(|&byte| byte == 0));
+            assert_eq!(crate::ondisk::has_dir_tail(&block), tail_len != 0);
         }
     }
 

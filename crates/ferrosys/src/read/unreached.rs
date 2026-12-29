@@ -31,10 +31,10 @@ use std::io::{Read, Seek};
 use std::rc::Rc;
 
 use super::{
-    BG_INODE_UNINIT, Category, DirectoryMap, Entry, Names, PROJECT_QUOTA_OFFSET, Pending, Place,
-    Placed, ReadError, Reader, RecordFault, Records, WalkEntry, WalkFail, Whose,
-    index_count_offset, inline_dir_regions, inline_parent, is_dir, is_inline, is_symlink,
-    maps_data, names_a_file_type, not_found_or,
+    BG_INODE_UNINIT, DirectoryMap, Entry, Names, PROJECT_QUOTA_OFFSET, Pending, Place, Placed,
+    ReadError, Reader, RecordFault, Records, WalkEntry, WalkFail, Whose, index_count_offset,
+    inline_dir_regions, inline_parent, is_dir, is_inline, is_symlink, maps_data, names_a_file_type,
+    not_found_or,
 };
 use crate::extent::{ExtentNode, parse_node};
 use crate::fidelity::{Property, Synthesis};
@@ -133,12 +133,6 @@ struct Listed {
     names: Vec<Entry>,
 }
 
-/// Whether `err` is the source failing to be read, which says nothing of the filesystem and
-/// stops a read under either policy.
-pub(super) fn is_source(err: &ReadError) -> bool {
-    err.anomaly().category == Category::Source
-}
-
 impl<R: Read + Seek> Reader<R> {
     /// The inodes in use that no path from the root reaches, as a tree.
     ///
@@ -169,7 +163,7 @@ impl<R: Read + Seek> Reader<R> {
     pub(super) fn slot(&mut self, number: u32) -> Result<Slot, ReadError> {
         let raw = match self.inode_raw(number) {
             Ok(raw) => raw,
-            Err(e) if is_source(&e) => return Err(e),
+            Err(e) if e.is_source() => return Err(e),
             Err(e) => return Ok(Slot::Broken(e)),
         };
         if raw.iter().all(|&byte| byte == 0) {
@@ -273,7 +267,7 @@ impl<R: Read + Seek> Reader<R> {
             ..
         } = map;
         match fault {
-            Some(e) if is_source(&e) => return Err(e),
+            Some(e) if e.is_source() => return Err(e),
             Some(e) => self.pass_at(e, inode.number)?,
             None => {}
         }
@@ -283,7 +277,7 @@ impl<R: Read + Seek> Reader<R> {
             None => Default::default(),
             // An index that does not read is a block that does not, which the loop below meets.
             Some(_) => match self.directory_index_layout(&blocks, indexed) {
-                Err(e) if is_source(&e) => return Err(e),
+                Err(e) if e.is_source() => return Err(e),
                 Err(_) => (indexed, Default::default()),
                 Ok(layout) => layout,
             },
@@ -296,7 +290,7 @@ impl<R: Read + Seek> Reader<R> {
             }
             let block = match self.block(phys) {
                 Ok(block) => block,
-                Err(e) if is_source(&e) => return Err(e),
+                Err(e) if e.is_source() => return Err(e),
                 Err(e) => {
                     self.pass_at(e, inode.number)?;
                     continue;
@@ -562,13 +556,6 @@ impl Marks {
 }
 
 impl<R: Read + Seek> Reader<R> {
-    /// The groups the source has room for, and two more as a scan allows.
-    pub(super) fn groups_in_reach(&self) -> u32 {
-        let blocks = self.source_len() / self.block_size as u64;
-        let room = blocks / u64::from(self.sb.blocks_per_group.max(1)) + 2;
-        u64::from(self.group_count()).min(room) as u32
-    }
-
     /// Read each slot of the inode tables that may hold an inode a path leads to, and hand `held`
     /// every record that holds, with whether the group's bitmap marks it in use. Answers how many
     /// may have been in use and have no record that holds, each of which is kept as a deviation.
@@ -662,12 +649,12 @@ impl<R: Read + Seek> Reader<R> {
     fn group_marks(&mut self, group: u32) -> Result<Option<Marks>, ReadError> {
         let desc = match self.group_descriptor(group) {
             Ok(desc) => desc,
-            Err(e) if is_source(&e) => return Err(e),
+            Err(e) if e.is_source() => return Err(e),
             Err(e) => return self.pass(e).map(|()| None),
         };
         let bitmap_fault = match self.allocation_holds(group) {
             Ok(()) => None,
-            Err(e) if is_source(&e) => return Err(e),
+            Err(e) if e.is_source() => return Err(e),
             Err(e) => Some(e),
         };
         // The descriptor's flag and its count of the slots never given out are believed where
@@ -689,7 +676,7 @@ impl<R: Read + Seek> Reader<R> {
         }
         let numbers = match self.group_in_use_inodes(group) {
             Ok(numbers) => numbers,
-            Err(e) if is_source(&e) => return Err(e),
+            Err(e) if e.is_source() => return Err(e),
             Err(e) => {
                 self.pass(e)?;
                 return Ok(Some(Marks::Unknown { slots }));

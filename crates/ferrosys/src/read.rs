@@ -44,6 +44,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::rc::Rc;
 
 use crate::acl::Acl;
+use crate::alloc::{first_clear, set_bits, used_in_prefix};
 use crate::bad_ranges::Listed;
 use crate::csum::{Checksummer, Crc32c};
 use crate::extent::{ExtentNode, node_capacity, parse_node, tail_offset};
@@ -159,6 +160,18 @@ pub(crate) const RO_COMPAT_GDT_CSUM: u32 = 0x0000_0010;
 /// `bigalloc`: blocks are allocated in clusters of `2^(s_log_cluster_size - s_log_block_size)`
 /// blocks, and the block bitmap indexes clusters. A raw bit, as the ones above are.
 pub(crate) const RO_COMPAT_BIGALLOC: u32 = 0x0000_0200;
+
+/// How many blocks one bit of a block bitmap stands for in the filesystem `sb` describes: a
+/// cluster's under `bigalloc`, and one otherwise.
+fn blocks_per_cluster(sb: &SuperBlock) -> u64 {
+    if sb.feature_ro_compat & RO_COMPAT_BIGALLOC == 0 {
+        return 1;
+    }
+    1 << sb
+        .log_cluster_size
+        .saturating_sub(sb.log_block_size)
+        .min(30)
+}
 
 /// `large_dir`: a directory index may have two interior levels below its root, where one is
 /// the most without it. A raw bit, as the ones above are.
@@ -591,9 +604,8 @@ impl InodeUse {
             return Vec::new();
         };
         let first = u64::from(group) * u64::from(self.per_group) + 1;
-        (0..self.per_group as usize)
-            .filter(|i| bits[i / 8] & (1 << (i % 8)) != 0)
-            .map(|i| (first + i as u64) as u32)
+        set_bits(bits, u64::from(self.per_group))
+            .map(|i| (first + i) as u32)
             .collect()
     }
 
@@ -2682,24 +2694,29 @@ pub enum ReadError {
 crate::io::io_error!(ReadError);
 
 impl ReadError {
+    /// Whether this is the source failing to be read, which says nothing of the filesystem and
+    /// stops a read under either policy. A source that ended is an image cut short, and that is
+    /// a fault in it.
+    pub(crate) fn is_source(&self) -> bool {
+        matches!(self, ReadError::Io { kind, .. } if *kind != std::io::ErrorKind::UnexpectedEof)
+    }
+
     /// Classify this error as a typed [`Anomaly`]: its severity, subsystem, and
     /// location. A strict read fails on the first such anomaly; this projection is
     /// what a lenient read would collect instead.
     #[must_use]
     pub fn anomaly(&self) -> Anomaly {
         let (severity, category, location) = match self {
+            ReadError::Io { .. } if self.is_source() => {
+                (Severity::Structural, Category::Source, Location::default())
+            }
             // The source ended: the image is shorter than what it describes, which is a fault
             // in it, and nothing past that point could be parsed.
-            ReadError::Io {
-                kind: std::io::ErrorKind::UnexpectedEof,
-                ..
-            } => (
+            ReadError::Io { .. } => (
                 Severity::Structural,
                 Category::Superblock,
                 Location::default(),
             ),
-            // The source failed some other way, which says nothing about the image.
-            ReadError::Io { .. } => (Severity::Structural, Category::Source, Location::default()),
             ReadError::BadRange(_) => (Severity::Integrity, Category::Data, Location::default()),
             // A parse failure is reported against the object that failed to parse. The
             // structure name each `ParseError` carries is what names it; defaulting to
@@ -3768,7 +3785,7 @@ impl<R: Read + Seek> Reader<R> {
             match reader.journal_holds_transactions() {
                 Ok(holds) => reader.needs_recovery = holds,
                 Err(fault @ ReadError::BadRange(_)) => return Err(fault),
-                Err(fault) if fault.anomaly().category == Category::Source => return Err(fault),
+                Err(fault) if fault.is_source() => return Err(fault),
                 Err(fault) => {
                     let unread = ReadError::JournalUnread {
                         fault: Box::new(fault),
@@ -4054,15 +4071,7 @@ impl<R: Read + Seek> Reader<R> {
         let per_group_cap = 8 * block_size as u64;
         // Under `bigalloc` the block bitmap indexes clusters, so a group's blocks are its
         // bitmap's clusters times the blocks a cluster holds.
-        let blocks_cap = if sb.feature_ro_compat & RO_COMPAT_BIGALLOC != 0 {
-            per_group_cap
-                << sb
-                    .log_cluster_size
-                    .saturating_sub(sb.log_block_size)
-                    .min(30)
-        } else {
-            per_group_cap
-        };
+        let blocks_cap = per_group_cap * blocks_per_cluster(&sb);
         if sb.blocks_per_group == 0 || u64::from(sb.blocks_per_group) > blocks_cap {
             return Err(ReadError::Parse(ParseError::InvalidField {
                 structure: "superblock",
@@ -4922,18 +4931,15 @@ impl<R: Read + Seek> Reader<R> {
     }
 
     /// The first block of `group`.
-    fn group_start(&self, group: u32) -> Option<u64> {
-        offset_of(
-            u64::from(self.sb.first_data_block),
-            u64::from(group),
-            u64::from(self.sb.blocks_per_group),
-        )
+    fn group_start(&self, group: u32) -> u64 {
+        // Three 32-bit numbers, whose product and sum a 64-bit one always holds.
+        u64::from(self.sb.first_data_block) + u64::from(group) * u64::from(self.sb.blocks_per_group)
     }
 
     /// The block of a meta-group's descriptors that `group`, one of the three groups of it that
     /// hold one, holds.
     fn meta_group_block(&self, group: u32) -> Option<u64> {
-        self.group_start(group)?
+        self.group_start(group)
             .checked_add(u64::from(carries_superblock(group, &self.sb)))
     }
 
@@ -4970,7 +4976,7 @@ impl<R: Read + Seek> Reader<R> {
             .filter(|&g| !self.keeps_own_descriptors(g / per_block))
             .take(TABLES)
             .filter_map(|g| {
-                let table = self.group_start(g)?.checked_add(1)?;
+                let table = self.group_start(g).checked_add(1)?;
                 Some((table.checked_add(u64::from(meta_group))?, within))
             })
             .collect()
@@ -5099,7 +5105,7 @@ impl<R: Read + Seek> Reader<R> {
     ) -> Result<Option<Vec<u8>>, ReadError> {
         let raw = match self.descriptor_at(group, place) {
             Ok(raw) => raw,
-            Err(e) if e.anomaly().category == Category::Source => return Err(e),
+            Err(e) if e.is_source() => return Err(e),
             Err(_) => return Ok(None),
         };
         let desc = GroupDescriptor::read_from(&raw, self.desc_size())?;
@@ -5188,6 +5194,15 @@ impl<R: Read + Seek> Reader<R> {
         addressable.div_ceil(bpg).min(u64::from(u32::MAX)) as u32
     }
 
+    /// The groups the source has room for, and two more, for a group cut short at the end and
+    /// one the source stops before. A group past them has no block the source holds, so a group
+    /// count the superblock overstates is not what bounds a pass over the groups.
+    fn groups_in_reach(&self) -> u32 {
+        let blocks = self.source_len() / self.block_size as u64;
+        let room = blocks / u64::from(self.sb.blocks_per_group.max(1)) + 2;
+        u64::from(self.group_count()).min(room) as u32
+    }
+
     /// The bytes the source has for this filesystem: its length from
     /// [`base`](OpenOptions::base) on. The forensic scan uses it to bound how far it will
     /// look, so a superblock count field a bit-flip inflated cannot drive a loop past the
@@ -5227,15 +5242,22 @@ impl<R: Read + Seek> Reader<R> {
     /// [`uninit_flags_apply`](Self::uninit_flags_apply)); without one the bitmap is read as
     /// on any group. Bits past the group's inode count are padding, and a number past the
     /// filesystem's inode count is not an inode; both are ignored. Inodes are numbered
-    /// from one, so group `g`'s first is `g * inodes_per_group + 1`. The scan reads at
-    /// most one block of bitmap, so a hostile `inodes_per_group` cannot drive the bit
-    /// loop past the bytes that exist.
+    /// from one, so group `g`'s first is `g * inodes_per_group + 1`. At most one block of
+    /// bitmap is read, so a hostile `inodes_per_group` reaches no bit past the bytes that
+    /// exist.
     ///
     /// # Errors
     ///
     /// [`ReadError`] variants if the group descriptor or its inode bitmap cannot be
     /// read.
     fn group_in_use_inodes(&mut self, g: u32) -> Result<Vec<u32>, ReadError> {
+        self.inodes_marked(g).map(|(numbers, _)| numbers)
+    }
+
+    /// [`group_in_use_inodes`](Self::group_in_use_inodes), and whether the bitmap marks every
+    /// position past the group's last inode, as the format has it. A bitmap that is not read
+    /// leaves none unmarked.
+    fn inodes_marked(&mut self, g: u32) -> Result<(Vec<u32>, bool), ReadError> {
         let desc = self.group_descriptor(g)?;
         let unwritten = desc.flags & BG_INODE_UNINIT != 0 && self.uninit_flags_apply();
         // A copy's flag says that no driver had used the group when it was written. One may
@@ -5243,26 +5265,17 @@ impl<R: Read + Seek> Reader<R> {
         // is one a driver wrote, and the bitmap is then the driver's, whose every inode is in
         // use, sound or not. Where none holds, the block is whatever the device held.
         if unwritten && !self.is_earlier(g) {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), true));
         }
         let ipg = self.sb.inodes_per_group;
         let base = u64::from(g) * u64::from(ipg);
         let bmp = self.block(desc.inode_bitmap)?;
-        let mut out = Vec::new();
-        for i in 0..ipg {
-            let byte = (i / 8) as usize;
-            if byte >= bmp.len() {
-                break;
-            }
-            if bmp[byte] & (1u8 << (i % 8)) == 0 {
-                continue;
-            }
-            let number = base + u64::from(i) + 1;
-            if number > u64::from(self.sb.inodes_count) {
-                break;
-            }
-            out.push(number as u32);
-        }
+        let padded = first_clear(&bmp, u64::from(ipg)..bmp.len() as u64 * 8).is_none();
+        let mut out: Vec<u32> = set_bits(&bmp, u64::from(ipg))
+            .map(|bit| base + bit + 1)
+            .take_while(|&number| number <= u64::from(self.sb.inodes_count))
+            .map(|number| number as u32)
+            .collect();
         if unwritten {
             let mut used = false;
             for &number in &out {
@@ -5275,7 +5288,7 @@ impl<R: Read + Seek> Reader<R> {
                 out.clear();
             }
         }
-        Ok(out)
+        Ok((out, padded))
     }
 
     /// Whether inode `number`'s slot holds an inode a driver wrote, by the slot alone: one that
@@ -5801,7 +5814,7 @@ impl<R: Read + Seek> Reader<R> {
         }
         // The group spans `blocks_per_group` blocks from its first, and the last group is
         // cut short at the end of the filesystem.
-        let start = u64::from(self.sb.first_data_block) + u64::from(g) * bpg;
+        let start = self.group_start(g);
         let end = start.saturating_add(bpg).min(self.sb.blocks_count);
         let in_group = |block: u64| block >= start && block < end;
         for (what, block) in [
@@ -6081,7 +6094,7 @@ impl<R: Read + Seek> Reader<R> {
     fn index_node(&mut self, phys: u64) -> Result<Option<Vec<u8>>, ReadError> {
         match self.block(phys) {
             Ok(block) => Ok(Some(block)),
-            Err(e) if e.anomaly().category == Category::Source => Err(e),
+            Err(e) if e.is_source() => Err(e),
             Err(_) => Ok(None),
         }
     }
@@ -6168,8 +6181,6 @@ impl<R: Read + Seek> Reader<R> {
         // Bound the walk by the length the source reports, so a count field a bit-flip
         // inflated cannot drive a loop past the end of it.
         let source_len = self.source_len();
-        let block_size = self.block_size as u64;
-        let max_blocks = source_len / block_size;
         // And say so where the filesystem is longer than that.
         if let Some(fault) = self.source_short_fault() {
             anomalies.push(fault.anomaly());
@@ -6253,17 +6264,14 @@ impl<R: Read + Seek> Reader<R> {
 
         // Every group descriptor: that it reads, and its checksum. The group count is
         // capped at the groups the source can physically hold.
-        let bpg = u64::from(self.sb.blocks_per_group.max(1));
-        let group_bound = (max_blocks / bpg)
-            .saturating_add(2)
-            .min(u64::from(u32::MAX)) as u32;
+        let groups = self.groups_in_reach();
         let desc_size = self.desc_size();
         // The groups whose descriptors mark their inodes uninitialized, where a feature gives
         // the flag its meaning: a directory entry naming an inode in one is reported.
         let mut uninit_groups = HashSet::new();
         // The groups read from a copy of the descriptor table.
         let mut from_copies = 0u32;
-        for g in 0..self.group_count().min(group_bound) {
+        for g in 0..groups {
             if anomalies.is_full() {
                 break;
             }
@@ -6321,7 +6329,7 @@ impl<R: Read + Seek> Reader<R> {
         // What is in use, by the bitmaps, against what the descriptors count and what the
         // filesystem itself holds. Checked whether or not the image carries checksums, which
         // say that a bitmap is the one written and not that it is right.
-        let structures = self.scan_allocation(group_bound, has_csum, &mut anomalies);
+        let structures = self.scan_allocation(groups, has_csum, &mut anomalies);
 
         // Every in-use inode, taken from the inode bitmaps: that it reads, its checksum,
         // and its block mapping. Reading the bitmaps rather than assuming inodes run
@@ -6360,13 +6368,13 @@ impl<R: Read + Seek> Reader<R> {
         // does not read is reported where the walk reaches its group.
         let mut inode_use = InodeUse::new(self.sb.inodes_per_group);
         let mut bitmap_faults = HashMap::new();
-        for g in 0..self.group_count().min(group_bound) {
+        for g in 0..groups {
             if anomalies.is_full() {
                 break;
             }
-            match self.group_in_use_inodes(g) {
-                Ok(numbers) => {
-                    self.scan_inodes_in_use(g, &numbers, &mut anomalies);
+            match self.inodes_marked(g) {
+                Ok((numbers, padded)) => {
+                    self.scan_inodes_in_use(g, &numbers, padded, &mut anomalies);
                     inode_use.push(Some(&numbers));
                 }
                 Err(e) => {
@@ -6385,7 +6393,7 @@ impl<R: Read + Seek> Reader<R> {
             half: HashMap::new(),
             types: FileTypes::default(),
         };
-        'inodes: for g in 0..self.group_count().min(group_bound) {
+        'inodes: for g in 0..groups {
             if examined >= max_inodes {
                 parentage.references.whole = false;
                 break;
@@ -6974,11 +6982,10 @@ impl<R: Read + Seek> Reader<R> {
     /// block every file maps, which a scan does not hold.
     fn scan_allocation(
         &mut self,
-        group_bound: u32,
+        groups: u32,
         has_csum: bool,
         out: &mut Findings<Anomaly>,
     ) -> Structures {
-        let groups = self.group_count().min(group_bound);
         let mut placed = Vec::new();
         for g in 0..groups {
             let Ok(desc) = self.group_descriptor(g) else {
@@ -7033,19 +7040,16 @@ impl<R: Read + Seek> Reader<R> {
                     continue;
                 }
             };
-            let first = u64::from(self.sb.first_data_block)
-                + u64::from(g) * u64::from(self.sb.blocks_per_group);
+            let first = self.group_start(g);
             let last = first
                 .saturating_add(u64::from(self.sb.blocks_per_group))
                 .min(self.sb.blocks_count);
             let bits = u32::try_from((last - first).div_ceil(ratio))
                 .unwrap_or(u32::MAX)
                 .min(per_group);
-            let marked = |bit: u64| {
-                let byte = bitmap.get(usize::try_from(bit / 8).unwrap_or(usize::MAX));
-                byte.is_some_and(|byte| byte & (1 << (bit % 8)) != 0)
-            };
-            let free = (0..u64::from(bits)).filter(|&bit| !marked(bit)).count() as u32;
+            // A position past the block has no bit to mark it, and is free.
+            let held = bitmap.len() as u64 * 8;
+            let free = bits - used_in_prefix(&bitmap, u64::from(bits).min(held)) as u32;
             if free != desc.free_blocks_count && !self.is_earlier(g) {
                 out.push(
                     ReadError::GroupCount {
@@ -7057,7 +7061,7 @@ impl<R: Read + Seek> Reader<R> {
                     .anomaly(),
                 );
             }
-            if (u64::from(bits)..bitmap.len() as u64 * 8).any(|bit| !marked(bit)) {
+            if first_clear(&bitmap, u64::from(bits)..held).is_some() {
                 out.push(
                     ReadError::BitmapPadding {
                         group: g,
@@ -7066,10 +7070,11 @@ impl<R: Read + Seek> Reader<R> {
                     .anomaly(),
                 );
             }
-            let unmarked = structures
-                .within(first..last)
-                .flatten()
-                .find(|&block| !marked((block - first) / ratio));
+            let unmarked = structures.within(first..last).find_map(|run| {
+                let bits = (run.start - first) / ratio..(run.end - first).div_ceil(ratio);
+                let clear = first_clear(&bitmap, bits)?;
+                Some(run.start.max(first + clear * ratio))
+            });
             if let Some(index) = unmarked {
                 out.push(
                     ReadError::StructureMarkedFree {
@@ -7087,8 +7092,7 @@ impl<R: Read + Seek> Reader<R> {
     /// superblock and the descriptor table where it has one, and the bitmaps and the inode
     /// table its descriptor `desc` places.
     fn group_structures(&self, g: u32, desc: &GroupDescriptor) -> Vec<std::ops::Range<u64>> {
-        let start = u64::from(self.sb.first_data_block)
-            + u64::from(g) * u64::from(self.sb.blocks_per_group);
+        let start = self.group_start(g);
         let table = (u64::from(self.sb.inodes_per_group) * u64::from(self.sb.inode_size))
             .div_ceil(self.block_size as u64);
         let one = |block: u64| block..block.saturating_add(1);
@@ -7128,23 +7132,21 @@ impl<R: Read + Seek> Reader<R> {
         runs
     }
 
-    /// How many blocks one bit of a block bitmap stands for: a cluster's under `bigalloc`, and
-    /// one otherwise.
+    /// How many blocks one bit of a block bitmap stands for.
     fn cluster_blocks(&self) -> u64 {
-        if self.feature.ro_compat.bits() & RO_COMPAT_BIGALLOC == 0 {
-            return 1;
-        }
-        1 << self
-            .sb
-            .log_cluster_size
-            .saturating_sub(self.sb.log_block_size)
-            .min(30)
+        blocks_per_cluster(&self.sb)
     }
 
     /// Report where group `g`'s inode bitmap, which marks `numbers` in use, disagrees with the
-    /// descriptor's counts, marks free an inode the format keeps for itself, or leaves the bits
-    /// past the group's last inode clear.
-    fn scan_inodes_in_use(&mut self, g: u32, numbers: &[u32], out: &mut Findings<Anomaly>) {
+    /// descriptor's counts, marks free an inode the format keeps for itself, or, where it is not
+    /// `padded`, leaves a bit past the group's last inode clear.
+    fn scan_inodes_in_use(
+        &mut self,
+        g: u32,
+        numbers: &[u32],
+        padded: bool,
+        out: &mut Findings<Anomaly>,
+    ) {
         let Ok(desc) = self.group_descriptor(g) else {
             return;
         };
@@ -7205,12 +7207,7 @@ impl<R: Read + Seek> Reader<R> {
         if desc.flags & BG_INODE_UNINIT != 0 && applies {
             return;
         }
-        let Ok(bitmap) = self.block(desc.inode_bitmap) else {
-            return;
-        };
-        let clear = (per_group as usize..bitmap.len() * 8)
-            .any(|bit| bitmap[bit / 8] & (1 << (bit % 8)) == 0);
-        if clear {
+        if !padded {
             out.push(
                 ReadError::BitmapPadding {
                     group: g,
@@ -7966,10 +7963,7 @@ impl<R: Read + Seek> Reader<R> {
     /// [`ReadError::Io`] if the source fails.
     pub fn inode_allocation(&mut self, number: u32) -> Result<InodeAllocation, ReadError> {
         match self.allocation(number) {
-            Err(e)
-                if !matches!(e, ReadError::NoSuchInode { .. })
-                    && e.anomaly().category != Category::Source =>
-            {
+            Err(e) if !matches!(e, ReadError::NoSuchInode { .. }) && !e.is_source() => {
                 self.pass(e)?;
                 Ok(InodeAllocation::Unknown)
             }
@@ -7998,7 +7992,7 @@ impl<R: Read + Seek> Reader<R> {
         if fault.is_none() && self.feature.has_metadata_csum() {
             fault = match self.inode_bitmap_holds(group, &desc, &self.checksummer()) {
                 Ok(()) => None,
-                Err(e) if e.anomaly().category == Category::Source => return Err(e),
+                Err(e) if e.is_source() => return Err(e),
                 Err(e) => Some(e),
             };
         }
@@ -9957,7 +9951,7 @@ impl<R: Read + Seek> Reader<R> {
     /// policy reads on past `err`, which is kept as the attribute's. A source that failed is
     /// not the attribute's fault and stops the read whatever the policy.
     fn read_on_past_attribute(&mut self, err: ReadError, ino: u32) -> Result<(), ReadError> {
-        if err.anomaly().category == Category::Source {
+        if err.is_source() {
             return Err(err);
         }
         self.pass_as(anomaly_in_mapping(&err, ino, Category::Xattr), err)
@@ -10225,7 +10219,7 @@ impl<R: Read + Seek> Reader<R> {
     ) -> Result<(), ReadError> {
         self.hold_dir_map(map, inode, path)?;
         match map.fault.take() {
-            Some(fault) if fault.anomaly().category == Category::Source => Err(fault),
+            Some(fault) if fault.is_source() => Err(fault),
             // Every block the map names is listed, those past the size among them.
             Some(fault @ ReadError::SizeDisagreesWithMap { .. }) => self.pass(fault),
             Some(fault) => self.pass_names(
@@ -10321,7 +10315,7 @@ impl<R: Read + Seek> Reader<R> {
             }
             let block = match self.block(phys) {
                 Ok(block) => block,
-                Err(e) if e.anomaly().category == Category::Source => return Err(e),
+                Err(e) if e.is_source() => return Err(e),
                 Err(e) => {
                     self.pass_names(e, at(Some(phys)))?;
                     continue;
@@ -10497,7 +10491,7 @@ impl<R: Read + Seek> Reader<R> {
         } else if self.policy == ReadPolicy::Lenient && is_symlink(inode) {
             match self.read_symlink(inode) {
                 Ok(_) | Err(ReadError::Encrypted { .. }) => return Ok(true),
-                Err(e) if e.anomaly().category == Category::Source => return Err(e),
+                Err(e) if e.is_source() => return Err(e),
                 Err(e) => e,
             }
         } else {
@@ -11242,9 +11236,7 @@ impl<R: Read + Seek> crate::resolve::Resolve for Reader<R> {
             Ok(Indexed::Found(ino, recorded)) => Some((ino, recorded)),
             Ok(Indexed::Absent) if !lenient => None,
             Ok(Indexed::Absent | Indexed::Unusable) => self.find_listed(dir, name)?,
-            Err(e) if lenient && e.anomaly().category != Category::Source => {
-                self.find_listed(dir, name)?
-            }
+            Err(e) if lenient && !e.is_source() => self.find_listed(dir, name)?,
             Err(e) => return Err(e),
         };
         let Some((ino, recorded)) = found else {
@@ -11762,17 +11754,10 @@ impl<R: Read + Seek> FsTree for Reader<R> {
         for group in 0..self.group_count() {
             free += u64::from(self.group_descriptor(group)?.free_blocks_count);
         }
-        let shift = if self.feature.ro_compat.bits() & RO_COMPAT_BIGALLOC != 0 {
-            self.sb
-                .log_cluster_size
-                .saturating_sub(self.sb.log_block_size)
-                .min(30)
-        } else {
-            0
-        };
+        let cluster = self.cluster_blocks();
         Ok(Usage::new(
-            (self.block_size as u64) << shift,
-            self.sb.blocks_count.div_ceil(1 << shift),
+            self.block_size as u64 * cluster,
+            self.sb.blocks_count.div_ceil(cluster),
             free,
         ))
     }
@@ -18609,6 +18594,45 @@ mod tests {
             "both bitmaps of the group fault, so both are reported, got {:?}",
             report.anomalies()
         );
+    }
+
+    #[test]
+    fn a_scan_names_whichever_structure_block_a_bitmap_marks_free() {
+        // Two groups of 1 KiB blocks, whose bits number the blocks from one. Each block of each
+        // structure in turn is marked free, with the group's count agreeing, so its bit is the
+        // one thing that says so. The scan reads each inode bitmap once.
+        let mut options = opts_ext2();
+        options.feature = options.feature.with_block_size(1024);
+        let image = format(TreeBuilder::new(), 12 * MIB, options)
+            .unwrap()
+            .into_bytes();
+        let (source, reads) = Counting::new(image.clone());
+        let mut r = Reader::open(source).unwrap();
+        assert_eq!(r.group_count(), 2);
+        reads.borrow_mut().clear();
+        assert!(r.scan().is_clean());
+        for g in 0..2 {
+            let desc = r.group_descriptor(g).unwrap();
+            let at = desc.inode_bitmap * 1024;
+            let read = reads.borrow().iter().filter(|read| read.0 == at).count();
+            assert_eq!(read, 1, "group {g}");
+            let first = 1 + u64::from(g) * 8192;
+            for block in r.group_structures(g, &desc).into_iter().flatten() {
+                let mut bytes = image.clone();
+                let bit = (block - first) as usize;
+                bytes[desc.block_bitmap as usize * 1024 + bit / 8] &= !(1 << (bit % 8));
+                let count = 2048 + g as usize * 32 + 12;
+                let free = get_u16(&bytes, count) + 1;
+                put_u16(&mut bytes, count, free);
+                let report = Reader::open(std::io::Cursor::new(&bytes)).unwrap().scan();
+                let fault = ReadError::StructureMarkedFree {
+                    what: "block",
+                    index: block,
+                };
+                let named: Vec<_> = report.anomalies().iter().map(|a| &a.detail).collect();
+                assert_eq!(named, [&fault.to_string()], "{block}");
+            }
+        }
     }
 
     #[test]

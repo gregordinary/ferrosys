@@ -37,7 +37,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek};
 
-use super::unreached::{Slot, is_source};
+use super::unreached::Slot;
 use super::{
     BG_BLOCK_UNINIT, Location, MappedBlocks, Names, Place, ReadError, Reader, Structures, TreeWalk,
     Whose, anomaly_in_mapping, dir_block_checksum, is_dir, map_category, maps_data,
@@ -184,7 +184,7 @@ impl<R: Read + Seek> Reader<R> {
             // The pass over the inodes below names a descriptor that does not read.
             let desc = match self.group_descriptor(group) {
                 Ok(desc) => desc,
-                Err(e) if is_source(&e) => return Err(e),
+                Err(e) if e.is_source() => return Err(e),
                 Err(_) => {
                     unmarked.insert(group);
                     continue;
@@ -201,7 +201,7 @@ impl<R: Read + Seek> Reader<R> {
             };
             match held {
                 Ok(()) => {}
-                Err(e) if is_source(&e) => return Err(e),
+                Err(e) if e.is_source() => return Err(e),
                 Err(e) => {
                     self.pass(e)?;
                     unmarked.insert(group);
@@ -303,7 +303,7 @@ impl<R: Read + Seek> Reader<R> {
             )?;
         }
         match read {
-            Err(e) if is_source(&e) => Err(e),
+            Err(e) if e.is_source() => Err(e),
             Err(e) => self.pass_as(anomaly_in_mapping(&e, inode.number, map_category(inode)), e),
             Ok(()) => Ok(()),
         }

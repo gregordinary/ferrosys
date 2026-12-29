@@ -18,7 +18,7 @@
 
 use std::io::{Read, Seek, SeekFrom};
 
-use super::{Category, ReadError, Reader, SuperblockCopy, superblock_fault};
+use super::{ReadError, Reader, SuperblockCopy, superblock_fault};
 use crate::detect::DetectOptions;
 use crate::feature::Profile;
 use crate::io::{Bounded, offset_of};
@@ -166,7 +166,7 @@ pub fn superblock_copies<R: Read + Seek>(
         let (bytes, (superblock, feature, _), copy) =
             match Reader::superblock_copy_at(&mut src, base, offset) {
                 Ok(copy) => copy,
-                Err(e) if e.anomaly().category == Category::Source => {
+                Err(e) if e.is_source() => {
                     found.unread.push(offset);
                     continue;
                 }

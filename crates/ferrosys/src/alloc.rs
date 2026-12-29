@@ -296,7 +296,7 @@ impl Allocator {
 /// byte `i / 8` at position `i % 8` — the used-block count of a bitmap prefix. A whole
 /// byte is one `count_ones`; a partial final byte is masked to its low `n % 8` bits so
 /// nothing past position `n` is counted. `n` must not exceed `bits.len() * 8`.
-fn used_in_prefix(bits: &[u8], n: u64) -> u64 {
+pub(crate) fn used_in_prefix(bits: &[u8], n: u64) -> u64 {
     // `n` is bounded by the bitmap's own bit count, which the constructor already held to a
     // `usize`, so this narrowing cannot lose anything the slice below would then index past.
     let whole = (n / 8) as usize;
@@ -310,6 +310,37 @@ fn used_in_prefix(bits: &[u8], n: u64) -> u64 {
         used += u64::from((bits[whole] & mask).count_ones());
     }
     used
+}
+
+/// The first position in `range` that `bits` does not mark, numbered as [`used_in_prefix`]
+/// numbers them. One past the last byte is marked by nothing.
+pub(crate) fn first_clear(bits: &[u8], range: std::ops::Range<u64>) -> Option<u64> {
+    let mut at = range.start;
+    while at < range.end {
+        let byte = usize::try_from(at / 8).ok().and_then(|i| bits.get(i));
+        let Some(&byte) = byte else {
+            return Some(at);
+        };
+        let clear = !byte >> (at % 8);
+        if clear != 0 {
+            let found = at + u64::from(clear.trailing_zeros());
+            return (found < range.end).then_some(found);
+        }
+        at = (at / 8 + 1) * 8;
+    }
+    None
+}
+
+/// The positions among the first `n` that `bits` marks, in order, numbered as
+/// [`used_in_prefix`] numbers them.
+pub(crate) fn set_bits(bits: &[u8], n: u64) -> impl Iterator<Item = u64> + '_ {
+    let each = bits.iter().enumerate().filter(|&(_, &byte)| byte != 0);
+    each.flat_map(|(i, &byte)| {
+        (0..8)
+            .filter(move |bit| byte & (1 << bit) != 0)
+            .map(move |bit| i as u64 * 8 + bit)
+    })
+    .take_while(move |&at| at < n)
 }
 
 #[cfg(test)]
@@ -327,6 +358,32 @@ mod tests {
                 .grow(GrowReservation::UpTo(GROW_32G)),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn a_bitmap_read_by_bytes_says_what_each_of_its_bits_does() {
+        // Every range over bytes that are full, empty and in between, held to the bits asked one
+        // at a time. A position past the last byte is marked by nothing.
+        let bits = [0xff, 0xff, 0x7f, 0x00, 0x01, 0x80, 0xa5, 0xff];
+        let marked = |at: u64| {
+            bits.get((at / 8) as usize)
+                .is_some_and(|byte| byte & (1 << (at % 8)) != 0)
+        };
+        for end in 0..72 {
+            for start in 0..=end {
+                let expected = (start..end).find(|&at| !marked(at));
+                assert_eq!(first_clear(&bits, start..end), expected, "{start}..{end}");
+            }
+            let each: Vec<u64> = (0..end).filter(|&at| marked(at)).collect();
+            assert_eq!(set_bits(&bits, end).collect::<Vec<_>>(), each, "{end}");
+            if end <= 64 {
+                assert_eq!(used_in_prefix(&bits, end), each.len() as u64, "{end}");
+            }
+        }
+        assert_eq!(
+            first_clear(&bits, u64::MAX - 1..u64::MAX),
+            Some(u64::MAX - 1)
+        );
     }
 
     #[test]
