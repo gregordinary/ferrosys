@@ -56,17 +56,29 @@ const S_COUNT: u32 = 19 * N_COUNT;
 /// The form a name is compared and hashed as, or [`None`] for a name that is not UTF-8, which
 /// a volume holds only where something other than macOS wrote it.
 pub(crate) fn key(name: &[u8], fold: bool) -> Option<Vec<u32>> {
-    let text = std::str::from_utf8(name).ok()?;
+    // No ASCII character decomposes or combines, and the only ones that fold are the capitals,
+    // each to its small letter, so an ASCII name's form is read off its bytes.
+    if name.is_ascii() {
+        let folded = |b: &u8| if fold { b.to_ascii_lowercase() } else { *b };
+        return Some(name.iter().map(|b| u32::from(folded(b))).collect());
+    }
+    Some(form(std::str::from_utf8(name).ok()?, fold))
+}
+
+/// [`key`] of any text, by the tables.
+fn form(text: &str, fold: bool) -> Vec<u32> {
     let decomposed = decompose(text.chars().map(u32::from));
     if !fold {
-        return Some(decomposed);
+        return decomposed;
     }
-    let folded = decomposed.into_iter().flat_map(|cp| {
-        CASE_FOLDING
-            .binary_search_by_key(&cp, |(c, _)| *c)
-            .map_or_else(|_| vec![cp], |i| CASE_FOLDING[i].1.to_vec())
-    });
-    Some(decompose(folded))
+    let mut folded = Vec::with_capacity(decomposed.len());
+    for cp in decomposed {
+        match CASE_FOLDING.binary_search_by_key(&cp, |(c, _)| *c) {
+            Ok(i) => folded.extend_from_slice(CASE_FOLDING[i].1),
+            Err(_) => folded.push(cp),
+        }
+    }
+    decompose(folded.into_iter())
 }
 
 /// The hash a directory entry for a name of this form is stored by.
@@ -96,6 +108,14 @@ pub(crate) enum NameFault {
 
 /// Whether macOS creates `name` under Unicode `version`.
 pub(crate) fn check(name: &[u8], version: UnicodeVersion) -> Result<(), NameFault> {
+    // Every ASCII character is one UTF-16 unit, assigned in every version, and no noncharacter.
+    if name.is_ascii() {
+        return if name.len() > MAX_NAME_UNITS {
+            Err(NameFault::TooLong(name.len()))
+        } else {
+            Ok(())
+        };
+    }
     let text = std::str::from_utf8(name).map_err(|_| NameFault::NotUtf8)?;
     let units: usize = text.chars().map(char::len_utf16).sum();
     if units > MAX_NAME_UNITS {
@@ -194,6 +214,29 @@ mod tests {
             );
         }
         assert!(!same("Readme", "README", false));
+    }
+
+    #[test]
+    fn every_ascii_character_has_the_form_and_the_verdict_the_tables_give_it() {
+        // An ASCII name is answered from its bytes, so each character is held to the tables here:
+        // alone, and beside one of the other kind, since a form is of a whole name.
+        for byte in 0..=0x7Fu8 {
+            let cp = u32::from(byte);
+            assert_eq!(class(cp), 0, "{byte:#04x} is no combining mark");
+            assert!(!is_noncharacter(cp), "{byte:#04x}");
+            assert!(assigned_in(cp, (15, 0)), "{byte:#04x} is assigned");
+            for name in [vec![byte], vec![byte, b'Q', b'q'], vec![b'Q', byte, byte]] {
+                let text = std::str::from_utf8(&name).expect("ASCII");
+                for fold in [false, true] {
+                    assert_eq!(key(&name, fold), Some(form(text, fold)), "{name:?}, {fold}");
+                }
+            }
+        }
+        // Length is counted on either path: 255 units held, and one more refused as it is.
+        for version in [(16, 0), (17, 0)] {
+            assert_eq!(check(&[b'a'; 255], version), Ok(()));
+            assert_eq!(check(&[b'a'; 256], version), Err(NameFault::TooLong(256)));
+        }
     }
 
     #[test]
