@@ -146,6 +146,32 @@ fn a_file_read_a_sector_at_a_time_is_read_once() {
     }
 }
 
+#[test]
+fn counting_the_free_clusters_takes_a_few_long_reads_and_fails_where_one_sector_does() {
+    for (family, image) in volumes(&content(9_000)) {
+        // The last sector of the table a FAT counts, and of the bitmap an exFAT does, is found by
+        // the reads themselves.
+        let last;
+        with_reader!(family, image.clone(), |reader, asked| {
+            asked.borrow_mut().reads.clear();
+            let usage = reader.usage().expect("counted");
+            assert!(usage.free > 0 && usage.free < usage.total, "{family:?}");
+            let reads = &asked.borrow().reads;
+            assert!(reads.len() <= 4, "{family:?}: {} reads", reads.len());
+            let end = reads.iter().map(|&(at, len)| at + len as u64).max();
+            last = end.expect("a read") - 1;
+        });
+        with_reader!(family, image, |reader, asked| {
+            asked.borrow_mut().bad = last..last + 1;
+            let refused = reader.usage().expect_err("a sector of it does not read");
+            assert!(
+                refused.to_string().contains("the medium failed"),
+                "{refused}"
+            );
+        });
+    }
+}
+
 /// `image` with the entry of `/file` marked deleted, and nothing else changed.
 fn with_file_deleted(family: Family, mut image: Vec<u8>) -> Vec<u8> {
     let mut slots = image.as_chunks_mut::<32>().0.iter_mut();

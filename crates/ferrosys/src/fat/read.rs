@@ -94,7 +94,7 @@ use super::table;
 
 mod copies;
 mod deleted;
-use copies::{ListedEntries, table_batch_sectors};
+use copies::{ListedEntries, entry_among, table_batch_entries, table_batch_sectors};
 pub use deleted::Deleted;
 
 /// The subsystem a deviation was found in.
@@ -4648,31 +4648,46 @@ impl<R: Read + Seek> Reader<R> {
 
     /// Count what the table says of every cluster: free, and allocated with no chain in
     /// `reached` holding it. Without `reached`, nothing is counted lost.
+    ///
+    /// The table is read a batch of entries at a time. Where the source does not give a batch,
+    /// its entries are read one by one, and the count stops at the first that does not read.
     fn census(&mut self, reached: Option<&ClusterSet>) -> Census {
-        let bad = table::bad_cluster(self.layout.fat_type);
+        let fat_type = self.layout.fat_type;
+        let bad = table::bad_cluster(fat_type);
+        let batch = table_batch_entries(self.layout.bytes_per_sector);
         let mut census = Census {
             free: 0,
             lost: 0,
             first_lost: None,
             failed: None,
         };
-        for cluster in 2..self.layout.clusters + 2 {
-            let entry = match self.table_entry(cluster) {
-                Ok(entry) => entry,
-                Err(e) => {
-                    census.failed = Some(e);
-                    break;
+        let end = self.layout.clusters + 2;
+        let mut first = 2;
+        while first < end {
+            let count = batch.min(end - first);
+            let together = self.entries_together(first, count);
+            for cluster in first..first + count {
+                let held = together
+                    .as_deref()
+                    .and_then(|bytes| entry_among(fat_type, bytes, first, cluster));
+                let entry = match held.map_or_else(|| self.table_entry(cluster), Ok) {
+                    Ok(entry) => entry,
+                    Err(e) => {
+                        census.failed = Some(e);
+                        return census;
+                    }
+                };
+                if entry == table::FREE {
+                    census.free += 1;
+                    continue;
                 }
-            };
-            if entry == table::FREE {
-                census.free += 1;
-                continue;
+                if entry == bad || reached.is_none_or(|reached| reached.contains(cluster)) {
+                    continue;
+                }
+                census.lost += 1;
+                census.first_lost.get_or_insert(cluster);
             }
-            if entry == bad || reached.is_none_or(|reached| reached.contains(cluster)) {
-                continue;
-            }
-            census.lost += 1;
-            census.first_lost.get_or_insert(cluster);
+            first += count;
         }
         census
     }
@@ -4735,6 +4750,7 @@ impl<R: Read + Seek> Reader<R> {
 }
 
 /// What the table says of every cluster, counted once for a scan and for a volume's usage.
+#[cfg_attr(test, derive(PartialEq, Debug))]
 struct Census {
     /// The clusters it marks free.
     free: u32,
@@ -5449,6 +5465,54 @@ mod tests {
             // A sector index past the table entirely — which no bounded caller produces —
             // still asks for no second sector.
             assert_eq!(r.table_window_sectors(u32::MAX, end - 1), 1);
+        }
+    }
+
+    #[test]
+    fn a_count_of_the_table_read_together_is_the_count_of_each_entry() {
+        for (fat_type, image) in each_type() {
+            let layout = reader(&image).layout;
+            let table = at(&layout, layout.reserved_sectors);
+            let len = at(&layout, layout.fat_sectors);
+            let mut bytes = image.as_bytes().to_vec();
+            // Entries of every kind past the ones the writer laid down first, and three volumes:
+            // one whole, and two the source ends inside the table of, where a FAT12 entry is in
+            // the sectors on both sides.
+            for (n, byte) in bytes[table + 64..table + len].iter_mut().enumerate() {
+                *byte = (n as u32).wrapping_mul(0x9e37_79b1).to_be_bytes()[0] & 0x5f;
+            }
+            for held in [bytes.len(), table + 512, table + (len / 1024).max(2) * 512] {
+                let mut r = Reader::open_with(
+                    Cursor::new(&bytes[..held]),
+                    &OpenOptions::new().policy(ReadPolicy::Lenient),
+                )
+                .expect("open");
+                let reached = ClusterSet::new(r.layout.clusters);
+                let counted = r.census(Some(&reached));
+                let mut each = Census {
+                    free: 0,
+                    lost: 0,
+                    first_lost: None,
+                    failed: None,
+                };
+                for cluster in 2..r.layout.clusters + 2 {
+                    match r.table_entry(cluster) {
+                        Ok(table::FREE) => each.free += 1,
+                        Ok(entry) if entry == table::bad_cluster(fat_type) => {}
+                        Ok(_) => {
+                            each.lost += 1;
+                            each.first_lost.get_or_insert(cluster);
+                        }
+                        Err(e) => {
+                            each.failed = Some(e);
+                            break;
+                        }
+                    }
+                }
+                assert_eq!(counted.failed.is_some(), held < bytes.len(), "{fat_type:?}");
+                assert_eq!(counted, each, "{fat_type:?}, {held} bytes held");
+                assert!(counted.lost > 0 && counted.free > 0, "{fat_type:?}");
+            }
         }
     }
 

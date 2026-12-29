@@ -14,7 +14,7 @@
 use std::io::{Read, Seek};
 
 use crate::bad_ranges::BadRange;
-use crate::fat::table;
+use crate::fat::{FatType, table};
 use crate::io::read_exact_at;
 
 use super::{ReadError, Reader};
@@ -99,8 +99,7 @@ impl<R: Read + Seek> Reader<R> {
         // Entries 0 and 1 are no cluster's.
         let followed = second.last().is_some_and(|span| span.1 >= 2);
         self.listed_entries = ListedEntries { second, doubted };
-        let sectors = table_batch_sectors(self.layout.bytes_per_sector);
-        let batch = sectors * self.layout.bytes_per_sector / 4;
+        let batch = table_batch_entries(self.layout.bytes_per_sector);
         if followed && let Some(err) = self.second_differs(live, [&listed, &in_second], batch)? {
             let mut anomaly = err.anomaly();
             anomaly.detail = format!(
@@ -169,11 +168,7 @@ impl<R: Read + Seek> Reader<R> {
                     continue;
                 }
                 for cluster in clusters.clone() {
-                    let from = table::entry_offset(fat_type, cluster)
-                        - table::entry_offset(fat_type, clusters.start);
-                    let of = |bytes: &[u8]| {
-                        table::read_entry_at(fat_type, &bytes[from as usize..], cluster)
-                    };
+                    let of = |bytes: &[u8]| entry_among(fat_type, bytes, clusters.start, cluster);
                     if let (Some(held), Some(other)) = (of(&ours), of(&theirs))
                         && held != other
                     {
@@ -188,6 +183,24 @@ impl<R: Read + Seek> Reader<R> {
             }
         }
         Ok(None)
+    }
+
+    /// The bytes the entries for the `count` clusters from `first` are read from, in one read, for
+    /// [`entry_among`] to take each from, or `None` where they are to be read one at a time.
+    ///
+    /// One at a time is how a failure is placed at the entry that meets it, which a read of many
+    /// cannot say. So it is for a part of the table the source does not give whole, and for one
+    /// whose entries are not all read from the same copy.
+    pub(super) fn entries_together(&mut self, first: u32, count: u32) -> Option<Vec<u8>> {
+        let last = first.checked_add(count.checked_sub(1)?)?;
+        let one_copy = self.listed.is_empty()
+            || over(&self.listed_entries.second, first, last)
+                .next()
+                .is_none();
+        if !one_copy || last >= self.layout.max_table_entries() {
+            return None;
+        }
+        self.entries_bytes(self.active_fat(), first, count).ok()
     }
 
     /// The bytes copy `copy` of the table has the entries for the `count` clusters from `first` in,
@@ -270,6 +283,23 @@ impl<R: Read + Seek> Reader<R> {
         );
         Some((start + lo, hi - lo))
     }
+}
+
+/// The entry for `cluster` in `bytes`, which are the entries from the one for `first` on.
+pub(super) fn entry_among(
+    fat_type: FatType,
+    bytes: &[u8],
+    first: u32,
+    cluster: u32,
+) -> Option<u32> {
+    let from = table::entry_offset(fat_type, cluster) - table::entry_offset(fat_type, first);
+    table::read_entry_at(fat_type, bytes.get(from as usize..)?, cluster)
+}
+
+/// How many entries of the table are read at a time where many are, on a volume of
+/// `bytes_per_sector` bytes a sector: those of [`table_batch_sectors`], at the widest entry.
+pub(super) fn table_batch_entries(bytes_per_sector: u32) -> u32 {
+    table_batch_sectors(bytes_per_sector) * bytes_per_sector / 4
 }
 
 /// How many sectors of `bytes_per_sector` a comparison of two copies of the table reads of each at
