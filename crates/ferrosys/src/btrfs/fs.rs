@@ -41,6 +41,7 @@ use crate::cache::BlockCache;
 use crate::compress::Algorithm;
 use crate::fidelity::Synthesis;
 use crate::finding::{Deviation, Family, PassedDeviations, Severity};
+use crate::number_set::NumberSet;
 use crate::part::TreePart;
 use crate::policy::MAX_PATH;
 use crate::source::Metadata;
@@ -285,6 +286,92 @@ impl Stream {
             stored: item.disk_num_bytes,
             declared: item.ram_bytes,
             compression: item.compression.to_u8(),
+        }
+    }
+}
+
+/// What a pass over the data of every file has found sound: snapshots share their extents, and
+/// what one file's data is on the volume it is for each file that shares it.
+///
+/// Only what holds is kept. Data that does not is held to its checksum again for each file that
+/// reaches it, so each is named.
+struct Sound {
+    /// The sectors that match the checksum recorded for them, by number: a bit apiece, for those
+    /// a 32-bit number reaches. One past them is read each time.
+    sectors: NumberSet,
+    /// The streams that produce all their records declare, at most [`STREAMS`] of them. A record
+    /// that declares another length, or names another encoding, leads to another stream.
+    streams: HashSet<Stream>,
+}
+
+/// How many streams a pass keeps, which is those of 64 GiB of content in extents of the length
+/// the format compresses in.
+const STREAMS: usize = 1 << 19;
+
+impl Sound {
+    fn new() -> Self {
+        Self {
+            sectors: NumberSet::new(),
+            streams: HashSet::new(),
+        }
+    }
+
+    /// The number of the sector `logical` begins, or [`None`] where it begins none or one past
+    /// those kept.
+    fn number(logical: u64, sector: u64) -> Option<u32> {
+        logical
+            .is_multiple_of(sector)
+            .then_some(logical / sector)
+            .and_then(|number| u32::try_from(number).ok())
+    }
+
+    /// Add the whole sectors of `run`.
+    fn add(&mut self, run: std::ops::Range<u64>, sector: u64) {
+        let mut at = run.start;
+        while run.end - at >= sector {
+            if let Some(number) = Self::number(at, sector) {
+                self.sectors.insert(number);
+            }
+            at += sector;
+        }
+    }
+
+    /// Whether the sector at `logical` is held and lies inside a run ending at `end`. The end of
+    /// a run that stops inside a sector is read as it is, against a checksum of its own.
+    fn holds(&self, logical: u64, end: u64, sector: u64) -> bool {
+        end - logical >= sector
+            && Self::number(logical, sector).is_some_and(|number| self.sectors.contains(number))
+    }
+
+    /// Where the first sector of `run` that is not held begins, or the run's end.
+    fn first_unheld(&self, run: std::ops::Range<u64>, sector: u64) -> u64 {
+        let mut at = run.start;
+        while at < run.end && self.holds(at, run.end, sector) {
+            at += sector;
+        }
+        at
+    }
+
+    /// Where the first sector of `run` that is held begins, at most `window` bytes in, or the
+    /// run's end.
+    fn first_held(&self, run: std::ops::Range<u64>, sector: u64, window: u64) -> u64 {
+        let end = run.end.min(run.start.saturating_add(window));
+        let mut at = run.start;
+        while at < end && !self.holds(at, run.end, sector) {
+            at = at.saturating_add(sector);
+        }
+        at.min(end)
+    }
+
+    /// Whether the stream the regular extent of `item` leads to is held.
+    fn expands(&self, item: &FileExtentItem) -> bool {
+        self.streams.contains(&Stream::of(item))
+    }
+
+    /// Add the stream the regular extent of `item` leads to.
+    fn add_stream(&mut self, item: &FileExtentItem) {
+        if self.streams.len() < STREAMS {
+            self.streams.insert(Stream::of(item));
         }
     }
 }
@@ -2000,6 +2087,7 @@ impl<R: Read + Seek> Reader<R> {
             .iter()
             .map(|sub| (sub.id, sub.root, sub.root_dir))
             .collect();
+        let mut sound = data.then(Sound::new);
         'trees: for (tree, root, root_dir) in trees {
             let mut view = ViewState::new(tree, root_dir);
             let mut from = DiskKey::MIN;
@@ -2028,7 +2116,7 @@ impl<R: Read + Seek> Reader<R> {
                     break;
                 };
                 for (key, item) in &batch {
-                    self.view_item(&mut view, key, item, scan, data);
+                    self.view_item(&mut view, key, item, scan, sound.as_mut());
                 }
                 if held < VIEW_BATCH {
                     break;
@@ -2036,7 +2124,7 @@ impl<R: Read + Seek> Reader<R> {
                 from = last;
                 done = Some(last);
             }
-            self.close_object(&mut view, scan, data);
+            self.close_object(&mut view, scan, sound.as_mut());
         }
     }
 
@@ -2047,7 +2135,7 @@ impl<R: Read + Seek> Reader<R> {
         key: &DiskKey,
         data: &[u8],
         scan: &mut Scan,
-        verify: bool,
+        sound: Option<&mut Sound>,
     ) {
         // Only an id in the range the format numbers files in is a file's: a tree holds
         // records of its own bookkeeping under ids outside it.
@@ -2055,7 +2143,7 @@ impl<R: Read + Seek> Reader<R> {
             return;
         }
         if key.objectid != view.inode {
-            self.close_object(view, scan, verify);
+            self.close_object(view, scan, sound);
             view.begin(key.objectid, Coverage::new(&self.volume));
         }
         match key.kind {
@@ -2524,41 +2612,11 @@ impl<R: Read + Seek> Reader<R> {
         Ok(held)
     }
 
-    /// Expand every compressed extent of a regular file, as a read of the file would, and
-    /// throw the result away.
-    ///
-    /// A stream is covered by a checksum as any other bytes are, and a stream that does not
-    /// decode can be one its checksum covers perfectly. Expanding each is what a scan asked
-    /// to read data adds to holding the bytes to their checksums: whether what they are a
-    /// stream of is the file.
-    fn expand_every_stream(&mut self, node: &Node) -> Result<(), ReadError> {
-        for ExtentRecord { at, item, raw, .. } in self.extent_records(node, 0, u64::MAX)? {
-            let Some(Some(algorithm)) = decode::algorithm(item.compression) else {
-                continue;
-            };
-            if !algorithm.available() || item.is_hole() || item.kind == ExtentKind::Prealloc {
-                continue;
-            }
-            if item.kind.is_inline() {
-                let stored = item.inline_data(&raw)?;
-                let whole = self.expand(node, at, &item, algorithm, stored)?;
-                hold_expansion(node, at, &item, whole.produced)?;
-            } else if item.kind == ExtentKind::Regular
-                && item.disk_num_bytes <= decode::MAX_COMPRESSED
-            {
-                let mut stored = vec![0u8; item.disk_num_bytes as usize];
-                self.volume.read_at(item.disk_bytenr, &mut stored)?;
-                let whole = self.expand(node, at, &item, algorithm, &stored)?;
-                hold_expansion(node, at, &item, whole.produced)?;
-            }
-        }
-        Ok(())
-    }
-
     /// Finish with the object a pass has been reading: say which names were found and never
     /// listed, what the entries were recorded under, and, where asked, whether a file's bytes
-    /// are the bytes its checksums cover.
-    fn close_object(&mut self, view: &mut ViewState, scan: &mut Scan, verify: bool) {
+    /// are the bytes its checksums cover and each stream in them one the file can be read from.
+    /// `sound` is what that has found so far, where it is asked.
+    fn close_object(&mut self, view: &mut ViewState, scan: &mut Scan, sound: Option<&mut Sound>) {
         for (name, named) in &view.by_name {
             if !named.listed {
                 view.refused(
@@ -2609,7 +2667,7 @@ impl<R: Read + Seek> Reader<R> {
                 ),
             );
         }
-        if verify
+        if let Some(sound) = sound
             && let Some(item) = view.item
             && item.mode_type() == MODE_REG
         {
@@ -2619,10 +2677,7 @@ impl<R: Read + Seek> Reader<R> {
                 item,
                 stub: false,
             };
-            match self
-                .verify_data(&node)
-                .and_then(|()| self.expand_every_stream(&node))
-            {
+            match self.verify_and_expand(&node, sound) {
                 Ok(()) => {}
                 Err(
                     e @ (ReadError::DataChecksum { .. } | ReadError::MissingDataChecksum { .. }),
@@ -2804,69 +2859,212 @@ impl<R: Read + Seek> Reader<R> {
 
     /// [`verify_data`](Self::verify_data), once no copy is chosen by the listed ranges.
     fn verify_as_it_stands(&mut self, node: &Node) -> Result<(), ReadError> {
-        if !node.is_file() && !node.is_symlink() {
+        if !checksummed(node) || (!node.is_file() && !node.is_symlink()) {
             return Ok(());
         }
-        if !checksummed(node) {
-            return Ok(());
+        let (mut buf, mut sound) = (Vec::new(), Sound::new());
+        for record in self.extent_records(node, 0, u64::MAX)? {
+            if let Some(run) = self.verified_run(node, &record)? {
+                self.verify_run(node, run, &mut buf, &mut sound)?;
+            }
         }
-        let sector = u64::from(self.volume.superblock().sectorsize);
-        // A window at a time, so an extent of any length is read through a buffer of one size,
-        // which grows to the longest run the file has and serves every record.
-        let window = (VERIFY_WINDOW as u64).next_multiple_of(sector);
+        Ok(())
+    }
+
+    /// Verify a regular file as [`verify_data`](Self::verify_data) does, and expand each of its
+    /// compressed extents as a read of the file would, passing over what `sound` holds and
+    /// adding to it.
+    ///
+    /// A stream is covered by a checksum as any other bytes are, and a stream that does not
+    /// decode can be one its checksum covers perfectly. Expanding each is what a scan asked to
+    /// read data adds to holding the bytes to their checksums: whether what they are a stream of
+    /// is the file.
+    ///
+    /// A checksum that fails is what is wrong with the file wherever it is, so a stream that
+    /// fails ahead of it is said only where every checksum holds.
+    fn verify_and_expand(&mut self, node: &Node, sound: &mut Sound) -> Result<(), ReadError> {
         let mut buf = Vec::new();
-        let records = self.extent_records(node, 0, u64::MAX)?;
-        for ExtentRecord { at, item, .. } in records {
-            if item.kind.is_inline() || item.is_hole() || item.kind == ExtentKind::Prealloc {
+        let mut expanded = Ok(());
+        for record in self.extent_records(node, 0, u64::MAX)? {
+            let ExtentRecord { at, ref item, .. } = record;
+            let algorithm = decode::algorithm(item.compression)
+                .flatten()
+                .filter(|algorithm| algorithm.available())
+                .filter(|_| !item.is_hole() && item.kind != ExtentKind::Prealloc);
+            // The stream this record leads to, where it is to be expanded and lies in an extent.
+            let stream = (item.kind == ExtentKind::Regular
+                && item.disk_num_bytes <= decode::MAX_COMPRESSED
+                && !sound.expands(item))
+            .then_some(algorithm)
+            .flatten();
+            // Whether `buf` holds the stream, which is one read for both questions.
+            let mut held = false;
+            if checksummed(node)
+                && let Some(run) = self.verified_run(node, &record)?
+            {
+                if stream.is_some() {
+                    held = self.verify_whole(node, run, &mut buf, sound)?;
+                } else {
+                    self.verify_run(node, run, &mut buf, sound)?;
+                }
+            }
+            if expanded.is_err() {
                 continue;
             }
-            if item.kind != ExtentKind::Regular {
-                return Err(ReadError::BadExtent {
-                    tree: node.tree,
-                    inode: node.inode,
-                    at,
-                    fault: "the record is of a shape this reader does not define",
-                });
-            }
-            // The sectors this record's bytes are read from. A compressed extent is one stream,
-            // so every byte a record reads depends on the whole of it, and the whole extent is
-            // checked. An uncompressed record reads its own share, from its offset for its
-            // length, and that share is what holds checksums: a write into part of a
-            // preallocated extent leaves a regular record over the written sectors, which
-            // carry checksums, and preallocated records over the rest, which do not.
-            let bad = || ReadError::BadExtent {
-                tree: node.tree,
-                inode: node.inode,
-                at,
-                fault: "the extent's address runs past the end of the address space",
-            };
-            let (from, len) = if item.compression == super::ondisk::Compression::None {
-                let first = item.offset - item.offset % sector;
-                let last = item
-                    .offset
-                    .checked_add(item.num_bytes)
-                    .and_then(|end| end.checked_next_multiple_of(sector))
-                    .ok_or_else(bad)?
-                    .min(item.disk_num_bytes.max(first));
-                (first, last - first)
-            } else {
-                (0, item.disk_num_bytes)
-            };
-            let mut logical = item.disk_bytenr.checked_add(from).ok_or_else(bad)?;
-            let end = logical.checked_add(len).ok_or_else(bad)?;
-            while logical < end {
-                let take = (end - logical).min(window) as usize;
-                if buf.len() < take {
-                    buf.resize(take, 0);
+            expanded = match (stream, algorithm) {
+                (Some(algorithm), _) => {
+                    let read = if held {
+                        Ok(())
+                    } else {
+                        buf.resize(item.disk_num_bytes as usize, 0);
+                        self.volume.read_at(item.disk_bytenr, &mut buf)
+                    };
+                    read.and_then(|()| self.expand_stream(node, &record, algorithm, &buf, sound))
                 }
-                self.volume.read_at(logical, &mut buf[..take])?;
-                match self.unvouched(node, logical, &buf[..take], 1)?.pop() {
-                    Some((_, Recorded::Unread(e))) => return Err(e),
-                    Some((first, _)) => return Err(first.refusal()),
-                    None => {}
-                }
-                logical += take as u64;
+                (None, Some(algorithm)) if item.kind.is_inline() => item
+                    .inline_data(&record.raw)
+                    .map_err(ReadError::from)
+                    .and_then(|stored| self.expand(node, at, item, algorithm, stored))
+                    .and_then(|whole| hold_expansion(node, at, item, whole.produced)),
+                _ => Ok(()),
+            };
+        }
+        expanded
+    }
+
+    /// Expand `stored`, the stream of the regular extent `record` leads to, and add it to
+    /// `sound` where it produces all the record declares.
+    fn expand_stream(
+        &mut self,
+        node: &Node,
+        record: &ExtentRecord,
+        algorithm: Algorithm,
+        stored: &[u8],
+        sound: &mut Sound,
+    ) -> Result<(), ReadError> {
+        let ExtentRecord { at, ref item, .. } = *record;
+        let whole = self.expand(node, at, item, algorithm, stored)?;
+        hold_expansion(node, at, item, whole.produced)?;
+        // One that stops short holds for this file, and may not for another.
+        if whole.produced as u64 == item.ram_bytes {
+            sound.add_stream(item);
+        }
+        Ok(())
+    }
+
+    /// The run of the volume that `record`'s bytes are read from, whole sectors of it, or
+    /// [`None`] where the record leads to nothing that has a checksum.
+    fn verified_run(
+        &self,
+        node: &Node,
+        record: &ExtentRecord,
+    ) -> Result<Option<std::ops::Range<u64>>, ReadError> {
+        let ExtentRecord { at, ref item, .. } = *record;
+        if item.kind.is_inline() || item.is_hole() || item.kind == ExtentKind::Prealloc {
+            return Ok(None);
+        }
+        let bad = |fault| ReadError::BadExtent {
+            tree: node.tree,
+            inode: node.inode,
+            at,
+            fault,
+        };
+        if item.kind != ExtentKind::Regular {
+            return Err(bad("the record is of a shape this reader does not define"));
+        }
+        // The sectors this record's bytes are read from. A compressed extent is one stream,
+        // so every byte a record reads depends on the whole of it, and the whole extent is
+        // checked. An uncompressed record reads its own share, from its offset for its
+        // length, and that share is what holds checksums: a write into part of a
+        // preallocated extent leaves a regular record over the written sectors, which
+        // carry checksums, and preallocated records over the rest, which do not.
+        let past = || bad("the extent's address runs past the end of the address space");
+        let sector = u64::from(self.volume.superblock().sectorsize);
+        let (from, len) = if item.compression == super::ondisk::Compression::None {
+            let first = item.offset - item.offset % sector;
+            let last = item
+                .offset
+                .checked_add(item.num_bytes)
+                .and_then(|end| end.checked_next_multiple_of(sector))
+                .ok_or_else(past)?
+                .min(item.disk_num_bytes.max(first));
+            (first, last - first)
+        } else {
+            (0, item.disk_num_bytes)
+        };
+        let from = item.disk_bytenr.checked_add(from).ok_or_else(past)?;
+        let to = from.checked_add(len).ok_or_else(past)?;
+        Ok(Some(from..to))
+    }
+
+    /// Hold the bytes of `run` to the checksum tree for the file `node`, but for the sectors
+    /// `sound` holds, and add those that hold to it.
+    ///
+    /// They are read a window at a time, so a run of any length goes through a `buf` of one
+    /// size, which grows to the longest it is asked for and serves every run of a file.
+    fn verify_run(
+        &mut self,
+        node: &Node,
+        run: std::ops::Range<u64>,
+        buf: &mut Vec<u8>,
+        sound: &mut Sound,
+    ) -> Result<(), ReadError> {
+        let sector = u64::from(self.volume.superblock().sectorsize);
+        let window = (VERIFY_WINDOW as u64).next_multiple_of(sector);
+        let mut logical = run.start;
+        while logical < run.end {
+            let unread = sound.first_unheld(logical..run.end, sector);
+            let to = sound.first_held(unread..run.end, sector, window);
+            if unread < to {
+                buf.resize((to - unread) as usize, 0);
+                self.volume.read_at(unread, buf)?;
+                self.hold_to_checksums(node, unread, buf, sound)?;
             }
+            logical = to;
+        }
+        Ok(())
+    }
+
+    /// Fill `buf` with the whole of `run`, which is short, and hold it to the checksum tree as
+    /// [`verify_run`](Self::verify_run) does. Answers whether it was read: a run of nothing is
+    /// not.
+    fn verify_whole(
+        &mut self,
+        node: &Node,
+        run: std::ops::Range<u64>,
+        buf: &mut Vec<u8>,
+        sound: &mut Sound,
+    ) -> Result<bool, ReadError> {
+        if run.is_empty() {
+            return Ok(false);
+        }
+        let sector = u64::from(self.volume.superblock().sectorsize);
+        buf.resize((run.end - run.start) as usize, 0);
+        self.volume.read_at(run.start, buf)?;
+        if sound.first_unheld(run.clone(), sector) < run.end {
+            self.hold_to_checksums(node, run.start, buf, sound)?;
+        }
+        Ok(true)
+    }
+
+    /// Hold `bytes`, read from `logical`, to the checksum tree, and add their sectors to `sound`
+    /// where each holds and finding that out met nothing wrong on the way.
+    fn hold_to_checksums(
+        &mut self,
+        node: &Node,
+        logical: u64,
+        bytes: &[u8],
+        sound: &mut Sound,
+    ) -> Result<(), ReadError> {
+        let met = self.volume.passed_deviations().met();
+        match self.unvouched(node, logical, bytes, 1)?.pop() {
+            Some((_, Recorded::Unread(e))) => return Err(e),
+            Some((first, _)) => return Err(first.refusal()),
+            None => {}
+        }
+        if self.volume.passed_deviations().met() == met {
+            let sector = u64::from(self.volume.superblock().sectorsize);
+            sound.add(logical..logical + bytes.len() as u64, sector);
         }
         Ok(())
     }
@@ -7164,15 +7362,19 @@ mod tests {
         assert_eq!(&middle, &want[20..28]);
     }
 
-    /// A filesystem of files sharing one compressed extent, [`ZLIB_STREAM`], whose records say
-    /// it expands to a sector: each is its name, its length, and its inode's flags. The checksum
-    /// tree vouches for `vouched`.
+    /// A file of [`a_filesystem_sharing_a_stream`]: its name, its length, its inode's flags, and
+    /// how much its record covers and says the extent expands to.
     #[cfg(feature = "zlib")]
-    fn a_filesystem_sharing_a_stream(files: &[(&[u8], u64, InodeFlags)], vouched: &[u8]) -> Forge {
+    type Sharer<'a> = (&'a [u8], u64, InodeFlags, u64);
+
+    /// A filesystem of files sharing one compressed extent, [`ZLIB_STREAM`]. The checksum tree
+    /// vouches for `vouched`.
+    #[cfg(feature = "zlib")]
+    fn a_filesystem_sharing_a_stream(files: &[Sharer<'_>], vouched: &[u8]) -> Forge {
         let mut items = Vec::new();
-        for (n, &(name, size, flags)) in files.iter().enumerate() {
+        for (n, &(name, size, flags, declared)) in files.iter().enumerate() {
             let id = 257 + n as u64;
-            let mut inode = inode_holding(MODE_REG | 0o644, size, 4096, 1);
+            let mut inode = inode_holding(MODE_REG | 0o644, size, declared, 1);
             inode[64] = flags.bits() as u8;
             items.push((DiskKey::new(id, ItemType::INODE_ITEM, 0), inode));
             let mut record = addressed_extent(
@@ -7180,9 +7382,9 @@ mod tests {
                 DATA_AT,
                 ZLIB_STREAM.len() as u64,
                 0,
-                4096,
+                declared,
             );
-            record[8..16].copy_from_slice(&4096_u64.to_le_bytes());
+            record[8..16].copy_from_slice(&declared.to_le_bytes());
             record[16] = Compression::Zlib.to_u8();
             items.push((DiskKey::new(id, ItemType::EXTENT_DATA, 0), record));
             items.extend(entry(
@@ -7202,10 +7404,10 @@ mod tests {
         // Three files over one extent. The first is held to no checksum, the second is, and the
         // third reads past where the stream stops. Reading any of them expands the extent, and
         // what is held of it answers only for what it was held to.
-        let files: [(&[u8], u64, InodeFlags); 3] = [
-            (b"plain", 64, InodeFlags::NODATASUM),
-            (b"held", 64, InodeFlags::NONE),
-            (b"long", 4096, InodeFlags::NODATASUM),
+        let files: [Sharer<'_>; 3] = [
+            (b"plain", 64, InodeFlags::NODATASUM, 4096),
+            (b"held", 64, InodeFlags::NONE, 4096),
+            (b"long", 4096, InodeFlags::NODATASUM, 4096),
         ];
         let mut damaged = ZLIB_STREAM.to_vec();
         damaged[0] ^= 1;
@@ -7250,7 +7452,8 @@ mod tests {
         // doubt for it.
         let forge = a_filesystem_sharing_a_stream(&files, ZLIB_STREAM);
         let at = forge.physical(DATA_AT);
-        let listed = crate::BadRanges::parse(format!("{at} 1 sector\n").as_bytes()).expect("a list");
+        let listed =
+            crate::BadRanges::parse(format!("{at} 1 sector\n").as_bytes()).expect("a list");
         let mut reader = Reader::open_with(forge.source(), &options.clone().bad_ranges(listed))
             .expect("it opens");
         let held = reader.lookup(b"/held").expect("the file");
@@ -7290,6 +7493,133 @@ mod tests {
         reader.expanded.insert(key, mark);
         reader.read_into(&held, 8, &mut out).expect("what is held");
         assert_eq!(&out, b"!!!!!!!!", "what is held answers");
+    }
+
+    /// The inodes of the files a scan of `forge` that reads data finds a fault in, each with
+    /// whether the fault is of its checksums.
+    #[cfg(feature = "zlib")]
+    fn files_at_fault(forge: &Forge) -> Vec<(u64, bool)> {
+        let report = open(forge).scan_with_data();
+        report
+            .anomalies()
+            .iter()
+            .map(|anomaly| {
+                let (_, after) = anomaly.detail.split_once("inode ").expect("a file");
+                let digits = after.find(|c: char| !c.is_ascii_digit()).expect("words");
+                let inode = after[..digits].parse().expect("a number");
+                (inode, anomaly.category == Category::Data)
+            })
+            .collect()
+    }
+
+    #[cfg(feature = "zlib")]
+    #[test]
+    fn a_scan_that_reads_shared_data_once_names_every_file_a_fault_of_it_is_in() {
+        // An extent that holds is read for the first file that leads to it. One that does not
+        // is every file's own fault, whichever file came first and whatever it was held to.
+        let (sums, none) = (InodeFlags::NONE, InodeFlags::NODATASUM);
+        let mut damaged = ZLIB_STREAM.to_vec();
+        damaged[0] ^= 1;
+
+        // A checksum that fails, after a file that is held to none.
+        let files: [Sharer<'_>; 4] = [
+            (b"a", 64, none, 64),
+            (b"b", 64, sums, 64),
+            (b"c", 64, sums, 64),
+            (b"d", 64, none, 64),
+        ];
+        let forge = a_filesystem_sharing_a_stream(&files, &damaged);
+        assert_eq!(files_at_fault(&forge), [(258, true), (259, true)]);
+        let forge = a_filesystem_sharing_a_stream(&files, ZLIB_STREAM);
+        assert_eq!(files_at_fault(&forge), []);
+
+        // A stream that stops short of what one file reads and not of what another does.
+        let files: [Sharer<'_>; 4] = [
+            (b"a", 64, sums, 4096),
+            (b"b", 4096, sums, 4096),
+            (b"c", 64, sums, 4096),
+            (b"d", 4096, sums, 4096),
+        ];
+        let forge = a_filesystem_sharing_a_stream(&files, ZLIB_STREAM);
+        assert_eq!(files_at_fault(&forge), [(258, false), (260, false)]);
+
+        // A record declaring another length than the one the stream was found to produce.
+        let files: [Sharer<'_>; 4] = [
+            (b"a", 64, sums, 64),
+            (b"b", 64, sums, 32),
+            (b"c", 64, sums, 64),
+            (b"d", 64, sums, 32),
+        ];
+        let forge = a_filesystem_sharing_a_stream(&files, ZLIB_STREAM);
+        assert_eq!(files_at_fault(&forge), [(258, false), (260, false)]);
+    }
+
+    #[test]
+    fn a_fault_in_data_two_subvolumes_share_is_named_in_each() {
+        // A snapshot begins as a second root item naming the blocks of the tree it was taken of.
+        let scanned = |on_the_volume: &[u8]| {
+            let mut forge = a_filesystem_with_checksums(on_the_volume, &[DATA_BYTE; 4096]);
+            let snapshot = objectid::FIRST_FREE;
+            forge.root_leaf(&[
+                (
+                    DiskKey::new(objectid::FS_TREE, ItemType::ROOT_ITEM, 0),
+                    root_item(FS_TREE_AT, 0, ROOT_DIR),
+                ),
+                csum_root(),
+                (
+                    DiskKey::new(snapshot, ItemType::ROOT_ITEM, 0),
+                    root_item(FS_TREE_AT, 0, ROOT_DIR),
+                ),
+            ]);
+            let options = OpenOptions::new().policy(ReadPolicy::Lenient);
+            let mut reader = Reader::open_with(forge.source(), &options).expect("it opens");
+            let report = reader.scan_with_data();
+            let data = report
+                .anomalies()
+                .iter()
+                .filter(|anomaly| anomaly.category == Category::Data);
+            data.map(|anomaly| (anomaly.tree, anomaly.logical))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(scanned(&[DATA_BYTE; 4096]), []);
+        let mut decayed = [DATA_BYTE; 4096];
+        decayed[9] ^= 1;
+        assert_eq!(
+            scanned(&decayed),
+            [
+                (Some(objectid::FS_TREE), Some(DATA_AT)),
+                (Some(objectid::FIRST_FREE), Some(DATA_AT)),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_pass_reads_the_sectors_it_has_not_found_sound() {
+        const SECTOR: u64 = 4096;
+        let at = |n: u64| n * SECTOR;
+        let mut sound = Sound::new();
+        sound.add(at(4)..at(6), SECTOR);
+        // Up to what is held, past it, and on to the end.
+        assert_eq!(sound.first_unheld(at(2)..at(9), SECTOR), at(2));
+        assert_eq!(sound.first_held(at(2)..at(9), SECTOR, at(100)), at(4));
+        assert_eq!(sound.first_unheld(at(4)..at(9), SECTOR), at(6));
+        assert_eq!(sound.first_held(at(6)..at(9), SECTOR, at(100)), at(9));
+        assert_eq!(sound.first_unheld(at(4)..at(6), SECTOR), at(6));
+        // No more than a window at once.
+        assert_eq!(sound.first_held(at(6)..at(9), SECTOR, at(2)), at(8));
+        // A run that stops inside a sector is held to a checksum of what is there, so what is
+        // held of the whole sector answers nothing about it, and it is held as no sector.
+        assert_eq!(sound.first_unheld(at(5)..at(5) + 100, SECTOR), at(5));
+        sound.add(at(7)..at(7) + 100, SECTOR);
+        assert_eq!(sound.first_unheld(at(7)..at(8), SECTOR), at(7));
+        // Neither is one that begins inside a sector, or past those a number reaches.
+        sound.add(at(9) + 1..at(11) + 1, SECTOR);
+        assert_eq!(sound.first_unheld(at(9) + 1..at(11) + 1, SECTOR), at(9) + 1);
+        assert_eq!(sound.first_unheld(at(9)..at(11), SECTOR), at(9));
+        let far = at(1 << 32);
+        sound.add(far..far + SECTOR, SECTOR);
+        assert_eq!(sound.first_unheld(far..far + SECTOR, SECTOR), far);
+        assert_eq!(sound.first_unheld(0..SECTOR, SECTOR), 0);
     }
 
     #[cfg(feature = "zlib")]

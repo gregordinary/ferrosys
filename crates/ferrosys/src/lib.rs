@@ -557,8 +557,9 @@ mod materialize;
 #[cfg(feature = "ext")]
 mod model;
 // A set of the numbers an image gives its own structures, which costs what is in it. The
-// cluster set is built on it, and so is what an ext read keeps of the inodes it has met.
-#[cfg(any(feature = "ext", feature = "fat", feature = "exfat"))]
+// cluster set is built on it, and so is what an ext read keeps of the inodes it has met, and
+// what a btrfs scan keeps of the sectors it has verified.
+#[cfg(any(feature = "ext", feature = "fat", feature = "exfat", feature = "btrfs"))]
 mod number_set;
 #[cfg(feature = "ext")]
 mod ondisk;

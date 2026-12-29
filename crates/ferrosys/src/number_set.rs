@@ -1,5 +1,5 @@
 //! A set of numbers an image gives its own structures: a volume's clusters, a filesystem's
-//! inodes.
+//! inodes, the sectors its checksums cover.
 //!
 //! A read that follows references an image supplies has to know which numbers it has met, and
 //! the numbers run as high as the image says. [`NumberSet`] costs what is in it, so the count
