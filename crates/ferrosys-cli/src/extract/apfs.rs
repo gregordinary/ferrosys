@@ -9,10 +9,10 @@ use std::fs::File;
 
 use ferrosys::apfs::ondisk::inode_number;
 use ferrosys::apfs::{Node, ReadError, Reader};
-use ferrosys::{Attributes, FsTree, NodeKind, Synthesis};
+use ferrosys::{Attributes, NodeKind, Synthesis};
 
 use crate::args::InodeId;
-use crate::extract::{Describe, Described, Numbered, Visit, in_one_numbering};
+use crate::extract::{Describe, Described, Numbered, in_one_numbering};
 use crate::{Error, from_apfs_read};
 
 /// The APFS family, as the extraction's per-family questions reach it.
@@ -66,21 +66,15 @@ impl Describe<Reader<File>> for Family {
         })
     }
 
-    fn each(
+    fn listed(
         &self,
         reader: &mut Reader<File>,
+        path: Vec<u8>,
+        (node, kind): (&Node, NodeKind),
         _synthesis: &Synthesis,
         xattrs: bool,
-        visit: &mut Visit<'_, Reader<File>>,
-    ) -> Result<(), Error> {
-        // The walk yields the root first under the empty path, which a listing does not list.
-        reader.walk_tree::<Error, _>(|reader, entry| {
-            if entry.path.is_empty() {
-                return Ok(());
-            }
-            let described = describe(reader, entry.path, &entry.node, entry.kind, xattrs)?;
-            visit(reader, Some((&entry.node, entry.kind)), described)
-        })
+    ) -> Result<Described, Error> {
+        describe(reader, path, node, kind, xattrs)
     }
 }
 

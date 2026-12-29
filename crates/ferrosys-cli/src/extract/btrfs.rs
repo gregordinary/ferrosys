@@ -17,10 +17,10 @@
 use std::fs::File;
 
 use ferrosys::btrfs::{Node, ReadError, Reader};
-use ferrosys::{Attributes, FsTree, NodeKind, Synthesis};
+use ferrosys::{Attributes, NodeKind, Synthesis};
 
 use crate::args::InodeId;
-use crate::extract::{Describe, Described, Numbered, Visit};
+use crate::extract::{Describe, Described, Numbered};
 use crate::{Error, from_btrfs_read};
 
 /// The btrfs family, as the extraction's per-family questions reach it.
@@ -79,22 +79,15 @@ impl Describe<Reader<File>> for Family {
         })
     }
 
-    fn each(
+    fn listed(
         &self,
         reader: &mut Reader<File>,
+        path: Vec<u8>,
+        (node, _): (&Node, NodeKind),
         _synthesis: &Synthesis,
         xattrs: bool,
-        visit: &mut Visit<'_, Reader<File>>,
-    ) -> Result<(), Error> {
-        // The walk yields the root first under the empty path, which is what a sink needs and
-        // what a listing does not: a listing lists names, and the root has none.
-        reader.walk_tree::<Error, _>(|reader, entry| {
-            if entry.path.is_empty() {
-                return Ok(());
-            }
-            let described = describe(reader, entry.path, entry.node, xattrs)?;
-            visit(reader, Some((&entry.node, entry.kind)), described)
-        })
+    ) -> Result<Described, Error> {
+        describe(reader, path, *node, xattrs)
     }
 }
 

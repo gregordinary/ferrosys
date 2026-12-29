@@ -1169,63 +1169,32 @@ fn from_read(e: ReadError) -> Error {
     }
 }
 
-/// The same, for a read of a FAT volume.
-///
-/// The line falls in the same place — the host, the caller, or the image — and the third case
-/// goes through the shared classification rather than through a variant of its own, because
-/// what this tool does with a malformed filesystem does not depend on which family it is.
-fn from_fat_read(e: ferrosys::fat::ReadError) -> Error {
-    use ferrosys::fat::ReadError as FatError;
-    match e {
-        FatError::NotFound { path, .. } | FatError::NotADirectory { path, .. } => {
-            Error::NoSuchPath(path)
+/// [`from_read`] for each family whose third case is the shared classification rather than a
+/// variant of its own, because what this tool does with a malformed filesystem does not depend
+/// on which family it is. Each is named with what a path there can fail to name.
+macro_rules! from_family_read {
+    ($($(#[$doc:meta])* $name:ident: $family:ident, $($unnamed:ident)|+;)+) => {$(
+        $(#[$doc])*
+        fn $name(e: ferrosys::$family::ReadError) -> Error {
+            match e {
+                $(ferrosys::$family::ReadError::$unnamed { path, .. })|+ => Error::NoSuchPath(path),
+                other => Error::from(TreeError::from(other)),
+            }
         }
-        other => Error::from(TreeError::from(other)),
-    }
+    )+};
 }
 
-/// The same again, for a read of an exFAT volume.
-///
-/// One of these per family rather than a generic over them, and the reason is the third arm: a
-/// malformed ext filesystem reaches [`Error::Image`], which carries that family's own error,
-/// where the others go through the shared `TreeError`. A function covering all of them would
-/// take the split as a parameter, which is the whole of what each of these says.
-fn from_exfat_read(e: ferrosys::exfat::ReadError) -> Error {
-    use ferrosys::exfat::ReadError as ExFatError;
-    match e {
-        ExFatError::NotFound { path, .. } | ExFatError::NotADirectory { path, .. } => {
-            Error::NoSuchPath(path)
-        }
-        other => Error::from(TreeError::from(other)),
-    }
-}
-
-/// And for a read of a btrfs filesystem.
-///
-/// One arm more than the three above have, because this family resolves a path through symbolic
-/// links and those do not: a chain that does not end is a statement about the path that was
-/// asked for rather than about the filesystem, so it reads as a path that names nothing rather
-/// than as an image that is malformed.
-fn from_btrfs_read(e: ferrosys::btrfs::ReadError) -> Error {
-    use ferrosys::btrfs::ReadError as BtrfsError;
-    match e {
-        BtrfsError::NotFound { path, .. }
-        | BtrfsError::NotADirectory { path, .. }
-        | BtrfsError::SymlinkLoop { path, .. } => Error::NoSuchPath(path),
-        other => Error::from(TreeError::from(other)),
-    }
-}
-
-/// And for a read of an APFS volume, which resolves a path through symbolic links as btrfs does,
-/// and so has the same arm for a chain that does not end.
-fn from_apfs_read(e: ferrosys::apfs::ReadError) -> Error {
-    use ferrosys::apfs::ReadError as ApfsError;
-    match e {
-        ApfsError::NotFound { path, .. }
-        | ApfsError::NotADirectory { path, .. }
-        | ApfsError::SymlinkLoop { path, .. } => Error::NoSuchPath(path),
-        other => Error::from(TreeError::from(other)),
-    }
+from_family_read! {
+    /// A read of a FAT volume.
+    from_fat_read: fat, NotFound | NotADirectory;
+    /// A read of an exFAT volume.
+    from_exfat_read: exfat, NotFound | NotADirectory;
+    /// A read of a btrfs filesystem, which resolves a path through symbolic links: a chain that
+    /// does not end is a statement about the path that was asked for rather than about the
+    /// filesystem, so it reads as a path that names nothing.
+    from_btrfs_read: btrfs, NotFound | NotADirectory | SymlinkLoop;
+    /// A read of an APFS volume, which resolves a path through symbolic links as btrfs does.
+    from_apfs_read: apfs, NotFound | NotADirectory | SymlinkLoop;
 }
 
 /// A failure the extraction surface reported, as this tool classifies it.

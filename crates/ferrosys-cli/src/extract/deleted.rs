@@ -752,11 +752,46 @@ where
         Err(Error::NoSuchPath(Vec::new()))
     }
 
+    fn listed(
+        &self,
+        view: &mut Recovered<'r, R>,
+        path: Vec<u8>,
+        (&node, _): (&usize, NodeKind),
+        synthesis: &Synthesis,
+        _xattrs: bool,
+    ) -> Result<Described, Error> {
+        // The nodes before `live` are the directories a tree of the deleted entries stands on,
+        // which no listing of the entries asks about.
+        let index = node - view.live;
+        let entry = &view.found.entries()[index].entry;
+        let (kind, size) = if R::is_dir(entry) {
+            (NodeKind::Directory, 0)
+        } else {
+            let size = R::recorded(entry);
+            (NodeKind::File { size }, size)
+        };
+        let node = R::node(entry);
+        Ok(Described {
+            path,
+            kind: Some(kind),
+            size,
+            attrs: view.reader.stat(&node, synthesis)?,
+            number: None,
+            subvolume: None,
+            links: None,
+            target: None,
+            blocks: None,
+            flags: None,
+            gone: Some(view.gone(index)),
+            unreached: None,
+        })
+    }
+
     fn each(
         &self,
         view: &mut Recovered<'r, R>,
         synthesis: &Synthesis,
-        _xattrs: bool,
+        xattrs: bool,
         visit: &mut Visit<'_, Recovered<'r, R>>,
     ) -> Result<(), Error> {
         // Every deleted entry, by the path it was found at and in the order it was found.
@@ -764,36 +799,17 @@ where
             if !view.is_chosen(index) {
                 continue;
             }
-            let entry = &view.found.entries()[index].entry;
-            let node = R::node(entry);
-            let (kind, size) = if R::is_dir(entry) {
-                (NodeKind::Directory, 0)
-            } else {
-                let size = R::recorded(entry);
-                (NodeKind::File { size }, size)
-            };
-            let gone = view.gone(index);
+            let at = view.live + index;
+            let node = (&at, view.kind(at));
+            let described = self.listed(view, view.found.path(index), node, synthesis, xattrs)?;
             // A digest of less than the entry records would be the digest of no file there was,
             // so a file the volume does not hold whole is one with no content to read here.
-            let whole = gone.given.is_none_or(|given| given == size);
-            let attrs = view.reader.stat(&node, synthesis)?;
-            let described = Described {
-                path: view.found.path(index),
-                kind: Some(kind),
-                size,
-                attrs,
-                number: None,
-                subvolume: None,
-                links: None,
-                target: None,
-                blocks: None,
-                flags: None,
-                gone: Some(gone),
-                unreached: None,
-            };
-            let at = view.live + index;
-            let node = whole.then(|| (&at, view.kind(at)));
-            visit(view, node, described)?;
+            let whole = described
+                .gone
+                .as_ref()
+                .and_then(|gone| gone.given)
+                .is_none_or(|given| given == described.size);
+            visit(view, whole.then_some(node), described)?;
         }
         Ok(())
     }

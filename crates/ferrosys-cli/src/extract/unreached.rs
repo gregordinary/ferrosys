@@ -14,7 +14,7 @@ use std::fs::File;
 use ferrosys::ext::{Reader, Unreached, UnreachedNode, UnreachedTop};
 use ferrosys::{FsTree, NodeKind, Synthesis};
 
-use crate::extract::{Describe, Described, Visit, ext};
+use crate::extract::{Describe, Described, ext};
 use crate::json::Object;
 use crate::{Error, from_read};
 
@@ -121,20 +121,15 @@ impl<'r> Describe<Unreached<'r, File>> for Family {
         described(tree, path.to_vec(), &node, synthesis)
     }
 
-    fn each(
+    fn listed(
         &self,
-        tree: &mut Unreached<'r, File>,
+        reader: &mut Unreached<'r, File>,
+        path: Vec<u8>,
+        (node, _): (&UnreachedNode, NodeKind),
         synthesis: &Synthesis,
         _xattrs: bool,
-        visit: &mut Visit<'_, Unreached<'r, File>>,
-    ) -> Result<(), Error> {
-        tree.walk_tree::<Error, _>(|tree, entry| {
-            if entry.path.is_empty() {
-                return Ok(());
-            }
-            let described = described(tree, entry.path, &entry.node, synthesis)?;
-            visit(tree, Some((&entry.node, entry.kind)), described)
-        })
+    ) -> Result<Described, Error> {
+        described(reader, path, node, synthesis)
     }
 
     fn record(&self, tree: &Unreached<'r, File>, node: &UnreachedNode, o: &mut Object<'_>) {

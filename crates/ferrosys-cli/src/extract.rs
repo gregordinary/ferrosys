@@ -94,9 +94,8 @@
 mod apfs;
 mod btrfs;
 mod deleted;
-mod exfat;
+mod dos;
 mod ext;
-mod fat;
 mod lost_names;
 mod unreached;
 
@@ -433,8 +432,8 @@ pub fn run(mut args: ExtractArgs) -> Result<Outcome, Error> {
         FsReader::ExFat(mut reader) if args.deleted => recover(&mut reader, args, run),
         FsReader::Ext(mut reader) if args.unreached => unreached(&mut reader, args, run),
         FsReader::Ext(reader) => dispatch(reader, ext::Family, args, run),
-        FsReader::Fat(reader) => dispatch(reader, fat::Family, args, run),
-        FsReader::ExFat(reader) => dispatch(reader, exfat::Family, args, run),
+        FsReader::Fat(reader) => dispatch(reader, dos::Family, args, run),
+        FsReader::ExFat(reader) => dispatch(reader, dos::Family, args, run),
         FsReader::Btrfs(reader) => dispatch(reader, btrfs::Family, args, run),
         FsReader::Apfs(reader) => dispatch(reader, apfs::Family, args, run),
         // A family the library compiled in and this command cannot read back. The binary
@@ -664,8 +663,8 @@ fn probe(
     }
     match reader {
         FsReader::Ext(reader) => probe_with(reader, &ext::Family, args, paths, caps, policy),
-        FsReader::Fat(reader) => probe_with(reader, &fat::Family, args, paths, caps, policy),
-        FsReader::ExFat(reader) => probe_with(reader, &exfat::Family, args, paths, caps, policy),
+        FsReader::Fat(reader) => probe_with(reader, &dos::Family, args, paths, caps, policy),
+        FsReader::ExFat(reader) => probe_with(reader, &dos::Family, args, paths, caps, policy),
         FsReader::Btrfs(reader) => probe_with(reader, &btrfs::Family, args, paths, caps, policy),
         FsReader::Apfs(reader) => probe_with(reader, &apfs::Family, args, paths, caps, policy),
         _ => Err(Error::UnsupportedFamily),
@@ -692,7 +691,9 @@ fn probe_with<R: FsTree, D: Describe<R>>(
     let synthesis = &args.synthesis;
     match &args.mode {
         ExtractMode::ToTar(_) => {
-            let sink = ArchiveSink::new(io::sink()).synthesis(*synthesis);
+            let mut nowhere = io::sink();
+            let to: &mut dyn Write = &mut nowhere;
+            let sink = ArchiveSink::new(to).synthesis(*synthesis);
             caps.hold(sink.survey(reader)?.declared_bytes())
         }
         ExtractMode::ToDir { .. } => {
@@ -700,7 +701,9 @@ fn probe_with<R: FsTree, D: Describe<R>>(
         }
         // A manifest reads every file it records, and writes a line under every name.
         ExtractMode::Manifest(_) => {
-            let manifest = Manifest::new(io::sink()).digests(args.digests.iter().copied());
+            let mut nowhere = io::sink();
+            let to: &mut dyn Write = &mut nowhere;
+            let manifest = Manifest::new(to).digests(args.digests.iter().copied());
             caps.hold(manifest.declared_bytes(reader, synthesis)?)
         }
         // The listing itself, with nothing made of it. A body file holding MD5s reads each file
@@ -976,19 +979,44 @@ pub trait Describe<R: FsTree> {
         Ok(chosen.paths.into_iter().map(Answer::of).collect())
     }
 
-    /// Everything reported about every name in the tree, each handed to `visit` as a walk
-    /// reaches it, with the node it leads to.
+    /// Everything reported about the entry a walk reached at `path`: the node it leads to, and
+    /// what the walk says that is.
     ///
-    /// `xattrs` says whether each entry's extended attributes are gathered. Only the JSON
-    /// listing shows them, and reading a whole tree's attributes to print none of them is a
-    /// read per name for nothing.
+    /// `xattrs` says whether its extended attributes are gathered. Only the JSON listing shows
+    /// them, and reading a whole tree's attributes to print none of them is a read per name for
+    /// nothing. A family whose format holds none has nothing to gather either way.
+    fn listed(
+        &self,
+        reader: &mut R,
+        path: Vec<u8>,
+        node: (&R::Node, NodeKind),
+        synthesis: &Synthesis,
+        xattrs: bool,
+    ) -> Result<Described, Error>;
+
+    /// Everything [`listed`](Self::listed) reports about every name in the tree, each handed to
+    /// `visit` as a walk reaches it, with the node it leads to.
+    ///
+    /// The walk is the one an extraction takes, so a listing shows what an extraction writes and
+    /// passes over what it passes over. It yields the root first under the empty path, which is
+    /// what a sink needs and what a listing does not: a listing lists names, and the root has
+    /// none.
     fn each(
         &self,
         reader: &mut R,
         synthesis: &Synthesis,
         xattrs: bool,
         visit: &mut Visit<'_, R>,
-    ) -> Result<(), Error>;
+    ) -> Result<(), Error> {
+        reader.walk_tree::<Error, _>(|reader, entry| {
+            if entry.path.is_empty() {
+                return Ok(());
+            }
+            let node = (&entry.node, entry.kind);
+            let described = self.listed(reader, entry.path, node, synthesis, xattrs)?;
+            visit(reader, Some(node), described)
+        })
+    }
 
     /// The directory blocks no inode leads to, for the names in them. A family whose directories
     /// are not kept in blocks of their own refuses the option.
@@ -1301,6 +1329,14 @@ fn note_passed(passed: &PassedDeviations) {
     }
 }
 
+/// What is said of an archive or a manifest: what of the tree it does not carry, what of it was
+/// read past damage, and whose times are in doubt.
+fn note_outcome(fidelity: &FidelityReport) {
+    note!("{}", not_kept(fidelity));
+    note_read_past(fidelity);
+    note_doubtful_times(fidelity);
+}
+
 /// Carry out the mode, and write what it produces.
 fn carry_out<R, D>(
     reader: &mut R,
@@ -1402,14 +1438,12 @@ where
             let stdout = io::stdout();
             let fidelity = archive(
                 reader,
-                stdout.lock(),
+                &mut stdout.lock(),
                 STANDARD_OUTPUT,
                 args.synthesis,
                 budget,
             )?;
-            note!("{}", not_kept(&fidelity));
-            note_read_past(&fidelity);
-            note_doubtful_times(&fidelity);
+            note_outcome(&fidelity);
             Ok(())
         }
         ExtractMode::ToTar(Stream::File(ref path)) => {
@@ -1421,9 +1455,7 @@ where
             let name = render::path(path);
             let fidelity = archive(reader, dest.file(), &name, args.synthesis, budget)?;
             dest.commit()?;
-            note!("{}", not_kept(&fidelity));
-            note_read_past(&fidelity);
-            note_doubtful_times(&fidelity);
+            note_outcome(&fidelity);
             Ok(())
         }
         ExtractMode::ToDir {
@@ -1467,9 +1499,13 @@ fn record<R: FsTree, D: Describe<R>>(
     recorded: Option<Recorded>,
 ) -> Result<(), Error> {
     match (request, recorded) {
-        (ManifestRequest::Write(Stream::Std), _) => {
-            write_manifest(family, reader, from, io::stdout().lock(), STANDARD_OUTPUT)
-        }
+        (ManifestRequest::Write(Stream::Std), _) => write_manifest(
+            family,
+            reader,
+            from,
+            &mut io::stdout().lock(),
+            STANDARD_OUTPUT,
+        ),
         (ManifestRequest::Write(Stream::File(path)), _) => {
             // The image is refused again as the destination is opened, which is the answer that
             // holds: a manifest written over the image would destroy what it records.
@@ -1503,14 +1539,15 @@ fn write_manifest<R: FsTree, D: Describe<R>>(
     family: &D,
     reader: &mut R,
     from: &Recording<'_>,
-    out: impl Write,
+    out: &mut dyn Write,
     name: &str,
 ) -> Result<(), Error> {
     let args = from.args;
     let mut out = Watched::new(io::BufWriter::with_capacity(OUTPUT_BUFFER, out));
     let mut write = || -> Result<FidelityReport, Error> {
         let at_image = |e| Error::io(&args.image, e);
-        let mut manifest = Manifest::new(&mut out)
+        let to: &mut dyn Write = &mut out;
+        let mut manifest = Manifest::new(to)
             .digests(args.digests.iter().copied())
             .budget(from.budget);
         crate::manifest::requested(&mut manifest, &args.arguments).map_err(at_image)?;
@@ -1566,9 +1603,7 @@ fn write_manifest<R: FsTree, D: Describe<R>>(
         });
     }
     let fidelity = wrote?;
-    note!("{}", not_kept(&fidelity));
-    note_read_past(&fidelity);
-    note_doubtful_times(&fidelity);
+    note_outcome(&fidelity);
     Ok(())
 }
 
@@ -1577,13 +1612,16 @@ fn write_manifest<R: FsTree, D: Describe<R>>(
 /// archive.
 fn archive<R: FsTree>(
     reader: &mut R,
-    out: impl Write,
+    out: &mut dyn Write,
     name: &str,
     synthesis: Synthesis,
     budget: u64,
 ) -> Result<FidelityReport, Error> {
     let mut out = Watched::new(io::BufWriter::with_capacity(OUTPUT_BUFFER, out));
-    let wrote = ArchiveSink::new(&mut out)
+    // By what it takes and not by its type, as the survey before it is, so each family's tree is
+    // compiled into one archive and not into one for each kind of output.
+    let to: &mut dyn Write = &mut out;
+    let wrote = ArchiveSink::new(to)
         .synthesis(synthesis)
         .budget(budget)
         .write_tree(reader);

@@ -10,10 +10,10 @@ use std::fs::File;
 use ferrosys::ext::model::ROOT_INO;
 use ferrosys::ext::ondisk::Inode;
 use ferrosys::ext::{InodeAllocation, ReadError, Reader};
-use ferrosys::{Attributes, FsTree, NodeKind, Synthesis};
+use ferrosys::{Attributes, NodeKind, Synthesis};
 
 use crate::args::InodeId;
-use crate::extract::{Describe, Described, NotRead, Numbered, Standing, Visit, in_one_numbering};
+use crate::extract::{Describe, Described, NotRead, Numbered, Standing, in_one_numbering};
 use crate::{Error, from_read};
 
 /// The file-type bits of a mode, and the types they name.
@@ -133,30 +133,21 @@ impl Describe<Reader<File>> for Family {
         })
     }
 
-    fn each(
+    fn listed(
         &self,
         reader: &mut Reader<File>,
+        path: Vec<u8>,
+        (node, _): (&Inode, NodeKind),
         _synthesis: &Synthesis,
         xattrs: bool,
-        visit: &mut Visit<'_, Reader<File>>,
-    ) -> Result<(), Error> {
-        // The walk an extraction takes, so a listing shows what an extraction writes and passes
-        // over what it passes over. It yields the root first under the empty path, which is
-        // what a sink needs and what a listing does not: a listing lists names, and the root
-        // has none.
-        reader.walk_tree::<Error, _>(|reader, entry| {
-            if entry.path.is_empty() {
-                return Ok(());
-            }
-            let attrs = if xattrs {
-                reader.xattrs(&entry.node).map_err(from_read)?
-            } else {
-                Vec::new()
-            };
-            let target = target_of(reader, &entry.node).map_err(from_read)?;
-            let described = describe(reader, entry.path, &entry.node, attrs, target);
-            visit(reader, Some((&entry.node, entry.kind)), described)
-        })
+    ) -> Result<Described, Error> {
+        let attrs = if xattrs {
+            reader.xattrs(node).map_err(from_read)?
+        } else {
+            Vec::new()
+        };
+        let target = target_of(reader, node).map_err(from_read)?;
+        Ok(describe(reader, path, node, attrs, target))
     }
 }
 
