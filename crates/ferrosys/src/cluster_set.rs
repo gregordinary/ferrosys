@@ -55,6 +55,64 @@ impl ClusterSet {
     }
 }
 
+/// The clusters at the first indexes of a chain, as the runs of consecutive ones they make.
+///
+/// A file or a table a formatter lays down is one run, or few. The most an image can make of one
+/// is a run per cluster.
+#[derive(Default)]
+pub(crate) struct ClusterRuns {
+    /// The index the first cluster of each run is at, and that cluster.
+    runs: Vec<(u64, u32)>,
+    /// How many clusters the runs hold between them.
+    held: u64,
+}
+
+impl ClusterRuns {
+    /// How many clusters are held.
+    pub(crate) const fn held(&self) -> u64 {
+        self.held
+    }
+
+    /// Whether `cluster` is the one after the last held, and so adds no run.
+    fn goes_on(&self, cluster: u32) -> bool {
+        self.runs
+            .last()
+            .is_some_and(|&(at, first)| u64::from(first) + (self.held - at) == u64::from(cluster))
+    }
+
+    /// Hold `cluster` at the next index.
+    pub(crate) fn push(&mut self, cluster: u32) {
+        if !self.goes_on(cluster) {
+            self.runs.push((self.held, cluster));
+        }
+        self.held += 1;
+    }
+
+    /// The cluster at `index`, or `None` where that many are not held.
+    pub(crate) fn at(&self, index: u64) -> Option<u32> {
+        if index >= self.held {
+            return None;
+        }
+        let run = self.runs.partition_point(|&(at, _)| at <= index) - 1;
+        let (at, first) = self.runs[run];
+        // Within the run, so a cluster that was held.
+        Some(first + (index - at) as u32)
+    }
+
+    /// Each run: the index its first cluster is at, that cluster, and the index past its last.
+    #[cfg(feature = "exfat")]
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (u64, u32, u64)> + '_ {
+        let ends = self.runs.iter().skip(1).map(|&(at, _)| at);
+        let ends = ends.chain(std::iter::once(self.held));
+        let runs = self.runs.iter().zip(ends);
+        runs.map(|(&(at, first), end)| (at, first, end))
+    }
+}
+
+/// The most runs of a chain a [`ChainCursor`] holds: a mebibyte of them. A file in more pieces
+/// is read backward by following its chain from the start.
+const MOST_RUNS: usize = if cfg!(test) { 8 } else { 1 << 16 };
+
 /// How far a read following one chain in order has got: the cluster at one index of the chain
 /// beginning at `start`, and every cluster the chain held on the way there.
 ///
@@ -68,6 +126,9 @@ struct ChainCursor {
     index: u64,
     cluster: u32,
     seen: ClusterSet,
+    /// The clusters at the indexes up to `index`, or at the first of those where they are in more
+    /// than [`MOST_RUNS`] runs.
+    behind: ClusterRuns,
 }
 
 impl ChainCursor {
@@ -75,11 +136,14 @@ impl ChainCursor {
     fn at_start(start: u32, clusters: u32) -> Self {
         let mut seen = ClusterSet::new(clusters);
         seen.insert(start);
+        let mut behind = ClusterRuns::default();
+        behind.push(start);
         Self {
             start,
             index: 0,
             cluster: start,
             seen,
+            behind,
         }
     }
 
@@ -97,6 +161,10 @@ impl ChainCursor {
         }
         self.cluster = next;
         self.index += 1;
+        let is_next = self.behind.held() == self.index;
+        if is_next && (self.behind.runs.len() < MOST_RUNS || self.behind.goes_on(next)) {
+            self.behind.push(next);
+        }
         true
     }
 
@@ -151,7 +219,11 @@ pub(crate) struct ChainPlace {
 
 impl ChainPlace {
     /// [`ChainCursor::seek`] from this place, `next` adding to the doubts it is handed those the
-    /// link it follows gives. Those kept are dropped where the chain is followed from its start,
+    /// link it follows gives. A cluster behind the place is answered from what the way there held,
+    /// and the place stays, where that way has no doubt: with one, how much of it leads to the
+    /// cluster is for the links to say, and the chain is followed from its start.
+    ///
+    /// Those kept are dropped where the chain is followed from its start,
     /// and so is the place where `start` is no cluster of the volume: a file recording such a one
     /// follows no chain, and what led to another's clusters is nothing of its own.
     pub(crate) fn seek<E>(
@@ -164,6 +236,12 @@ impl ChainPlace {
         if start < 2 || start - 2 >= clusters {
             *self = Self::default();
             return Ok(Sought::Outside);
+        }
+        let behind = self.cursor.as_ref().filter(|at| at.start == start);
+        if self.doubts.is_empty()
+            && let Some(cluster) = behind.and_then(|at| at.behind.at(index))
+        {
+            return Ok(Sought::At(cluster));
         }
         let goes_on = self
             .cursor
@@ -190,25 +268,6 @@ pub(crate) enum Sought {
     Repeats,
     /// The chain begins at no cluster of the volume.
     Outside,
-}
-
-impl Sought {
-    /// The cluster found, or [`None`] past the chain's end; `outside` of a chain that begins at
-    /// no cluster of the volume, and `repeats` of one that has no end.
-    pub(crate) fn cluster<E>(
-        self,
-        outside: impl FnOnce() -> E,
-        repeats: impl FnOnce() -> E,
-    ) -> Result<Option<u32>, E> {
-        match self {
-            Self::At(cluster) => Ok(Some(cluster)),
-            Self::Ended => Ok(None),
-            // A length long enough would follow such a chain round, so the repeat is where the
-            // read stops.
-            Self::Repeats => Err(repeats()),
-            Self::Outside => Err(outside()),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -269,13 +328,66 @@ mod tests {
         assert_eq!(asked.get(), 3);
         assert_eq!(at(&mut place, 5, 4), Ok(None));
         assert_eq!(at(&mut place, 5, 9), Ok(None));
-        // Behind the place, the chain is followed from its start again.
-        assert_eq!(at(&mut place, 5, 1), Ok(Some(9)));
         // A chain that returns is named at the index that would take a read round it,
         // whatever length asked for it.
         assert_eq!(at(&mut place, 20, 1), Ok(Some(21)));
         assert_eq!(at(&mut place, 20, 2), Err(()));
         assert_eq!(at(&mut place, 20, 1_000_000), Err(()));
+    }
+
+    #[test]
+    fn a_read_behind_the_place_asks_the_table_nothing_and_leaves_the_place() {
+        // 2 -> 3 -> 4 -> 10 -> 11 -> 20 -> 2, which returns.
+        let chain = [2u32, 3, 4, 10, 11, 20];
+        let mut asked = 0u32;
+        let mut place = ChainPlace::default();
+        let mut at = |index| {
+            let before = asked;
+            let sought = place.seek(2, index, 100, |cluster, _| {
+                asked += 1;
+                let held = chain.iter().position(|&held| held == cluster).unwrap();
+                Ok::<_, ()>(Some(chain[(held + 1) % chain.len()]))
+            });
+            let found = match sought.expect("the table reads") {
+                Sought::At(cluster) => Some(cluster),
+                Sought::Repeats => None,
+                _ => panic!("the chain neither ends nor begins outside"),
+            };
+            (found, asked - before)
+        };
+        assert_eq!(at(5), (Some(20), 5));
+        for (index, &cluster) in chain.iter().enumerate().rev() {
+            assert_eq!(at(index as u64), (Some(cluster), 0), "{index}");
+        }
+        // What is at fault past the place is met there, whatever was read behind it.
+        assert_eq!(at(6), (None, 1));
+        assert_eq!(at(1), (Some(3), 0));
+        assert_eq!(at(1_000), (None, 1));
+    }
+
+    #[test]
+    fn a_chain_in_more_runs_than_are_held_is_followed_again_past_them() {
+        // Every cluster its own run: 2 -> 4 -> 6 -> ...
+        let asked = std::cell::Cell::new(0u64);
+        let mut place = ChainPlace::default();
+        let mut at = |index: u64| {
+            let before = asked.get();
+            let sought = place.seek(2, index, 1000, |cluster, _| {
+                asked.set(asked.get() + 1);
+                Ok::<_, ()>(Some(cluster + 2))
+            });
+            assert!(
+                matches!(sought, Ok(Sought::At(found)) if u64::from(found) == 2 + 2 * index),
+                "{index}"
+            );
+            asked.get() - before
+        };
+        let most = MOST_RUNS as u64;
+        assert_eq!(at(3 * most), 3 * most);
+        assert_eq!(at(most - 1), 0, "the last that is held");
+        assert_eq!(at(3 * most + 1), 1, "on from the place");
+        assert_eq!(at(most), most, "from the start");
+        assert_eq!(place.cursor.map(|at| at.behind.runs.len()), Some(MOST_RUNS));
     }
 
     #[test]

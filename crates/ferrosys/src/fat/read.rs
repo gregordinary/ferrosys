@@ -67,7 +67,10 @@ use std::rc::Rc;
 use crate::bad_ranges::{BadRange, Listed};
 use crate::bytes::get_u32;
 use crate::clock::WriterClock;
-use crate::cluster_set::{ChainPlace, ClusterSet};
+use crate::cluster_read::{
+    ClusterFault, ClusterReader, Clusters, ContentPlace, RawSlot, Shape, SlotPlace, Stream,
+};
+use crate::cluster_set::ClusterSet;
 use crate::fidelity::Synthesis;
 use crate::finding::{Family, Finding, Findings, PassedDeviations, Severity};
 use crate::held_names::{AS_STORED, HeldNames, Key, Names};
@@ -1382,6 +1385,129 @@ impl ReadError {
 /// The link half of the trait is defaulted, because the format has none: an entry is a file, a
 /// directory, or the volume label, and a path through this volume goes exactly where its
 /// components say.
+impl ClusterFault for ReadError {
+    fn is_io(&self) -> bool {
+        matches!(self, Self::Io { .. })
+    }
+
+    fn source_end(&self) -> Option<u64> {
+        match self {
+            Self::SourceEnds { sector, .. } => Some((*sector).into()),
+            _ => None,
+        }
+    }
+
+    fn is_fatal_under(&self, policy: ReadPolicy) -> bool {
+        policy.is_fatal(self.anomaly().severity)
+    }
+
+    fn outside(cluster: u32) -> Self {
+        Self::ClusterOutOfRange { cluster }
+    }
+
+    fn repeats(start: u32, clusters: u32) -> Self {
+        Self::ChainTooLong { start, clusters }
+    }
+
+    // The byte the read needed: a read from an offset lands here without having been to the
+    // clusters before it, so where the chain ends is not known, only that it is before this.
+    fn ends_short(start: u32, len: u64, at: u64, _: u64) -> Self {
+        Self::ChainTooShort {
+            start,
+            size: len,
+            read: at,
+        }
+    }
+
+    fn too_large(size: u64, limit: u64) -> Self {
+        Self::FileTooLarge { size, limit }
+    }
+}
+
+impl<R: Read + Seek> ClusterReader for Reader<R> {
+    type Node = Node;
+    type Location = Location;
+    type Error = ReadError;
+
+    fn shape(&self) -> Shape {
+        Shape {
+            bytes_per_sector: self.layout.bytes_per_sector,
+            sectors_per_cluster: self.layout.sectors_per_cluster,
+            clusters: self.layout.clusters,
+            held_sectors: self.held_sectors.into(),
+        }
+    }
+
+    fn policy(&self) -> ReadPolicy {
+        self.policy
+    }
+
+    fn listed(&self) -> &Listed {
+        &self.listed
+    }
+
+    fn account(&mut self) -> (&mut PassedDeviations, &Listed) {
+        (&mut self.passed, &self.listed)
+    }
+
+    fn content_place(&mut self) -> &mut ContentPlace<Node, ReadError> {
+        &mut self.content_place
+    }
+
+    fn first_sector(&self, cluster: u32) -> Option<u64> {
+        self.layout.cluster_start_sector(cluster).map(u64::from)
+    }
+
+    fn sectors(&mut self, first: u64, count: u64) -> Result<Vec<u8>, ReadError> {
+        // A number past 32 bits is past the volume, and refused as its largest is.
+        let sector = |n: u64| u32::try_from(n).unwrap_or(u32::MAX);
+        self.read_sectors(sector(first), sector(count))
+    }
+
+    fn next_cluster(&mut self, cluster: u32) -> Result<Option<u32>, ReadError> {
+        let fat_type = self.layout.fat_type;
+        let entry = self.table_entry(cluster)?;
+        if table::is_end_of_chain(fat_type, entry) {
+            return Ok(None);
+        }
+        if !table::is_cluster(fat_type, entry) {
+            return Err(ReadError::BadChainEntry { cluster, entry });
+        }
+        if entry - 2 >= self.layout.clusters {
+            return Err(ReadError::ClusterOutOfRange { cluster: entry });
+        }
+        Ok(Some(entry))
+    }
+
+    fn listed_link(&self, cluster: u32) -> Vec<BadRange> {
+        self.listed_links(cluster, 1).collect()
+    }
+
+    fn listed_entry(&self, node: &Node) -> Vec<BadRange> {
+        node.entry_at.map_or_else(Vec::new, |at| {
+            self.listed.within(at, DIR_ENTRY_SIZE as u64).collect()
+        })
+    }
+
+    fn pass(&mut self, fault: ReadError) -> Result<(), ReadError> {
+        self.holding(|_, deviations| deviations.record(Location::default(), fault))
+    }
+
+    fn at_sector(sector: u64) -> Location {
+        Location {
+            sector: u32::try_from(sector).ok(),
+            ..Location::default()
+        }
+    }
+
+    fn at_cluster(cluster: u32) -> Location {
+        Location {
+            cluster: Some(cluster),
+            ..Location::default()
+        }
+    }
+}
+
 impl<R: Read + Seek> crate::resolve::Resolve for Reader<R> {
     /// The node itself. There is nothing to re-read on the way back up: a FAT [`Node`] is a few
     /// fixed-size fields, so a locator would cost as much as the node — the same reason the
@@ -1922,14 +2048,8 @@ pub struct Reader<R> {
     volume_dirty: bool,
     /// Whether the volume records a failure of its medium, read at open.
     media_failure: bool,
-    /// Where a chain walk left off: the chain's first cluster, the index within it, and the
-    /// cluster at that index.
-    ///
-    /// A read at an offset has to skip to the cluster holding it, and skipping from the
-    /// start every time makes a sequential read of one file quadratic in its length. Kept
-    /// here so a read that continues where the last one stopped resumes rather than
-    /// restarts.
-    chain_place: ChainPlace,
+    /// Where the last read of a file's contents got to.
+    content_place: ContentPlace<Node, ReadError>,
     /// The clusters the walk in progress has read as directory storage, or `None` between
     /// walks.
     ///
@@ -1950,11 +2070,6 @@ pub struct Reader<R> {
     listed: Listed,
     /// Where the entries of the live table that are in those bytes are read.
     listed_entries: ListedEntries,
-    /// The file whose contents a lenient read last went past a fault in, and the first fault
-    /// that read met in it. A file is read a window at a time and each window past the fault
-    /// meets it again, so each is passed as that first fault: the account holds one per file
-    /// and counts every window that met it.
-    faulted_file: Option<(Node, ReadError)>,
 }
 
 /// What a directory parse does with a deviation it meets.
@@ -2215,14 +2330,13 @@ impl<R: Read + Seek> Reader<R> {
             fat_window: None,
             volume_dirty: false,
             media_failure: false,
-            chain_place: ChainPlace::default(),
+            content_place: ContentPlace::default(),
             walk_dirs: None,
             walk_clusters: 0,
             held_sectors: held,
             passed,
             listed: Listed::of(&options.common),
             listed_entries: ListedEntries::default(),
-            faulted_file: None,
         };
         reader.hold_record(
             "the boot sector",
@@ -2287,13 +2401,6 @@ impl<R: Read + Seek> Reader<R> {
             Some(found) => self.hold_at_open(ReadError::MediaEntryMissing { found }),
             None => Ok(()),
         }
-    }
-
-    /// A deviation the read in progress met: an error where the policy refuses it, and
-    /// otherwise one the read goes on past, kept for
-    /// [`passed_deviations`](crate::FsTree::passed_deviations).
-    fn pass(&mut self, err: ReadError) -> Result<(), ReadError> {
-        self.holding(|_, deviations| deviations.record(Location::default(), err))
     }
 
     /// Run `read` with this reader's policy as what it does with a deviation, keeping the ones
@@ -2580,26 +2687,6 @@ impl<R: Read + Seek> Reader<R> {
         ReadError::SourceEnds { sector, region }
     }
 
-    /// [`read_sectors`](Self::read_sectors), reading as many of them as the source holds: the
-    /// bytes of the sectors before its end, beside what the rest is refused with.
-    fn read_held(
-        &mut self,
-        first: u32,
-        count: u32,
-    ) -> Result<(Vec<u8>, Option<ReadError>), ReadError> {
-        match self.read_sectors(first, count) {
-            Ok(bytes) => Ok((bytes, None)),
-            Err(short @ ReadError::SourceEnds { sector, .. }) => {
-                let bytes = match sector - first {
-                    0 => Vec::new(),
-                    held => self.read_sectors(first, held)?,
-                };
-                Ok((bytes, Some(short)))
-            }
-            Err(e) => Err(e),
-        }
-    }
-
     /// How many sectors a read must cover to hold the whole entry `within` bytes into
     /// `sector_in_table`, counted from the start of whichever copy of the table is being read.
     ///
@@ -2710,11 +2797,6 @@ impl<R: Read + Seek> Reader<R> {
         u32::try_from(at / u64::from(self.layout.bytes_per_sector)).ok()
     }
 
-    /// The listed bytes the entry for `cluster` is read from.
-    fn listed_link(&self, cluster: u32) -> Vec<BadRange> {
-        self.listed_links(cluster, 1).collect()
-    }
-
     /// Hold what the allocation table says to the listed bytes `met` that it was read from, at
     /// `location`. The finding ends on `also`.
     fn hold_table(
@@ -2732,13 +2814,6 @@ impl<R: Read + Seek> Reader<R> {
         let unit = self.layout.bytes_per_sector;
         self.passed
             .hold_listed(self.policy, "the allocation table", met, described, unit)
-    }
-
-    /// The listed bytes the directory entry `node` was read from is in.
-    fn listed_entry(&self, node: &Node) -> Vec<BadRange> {
-        node.entry_at.map_or_else(Vec::new, |at| {
-            self.listed.within(at, DIR_ENTRY_SIZE as u64).collect()
-        })
     }
 
     /// What a listing of directory `node` rests on before any of its storage is read: the entry
@@ -2767,88 +2842,7 @@ impl<R: Read + Seek> Reader<R> {
         self.hold_table(&met, at, "")
     }
 
-    /// [`next_cluster`](Self::next_cluster), for a read of a file's contents, adding to `doubts`
-    /// the listed bytes it goes on through.
-    fn next_of_contents(
-        &mut self,
-        cluster: u32,
-        doubts: &mut Vec<BadRange>,
-    ) -> Result<Option<u32>, ReadError> {
-        let met = self.listed_link(cluster);
-        self.passed.follow_through(self.policy, doubts, met);
-        self.next_cluster(cluster)
-    }
-
-    /// Hold the bytes `given` of file `node` to the entry they were found by, which leaves all of
-    /// them in doubt where it is in listed bytes.
-    fn hold_entry(&mut self, node: &Node, given: std::ops::Range<u64>) -> Result<(), ReadError> {
-        let met = self.listed_entry(node);
-        let len = given.end.saturating_sub(given.start);
-        Ok(self.passed.hold_made(
-            self.policy,
-            "the file's directory entry",
-            met,
-            given.start,
-            len,
-        )?)
-    }
-
-    /// Hold the `len` bytes of a file from `place` on to the links the chain was followed
-    /// through to reach them, each of which leaves in doubt all that is past it.
-    fn hold_links(&mut self, place: u64, len: u64) -> Result<(), ReadError> {
-        if self.chain_place.doubts.is_empty() {
-            return Ok(());
-        }
-        let met = self.chain_place.doubts.iter().cloned();
-        Ok(self.passed.hold_made(
-            self.policy,
-            "the chain of the file's clusters",
-            met,
-            place,
-            len,
-        )?)
-    }
-
     // -- chains -----------------------------------------------------------------------
-
-    /// The cluster that follows `cluster` in its chain, or `None` where the chain ends.
-    ///
-    /// # Errors
-    ///
-    /// [`ReadError::BadChainEntry`] for a value no chain may contain, and
-    /// [`ReadError::ClusterOutOfRange`] for one naming a cluster the volume does not have.
-    fn next_cluster(&mut self, cluster: u32) -> Result<Option<u32>, ReadError> {
-        let fat_type = self.layout.fat_type;
-        let entry = self.table_entry(cluster)?;
-        if table::is_end_of_chain(fat_type, entry) {
-            return Ok(None);
-        }
-        if !table::is_cluster(fat_type, entry) {
-            return Err(ReadError::BadChainEntry { cluster, entry });
-        }
-        if entry - 2 >= self.layout.clusters {
-            return Err(ReadError::ClusterOutOfRange { cluster: entry });
-        }
-        Ok(Some(entry))
-    }
-
-    /// The cluster at `index` in the chain beginning at `start`, or `None` where the chain
-    /// is shorter than that.
-    ///
-    /// Resumes from [`chain_place`](Self::chain_place) where it can, so reading one file
-    /// in order costs one pass over its chain rather than one per call.
-    fn cluster_at(&mut self, start: u32, index: u64) -> Result<Option<u32>, ReadError> {
-        let clusters = self.layout.clusters;
-        let mut place = std::mem::take(&mut self.chain_place);
-        let sought = place.seek(start, index, clusters, |cluster, doubts| {
-            self.next_of_contents(cluster, doubts)
-        });
-        self.chain_place = place;
-        sought?.cluster(
-            || ReadError::ClusterOutOfRange { cluster: start },
-            || ReadError::ChainTooLong { start, clusters },
-        )
-    }
 
     /// The whole chain beginning at `start`, in order.
     ///
@@ -2933,13 +2927,14 @@ impl<R: Read + Seek> Reader<R> {
         mut read: Option<&mut ClusterSet>,
         mut visit: impl FnMut(&mut Self, Step) -> Result<ControlFlow<()>, E>,
     ) -> Result<Option<ReadError>, E> {
-        let entries_per_sector = (self.layout.bytes_per_sector as usize / DIR_ENTRY_SIZE).max(1);
-        // Where the next slot sits, carried across regions: the index counts the whole
-        // directory, and the sector is recomputed within each region from the index.
-        let mut index = 0u32;
-        // Whether the end mark was met, and whether a link of the chain was in listed bytes.
-        let mut ended = false;
-        let mut doubted = false;
+        let mut place = SlotPlace::default();
+        let slot_of = |raw: RawSlot| Slot {
+            entry: DirEntry::read_from(&raw.bytes).expect("a slot is the length of an entry"),
+            index: raw.index,
+            sector: u32::try_from(raw.sector).expect("a FAT volume counts its sectors in 32 bits"),
+            at: raw.at,
+            mark_lost: raw.mark_lost,
+        };
         if let Some(rests) = self.rests_on_entry(node) {
             let _ = visit(self, Step::Listed(rests))?;
         }
@@ -2978,67 +2973,16 @@ impl<R: Read + Seek> Reader<R> {
                 };
                 count = self.layout.sectors_per_cluster;
             }
-            let (bytes, short) = self.read_held(first, count).map_err(E::from)?;
-            let region = u64::from(first) * u64::from(self.layout.bytes_per_sector);
-            // How many bytes the listing rests on, where that was asked.
-            let mut held = 0;
-            if !ended && !self.listed.is_empty() {
-                (held, ended) = crate::walk::rests_on(&bytes, |at| {
-                    self.listed.within(region + at as u64, 1).next().is_some()
-                });
-                let met: Vec<BadRange> = self.listed.within(region, held as u64).collect();
-                if let Some(from) = met.first() {
-                    let from = region + self.listed.in_file(from, region, 0).offset;
-                    let rests = Rests {
-                        what: "the directory's storage",
-                        at: Location {
-                            sector: self.sector_of(from),
-                            ..Location::default()
-                        },
-                        met,
-                        again: false,
-                    };
-                    let _ = visit(self, Step::Listed(rests))?;
-                }
-            }
-            for (i, chunk) in bytes.as_chunks::<DIR_ENTRY_SIZE>().0.iter().enumerate() {
-                // Every chunk is exactly `DIR_ENTRY_SIZE` bytes, so the parse cannot be
-                // short; the error path stands because the parser is fallible in general.
-                let Ok(entry) = DirEntry::read_from(chunk) else {
-                    continue;
-                };
-                let slot = Slot {
-                    entry,
-                    index,
-                    sector: first + (i / entries_per_sector) as u32,
-                    at: region + (i * DIR_ENTRY_SIZE) as u64,
-                    mark_lost: crate::walk::mark_is_lost(i, chunk[0], held),
-                };
-                index = index.saturating_add(1);
-                if visit(self, Step::Slot(slot))?.is_break() {
-                    return Ok(None);
-                }
-            }
-            if short.is_some() {
-                return Ok(short);
+            let part = self.slots_of(&mut place, first.into(), count.into(), |reader, step| {
+                visit(reader, step.map(slot_of))
+            })?;
+            if let ControlFlow::Break(stopped) = part {
+                return Ok(stopped);
             }
             if let Some(current) = cluster
-                && !ended
+                && let Some(rests) = self.rests_on_link(&mut place, current)
             {
-                let met = self.listed_link(current);
-                if !met.is_empty() {
-                    let rests = Rests {
-                        what: "the chain of the directory's clusters",
-                        met,
-                        at: Location {
-                            cluster: Some(current),
-                            ..Location::default()
-                        },
-                        again: doubted,
-                    };
-                    doubted = true;
-                    let _ = visit(self, Step::Listed(rests))?;
-                }
+                let _ = visit(self, Step::Listed(rests))?;
             }
 
             next = match cluster {
@@ -3687,174 +3631,44 @@ impl<R: Read + Seek> Reader<R> {
         buf: &mut [u8],
     ) -> Result<usize, ReadError> {
         self.passed.begin_content();
-        self.fill_content(node, offset, buf)
+        let Some(stream) = Self::stream_of(node) else {
+            return Ok(0);
+        };
+        self.fill_stream(node, stream, offset, buf)
     }
 
-    /// [`read_into`](Self::read_into), as one part of a read of the file already begun.
-    fn fill_content(
-        &mut self,
-        node: &Node,
-        offset: u64,
-        buf: &mut [u8],
-    ) -> Result<usize, ReadError> {
+    /// The bytes of `node`, or `None` where it is not a regular file. The length its entry
+    /// records is one claim and its chain another, so a file with no chain has a length still,
+    /// all of it past the chain's end.
+    fn stream_of(node: &Node) -> Option<Stream> {
         if node.is_dir() || node.is_volume_label() {
-            return Ok(0);
+            return None;
         }
-        let size = u64::from(node.size);
-        if offset >= size || buf.is_empty() {
-            return Ok(0);
-        }
-        // A file with no chain holds none of its length, so all of it is past the chain's end.
-        let start = match node.storage {
-            Storage::Chain(start) => start,
-            Storage::None | Storage::RootRegion => 0,
-        };
-        let bytes_per_cluster = self.layout.bytes_per_cluster() as usize;
-        let want = buf.len().min((size - offset) as usize);
-        self.hold_entry(node, offset..offset + want as u64)?;
-        let mut done = 0usize;
-        while done < want {
-            let at = offset + done as u64;
-            let index = at / bytes_per_cluster as u64;
-            let within = (at % bytes_per_cluster as u64) as usize;
-            let take = (bytes_per_cluster - within).min(want - done);
-            let ended = match node.storage {
-                Storage::Chain(_) => match self.cluster_at(start, index) {
-                    Ok(Some(cluster)) => Ok(cluster),
-                    Ok(None) => Err(None),
-                    Err(e @ ReadError::Io { .. }) => return Err(e),
-                    Err(fault) => Err(Some(fault)),
-                },
-                Storage::None | Storage::RootRegion => Err(None),
-            };
-            match ended {
-                Ok(cluster) => {
-                    self.hold_links(at, take as u64)?;
-                    self.place_contents(node, cluster, within, &mut buf[done..done + take], at)?;
-                    done += take;
-                }
-                // Nothing past the chain's end or a fault in it is reachable, so the rest of
-                // the file is what the volume does not hold.
-                Err(fault) => {
-                    // The chain ran out with bytes still to come, which is the length and the
-                    // allocation disagreeing. What is reported is the byte this read needed: a
-                    // read from an offset lands here without walking the earlier clusters, so
-                    // where exactly the chain ends is not known, only that it ends before the
-                    // byte that was asked for.
-                    // A file with no chain was reached through no link.
-                    if matches!(node.storage, Storage::Chain(_)) {
-                        self.hold_links(at, (want - done) as u64)?;
-                    }
-                    let fault = fault.unwrap_or(ReadError::ChainTooShort {
-                        start,
-                        size,
-                        read: at,
-                    });
-                    self.pass_contents(node, fault)?;
-                    buf[done..want].fill(0);
-                    done = want;
-                }
-            }
-        }
-        Ok(done)
-    }
-
-    /// Fill `out` with the bytes `within` bytes into cluster `cluster`, which are those of `file`
-    /// from byte `place` on, and hold what the source has of them to the ranges the reader was
-    /// told are bad.
-    ///
-    /// The sectors those bytes are in are read, and no others: a sector of the cluster the
-    /// source fails at is no fault of a read that asks for none of it, and a caller reading a
-    /// cluster through a smaller buffer reads it once.
-    fn place_contents(
-        &mut self,
-        file: &Node,
-        cluster: u32,
-        within: usize,
-        out: &mut [u8],
-        place: u64,
-    ) -> Result<(), ReadError> {
-        let first = self
-            .layout
-            .cluster_start_sector(cluster)
-            .ok_or(ReadError::ClusterOutOfRange { cluster })?;
-        let bytes_per_sector = self.layout.bytes_per_sector as usize;
-        let skip = within % bytes_per_sector;
-        // Both within one cluster, which is at most 128 sectors of 4096 bytes.
-        let from = first + (within / bytes_per_sector) as u32;
-        let sectors = (skip + out.len()).div_ceil(bytes_per_sector) as u32;
-        let (bytes, short) = self.read_held(from, sectors)?;
-        if let Some(short) = short {
-            self.pass_contents(file, short)?;
-        }
-        let at = u64::from(first) * bytes_per_sector as u64 + within as u64;
-        // What the file is given of them: the bytes the source holds from `skip` on.
-        let given = bytes.len().saturating_sub(skip).min(out.len()) as u64;
-        self.passed
-            .hold_content(self.policy, &self.listed, at, given, place)?;
-        crate::io::fill_from(out, &bytes, skip);
-        Ok(())
-    }
-
-    /// [`pass`](Self::pass), for a fault in the contents of `file`.
-    ///
-    /// Every fault is passed, so each read of a file that meets one counts in the account. A
-    /// later fault in the file the last one was met in is passed as that first one met again,
-    /// which the account holds once: the file's first fault stands for the rest of its read.
-    fn pass_contents(&mut self, file: &Node, fault: ReadError) -> Result<(), ReadError> {
-        let fault = match &self.faulted_file {
-            Some((last, first))
-                if last == file && !self.policy.is_fatal(fault.anomaly().severity) =>
-            {
-                first.clone()
-            }
-            _ => fault,
-        };
-        self.pass(fault.clone())?;
-        self.faulted_file = Some((*file, fault));
-        Ok(())
-    }
-
-    /// A file's length as a whole-file read sees it: the length its directory entry records,
-    /// held to [`Limits::max_file_bytes`].
-    ///
-    /// Every whole-file form goes through this, so the cap governs what a read hands back and
-    /// what a stream into a caller's writer produces alike. Nothing accumulates in the second
-    /// of those, which is exactly why it needs the cap named here: what it *writes* follows
-    /// the length the image declares rather than the working memory it uses.
-    ///
-    /// # Errors
-    ///
-    /// [`ReadError::FileTooLarge`] if the length exceeds the cap.
-    fn whole_file_len(&self, node: &Node) -> Result<u64, ReadError> {
-        let size = u64::from(node.size);
-        if size > self.limits.max_file_bytes {
-            return Err(ReadError::FileTooLarge {
-                size,
-                limit: self.limits.max_file_bytes,
-            });
-        }
-        Ok(size)
+        let len = u64::from(node.size);
+        Some(Stream {
+            clusters: match node.storage {
+                Storage::Chain(start) => Clusters::Chain(start),
+                Storage::None | Storage::RootRegion => Clusters::None,
+            },
+            len,
+            written: len,
+        })
     }
 
     /// Stream a file's whole contents into `out`, returning how many bytes were written.
     ///
-    /// Nothing accumulates, so a file of any size costs one cluster of working memory.
+    /// Nothing accumulates, so a file of any size costs one window of working memory: a mebibyte,
+    /// or a cluster where that is longer.
     ///
     /// # Errors
     ///
     /// [`ReadError::FileTooLarge`] where the length exceeds [`Limits::max_file_bytes`], the
     /// errors of [`read_into`](Self::read_into), and whatever `out` returns.
     pub fn read_data_to(&mut self, node: &Node, out: impl Write) -> Result<u64, ReadError> {
-        if node.is_dir() || node.is_volume_label() {
-            return Ok(0);
+        match Self::stream_of(node) {
+            Some(stream) => self.stream_to(node, stream, self.limits.max_file_bytes, out),
+            None => Ok(0),
         }
-        let size = self.whole_file_len(node)?;
-        let window = self.layout.bytes_per_cluster() as usize;
-        self.passed.begin_content();
-        crate::io::stream(size, window, out, |at, buf| {
-            self.fill_content(node, at, buf)
-        })
     }
 
     /// A file's whole contents.

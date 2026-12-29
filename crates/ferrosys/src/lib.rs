@@ -257,6 +257,8 @@ mod held_names;
 // both follow chains an image supplies, so one set answers for both; what a repeat means, and
 // what it is reported as, stays with the family.
 #[cfg(any(feature = "fat", feature = "exfat"))]
+mod cluster_read;
+#[cfg(any(feature = "fat", feature = "exfat"))]
 mod cluster_set;
 
 // What a deleted entry's clusters are now. FAT and exFAT both record a deleted file as an entry

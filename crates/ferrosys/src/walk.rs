@@ -377,6 +377,17 @@ pub(crate) enum Step<S, L> {
     Listed(Rests<L>),
 }
 
+#[cfg(any(feature = "fat", feature = "exfat"))]
+impl<S, L> Step<S, L> {
+    /// This step with its slot, where it is one, as `slot` makes it.
+    pub(crate) fn map<T>(self, slot: impl FnOnce(S) -> T) -> Step<T, L> {
+        match self {
+            Self::Slot(raw) => Step::Slot(slot(raw)),
+            Self::Listed(rests) => Step::Listed(rests),
+        }
+    }
+}
+
 /// Something the listing of a directory rests on, which was read from bytes the reader was told
 /// are bad.
 #[cfg(any(feature = "fat", feature = "exfat"))]

@@ -61,7 +61,12 @@ fn volumes(content: &[u8]) -> [(Family, Vec<u8>); 2] {
         use ferrosys::fat::{ClusterSize, FormatOptions, PlanRequest, format};
         let plan = PlanRequest::new(0).cluster_size(ClusterSize::Sectors(64));
         let options = FormatOptions::new(0x1234_5678, TIME).plan(plan);
-        format(source(), 160 << 20, options.accept_all_loss()).expect("a FAT volume")
+        format(
+            source(),
+            160 << 20,
+            options.accepted_loss(ferrosys::AcceptedLoss::ALL),
+        )
+        .expect("a FAT volume")
     };
     let exfat = {
         use ferrosys::exfat::{ClusterSize, FormatOptions, PlanRequest, format};
@@ -142,6 +147,71 @@ fn a_file_read_a_sector_at_a_time_is_read_once() {
             let bytes: usize = asked.borrow().reads.iter().map(|&(_, len)| len).sum();
             // The file, and the sectors of the table its chain is in.
             assert!(bytes <= held.len() + (64 << 10), "{family:?} read {bytes}");
+        });
+    }
+}
+
+#[test]
+fn clusters_that_lie_together_are_read_together() {
+    let held = content(3 << 20);
+    for (family, image) in volumes(&held) {
+        let start = place(&image, &held);
+        with_reader!(family, image, |reader, asked| {
+            let node = reader.find(b"/file").expect("found").node;
+            asked.borrow_mut().reads.clear();
+            let mut out = Vec::new();
+            reader.read_data_to(&node, &mut out).expect("reads");
+            assert!(out == held, "{family:?}");
+            let asked = asked.borrow();
+            let of_the_file = asked.reads.iter().filter(|&&(at, _)| at >= start);
+            assert_eq!(of_the_file.count(), 3, "{family:?}: one a mebibyte");
+        });
+    }
+}
+
+#[test]
+fn a_bad_sector_among_clusters_read_together_fails_its_own_cluster() {
+    let held = content(3 << 20);
+    // In the second of the mebibytes a stream reads at once, some way into it.
+    let bad_at = (1 << 20) + 5 * CLUSTER + 3 * SECTOR;
+    for (family, image) in volumes(&held) {
+        let bad = place(&image, &held) + bad_at;
+        with_reader!(family, image, |reader, asked| {
+            let node = reader.find(b"/file").expect("found").node;
+            asked.borrow_mut().bad = bad..bad + SECTOR;
+            // What lies in front of the cluster is written before the failure is returned.
+            let mut out = Vec::new();
+            let refused = reader.read_data_to(&node, &mut out);
+            assert!(refused.is_err(), "{family:?}");
+            let front = (bad_at - 3 * SECTOR) as usize;
+            assert!(out == held[..front], "{family:?}: {} bytes", out.len());
+            // A read of the clusters on either side of the sector takes no notice of it.
+            let mut buf = vec![0u8; held.len() - front - CLUSTER as usize];
+            let read = reader.read_into(&node, (front as u64) + CLUSTER, &mut buf);
+            assert_eq!(read.expect("reads"), buf.len(), "{family:?}");
+            assert!(buf == held[held.len() - buf.len()..], "{family:?}");
+        });
+    }
+}
+
+#[test]
+fn a_file_read_from_its_end_follows_its_chain_once() {
+    let held = content(32 << 20);
+    for (family, image) in volumes(&held) {
+        let start = place(&image, &held);
+        with_reader!(family, image, |reader, asked| {
+            let node = reader.find(b"/file").expect("found").node;
+            asked.borrow_mut().reads.clear();
+            let mut buf = vec![0u8; CLUSTER as usize];
+            for at in (0..held.len()).step_by(buf.len()).rev() {
+                let read = reader.read_bytes(&node, at as u64, &mut buf);
+                assert_eq!(read.expect("reads"), buf.len());
+                assert!(buf == held[at..][..buf.len()], "{family:?} at {at}");
+            }
+            let asked = asked.borrow();
+            let of_the_table = asked.reads.iter().filter(|&&(at, _)| at < start);
+            // The chain of 1,024 clusters is in five sectors of the FAT table, or eight.
+            assert!(of_the_table.count() <= 9, "{family:?}");
         });
     }
 }

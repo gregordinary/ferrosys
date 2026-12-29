@@ -51,6 +51,7 @@ use super::{
     DOT_NAMES, Location, Node, ReadError, Reader, Slot, Step, Storage, decode_utf16, first_cluster,
     node_of, raw_bytes, render_short,
 };
+use crate::cluster_read::{ClusterReader, Clusters, Stream};
 use crate::cluster_set::ClusterSet;
 use crate::deleted::{DeletedEntry, DeletedRun, DeletedWalk, Found, FreeCounts, Listed, Volume};
 use crate::finding::PassedDeviations;
@@ -154,41 +155,21 @@ impl<R: Read + Seek> Reader<R> {
         buf: &mut [u8],
     ) -> Result<usize, ReadError> {
         self.passed.begin_content();
-        self.fill_deleted(entry, offset, buf)
-    }
-
-    /// [`read_deleted_into`](Self::read_deleted_into), as one part of a read of the file already
-    /// begun.
-    fn fill_deleted(
-        &mut self,
-        entry: &Deleted,
-        offset: u64,
-        buf: &mut [u8],
-    ) -> Result<usize, ReadError> {
-        let len = self.deleted_length(entry);
-        let Some(run) = entry.run else {
+        let Some(stream) = self.deleted_stream(entry) else {
             return Ok(0);
         };
-        if offset >= len || buf.is_empty() {
-            return Ok(0);
-        }
-        let per = u64::from(self.layout.bytes_per_cluster());
-        let want = buf
-            .len()
-            .min(usize::try_from(len - offset).unwrap_or(usize::MAX));
-        self.hold_entry(&entry.node, offset..offset + want as u64)?;
-        let mut done = 0usize;
-        while done < want {
-            let at = offset + done as u64;
-            // Inside the run, which the heap holds whole: `len` is at most the run's bytes.
-            let cluster = run.first + (at / per) as u32;
-            let within = (at % per) as usize;
-            let take = (per as usize - within).min(want - done);
-            let out = &mut buf[done..done + take];
-            self.place_contents(&entry.node, cluster, within, out, at)?;
-            done += take;
-        }
-        Ok(done)
+        self.fill_stream(&entry.node, stream, offset, buf)
+    }
+
+    /// The bytes of a deleted file, or `None` for a directory or an entry with no run.
+    fn deleted_stream(&self, entry: &Deleted) -> Option<Stream> {
+        let run = entry.run.filter(|_| !entry.node.is_dir())?;
+        let len = self.deleted_length(entry);
+        Some(Stream {
+            clusters: Clusters::Run(run.first),
+            len,
+            written: len,
+        })
     }
 
     /// Stream a deleted file's bytes into `out`, as [`read_deleted_into`](Self::read_deleted_into)
@@ -200,18 +181,10 @@ impl<R: Read + Seek> Reader<R> {
     /// [`Limits::max_file_bytes`](crate::Limits), the errors of
     /// [`read_deleted_into`](Self::read_deleted_into), and whatever `out` returns.
     pub fn read_deleted_to(&mut self, entry: &Deleted, out: impl Write) -> Result<u64, ReadError> {
-        let len = self.deleted_length(entry);
-        if len > self.limits.max_file_bytes {
-            return Err(ReadError::FileTooLarge {
-                size: len,
-                limit: self.limits.max_file_bytes,
-            });
+        match self.deleted_stream(entry) {
+            Some(stream) => self.stream_to(&entry.node, stream, self.limits.max_file_bytes, out),
+            None => Ok(0),
         }
-        let window = self.layout.bytes_per_cluster() as usize;
-        self.passed.begin_content();
-        crate::io::stream(len, window, out, |at, buf| {
-            self.fill_deleted(entry, at, buf)
-        })
     }
 
     /// How many bytes [`read_deleted_into`](Self::read_deleted_into) gives of `entry`: the

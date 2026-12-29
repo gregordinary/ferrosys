@@ -35,6 +35,7 @@ use super::{
     Anomaly, Category, Claim, FIRST_CLUSTER, Location, Node, OnDeviation, PendingSet, ReadError,
     Reader, Step, Storage, decode_utf16,
 };
+use crate::cluster_read::ClusterReader;
 use crate::cluster_set::ClusterSet;
 use crate::deleted::{DeletedEntry, DeletedRun, DeletedWalk, Found, FreeCounts, Listed, Volume};
 use crate::finding::{Findings, PassedDeviations};
@@ -128,25 +129,16 @@ impl<R: Read + Seek> Reader<R> {
         buf: &mut [u8],
     ) -> Result<usize, ReadError> {
         self.passed.begin_content();
-        self.fill_deleted(entry, offset, buf)
+        match self.deleted_file(entry) {
+            Some(file) => self.read_into(&file, offset, buf),
+            None => Ok(0),
+        }
     }
 
-    /// [`read_deleted_into`](Self::read_deleted_into), as one part of a read of the file already
-    /// begun.
-    fn fill_deleted(
-        &mut self,
-        entry: &Deleted,
-        offset: u64,
-        buf: &mut [u8],
-    ) -> Result<usize, ReadError> {
-        let Some(run) = entry.run else {
-            return Ok(0);
-        };
-        if entry.node.is_dir() {
-            return Ok(0);
-        }
-        let node = run_node(entry, run, self.layout.bytes_per_cluster);
-        self.fill_content(&node, offset, buf)
+    /// The file a deleted set's run holds, or `None` for a directory or a set with no run.
+    fn deleted_file(&self, entry: &Deleted) -> Option<Node> {
+        let run = entry.run.filter(|_| !entry.node.is_dir())?;
+        Some(run_node(entry, run, self.layout.bytes_per_cluster))
     }
 
     /// Stream a deleted file's bytes into `out`, as [`read_deleted_into`](Self::read_deleted_into)
@@ -158,18 +150,10 @@ impl<R: Read + Seek> Reader<R> {
     /// [`Limits::max_file_bytes`](crate::Limits), the errors of
     /// [`read_deleted_into`](Self::read_deleted_into), and whatever `out` returns.
     pub fn read_deleted_to(&mut self, entry: &Deleted, out: impl Write) -> Result<u64, ReadError> {
-        let len = self.deleted_length(entry);
-        if len > self.limits.max_file_bytes {
-            return Err(ReadError::FileTooLarge {
-                size: len,
-                limit: self.limits.max_file_bytes,
-            });
+        match self.deleted_file(entry) {
+            Some(file) => self.read_data_to(&file, out),
+            None => Ok(0),
         }
-        let window = self.layout.bytes_per_cluster as usize;
-        self.passed.begin_content();
-        crate::io::stream(len, window, out, |at, buf| {
-            self.fill_deleted(entry, at, buf)
-        })
     }
 
     /// How many bytes [`read_deleted_into`](Self::read_deleted_into) gives of `entry`: the

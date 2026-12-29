@@ -286,7 +286,7 @@
     "symbols": [
       "src/exfat/ondisk/dirent.rs::no_fat_chain",
       "src/exfat/ondisk/dirent.rs::SECONDARY_NO_FAT_CHAIN",
-      "src/exfat/read.rs::stream_cluster",
+      "src/cluster_read.rs::cluster_of",
       "src/exfat/materialize.rs::stream_flags"
     ],
     "tests": [
