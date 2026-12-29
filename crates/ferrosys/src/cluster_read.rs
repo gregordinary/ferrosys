@@ -10,7 +10,7 @@
 //!
 //! What an entry of a directory means, and what a file's length and storage are, is the family's.
 
-use std::ops::ControlFlow;
+use std::ops::{ControlFlow, Range};
 
 use crate::bad_ranges::{BadRange, BadRangeRead, Listed};
 use crate::cluster_set::{ChainPlace, Sought};
@@ -91,6 +91,29 @@ pub(crate) trait ClusterFault: Clone + From<std::io::Error> + From<BadRangeRead>
     fn too_large(size: u64, limit: u64) -> Self;
 }
 
+/// How many bytes of an allocation table are read at once, where the source gives that many.
+const TABLE_WINDOW: u64 = 8 << 10;
+
+/// The part of an allocation table read last.
+///
+/// Following a chain reads one entry at a time, and the entries of a chain are usually near each
+/// other, so a window makes a read of a large file one read of the source for each few thousand
+/// clusters. The image does not change under a reader, so what is held stays what is there.
+#[derive(Default)]
+pub(crate) struct TableWindow {
+    /// The sector it begins at, counted from the volume's start.
+    first: u64,
+    /// Its bytes, which are whole sectors.
+    bytes: Vec<u8>,
+    /// Whether the sectors around the one asked for are read with it, which they are for a file's
+    /// contents alone. A failure to read one that nothing asks for is said to nobody, and a scan
+    /// says of every read it makes whether it failed.
+    takes_around: bool,
+    /// Whether such a read failed, after which each sector is read by itself: a read that takes in
+    /// a bad sector on the way to a sound one costs what the source spends failing.
+    failed_around: bool,
+}
+
 /// What a reader keeps between one read of a file and the next.
 pub(crate) struct ContentPlace<N, E> {
     /// Where the last read of a chain got to, and the way there.
@@ -165,6 +188,8 @@ pub(crate) trait ClusterReader: Sized {
     fn account(&mut self) -> (&mut PassedDeviations, &Listed);
     /// Where the last read of a file's contents got to.
     fn content_place(&mut self) -> &mut ContentPlace<Self::Node, Self::Error>;
+    /// The part of the allocation table read last.
+    fn table_window(&mut self) -> &mut TableWindow;
     /// The sector `cluster` begins at, or `None` where the volume has no such cluster.
     fn first_sector(&self, cluster: u32) -> Option<u64>;
     /// `count` sectors from `first`, refusing any the volume or the source does not have.
@@ -202,6 +227,47 @@ pub(crate) trait ClusterReader: Sized {
             Some(end) => self.sectors(first, end - first)?,
         };
         Ok((bytes, Some(short)))
+    }
+
+    /// The bytes of the allocation table in the sectors `table` from `sector` on, `count` sectors
+    /// of them at least.
+    ///
+    /// They are held in a [`TableWindow`], and for a file's contents are read with those around
+    /// them. Where that read fails the ones asked for are read by themselves, so what fails is a
+    /// read of a sector that does. With a list of bad ranges they are read by themselves from the
+    /// first: the list is where the source fails.
+    fn table_from(
+        &mut self,
+        table: Range<u64>,
+        sector: u64,
+        count: u64,
+    ) -> Result<&[u8], Self::Error> {
+        let shape = self.shape();
+        let bytes_per_sector = u64::from(shape.bytes_per_sector);
+        let joins = self.listed().is_empty();
+        let window = self.table_window();
+        let held = window.bytes.len() as u64 / bytes_per_sector;
+        if sector < window.first || sector + count > window.first + held {
+            let most = (TABLE_WINDOW / bytes_per_sector).max(1);
+            let mut first = sector - (sector - table.start) % most;
+            if sector + count > first + most {
+                first = sector;
+            }
+            let end = (first + most).min(table.end).min(shape.held_sectors);
+            let around = joins && window.takes_around && !window.failed_around;
+            let around = around && end >= sector + count;
+            let read = match around.then(|| self.sectors(first, end - first)) {
+                Some(Ok(bytes)) => (first, bytes),
+                failed => {
+                    self.table_window().failed_around |= failed.is_some();
+                    (sector, self.sectors(sector, count)?)
+                }
+            };
+            let window = self.table_window();
+            (window.first, window.bytes) = read;
+        }
+        let window = self.table_window();
+        Ok(&window.bytes[((sector - window.first) * bytes_per_sector) as usize..])
     }
 
     // -- which cluster ------------------------------------------------------------------
@@ -287,14 +353,28 @@ pub(crate) trait ClusterReader: Sized {
         offset: u64,
         buf: &mut [u8],
     ) -> Result<usize, Self::Error> {
-        let mut done = 0;
-        self.fill_as_far(file, stream, offset, buf, &mut done)?;
-        Ok(done)
+        let (done, read) = self.fill_as_far(file, stream, offset, buf);
+        read.map(|()| done)
     }
 
-    /// [`fill_stream`](Self::fill_stream), counting in `done` the bytes it places, which where it
-    /// fails are those in front of the cluster it failed at.
+    /// [`fill_stream`](Self::fill_stream), with how many bytes it placed whether or not it failed:
+    /// where it did, those in front of the cluster it failed at.
     fn fill_as_far(
+        &mut self,
+        file: &Self::Node,
+        stream: Stream,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> (usize, Result<(), Self::Error>) {
+        let mut done = 0;
+        self.table_window().takes_around = true;
+        let read = self.fill_clusters(file, stream, offset, buf, &mut done);
+        self.table_window().takes_around = false;
+        (done, read)
+    }
+
+    /// The reads of [`fill_as_far`](Self::fill_as_far), counting in `done` the bytes placed.
+    fn fill_clusters(
         &mut self,
         file: &Self::Node,
         stream: Stream,
@@ -403,8 +483,7 @@ pub(crate) trait ClusterReader: Sized {
         let mut buf = vec![0u8; window];
         let mut written = 0u64;
         while written < stream.len {
-            let mut placed = 0;
-            let read = self.fill_as_far(file, stream, written, &mut buf, &mut placed);
+            let (placed, read) = self.fill_as_far(file, stream, written, &mut buf);
             // What was read in front of a fault is written before it is returned.
             out.write_all(&buf[..placed])?;
             read?;
@@ -552,5 +631,199 @@ pub(crate) trait ClusterReader: Sized {
             at: Self::at_cluster(cluster),
             again: std::mem::replace(&mut place.doubted, true),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Where the table of a [`Volume`] is, in sectors.
+    const TABLE: Range<u64> = 4..104;
+
+    #[derive(Clone, PartialEq, Debug)]
+    enum Fault {
+        Io,
+        Other,
+    }
+
+    impl From<std::io::Error> for Fault {
+        fn from(_: std::io::Error) -> Self {
+            Self::Io
+        }
+    }
+
+    impl From<BadRangeRead> for Fault {
+        fn from(_: BadRangeRead) -> Self {
+            Self::Other
+        }
+    }
+
+    impl ClusterFault for Fault {
+        fn is_io(&self) -> bool {
+            *self == Self::Io
+        }
+        fn source_end(&self) -> Option<u64> {
+            None
+        }
+        fn is_fatal_under(&self, _: ReadPolicy) -> bool {
+            true
+        }
+        fn outside(_: u32) -> Self {
+            Self::Other
+        }
+        fn repeats(_: u32, _: u32) -> Self {
+            Self::Other
+        }
+        fn ends_short(_: u32, _: u64, _: u64, _: u64) -> Self {
+            Self::Other
+        }
+        fn too_large(_: u64, _: u64) -> Self {
+            Self::Other
+        }
+    }
+
+    /// A volume that is a table and nothing else, each sector of it holding its own number.
+    struct Volume {
+        held_sectors: u64,
+        bad: Range<u64>,
+        listed: Listed,
+        passed: PassedDeviations,
+        place: ContentPlace<(), Fault>,
+        window: TableWindow,
+        /// Each read, as the sectors it asked for.
+        reads: Vec<Range<u64>>,
+    }
+
+    impl Volume {
+        fn new(held_sectors: u64, bad: Range<u64>) -> Self {
+            Self {
+                held_sectors,
+                bad,
+                listed: Listed::none(),
+                passed: PassedDeviations::default(),
+                place: ContentPlace::default(),
+                window: TableWindow {
+                    takes_around: true,
+                    ..TableWindow::default()
+                },
+                reads: Vec::new(),
+            }
+        }
+
+        /// The sectors a read of `count` from `sector` gives, by the number in each.
+        fn read(&mut self, sector: u64, count: u64) -> Result<Vec<u8>, Fault> {
+            let bytes = self.table_from(TABLE, sector, count)?;
+            Ok(bytes.iter().step_by(512).copied().collect())
+        }
+    }
+
+    impl ClusterReader for Volume {
+        type Node = ();
+        type Location = ();
+        type Error = Fault;
+
+        fn shape(&self) -> Shape {
+            Shape {
+                bytes_per_sector: 512,
+                sectors_per_cluster: 1,
+                clusters: 0,
+                held_sectors: self.held_sectors,
+            }
+        }
+        fn policy(&self) -> ReadPolicy {
+            ReadPolicy::Strict
+        }
+        fn listed(&self) -> &Listed {
+            &self.listed
+        }
+        fn account(&mut self) -> (&mut PassedDeviations, &Listed) {
+            (&mut self.passed, &self.listed)
+        }
+        fn content_place(&mut self) -> &mut ContentPlace<(), Fault> {
+            &mut self.place
+        }
+        fn table_window(&mut self) -> &mut TableWindow {
+            &mut self.window
+        }
+        fn first_sector(&self, _: u32) -> Option<u64> {
+            None
+        }
+        fn sectors(&mut self, first: u64, count: u64) -> Result<Vec<u8>, Fault> {
+            let asked = first..first + count;
+            self.reads.push(asked.clone());
+            if asked.end > self.held_sectors {
+                return Err(Fault::Other);
+            }
+            if asked.start < self.bad.end && self.bad.start < asked.end {
+                return Err(Fault::Io);
+            }
+            Ok(asked.flat_map(|sector| [sector as u8; 512]).collect())
+        }
+        fn next_cluster(&mut self, _: u32) -> Result<Option<u32>, Fault> {
+            Ok(None)
+        }
+        fn listed_link(&self, _: u32) -> Vec<BadRange> {
+            Vec::new()
+        }
+        fn listed_entry(&self, (): &()) -> Vec<BadRange> {
+            Vec::new()
+        }
+        fn pass(&mut self, fault: Fault) -> Result<(), Fault> {
+            Err(fault)
+        }
+        fn at_sector(_: u64) {}
+        fn at_cluster(_: u32) {}
+    }
+
+    #[test]
+    fn a_table_read_an_entry_at_a_time_takes_one_read_a_window() {
+        let mut volume = Volume::new(200, 0..0);
+        for sector in TABLE {
+            assert_eq!(volume.read(sector, 1).expect("reads")[0], sector as u8);
+        }
+        // Windows of sixteen sectors from where the table begins, the last ending where it does.
+        assert_eq!(volume.reads.len(), 7);
+        assert_eq!(volume.reads[..2], [4..20, 20..36]);
+        assert_eq!(volume.reads[6], 100..104);
+        // Two sectors a window ends between.
+        assert_eq!(volume.read(19, 2).expect("reads")[..2], [19, 20]);
+        assert_eq!(volume.reads[7], 19..35);
+        // And the table's last with nothing after it.
+        assert_eq!(volume.read(103, 1).expect("reads"), [103]);
+        // What is not a file's contents takes the sector and no other.
+        volume.window.takes_around = false;
+        assert_eq!(volume.read(50, 1).expect("reads"), [50]);
+        assert_eq!(volume.reads.last(), Some(&(50..51)));
+    }
+
+    #[test]
+    fn a_bad_sector_of_a_table_fails_the_entries_in_it_and_no_other() {
+        for order in [false, true] {
+            let mut volume = Volume::new(200, 25..26);
+            let mut sectors: Vec<u64> = TABLE.collect();
+            if order {
+                sectors.reverse();
+            }
+            for sector in sectors {
+                let read = volume.read(sector, 1);
+                assert_eq!(read.is_err(), sector == 25, "{sector}");
+                assert!(read.is_err() || read.expect("read")[0] == sector as u8);
+            }
+            let across = volume
+                .reads
+                .iter()
+                .filter(|read| read.contains(&25) && read.end - read.start > 1);
+            assert_eq!(across.count(), 1, "the source is asked past it once");
+        }
+    }
+
+    #[test]
+    fn a_table_the_source_ends_inside_is_read_as_far_as_it_is_held() {
+        let mut volume = Volume::new(30, 0..0);
+        for sector in TABLE {
+            assert_eq!(volume.read(sector, 1).is_ok(), sector < 30, "{sector}");
+        }
+        assert!(volume.read(29, 1).is_ok() && volume.read(29, 2).is_err());
     }
 }

@@ -69,6 +69,7 @@ use crate::bytes::get_u32;
 use crate::clock::WriterClock;
 use crate::cluster_read::{
     ClusterFault, ClusterReader, Clusters, ContentPlace, RawSlot, Shape, SlotPlace, Stream,
+    TableWindow,
 };
 use crate::cluster_set::ClusterSet;
 use crate::fidelity::Synthesis;
@@ -81,8 +82,8 @@ use crate::policy::MAX_PATH;
 use crate::policy::{Limits, ReadPolicy};
 use crate::time::{ClockDoubt, DosTimestamp, Timestamp};
 use crate::tree::{Attributes, Bound, Child, FsTree, NodeKind, TreeEntry, TreeError, Usage};
-
 use crate::utf16::Decoded;
+
 use super::charset::ShortNameCharset;
 use super::geometry::{
     FatLayout, FatType, MAX_BYTES_PER_CLUSTER, MAX_CLUSTERS_FAT12, MIN_CLUSTERS_FAT16,
@@ -1455,6 +1456,10 @@ impl<R: Read + Seek> ClusterReader for Reader<R> {
         &mut self.content_place
     }
 
+    fn table_window(&mut self) -> &mut TableWindow {
+        &mut self.table_window
+    }
+
     fn first_sector(&self, cluster: u32) -> Option<u64> {
         self.layout.cluster_start_sector(cluster).map(u64::from)
     }
@@ -2030,14 +2035,8 @@ pub struct Reader<R> {
     /// The deviations found while validating the parameter block, kept so a scan reports
     /// them without re-deriving the geometry and a lenient caller can see them without one.
     open_anomalies: Vec<Anomaly>,
-    /// A window on the file allocation table, at the sector it was read from in whichever copy
-    /// that is: one sector, or two where a FAT12 entry in both was read last.
-    ///
-    /// Following a chain reads one entry at a time and the entries of a chain are usually
-    /// near each other, so a window turns a walk of a large file from one seek per cluster
-    /// into one per sector. The image is read-only, so a cached window can never go
-    /// stale.
-    fat_window: Option<(u32, Vec<u8>)>,
+    /// The part of the file allocation table read last, of whichever copy that was.
+    table_window: TableWindow,
     /// Whether the volume records that a driver did not put it down, read at open.
     volume_dirty: bool,
     /// Whether the volume records a failure of its medium, read at open.
@@ -2321,7 +2320,7 @@ impl<R: Read + Seek> Reader<R> {
             charset: options.charset,
             clock: options.clock,
             open_anomalies,
-            fat_window: None,
+            table_window: TableWindow::default(),
             volume_dirty: false,
             media_failure: false,
             content_place: ContentPlace::default(),
@@ -2708,8 +2707,8 @@ impl<R: Read + Seek> Reader<R> {
     /// The file allocation table's entry for `cluster`, from the copy the volume says is
     /// live, or from another that holds it outside the listed ranges where that one does not.
     ///
-    /// Read through the window, so a chain walk pays one read per table sector
-    /// rather than one per cluster.
+    /// Read through the window, so following a chain costs one read for the entries near each
+    /// other in the table.
     fn table_entry(&mut self, cluster: u32) -> Result<u32, ReadError> {
         let fat_type = self.layout.fat_type;
         if cluster >= self.layout.max_table_entries() {
@@ -2730,18 +2729,10 @@ impl<R: Read + Seek> Reader<R> {
             .ok_or(ReadError::ClusterOutOfRange { cluster })?;
 
         let window_sectors = self.table_window_sectors(sector_in_table, within);
-        let need_reload = match &self.fat_window {
-            Some((at, buf)) => {
-                *at != sector || buf.len() < window_sectors as usize * bytes_per_sector as usize
-            }
-            None => true,
-        };
-        if need_reload {
-            let buf = self.read_sectors(sector, window_sectors)?;
-            self.fat_window = Some((sector, buf));
-        }
-        let (_, buf) = self.fat_window.as_ref().expect("just loaded");
-        table::read_entry_at(fat_type, &buf[within..], cluster)
+        // The copy's own sectors: one past them is the next copy's.
+        let table = u64::from(start)..u64::from(start + self.layout.fat_sectors);
+        let bytes = self.table_from(table, sector.into(), window_sectors.into())?;
+        table::read_entry_at(fat_type, &bytes[within..], cluster)
             .ok_or(ReadError::ClusterOutOfRange { cluster })
     }
 

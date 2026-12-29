@@ -68,6 +68,7 @@ use crate::bytes::{get_u16, get_u32, get_u64};
 use crate::clock::WriterClock;
 use crate::cluster_read::{
     ClusterFault, ClusterReader, Clusters, ContentPlace, RawSlot, Shape, SlotPlace, Stream,
+    TableWindow,
 };
 use crate::cluster_set::{ClusterRuns, ClusterSet};
 use crate::fidelity::Synthesis;
@@ -79,8 +80,8 @@ use crate::path::{is_hostile_component, is_reserved_name_char, read_alike};
 use crate::policy::{Limits, MAX_PATH, ReadPolicy};
 use crate::time::{ClockDoubt, Timestamp};
 use crate::tree::{Attributes, Bound, Child, FsTree, NodeKind, TreeEntry, TreeError, Usage};
-
 use crate::utf16::Decoded;
+
 use super::geometry::{ExfatLayout, FIRST_CLUSTER, layout_from_boot};
 use super::model::MAX_DIRECTORY_BYTES;
 use super::ondisk::{
@@ -1644,6 +1645,10 @@ impl<R: Read + Seek> ClusterReader for Reader<R> {
         &mut self.content_place
     }
 
+    fn table_window(&mut self) -> &mut TableWindow {
+        &mut self.table_window
+    }
+
     fn first_sector(&self, cluster: u32) -> Option<u64> {
         self.layout.cluster_start_sector(cluster)
     }
@@ -2031,15 +2036,10 @@ pub struct Reader<R> {
     /// recorded: a root directory is the volume's to fill, and how many deviations it holds is
     /// its claim rather than this reader's budget.
     open_anomalies: Findings<Anomaly>,
-    /// A one-sector window on the allocation table.
-    ///
-    /// Following a chain reads one entry at a time and the entries of a chain are usually near
-    /// each other, so a window turns a walk of a large file from one seek per cluster into one
-    /// per sector. One sector rather than FAT's two, because an entry here is four bytes at a
-    /// four-byte-aligned offset and cannot straddle a boundary. The image is read-only, so a
-    /// cached window can never go stale.
-    fat_window: Option<(u64, Vec<u8>)>,
-    /// A one-sector window on the allocation bitmap, for the same reason.
+    /// The part of the allocation table read last.
+    table_window: TableWindow,
+    /// The sector of the allocation bitmap read last, and its bytes: the clusters asked after are
+    /// usually near each other.
     bitmap_window: Option<(u64, Vec<u8>)>,
     /// Where the allocation bitmap's clusters are, once a question has been asked of it.
     bitmap_chain: Option<BitmapChain>,
@@ -2462,7 +2462,7 @@ impl<R: Read + Seek> Reader<R> {
             label: None,
             root_bytes: 0,
             open_anomalies: Findings::new(options.common.limits.max_findings),
-            fat_window: None,
+            table_window: TableWindow::default(),
             bitmap_window: None,
             bitmap_chain: None,
             content_place: ContentPlace::default(),
@@ -3354,8 +3354,8 @@ impl<R: Read + Seek> Reader<R> {
 
     /// The allocation table's entry for `cluster`.
     ///
-    /// Read through a one-sector window, so a chain walk pays one read per table sector rather
-    /// than one per cluster.
+    /// Read through a window, so following a chain costs one read for the entries near each other
+    /// in the table.
     fn table_entry(&mut self, cluster: u32) -> Result<u32, ReadError> {
         // The table has an entry for every cluster and for the two reserved numbers ahead of
         // them, and `layout_from_boot` has already established it is long enough for that.
@@ -3369,21 +3369,10 @@ impl<R: Read + Seek> Reader<R> {
         // sector however large the sector is.
         let within = (offset % bytes_per_sector) as usize;
 
-        let stale = match &self.fat_window {
-            Some((at, _)) => *at != sector,
-            None => true,
-        };
-        if stale {
-            let buf = self.read_sectors(sector, 1)?;
-            self.fat_window = Some((sector, buf));
-        }
-        let (_, buf) = self.fat_window.as_ref().expect("just loaded");
-        // Bounded before the accessor, which indexes: a sector shorter than the offset the
-        // arithmetic reached is a volume whose sector size and table length disagree.
-        if within + 4 > buf.len() {
-            return Err(ReadError::ClusterOutOfRange { cluster });
-        }
-        Ok(get_u32(buf, within))
+        let start = u64::from(self.layout.fat_offset);
+        let table = start..start + u64::from(self.layout.fat_length);
+        let bytes = self.table_from(table, sector, 1)?;
+        Ok(get_u32(bytes, within))
     }
 
     /// Whether the allocation bitmap says `cluster` is in use, or `None` where the bitmap does
