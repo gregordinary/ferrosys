@@ -59,7 +59,7 @@ NOT_APPLICABLE = {
         "rust-toolchain.toml pins the local channel, and the book gate names it for the "
         "rustdoc mdbook spawns outside the tree",
         {"check": "75c0fa7b71e29a14", "deny": "75c0fa7b71e29a14", "static": "75c0fa7b71e29a14",
-         "book": "17dd2b7bcfa9d7f0"},
+         "book": "17dd2b7bcfa9d7f0", "macos": "75c0fa7b71e29a14"},
     ),
     "Toolchain and target": (
         "the cross gates install their own targets",
@@ -125,6 +125,10 @@ NOT_APPLICABLE = {
     "Fetch the macOS corpus and assert its hash": (
         "the corpus already in the cache is asserted",
         {"check": "9c413f1976a943b6"},
+    ),
+    "An archive the tar of macOS makes builds an image of each family": (
+        "the archive is the one the tar of macOS writes, and the local gates run on no Mac",
+        {"macos": "8018a66740a3ba40"},
     ),
 }
 
@@ -257,8 +261,19 @@ RUNS_ON = (
     "${{ github.server_url == 'https://github.com' && 'ubuntu-24.04' || 'ubuntu-latest' }}"
 )
 
+# The jobs that run on another machine than every other job does, each with the runner it
+# names and the condition it runs under, as they were read. GitHub hosts the one Mac these
+# gates reach, so the job that needs a Mac names that image there and runs on that forge
+# alone. A job waits for its runner before its condition is read, so on another forge it
+# names that forge's runner, which skips it.
+MAC = "${{ github.server_url == 'https://github.com' && 'macos-15' || 'ubuntu-latest' }}"
+ELSEWHERE = {
+    "macos": {"runs-on": MAC, "if": "github.server_url == 'https://github.com'"},
+}
+
 # The keys this models, of a job and of a step. A condition, a forgiven failure, a timeout
-# and a shell are none of them, and each can switch a gate off.
+# and a shell are none of them, and each can switch a gate off. A job of `ELSEWHERE` has the
+# condition recorded for it and no other.
 JOB_KEYS = {"name", "runs-on", "env", "strategy", "steps"}
 RUN_KEYS = {"name", "run", "env"}
 USES_KEYS = {"name", "uses", "with"}
@@ -417,9 +432,12 @@ def read_workflow(text):
         if not isinstance(body, dict):
             problems.append(f"UNMODELLED: {where} is no mapping")
             continue
-        problems += unmodelled(where, 1, body, JOB_KEYS)
-        if body.get("runs-on") != RUNS_ON:
+        elsewhere = ELSEWHERE.get(job_name)
+        problems += unmodelled(where, 1, body, JOB_KEYS | ({"if"} if elsewhere else set()))
+        if body.get("runs-on") != (elsewhere or {}).get("runs-on", RUNS_ON):
             problems.append(f"RUNNER: {where} runs on {body.get('runs-on')!r}")
+        if elsewhere and body.get("if") != elsewhere["if"]:
+            problems.append(f"CONDITION: {where} runs if {body.get('if')!r}")
         strategy = body.get("strategy") or {}
         matrix = strategy.get("matrix") or {}
         problems += unmodelled(f"the strategy of {where}", 1, strategy, {"fail-fast", "matrix"})
@@ -617,6 +635,8 @@ def compare(workflow, registry):
             )
         for given in sorted(set(step["with"]) - inputs):
             problems.append(f"ACTION INPUT: line {step['line']} gives {action} {given!r}")
+    for job_name in sorted(set(ELSEWHERE) - set(jobs)):
+        problems.append(f"STALE: the job {job_name!r} is recorded here; ci.yml has none")
     for name in sorted(seen - known):
         problems.append(f"UNCOVERED: ci.yml runs {name!r}; preflight does not mirror it")
     for name in sorted(known - seen):
@@ -734,6 +754,7 @@ CLIPPY = "      - name: Clippy\n"
 JOB = "    name: fmt / clippy / test / doc\n"
 JOB_ENV = '      RUSTFLAGS: "-D warnings"\n'
 TEST_ENV = '          FERROSYS_REQUIRE_HOST_TOOLS: "1"\n'
+MAC_IF = "    if: github.server_url == 'https://github.com'\n"
 EDITS = [
     ("a step that is never reached", CLIPPY, CLIPPY + "        if: false\n"),
     ("a step whose failure is forgiven", CLIPPY, CLIPPY + "        continue-on-error: true\n"),
@@ -744,6 +765,13 @@ EDITS = [
     ("a job cut short", JOB, JOB + "    timeout-minutes: 1\n"),
     ("a job under another shell", JOB, JOB + "    defaults:\n      run:\n        shell: sh\n"),
     ("a job on another runner", "ubuntu-24.04", "ubuntu-22.04"),
+    ("the Mac's job on another image", "&& 'macos-15' ||", "&& 'macos-latest' ||"),
+    ("the Mac's job with no runner on another forge", "    runs-on: " + MAC + "\n",
+     "    runs-on: macos-15\n"),
+    ("the Mac's job never reached", MAC_IF, "    if: false\n"),
+    ("the Mac's job on every forge", MAC_IF, ""),
+    ("the Mac's job gone", "\n  macos:\n", "\n  mac:\n"),
+    ("the Mac's job with its failure forgiven", MAC_IF, MAC_IF + "    continue-on-error: true\n"),
     ("no run on a push", "  push:\n    branches: [main]\n", ""),
     ("no run on a pull request", "  pull_request:\n", ""),
     ("a run with a stranger's code and this repository's token",

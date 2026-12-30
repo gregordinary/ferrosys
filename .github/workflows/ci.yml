@@ -802,3 +802,24 @@ jobs:
       # this gate passes while verifying nothing.
       - name: Test guide examples against the crate
         run: mdbook test book -L target/debug/deps
+
+  macos:
+    name: an archive made on a Mac
+    # GitHub hosts the one Mac these gates reach, so this job runs there alone, on an Apple
+    # silicon image. A job waits for a runner before its condition is read, so on another
+    # forge it names the runner that forge has, which reads the condition and skips it.
+    if: github.server_url == 'https://github.com'
+    runs-on: ${{ github.server_url == 'https://github.com' && 'macos-15' || 'ubuntu-latest' }}
+    steps:
+      # actions/checkout v5.1.0
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+
+      - name: Toolchain
+        run: rustup show
+
+      # The guide says how to build an image from a tree on a Mac: an archive made by the
+      # system's `tar` with `--no-mac-metadata`, given to `format --from-tar`. This makes that
+      # archive with that `tar`, holds it to having the tree's members and no other, and builds
+      # and reads back an image of each family from it.
+      - name: An archive the tar of macOS makes builds an image of each family
+        run: ci/macos-archive.sh

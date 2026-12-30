@@ -179,6 +179,26 @@ refuses each of them by name and exits 8 without opening anything. Everything el
 same on every platform: an empty filesystem, `--from-tar`, `inspect`, the rest of `extract`,
 `detect`, and every geometry option.
 
+#### A tree on a Mac
+
+On a Mac, put the tree in an archive and give the archive with `--from-tar`:
+
+```sh
+tar --no-mac-metadata -cf staging.tar -C staging/rootfs .
+ferrosys format --size 512M --uuid "$(uuidgen)" --time 1700000000 \
+      --from-tar staging.tar rootfs.img
+```
+
+The `tar` of macOS is bsdtar. Its manual says that it archives ACLs and extended attributes in
+AppleDouble format unless you give it `--no-mac-metadata`. `format` writes each member of an archive
+as the file it is, so the option keeps what bsdtar adds out of the image.
+
+An archive can also have an extended attribute under the name it has on the Mac, such as
+`com.apple.quarantine`. A btrfs or APFS image stores it under that name. An ext image has no
+namespace for it, and a FAT or exFAT image stores no attributes. Those builds stop unless you accept
+the loss. [Fidelity and `--accept-loss` on ext](#fidelity-and---accept-loss-on-ext) shows what the
+build says.
+
 #### `--owner`
 
 The walk records the uid and gid of the host files. If your build doesn't run as root, those are
