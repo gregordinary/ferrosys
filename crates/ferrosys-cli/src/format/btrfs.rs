@@ -79,7 +79,8 @@ fn options(args: &FormatArgs, target: &BtrfsTarget) -> FormatOptions {
         .device_uuid(target.device_uuid)
         .subvolume_uuid(target.subvolume_uuid)
         .label(target.label)
-        .plan(request);
+        .plan(request)
+        .threads(args.threads);
     for request in &target.subvolumes {
         options = options.subvolume(request.clone());
     }

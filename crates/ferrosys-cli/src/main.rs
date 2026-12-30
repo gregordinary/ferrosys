@@ -1727,6 +1727,13 @@ manifest:
                        separated by a comma. They match a record that names a file by one.
                        The SHA-256 is what holds an image to its manifest
 
+threads:
+  --threads N          the most threads to work on at once: 1 for one alone. As many as the
+                       system offers without it. What they share is digests: the source's
+                       files for a manifest, and the file data of a btrfs checksummed in
+                       sha256 or blake2b. The image and the manifest are the same bytes
+                       for any number
+
 destination:
   --force              replace a file already at the destination, and one at the path
                        --manifest names, each of which is refused otherwise. The image
@@ -1820,6 +1827,10 @@ options:
                        not read through the space manager, the reaper or a free queue, so
                        damage there costs none; a damaged object map leaves none to read.
                        The report says so where macOS does not load the one read
+  --threads N          the most threads to work on at once: 1 for one alone. As many as the
+                       system offers without it. --data digests the file data of a btrfs
+                       checksummed in sha256 or blake2b on them. The report is the same for
+                       any number
   --fail-on SEVERITY|never
                        the severity at which the scan's findings make the filesystem bad:
                        cosmetic, conformance, integrity (the default), structural, or
@@ -2014,6 +2025,12 @@ options:
                        --deleted --list prints, or the one its entry is written at. A
                        manifest records the list's length and SHA-256, and what each path
                        that is not simply there came to
+  --threads N          the most threads to work on at once: 1 for one alone. As many as the
+                       system offers without it. For a manifest, the image is digested on
+                       one while the tree is read on another, so the file is read in two
+                       places at once: from a hard disk, 1 can be faster. The file data of a
+                       btrfs checksummed in sha256 or blake2b is digested on all of them.
+                       What is written is the same for any number
   --max-file-bytes N   refuse to read a file larger than N bytes. A file's size is the
                        image's own claim, and a sparse file legitimately dwarfs the
                        filesystem holding it, so nothing structural bounds one file's.

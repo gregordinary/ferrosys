@@ -31,7 +31,7 @@ use crate::cache::BlockCache;
 use crate::compress::Algorithm;
 use crate::finding::{Deviation as _, PassedDeviations, Severity};
 use crate::io::{Bounded, io_error, offset_of, read_exact_at, read_exact_into};
-use crate::{Limits, OpenOptions, ReadPolicy};
+use crate::{Limits, OpenOptions, ReadPolicy, Threads};
 
 use super::ChunkMap;
 use super::btree::Tree;
@@ -281,6 +281,8 @@ pub struct Volume<R> {
     base: u64,
     policy: ReadPolicy,
     limits: Limits,
+    /// The most threads the sectors of a file are digested on at once.
+    threads: Threads,
     /// Boxed, because it is not a header — it is 4096 bytes, two kibibytes of which are the
     /// bootstrap chunk array. Held by value it would make every reader of this family an
     /// order of magnitude larger than every other family's, and the enum that holds one of
@@ -679,6 +681,7 @@ impl<R: Read + Seek> Volume<R> {
             base,
             policy: options.policy,
             limits: options.limits,
+            threads: options.threads,
             superblock: Box::new(superblock),
             checksum,
             mirrors: found,
@@ -731,6 +734,11 @@ impl<R: Read + Seek> Volume<R> {
     #[must_use]
     pub fn checksum_type(&self) -> ChecksumType {
         self.checksum
+    }
+
+    /// The most threads the sectors of a file are digested on at once.
+    pub(super) const fn threads(&self) -> Threads {
+        self.threads
     }
 
     /// What was found at each of the three superblock locations, in the order [`MIRRORS`]

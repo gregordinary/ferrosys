@@ -68,6 +68,13 @@ rule|crates/ferrosys/src/btrfs/ondisk/superblock.rs|all|ondisk::holds_mirror|SUP
 # writer is the spelling that brings the length back.
 rule|crates/ferrosys/src/source.rs|code|FileContent::for_each_window, or FileContent::read_at for a writer that steps its own window|content(s\[[^]]*\])?\.read\(\)
 
+# Work is spread over threads in one place, which keeps to the number a caller allows, takes the
+# items in order, and still does the work where the system starts no thread.
+rule|crates/ferrosys/src/threads.rs|code|threads::Threads::share|thread::(scope|spawn|Builder)
+skip|crates/ferrosys/src/compress/reference.rs:thread::scope|a test's helper, which writes to a reference decoder and reads its answers at once
+skip|crates/ferrosys/src/apfs/materialize.rs:thread::scope|a test's loops over many containers, each written or read whole, and with an answer handed back
+skip|crates/ferrosys/src/manifest.rs:std::thread::|one run is read on a thread while the caller records something else, which is no list of items to share, and it is read on the calling thread where none starts
+
 # --- paths and names ----------------------------------------------------------------
 
 # Which components a path has is one rule. A second splitter does not fail; it keys two

@@ -10,15 +10,19 @@
 //! manifest records a tree an image holds in the same lines, as an extraction writes the tree
 //! out, and an image can be held to what it held when it was first recorded.
 //!
-//! The text is one JSON object a line, written as each thing is recorded, so what a manifest
-//! costs in memory is a line. Two runs that made the same image from the same source and
-//! recorded the same requests write the same text, and a [`ManifestCheck`] holds one run's
-//! manifest to a recorded one as it is written. Each line that differs is a whole record a
-//! person can read: an entry, the image, or a request.
+//! The text is one JSON object a line, written as each thing is recorded, so what a manifest costs
+//! in memory is a bounded number of lines: one, or on several threads the lines of the entries
+//! read at once, and those held back for a digest still being taken. Two runs that made the same
+//! image from the same source and recorded the same requests write the same text, and a
+//! [`ManifestCheck`] holds one run's manifest to a recorded one as it is written. Each line that
+//! differs is a whole record a person can read: an entry, the image, or a request.
 
 mod check;
 
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
+use std::thread::ScopedJoinHandle;
 
 pub use check::{ManifestCheck, ManifestDifferences};
 
@@ -29,6 +33,7 @@ use crate::fidelity::{Direction, DoubtfulTime, FidelityReport, Property, Synthes
 use crate::image_source::{Gathered, gather};
 use crate::json::Object;
 use crate::source::{EntryKind, FileContent, SourceEntry};
+use crate::threads::Threads;
 use crate::time::Timestamp;
 use crate::tree::{Budget, FsTree, Part, TreeError, write_part};
 
@@ -42,6 +47,13 @@ pub const MANIFEST_SCHEMA_VERSION: u64 = 1;
 
 /// The most bytes a manifest reads at once, of a file's content or of an image.
 const READ_WINDOW: usize = 1 << 20;
+
+/// How many entries of a source are read before their lines are written.
+const LISTED_AT_ONCE: usize = 16 << 10;
+
+/// The most bytes of lines a manifest holds back for the digest of a run that is still being
+/// read.
+const HELD_BACK: usize = 32 << 20;
 
 /// A record of an image and what it was made from, written to `W` one JSON object a line.
 ///
@@ -115,6 +127,8 @@ pub struct Manifest<W> {
     beside: Vec<DigestAlgorithm>,
     /// What [`tree`](Self::tree) may read and write.
     budget: Budget,
+    /// The most threads a digest is taken on at once.
+    threads: Threads,
 }
 
 impl<W: Write> Manifest<W> {
@@ -126,7 +140,19 @@ impl<W: Write> Manifest<W> {
             begun: false,
             beside: Vec::new(),
             budget: Budget::new(u64::MAX),
+            threads: Threads::ONE,
         }
+    }
+
+    /// Take digests on at most `threads` threads at once: the files of a source, the run of bytes
+    /// [`digest_while`](Self::digest_while) reads beside what is recorded after it, and each of
+    /// the [`digests`](Self::digests) of one run beside the others.
+    ///
+    /// The lines are the same, in the same order, for any number.
+    #[must_use]
+    pub const fn threads(mut self, threads: Threads) -> Self {
+        self.threads = threads;
+        self
     }
 
     /// Record each of `digests` beside each SHA-256, for matching what the manifest holds to a
@@ -191,27 +217,76 @@ impl<W: Write> Manifest<W> {
     /// # Errors
     ///
     /// What reading `content` or writing the line fails with.
-    pub fn digest(&mut self, key: &str, mut content: impl Read) -> std::io::Result<()> {
-        let mut digests = Digests::new(&self.beside);
-        let mut buf = vec![0u8; READ_WINDOW];
-        let mut bytes = 0u64;
-        loop {
-            match content.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    digests.write_all(&buf[..n])?;
-                    bytes += n as u64;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(e),
+    pub fn digest(&mut self, key: &str, content: impl Read) -> std::io::Result<()> {
+        let read = ReadThrough::of(content, &self.beside, self.threads)?;
+        self.put(read.line(key))
+    }
+
+    /// Write the line [`digest`](Self::digest) writes for `content`, and after it what `record`
+    /// records, reading `content` on a thread of its own while `record` runs.
+    ///
+    /// The lines are the ones the two give one after the other, in that order: what `record`
+    /// writes is held back until `content` is read to its end, up to 32 MiB of it, past which it
+    /// waits. What `record` gives is what this gives. With [`Threads::ONE`], or where the system starts no thread, `content` is read
+    /// first.
+    ///
+    /// ```
+    /// # use ferrosys::{Manifest, Threads};
+    /// let mut manifest = Manifest::new(Vec::new()).threads(Threads::available());
+    /// manifest.digest_while("image", &b"abc"[..], |manifest| {
+    ///     manifest.record(|line| line.str("case", "2026-114"))
+    /// })??;
+    /// let text = String::from_utf8(manifest.finish()?).expect("a manifest is text");
+    /// assert!(text.find("image") < text.find("case"));
+    /// # Ok::<_, std::io::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// What reading `content` or writing its line fails with, whatever `record` answers.
+    pub fn digest_while<T>(
+        &mut self,
+        key: &str,
+        content: impl Read + Send,
+        record: impl FnOnce(&mut Manifest<&mut dyn Write>) -> T,
+    ) -> std::io::Result<T> {
+        begin(&mut self.out, &mut self.begun)?;
+        let (beside, threads) = (&self.beside, self.threads);
+        let content = Mutex::new(Some(content));
+        let read = || {
+            let mut content = content.lock().unwrap_or_else(PoisonError::into_inner);
+            let content = content.take().expect("one thread reads the content, once");
+            ReadThrough::of(content, beside, threads)
+        };
+        std::thread::scope(|scope| {
+            let reading = if threads == Threads::ONE {
+                None
+            } else {
+                std::thread::Builder::new().spawn_scoped(scope, read).ok()
+            };
+            let mut out = Behind {
+                out: &mut self.out,
+                key,
+                held: Vec::new(),
+                run: match reading {
+                    Some(reading) => Ahead::Reading(reading),
+                    None => Ahead::Read(read()),
+                },
+            };
+            if matches!(out.run, Ahead::Read(_)) {
+                out.settle()?;
             }
-        }
-        let taken = digests.finish();
-        self.record(|o| {
-            let mut d = o.obj(key);
-            d.u64("bytes", bytes);
-            taken.fields(&mut d, "");
-            d.end();
+            let mut after = Manifest {
+                out: &mut out as &mut dyn Write,
+                begun: true,
+                beside: beside.clone(),
+                budget: std::mem::replace(&mut self.budget, Budget::new(0)),
+                threads,
+            };
+            let recorded = record(&mut after);
+            self.budget = after.budget;
+            out.settle()?;
+            Ok(recorded)
         })
     }
 
@@ -246,9 +321,33 @@ impl<W: Write> Manifest<W> {
     fn list(&mut self, name: Option<&str>, entries: &[SourceEntry]) -> Result<(), ManifestError> {
         let mut ordered: Vec<&SourceEntry> = entries.iter().collect();
         ordered.sort_by_cached_key(|entry| crate::path::canonical_key(&entry.path));
-        for entry in ordered {
-            let recorded = Recorded::of(entry, &self.beside)?;
-            self.put(entry_line(name, entry, &recorded, |_| {}))?;
+        for some in ordered.chunks(LISTED_AT_ONCE) {
+            let bytes = some
+                .iter()
+                .flat_map(|entry| <[_; 2]>::from(contents_of(entry)))
+                .flatten()
+                .map(FileContent::len)
+                .fold(0, u64::saturating_add);
+            let mut read: Vec<_> = some.iter().map(|_| None).collect();
+            // The entries are taken in order and one that is taken is read, so the first that
+            // fails in that order is among them however many threads there are.
+            let failed = AtomicBool::new(false);
+            self.threads.for_bytes(bytes).share(
+                some.iter()
+                    .zip(&mut read)
+                    .take_while(|_| !failed.load(Ordering::Relaxed)),
+                |(entry, read)| {
+                    let recorded = Recorded::of(entry, &self.beside);
+                    if recorded.is_err() {
+                        failed.store(true, Ordering::Relaxed);
+                    }
+                    *read = Some(recorded);
+                },
+            );
+            for (entry, recorded) in some.iter().zip(read) {
+                let recorded = recorded.expect("every entry before one that fails is read")?;
+                self.put(entry_line(name, entry, &recorded, |_| {}))?;
+            }
         }
         Ok(())
     }
@@ -321,8 +420,14 @@ impl<W: Write> Manifest<W> {
             begun,
             beside,
             budget,
+            threads,
         } = self;
-        each_line(tree, synthesis, beside, budget, true, add, |line| {
+        let taking = Taking {
+            beside,
+            threads: *threads,
+            contents: true,
+        };
+        each_line(tree, synthesis, taking, budget, add, |line| {
             put(out, begun, line).map_err(|e| {
                 let (kind, message) = crate::io::io_fault(&e);
                 TreeError::Io { kind, message }
@@ -350,9 +455,12 @@ impl<W: Write> Manifest<W> {
         each_line(
             tree,
             synthesis,
-            &self.beside,
+            Taking {
+                beside: &self.beside,
+                threads: self.threads,
+                contents: false,
+            },
             &mut budget,
-            false,
             |_, _, _| {},
             |_| Ok(()),
         )?;
@@ -403,21 +511,31 @@ fn first_line() -> String {
     line
 }
 
+/// How the digests of a tree's files are taken.
+#[derive(Clone, Copy)]
+struct Taking<'a> {
+    /// What is taken beside each SHA-256.
+    beside: &'a [DigestAlgorithm],
+    /// The most threads one file's digests are taken on.
+    threads: Threads,
+    /// Whether the files are read at all.
+    contents: bool,
+}
+
 /// Hand `put` the line of each entry `tree` holds, in the order the walk reaches them, with the
-/// digests `beside` names and what `add` writes of its node, and answer what the read filled in
+/// digests `taking` names and what `add` writes of its node, and answer what the read filled in
 /// or went past.
 ///
 /// `budget` counts each file and fork before it is read and each line before it is handed on.
-/// Where `contents` is false no content is read, and each digest stands in at its length. What
+/// Where no content is read, each digest stands in at its length. What
 /// only reading a file's content says of it is not counted, so the two come to the same: the
 /// parts of it from the reader's listed ranges, no more of them than the bytes counted for the
 /// file, and whether the read went past a deviation.
 fn each_line<T: FsTree>(
     tree: &mut T,
     synthesis: &Synthesis,
-    beside: &[DigestAlgorithm],
+    taking: Taking<'_>,
     budget: &mut Budget,
-    contents: bool,
     mut add: impl FnMut(&T, &T::Node, &mut Object<'_>),
     mut put: impl FnMut(String) -> Result<(), TreeError>,
 ) -> Result<FidelityReport, TreeError> {
@@ -436,9 +554,9 @@ fn each_line<T: FsTree>(
         if let Some(file) = file {
             let mut taken = |part: Part, len: u64| -> Result<Run, TreeError> {
                 budget.declare(|| tree.family(), &entry.path, len)?;
-                let mut digests = Digests::new(beside);
+                let mut digests = Digests::new(taking.beside, taking.threads);
                 let mut bad_ranges = RangesMet::new();
-                if contents {
+                if taking.contents {
                     let read = write_part(tree, &node, part, len, &mut digests)?;
                     read_past |= read.read_past;
                     bad_ranges = read.bad_ranges;
@@ -603,24 +721,43 @@ impl Recorded {
     }
 }
 
+/// The runs of bytes a source's `entry` gives: a file's content, and the resource fork a
+/// compressed file is stored in.
+fn contents_of(entry: &SourceEntry) -> (Option<&FileContent>, Option<&FileContent>) {
+    let content = match &entry.kind {
+        EntryKind::File(content) => Some(content),
+        _ => None,
+    };
+    let compressed = entry
+        .darwin
+        .as_ref()
+        .and_then(|darwin| darwin.compressed.as_ref());
+    (content, compressed.and_then(|form| form.fork.as_ref()))
+}
+
 /// The digests of one run of bytes as it is read: its SHA-256, and those recorded beside it.
-struct Digests(Vec<(DigestAlgorithm, Digest)>);
+struct Digests {
+    each: Vec<(DigestAlgorithm, Digest)>,
+    /// The most threads they are taken on, one to a digest.
+    threads: Threads,
+}
 
 impl Digests {
     /// A SHA-256 of no bytes yet, and each of `beside`.
-    fn new(beside: &[DigestAlgorithm]) -> Self {
-        Self(
-            std::iter::once(&DigestAlgorithm::Sha256)
+    fn new(beside: &[DigestAlgorithm], threads: Threads) -> Self {
+        Self {
+            each: std::iter::once(&DigestAlgorithm::Sha256)
                 .chain(beside)
                 .map(|&algorithm| (algorithm, Digest::new(algorithm)))
                 .collect(),
-        )
+            threads,
+        }
     }
 
     /// The digests of every byte written.
     fn finish(self) -> Taken {
         Taken(
-            self.0
+            self.each
                 .into_iter()
                 .map(|(algorithm, digest)| (algorithm, hex(&digest.finish())))
                 .collect(),
@@ -631,9 +768,11 @@ impl Digests {
 /// Every byte goes to each digest.
 impl std::io::Write for Digests {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        for (_, digest) in &mut self.0 {
-            digest.write_all(bytes)?;
-        }
+        self.threads
+            .for_bytes(bytes.len() as u64)
+            .share(self.each.iter_mut(), |(_, digest)| {
+                digest.write_all(bytes).expect("a digest takes every write");
+            });
         Ok(bytes.len())
     }
 
@@ -664,15 +803,11 @@ impl Recorded {
             message: e.to_string(),
         };
         let mut recorded = Self::default();
-        if let EntryKind::File(content) = &entry.kind {
+        let (content, fork) = contents_of(entry);
+        if let Some(content) = content {
             recorded.content = Some(Run::of(content, beside).map_err(unread)?);
         }
-        if let Some(fork) = entry
-            .darwin
-            .as_ref()
-            .and_then(|darwin| darwin.compressed.as_ref())
-            .and_then(|form| form.fork.as_ref())
-        {
+        if let Some(fork) = fork {
             recorded.fork = Some(Run::of(fork, beside).map_err(unread)?);
         }
         Ok(recorded)
@@ -784,21 +919,139 @@ fn time(o: &mut Object<'_>, key: &str, t: Timestamp) {
     o.u64(&format!("{key}_nanos"), u64::from(t.nanos));
 }
 
-/// The SHA-256 of a file's content, and each of `beside`, read a window at a time.
+/// The SHA-256 of a file's content, and each of `beside`, read a window at a time on the calling
+/// thread.
 fn digested(content: &FileContent, beside: &[DigestAlgorithm]) -> std::io::Result<Taken> {
-    let len = content.len();
-    let mut buf = vec![0u8; usize::try_from(len).unwrap_or(usize::MAX).min(READ_WINDOW)];
-    let mut digests = Digests::new(beside);
-    let mut at = 0u64;
-    while at < len {
-        let n = usize::try_from(len - at)
-            .unwrap_or(usize::MAX)
-            .min(buf.len());
-        content.read_at(at, &mut buf[..n])?;
-        digests.write_all(&buf[..n])?;
-        at += n as u64;
-    }
+    let mut digests = Digests::new(beside, Threads::ONE);
+    content.for_each_window(|_, window| digests.write_all(window))?;
     Ok(digests.finish())
+}
+
+/// A run of bytes read to its end: how many there were, and their digests.
+struct ReadThrough {
+    bytes: u64,
+    taken: Taken,
+}
+
+impl ReadThrough {
+    /// Read `content` to its end, taking its SHA-256 and each of `beside`.
+    fn of(
+        mut content: impl Read,
+        beside: &[DigestAlgorithm],
+        threads: Threads,
+    ) -> std::io::Result<Self> {
+        let mut digests = Digests::new(beside, threads);
+        let mut buf = vec![0u8; READ_WINDOW];
+        let mut bytes = 0u64;
+        loop {
+            match content.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    digests.write_all(&buf[..n])?;
+                    bytes += n as u64;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(Self {
+            bytes,
+            taken: digests.finish(),
+        })
+    }
+
+    /// The line recording it under `key`.
+    fn line(&self, key: &str) -> String {
+        let mut line = String::new();
+        let mut o = Object::new(&mut line);
+        let mut d = o.obj(key);
+        d.u64("bytes", self.bytes);
+        self.taken.fields(&mut d, "");
+        d.end();
+        o.end();
+        line
+    }
+}
+
+/// Where the lines go that come after the line of a run of bytes still being read.
+///
+/// They are held until the run is read to its end, and its line is then written before them.
+struct Behind<'a, 'scope, W> {
+    out: &'a mut W,
+    /// What the run's line records it under.
+    key: &'a str,
+    run: Ahead<'scope>,
+    /// The bytes held back.
+    held: Vec<u8>,
+}
+
+/// How far the run has come.
+enum Ahead<'scope> {
+    /// A thread is reading it.
+    Reading(ScopedJoinHandle<'scope, std::io::Result<ReadThrough>>),
+    /// It is read, or it failed, and its line is yet to be written.
+    Read(std::io::Result<ReadThrough>),
+    /// Its line is written, and what was held back.
+    Written,
+}
+
+impl<W: Write> Behind<'_, '_, W> {
+    /// Hold `bytes` back, and answer whether there was room for them. The room is taken a
+    /// mebibyte at a time, so what is held costs little more than its length.
+    fn hold(&mut self, bytes: &[u8]) -> bool {
+        const ROOM: usize = 1 << 20;
+        let len = self.held.len() + bytes.len();
+        if len > HELD_BACK {
+            return false;
+        }
+        if len > self.held.capacity() && self.held.try_reserve_exact(bytes.len().max(ROOM)).is_err()
+        {
+            return false;
+        }
+        self.held.extend_from_slice(bytes);
+        true
+    }
+
+    /// Wait for the run, and write its line and what was held back, where that is yet to be done.
+    fn settle(&mut self) -> std::io::Result<()> {
+        let read = match std::mem::replace(&mut self.run, Ahead::Written) {
+            Ahead::Reading(reading) => reading
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+            Ahead::Read(read) => read,
+            Ahead::Written => return Ok(()),
+        };
+        let mut line = read?.line(self.key);
+        line.push('\n');
+        self.out.write_all(line.as_bytes())?;
+        self.out.write_all(&std::mem::take(&mut self.held))
+    }
+}
+
+impl<W: Write> Write for Behind<'_, '_, W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if let Ahead::Reading(reading) = &self.run
+            && !reading.is_finished()
+            && self.hold(bytes)
+        {
+            return Ok(bytes.len());
+        }
+        if let Err(e) = self.settle() {
+            // Said here so that whoever is recording stops, and kept for the caller, whose
+            // failure it is.
+            let (kind, message) = crate::io::io_fault(&e);
+            self.run = Ahead::Read(Err(e));
+            return Err(std::io::Error::new(kind, message));
+        }
+        self.out.write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self.run {
+            Ahead::Written => self.out.flush(),
+            Ahead::Reading(_) | Ahead::Read(_) => Ok(()),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -864,6 +1117,144 @@ mod tests {
                  \"xattrs\":[]}}}}\n"
             )
         );
+    }
+
+    /// Eight threads, whatever the machine has.
+    fn eight() -> Threads {
+        Threads::new(std::num::NonZeroUsize::new(8).unwrap())
+    }
+
+    #[test]
+    fn a_source_is_recorded_the_same_on_any_number_of_threads() {
+        // More entries than are read at once, and files on either side of a window's length.
+        let mut entries: Vec<_> = (0..LISTED_AT_ONCE + 100)
+            .map(|n| file(&format!("/d/{n:05}"), n.to_string().as_bytes()))
+            .collect();
+        for (name, len) in [("/a", 0), ("/z", READ_WINDOW), ("/m", 2 * READ_WINDOW + 3)] {
+            entries.push(file(name, &vec![name.as_bytes()[1]; len]));
+        }
+        let of = |threads| {
+            let mut m = held().threads(threads).digests([DigestAlgorithm::Md5]);
+            m.source(&entries).unwrap();
+            m.digest("image", &vec![9; READ_WINDOW * 2][..]).unwrap();
+            written(m)
+        };
+        let alone = of(Threads::ONE);
+        assert_eq!(alone.lines().count(), entries.len() + 2);
+        assert!(alone == of(eight()));
+    }
+
+    #[test]
+    fn the_first_entry_that_fails_is_the_one_named_on_any_number_of_threads() {
+        // Files enough to be worth several threads, and two among them that hold no bytes.
+        let mut entries: Vec<_> = (0..64)
+            .map(|n| file(&format!("/{n:02}"), &[7; 100_000]))
+            .collect();
+        for n in [20, 40] {
+            entries[n].kind = EntryKind::File(FileContent::Declared {
+                len: 1,
+                key: n as u64,
+            });
+        }
+        for threads in [Threads::ONE, eight()] {
+            let mut m = held().threads(threads);
+            match m.source(&entries).unwrap_err() {
+                ManifestError::Content { path, .. } => assert_eq!(path, b"/20"),
+                other => panic!("{other}"),
+            }
+            // The lines before it are written, and none after.
+            assert_eq!(written(m).lines().count(), 21);
+        }
+    }
+
+    #[test]
+    fn what_is_recorded_while_a_run_is_read_comes_after_its_line() {
+        for threads in [Threads::ONE, eight()] {
+            let mut m = held().threads(threads);
+            let answered = m
+                .digest_while("image", &b"abc"[..], |m| {
+                    m.record(|o| o.str("then", "this")).unwrap();
+                    7
+                })
+                .unwrap();
+            assert_eq!(answered, 7);
+            m.record(|o| o.str("last", "that")).unwrap();
+            let mut plain = held();
+            plain.digest("image", &b"abc"[..]).unwrap();
+            plain.record(|o| o.str("then", "this")).unwrap();
+            plain.record(|o| o.str("last", "that")).unwrap();
+            assert_eq!(written(m), written(plain));
+        }
+    }
+
+    /// A run of bytes that comes to its end, or to a failure, once it is let.
+    struct Held(std::sync::mpsc::Receiver<std::io::Result<usize>>);
+
+    impl Read for Held {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            self.0.recv().unwrap_or(Ok(0))
+        }
+    }
+
+    #[test]
+    fn no_more_is_held_back_for_a_run_than_the_bound() {
+        // The run ends only once the bound is all but reached, and what is recorded then goes on
+        // past it.
+        let (end, run) = std::sync::mpsc::channel();
+        let line = "x".repeat(1 << 20);
+        let mut m = held().threads(eight());
+        m.digest_while("image", Held(run), |m| {
+            for _ in 0..HELD_BACK / (1 << 20) - 1 {
+                m.record(|o| o.str("line", &line)).unwrap();
+            }
+            end.send(Ok(0)).unwrap();
+            for _ in 0..8 {
+                m.record(|o| o.str("line", &line)).unwrap();
+            }
+        })
+        .unwrap();
+        let text = written(m);
+        let mut lines = text.lines().skip(1);
+        assert!(
+            lines
+                .next()
+                .unwrap()
+                .starts_with("{\"image\":{\"bytes\":0,")
+        );
+        assert_eq!(lines.count(), HELD_BACK / (1 << 20) + 7);
+    }
+
+    #[test]
+    fn a_run_that_does_not_read_is_the_failure_whatever_was_recorded_beside_it() {
+        // On a thread of its own the run fails while lines are being held back, and what is
+        // recording them is told.
+        let (end, run) = std::sync::mpsc::channel();
+        let mut m = held().threads(eight());
+        let mut stopped = false;
+        let failed = m
+            .digest_while("image", Held(run), |m| {
+                m.record(|o| o.str("then", "this")).unwrap();
+                end.send(Err(std::io::ErrorKind::PermissionDenied.into()))
+                    .unwrap();
+                while m.record(|o| o.str("then", "this")).is_ok() {
+                    std::thread::yield_now();
+                }
+                assert!(m.record(|o| o.str("then", "this")).is_err());
+                stopped = true;
+            })
+            .unwrap_err();
+        assert!(stopped);
+        assert_eq!(failed.kind(), std::io::ErrorKind::PermissionDenied);
+        // Its line is not written, and nothing that would come after it is.
+        assert_eq!(written(m).lines().count(), 1);
+
+        // On the calling thread it is read first, so nothing is recorded.
+        let (end, run) = std::sync::mpsc::channel();
+        end.send(Err(std::io::ErrorKind::PermissionDenied.into()))
+            .unwrap();
+        let mut m = held();
+        m.digest_while("image", Held(run), |_| unreachable!("the run comes first"))
+            .unwrap_err();
     }
 
     #[test]

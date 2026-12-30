@@ -31,7 +31,7 @@ use ferrosys::ext::{
 use ferrosys::fat::VolumeLabel as FatVolumeLabel;
 use ferrosys::fat::{FatType, FatTypeRequest};
 use ferrosys::partition::LogicalBlock;
-use ferrosys::{AcceptedLoss, DigestAlgorithm, NamedChoice, Property};
+use ferrosys::{AcceptedLoss, DigestAlgorithm, NamedChoice, Property, Threads};
 
 /// Which filesystem a `-t` value names: the family, and which variant of it.
 ///
@@ -995,6 +995,19 @@ pub fn digests(v: &OsStr) -> Result<Vec<DigestAlgorithm>, ValueError> {
         return named(v).map(|digest| vec![digest]);
     };
     s.split(',').map(|name| named(OsStr::new(name))).collect()
+}
+
+/// How many threads a run may digest on: a whole number, one or more.
+///
+/// # Errors
+///
+/// [`ValueError::NotANumber`] if the text is no whole number, and [`ValueError::OutOfRange`] for
+/// zero or one past what this machine counts.
+pub fn threads(v: &OsStr) -> Result<Threads, ValueError> {
+    let threads = std::num::NonZeroU32::new(count_u32(v)?)
+        .and_then(|n| std::num::NonZeroUsize::try_from(n).ok())
+        .ok_or_else(|| ValueError::OutOfRange(shown(v)))?;
+    Ok(Threads::new(threads))
 }
 
 /// The name of a property, as this tool writes it: the library's [`Property::key`].

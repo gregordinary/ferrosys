@@ -86,6 +86,25 @@ form an opinion about a filesystem at all:
 - It read deleted files that are not all there, or whose clusters are not all known to be free.
 - It read the content of files that no path reaches, or of an inode that isn't in use.
 
+## Threads, `--threads`
+
+`format`, `inspect` and `extract` take `--threads N`, the most threads to work on at once. Without
+it, they use as many as the system offers. The number never changes what is written or reported, and
+a manifest doesn't record it.
+
+The threads share the work of taking digests, so the option matters to these runs:
+
+- A manifest. `format` digests the source's files on all of them. `extract` digests the image on one
+  thread while it reads the tree on another, and gives each digest that `--digest` adds a thread too.
+- A btrfs with `--checksum sha256` or `blake2b`. The checksums of file data are taken on all of them
+  when `format` writes them, and when `inspect --data` or `extract` checks them.
+
+One digest can't be shared between threads. A manifest therefore takes at least as long as one
+SHA-256 of the whole image.
+
+`extract` then reads the image file in two places at once. From a hard disk, that can be slower than
+one read after the other. Use `--threads 1` for a large image on a hard disk.
+
 ## Read-only commands
 
 `detect`, `inspect` and `extract` only open the image for reading, so they leave it as it was. If
@@ -628,7 +647,8 @@ ferrosys format -t fat32 --size 64M --volume-id 1A2B-3C4D --time 1700000000 \
 
 The first line gives the version of the manifest's shape, and the tool's version. `arguments`
 lists the arguments that asked for the image, as you gave them. It leaves out the destination,
-`--json`, `--force` and the two manifest options, because none of those changes the image. If
+`--json`, `--force`, `--threads` and the two manifest options, because none of those changes the
+image. If
 the time came from `SOURCE_DATE_EPOCH`, an `environment` line records it.
 
 Each entry of the source follows in path order, with its metadata and the SHA-256 of its

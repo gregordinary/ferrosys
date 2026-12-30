@@ -69,8 +69,9 @@
 //! standard output, `--to-tar` streams each member's bytes into the archive, and `--list`
 //! writes each name as the walk reaches it, so pulling a multi-gigabyte file out of an image
 //! costs a working set rather than the file's size, and listing a tree costs its walk.
-//! `--manifest` writes each line as the walk reaches its entry, and `--check-manifest` reads the
-//! recorded one beside it, so a manifest is held by neither. A check keeps a digest of each
+//! `--manifest` writes each line as the walk reaches its entry, but for up to 32 MiB of them held
+//! back while the image is digested on another thread, and `--check-manifest` reads the recorded
+//! one beside it, so a manifest is held whole by neither. A check keeps a digest of each
 //! line the two do not yet share, and a bounded amount of their text.
 //!
 //! What a file's *declared* size costs is a separate question, and the one an image gets to
@@ -333,7 +334,8 @@ pub fn run(mut args: ExtractArgs) -> Result<Outcome, Error> {
         let mut options = OpenOptions::new()
             .base(span.offset)
             .policy(policy)
-            .limits(limits);
+            .limits(limits)
+            .threads(args.threads);
         options.len = span.length;
         if let Some(bad) = &bad {
             options.bad_ranges = bad.ranges.clone();
@@ -1549,6 +1551,7 @@ fn write_manifest<R: FsTree, D: Describe<R>>(
         let to: &mut dyn Write = &mut out;
         let mut manifest = Manifest::new(to)
             .digests(args.digests.iter().copied())
+            .threads(args.threads)
             .budget(from.budget);
         crate::manifest::requested(&mut manifest, &args.arguments).map_err(at_image)?;
         // The argument is only the list's path, and what it says decides what the lines below
@@ -1579,12 +1582,14 @@ fn write_manifest<R: FsTree, D: Describe<R>>(
         image
             .seek(SeekFrom::Start(from.span.offset))
             .map_err(at_image)?;
-        manifest
-            .digest("image", image.take(len))
+        let tree = manifest
+            .digest_while("image", image.take(len), |manifest| {
+                manifest.tree_with(reader, &args.synthesis, |reader, node, o| {
+                    family.record(reader, node, o);
+                })
+            })
             .map_err(at_image)?;
-        let fidelity = manifest.tree_with(reader, &args.synthesis, |reader, node, o| {
-            family.record(reader, node, o);
-        })?;
+        let fidelity = tree?;
         manifest
             .record(|o| {
                 let mut read = o.obj("read");

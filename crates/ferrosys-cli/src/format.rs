@@ -204,7 +204,9 @@ impl Recording {
     /// A manifest holding what the arguments asked for: the arguments themselves, and
     /// `SOURCE_DATE_EPOCH` where it supplied the time.
     fn new(args: &FormatArgs, request: &ManifestRequest) -> Self {
-        let mut manifest = Manifest::new(Vec::new()).digests(args.digests.iter().copied());
+        let mut manifest = Manifest::new(Vec::new())
+            .digests(args.digests.iter().copied())
+            .threads(args.threads);
         crate::manifest::requested(&mut manifest, &args.arguments).expect(HELD);
         if let Some(epoch) = &args.source_date_epoch {
             manifest

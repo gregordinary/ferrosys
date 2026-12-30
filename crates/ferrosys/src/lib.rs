@@ -228,6 +228,11 @@ mod compress;
 mod digest;
 pub use digest::{Digest, DigestAlgorithm};
 
+// How many threads digests are taken on, and how the work is spread over them. In every build,
+// since a manifest is, and every family's reader is opened with it.
+mod threads;
+pub use threads::Threads;
+
 // The little-endian byte accessors every family's on-disk layer serializes through. Two
 // families compute them identically with nothing interpreted, which is what makes them a
 // shared primitive rather than a shared seam. Not compiled behind a family: the POSIX ACL

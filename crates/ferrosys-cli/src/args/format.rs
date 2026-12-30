@@ -26,7 +26,7 @@ use ferrosys::ext::{
     ReservedRatio, Timestamp,
 };
 use ferrosys::fat::FatTypeRequest;
-use ferrosys::{AcceptedLoss, DigestAlgorithm, Slack, Synthesis};
+use ferrosys::{AcceptedLoss, DigestAlgorithm, Slack, Synthesis, Threads};
 
 use super::{
     APFS, ApfsTarget, Arg, Args, BLOCK_SIZED, BTRFS, BtrfsTarget, Command, Contents, EXFAT, EXT,
@@ -581,6 +581,7 @@ pub(super) fn format(
     let mut write_manifest: Option<Stream> = None;
     let mut check_manifest: Option<PathBuf> = None;
     let mut digests: Vec<DigestAlgorithm> = Vec::new();
+    let mut threads: Option<Threads> = None;
     // The arguments that ask for the image, as given, which a manifest records.
     let mut arguments: Vec<OsString> = Vec::new();
     // Every option seen that does not belong to every family, with the families it does
@@ -663,6 +664,10 @@ pub(super) fn format(
                         asks = false;
                     }
                     "digest" => digests.extend(given.read(parse::digests)?),
+                    "threads" => {
+                        threads = Some(given.read(parse::threads)?);
+                        asks = false;
+                    }
                     name => {
                         let mut taken = classed.take(name, given)?;
                         if let Taken::No(given) = taken {
@@ -834,6 +839,7 @@ pub(super) fn format(
         target,
         manifest,
         digests,
+        threads: threads.unwrap_or_else(Threads::available),
         arguments,
         source_date_epoch: time_from_environment,
     })))

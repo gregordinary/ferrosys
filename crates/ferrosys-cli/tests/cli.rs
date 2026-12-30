@@ -12746,6 +12746,59 @@ fn body_sum<'a>(listed: &'a str, name: &str) -> &'a str {
 }
 
 #[test]
+fn a_manifest_and_an_image_are_the_same_on_any_number_of_threads() {
+    // A file long enough to be digested on several threads, whose image is too.
+    let dir = scratch();
+    let archive = at(&dir, "tree.tar");
+    let long: Vec<u8> = (0..3_000_001u32).map(|n| (n % 251) as u8).collect();
+    std::fs::write(&archive, manifest_archive(&long)).expect("write");
+    let sha256 = (
+        "btrfs",
+        vec!["--fsid", UUID, "--time", TIME, "--size", "256M"],
+    );
+    let summed = [("btrfs", [&sha256.1[..], &["--checksum", "sha256"]].concat())];
+    for (family, options) in every_family().into_iter().chain(summed) {
+        let (made, read) = (at(&dir, "made"), at(&dir, "read"));
+        let m = made.to_str().expect("a text path");
+        let r = read.to_str().expect("a text path");
+        let image = at(&dir, "fs.img");
+        let i = image.to_str().expect("a text path");
+        for (threads, manifest) in [("1", "--manifest"), ("4", "--check-manifest")] {
+            let extra = [
+                "--force",
+                "--digest",
+                "md5",
+                "--threads",
+                threads,
+                manifest,
+                m,
+            ];
+            let extra = match manifest {
+                "--manifest" => &extra[..],
+                _ => &extra[1..],
+            };
+            let _ = std::fs::remove_file(&image);
+            let out = format_with(family, &options, &archive, extra, &image);
+            let said = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(code(&out), OK, "{family}, {threads} threads: {said}");
+        }
+        let digest = ["--digest", "md5", "--threads"];
+        ok(&[
+            &["extract", i, "--force", "--manifest", r][..],
+            &digest,
+            &["4"],
+        ]
+        .concat());
+        ok(&[&["extract", i, "--check-manifest", r][..], &digest, &["1"]].concat());
+        // How many there were decides nothing of either, so neither records it.
+        for manifest in [&made, &read] {
+            let text = std::fs::read_to_string(manifest).expect("read the manifest");
+            assert!(!text.contains("--threads"), "{family}: {text}");
+        }
+    }
+}
+
+#[test]
 fn a_manifest_records_each_digest_asked_for_beside_the_sha256() {
     let dir = scratch();
     let archive = at(&dir, "tree.tar");
@@ -14507,6 +14560,7 @@ fn every_read(family: &str, file: &str, out: &Path) -> Vec<Vec<String>> {
         &["--sarif"],
         &["--quick"],
         &["--data"],
+        &["--data", "--threads", "2"],
         &["--fail-on", "cosmetic"],
         &["-t", family],
     ] {
@@ -14543,6 +14597,7 @@ fn every_read(family: &str, file: &str, out: &Path) -> Vec<Vec<String>> {
         // Each writes where the one before it did.
         extract(&["--manifest", &manifest, "--force"]);
         extract(&["--check-manifest", &manifest]);
+        extract(&["--check-manifest", &manifest, "--threads", "1"]);
         extract(&["--digest", "md5,sha1", "--manifest", &manifest, "--force"]);
         extract(&["--digest", "md5", "--list", "--bodyfile"]);
         extract(&["--bad-ranges", &bad, "--to-tar", &tar]);

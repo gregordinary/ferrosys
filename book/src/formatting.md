@@ -734,6 +734,12 @@ Some records identify a file by its MD5 or SHA-1. To match those, call `Manifest
 records one or both beside each SHA-256. A `Digest` computes any one of the three from the bytes
 you write to it.
 
+`Manifest::threads` lets a manifest take digests on more than one thread, and
+`Threads::available()` is as many as the system offers. `source` then digests several files at
+once. `digest_while` digests one run of bytes, such as an image, while your code records something
+else after it, such as the tree the image holds. The manifest is the same text for any number of
+threads. The library uses only the calling thread unless you ask for more.
+
 A `ManifestCheck` compares the recorded manifest with the one you write into it, and keeps neither
 in memory. Its `finish` returns the lines that differ. `removed` has the recorded lines that the
 new manifest doesn't have, and `added` has the new lines that the recorded one doesn't have. A

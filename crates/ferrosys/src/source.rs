@@ -70,13 +70,6 @@ pub enum FileContent {
 /// A whole number of blocks and sectors in every family, since each of those is a power of
 /// two no larger than this, so a window boundary is never inside a block a writer has to
 /// fill whole.
-#[cfg(any(
-    feature = "ext",
-    feature = "fat",
-    feature = "exfat",
-    feature = "btrfs",
-    feature = "apfs"
-))]
 pub(crate) const CONTENT_WINDOW: usize = 1 << 20;
 
 impl FileContent {
@@ -129,11 +122,10 @@ impl FileContent {
     /// it. Owned bytes are lent in place; a range is read into one buffer that every window
     /// reuses. An empty file calls `each` not at all.
     ///
-    /// The ext, FAT and APFS writers call this, and the exFAT writer for a file in an image;
-    /// for a range it holds the range's piece and reaches [`FileRange::for_each_window`]. The
-    /// btrfs writer steps its extents by the window itself, through
-    /// [`read_at`](Self::read_at).
-    #[cfg(any(feature = "ext", feature = "fat", feature = "exfat", feature = "apfs"))]
+    /// A manifest reads a file through this. The ext, FAT and APFS writers call it, and the exFAT
+    /// writer for a file in an image; for a range it holds the range's piece and reaches
+    /// [`FileRange::for_each_window`]. The btrfs writer steps its extents by the window itself,
+    /// through [`read_at`](Self::read_at).
     pub(crate) fn for_each_window<E: From<std::io::Error>>(
         &self,
         mut each: impl FnMut(u64, &[u8]) -> Result<(), E>,
@@ -455,7 +447,6 @@ impl FileRange {
     ///
     /// Every window but the last is [`CONTENT_WINDOW`] bytes. An empty range calls `each`
     /// not at all.
-    #[cfg(any(feature = "ext", feature = "fat", feature = "exfat", feature = "apfs"))]
     pub(crate) fn for_each_window<E: From<std::io::Error>>(
         &self,
         each: impl FnMut(u64, &[u8]) -> Result<(), E>,
@@ -467,7 +458,6 @@ impl FileRange {
 /// Hand `len` bytes that `read` fills to `each` in order, a window at a time, through one
 /// buffer every window reuses: each window's offset, and its bytes. Every window but the last
 /// is [`CONTENT_WINDOW`] bytes.
-#[cfg(any(feature = "ext", feature = "fat", feature = "exfat", feature = "apfs"))]
 fn windows<E: From<std::io::Error>>(
     len: u64,
     mut read: impl FnMut(u64, &mut [u8]) -> std::io::Result<()>,

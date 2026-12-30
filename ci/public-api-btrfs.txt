@@ -289,6 +289,7 @@ impl Clone for ferrosys::Slack
 impl Clone for ferrosys::SourceEntry
 impl Clone for ferrosys::Survey
 impl Clone for ferrosys::Synthesis
+impl Clone for ferrosys::Threads
 impl Clone for ferrosys::Timestamp
 impl Clone for ferrosys::TreeBuilder
 impl Clone for ferrosys::TreeError
@@ -398,6 +399,7 @@ impl Copy for ferrosys::Severity
 impl Copy for ferrosys::Slack
 impl Copy for ferrosys::Survey
 impl Copy for ferrosys::Synthesis
+impl Copy for ferrosys::Threads
 impl Copy for ferrosys::Timestamp
 impl Copy for ferrosys::Usage
 impl Copy for ferrosys::btrfs::Category
@@ -518,6 +520,7 @@ impl Debug for ferrosys::Slack
 impl Debug for ferrosys::SourceEntry
 impl Debug for ferrosys::Survey
 impl Debug for ferrosys::Synthesis
+impl Debug for ferrosys::Threads
 impl Debug for ferrosys::Timestamp
 impl Debug for ferrosys::TreeBuilder
 impl Debug for ferrosys::TreeError
@@ -624,6 +627,7 @@ impl Default for ferrosys::ReadPolicy
 impl Default for ferrosys::Slack
 impl Default for ferrosys::Survey
 impl Default for ferrosys::Synthesis
+impl Default for ferrosys::Threads
 impl Default for ferrosys::Timestamp
 impl Default for ferrosys::TreeBuilder
 impl Default for ferrosys::btrfs::ChunkMap
@@ -716,6 +720,7 @@ impl Eq for ferrosys::Slack
 impl Eq for ferrosys::SourceEntry
 impl Eq for ferrosys::Survey
 impl Eq for ferrosys::Synthesis
+impl Eq for ferrosys::Threads
 impl Eq for ferrosys::Timestamp
 impl Eq for ferrosys::TreeError
 impl Eq for ferrosys::TreePart
@@ -928,6 +933,7 @@ impl PartialEq for ferrosys::Slack
 impl PartialEq for ferrosys::SourceEntry
 impl PartialEq for ferrosys::Survey
 impl PartialEq for ferrosys::Synthesis
+impl PartialEq for ferrosys::Threads
 impl PartialEq for ferrosys::Timestamp
 impl PartialEq for ferrosys::TreeError
 impl PartialEq for ferrosys::TreePart
@@ -1079,6 +1085,7 @@ pub const ferrosys::Property::ALL: &'static [Property]
 pub const ferrosys::RangesMet::MAX: usize
 pub const ferrosys::Severity::NAMES: &'static [Self]
 pub const ferrosys::Slack::MAX_SHARE: u16
+pub const ferrosys::Threads::ONE: Self
 pub const ferrosys::Timestamp::NANOS_PER_SEC: u32
 pub const ferrosys::btrfs::BOOTSTRAP_SYSTEM_CHUNK: u64
 pub const ferrosys::btrfs::Content::EMPTY: Self
@@ -1333,6 +1340,7 @@ pub const fn ferrosys::Limits::max_walk_entries(self, max: usize) -> Self
 pub const fn ferrosys::Limits::new() -> Self
 pub const fn ferrosys::Manifest::budget(self, bytes: u64) -> Self in impl<W: Write> ferrosys::Manifest<W>
 pub const fn ferrosys::Manifest::new(out: W) -> Self in impl<W: Write> ferrosys::Manifest<W>
+pub const fn ferrosys::Manifest::threads(self, threads: Threads) -> Self in impl<W: Write> ferrosys::Manifest<W>
 pub const fn ferrosys::ManifestCheck::any_version(self) -> Self in impl<R: BufRead> ferrosys::ManifestCheck<R>
 pub const fn ferrosys::ManifestDifferences::is_empty(&self) -> bool
 pub const fn ferrosys::ManifestDifferences::lines(&self) -> u64
@@ -1343,6 +1351,7 @@ pub const fn ferrosys::OpenOptions::len(self, len: u64) -> Self
 pub const fn ferrosys::OpenOptions::limits(self, limits: Limits) -> Self
 pub const fn ferrosys::OpenOptions::new() -> Self
 pub const fn ferrosys::OpenOptions::policy(self, policy: ReadPolicy) -> Self
+pub const fn ferrosys::OpenOptions::threads(self, threads: Threads) -> Self
 pub const fn ferrosys::PassedDeviations::new() -> Self
 pub const fn ferrosys::Property::as_str(self) -> &'static str
 pub const fn ferrosys::Property::key(self) -> &'static str
@@ -1352,6 +1361,8 @@ pub const fn ferrosys::Survey::declared_bytes(&self) -> u64
 pub const fn ferrosys::Synthesis::modes(self, file_mode: u16, dir_mode: u16) -> Self
 pub const fn ferrosys::Synthesis::new() -> Self
 pub const fn ferrosys::Synthesis::owner(self, uid: u32, gid: u32) -> Self
+pub const fn ferrosys::Threads::get(self) -> NonZeroUsize
+pub const fn ferrosys::Threads::new(threads: NonZeroUsize) -> Self
 pub const fn ferrosys::Timestamp::civil(self) -> Civil
 pub const fn ferrosys::Timestamp::from_secs(secs: i64) -> Self
 pub const fn ferrosys::btrfs::Category::as_str(self) -> &'static str
@@ -1372,6 +1383,7 @@ pub const fn ferrosys::btrfs::OpenOptions::len(self, len: u64) -> Self
 pub const fn ferrosys::btrfs::OpenOptions::limits(self, limits: Limits) -> Self
 pub const fn ferrosys::btrfs::OpenOptions::new() -> Self
 pub const fn ferrosys::btrfs::OpenOptions::policy(self, policy: ReadPolicy) -> Self
+pub const fn ferrosys::btrfs::OpenOptions::threads(self, threads: Threads) -> Self
 pub const fn ferrosys::btrfs::PlanRequest::checksum(self, checksum: ChecksumType) -> Self
 pub const fn ferrosys::btrfs::PlanRequest::content(self, content: Content) -> Self
 pub const fn ferrosys::btrfs::PlanRequest::data_profile(self, profile: Profile) -> Self
@@ -1634,6 +1646,7 @@ pub ferrosys::OpenOptions::base: u64
 pub ferrosys::OpenOptions::len: Option<u64>
 pub ferrosys::OpenOptions::limits: Limits
 pub ferrosys::OpenOptions::policy: ReadPolicy
+pub ferrosys::OpenOptions::threads: crate::threads::Threads
 pub ferrosys::Property::AccessTime
 pub ferrosys::Property::BirthTime
 pub ferrosys::Property::BsdFlags
@@ -1752,6 +1765,7 @@ pub ferrosys::btrfs::FormatOptions::metadata_uuid: Option<[u8; 16]>
 pub ferrosys::btrfs::FormatOptions::plan: super::geometry::PlanRequest
 pub ferrosys::btrfs::FormatOptions::subvolume_uuid: [u8; 16]
 pub ferrosys::btrfs::FormatOptions::subvolumes: Vec<super::model::SubvolumeRequest>
+pub ferrosys::btrfs::FormatOptions::threads: crate::threads::Threads
 pub ferrosys::btrfs::FormatOptions::time: crate::Timestamp
 pub ferrosys::btrfs::GeometryError::ChunkMapTooLarge::available_blocks: u64
 pub ferrosys::btrfs::GeometryError::ChunkMapTooLarge::chunks: u64
@@ -1854,6 +1868,7 @@ pub ferrosys::btrfs::OpenOptions::base: u64
 pub ferrosys::btrfs::OpenOptions::len: Option<u64>
 pub ferrosys::btrfs::OpenOptions::limits: Limits
 pub ferrosys::btrfs::OpenOptions::policy: ReadPolicy
+pub ferrosys::btrfs::OpenOptions::threads: crate::threads::Threads
 pub ferrosys::btrfs::PlanRequest::checksum: super::ondisk::ChecksumType
 pub ferrosys::btrfs::PlanRequest::compat_ro_flags: super::ondisk::CompatRoFlags
 pub ferrosys::btrfs::PlanRequest::content: Content
@@ -2386,6 +2401,7 @@ pub fn ferrosys::LayeredSource::new() -> Self
 pub fn ferrosys::LayeredSource::remove(self, path: impl AsRef<[u8]>) -> Result<Self, RemovalError>
 pub fn ferrosys::Manifest::declared_bytes<T: FsTree>(&self, tree: &mut T, synthesis: &Synthesis) -> Result<u64, TreeError> in impl<W: Write> ferrosys::Manifest<W>
 pub fn ferrosys::Manifest::digest(&mut self, key: &str, content: impl Read) -> std::io::Result<()> in impl<W: Write> ferrosys::Manifest<W>
+pub fn ferrosys::Manifest::digest_while<T>(&mut self, key: &str, content: impl Read + Send, record: impl FnOnce(&mut Manifest<&mut dyn Write>) -> T) -> std::io::Result<T> in impl<W: Write> ferrosys::Manifest<W>
 pub fn ferrosys::Manifest::digests(self, digests: impl IntoIterator<Item = DigestAlgorithm>) -> Self in impl<W: Write> ferrosys::Manifest<W>
 pub fn ferrosys::Manifest::finish(self) -> std::io::Result<W> in impl<W: Write> ferrosys::Manifest<W>
 pub fn ferrosys::Manifest::record(&mut self, build: impl FnOnce(&mut Object<'_>)) -> std::io::Result<()> in impl<W: Write> ferrosys::Manifest<W>
@@ -2430,6 +2446,7 @@ pub fn ferrosys::Source::into_entries(self) -> Vec<SourceEntry> /* required */
 pub fn ferrosys::SourceEntry::new(path: impl Into<Vec<u8>>, kind: EntryKind, meta: Metadata) -> Self
 pub fn ferrosys::SourceEntry::with_darwin(self, darwin: Darwin) -> Self
 pub fn ferrosys::SourceEntry::with_xattrs(self, xattrs: Vec<Xattr>) -> Self
+pub fn ferrosys::Threads::available() -> Self
 pub fn ferrosys::TreeBuilder::block_device(self, path: impl Into<Vec<u8>>, major: u32, minor: u32, meta: Metadata) -> Self
 pub fn ferrosys::TreeBuilder::char_device(self, path: impl Into<Vec<u8>>, major: u32, minor: u32, meta: Metadata) -> Self
 pub fn ferrosys::TreeBuilder::directory(self, path: impl Into<Vec<u8>>, meta: Metadata) -> Self
@@ -2467,6 +2484,7 @@ pub fn ferrosys::btrfs::FormatOptions::metadata_uuid(self, uuid: Option<[u8; 16]
 pub fn ferrosys::btrfs::FormatOptions::plan(self, plan: PlanRequest) -> Self
 pub fn ferrosys::btrfs::FormatOptions::subvolume(self, request: SubvolumeRequest) -> Self
 pub fn ferrosys::btrfs::FormatOptions::subvolume_uuid(self, uuid: [u8; 16]) -> Self
+pub fn ferrosys::btrfs::FormatOptions::threads(self, threads: Threads) -> Self
 pub fn ferrosys::btrfs::FormatPlan::fidelity(&self) -> &FidelityReport
 pub fn ferrosys::btrfs::FormatPlan::fit(source: impl Source, options: FormatOptions, slack: crate::Slack) -> Result<Self, FormatError>
 pub fn ferrosys::btrfs::FormatPlan::layout(&self) -> &BtrfsLayout
@@ -2688,6 +2706,7 @@ pub struct ferrosys::ManifestCheck<R> { /* private fields */ }
 pub struct ferrosys::PassedDeviations { /* private fields */ }
 pub struct ferrosys::RangesMet { /* private fields */ }
 pub struct ferrosys::ScanReport<A> { /* private fields */ }
+pub struct ferrosys::Threads(/* private */)
 pub struct ferrosys::Timestamp
 pub struct ferrosys::TreeBuilder { /* private fields */ }
 pub struct ferrosys::TreePart(/* private */)

@@ -59,6 +59,7 @@ use crate::Timestamp;
 use crate::fidelity::FidelityReport;
 use crate::io::ByteSink;
 use crate::source::{CONTENT_WINDOW, Source};
+use crate::threads::Threads;
 
 use super::MappedChunk;
 use super::btree::levels_above;
@@ -322,6 +323,10 @@ pub struct FormatOptions {
     /// The path of one of [`subvolumes`](Self::subvolumes), or [`None`] for the top-level one —
     /// which is where every btrfs starts and what the format's own tooling leaves it at.
     pub default_subvolume: Option<Vec<u8>>,
+    /// The most threads the checksums of file data are taken on at once, where
+    /// [`plan`](Self::plan) asks for SHA-256 or BLAKE2b, the two that take longest. Defaults to
+    /// [`Threads::ONE`]. It changes no byte of the filesystem.
+    pub threads: Threads,
 }
 
 impl FormatOptions {
@@ -346,7 +351,15 @@ impl FormatOptions {
             plan: PlanRequest::new(0),
             subvolumes: Vec::new(),
             default_subvolume: None,
+            threads: Threads::ONE,
         }
+    }
+
+    /// These options with checksums taken on at most `threads` threads at once.
+    #[must_use]
+    pub fn threads(mut self, threads: Threads) -> Self {
+        self.threads = threads;
+        self
     }
 
     /// These options with the filesystem's name replaced.
@@ -1571,11 +1584,17 @@ struct SumLeaves<'a> {
     /// The leaf being filled, and the first record in it.
     leaf: usize,
     first: usize,
-    /// The digests of that leaf so far, in the order its records hold them, and how many bytes
-    /// of them it holds when it is whole.
+    /// The digests taken that no leaf written holds, in the order the records hold them, and how
+    /// many bytes of them that leaf holds when it is whole.
     digests: Vec<u8>,
     whole: usize,
+    /// The sectors whose digests are yet to be taken, where they are taken on several threads.
+    waiting: Vec<u8>,
 }
+
+/// How many bytes of sectors wait to be digested together, where that is done on several
+/// threads: enough that starting the threads is a small part of the work.
+const DIGESTED_AT_ONCE: usize = 4 << 20;
 
 impl<'a> SumLeaves<'a> {
     fn new(tree: &'a BuiltTree, blocks: BlockWriter<'a>) -> Self {
@@ -1590,6 +1609,7 @@ impl<'a> SumLeaves<'a> {
             first: 0,
             digests: Vec::new(),
             whole: 0,
+            waiting: Vec::new(),
         };
         leaves.whole = leaves.bytes_of_leaf();
         leaves
@@ -1608,18 +1628,55 @@ impl<'a> SumLeaves<'a> {
             .sum()
     }
 
-    /// Take one sector's checksum: the digest, without the zeros a metadata object's field
-    /// pads it with. A leaf this completes is written.
+    /// Take the checksums of the next sectors of file data, which `data` holds whole. A leaf
+    /// they complete is written, now or once enough sectors are waiting.
     fn push<W: Write + Seek>(
         &mut self,
         sink: &mut ByteSink<W>,
-        sector: &[u8],
+        data: &[u8],
     ) -> Result<(), FormatError> {
-        let checksum = self.blocks.layout.checksum;
-        let field = checksum.field(sector);
-        self.digests
-            .extend_from_slice(&field[..checksum.digest_len()]);
-        if self.digests.len() == self.whole {
+        let threads = self.blocks.options.threads;
+        if threads == Threads::ONE || !self.blocks.layout.checksum.is_slow() {
+            return self.digest(sink, data);
+        }
+        self.waiting.extend_from_slice(data);
+        if self.waiting.len() >= DIGESTED_AT_ONCE {
+            self.digest_waiting(sink)?;
+        }
+        Ok(())
+    }
+
+    /// Take the checksums of the sectors that wait.
+    fn digest_waiting<W: Write + Seek>(
+        &mut self,
+        sink: &mut ByteSink<W>,
+    ) -> Result<(), FormatError> {
+        let mut waiting = std::mem::take(&mut self.waiting);
+        self.digest(sink, &waiting)?;
+        waiting.clear();
+        self.waiting = waiting;
+        Ok(())
+    }
+
+    /// Take the checksums of the sectors `data` holds: the digest of each, without the zeros a
+    /// metadata object's field pads it with. Each leaf they complete is written.
+    fn digest<W: Write + Seek>(
+        &mut self,
+        sink: &mut ByteSink<W>,
+        data: &[u8],
+    ) -> Result<(), FormatError> {
+        let layout = self.blocks.layout;
+        let sector = layout.sector_size as usize;
+        let from = self.digests.len();
+        let taken = data.len() / sector * layout.checksum.digest_len();
+        self.digests.resize(from + taken, 0);
+        layout.checksum.digests(
+            data,
+            sector,
+            &mut self.digests[from..],
+            self.blocks.options.threads,
+        );
+        while self.whole > 0 && self.digests.len() >= self.whole {
             self.write(sink)?;
         }
         Ok(())
@@ -1643,14 +1700,15 @@ impl<'a> SumLeaves<'a> {
         )?;
         self.first += records.len();
         self.leaf += 1;
-        self.digests.clear();
+        self.digests.drain(..self.whole);
         self.whole = self.bytes_of_leaf();
         Ok(())
     }
 
-    /// Write the one leaf of a tree with no records, and assert that every checksum the records
-    /// were sized for was supplied.
+    /// Take the checksums that wait, write the one leaf of a tree with no records, and assert
+    /// that every checksum the records were sized for was supplied.
     fn finish<W: Write + Seek>(mut self, sink: &mut ByteSink<W>) -> Result<(), FormatError> {
+        self.digest_waiting(sink)?;
         if self.records.is_empty() {
             self.write(sink)?;
         }
@@ -1675,7 +1733,6 @@ fn write_data<W: Write + Seek>(
     data: &DataPlan,
     csums: &mut SumLeaves<'_>,
 ) -> Result<(), FormatError> {
-    let sector = layout.sector_size as usize;
     let mut buffer = Vec::new();
     for (subvolume, objects) in model.subvolumes.iter().zip(&data.per_object) {
         for (object, extents) in subvolume.objects.iter().zip(objects) {
@@ -1701,9 +1758,7 @@ fn write_data<W: Write + Seek>(
                     buffer.clear();
                     buffer.resize(n as usize, 0);
                     content.read_at(from, &mut buffer[..held as usize])?;
-                    for at in (0..buffer.len()).step_by(sector) {
-                        csums.push(sink, &buffer[at..at + sector])?;
-                    }
+                    csums.push(sink, &buffer)?;
                     for offset in copies_of(layout, extent.logical) {
                         sink.write_at(offset + done, &buffer)?;
                     }
@@ -3654,6 +3709,91 @@ mod tests {
             crate::btrfs::Reader::open(Cursor::new(&first[..])).expect("a strict read");
         let report = reader.scan_with_data();
         assert!(report.is_clean(), "{:?}", report.anomalies());
+    }
+
+    #[test]
+    fn a_write_is_the_same_bytes_on_any_number_of_threads() {
+        // Files that end inside a sector, one shorter than what is digested at once and one
+        // longer, over a checksum tree of several leaves: a batch ends inside a file, inside a
+        // leaf, and past the end of one.
+        let time = Metadata::new(0o644, TIME);
+        let source = || {
+            (0..40u32)
+                .fold(TreeBuilder::new(), |tree, n| {
+                    let bytes: Vec<u8> = (0..n * 7001).map(|i| (i * 31 + n) as u8).collect();
+                    tree.file(format!("/{n}").into_bytes(), bytes, time)
+                })
+                .file(
+                    b"/long".to_vec(),
+                    (0..2 * DIGESTED_AT_ONCE as u32 + 9)
+                        .map(|i| (i % 251) as u8)
+                        .collect::<Vec<_>>(),
+                    time,
+                )
+        };
+        let threads = Threads::new(std::num::NonZeroUsize::new(4).unwrap());
+        for &checksum in ChecksumType::NAMES {
+            let of = |threads| {
+                let request = PlanRequest::new(0)
+                    .checksum(checksum)
+                    .node_size(NodeSize::Bytes(4096));
+                let options = options().plan(request).threads(threads);
+                format(source(), 256 * MIB, options).expect("formattable")
+            };
+            let alone = of(Threads::ONE);
+            assert!(
+                alone.as_bytes() == of(threads).as_bytes(),
+                "{checksum:?}: the threads changed the image"
+            );
+            let options = crate::OpenOptions::new().threads(threads);
+            let mut reader =
+                Reader::open_with(Cursor::new(alone.as_bytes()), &options).expect("a strict read");
+            let report = reader.scan_with_data();
+            assert!(report.is_clean(), "{checksum:?}: {:?}", report.anomalies());
+        }
+    }
+
+    #[test]
+    fn a_damaged_sector_is_found_on_any_number_of_threads() {
+        let content: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+        let source = TreeBuilder::new().file(
+            b"/long".to_vec(),
+            content.clone(),
+            Metadata::new(0o644, TIME),
+        );
+        let request = PlanRequest::new(0).checksum(ChecksumType::Sha256);
+        let mut image = format(source, 256 * MIB, options().plan(request))
+            .expect("formattable")
+            .into_bytes();
+        // Two sectors of the file, a long way apart, found by what they hold.
+        for sector in [3, 700] {
+            let held = &content[sector * 4096..][..4096];
+            let at = image
+                .chunks(4096)
+                .position(|there| there == held)
+                .expect("the image holds the sector");
+            image[at * 4096 + 9] ^= 1;
+        }
+        let found = |threads: usize| {
+            let threads = Threads::new(std::num::NonZeroUsize::new(threads).unwrap());
+            let options = crate::OpenOptions::new().threads(threads);
+            let strict = {
+                let mut reader =
+                    Reader::open_with(Cursor::new(&image[..]), &options).expect("it opens");
+                let node = reader.lookup(b"/long").expect("the file");
+                reader.read_data(&node).expect_err("damaged").to_string()
+            };
+            let options = options.policy(crate::ReadPolicy::Lenient);
+            let mut reader =
+                Reader::open_with(Cursor::new(&image[..]), &options).expect("it opens");
+            let node = reader.lookup(b"/long").expect("the file");
+            let read = reader.read_data(&node).expect("a lenient read");
+            let bad: Vec<_> = reader.unverified_data().copied().collect();
+            assert_eq!(bad.len(), 2);
+            assert!(read != content);
+            (strict, bad)
+        };
+        assert_eq!(found(1), found(4));
     }
 
     #[test]

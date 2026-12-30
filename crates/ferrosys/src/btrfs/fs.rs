@@ -49,7 +49,7 @@ use crate::source::Metadata;
 use crate::time::Timestamp;
 use crate::tree::{Attributes, Bound, Child, FsTree, NodeKind, TreeEntry, TreeError, Usage};
 use crate::xattr::Xattr;
-use crate::{Limits, OpenOptions, ReadPolicy};
+use crate::{Limits, OpenOptions, ReadPolicy, Threads};
 
 use super::decode;
 use super::ondisk::{
@@ -3091,6 +3091,18 @@ impl<R: Read + Seek> Reader<R> {
         let sector = self.volume.superblock().sectorsize as usize;
         let checksum = self.volume.checksum_type();
         let digest = checksum.digest_len();
+        // Where they are taken on several threads, the digests of every sector, taken before the
+        // first is held to its record.
+        let threads = self.volume.threads();
+        let ahead = (threads != Threads::ONE && checksum.is_slow()).then(|| {
+            let mut ahead = vec![0; bytes.len().div_ceil(sector) * digest];
+            checksum.digests(bytes, sector, &mut ahead, threads);
+            ahead
+        });
+        let holds = |at: usize, recorded: &ChecksumField| match &ahead {
+            Some(ahead) => ahead[at / sector * digest..][..digest] == recorded[..digest],
+            None => checksum.field(&bytes[at..bytes.len().min(at + sector)]) == *recorded,
+        };
         let mut found = Vec::new();
         let mut run: Option<ChecksumRun> = None;
         let mut at = 0usize;
@@ -3126,7 +3138,7 @@ impl<R: Read + Seek> Reader<R> {
                 run.used = Some(first..index + digest);
                 Some(field)
             });
-            if recorded.is_none_or(|recorded| checksum.field(&bytes[at..at + take]) != recorded) {
+            if recorded.is_none_or(|recorded| !holds(at, &recorded)) {
                 let sector = UnverifiedData {
                     tree: node.tree,
                     inode: node.inode,

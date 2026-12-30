@@ -29,7 +29,7 @@ use ferrosys::ext::{
 };
 use ferrosys::fat::{FatTypeRequest, ShortNameCharset, VolumeLabel};
 use ferrosys::partition::LogicalBlock;
-use ferrosys::{AcceptedLoss, ClockZone, DigestAlgorithm, Family, Synthesis, WriterClock};
+use ferrosys::{AcceptedLoss, ClockZone, DigestAlgorithm, Family, Synthesis, Threads, WriterClock};
 
 use crate::parse::{self, BtrfsFeatures, ValueError};
 
@@ -213,10 +213,14 @@ pub struct FormatArgs {
     pub manifest: Option<ManifestRequest>,
     /// The digests `--digest` names, which a manifest records beside each SHA-256.
     pub digests: Vec<DigestAlgorithm>,
+    /// The most threads the run digests on at once: what `--threads` names, or as many as the
+    /// system offers it.
+    pub threads: Threads,
     /// The arguments that asked for the image and for what a manifest records of it, as given
-    /// and in order: every one but the destination and the four that decide how the run reports,
-    /// whether it replaces the destination, and where its manifest is, which are `--json`,
-    /// `--force`, `--manifest` and `--check-manifest`. What a manifest records of the request.
+    /// and in order: every one but the destination and the five that decide how the run reports,
+    /// whether it replaces the destination, where its manifest is, and how many threads it
+    /// takes, which are `--json`, `--force`, `--manifest`, `--check-manifest` and `--threads`.
+    /// What a manifest records of the request.
     pub arguments: Vec<OsString>,
     /// `SOURCE_DATE_EPOCH`, as given, where it supplied the time.
     pub source_date_epoch: Option<OsString>,
@@ -530,6 +534,9 @@ pub struct InspectArgs {
     /// The severity at which the scan's findings make the filesystem bad, or `None` when
     /// nothing does.
     pub fail_on: Option<Severity>,
+    /// The most threads the run digests on at once: what `--threads` names, or as many as the
+    /// system offers it.
+    pub threads: Threads,
     /// What is asked of the read that one family alone answers.
     pub choice: FamilyChoice,
 }
@@ -698,7 +705,7 @@ pub struct ExtractArgs {
     /// Replace a file already where `--manifest` writes, which is refused otherwise.
     pub force: bool,
     /// The arguments as given and in order, but the image's path, `--manifest`,
-    /// `--check-manifest` and `--force`: what a manifest records of the request.
+    /// `--check-manifest`, `--force` and `--threads`: what a manifest records of the request.
     pub arguments: Vec<OsString>,
     /// The most the run writes as file content and attribute values, summed over the tree, or
     /// `None` to derive it from the image's own length.
@@ -729,6 +736,9 @@ pub struct ExtractArgs {
     /// The digests `--digest` names, which a manifest records beside each SHA-256. A body
     /// file's MD5 is its [`Listing`]'s.
     pub digests: Vec<DigestAlgorithm>,
+    /// The most threads the run digests on at once: what `--threads` names, or as many as the
+    /// system offers it.
+    pub threads: Threads,
     /// Read the entries a FAT or exFAT volume holds for what was deleted from it, rather than
     /// the live tree.
     pub deleted: bool,
@@ -1494,6 +1504,7 @@ fn inspect(args: &mut Args) -> Result<Command, UsageError> {
     // pairing check below needs to tell them apart, because refusing the default would refuse
     // every `--quick` run there is.
     let mut fail_on_given = false;
+    let mut threads: Option<Threads> = None;
     let mut choice = FamilyChoice::default();
 
     while let Some(arg) = args.next()? {
@@ -1535,6 +1546,12 @@ fn inspect(args: &mut Args) -> Result<Command, UsageError> {
                     "data" => {
                         Args::no_value(&flag, attached)?;
                         data = true;
+                    }
+                    "threads" => {
+                        threads = Some(
+                            parse::threads(&args.value(&flag, attached)?)
+                                .map_err(value_err(&flag))?,
+                        );
                     }
                     _ => {
                         return Err(UsageError::UnknownFlag { command: CMD, flag });
@@ -1610,6 +1627,7 @@ fn inspect(args: &mut Args) -> Result<Command, UsageError> {
         quick,
         data,
         fail_on,
+        threads: threads.unwrap_or_else(Threads::available),
         choice,
     }))
 }
@@ -1834,6 +1852,7 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
     let mut assumed = false;
     let mut choice = FamilyChoice::default();
     let mut digests: Vec<DigestAlgorithm> = Vec::new();
+    let mut threads: Option<Threads> = None;
     // The arguments that ask for the read, as given, which a manifest records.
     let mut arguments: Vec<OsString> = Vec::new();
 
@@ -1861,6 +1880,13 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
                     "force" => {
                         Args::no_value(&flag, attached)?;
                         force = true;
+                        asks = false;
+                    }
+                    "threads" => {
+                        threads = Some(
+                            parse::threads(&args.value(&flag, attached)?)
+                                .map_err(value_err(&flag))?,
+                        );
                         asks = false;
                     }
                     "bodyfile" => {
@@ -2224,6 +2250,7 @@ fn extract(args: &mut Args) -> Result<Command, UsageError> {
         synthesis,
         choice,
         digests,
+        threads: threads.unwrap_or_else(Threads::available),
         deleted,
         unreached,
         bad_ranges,
@@ -3542,12 +3569,28 @@ mod tests {
     }
 
     #[test]
+    fn a_run_takes_the_threads_it_is_given_and_as_many_as_there_are_without() {
+        let threads = |given: &str| match line(&format!("inspect i.img {given}")) {
+            Ok(Command::Inspect(a)) => Ok(a.threads),
+            Ok(other) => panic!("expected inspect, got {other:?}"),
+            Err(e) => Err(e.to_string()),
+        };
+        assert_eq!(threads("--threads=2").unwrap().get().get(), 2);
+        assert_eq!(threads("").unwrap(), Threads::available());
+        for bad in ["0", "-1", "all", "4294967296"] {
+            let said = threads(&format!("--threads={bad}")).unwrap_err();
+            assert!(said.contains("--threads") && said.contains(bad), "{said}");
+        }
+    }
+
+    #[test]
     fn a_manifest_records_the_arguments_that_ask_for_the_image_as_given() {
         const IDENT: &str = "--uuid f0e17055-0000-4000-8000-000000000000";
         let a = fmt(&format!(
             "format --size=16M {IDENT} --time 1700000000 --json --force \
-             --manifest m.json -t ext4 out.img"
+             --threads 3 --manifest m.json -t ext4 out.img"
         ));
+        assert_eq!(a.threads.get().get(), 3);
         assert_eq!(
             a.manifest,
             Some(ManifestRequest::Write(Stream::File(PathBuf::from(

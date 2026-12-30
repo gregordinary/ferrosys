@@ -20,6 +20,7 @@
 
 use crate::bytes::{get_u32, put_u32, put_u64};
 use crate::crc32c;
+use crate::threads::Threads;
 
 /// Bytes the checksum field occupies, whatever algorithm fills it.
 ///
@@ -33,6 +34,9 @@ pub const CSUM_FIELD_LEN: usize = 32;
 ///
 /// Everything before it is the field itself, which cannot cover itself.
 pub const CHECKSUM_COVERED_FROM: usize = CSUM_FIELD_LEN;
+
+/// How many sectors a thread digests before it takes more.
+const SECTORS_AT_ONCE: usize = 8;
 
 /// Which algorithm fills the checksum field of every object in one filesystem.
 ///
@@ -113,6 +117,35 @@ impl ChecksumType {
             Self::Blake2b => field = crate::digest::blake2b::<CSUM_FIELD_LEN>(covered),
         }
         field
+    }
+
+    /// Write the digest of each `sector` bytes of `data` into `digests`, one after another, on at
+    /// most `threads` threads where the algorithm is one that takes long enough for it to help.
+    ///
+    /// `digests` holds [`digest_len`](Self::digest_len) bytes for each sector, and one more
+    /// sector's for a last piece of `data` that is shorter.
+    pub(crate) fn digests(self, data: &[u8], sector: usize, digests: &mut [u8], threads: Threads) {
+        let len = self.digest_len();
+        let threads = if self.is_slow() {
+            threads
+        } else {
+            Threads::ONE
+        };
+        threads.for_bytes(data.len() as u64).share(
+            data.chunks(sector * SECTORS_AT_ONCE)
+                .zip(digests.chunks_mut(len * SECTORS_AT_ONCE)),
+            |(data, digests)| {
+                for (sector, digest) in data.chunks(sector).zip(digests.chunks_mut(len)) {
+                    digest.copy_from_slice(&self.field(sector)[..len]);
+                }
+            },
+        );
+    }
+
+    /// Whether the algorithm is one of the two cryptographic ones, which take several times what
+    /// moving the bytes they cover does.
+    pub(crate) const fn is_slow(self) -> bool {
+        matches!(self, Self::Sha256 | Self::Blake2b)
     }
 
     /// Whether `object`'s own checksum field begins with the digest this algorithm computes

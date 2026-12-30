@@ -38,6 +38,13 @@ together, with `ferrosys-lzfse` `0.10.3` and `ferrosys-ucd` `0.10.0`.
 - `ext::FormatOptions` has an `accepted_loss` method beside its field, as the other families' options
   have one.
 - `json::Object::or_null` writes a field that may have no value.
+- `format`, `inspect` and `extract` take `--threads N`, the most threads to take digests on at once.
+  Without it they use as many as the system offers. No number changes what is written.
+- `Threads` is the same in the library, which works on the calling thread alone unless it is given
+  another number. `Manifest::threads`, `OpenOptions::threads` and `btrfs::FormatOptions::threads`
+  take it.
+- `Manifest::digest_while` digests a run of bytes, such as an image, while what comes after it is
+  recorded.
 
 ### Changed
 
@@ -51,6 +58,11 @@ together, with `ferrosys-lzfse` `0.10.3` and `ferrosys-ucd` `0.10.0`.
   100 MiB of zlib on btrfs 4 KiB at a time takes 0.48 s, from 8.3 s.
 - Reading an APFS container takes less than half the processor time. A name of ASCII characters is
   compared without the Unicode tables, and what an object map answered is held for the next search.
+- SHA-256 takes two thirds of the processor time it took, SHA-1 less than half, and MD5 five sixths.
+- A manifest takes its digests on several threads. `extract --manifest` of a 1.5 GB image that holds
+  1 GB of files takes 2.6 s, from 6.6 s, and `format --manifest` of it 3.3 s, from 6.9 s, on a laptop with eight cores.
+- A btrfs checksummed in SHA-256 or BLAKE2b is written and checked on several threads. Writing 1 GB
+  of files with SHA-256 takes 0.64 s, from 2.9 s, and `inspect --data` of them 0.93 s, from 3.3 s.
 - An ext or APFS format from an archive on the standard input holds one copy of each file's
   contents. A 600 MB archive peaks at 606 MB of memory, from 1206 MB.
 - The ext writer writes adjacent blocks in one call of up to a mebibyte, and every family seeks
@@ -67,7 +79,7 @@ together, with `ferrosys-lzfse` `0.10.3` and `ferrosys-ucd` `0.10.0`.
 - A source whose hard links name one another in a chain, a layer that replaces many files, and a
   btrfs file linked from many directories all take time in proportion to their number, and not to
   its square.
-- The `ferrosys` command is 6.6 MB, from 10 MB, on 64-bit x86 Linux.
+- The `ferrosys` command is 6.7 MB, from 10 MB, on 64-bit x86 Linux.
 
 ### Fixed
 

@@ -10,6 +10,7 @@
 
 use crate::bad_ranges::BadRanges;
 use crate::finding::Severity;
+use crate::threads::Threads;
 
 /// The longest path any read here builds, matching Linux's `PATH_MAX`.
 ///
@@ -237,6 +238,10 @@ pub struct OpenOptions {
     /// The bytes that are not to be taken for the medium's own. Their offsets count from the
     /// first byte of the source, and not from [`base`](Self::base). None, by default.
     pub bad_ranges: BadRanges,
+    /// The most threads the reader digests on at once: a btrfs checksummed in SHA-256 or
+    /// BLAKE2b holds the sectors of a file to its checksums on as many. Defaults to
+    /// [`Threads::ONE`]. It changes nothing a read answers.
+    pub threads: Threads,
 }
 
 impl OpenOptions {
@@ -249,6 +254,7 @@ impl OpenOptions {
             policy: ReadPolicy::Strict,
             limits: Limits::new(),
             bad_ranges: BadRanges::new(),
+            threads: Threads::ONE,
         }
     }
 
@@ -284,6 +290,13 @@ impl OpenOptions {
     #[must_use]
     pub fn bad_ranges(mut self, ranges: BadRanges) -> Self {
         self.bad_ranges = ranges;
+        self
+    }
+
+    /// Digest on at most `threads` threads at once.
+    #[must_use]
+    pub const fn threads(mut self, threads: Threads) -> Self {
+        self.threads = threads;
         self
     }
 }

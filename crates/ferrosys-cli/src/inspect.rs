@@ -112,7 +112,10 @@ pub fn run(args: InspectArgs) -> Result<(), Error> {
     // makes the envelope's family field an answer rather than a constant.
     let said = std::cell::Cell::new(false);
     let under = |policy| {
-        let mut options = OpenOptions::new().base(span.offset).policy(policy);
+        let mut options = OpenOptions::new()
+            .base(span.offset)
+            .policy(policy)
+            .threads(args.threads);
         options.len = span.length;
         options
     };
