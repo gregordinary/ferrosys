@@ -32,6 +32,7 @@
 #[non_exhaustive] pub enum ferrosys::apfs::ReadError
 #[non_exhaustive] pub enum ferrosys::apfs::ReadPolicy
 #[non_exhaustive] pub enum ferrosys::apfs::ReleaseProfile
+#[non_exhaustive] pub enum ferrosys::apfs::UnreachedKind
 #[non_exhaustive] pub enum ferrosys::apfs::VolumeSelector
 #[non_exhaustive] pub enum ferrosys::apfs::ondisk::NodeFault
 #[non_exhaustive] pub enum ferrosys::apfs::ondisk::ParseError
@@ -42,6 +43,7 @@
 #[non_exhaustive] pub enum ferrosys::partition::LogicalBlock
 #[non_exhaustive] pub enum ferrosys::partition::Role
 #[non_exhaustive] pub enum ferrosys::partition::Scheme
+#[non_exhaustive] pub enum ferrosys::unreached::UnreachedKind
 #[non_exhaustive] pub ferrosys::AclError::Duplicate
 #[non_exhaustive] pub ferrosys::AclError::InvalidPerm
 #[non_exhaustive] pub ferrosys::AclError::Malformed
@@ -127,6 +129,7 @@
 #[non_exhaustive] pub ferrosys::apfs::ReadError::BadRecord
 #[non_exhaustive] pub ferrosys::apfs::ReadError::BadTree
 #[non_exhaustive] pub ferrosys::apfs::ReadError::BlockZeroDisagrees
+#[non_exhaustive] pub ferrosys::apfs::ReadError::CheckpointChosen
 #[non_exhaustive] pub ferrosys::apfs::ReadError::CheckpointNotLoaded
 #[non_exhaustive] pub ferrosys::apfs::ReadError::CheckpointPassedOver
 #[non_exhaustive] pub ferrosys::apfs::ReadError::Encrypted
@@ -137,12 +140,14 @@
 #[non_exhaustive] pub ferrosys::apfs::ReadError::MisplacedDirectory
 #[non_exhaustive] pub ferrosys::apfs::ReadError::MissingInode
 #[non_exhaustive] pub ferrosys::apfs::ReadError::MissingObject
+#[non_exhaustive] pub ferrosys::apfs::ReadError::NoSuchCheckpoint
 #[non_exhaustive] pub ferrosys::apfs::ReadError::NoSuchSnapshot
 #[non_exhaustive] pub ferrosys::apfs::ReadError::NoSuchVolume
 #[non_exhaustive] pub ferrosys::apfs::ReadError::NotADirectory
 #[non_exhaustive] pub ferrosys::apfs::ReadError::NotASymlink
 #[non_exhaustive] pub ferrosys::apfs::ReadError::NotFound
 #[non_exhaustive] pub ferrosys::apfs::ReadError::OutOfRange
+#[non_exhaustive] pub ferrosys::apfs::ReadError::OwnName
 #[non_exhaustive] pub ferrosys::apfs::ReadError::PathTooLong
 #[non_exhaustive] pub ferrosys::apfs::ReadError::RepeatedDirectory
 #[non_exhaustive] pub ferrosys::apfs::ReadError::RepeatedName
@@ -213,6 +218,7 @@
 #[non_exhaustive] pub struct ferrosys::apfs::Compression
 #[non_exhaustive] pub struct ferrosys::apfs::Entry
 #[non_exhaustive] pub struct ferrosys::apfs::FormatOptions
+#[non_exhaustive] pub struct ferrosys::apfs::KeptCheckpoint
 #[non_exhaustive] pub struct ferrosys::apfs::Limits
 #[non_exhaustive] pub struct ferrosys::apfs::MapPlace
 #[non_exhaustive] pub struct ferrosys::apfs::Node { /* private fields */ }
@@ -232,6 +238,7 @@
 #[non_exhaustive] pub struct ferrosys::partition::Anomaly
 #[non_exhaustive] pub struct ferrosys::partition::Partition
 #[non_exhaustive] pub struct ferrosys::partition::Table
+#[non_exhaustive] pub struct ferrosys::unreached::Top<I>
 impl Clone for ferrosys::AcceptedLoss
 impl Clone for ferrosys::Acl
 impl Clone for ferrosys::AclEntry
@@ -312,6 +319,7 @@ impl Clone for ferrosys::apfs::FirmlinksError
 impl Clone for ferrosys::apfs::FormatOptions
 impl Clone for ferrosys::apfs::GeometryError
 impl Clone for ferrosys::apfs::Identifier
+impl Clone for ferrosys::apfs::KeptCheckpoint
 impl Clone for ferrosys::apfs::Limits
 impl Clone for ferrosys::apfs::MapPlace
 impl Clone for ferrosys::apfs::ModelError
@@ -331,6 +339,7 @@ impl Clone for ferrosys::apfs::RootSnapshot
 impl Clone for ferrosys::apfs::Snapshot
 impl Clone for ferrosys::apfs::SpaceManagerShape
 impl Clone for ferrosys::apfs::Timestamp
+impl Clone for ferrosys::apfs::UnreachedKind
 impl Clone for ferrosys::apfs::UnreadableVolume
 impl Clone for ferrosys::apfs::VolumeEntry
 impl Clone for ferrosys::apfs::VolumeGroup
@@ -385,6 +394,7 @@ impl Clone for ferrosys::partition::Partition
 impl Clone for ferrosys::partition::Role
 impl Clone for ferrosys::partition::Scheme
 impl Clone for ferrosys::partition::Table
+impl Clone for ferrosys::unreached::UnreachedKind
 impl Copy for ferrosys::AcceptedLoss
 impl Copy for ferrosys::AclEntry
 impl Copy for ferrosys::AclQualifier
@@ -421,6 +431,7 @@ impl Copy for ferrosys::apfs::Compression
 impl Copy for ferrosys::apfs::FirmlinksError
 impl Copy for ferrosys::apfs::GeometryError
 impl Copy for ferrosys::apfs::Identifier
+impl Copy for ferrosys::apfs::KeptCheckpoint
 impl Copy for ferrosys::apfs::Limits
 impl Copy for ferrosys::apfs::MapPlace
 impl Copy for ferrosys::apfs::NameError
@@ -433,6 +444,7 @@ impl Copy for ferrosys::apfs::ReadPolicy
 impl Copy for ferrosys::apfs::ReleaseProfile
 impl Copy for ferrosys::apfs::SpaceManagerShape
 impl Copy for ferrosys::apfs::Timestamp
+impl Copy for ferrosys::apfs::UnreachedKind
 impl Copy for ferrosys::apfs::VolumeGroup
 impl Copy for ferrosys::apfs::VolumePlace
 impl Copy for ferrosys::apfs::ondisk::BlockRange
@@ -469,6 +481,7 @@ impl Copy for ferrosys::partition::Guid
 impl Copy for ferrosys::partition::LogicalBlock
 impl Copy for ferrosys::partition::Role
 impl Copy for ferrosys::partition::Scheme
+impl Copy for ferrosys::unreached::UnreachedKind
 impl Debug for ferrosys::AcceptedLoss
 impl Debug for ferrosys::Acl
 impl Debug for ferrosys::AclEntry
@@ -551,6 +564,7 @@ impl Debug for ferrosys::apfs::FormatError
 impl Debug for ferrosys::apfs::FormatOptions
 impl Debug for ferrosys::apfs::GeometryError
 impl Debug for ferrosys::apfs::Identifier
+impl Debug for ferrosys::apfs::KeptCheckpoint
 impl Debug for ferrosys::apfs::Limits
 impl Debug for ferrosys::apfs::MapPlace
 impl Debug for ferrosys::apfs::ModelError
@@ -570,6 +584,7 @@ impl Debug for ferrosys::apfs::RootSnapshot
 impl Debug for ferrosys::apfs::Snapshot
 impl Debug for ferrosys::apfs::SpaceManagerShape
 impl Debug for ferrosys::apfs::Timestamp
+impl Debug for ferrosys::apfs::UnreachedKind
 impl Debug for ferrosys::apfs::UnreadableVolume
 impl Debug for ferrosys::apfs::VolumeEntry
 impl Debug for ferrosys::apfs::VolumeGroup
@@ -624,6 +639,7 @@ impl Debug for ferrosys::partition::Partition
 impl Debug for ferrosys::partition::Role
 impl Debug for ferrosys::partition::Scheme
 impl Debug for ferrosys::partition::Table
+impl Debug for ferrosys::unreached::UnreachedKind
 impl Default for ferrosys::AcceptedLoss
 impl Default for ferrosys::BadRanges
 impl Default for ferrosys::ContentRead
@@ -769,6 +785,7 @@ impl Eq for ferrosys::apfs::FirmlinksError
 impl Eq for ferrosys::apfs::FormatOptions
 impl Eq for ferrosys::apfs::GeometryError
 impl Eq for ferrosys::apfs::Identifier
+impl Eq for ferrosys::apfs::KeptCheckpoint
 impl Eq for ferrosys::apfs::Limits
 impl Eq for ferrosys::apfs::MapPlace
 impl Eq for ferrosys::apfs::ModelError
@@ -788,6 +805,7 @@ impl Eq for ferrosys::apfs::RootSnapshot
 impl Eq for ferrosys::apfs::Snapshot
 impl Eq for ferrosys::apfs::SpaceManagerShape
 impl Eq for ferrosys::apfs::Timestamp
+impl Eq for ferrosys::apfs::UnreachedKind
 impl Eq for ferrosys::apfs::UnreadableVolume
 impl Eq for ferrosys::apfs::VolumeEntry
 impl Eq for ferrosys::apfs::VolumeGroup
@@ -842,6 +860,7 @@ impl Eq for ferrosys::partition::Partition
 impl Eq for ferrosys::partition::Role
 impl Eq for ferrosys::partition::Scheme
 impl Eq for ferrosys::partition::Table
+impl Eq for ferrosys::unreached::UnreachedKind
 impl Error for ferrosys::AclError
 impl Error for ferrosys::BadRangeRead
 impl Error for ferrosys::BadRangesError
@@ -987,6 +1006,7 @@ impl PartialEq for ferrosys::apfs::FirmlinksError
 impl PartialEq for ferrosys::apfs::FormatOptions
 impl PartialEq for ferrosys::apfs::GeometryError
 impl PartialEq for ferrosys::apfs::Identifier
+impl PartialEq for ferrosys::apfs::KeptCheckpoint
 impl PartialEq for ferrosys::apfs::Limits
 impl PartialEq for ferrosys::apfs::MapPlace
 impl PartialEq for ferrosys::apfs::ModelError
@@ -1006,6 +1026,7 @@ impl PartialEq for ferrosys::apfs::RootSnapshot
 impl PartialEq for ferrosys::apfs::Snapshot
 impl PartialEq for ferrosys::apfs::SpaceManagerShape
 impl PartialEq for ferrosys::apfs::Timestamp
+impl PartialEq for ferrosys::apfs::UnreachedKind
 impl PartialEq for ferrosys::apfs::UnreadableVolume
 impl PartialEq for ferrosys::apfs::VolumeEntry
 impl PartialEq for ferrosys::apfs::VolumeGroup
@@ -1060,6 +1081,7 @@ impl PartialEq for ferrosys::partition::Partition
 impl PartialEq for ferrosys::partition::Role
 impl PartialEq for ferrosys::partition::Scheme
 impl PartialEq for ferrosys::partition::Table
+impl PartialEq for ferrosys::unreached::UnreachedKind
 impl PartialOrd for ferrosys::DigestAlgorithm
 impl PartialOrd for ferrosys::Severity
 impl PartialOrd for ferrosys::apfs::ondisk::FreeQueueKey
@@ -1098,17 +1120,28 @@ impl<A: Debug> Debug for ferrosys::ScanReport<A>
 impl<A: Eq> Eq for ferrosys::ScanReport<A>
 impl<A: PartialEq> PartialEq for ferrosys::ScanReport<A>
 impl<A> Default for ferrosys::ScanReport<A>
+impl<I: Clone> Clone for ferrosys::unreached::Top<I>
+impl<I: Copy> Copy for ferrosys::unreached::Top<I>
+impl<I: Debug> Debug for ferrosys::unreached::Top<I>
+impl<I: Eq> Eq for ferrosys::unreached::Top<I>
+impl<I: PartialEq> PartialEq for ferrosys::unreached::Top<I>
+impl<N: Clone, I: Clone> Clone for ferrosys::unreached::Node<N, I>
 impl<N: Clone> Clone for ferrosys::Child<N>
 impl<N: Clone> Clone for ferrosys::TreeEntry<N>
+impl<N: Debug, I: Debug> Debug for ferrosys::unreached::Node<N, I>
 impl<N: Debug> Debug for ferrosys::Child<N>
 impl<N: Debug> Debug for ferrosys::TreeEntry<N>
+impl<N: Eq, I: Eq> Eq for ferrosys::unreached::Node<N, I>
 impl<N: Eq> Eq for ferrosys::Child<N>
 impl<N: Eq> Eq for ferrosys::TreeEntry<N>
+impl<N: PartialEq, I: PartialEq> PartialEq for ferrosys::unreached::Node<N, I>
 impl<N: PartialEq> PartialEq for ferrosys::Child<N>
 impl<N: PartialEq> PartialEq for ferrosys::TreeEntry<N>
 impl<R: BufRead> Write for ferrosys::ManifestCheck<R>
 impl<R: Debug> Debug for ferrosys::ManifestCheck<R>
 impl<R: Read + Seek> FsTree for ferrosys::apfs::Reader<R>
+impl<R: Read + Seek> SelfNamed for ferrosys::apfs::Reader<R>
+impl<S: SelfNamed> FsTree for ferrosys::unreached::Unreached<'_, S>
 impl<W: Debug> Debug for ferrosys::Manifest<W>
 impl<const N: usize> From<&[u8; N]> for ferrosys::FileContent
 pub const <ferrosys::DigestAlgorithm as NamedChoice>::NAMES: &'static [Self]
@@ -1434,6 +1467,10 @@ pub const fn ferrosys::partition::LogicalBlock::bytes(self) -> u32
 pub const fn ferrosys::partition::LogicalBlock::new(bytes: u32) -> Option<Self>
 pub const fn ferrosys::partition::Role::as_str(self) -> &'static str
 pub const fn ferrosys::partition::Scheme::as_str(self) -> &'static str
+pub const fn ferrosys::unreached::Node::inode(&self) -> Option<&N> in impl<N, I: Copy> ferrosys::unreached::Node<N, I>
+pub const fn ferrosys::unreached::Node::stands_for(&self) -> Option<I> in impl<N, I: Copy> ferrosys::unreached::Node<N, I>
+pub const fn ferrosys::unreached::Unreached::held(&self) -> u64 in impl<'r, S: SelfNamed> ferrosys::unreached::Unreached<'r, S>
+pub const fn ferrosys::unreached::Unreached::unlinked(&self) -> u64 in impl<'r, S: SelfNamed> ferrosys::unreached::Unreached<'r, S>
 pub enum ferrosys::AclQualifier
 pub enum ferrosys::ClockDoubt
 pub enum ferrosys::Severity
@@ -1684,6 +1721,8 @@ pub ferrosys::apfs::BlockZero::Differs
 pub ferrosys::apfs::BlockZero::Differs::bytes: usize
 pub ferrosys::apfs::BlockZero::Differs::field: &'static str
 pub ferrosys::apfs::BlockZero::Differs::offset: usize
+pub ferrosys::apfs::BlockZero::Later
+pub ferrosys::apfs::BlockZero::Later::xid: u64
 pub ferrosys::apfs::BlockZero::Newer
 pub ferrosys::apfs::BlockZero::Newer::xid: u64
 pub ferrosys::apfs::BlockZero::NotLoaded
@@ -1714,6 +1753,7 @@ pub ferrosys::apfs::Checkpoint::volumes: Vec<VolumePlace>
 pub ferrosys::apfs::Checkpoint::xid: u64
 pub ferrosys::apfs::CheckpointChoice::AsMounted
 pub ferrosys::apfs::CheckpointChoice::Newest
+pub ferrosys::apfs::CheckpointChoice::Transaction(u64)
 pub ferrosys::apfs::ChunkBitmap::block: u64
 pub ferrosys::apfs::ChunkBitmap::chunk: u64
 pub ferrosys::apfs::ChunkGeometry::blocks_per_chunk: u64
@@ -1787,6 +1827,10 @@ pub ferrosys::apfs::GeometryError::TooManyVolumes::volumes: u32
 pub ferrosys::apfs::Identifier::Container
 pub ferrosys::apfs::Identifier::Snapshot(u32)
 pub ferrosys::apfs::Identifier::Volume(u32)
+pub ferrosys::apfs::KeptCheckpoint::address: u64
+pub ferrosys::apfs::KeptCheckpoint::broken: Option<&'static str>
+pub ferrosys::apfs::KeptCheckpoint::mounted: bool
+pub ferrosys::apfs::KeptCheckpoint::xid: u64
 pub ferrosys::apfs::Limits::max_file_bytes: u64
 pub ferrosys::apfs::Limits::max_findings: usize
 pub ferrosys::apfs::Limits::max_walk_entries: usize
@@ -1896,6 +1940,9 @@ pub ferrosys::apfs::ReadError::BadTree::block: u64
 pub ferrosys::apfs::ReadError::BadTree::fault: &'static str
 pub ferrosys::apfs::ReadError::BlockZeroDisagrees::block_zero: BlockZero
 pub ferrosys::apfs::ReadError::BlockZeroDisagrees::live: u64
+pub ferrosys::apfs::ReadError::CheckpointChosen::block: u64
+pub ferrosys::apfs::ReadError::CheckpointChosen::mounted: u64
+pub ferrosys::apfs::ReadError::CheckpointChosen::xid: u64
 pub ferrosys::apfs::ReadError::CheckpointNotLoaded::block: u64
 pub ferrosys::apfs::ReadError::CheckpointNotLoaded::reason: &'static str
 pub ferrosys::apfs::ReadError::CheckpointNotLoaded::xid: u64
@@ -1918,6 +1965,8 @@ pub ferrosys::apfs::ReadError::MissingInode::inode: u64
 pub ferrosys::apfs::ReadError::MissingObject::oid: u64
 pub ferrosys::apfs::ReadError::MissingObject::xid: u64
 pub ferrosys::apfs::ReadError::NoCheckpoint
+pub ferrosys::apfs::ReadError::NoSuchCheckpoint::held: Vec<u64>
+pub ferrosys::apfs::ReadError::NoSuchCheckpoint::xid: u64
 pub ferrosys::apfs::ReadError::NoSuchSnapshot::name: Vec<u8>
 pub ferrosys::apfs::ReadError::NoSuchVolume::selector: String
 pub ferrosys::apfs::ReadError::NotADirectory::path: Vec<u8>
@@ -1925,6 +1974,10 @@ pub ferrosys::apfs::ReadError::NotASymlink::inode: u64
 pub ferrosys::apfs::ReadError::NotApfs
 pub ferrosys::apfs::ReadError::NotFound::path: Vec<u8>
 pub ferrosys::apfs::ReadError::OutOfRange::block: u64
+pub ferrosys::apfs::ReadError::OwnName::directory: u64
+pub ferrosys::apfs::ReadError::OwnName::fault: &'static str
+pub ferrosys::apfs::ReadError::OwnName::inode: u64
+pub ferrosys::apfs::ReadError::OwnName::name: Vec<u8>
 pub ferrosys::apfs::ReadError::Parse(super::ondisk::ParseError)
 pub ferrosys::apfs::ReadError::PathTooLong::path: Vec<u8>
 pub ferrosys::apfs::ReadError::RepeatedDirectory::inode: u64
@@ -1968,6 +2021,9 @@ pub ferrosys::apfs::SpaceManagerShape::blocks: u32
 pub ferrosys::apfs::SpaceManagerShape::second_address_offset: u32
 pub ferrosys::apfs::Timestamp::nanos: u32
 pub ferrosys::apfs::Timestamp::secs: i64
+pub ferrosys::apfs::UnreachedKind::LostDirectory
+pub ferrosys::apfs::UnreachedKind::Nameless
+pub ferrosys::apfs::UnreachedKind::ReachedDirectory
 pub ferrosys::apfs::UnreadableVolume::error: ReadError
 pub ferrosys::apfs::UnreadableVolume::oid: u64
 pub ferrosys::apfs::UnreadableVolume::slot: usize
@@ -2373,6 +2429,11 @@ pub ferrosys::partition::Table::block_size: u32
 pub ferrosys::partition::Table::disk: DiskId
 pub ferrosys::partition::Table::partitions: Vec<Partition>
 pub ferrosys::partition::Table::scheme: Scheme
+pub ferrosys::unreached::Top::id: I
+pub ferrosys::unreached::Top::kind: UnreachedKind
+pub ferrosys::unreached::UnreachedKind::LostDirectory
+pub ferrosys::unreached::UnreachedKind::Nameless
+pub ferrosys::unreached::UnreachedKind::ReachedDirectory
 pub fn ferrosys::Acl::decode(bytes: &[u8]) -> Result<Option<Self>, AclError>
 pub fn ferrosys::Acl::encode(&self) -> Vec<u8>
 pub fn ferrosys::Acl::entries(&self) -> &[AclEntry]
@@ -2522,6 +2583,8 @@ pub fn ferrosys::apfs::ChunkGeometry::of(block_count: u64, block_size: u32) -> S
 pub fn ferrosys::apfs::Container::block_size(&self) -> u32 in impl<R: Read + Seek> ferrosys::apfs::Container<R>
 pub fn ferrosys::apfs::Container::block_zero(&self) -> BlockZero in impl<R: Read + Seek> ferrosys::apfs::Container<R>
 pub fn ferrosys::apfs::Container::checkpoint_address(&self) -> u64 in impl<R: Read + Seek> ferrosys::apfs::Container<R>
+pub fn ferrosys::apfs::Container::checkpoints(&self) -> &[KeptCheckpoint] in impl<R: Read + Seek> ferrosys::apfs::Container<R>
+pub fn ferrosys::apfs::Container::chosen_over(&self) -> Option<u64> in impl<R: Read + Seek> ferrosys::apfs::Container<R>
 pub fn ferrosys::apfs::Container::limits(&self) -> Limits in impl<R: Read + Seek> ferrosys::apfs::Container<R>
 pub fn ferrosys::apfs::Container::not_loaded(&self) -> Option<&'static str> in impl<R: Read + Seek> ferrosys::apfs::Container<R>
 pub fn ferrosys::apfs::Container::open(src: R) -> Result<Self, ReadError> in impl<R: Read + Seek> ferrosys::apfs::Container<R>
@@ -2588,6 +2651,7 @@ pub fn ferrosys::apfs::Reader::scan(&mut self) -> ScanReport in impl<R: Read + S
 pub fn ferrosys::apfs::Reader::snapshot(&self) -> Option<&Snapshot> in impl<R: Read + Seek> ferrosys::apfs::Reader<R>
 pub fn ferrosys::apfs::Reader::snapshots(&mut self) -> Result<Vec<Snapshot>, ReadError> in impl<R: Read + Seek> ferrosys::apfs::Reader<R>
 pub fn ferrosys::apfs::Reader::superblock(&self) -> &VolumeSuperblock in impl<R: Read + Seek> ferrosys::apfs::Reader<R>
+pub fn ferrosys::apfs::Reader::unreached(&mut self) -> Result<Unreached<'_, R>, ReadError> in impl<R: Read + Seek> ferrosys::apfs::Reader<R>
 pub fn ferrosys::apfs::Reader::volume(&self) -> &VolumeEntry in impl<R: Read + Seek> ferrosys::apfs::Reader<R>
 pub fn ferrosys::apfs::Reader::walk(&mut self) -> Result<Vec<WalkEntry>, ReadError> in impl<R: Read + Seek> ferrosys::apfs::Reader<R>
 pub fn ferrosys::apfs::Reader::walk_with<E, F>(&mut self, visit: F) -> Result<(), E> where E: From<ReadError>, F: FnMut(&mut Self, WalkEntry) -> Result<(), E> in impl<R: Read + Seek> ferrosys::apfs::Reader<R>
@@ -2721,6 +2785,10 @@ pub fn ferrosys::partition::locate_with<R: Read + Seek>(src: R, options: &crate:
 pub fn ferrosys::printable(bytes: &[u8]) -> String
 pub fn ferrosys::push_json_string(out: &mut String, s: &str)
 pub fn ferrosys::survey<T: FsTree>(tree: &mut T, synthesis: &crate::fidelity::Synthesis) -> Result<Survey, TreeError>
+pub fn ferrosys::unreached::Unreached::lookup_no_follow(&mut self, path: &[u8]) -> Result<Node<<S as FsTree>::Node, <S as SelfNamed>::Id>, TreeError> in impl<'r, S: SelfNamed> ferrosys::unreached::Unreached<'r, S>
+pub fn ferrosys::unreached::Unreached::reader(&mut self) -> &mut S in impl<'r, S: SelfNamed> ferrosys::unreached::Unreached<'r, S>
+pub fn ferrosys::unreached::Unreached::top(&self, id: S::Id) -> Option<&Top<S::Id>> in impl<'r, S: SelfNamed> ferrosys::unreached::Unreached<'r, S>
+pub fn ferrosys::unreached::Unreached::tops(&self) -> &[Top<S::Id>] in impl<'r, S: SelfNamed> ferrosys::unreached::Unreached<'r, S>
 pub fn ferrosys::write_content<T: FsTree>(tree: &mut T, node: &T::Node, size: u64, out: &mut impl std::io::Write + ?Sized) -> Result<ContentRead, TreeError>
 pub mod ferrosys
 pub mod ferrosys::apfs
@@ -2736,6 +2804,7 @@ pub mod ferrosys::apfs::ondisk::volume_incompat
 pub mod ferrosys::apfs::ondisk::xattr_flags
 pub mod ferrosys::json
 pub mod ferrosys::partition
+pub mod ferrosys::unreached
 pub struct ferrosys::AcceptedLoss(/* private */)
 pub struct ferrosys::Acl { /* private fields */ }
 pub struct ferrosys::AclEntry
@@ -2806,11 +2875,20 @@ pub struct ferrosys::apfs::ondisk::XattrValue<'a>
 pub struct ferrosys::json::Array<'a> { /* private fields */ }
 pub struct ferrosys::json::Object<'a> { /* private fields */ }
 pub struct ferrosys::partition::Guid(/* private */)
+pub struct ferrosys::unreached::Node<N, I>(/* private */)
+pub struct ferrosys::unreached::Unreached<'r, S: SelfNamed> { /* private fields */ }
 pub trait ferrosys::Deviation
 pub trait ferrosys::FsTree
 pub trait ferrosys::NamedChoice: Copy + Sized + 'static
 pub trait ferrosys::Source
+pub trait ferrosys::unreached::SelfNamed: FsTree + Sealed
 pub type <ferrosys::apfs::Reader as FsTree>::Node = Node
+pub type <ferrosys::apfs::Reader as SelfNamed>::Id = u64
+pub type <ferrosys::unreached::Unreached as FsTree>::Node = Node<<S as FsTree>::Node, <S as SelfNamed>::Id>
 pub type ferrosys::Coordinate = (std::borrow::Cow<'static, str>, u64)
 pub type ferrosys::FsTree::Node
 pub type ferrosys::apfs::ScanReport = crate::ScanReport<Anomaly>
+pub type ferrosys::apfs::Unreached<'r, R> = crate::unreached::Unreached<'r, super::Reader<R>>
+pub type ferrosys::apfs::UnreachedNode = crate::unreached::Node<super::Node, u64>
+pub type ferrosys::apfs::UnreachedTop = crate::unreached::Top<u64>
+pub type ferrosys::unreached::SelfNamed::Id: Copy + Ord + Hash + std::fmt::Debug
