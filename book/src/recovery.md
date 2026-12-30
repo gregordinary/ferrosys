@@ -200,23 +200,22 @@ If the volume has snapshots, `inspect` lists them. Read one with `--snapshot`, b
 gone from the volume can still be in a snapshot. See [Damaged APFS
 checkpoints](./cli.md#damaged-apfs-checkpoints-and---newest-checkpoint).
 
+A volume keeps the records of its files in one tree. If a block of that tree doesn't match its
+checksum, the run goes on without the block and exits with 1. The next section says what it names.
+
 ### On btrfs
 
 If a tree block doesn't match its checksum, and the filesystem stores another copy of it, the run
 reads that copy and says so. It also checks the content of files against their checksums, and names
 each file that doesn't match.
 
-If there is no other copy, a run over the whole tree stops at the block and exits with 4. The rest of
-the tree can still be read. Put the directories you want in a file, one on each line, and give it with
-`--paths-from`:
+If there is no other copy, the run goes on without the block and exits with 1. It names each file
+and directory whose inode was in the block, and each directory that can have lost names. A file with
+another of its records in the block is named too, with zeros for content that the run can't find.
+[Damaged file content](./cli.md#damaged-file-content) has an example.
 
-```console
-ferrosys extract disk.img --paths-from wanted.txt --to-tar wanted.tar
-```
-
-The run only reads the way to those directories and what is in them. If it stops too, one of them has
-the damage, so leave that one out. In the damaged directory, `--cat` can still read some of the files,
-one at a time.
+The run stops, with 4, only if nothing leads to the root directory without the block. The top of a
+tree is one such block.
 
 ## 5. Find out what is lost
 

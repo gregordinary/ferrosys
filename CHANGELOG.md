@@ -12,7 +12,8 @@ additions.
 
 Reading, scanning and extracting take less time and fewer reads in every family, most of all on
 btrfs and APFS. `--size auto` finds the smallest FAT volume for a tree, and an ext scan and a strict
-read hold a filesystem to two rules they let pass. The `ferrosys` command is a third smaller.
+read hold a filesystem to two rules they let pass. `extract` reads a btrfs or APFS filesystem past a
+block of its file tree that does not read. The `ferrosys` command is a third smaller.
 
 A breaking release, and these are the changes a caller can see:
 
@@ -26,6 +27,8 @@ A breaking release, and these are the changes a caller can see:
   you name has the bytes 0.11.0 writes.
 - `ferrosys-ucd` gives functions where it gave constants.
 - `fat::TimeField` and `exfat::TimeField` are one type, at both paths.
+- `extract` exits 1 for a btrfs or APFS filesystem with a block of its file tree that does not read,
+  and gives the other files. It exited 4 and gave none.
 
 The minimum supported Rust version is 1.88, as before. `ferrosys` and `ferrosys-cli` move to `0.12.0`
 together, with `ferrosys-lzfse` `0.10.3` and `ferrosys-ucd` `0.10.0`.
@@ -83,6 +86,16 @@ together, with `ferrosys-lzfse` `0.10.3` and `ferrosys-ucd` `0.10.0`.
 
 ### Fixed
 
+- A lenient read of a btrfs or APFS filesystem goes on past a block of the tree of its files that
+  does not read, where the block is below the tree's root and no other copy of it reads. One such
+  block ended the read with no file. The read leaves out the records the block held, and what it
+  passed says which objects they were of. A name whose inode was in the block is named and left out,
+  a directory with all that is below it. A directory whose names were in the block says that files
+  may be missing from it. On APFS the same holds for a block of the volume's object map, which costs
+  the read the tree blocks it led to. A strict read refuses the filesystem.
+- A lenient listing of a btrfs directory gives a name whose listed copy is in a block that does not
+  read, where the copy kept under the name's hash is in one that does. `extract --paths-from` and a
+  whole extraction give every file that `--cat` gives. They gave none from such a directory.
 - `--size auto` for a FAT volume gives the smallest size that holds the tree. It passed over every
   size below the one its automatic cluster size steps up at: 60,000 files of one byte took a FAT16
   volume of 1.97 GB, and take one of 127 MB.

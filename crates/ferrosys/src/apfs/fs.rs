@@ -922,6 +922,10 @@ impl<R: Read + Seek> Reader<R> {
     /// [`find_entry`](Self::find_entry) finds, so a name read here is a name a lookup answers
     /// with the same entry.
     ///
+    /// A block of the file-system tree below its root that does not read is refused by a strict
+    /// read. A lenient one keeps the fault, with the objects whose records the block held as its
+    /// parent records them, and hands back the entries the directory keeps in other blocks.
+    ///
     /// # Errors
     ///
     /// [`ReadError::NotADirectory`] where the node is not a directory, [`ReadError::BadRecord`]
@@ -1014,10 +1018,24 @@ impl<R: Read + Seek> Reader<R> {
             }
         };
         let (asked, mut met) = (self.container.asked(), Vec::new());
-        let read = btree::for_each_placed(
+        // A node of the tree that does not read costs the directory the names in it.
+        let said = |node: &str| {
+            let detail = format!("{node}{}", crate::walk::NAMES_MISSING);
+            path.map_or_else(
+                || detail.clone(),
+                |path| crate::walk::said_of(path, &detail),
+            )
+        };
+        let within = btree::Within {
+            until: (id, record_kind::DIR_ENTRY),
+            inode: Some(id),
+            said: &said,
+        };
+        let read = btree::for_each_placed_within(
             &mut self.container,
             &self.fs_tree,
             target,
+            &within,
             limit,
             &mut |key, value, place| {
                 let header = KeyHeader::read_from(key)?;
@@ -1371,10 +1389,16 @@ impl<R: Read + Seek> Reader<R> {
         let mut out = AttributeRecords::default();
         let limit = self.limits().max_walk_entries;
         let asked = self.container.asked();
-        let read = btree::for_each_placed(
+        let within = btree::Within {
+            until: (id, record_kind::XATTR),
+            inode: Some(id),
+            said: &|node| format!("{node}, so attributes may be missing"),
+        };
+        let read = btree::for_each_placed_within(
             &mut self.container,
             &self.fs_tree,
             &btree::records_of(id, record_kind::XATTR),
+            &within,
             limit,
             &mut |key, value, place| {
                 let header = KeyHeader::read_from(key)?;
@@ -2532,6 +2556,12 @@ impl<R: Read + Seek> Reader<R> {
     }
 
     /// Every name in the volume with the node at it, the root first and then depth first.
+    ///
+    /// A lenient walk goes on past a block of the file-system tree that does not read, where
+    /// the block is below the tree's root. A name whose inode was in the block is left out, a
+    /// directory with all that is below it, and a directory whose names were in it lists those
+    /// it keeps in other blocks ([`read_dir`](Self::read_dir)). Each is kept among the
+    /// deviations the read passed. A strict walk refuses the tree.
     ///
     /// # Errors
     ///
@@ -4809,13 +4839,21 @@ impl<R: Read + Seek> crate::walk::Walk for Reader<R> {
     /// A name that leads nowhere is refused by a strict walk, and kept under its path by a
     /// lenient one, which goes on without it.
     fn resolve(&mut self, pending: Unvisited) -> Result<Option<WalkEntry>, ReadError> {
-        let (path, (inode, named_in, _)) = pending.into_joined();
+        let (path, (inode, named_in, entry_type)) = pending.into_joined();
         let node = match self.inode_reached(inode, Some(&path)) {
             Ok(node) => node,
             Err(err) if leads_nowhere(&err) => {
                 let severity = classify(&err).1;
                 self.container
                     .pass_named(severity, Some(inode), err, &path)?;
+                return Ok(None);
+            }
+            // The node that holds the name's inode does not read, which is the loss of what is
+            // in the node and of nothing else.
+            Err(err) if self.container.passes_lost(&err) => {
+                let below = u16::from(entry_type) << 12 == MODE_DIR;
+                self.container
+                    .pass_lost_name(Some(inode), &err, (&path, below));
                 return Ok(None);
             }
             Err(err) => return Err(err),

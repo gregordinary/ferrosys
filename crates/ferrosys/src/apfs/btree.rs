@@ -43,6 +43,18 @@
 //! a node are in order, so those two say that nothing between them was missed. A record taken is
 //! its taker's to hold, who knows what it is a record of and is given its [`Place`].
 //!
+//! # A node that does not read
+//!
+//! A read refuses a tree for a node that does not read as the tree's, with one exception. A
+//! walk of the records of one object that a reader of a volume's files asks for
+//! ([`for_each_placed_within`]) goes on past a node below the root, where the container's policy
+//! reads on past damage. The node's parent records the node's first key and the first key of the
+//! node after it. So the read keeps which objects' records the node held, and the walk visits
+//! the records of every other node in order. A node of a virtual tree that the object map does
+//! not lead to, because a node of the map does not read, is gone past the same way. A lookup of
+//! one key answers with the node's fault, since the record it is after is in that node or in
+//! none.
+//!
 //! This module does I/O, through the container it borrows.
 
 use std::cmp::Ordering;
@@ -800,10 +812,11 @@ pub(crate) fn check_whole<R: Read + Seek>(
     container: &mut Container<R>,
     tree: &TreeRoot,
 ) -> Result<(), ReadError> {
+    let every: Target<'_> = &|_| Ok(Ordering::Greater);
     walk(
         container,
         tree,
-        &|_| Ok(Ordering::Greater),
+        (every, None),
         usize::MAX,
         &mut |_, _, _| Ok(Taken::More),
         &mut |_, _| Ok(()),
@@ -850,18 +863,74 @@ pub(crate) fn for_each_placed<R: Read + Seek>(
     limit: usize,
     visit: &mut VisitPlaced<'_>,
 ) -> Result<Option<u64>, ReadError> {
-    walk(container, tree, target, limit, visit, &mut |_, _| Ok(()))
+    walk(
+        container,
+        tree,
+        (target, None),
+        limit,
+        visit,
+        &mut |_, _| Ok(()),
+    )
+}
+
+/// How far a walk that goes on past a node that does not read is after records, and what the
+/// read it is for says of such a node.
+pub(crate) struct Within<'s> {
+    /// The object and the kind of the last records the walk is after.
+    pub(crate) until: (u64, u8),
+    /// The inode the records are of, where they are one inode's.
+    pub(crate) inode: Option<u64>,
+    /// What the read says of a node it goes on past, given the sentence that names the node and
+    /// the objects whose records it held.
+    pub(crate) said: &'s dyn Fn(&str) -> String,
+}
+
+/// [`for_each_placed`], over the records of a file-system tree as far as `within` says, going
+/// on past a node below the root that does not read where the container's policy does.
+///
+/// The parent of such a node records its first key and the first key of the node after it, so
+/// the read keeps which objects' records the node stood for, and the walk goes on at the node
+/// after it. A node whose first key is past what the walk is after holds nothing of it, so the
+/// walk ends there whether or not the node reads.
+///
+/// # Errors
+///
+/// As [`for_each_from`], and under a policy that refuses damage, what reading the node met.
+pub(crate) fn for_each_placed_within<R: Read + Seek>(
+    container: &mut Container<R>,
+    tree: &TreeRoot,
+    target: Target<'_>,
+    within: &Within<'_>,
+    limit: usize,
+    visit: &mut VisitPlaced<'_>,
+) -> Result<Option<u64>, ReadError> {
+    walk(
+        container,
+        tree,
+        (target, Some(within)),
+        limit,
+        visit,
+        &mut |_, _| Ok(()),
+    )
+}
+
+/// The object and the kind the key `key` of a file-system tree is a record of.
+fn object_of(key: &[u8]) -> Result<(u64, u8), ReadError> {
+    let header = KeyHeader::read_from(key)?;
+    Ok((header.id, header.kind))
 }
 
 /// What an iteration hands each node it reaches to: the node and the bytes of its two areas no
 /// entry holds.
 type Reached<'v> = dyn FnMut(&Frame, Unused) -> Result<(), ReadError> + 'v;
 
-/// [`for_each_from`], handing each node to `reached` as it is reached, the root first.
+/// [`for_each_from`], handing each node to `reached` as it is reached, the root first. Where
+/// `within` is given, the walk goes on past a node that does not read as
+/// [`for_each_placed_within`] says.
 fn walk<R: Read + Seek>(
     container: &mut Container<R>,
     tree: &TreeRoot,
-    target: Target<'_>,
+    (target, within): (Target<'_>, Option<&Within<'_>>),
     limit: usize,
     visit: &mut VisitPlaced<'_>,
     reached: &mut Reached<'_>,
@@ -920,12 +989,44 @@ fn walk<R: Read + Seek>(
             stack.pop();
             continue;
         }
-        let child = descend(container, tree, top, index, &mut seen)?;
-        reached(&child, child.unused)?;
+        let child = match descend(container, tree, top, index, &mut seen) {
+            Ok(child) => Some(child),
+            Err(fault) => {
+                let Some(within) = within.filter(|_| container.passes_lost(&fault)) else {
+                    return Err(fault);
+                };
+                let node = top.node()?;
+                let key_at = |index: u32| {
+                    let (key, _) = node.entry(index).map_err(|fault| ReadError::BadNode {
+                        block: top.block,
+                        fault,
+                    })?;
+                    object_of(key)
+                };
+                let first = key_at(index)?;
+                if first > within.until {
+                    return Ok(None);
+                }
+                let after = if index + 1 < len {
+                    Some(key_at(index + 1)?)
+                } else {
+                    top.bound.as_deref().map(object_of).transpose()?
+                };
+                let stood_for = (first.0, after.map(|key| key.0));
+                container.pass_lost(tree.name(), &fault, stood_for, within);
+                // Every key past the node is past the target, so what follows is read from
+                // its start.
+                steering = false;
+                None
+            }
+        };
         if let Some(top) = stack.last_mut() {
             top.next = index + 1;
         }
-        stack.push(child);
+        if let Some(child) = child {
+            reached(&child, child.unused)?;
+            stack.push(child);
+        }
     }
     Ok(None)
 }
@@ -984,10 +1085,11 @@ pub(crate) fn census_nodes<R: Read + Seek>(
         free_lists: Vec::new(),
     };
     let tally = std::cell::RefCell::new(&mut census);
+    let every: Target<'_> = &|_| Ok(Ordering::Greater);
     walk(
         container,
         tree,
-        &|_| Ok(Ordering::Greater),
+        (every, None),
         limit,
         &mut |key, value, _| {
             let mut tally = tally.borrow_mut();

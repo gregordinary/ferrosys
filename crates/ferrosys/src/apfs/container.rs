@@ -1270,6 +1270,72 @@ impl<R: Read + Seek> Container<R> {
         Ok(())
     }
 
+    /// Whether a walk goes on past `fault`, which reading a node below a tree's root met: where
+    /// the fault is of one block and the policy reads on past it.
+    pub(crate) fn passes_lost(&self, fault: &ReadError) -> bool {
+        let of_a_block = matches!(
+            fault,
+            ReadError::BadChecksum { .. }
+                | ReadError::BadNode { .. }
+                | ReadError::BadTree { .. }
+                | ReadError::WrongObject { .. }
+                | ReadError::SourceEnds { .. }
+        );
+        of_a_block && !self.policy.is_fatal(classify(fault).1)
+    }
+
+    /// Keep a node of the tree `tree`, in words, that a walk went on past: `fault` is of the node
+    /// itself, or of a node of the object map that leads to it. Its parent records its first
+    /// key, a record of object `first`, and the one of the node after it, a record of object
+    /// `after`, where there is one: the records between them are the ones left out. `within` is
+    /// the read's own account of it.
+    pub(crate) fn pass_lost(
+        &mut self,
+        tree: &'static str,
+        fault: &ReadError,
+        (first, after): (u64, Option<u64>),
+        within: &btree::Within<'_>,
+    ) {
+        let objects = match after {
+            Some(after) if after == first => format!("object {first}"),
+            Some(after) => format!("objects {first} to {after}"),
+            None => format!("object {first} and those after it"),
+        };
+        let (category, severity, block) = classify(fault);
+        let node =
+            format!("{fault}; the records it held or led to in {tree}, of {objects}, are left out");
+        self.keep(&Anomaly {
+            category,
+            severity,
+            block,
+            inode: within.inode,
+            detail: (within.said)(&node),
+        });
+    }
+
+    /// Keep the name at `path`, which leads to `inode`, a record in a node that `fault` says
+    /// does not read: a walk leaves the name out and goes on. `below` says that the name is a
+    /// directory's.
+    pub(crate) fn pass_lost_name(
+        &mut self,
+        inode: Option<u64>,
+        fault: &ReadError,
+        (path, below): (&[u8], bool),
+    ) {
+        let (category, severity, block) = classify(fault);
+        self.keep(&Anomaly {
+            category,
+            severity,
+            block,
+            inode,
+            detail: format!(
+                "{}: {fault}; {}",
+                crate::escape::printable(path),
+                crate::walk::name_left_out(below)
+            ),
+        });
+    }
+
     /// Keep `anomaly` as one a caller's read went on past, where it is one a strict policy holds
     /// fatal. What is below that line is what every read goes past.
     fn keep(&mut self, anomaly: &Anomaly) {

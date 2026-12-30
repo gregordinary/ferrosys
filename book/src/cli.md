@@ -1901,6 +1901,35 @@ standard error then says that files can be missing from that directory:
 ferrosys: read past directory (structural) at inode 12 block 264: /srv: DirEntry: field rec_len has invalid value 0, so files may be missing from this directory
 ```
 
+A btrfs or APFS filesystem keeps the records of its files in a tree, many to a block. If a block of
+that tree doesn't read, and no other copy of it does, the run goes on without the block. It loses the
+records that were in the block, and it names the files and directories that it can tell are
+affected. Here is `extract worn.img --to-tar worn.tar`, which exits with 1:
+
+```text
+ferrosys: /srv/mail: read on past what --strict refuses
+ferrosys: read past tree (integrity) at tree 5 logical 5259264: /srv/mail: tree block at 5259264: the checksum does not cover it; the records it held, of objects 258 to 260, are left out, so files may be missing from this directory
+ferrosys: read past tree (integrity): /srv/mail/letter01.eml: tree block at 5259264: the checksum does not cover it; the inode the name leads to is in it, and the name is left out
+ferrosys: read past tree (integrity): /srv/mail/letter02.eml: tree block at 5259264: the checksum does not cover it; the inode the name leads to is in it, and the name is left out
+ferrosys: worn.img: read in full past what --strict refuses, so what was written may not be what the filesystem was given
+```
+
+What the run does depends on what the block held:
+
+- **The inode of a file or a directory.** The run names it and leaves it out. A directory is left
+  out with everything below it.
+- **Names of a directory.** The run says that files can be missing from the directory. A btrfs keeps
+  each name twice, so the run still gives a name if the other copy is in a block that reads.
+- **Another record of a file,** such as where its content is. The run names the file, and writes
+  zeros for content that it can't find.
+
+`--paths-from`, `--cat` and `--stat` find the same files as a run over the whole tree. The run
+stops, and exits with 4, if nothing leads to the root directory without the block. The top of the
+tree is one such block, and the block with the root directory's inode is another.
+
+On APFS, a block of the volume's object map says where blocks of the tree are. If one of those
+doesn't read, the run goes on without the tree blocks that it led to.
+
 #### How the read went, in JSON
 
 A `--list --json` or `--stat --json` document ends with three fields:

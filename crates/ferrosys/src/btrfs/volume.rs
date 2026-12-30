@@ -305,6 +305,9 @@ pub struct Volume<R> {
     /// The deviations the reads of this volume met and went on past. See
     /// [`passed_deviations`](Self::passed_deviations).
     passed: PassedDeviations,
+    /// How many times a walk has gone on past a block that does not read. See
+    /// [`pass_lost`](Self::pass_lost).
+    lost_passed: u64,
     /// The bytes of the source that are not the medium's own, by the caller's list.
     listed: Listed,
     /// Whether the records a read rests on are held to that list. See
@@ -691,6 +694,7 @@ impl<R: Read + Seek> Volume<R> {
             owned_by_another: BTreeMap::new(),
             bootstrap_conflicts: Vec::new(),
             passed: PassedDeviations::new(),
+            lost_passed: 0,
             listed: Listed::of(options),
             asks: true,
             refused: Vec::new(),
@@ -786,6 +790,50 @@ impl<R: Read + Seek> Volume<R> {
         }
         self.passed.note(anomaly.to_finding(0));
         Ok(())
+    }
+
+    /// Whether a walk goes on past `fault`, which reading a block below a tree's root met: where
+    /// the fault is the block's own and the policy reads on past it.
+    pub(super) fn passes_lost(&self, fault: &ReadError) -> bool {
+        (is_this_copys(fault) || matches!(fault, ReadError::BadTreeLevel { .. }))
+            && !self.policy.is_fatal(Anomaly::of(fault).severity)
+    }
+
+    /// Keep the block at `logical` of `tree`, which `fault` says does not read and a walk went
+    /// on past. `stood_for` is the key its parent records for it and the one for the block after
+    /// it, where there is one: the records between them are the ones left out. `said` is the
+    /// read's own account of it.
+    pub(super) fn pass_lost(
+        &mut self,
+        (tree, logical): (u64, u64),
+        fault: &ReadError,
+        (first, after): (DiskKey, Option<DiskKey>),
+        said: &dyn Fn(&str) -> String,
+    ) {
+        let objects = match after {
+            Some(after) if after.objectid == first.objectid => {
+                format!("object {}", first.objectid)
+            }
+            Some(after) => format!("objects {} to {}", first.objectid, after.objectid),
+            None => format!("object {} and those after it", first.objectid),
+        };
+        let anomaly = Anomaly::of(fault);
+        let block = format!(
+            "{}; the records it held, of {objects}, are left out",
+            anomaly.detail
+        );
+        self.lost_passed = self.lost_passed.wrapping_add(1);
+        self.note(&Anomaly {
+            tree: Some(tree),
+            logical: Some(logical),
+            detail: said(&block),
+            ..anomaly
+        });
+    }
+
+    /// How many times a walk has gone on past a block that does not read.
+    pub(super) fn lost_passed(&self) -> u64 {
+        self.lost_passed
     }
 
     /// The bytes of the source that are not the medium's own, by the caller's list.

@@ -149,7 +149,8 @@ pub struct Entry {
     /// The key of what it names: an `INODE_ITEM` in the same tree, or a `ROOT_ITEM` where the
     /// entry is where a subvolume is mounted.
     pub location: DiskKey,
-    /// The entry's sequence number in the directory, which is what it is ordered by.
+    /// The entry's sequence number in the directory, which is what it is ordered by. Zero for
+    /// an entry read from the copy kept under its name's hash, which does not record it.
     pub index: u64,
 }
 
@@ -1071,6 +1072,11 @@ impl<R: Read + Seek> Reader<R> {
     /// the fault and hands back every entry that frames: those ahead of the fault in its record,
     /// and those of the directory's other records.
     ///
+    /// A block of the tree that does not read is refused by a strict read as well. A lenient one
+    /// keeps the fault and hands back the entries of the directory's other blocks. An entry the
+    /// block held is handed back too where the directory keeps its other copy in a block that
+    /// reads, with an [`index`](Entry::index) of zero.
+    ///
     /// A directory keeps each entry twice: under its place, which is the copy handed back, and
     /// under the hash of its name, which is the copy [`lookup`](Self::lookup) goes through. A
     /// strict read refuses a directory whose two copies of an entry are not one entry, since
@@ -1095,22 +1101,86 @@ impl<R: Read + Seek> Reader<R> {
             return Ok(Vec::new());
         }
         let entries = self.listed(node, path)?;
-        // The other copies are what the listing is checked against, and give it nothing.
-        self.checked(|reader| reader.hold_copies(node, &entries))?;
+        // The other copies are what the listing is checked against. They give it a name only
+        // where its own copy is in a block that does not read.
+        self.checked(|reader| reader.hold_copies(node, &entries, path))?;
         Ok(entries)
+    }
+
+    /// Add to `entries`, the listing of directory `node` that went on past a block that does
+    /// not read, each entry the directory keeps under its name's hash and the listing does not
+    /// hold: the names whose listed copies were in that block. Such an entry's
+    /// [`index`](Entry::index) is zero, since the copy under the hash does not record it.
+    fn add_named(
+        &mut self,
+        node: &Node,
+        path: Option<&[u8]>,
+        entries: &mut Vec<Entry>,
+    ) -> Result<(), ReadError> {
+        let root = self.tree_root(node.tree)?;
+        let from = DiskKey::first_of(node.inode, ItemType::DIR_ITEM);
+        let until = DiskKey::new(node.inode, ItemType::DIR_ITEM, u64::MAX);
+        let mut named = Vec::new();
+        let (bad, mut met) = (self.volume.asked(), Vec::new());
+        {
+            let held: HashSet<&[u8]> = entries.iter().map(|e| e.name.as_slice()).collect();
+            let said = names_missing((node.tree, node.inode), path);
+            let walked = self.volume.tree(root).for_each_placed_within(
+                (from, until),
+                &said,
+                |key, data, place| {
+                    if key.objectid != node.inode || key.kind != ItemType::DIR_ITEM {
+                        return false;
+                    }
+                    let had = named.len();
+                    // A record that does not frame gives the entries ahead of the fault,
+                    // and the listing's own check of the copies names it.
+                    let _ = for_each_packed::<DirItem, _>(data, |head, tail| {
+                        let (name, _) = head.split(tail);
+                        if name_hash(name) == key.offset && !held.contains(name) {
+                            named.push(Entry {
+                                name: name.to_vec(),
+                                kind: head.kind,
+                                location: head.location,
+                                index: 0,
+                            });
+                        }
+                        true
+                    });
+                    if named.len() != had {
+                        met.extend(bad.within(place.at, data.len() as u64));
+                    }
+                    true
+                },
+            );
+            if let Err(e) = walked {
+                self.pass_unread(e)?;
+            }
+        }
+        self.hold_record_of((node.tree, node.inode), STORAGE, &met, path, true)?;
+        entries.extend(named);
+        Ok(())
     }
 
     /// Every entry of directory `node`, from the copies kept under their places. `path` is the
     /// directory's, where the read knows it.
+    ///
+    /// A listing that goes on past a block that does not read holds the entries of its other
+    /// blocks, and those of the copies kept under each name's hash that it does not hold
+    /// ([`add_named`](Self::add_named)).
     fn listed(&mut self, node: &Node, path: Option<&[u8]>) -> Result<Vec<Entry>, ReadError> {
         let root = self.tree_root(node.tree)?;
         let from = DiskKey::first_of(node.inode, ItemType::DIR_INDEX);
+        let until = DiskKey::new(node.inode, ItemType::DIR_INDEX, u64::MAX);
         let mut entries = Vec::new();
         let mut failure = None;
         let (bad, mut met) = (self.volume.asked(), Vec::new());
-        self.volume
-            .tree(root)
-            .for_each_placed_from(from, |key, data, place| {
+        let before = self.volume.lost_passed();
+        let said = names_missing((node.tree, node.inode), path);
+        self.volume.tree(root).for_each_placed_within(
+            (from, until),
+            &said,
+            |key, data, place| {
                 if key.objectid != node.inode || key.kind != ItemType::DIR_INDEX {
                     return false;
                 }
@@ -1133,10 +1203,14 @@ impl<R: Read + Seek> Reader<R> {
                     failure.get_or_insert(e.into());
                 }
                 true
-            })?;
+            },
+        )?;
         self.hold_record_of((node.tree, node.inode), STORAGE, &met, path, true)?;
         if let Some(fault) = failure {
             self.volume.pass(fault)?;
+        }
+        if self.volume.lost_passed() != before {
+            self.add_named(node, path, &mut entries)?;
         }
         Ok(entries)
     }
@@ -1145,8 +1219,15 @@ impl<R: Read + Seek> Reader<R> {
     /// name's hash, and each of those copies to being listed.
     ///
     /// The copies are the items beside the listing's in the same tree, so this is one more pass
-    /// over records of the directory's own, and holds only the entries that disagree.
-    fn hold_copies(&mut self, dir: &Node, entries: &[Entry]) -> Result<(), ReadError> {
+    /// over records of the directory's own, and holds only the entries that disagree. A copy in
+    /// a block that does not read is one nothing says is missing: the pass goes on past the
+    /// block, and says of the directory at `path` that names may be.
+    fn hold_copies(
+        &mut self,
+        dir: &Node,
+        entries: &[Entry],
+        path: Option<&[u8]>,
+    ) -> Result<(), ReadError> {
         let root = self.tree_root(dir.tree)?;
         // Where each name is listed, or [`None`] for one listed more than once: which of its
         // entries a copy belongs to is then no question, and whoever reads the listing holds
@@ -1162,9 +1243,12 @@ impl<R: Read + Seek> Reader<R> {
         let mut faults: Vec<ReadError> = Vec::new();
         let mut failure = None;
         let from = DiskKey::first_of(dir.inode, ItemType::DIR_ITEM);
+        let until = DiskKey::new(dir.inode, ItemType::DIR_ITEM, u64::MAX);
+        let before = self.volume.lost_passed();
+        let said = names_missing((dir.tree, dir.inode), path);
         self.volume
             .tree(root)
-            .for_each_item_from(from, |key, data| {
+            .for_each_placed_within((from, until), &said, |key, data, _| {
                 if key.objectid != dir.inode || key.kind != ItemType::DIR_ITEM {
                     return false;
                 }
@@ -1192,8 +1276,10 @@ impl<R: Read + Seek> Reader<R> {
                 }
                 true
             })?;
+        // A copy that was in a block the walk went on past is one nothing says is missing.
+        let whole = self.volume.lost_passed() == before;
         for (at, entry) in entries.iter().enumerate() {
-            if !found[at] && places.get(entry.name.as_slice()) == Some(&Some(at)) {
+            if whole && !found[at] && places.get(entry.name.as_slice()) == Some(&Some(at)) {
                 faults.push(entry_copies(dir, &entry.name, LISTED_NOT_FOUND));
             }
         }
@@ -1863,8 +1949,14 @@ impl<R: Read + Seek> Reader<R> {
     ///
     /// A lenient walk passes over a name that leads to nothing: an inode its tree does not
     /// hold, or a location that is neither an inode nor a subvolume. Every other name of the
-    /// tree is still there to be read. A tree block that does not read stops the walk under
-    /// either policy, since what it held is not a name but an unknown part of the tree.
+    /// tree is still there to be read.
+    ///
+    /// A lenient walk goes on past a block of a subvolume's tree that does not read, where the
+    /// block is below the tree's root. The block's parent records which objects' records the
+    /// block held, and the walk keeps them among the deviations it passed. A name whose inode
+    /// was in the block is left out, a directory with all that is below it, and a directory
+    /// whose names were in it lists those its other blocks hold
+    /// ([`read_dir`](Self::read_dir)). A strict walk refuses the tree.
     ///
     /// **Subvolume boundaries are crossed**, so what is walked is the filesystem rather than
     /// one tree. Every bound a walk of an untrusted tree needs — the cycle a crafted image can
@@ -3655,11 +3747,25 @@ impl<R: Read + Seek> Reader<R> {
     }
 
     /// Go on past the name `path`, which leads nowhere, where the policy does: `err` is what
-    /// following it met. Whatever else a step fails on stops the read it is part of.
-    fn pass_over(&mut self, err: ReadError, path: &[u8]) -> Result<(), ReadError> {
+    /// following it met, and `below` says that its entry records a directory. Whatever else a
+    /// step fails on stops the read it is part of.
+    fn pass_over(&mut self, err: ReadError, path: &[u8], below: bool) -> Result<(), ReadError> {
         match err {
             ReadError::MissingInode { .. } | ReadError::BadDirEntry { .. } => {
                 self.pass_at(err, path)
+            }
+            // The block that holds the name's inode does not read, which is the loss of what
+            // is in the block and of nothing else.
+            lost if self.volume.passes_lost(&lost) => {
+                let anomaly = Anomaly::of(&lost);
+                let detail = format!(
+                    "{}: {}; {}",
+                    crate::escape::printable(path),
+                    anomaly.detail,
+                    crate::walk::name_left_out(below)
+                );
+                self.volume.note(&Anomaly { detail, ..anomaly });
+                Ok(())
             }
             other => Err(other),
         }
@@ -4085,6 +4191,19 @@ fn hold_expansion(
 
 /// What a finding calls the entries of a directory.
 const STORAGE: &str = "the directory's storage";
+
+/// What a listing of directory `inode` of `tree` says of a block it goes on past, given the
+/// sentence that names the block: under the directory's `path` where the read knows it.
+fn names_missing((tree, inode): (u64, u64), path: Option<&[u8]>) -> impl Fn(&str) -> String {
+    let path = path.map(<[u8]>::to_vec);
+    move |block| {
+        let detail = format!("{block}{}", crate::walk::NAMES_MISSING);
+        match &path {
+            Some(path) => crate::walk::said_of(path, &detail),
+            None => format!("{}: inode {inode}: {detail}", tree_name(tree)),
+        }
+    }
+}
 
 /// What a refusal calls the bytes of a file.
 const CONTENT: &str = "the file's content";
@@ -4698,7 +4817,7 @@ impl<R: Read + Seek> crate::walk::Walk for Reader<R> {
         match reached {
             Ok(node) => Ok(Some(WalkEntry { path, node })),
             Err(e) => {
-                self.pass_over(e, &path)?;
+                self.pass_over(e, &path, kind == DirEntryType::Dir)?;
                 Ok(None)
             }
         }
@@ -4910,7 +5029,7 @@ impl<R: Read + Seek> FsTree for Reader<R> {
             let node = match self.step(dir, &entry) {
                 Ok(node) => node,
                 Err(e) => {
-                    self.pass_over(e, &name)?;
+                    self.pass_over(e, &name, entry.kind == DirEntryType::Dir)?;
                     continue;
                 }
             };

@@ -353,6 +353,17 @@ const ELIDED: &[u8] = "\u{2026}".as_bytes();
 ))]
 pub(crate) const NAMES_MISSING: &str = ", so files may be missing from this directory";
 
+/// What a finding ends on where a walk leaves a name out because the block that holds its inode
+/// does not read. `below` says that the name is a directory's.
+#[cfg(any(feature = "btrfs", feature = "apfs"))]
+pub(crate) const fn name_left_out(below: bool) -> &'static str {
+    if below {
+        "the inode the name leads to is in it, and the name is left out with all that is below it"
+    } else {
+        "the inode the name leads to is in it, and the name is left out"
+    }
+}
+
 /// `detail`, led by the path of the directory it is said of, as a walk has it: empty for the
 /// root.
 #[cfg(any(

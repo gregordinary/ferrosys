@@ -3547,3 +3547,421 @@ fn what_an_apfs_volume_is_found_by_is_named() {
         assert!(said.iter().any(|(_, said)| *said == want), "{said:?}");
     }
 }
+
+/// A tree of directories enough that the records of most are in blocks of their own, with one
+/// whose names fill several.
+fn many_directories() -> TreeBuilder {
+    let meta = |mode| Metadata::new(mode, TIME);
+    let mut tree = TreeBuilder::new();
+    for d in 0..24u8 {
+        tree = tree.directory(format!("/d{d:02}"), meta(0o755));
+        let files = if d == 7 { 120 } else { 6 };
+        for f in 0..files {
+            let name = format!("/d{d:02}/file {f:03} of the directory");
+            tree = tree.file(name, vec![b'a' + d; 700 + 13 * f], meta(0o644));
+        }
+    }
+    tree
+}
+
+/// What a lenient read says of a block it goes on past that held names of the directory at a
+/// path: the path, and the first and the last of the objects whose records the block held, or
+/// none where nothing says the last.
+fn names_left_out(said: &str) -> Option<(&str, u64, Option<u64>)> {
+    let said = said.strip_suffix(", are left out, so files may be missing from this directory")?;
+    // One said by a read that knows no path names the directory by its inode.
+    let (path, _) = said
+        .split_once(": ")
+        .filter(|(path, _)| path.starts_with('/'))?;
+    let (_, objects) = said.rsplit_once(", of object")?;
+    let number = |word: &str| word.parse::<u64>().expect("an object's number");
+    let objects = objects.strip_prefix('s').unwrap_or(objects).trim_start();
+    Some(match objects.split_once(' ') {
+        None => (path, number(objects), Some(number(objects))),
+        Some((first, rest)) => (path, number(first), rest.strip_prefix("to ").map(number)),
+    })
+}
+
+/// What [`hold_lost`] asks of an image beside reading it: the number of the inode at a path,
+/// whether a lookup of a path in an image finds it, and of how many paths one is looked up.
+type Asked<'a> = (
+    &'a mut dyn FnMut(&str) -> u64,
+    &'a dyn Fn(&[u8], &str) -> bool,
+    usize,
+);
+
+/// Hold a read of `image` to going on past each of `leaves`, a block of the tree of its files
+/// below the root, once the block does not read. What the read then gives is what the image
+/// holds, and each path it does not give is said: by its own name, by the name of a directory
+/// above it, or by a directory above it that says names may be missing. A directory says so only
+/// of a block that held its records, which `inode_of` gives the number of. `stops` are the
+/// blocks a read is stopped by. A path is found by a lookup of it, as `finds` says, where the
+/// read of the whole tree gives it, and only there.
+fn hold_lost(
+    what: &str,
+    image: &[u8],
+    read: Reading,
+    (leaves, stops): (&[Range<usize>], &[Range<usize>]),
+    (inode_of, finds, stride): Asked<'_>,
+) {
+    let sound = read(image, ReadPolicy::Lenient, &[]).expect("the image reads");
+    assert!(sound.said.is_empty(), "{what}: {:?}", sound.said);
+    assert!(leaves.len() > 8, "{what}: {} blocks", leaves.len());
+    let (mut partly, mut named, mut missing) = (0, 0, 0);
+    for leaf in leaves {
+        let mut damaged = image.to_vec();
+        // Not inverted: a word of ones is a word of zeros to the checksum APFS keeps.
+        let sector = leaf.start + SECTOR..leaf.start + 2 * SECTOR;
+        damaged[sector].iter_mut().for_each(|byte| *byte ^= 0x5A);
+        let at = leaf.start;
+        let strict = read(&damaged, ReadPolicy::Strict, &[]);
+        assert!(strict.is_err(), "{what}: {at}: a strict read");
+        let given = match read(&damaged, ReadPolicy::Lenient, &[]) {
+            Ok(given) => given,
+            Err(stopped) => {
+                assert!(stops.contains(leaf), "{what}: {at}: {stopped}");
+                continue;
+            }
+        };
+        assert!(!stops.contains(leaf), "{what}: {at}: read past the root");
+        assert!(!given.said.is_empty(), "{what}: {at}: nothing is said");
+        let directories: Vec<&str> = given
+            .said
+            .iter()
+            .filter_map(|said| {
+                let (path, first, last) = names_left_out(said)?;
+                let inode = inode_of(path);
+                let held = first <= inode && last.is_none_or(|last| inode <= last);
+                assert!(held, "{what}: {at}: {said}, and {path} is object {inode}");
+                Some(path)
+            })
+            .collect();
+        missing += usize::from(!directories.is_empty());
+        // A directory's name is left out with all that is below it, and says so.
+        let left_out = |path: &str| {
+            let own = format!("{path}: ");
+            let below = sound.entries[path].0.starts_with("Directory");
+            let end = ["the name is left out", "with all that is below it"][usize::from(below)];
+            let said = |said: &String| said.starts_with(&own) && said.ends_with(end);
+            given.said.iter().any(said)
+        };
+        for path in given.entries.keys() {
+            assert!(sound.entries.contains_key(path), "{what}: {at}: {path}");
+        }
+        for (n, (path, held)) in sound.entries.iter().enumerate() {
+            let given_whole = given.entries.get(path);
+            if n % stride == 0 && !path.is_empty() {
+                let found = finds(&damaged, path);
+                assert_eq!(found, given_whole.is_some(), "{what}: {at}: {path}");
+            }
+            if let Some(got) = given_whole {
+                partly += usize::from(got != held);
+                continue;
+            }
+            // Each directory above the path, the nearest first, and the root last.
+            let mut above = path.rmatch_indices('/').map(|(cut, _)| &path[..cut]);
+            let said = left_out(path)
+                || above.any(|dir| match dir {
+                    "" => directories.contains(&"/"),
+                    dir => left_out(dir) || directories.contains(&dir),
+                });
+            named += usize::from(left_out(path));
+            assert!(said, "{what}: {at}: {path} is gone and nothing says so");
+        }
+    }
+    // Each way a block is missed has been met: a name whose inode it held, a directory whose
+    // names it held, and a file it held a record of and not the inode.
+    assert!(named > 0 && missing > 0 && partly > 0, "{what}");
+}
+
+/// A block of a btrfs file tree that does not read, where the tree is kept once, costs a lenient
+/// read the records in it and no more. A name whose listed copy was in it is taken from the copy
+/// kept under its hash.
+#[test]
+fn a_btrfs_tree_is_read_past_a_block_of_it_that_does_not_read() {
+    let size = 256 << 20;
+    let plan = btrfs::PlanRequest::new(size)
+        .node_size(btrfs::NodeSize::Bytes(4096))
+        .metadata_profile(btrfs::Profile::Single);
+    let options = btrfs::FormatOptions::new([0x22; 16], TIME).plan(plan);
+    let image = btrfs::format(many_directories(), size, options)
+        .expect("format")
+        .into_bytes();
+    let held = items(&image);
+    let of_files = |block: &Range<usize>| {
+        let mut within = held.iter().filter(|(.., at)| block.contains(&at.start));
+        within.next().is_some_and(|(tree, ..)| *tree == FS_TREE)
+    };
+    let mut leaves = util::btrfs_blocks(&image);
+    leaves.retain(of_files);
+    // The root directory is inode 256, and nothing is reached but through it.
+    let root = leaves.iter().find(|block| {
+        let mut within = held.iter().filter(|(.., at)| block.contains(&at.start));
+        within.any(|(_, (object, kind, _), _)| (*object, *kind) == (256, INODE))
+    });
+    let stops = [root.expect("the root's block").clone()];
+    let mut reader = open_btrfs(&image, ReadPolicy::Strict, &[]).expect("open");
+    let mut inode_of = |path: &str| reader.lookup(path.as_bytes()).expect("a path").inode;
+    let finds = |image: &[u8], path: &str| {
+        let mut reader = open_btrfs(image, ReadPolicy::Lenient, &[]).expect("open");
+        reader.lookup_no_follow(path.as_bytes()).is_ok()
+    };
+    let blocks = (&leaves[..], &stops[..]);
+    hold_lost("btrfs", &image, btrfs, blocks, (&mut inode_of, &finds, 1));
+
+    // A block of the copies under the names' hashes alone: the listing is whole, and nothing
+    // says that a copy the block held is missing.
+    let sound = btrfs(&image, ReadPolicy::Lenient, &[]).expect("it reads");
+    let hashed = leaves_of(&image, FS_TREE, &[DIR_ITEM]);
+    assert!(!hashed.is_empty(), "a block of hashed names alone");
+    for leaf in hashed {
+        let mut damaged = image.clone();
+        damaged[leaf.start + 200] ^= 1;
+        let given = btrfs(&damaged, ReadPolicy::Lenient, &[]).expect("it reads");
+        assert!(given.entries == sound.entries, "{:?}", given.said);
+        let found = given
+            .said
+            .iter()
+            .find(|said| said.contains("found by its name"));
+        assert_eq!(found, None);
+    }
+
+    // A block of the listed copies alone: every name is given, from the other copy.
+    let listed = leaves_of(&image, FS_TREE, &[DIR_INDEX]);
+    assert!(!listed.is_empty(), "a block of listed names alone");
+    for leaf in listed {
+        let mut damaged = image.clone();
+        damaged[leaf.start + 200] ^= 1;
+        let given = btrfs(&damaged, ReadPolicy::Lenient, &[]).expect("it reads");
+        assert!(given.entries == sound.entries, "{:?}", given.said);
+        let said = given.said.iter().filter_map(|said| names_left_out(said));
+        let said: Vec<&str> = said.map(|(path, ..)| path).collect();
+        assert!(
+            !said.is_empty() && said.iter().all(|path| *path == "/d07"),
+            "{said:?}"
+        );
+        // Each is found by its path as well, and one path at a time.
+        let mut reader = open_btrfs(&damaged, ReadPolicy::Lenient, &[]).expect("open");
+        for path in sound.entries.keys() {
+            let found = reader.lookup_no_follow(path.as_bytes());
+            assert!(found.is_ok(), "{path}: {found:?}");
+            // The root is in no directory.
+            let Some((dir, name)) = path.rsplit_once('/') else {
+                continue;
+            };
+            let dir = if dir.is_empty() { "/" } else { dir };
+            let dir = reader.lookup(dir.as_bytes()).expect("its directory");
+            let child = FsTree::child(&mut reader, &dir, name.as_bytes());
+            assert!(matches!(child, Ok(Some(_))), "{path}");
+        }
+    }
+}
+
+/// A node of an APFS volume's file-system tree that does not read costs a lenient read the
+/// records in it and no more.
+#[test]
+fn an_apfs_tree_is_read_past_a_node_of_it_that_does_not_read() {
+    use apfs::ondisk::{ID_MASK, KIND_SHIFT, kind, record_kind};
+    let volume =
+        apfs::VolumeRequest::new(apfs::VolumeName::new("Data").expect("a name"), [0x33; 16]);
+    let options = apfs::FormatOptions::new([0x11; 16], TIME, volume);
+    let entries = many_directories().into_entries();
+    let image = apfs::format(entries, 64 << 20, options).expect("format");
+    let image = image.into_bytes();
+    // The object and the kind each record of the tree is of, by the block of its leaf.
+    type Leaf = (Range<usize>, Vec<(u64, u8)>);
+    let mut leaves: Vec<Leaf> = Vec::new();
+    for (of, key, place, _) in held(&image) {
+        if of != kind::FS_TREE {
+            continue;
+        }
+        let word = u64::from_le_bytes(key[..8].try_into().expect("eight"));
+        let record = (word & ID_MASK, (word >> KIND_SHIFT) as u8);
+        let block = place.start / 4096 * 4096..place.start / 4096 * 4096 + 4096;
+        match leaves.last_mut() {
+            Some((last, records)) if *last == block => records.push(record),
+            _ => leaves.push((block, vec![record])),
+        }
+    }
+    // The root directory is inode 2, and nothing is reached but through it.
+    let is_root = |records: &[(u64, u8)]| records.contains(&(2, record_kind::INODE));
+    let root = leaves.iter().find(|(_, records)| is_root(records));
+    let stops = [root.expect("the root's node").0.clone()];
+    // A walk of a directory's names reads on to the first record that is not one of them. Where
+    // that is the first of a node, the node holds none of the names, and a node of that kind is
+    // among these.
+    leaves.sort_by_key(|(_, records)| records[0]);
+    let ends = leaves.windows(2).filter(|pair| {
+        let (last, first) = (pair[0].1.last().expect("a record"), pair[1].1[0]);
+        last.1 == record_kind::DIR_ENTRY && first.0 != last.0
+    });
+    assert!(
+        ends.count() > 0,
+        "a directory whose names end with their node"
+    );
+    let blocks: Vec<Range<usize>> = leaves.into_iter().map(|(block, _)| block).collect();
+    let mut reader = open_apfs(&image, ReadPolicy::Strict, &[]).expect("open");
+    let mut inode_of = |path: &str| reader.lookup(path.as_bytes()).expect("a path").inode;
+    let finds = |image: &[u8], path: &str| {
+        let mut reader = open_apfs(image, ReadPolicy::Lenient, &[]).expect("open");
+        reader.lookup_no_follow(path.as_bytes()).is_ok()
+    };
+    let blocks = (&blocks[..], &stops[..]);
+    hold_lost("apfs", &image, apfs, blocks, (&mut inode_of, &finds, 1));
+}
+
+/// What a lenient read of `damaged` is held to where it goes on past more nodes than one read
+/// keeps an account of: it gives nothing the sound image does not hold, it says something, and
+/// a lookup of each `stride`th path finds what the read of the whole tree gave. Answers how
+/// many entries it gave.
+fn hold_what_is_left(what: &str, sound: &Whole, damaged: &[u8], stride: usize) -> usize {
+    assert!(
+        apfs(damaged, ReadPolicy::Strict, &[]).is_err(),
+        "{what}: a strict read"
+    );
+    let given = apfs(damaged, ReadPolicy::Lenient, &[]).expect("a lenient read goes on");
+    assert!(!given.said.is_empty(), "{what}: nothing is said");
+    for path in given.entries.keys() {
+        assert!(sound.entries.contains_key(path), "{what}: {path}");
+    }
+    let mut reader = open_apfs(damaged, ReadPolicy::Lenient, &[]).expect("open");
+    for path in sound.entries.keys().step_by(stride) {
+        if path.is_empty() {
+            continue;
+        }
+        let found = reader.lookup_no_follow(path.as_bytes()).is_ok();
+        assert_eq!(found, given.entries.contains_key(path), "{what}: {path}");
+    }
+    given.entries.len()
+}
+
+/// An APFS volume of `dirs` directories of a hundred small files each.
+fn apfs_of_many(dirs: u32) -> Vec<u8> {
+    let meta = |mode| Metadata::new(mode, TIME);
+    let mut tree = TreeBuilder::new();
+    for d in 0..dirs {
+        tree = tree.directory(format!("/d{d:02}"), meta(0o755));
+        for f in 0..100 {
+            let name = format!("/d{d:02}/file {f:03}");
+            tree = tree.file(name, vec![d as u8; 600], meta(0o644));
+        }
+    }
+    let volume =
+        apfs::VolumeRequest::new(apfs::VolumeName::new("Data").expect("a name"), [0x33; 16]);
+    let options = apfs::FormatOptions::new([0x11; 16], TIME, volume);
+    let image = apfs::format(tree.into_entries(), 64 << 20, options).expect("format");
+    image.into_bytes()
+}
+
+/// Each node of the file-system tree of an APFS volume: its identifier, its level, and where it
+/// is.
+fn apfs_tree_nodes(image: &[u8]) -> Vec<(u64, u16, usize)> {
+    use apfs::ondisk::{NodeHeader, ObjectHeader, kind};
+    let mut out = Vec::new();
+    for block in util::apfs_blocks(image) {
+        let bytes = &image[block.clone()];
+        let header = ObjectHeader::read_from(bytes).expect("a header");
+        let node = [kind::BTREE_ROOT, kind::BTREE_NODE].contains(&header.kind());
+        if node && header.subtype == u32::from(kind::FS_TREE) {
+            let level = NodeHeader::read_from(bytes).expect("a node").level;
+            out.push((header.oid, level, block.start));
+        }
+    }
+    out
+}
+
+/// A node of the volume's object map says where nodes of the file-system tree are. One that
+/// does not read costs a lenient read the nodes it led to, and no others.
+#[test]
+fn an_apfs_tree_is_read_past_a_node_of_the_object_map_that_does_not_read() {
+    use apfs::ondisk::{NodeHeader, kind};
+    let image = apfs_of_many(30);
+    let sound = apfs(&image, ReadPolicy::Lenient, &[]).expect("it reads");
+    assert!(sound.said.is_empty(), "{:?}", sound.said);
+    // The root directory's inode is in the first node of each level of the tree, and the tree
+    // numbers the nodes of a level in the order of their keys.
+    let nodes = apfs_tree_nodes(&image);
+    let top = nodes.iter().map(|node| node.1).max().expect("a tree");
+    assert!(
+        top >= 2,
+        "a tree with nodes between its root and its leaves"
+    );
+    let first_of = |level: u16| {
+        nodes
+            .iter()
+            .filter(move |node| node.1 == level)
+            .map(|node| node.0)
+    };
+    let on_the_way: Vec<u64> = (0..=top)
+        .filter_map(|level| first_of(level).min())
+        .collect();
+    // The leaves of an object map that are no root, each with the identifiers it leads to. The
+    // container's own map is one leaf.
+    let mut leaves: Vec<(usize, Vec<u64>)> = Vec::new();
+    for (of, key, place, _) in held(&image) {
+        let block = place.start / 4096 * 4096;
+        let header = NodeHeader::read_from(&image[block..block + 4096]).expect("a node");
+        if of != kind::OBJECT_MAP || header.is_root() {
+            continue;
+        }
+        let oid = u64::from_le_bytes(key[..8].try_into().expect("eight"));
+        match leaves.iter_mut().find(|leaf| leaf.0 == block) {
+            Some(leaf) => leaf.1.push(oid),
+            None => leaves.push((block, vec![oid])),
+        }
+    }
+    assert!(
+        leaves.len() >= 3,
+        "{} leaves of the object map",
+        leaves.len()
+    );
+    let mut gave = Vec::new();
+    for (block, leads_to) in &leaves {
+        let mut damaged = image.clone();
+        damaged[block + 200] ^= 1;
+        // Nothing is reached but through the root directory.
+        if leads_to.iter().any(|oid| on_the_way.contains(oid)) {
+            assert!(apfs(&damaged, ReadPolicy::Lenient, &[]).is_err(), "{block}");
+            continue;
+        }
+        let what = format!("the object map's leaf at {block}");
+        gave.push(hold_what_is_left(&what, &sound, &damaged, 40));
+    }
+    // One at least led to leaves alone, and cost the read a part of the tree.
+    let all = sound.entries.len();
+    assert!(!gave.is_empty() && gave.iter().all(|&n| n > all / 3 && n < all));
+}
+
+/// A node of the file-system tree that lies past the end of an image cut short costs a lenient
+/// read what a node that does not hold to its checksum costs it.
+#[test]
+fn an_apfs_tree_is_read_past_a_node_the_image_ends_before() {
+    use apfs::ondisk::kind;
+    let mut image = apfs_of_many(4);
+    let sound = apfs(&image, ReadPolicy::Lenient, &[]).expect("it reads");
+    // The last leaf of the tree, by its identifier, and the record of the object map that says
+    // where it is.
+    let nodes = apfs_tree_nodes(&image);
+    let leaf = nodes.iter().filter(|node| node.1 == 0).map(|node| node.0);
+    let leaf = leaf.max().expect("a leaf").to_le_bytes();
+    let records = held(&image);
+    let mut maps = records.iter().filter(|held| held.0 == kind::OBJECT_MAP);
+    let (.., value) = maps.find(|held| held.1[..8] == leaf).expect("its mapping");
+    // The image is cut where the volume's last block ends, and the leaf is said to lie past
+    // that, at a block the container counts as its own.
+    let used = image.iter().rposition(|&byte| byte != 0).expect("a volume");
+    let end = (used / 4096 + 1) * 4096;
+    let past = (end / 4096 + 8) as u64;
+    image[value.start + 8..value.start + 16].copy_from_slice(&past.to_le_bytes());
+    let block = value.start / 4096 * 4096;
+    apfs::ondisk::seal(&mut image[block..block + 4096]);
+    image.truncate(end);
+    let gave = hold_what_is_left("an image cut short", &sound, &image, 7);
+    assert!(gave > sound.entries.len() / 2 && gave < sound.entries.len());
+    let read = apfs(&image, ReadPolicy::Lenient, &[]).expect("it reads");
+    // What the leaf held is said to be past the source's end, by each name it cost.
+    let ends = read.said.iter().find(|said| {
+        said.contains("the source ends before") && said.ends_with("the name is left out")
+    });
+    assert!(ends.is_some(), "{:?}", read.said);
+}

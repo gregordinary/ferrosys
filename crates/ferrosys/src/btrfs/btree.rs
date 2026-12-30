@@ -42,6 +42,16 @@
 //! - **A tree larger than the caller will hold.** [`Limits::max_walk_entries`](crate::Limits::max_walk_entries) caps the items
 //!   one walk visits.
 //!
+//! # A block that does not read
+//!
+//! A read refuses a tree for a block that does not read as the tree's, with one exception. A
+//! walk of the items between two keys that a reader of a subvolume's files asks for
+//! ([`Tree::for_each_placed_within`]) goes on past a block below the root, where the volume's
+//! policy reads on past damage. The block's parent records the block's first key and the first
+//! key of the block after it. So the read keeps which objects' records the block held, and the
+//! walk visits the items of every other block in order. A lookup of one key answers with the
+//! block's fault, since the record it is after is in that block or in none.
+//!
 //! This module does I/O, through the volume it borrows.
 
 use std::collections::BTreeSet;
@@ -71,6 +81,23 @@ enum Ask {
     Caller,
     /// The whole of each block, which is what is handed on.
     Blocks,
+}
+
+/// What a walk does at a block below the root that does not read as the tree's.
+#[derive(Clone, Copy)]
+enum Lost<'s> {
+    /// It refuses the tree, as it does for every other fault.
+    Refused,
+    /// It goes on past the block where the volume's policy does, and the read keeps which
+    /// records the block stood for. The walk is after no key above `until`, so it ends at a
+    /// block whose first key is above that.
+    Passed {
+        /// The last key the walk is after.
+        until: DiskKey,
+        /// What the read says of a block it goes on past, given the sentence that names the
+        /// block and the objects whose records it held.
+        said: &'s dyn Fn(&str) -> String,
+    },
 }
 
 /// How many blocks stand above `leaves`, level by level, in a tree of this fan-out.
@@ -147,9 +174,12 @@ impl<'a, R: Read + Seek> Tree<'a, R> {
     where
         F: FnMut(&DiskKey, &[u8]) -> bool,
     {
-        self.drive(from, Ask::Items, &mut |_| true, &mut |key, data, _| {
-            visit(key, data)
-        })
+        self.drive(
+            from,
+            (Ask::Items, Lost::Refused),
+            &mut |_| true,
+            &mut |key, data, _| visit(key, data),
+        )
     }
 
     /// [`for_each_item`](Self::for_each_item), giving where each item's data was read from and
@@ -170,7 +200,38 @@ impl<'a, R: Read + Seek> Tree<'a, R> {
     where
         F: FnMut(&DiskKey, &[u8], Place) -> bool,
     {
-        self.drive(from, Ask::Caller, &mut |_| true, &mut visit)
+        self.drive(
+            from,
+            (Ask::Caller, Lost::Refused),
+            &mut |_| true,
+            &mut visit,
+        )
+    }
+
+    /// Visit every item from `from` to `until`, in key order, going on past a block below the
+    /// root that does not read where the volume's policy does.
+    ///
+    /// The parent of such a block records its first key and the first key of the block after
+    /// it, so the read keeps which objects' records the block stood for, in the words `said`
+    /// gives, and the walk goes on at the block after it. A block whose first key is above
+    /// `until` holds nothing the walk is after, so the walk ends there whether or not the block
+    /// reads.
+    ///
+    /// # Errors
+    ///
+    /// As [`for_each_item`](Self::for_each_item), and under a policy that refuses damage, what
+    /// reading the block met.
+    pub(super) fn for_each_placed_within<F>(
+        &mut self,
+        (from, until): (DiskKey, DiskKey),
+        said: &dyn Fn(&str) -> String,
+        mut visit: F,
+    ) -> Result<(), ReadError>
+    where
+        F: FnMut(&DiskKey, &[u8], Place) -> bool,
+    {
+        let passed = Lost::Passed { until, said };
+        self.drive(from, (Ask::Caller, passed), &mut |_| true, &mut visit)
     }
 
     /// Visit every block of the tree, in the order a depth-first descent meets them.
@@ -187,7 +248,8 @@ impl<'a, R: Read + Seek> Tree<'a, R> {
     where
         F: FnMut(&TreeBlock) -> bool,
     {
-        self.drive(DiskKey::MIN, Ask::Blocks, &mut visit, &mut |_, _, _| true)
+        let whole = (Ask::Blocks, Lost::Refused);
+        self.drive(DiskKey::MIN, whole, &mut visit, &mut |_, _, _| true)
     }
 
     /// The first item at or after `key`, or [`None`] where the tree holds none.
@@ -457,7 +519,7 @@ impl<'a, R: Read + Seek> Tree<'a, R> {
     fn drive(
         &mut self,
         from: DiskKey,
-        ask: Ask,
+        (ask, lost): (Ask, Lost<'_>),
         on_block: &mut dyn FnMut(&TreeBlock) -> bool,
         on_item: &mut dyn FnMut(&DiskKey, &[u8], Place) -> bool,
     ) -> Result<(), ReadError> {
@@ -509,9 +571,32 @@ impl<'a, R: Read + Seek> Tree<'a, R> {
                 continue;
             }
 
-            let (child, below) = {
-                let (parent, _, below) = &stack[top];
-                self.child_of(parent, *below, index, &mut visited)?
+            let (parent, _, below) = &stack[top];
+            let (child, below) = match self.child_of(parent, *below, index, &mut visited) {
+                Ok(reached) => reached,
+                Err(fault) => {
+                    let Lost::Passed { until, said } = lost else {
+                        return Err(fault);
+                    };
+                    if !self.volume.passes_lost(&fault) {
+                        return Err(fault);
+                    }
+                    let pointer = parent.key_ptr(index)?;
+                    if pointer.key > until {
+                        return Ok(());
+                    }
+                    // What the block held is between its parent's key for it and the key for
+                    // the block after it, or the parent's own bound for the last of them.
+                    let after = if index + 1 < count {
+                        Some(parent.key_ptr(index + 1)?.key)
+                    } else {
+                        *below
+                    };
+                    let block = (self.root.objectid, pointer.blockptr);
+                    self.volume
+                        .pass_lost(block, &fault, (pointer.key, after), said);
+                    continue;
+                }
             };
             self.hold_passed(ask, &child)?;
             if !on_block(&child) {
@@ -1179,6 +1264,120 @@ mod tests {
                 "a damaged block at {at}: {opened:?}"
             );
         }
+    }
+
+    /// Where the leaf `n` of [`three_leaves`] is.
+    fn leaf_at(n: u64) -> u64 {
+        FIRST_FREE_AT + n * NODE_SIZE as u64
+    }
+
+    /// Three leaves under one node, of the keys 1 to 9, 10 to 19 and 20 to 29.
+    fn three_leaves() -> Forge {
+        let mut forge = Forge::new();
+        let ranges = [1..10, 10..20, 20..30];
+        for (n, range) in ranges.into_iter().enumerate() {
+            let place = leaf_at(n as u64);
+            forge.block(place, &leaf(place, objectid::ROOT_TREE, &items(range)));
+        }
+        let children = [1, 10, 20].map(key).into_iter().zip((0..).map(leaf_at));
+        forge.root_node(1, &children.collect::<Vec<_>>());
+        forge
+    }
+
+    /// [`three_leaves`], where the leaf at `lost` of those does not read.
+    fn a_leaf_lost(lost: u64) -> Forge {
+        let mut forge = three_leaves();
+        forge.break_checksum(leaf_at(lost));
+        forge
+    }
+
+    /// The keys a walk of `forge`'s root tree as far as `until` visits under `policy`, going on
+    /// past a block that does not read, and what it kept of each such block.
+    fn walk_within(
+        forge: &Forge,
+        policy: crate::ReadPolicy,
+        until: u64,
+    ) -> Result<(Vec<u64>, Vec<String>), ReadError> {
+        let options = OpenOptions::new().policy(policy);
+        let mut volume = Volume::open_with(forge.source(), &options)?;
+        let root = volume.root_tree();
+        let mut keys = Vec::new();
+        let said = |block: &str| format!("a read: {block}");
+        let within = (DiskKey::MIN, key(until));
+        volume
+            .tree(root)
+            .for_each_placed_within(within, &said, |key, _, _| {
+                keys.push(key.objectid);
+                true
+            })?;
+        let kept = volume.passed_deviations().findings().iter();
+        let kept: Vec<String> = kept.map(|finding| finding.detail.to_string()).collect();
+        assert_eq!(volume.lost_passed(), kept.len() as u64);
+        Ok((keys, kept))
+    }
+
+    #[test]
+    fn a_walk_goes_on_past_a_block_that_does_not_read_and_keeps_what_it_stood_for() {
+        use crate::ReadPolicy::{Lenient, Strict};
+        let left_out = |n: u64, objects: &str| {
+            format!(
+                "a read: tree block at {}: the checksum does not cover it; the records it held, \
+                 of {objects}, are left out",
+                leaf_at(n)
+            )
+        };
+        let (keys, kept) = walk_within(&a_leaf_lost(1), Lenient, u64::MAX).expect("it goes on");
+        assert_eq!(keys, (1..10).chain(20..30).collect::<Vec<_>>());
+        assert_eq!(kept, [left_out(1, "objects 10 to 20")]);
+
+        // The first block, and the last, which nothing says the end of.
+        let (keys, kept) = walk_within(&a_leaf_lost(0), Lenient, u64::MAX).expect("it goes on");
+        assert_eq!(keys, (10..30).collect::<Vec<_>>());
+        assert_eq!(kept, [left_out(0, "objects 1 to 10")]);
+        let (keys, kept) = walk_within(&a_leaf_lost(2), Lenient, u64::MAX).expect("it goes on");
+        assert_eq!(keys, (1..20).collect::<Vec<_>>());
+        assert_eq!(kept, [left_out(2, "object 20 and those after it")]);
+
+        // A walk that is after nothing in the block ends at it and keeps nothing: its last key
+        // is below the block's first. One after the block's first key is after the block.
+        let (keys, kept) = walk_within(&a_leaf_lost(1), Lenient, 9).expect("it ends");
+        assert_eq!((keys, kept), ((1..10).collect(), vec![]));
+        let (keys, kept) = walk_within(&a_leaf_lost(1), Lenient, 10).expect("it goes on");
+        assert_eq!(keys, (1..10).chain(20..30).collect::<Vec<_>>());
+        assert_eq!(kept.len(), 1);
+
+        // A block the source ends before is gone past as one whose checksum does not hold is.
+        let sound = three_leaves();
+        let short = sound.truncated(sound.physical(leaf_at(2)));
+        let options = OpenOptions::new().policy(Lenient);
+        let mut volume = Volume::open_with(short, &options).expect("it opens");
+        let root = volume.root_tree();
+        let mut keys = Vec::new();
+        let within = (DiskKey::MIN, key(u64::MAX));
+        volume
+            .tree(root)
+            .for_each_placed_within(within, &str::to_string, |key, _, _| {
+                keys.push(key.objectid);
+                true
+            })
+            .expect("it goes on");
+        assert_eq!(keys, (1..20).collect::<Vec<_>>());
+        let kept = volume.passed_deviations().findings();
+        let ends = "; the records it held, of object 20 and those after it, are left out";
+        let said = kept.iter().filter(|kept| kept.detail.ends_with(ends));
+        assert_eq!(said.count(), 1, "{kept:?}");
+
+        // A strict read refuses the tree, and so does every walk that was not asked to go on.
+        let refused = walk_within(&a_leaf_lost(1), Strict, u64::MAX);
+        assert!(matches!(refused, Err(ReadError::BadChecksum { .. })));
+        let options = OpenOptions::new().policy(Lenient);
+        let mut volume = Volume::open_with(a_leaf_lost(1).source(), &options).expect("it opens");
+        let root = volume.root_tree();
+        let walked = volume.tree(root).for_each_item(|_, _| true);
+        assert!(matches!(walked, Err(ReadError::BadChecksum { .. })));
+        let found = volume.tree(root).find_exact(key(15));
+        assert!(matches!(found, Err(ReadError::BadChecksum { .. })));
+        assert!(volume.passed_deviations().is_empty());
     }
 
     #[test]
