@@ -14,7 +14,7 @@ Reading, scanning and extracting take less time and fewer reads in every family,
 btrfs and APFS. `--size auto` finds the smallest FAT volume for a tree, and an ext scan and a strict
 read hold a filesystem to two rules they let pass. `extract` reads a btrfs or APFS filesystem past a
 block of its file tree that does not read, and `--unreached` finds the files such a block cut off.
-The `ferrosys` command is a third smaller.
+The `ferrosys` command is a quarter smaller.
 
 A breaking release, and these are the changes a caller can see:
 
@@ -123,7 +123,7 @@ together, with `ferrosys-lzfse` `0.10.3` and `ferrosys-ucd` `0.10.0`.
 - A source whose hard links name one another in a chain, a layer that replaces many files, and a
   btrfs file linked from many directories all take time in proportion to their number, and not to
   its square.
-- The `ferrosys` command is 6.7 MB, from 10 MB, on 64-bit x86 Linux.
+- The `ferrosys` command is 7.4 MB, from 10 MB, on 64-bit x86 Linux.
 
 ### Fixed
 
