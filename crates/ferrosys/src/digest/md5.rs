@@ -7,7 +7,7 @@
 //! holds a run to.
 
 use super::blocks::{Algorithm, BLOCK, Blocks};
-use crate::bytes::{get_u32, put_u32};
+use crate::bytes::put_u32;
 
 /// An MD5 digest of bytes handed in a piece at a time.
 pub(crate) type Md5 = Blocks<State>;
@@ -98,32 +98,31 @@ impl Algorithm for State {
     /// The words of section 3.3.
     const INITIAL: Self = Self([0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476]);
 
-    /// The four rounds of section 3.4.
-    fn block(&mut self, block: &[u8; BLOCK]) {
-        let mut x = [0u32; 16];
-        for (k, word) in x.iter_mut().enumerate() {
-            *word = get_u32(block, k * 4);
+    /// The four rounds of section 3.4. Each mixes three of the words its own way, and takes the
+    /// block's words in its own order.
+    fn blocks(&mut self, blocks: &[[u8; BLOCK]]) {
+        let mut state = self.0;
+        for block in blocks {
+            let mut x = [0u32; 16];
+            for (word, bytes) in x.iter_mut().zip(block.as_chunks::<4>().0) {
+                *word = u32::from_le_bytes(*bytes);
+            }
+            // F is written with fewer operations than the document writes it, to the same value.
+            // G's two terms have no bit in common, so their sum is their inclusive or.
+            let f = |b: u32, c: u32, d: u32| d ^ (b & (c ^ d));
+            let g = |b: u32, c: u32, d: u32| (b & d).wrapping_add(c & !d);
+            let h = |b: u32, c: u32, d: u32| b ^ c ^ d;
+            let i = |b: u32, c: u32, d: u32| c ^ (b | !d);
+            let mut v = state;
+            v = round::<0>(v, &x, f, |k| k);
+            v = round::<1>(v, &x, g, |k| 5 * k + 1);
+            v = round::<2>(v, &x, h, |k| 3 * k + 5);
+            v = round::<3>(v, &x, i, |k| 7 * k);
+            for (word, add) in state.iter_mut().zip(v) {
+                *word = word.wrapping_add(add);
+            }
         }
-        let [mut a, mut b, mut c, mut d] = self.0;
-        for (i, (t, round)) in T.into_iter().zip((0..4).flat_map(|r| [r; 16])).enumerate() {
-            // Each round mixes three of the words its own way, and takes the block's words in
-            // its own order.
-            let (mixed, k) = match round {
-                0 => ((b & c) | (!b & d), i),
-                1 => ((b & d) | (c & !d), 5 * i + 1),
-                2 => (b ^ c ^ d, 3 * i + 5),
-                _ => (c ^ (b | !d), 7 * i),
-            };
-            let turned = a
-                .wrapping_add(mixed)
-                .wrapping_add(x[k % 16])
-                .wrapping_add(t)
-                .rotate_left(SHIFTS[round][i % 4]);
-            (a, b, c, d) = (d, b.wrapping_add(turned), b, c);
-        }
-        for (word, add) in self.0.iter_mut().zip([a, b, c, d]) {
-            *word = word.wrapping_add(add);
-        }
+        self.0 = state;
     }
 
     fn length(bits: u64) -> [u8; 8] {
@@ -137,4 +136,33 @@ impl Algorithm for State {
         }
         out
     }
+}
+
+/// Round `R` of section 3.4, counted from zero: sixteen steps over the words `v` that mix by
+/// `mix`, step `k` with the word of the block `x` that `order` gives for it, modulo 16.
+///
+/// The document names the words in each step's order. Here each stays where it is and the next
+/// step names it by its new place, which is its first again after four.
+#[inline(always)]
+fn round<const R: usize>(
+    v: [u32; 4],
+    x: &[u32; 16],
+    mix: impl Fn(u32, u32, u32) -> u32,
+    order: impl Fn(usize) -> usize,
+) -> [u32; 4] {
+    let [mut a, mut b, mut c, mut d] = v;
+    let step = |a: u32, b: u32, c: u32, d: u32, k: usize| {
+        a.wrapping_add(x[order(k) % 16])
+            .wrapping_add(T[R * 16 + k])
+            .wrapping_add(mix(b, c, d))
+            .rotate_left(SHIFTS[R][k % 4])
+            .wrapping_add(b)
+    };
+    for k in [0, 4, 8, 12] {
+        a = step(a, b, c, d, k);
+        d = step(d, a, b, c, k + 1);
+        c = step(c, d, a, b, k + 2);
+        b = step(b, c, d, a, k + 3);
+    }
+    [a, b, c, d]
 }

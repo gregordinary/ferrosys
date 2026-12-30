@@ -17,8 +17,8 @@ pub(crate) trait Algorithm {
     /// The state before any block.
     const INITIAL: Self;
 
-    /// Fold one block into the state.
-    fn block(&mut self, block: &[u8; BLOCK]);
+    /// Fold each block into the state, one after another.
+    fn blocks(&mut self, blocks: &[[u8; BLOCK]]);
 
     /// The bytes that record a message of `bits` bits, in the algorithm's byte order.
     fn length(bits: u64) -> [u8; 8];
@@ -63,13 +63,11 @@ impl<A: Algorithm> Blocks<A> {
             if self.pending_len < BLOCK {
                 return;
             }
-            self.state.block(&self.pending);
+            self.state.blocks(std::slice::from_ref(&self.pending));
             self.pending_len = 0;
         }
         let (blocks, rest) = bytes.as_chunks::<BLOCK>();
-        for block in blocks {
-            self.state.block(block);
-        }
+        self.state.blocks(blocks);
         self.pending[..rest.len()].copy_from_slice(rest);
         self.pending_len = rest.len();
     }
@@ -85,9 +83,7 @@ impl<A: Algorithm> Blocks<A> {
         tail[rest] = 0x80;
         let tail_len = if rest < BLOCK - 8 { BLOCK } else { BLOCK * 2 };
         tail[tail_len - 8..tail_len].copy_from_slice(&A::length(self.len.wrapping_mul(8)));
-        for block in tail[..tail_len].as_chunks::<BLOCK>().0 {
-            self.state.block(block);
-        }
+        self.state.blocks(tail[..tail_len].as_chunks::<BLOCK>().0);
         self.state.output()
     }
 }

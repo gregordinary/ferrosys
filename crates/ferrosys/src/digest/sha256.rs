@@ -2,7 +2,7 @@
 //! constants, 5.3.3 for the initial value, and 6.2.2 for the computation. Words are big-endian throughout, as the standard specifies.
 
 use super::blocks::{Algorithm, BLOCK, Blocks};
-use crate::bytes::{get_u32_be, put_u32_be};
+use crate::bytes::put_u32_be;
 
 /// A SHA-256 digest of bytes handed in a piece at a time.
 pub(crate) type Sha256 = Blocks<State>;
@@ -94,43 +94,38 @@ impl Algorithm for State {
     ]);
 
     /// The computation of section 6.2.2.
-    fn block(&mut self, block: &[u8; BLOCK]) {
-        let mut w = [0u32; 64];
-        for (t, word) in w.iter_mut().take(16).enumerate() {
-            *word = get_u32_be(block, t * 4);
+    ///
+    /// The sixteen words of the message schedule that later words are made from are all it keeps
+    /// of the schedule, and each word is made as its round needs it. The eight calls are the
+    /// loop over the 64 rounds, written out: each then has its constants and its places in the
+    /// schedule fixed when it is compiled.
+    fn blocks(&mut self, blocks: &[[u8; BLOCK]]) {
+        let mut hash = self.0;
+        for block in blocks {
+            let mut w = [0u32; 16];
+            for (word, bytes) in w.iter_mut().zip(block.as_chunks::<4>().0) {
+                *word = u32::from_be_bytes(*bytes);
+            }
+            let mut word = |t: usize| {
+                if t >= 16 {
+                    w[t % 16] = scheduled(&w, t);
+                }
+                w[t % 16].wrapping_add(K[t])
+            };
+            let mut v = hash;
+            v = eight_rounds(v, &mut word);
+            v = eight_rounds(v, |i| word(8 + i));
+            v = eight_rounds(v, |i| word(16 + i));
+            v = eight_rounds(v, |i| word(24 + i));
+            v = eight_rounds(v, |i| word(32 + i));
+            v = eight_rounds(v, |i| word(40 + i));
+            v = eight_rounds(v, |i| word(48 + i));
+            v = eight_rounds(v, |i| word(56 + i));
+            for (word, add) in hash.iter_mut().zip(v) {
+                *word = word.wrapping_add(add);
+            }
         }
-        for t in 16..64 {
-            let s0 = w[t - 15].rotate_right(7) ^ w[t - 15].rotate_right(18) ^ (w[t - 15] >> 3);
-            let s1 = w[t - 2].rotate_right(17) ^ w[t - 2].rotate_right(19) ^ (w[t - 2] >> 10);
-            w[t] = w[t - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[t - 7])
-                .wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = self.0;
-        for t in 0..64 {
-            let big_s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ (!e & g);
-            let t1 = hh
-                .wrapping_add(big_s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[t])
-                .wrapping_add(w[t]);
-            let big_s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = big_s0.wrapping_add(maj);
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-        for (word, add) in self.0.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
-            *word = word.wrapping_add(add);
-        }
+        self.0 = hash;
     }
 
     fn length(bits: u64) -> [u8; 8] {
@@ -144,6 +139,53 @@ impl Algorithm for State {
         }
         out
     }
+}
+
+/// Word `t` of the message schedule, for a `t` of 16 or more, from the sixteen before it, each
+/// at its number modulo 16: step 1 of section 6.2.2.
+#[inline(always)]
+fn scheduled(w: &[u32; 16], t: usize) -> u32 {
+    let (near, far) = (w[(t - 2) % 16], w[(t - 15) % 16]);
+    let s1 = near.rotate_right(17) ^ near.rotate_right(19) ^ (near >> 10);
+    let s0 = far.rotate_right(7) ^ far.rotate_right(18) ^ (far >> 3);
+    w[t % 16]
+        .wrapping_add(s0)
+        .wrapping_add(w[(t - 7) % 16])
+        .wrapping_add(s1)
+}
+
+/// Eight rounds of step 3 of section 6.2.2 over the working variables `v`, where `word` gives
+/// each round's word of the schedule with its constant added.
+///
+/// The standard moves every variable one place on after a round. Here each stays where it is and
+/// the next round names it by its new place, which is its first again after eight.
+#[inline(always)]
+fn eight_rounds(v: [u32; 8], mut word: impl FnMut(usize) -> u32) -> [u32; 8] {
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = v;
+    round([a, b, c], &mut d, [e, f, g], &mut h, word(0));
+    round([h, a, b], &mut c, [d, e, f], &mut g, word(1));
+    round([g, h, a], &mut b, [c, d, e], &mut f, word(2));
+    round([f, g, h], &mut a, [b, c, d], &mut e, word(3));
+    round([e, f, g], &mut h, [a, b, c], &mut d, word(4));
+    round([d, e, f], &mut g, [h, a, b], &mut c, word(5));
+    round([c, d, e], &mut f, [g, h, a], &mut b, word(6));
+    round([b, c, d], &mut e, [f, g, h], &mut a, word(7));
+    [a, b, c, d, e, f, g, h]
+}
+
+/// One round, leaving in `d` and `h` the values the standard gives the next round's `e` and `a`.
+///
+/// Ch and Maj are written with fewer operations than section 4.1.2 writes them, to the same
+/// value. The two terms of Maj have no bit in common, so their sum is their exclusive or.
+#[inline(always)]
+fn round([a, b, c]: [u32; 3], d: &mut u32, [e, f, g]: [u32; 3], h: &mut u32, word: u32) {
+    let big_s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+    let ch = g ^ (e & (f ^ g));
+    let t1 = h.wrapping_add(word).wrapping_add(ch).wrapping_add(big_s1);
+    let big_s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+    let maj = (a & b).wrapping_add(c & (a ^ b));
+    *d = d.wrapping_add(t1);
+    *h = t1.wrapping_add(maj).wrapping_add(big_s0);
 }
 
 /// The SHA-256 digest of `bytes`.
