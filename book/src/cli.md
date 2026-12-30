@@ -198,6 +198,15 @@ The root's uid 0 is your uid, and its uid 1000 is something like 100999. A walk 
 namespace records those host ids. `--owner 0:0` doesn't fix that, because it gives every file to
 root, including the ones that belong to another user.
 
+A walk that records such owners says so on the standard error, and goes on:
+
+```text
+ferrosys: rootfs: 2 entries belong to ids of your subordinate ranges, such as 100999:100999, and the image records those ids; a tree made in a user namespace reads this way from outside it, and a walk inside the namespace records the ids the tree means
+```
+
+It takes your ranges from `/etc/subuid` and `/etc/subgid`. With `--owner`, the walk records no host
+id, so it prints no such line.
+
 A walk from outside also stops at any file you can't read, says which file it was, and exits 8.
 One example is a setuid program whose own mode keeps it private, such as Alpine's `/bin/bbsuid`.
 

@@ -48,6 +48,10 @@ together, with `ferrosys-lzfse` `0.10.3` and `ferrosys-ucd` `0.10.0`.
   take it.
 - `Manifest::digest_while` digests a run of bytes, such as an image, while what comes after it is
   recorded.
+- `format --from-dir` says on the standard error where entries of the tree belong to ids of the
+  caller's subordinate ranges in `/etc/subuid` and `/etc/subgid`. Those are the owners of a tree
+  made in a user namespace, as a walk from outside it records them. The image and the exit status
+  are what they are without the line.
 
 ### Changed
 

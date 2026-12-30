@@ -84,6 +84,8 @@ mod parse;
 mod paths;
 mod region;
 mod render;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod subordinate;
 
 use std::ffi::OsString;
 use std::io::{self, Write};

@@ -455,13 +455,23 @@ fn at_size<P: Plan>(
 
 /// The entries of the directory tree at `path`, each owned as `--owner` says where it is
 /// given: the walk is what records the host's ids, so the override is applied to it.
+///
+/// A walk that records the host's ids says, on the standard error, where some of them are ids
+/// of the caller's subordinate ranges: the owners of a tree made in a user namespace, read from
+/// outside it.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) fn walked(path: &Path, args: &FormatArgs) -> Result<Vec<SourceEntry>, Error> {
     let mut source = DirectorySource::from_path(path)?;
     if let Some((uid, gid)) = args.owner {
         source = source.owner(uid, gid);
+        return Ok(source.into_entries());
     }
-    Ok(source.into_entries())
+    let entries = source.into_entries();
+    let ranges = crate::subordinate::Ranges::of_caller();
+    if let Some(said) = ranges.said_of(path, &entries) {
+        noteln!("ferrosys: {said}");
+    }
+    Ok(entries)
 }
 
 /// The same, on a platform the library builds no directory source for: a named failure
