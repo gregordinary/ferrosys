@@ -185,17 +185,19 @@ same on every platform: an empty filesystem, `--from-tar`, `inspect`, the rest o
 On a Mac, put the tree in an archive and give the archive with `--from-tar`:
 
 ```sh
-tar --no-mac-metadata -cf staging.tar -C staging/rootfs .
+tar --no-mac-metadata --no-xattrs -cf staging.tar -C staging/rootfs .
 ferrosys format --size 512M --uuid "$(uuidgen)" --time 1700000000 \
       --from-tar staging.tar rootfs.img
 ```
 
-The `tar` of macOS is bsdtar. Its manual says that it archives ACLs and extended attributes in
-AppleDouble format unless you give it `--no-mac-metadata`. `format` writes each member of an archive
-as the file it is, so the option keeps what bsdtar adds out of the image.
+The `tar` of macOS is bsdtar. For a file that has an extended attribute, it adds a member of its
+own to the archive, named `._` and the file's name. It also records the attribute on the file's own
+member. `--no-mac-metadata` leaves the added members out, and `--no-xattrs` leaves the attributes
+out. `format` writes each member of an archive as the file it is, so the first option keeps what
+bsdtar adds out of the image.
 
-An archive can also have an extended attribute under the name it has on the Mac, such as
-`com.apple.quarantine`. A btrfs or APFS image stores it under that name. An ext image has no
+An archive made without the two options has each attribute under the name it has on the Mac, such
+as `com.apple.quarantine`. A btrfs or APFS image stores it under that name. An ext image has no
 namespace for it, and a FAT or exFAT image stores no attributes. Those builds stop unless you accept
 the loss. [Fidelity and `--accept-loss` on ext](#fidelity-and---accept-loss-on-ext) shows what the
 build says.
