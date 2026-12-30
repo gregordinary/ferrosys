@@ -78,7 +78,8 @@ form an opinion about a filesystem at all:
 `extract` exits with 1 if at least one of these is true, and the standard error says which:
 
 - It read on past something that `--strict` refuses. That includes an APFS container read at another
-  checkpoint than the one macOS mounts, and a journal left unreplayed with `--no-replay`.
+  checkpoint than the one macOS mounts, and a journal left unreplayed with `--no-replay`. A btrfs
+  read at an earlier generation than its newest is another.
 - It opened an ext filesystem by a copy of the superblock.
 - It used a byte that is in the `--bad-ranges` list.
 - It couldn't look for one of the paths in the `--paths-from` list, because of damage on the way to
@@ -1423,6 +1424,10 @@ With it, the report is about the container's newest state, as
 [Damaged APFS checkpoints](#damaged-apfs-checkpoints-and---newest-checkpoint) describes. If macOS
 doesn't load that state, a `Checkpoint:` line says why.
 
+`--generation` is only for btrfs. With it, the report is about the filesystem as an earlier
+transaction left it, as [An earlier state of a btrfs](#an-earlier-state-of-a-btrfs-and---generation)
+describes. A `Read at generation:` line then says which state that is.
+
 An option for one family is refused for the others, rather than ignored. For example, `--groups`
 reports the block-group descriptors of an ext filesystem. A FAT or exFAT volume has one flat
 cluster heap instead, and a btrfs is divided by a chunk tree. Neither has groups to report. If the
@@ -2075,6 +2080,40 @@ see which files differ between the two, make a manifest of one and check the oth
 
 If a write didn't finish, its checkpoint isn't complete, and the option doesn't use it. It changes
 nothing if macOS loads the newest checkpoint.
+
+#### An earlier state of a btrfs and `--generation`
+
+A btrfs counts its transactions, and the count is its generation. Its superblock keeps the roots of
+its last four transactions, and `inspect` lists them:
+
+```text
+Generation:                 12
+Backup root 0:              generation 9, root tree at 30539776 (level 0), does not read
+Backup root 1:              generation 10, root tree at 30474240 (level 0), does not read
+Backup root 2:              generation 11, root tree at 30441472 (level 0), reads
+Backup root 3:              generation 12, root tree at 30474240 (level 0), reads, the superblock's own
+```
+
+To read the filesystem as an earlier transaction left it, give that generation:
+
+```console
+ferrosys extract disk.img --generation 11 --to-tar earlier.tar
+```
+
+That state has the files that were deleted after it, and lacks the ones that were made after it. The
+run says which state it read and exits with 1, and a strict read refuses it. The newest generation
+by its number is the same read as a run without the option. Use an earlier one when the newest
+doesn't read, for example when the top of its root tree is damaged.
+
+A btrfs writes a changed block in a new place and then frees the old one. A later transaction can
+write over a freed block. So an earlier state reads only as far as its blocks are still there. In
+the listing, `reads` says that the top block of that state's root tree is. If a block lower down was
+written over, the run goes on without it, as it does without a damaged one. The line on the standard
+error then says that the block was written again.
+
+The label and the features in a report are the superblock's, so they are the newest ones. The log of
+the last writes belongs to the newest state too, and a run at an earlier state says nothing about
+it.
 
 ### Chosen paths, `--paths-from`
 

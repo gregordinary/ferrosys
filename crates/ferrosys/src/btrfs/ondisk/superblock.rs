@@ -200,8 +200,8 @@ named_flags! {
 /// The structure every read of a btrfs begins at.
 ///
 /// Coverage is deliberately partial and the attribute is what keeps widening it a patch: the
-/// three regions past [`remap_root_level`](Self::remap_root_level) — 199 reserved bytes, four
-/// backup root records, and the padding to 4096 — are not modelled, and
+/// 199 reserved bytes past [`remap_root_level`](Self::remap_root_level), the bytes of each
+/// backup root record that carry no field, and the padding to 4096 are not modelled, and
 /// [`write_to`](Self::write_to) leaves them as it found them in the buffer it was handed.
 ///
 /// **Nothing here re-serializes a superblock to check its checksum.** The bytes a checksum
@@ -297,6 +297,9 @@ pub struct SuperBlock {
     /// chunk tree's own address, since nothing else can be read until it has been. Only the
     /// first [`sys_chunk_array_size`](Self::sys_chunk_array_size) bytes are in use.
     pub sys_chunk_array: [u8; SYS_CHUNK_ARRAY_SIZE],
+    /// Offset 2859, four records of 168 bytes. The ring of backup roots: where the trees stood
+    /// at the end of each of the last transactions. A record never written is zeros.
+    pub backup_roots: [RootBackup; NUM_BACKUP_ROOTS],
 }
 
 impl SuperBlock {
@@ -383,15 +386,19 @@ impl SuperBlock {
             remap_root_generation: get_u64(buf, 603),
             remap_root_level: get_u8(buf, 611),
             sys_chunk_array: get_arr(buf, 811),
+            backup_roots: std::array::from_fn(|slot| {
+                let at = BACKUP_ROOTS_OFFSET + slot * RootBackup::SIZE;
+                RootBackup::of(&buf[at..at + RootBackup::SIZE])
+            }),
         })
     }
 
     /// Write the superblock into the first [`SIZE`](Self::SIZE) bytes of `buf`.
     ///
-    /// The three regions this type does not model — the reserved bytes, the backup roots, and
-    /// the padding — are left exactly as they were in `buf`, so a superblock read into a
-    /// buffer and written back into that same buffer is unchanged. Into a zeroed buffer they
-    /// stay zero.
+    /// The regions this type does not model — the reserved bytes, the bytes of a backup root
+    /// record that carry no field, and the padding — are left exactly as they were in `buf`, so
+    /// a superblock read into a buffer and written back into that same buffer is unchanged.
+    /// Into a zeroed buffer they stay zero.
     ///
     /// The checksum field is written as the value the structure holds. Recomputing it is the
     /// caller's, and belongs after every other field is in place.
@@ -447,6 +454,9 @@ impl SuperBlock {
         put_u64(buf, 603, self.remap_root_generation);
         buf[611] = self.remap_root_level;
         put_arr(buf, 811, &self.sys_chunk_array);
+        for (slot, backup) in self.backup_roots.iter().enumerate() {
+            backup.write_to(&mut buf[BACKUP_ROOTS_OFFSET + slot * RootBackup::SIZE..]);
+        }
     }
 
     /// The id every tree block of this filesystem carries in its header.
@@ -511,9 +521,12 @@ pub const NUM_BACKUP_ROOTS: usize = 4;
 /// Where the roots of six trees stood at the end of one transaction.
 ///
 /// The superblock carries [`NUM_BACKUP_ROOTS`] of these, so a filesystem whose current trees
-/// cannot be read has somewhere else to be read from. Nothing this crate does consults them —
-/// recovery is not in scope — and a filesystem is written with them because a filesystem
-/// without them has no fallback rather than a clean one.
+/// cannot be read has somewhere else to be read from: a reader opened with
+/// [`RootChoice::Generation`](crate::btrfs::RootChoice::Generation) reads the filesystem as one
+/// of them records it. Each is named by [`tree_root_gen`](Self::tree_root_gen), the transaction
+/// the superblock recorded as its own when the record was written (observed of the pinned
+/// `mkfs.btrfs` and `btrfs` 7.3, whose every commit writes the record of its transaction into
+/// the slot after the last one's).
 ///
 /// **The fields here group by tree and the bytes group by field.** Six addresses and their
 /// transactions come first as pairs, then the three totals, then thirty-two unused bytes, and
@@ -593,7 +606,12 @@ impl RootBackup {
                 got: buf.len(),
             });
         }
-        Ok(Self {
+        Ok(Self::of(buf))
+    }
+
+    /// The record in the first [`SIZE`](Self::SIZE) bytes of `buf`, which holds that many.
+    fn of(buf: &[u8]) -> Self {
+        Self {
             tree_root: get_u64(buf, 0),
             tree_root_gen: get_u64(buf, 8),
             chunk_root: get_u64(buf, 16),
@@ -615,7 +633,7 @@ impl RootBackup {
             fs_root_level: get_u8(buf, 155),
             dev_root_level: get_u8(buf, 156),
             csum_root_level: get_u8(buf, 157),
-        })
+        }
     }
 
     /// Write the backup record into the first [`SIZE`](Self::SIZE) bytes of `buf`.
@@ -736,6 +754,12 @@ mod tests {
             remap_root_generation: n(40),
             remap_root_level: 41,
             sys_chunk_array: fill(42),
+            backup_roots: std::array::from_fn(|slot| RootBackup {
+                tree_root: n(43 + slot as u64),
+                tree_root_gen: n(47 + slot as u64),
+                fs_root_level: 51 + slot as u8,
+                ..RootBackup::default()
+            }),
         }
     }
 
@@ -786,9 +810,10 @@ mod tests {
 
     #[test]
     fn the_regions_this_type_does_not_model_survive_a_write() {
-        // The reserved bytes, the four backup roots, and the padding. A write that zeroed
-        // them would make a re-serialized superblock differ from the one that was read, which
-        // is exactly the thing the checksum must never be computed over.
+        // The reserved bytes, the bytes of each backup record that carry no field, and the
+        // padding. A write that zeroed them would make a re-serialized superblock differ from
+        // the one that was read, which is exactly the thing the checksum must never be
+        // computed over.
         let sb = a_superblock();
         let mut buf = [0u8; SuperBlock::SIZE];
         for (index, byte) in buf.iter_mut().enumerate().take(SuperBlock::SIZE).skip(612) {
@@ -801,10 +826,21 @@ mod tests {
             buf[612..811].iter().all(|&b| b == 0x77),
             "the reserved bytes"
         );
-        assert!(
-            buf[2859..].iter().all(|&b| b == 0x77),
-            "the backups and the padding"
-        );
+        let ring_ends = BACKUP_ROOTS_OFFSET + NUM_BACKUP_ROOTS * RootBackup::SIZE;
+        for (slot, backup) in sb.backup_roots.iter().enumerate() {
+            let at = BACKUP_ROOTS_OFFSET + slot * RootBackup::SIZE;
+            let record = &buf[at..at + RootBackup::SIZE];
+            assert_eq!(RootBackup::read_from(record), Ok(*backup), "record {slot}");
+            assert!(
+                record[120..152].iter().all(|&b| b == 0x77),
+                "the unused bytes of record {slot}"
+            );
+            assert!(
+                record[158..].iter().all(|&b| b == 0x77),
+                "the bytes past the levels of record {slot}"
+            );
+        }
+        assert!(buf[ring_ends..].iter().all(|&b| b == 0x77), "the padding");
     }
 
     #[test]

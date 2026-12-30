@@ -565,6 +565,8 @@ pub struct FamilyChoice {
     pub superblock: Option<u64>,
     /// Read an APFS container at its newest whole checkpoint, whether macOS loads it or not.
     pub newest_checkpoint: bool,
+    /// Read a btrfs through the root tree the transaction of this generation left.
+    pub generation: Option<u64>,
     /// The zone the clock that wrote a FAT or exFAT volume's times was set to.
     pub clock_zone: Option<ClockZone>,
     /// How many seconds that clock was ahead of the right time.
@@ -581,6 +583,7 @@ impl FamilyChoice {
             "no-replay",
             "superblock",
             "newest-checkpoint",
+            "generation",
         ]
         .contains(&name)
     }
@@ -594,6 +597,11 @@ impl FamilyChoice {
         } else {
             None
         }
+    }
+
+    /// The option that chose a container's checkpoint, where one did.
+    pub fn checkpoint_option(&self) -> Option<&'static str> {
+        self.newest_checkpoint.then_some("--newest-checkpoint")
     }
 
     /// The option that said something of the clock a volume's times were written by, where
@@ -633,6 +641,9 @@ impl FamilyChoice {
         }
         let value = args.value(flag, attached)?;
         match name {
+            "generation" => {
+                self.generation = Some(parse::transaction(&value).map_err(value_err(flag))?);
+            }
             "volume" => self.volume = Some(os::bytes(&value).to_vec()),
             "snapshot" => self.snapshot = Some(os::bytes(&value).to_vec()),
             "superblock" => self.superblock = Some(parse::size(&value).map_err(value_err(flag))?),

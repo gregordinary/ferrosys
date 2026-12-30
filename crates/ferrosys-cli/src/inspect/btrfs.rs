@@ -22,7 +22,7 @@
 
 use std::fs::File;
 
-use ferrosys::btrfs::{Mirror, Reader, Subvolume};
+use ferrosys::btrfs::{BackupRoot, Mirror, Reader, Subvolume};
 
 use crate::args::InspectArgs;
 use crate::inspect::{Dialect, Head, Report};
@@ -104,6 +104,12 @@ struct Described {
     /// reads.
     checksum: &'static str,
     generation: u64,
+    /// The generation of the root tree the report reads: the superblock's own, or the earlier
+    /// one `--generation` chose.
+    read_generation: u64,
+    /// Every backup root the superblock keeps, in the order of its ring, and whether the root
+    /// tree each names reads.
+    backup_roots: Vec<BackupRoot>,
     /// Where the log tree the superblock still points at begins, or zero for none: a
     /// filesystem that was not cleanly unmounted holds writes there the committed trees do
     /// not.
@@ -166,12 +172,19 @@ impl Described {
             fsid: sb.fsid,
             metadata_id: sb.metadata_id(),
             label: sb.label_bytes().to_vec(),
-            total_bytes: sb.total_bytes,
-            bytes_used: sb.bytes_used,
+            // An earlier root's record keeps the totals of its own transaction.
+            total_bytes: volume
+                .earlier_root()
+                .map_or(sb.total_bytes, |root| root.total_bytes),
+            bytes_used: volume
+                .earlier_root()
+                .map_or(sb.bytes_used, |root| root.bytes_used),
             sector_size: sb.sectorsize,
             node_size: sb.nodesize,
             checksum: volume.checksum_type().as_str(),
             generation: sb.generation,
+            read_generation: volume.generation(),
+            backup_roots: Vec::new(),
             log_root: sb.log_root,
             features,
             unknown_features: [
@@ -190,6 +203,8 @@ impl Described {
         };
         Self {
             trees: tree_lines(reader),
+            // A source that fails here fails the scan too, which is where it is reported.
+            backup_roots: reader.volume_mut().backup_roots().unwrap_or_default(),
             ..described
         }
     }
@@ -243,6 +258,22 @@ fn subvolume_name(id: u64, name: &[u8]) -> String {
     }
 }
 
+/// One backup root as a person reads it: the generation `--generation` takes, where its root
+/// tree is, and whether that tree's top block reads.
+fn backup_root(root: &BackupRoot) -> String {
+    let mut text = format!(
+        "generation {}, root tree at {} (level {}), {}",
+        root.backup.tree_root_gen,
+        root.backup.tree_root,
+        root.backup.tree_root_level,
+        if root.reads { "reads" } else { "does not read" }
+    );
+    if root.live {
+        text += ", the superblock's own";
+    }
+    text
+}
+
 /// The description a person reads.
 fn table(described: &Described) -> String {
     let mut rows = render::Rows::report();
@@ -255,6 +286,12 @@ fn table(described: &Described) -> String {
     );
     line("Metadata identifier:", render::uuid(&described.metadata_id));
     line("Generation:", described.generation.to_string());
+    if described.read_generation != described.generation {
+        line("Read at generation:", described.read_generation.to_string());
+    }
+    for root in &described.backup_roots {
+        line(&format!("Backup root {}:", root.slot), backup_root(root));
+    }
     line("Bytes used:", described.bytes_used.to_string());
     line("Sector size:", described.sector_size.to_string());
     line("Tree block size:", described.node_size.to_string());
@@ -335,6 +372,7 @@ fn json(described: &Described) -> String {
     s.bytes("label", &described.label);
     s.str("metadata_uuid", &render::uuid(&described.metadata_id));
     s.u64("generation", described.generation);
+    s.u64("read_generation", described.read_generation);
     s.u64("log_root", described.log_root);
     s.u64("total_bytes", described.total_bytes);
     s.u64("bytes_used", described.bytes_used);
@@ -359,6 +397,20 @@ fn json(described: &Described) -> String {
     // caller acts on and a count of intact ones is not. In the order the format places them, so
     // an index into this list is a location on the device.
     btrfs.strings("superblock_copies", &described.mirrors);
+
+    // In the order of the ring, so an index into this list is a slot of it.
+    let mut b = btrfs.arr("backup_roots");
+    for root in &described.backup_roots {
+        let mut o = b.obj();
+        o.u64("slot", root.slot as u64);
+        o.u64("generation", root.backup.tree_root_gen);
+        o.u64("logical", root.backup.tree_root);
+        o.u64("level", u64::from(root.backup.tree_root_level));
+        o.bool("reads", root.reads);
+        o.bool("live", root.live);
+        o.end();
+    }
+    b.end();
 
     let mut c = btrfs.obj("chunks");
     c.u64("mapped_ranges", described.chunks as u64);

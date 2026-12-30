@@ -372,8 +372,20 @@ impl Forge {
 /// The chunk record the bootstrap array and the chunk tree both carry: one copy of the one
 /// chunk, on the one device.
 fn chunk_record() -> Vec<u8> {
+    chunk_record_of(CHUNK_LENGTH, CHUNK_PHYSICAL)
+}
+
+/// A chunk tree's record of a chunk `length` bytes long, kept once at `physical` on the one
+/// device, under the key that maps it at `logical`.
+pub fn chunk_item(logical: u64, length: u64, physical: u64) -> (DiskKey, Vec<u8>) {
+    let key = DiskKey::new(objectid::FIRST_CHUNK_TREE, ItemType::CHUNK_ITEM, logical);
+    (key, chunk_record_of(length, physical))
+}
+
+/// The record of one copy of a chunk `length` bytes long at `physical`, on the one device.
+fn chunk_record_of(length: u64, physical: u64) -> Vec<u8> {
     let chunk = Chunk {
-        length: CHUNK_LENGTH,
+        length,
         owner: objectid::EXTENT_TREE,
         stripe_len: 64 << 10,
         ty: BlockGroupFlags::SYSTEM,
@@ -387,7 +399,7 @@ fn chunk_record() -> Vec<u8> {
     chunk.write_to(&mut record);
     Stripe {
         devid: 1,
-        offset: CHUNK_PHYSICAL,
+        offset: physical,
         dev_uuid: [0xec; 16],
     }
     .write_to(&mut record[Chunk::SIZE..]);
@@ -461,6 +473,7 @@ fn superblock(root_level: u8, device_bytes: u64) -> SuperBlock {
         remap_root_generation: 0,
         remap_root_level: 0,
         sys_chunk_array: array,
+        backup_roots: [super::ondisk::RootBackup::default(); super::ondisk::NUM_BACKUP_ROOTS],
     }
 }
 
@@ -683,6 +696,119 @@ impl Forge {
             csum_root(),
         ]);
         forge
+    }
+}
+
+/// The transaction [`Forge::with_history`] commits after the one every other forged block is of.
+pub const LATER: u64 = GENERATION + 1;
+
+/// Where that transaction puts the top-level subvolume's tree.
+pub const LATER_FS_TREE_AT: u64 = FIRST_FREE_AT + 8 * NODE_SIZE as u64;
+
+/// Where it puts the root tree.
+pub const LATER_ROOT_TREE_AT: u64 = FIRST_FREE_AT + 9 * NODE_SIZE as u64;
+
+impl Forge {
+    /// [`populated`](Self::populated), and then a second transaction, [`LATER`], that deletes
+    /// `big` and `sub` with what is in it and creates `new`.
+    ///
+    /// The second transaction writes its trees where the first has none, as a filesystem that
+    /// copies on write does, so every block of the first is still what the first wrote. The
+    /// superblock is the second's, and its ring keeps a backup root of each: the first's in
+    /// slot 0 and its own in slot 1.
+    pub fn with_history() -> Self {
+        let mut forge = Self::populated();
+        let mut items = vec![
+            (
+                DiskKey::new(ROOT_DIR, ItemType::INODE_ITEM, 0),
+                inode_item(0o040_755, 0, 1),
+            ),
+            (
+                DiskKey::new(ROOT_DIR, ItemType::INODE_REF, ROOT_DIR),
+                inode_ref(0, b".."),
+            ),
+            (
+                DiskKey::new(257, ItemType::INODE_ITEM, 0),
+                inode_item(0o100_644, 6, 1),
+            ),
+            (
+                DiskKey::new(257, ItemType::EXTENT_DATA, 0),
+                inline_extent(b"hello\n"),
+            ),
+            (
+                DiskKey::new(262, ItemType::INODE_ITEM, 0),
+                inode_item(0o100_644, 6, 1),
+            ),
+            (
+                DiskKey::new(262, ItemType::EXTENT_DATA, 0),
+                inline_extent(b"later\n"),
+            ),
+        ];
+        for (index, name, at) in [(2, &b"hello.txt"[..], 257), (6, b"new", 262)] {
+            let location = DiskKey::new(at, ItemType::INODE_ITEM, 0);
+            items.extend(entry(
+                ROOT_DIR,
+                index,
+                name,
+                location,
+                DirEntryType::RegFile,
+            ));
+        }
+        let tree = fs_tree(LATER_FS_TREE_AT, objectid::FS_TREE, items);
+        forge.block(LATER_FS_TREE_AT, &tree);
+        forge.stamp(LATER_FS_TREE_AT, LATER);
+
+        let mut record = root_item(LATER_FS_TREE_AT, 0, ROOT_DIR);
+        let mut item = RootItem::read_from(&record).expect("a forged root item");
+        (item.generation, item.generation_v2, item.ctransid) = (LATER, LATER, LATER);
+        item.write_to(&mut record);
+        let roots = [
+            (
+                DiskKey::new(objectid::FS_TREE, ItemType::ROOT_ITEM, 0),
+                record,
+            ),
+            csum_root(),
+        ];
+        let root_tree = leaf(LATER_ROOT_TREE_AT, objectid::ROOT_TREE, &roots);
+        forge.block(LATER_ROOT_TREE_AT, &root_tree);
+        forge.stamp(LATER_ROOT_TREE_AT, LATER);
+
+        let device = forge.device_bytes;
+        forge.amend_superblock(0, |sb| {
+            let of = |tree_root, generation| super::ondisk::RootBackup {
+                tree_root,
+                tree_root_gen: generation,
+                chunk_root: CHUNK_TREE_AT,
+                chunk_root_gen: GENERATION,
+                fs_root: if generation == LATER {
+                    LATER_FS_TREE_AT
+                } else {
+                    FS_TREE_AT
+                },
+                fs_root_gen: generation,
+                csum_root: CSUM_TREE_AT,
+                csum_root_gen: GENERATION,
+                total_bytes: device,
+                bytes_used: CHUNK_LENGTH - (LATER - generation) * NODE_SIZE as u64,
+                num_devices: 1,
+                ..super::ondisk::RootBackup::default()
+            };
+            sb.backup_roots[0] = of(ROOT_TREE_AT, GENERATION);
+            sb.backup_roots[1] = of(LATER_ROOT_TREE_AT, LATER);
+            sb.generation = LATER;
+            sb.root = LATER_ROOT_TREE_AT;
+        });
+        forge
+    }
+
+    /// Record the block at `logical` as written by transaction `generation`, and re-checksum
+    /// it.
+    pub fn stamp(&mut self, logical: u64, generation: u64) -> &mut Self {
+        self.amend(logical, |block| {
+            let mut header = Header::read_from(block).expect("a forged block has a header");
+            header.generation = generation;
+            header.write_to(block);
+        })
     }
 }
 

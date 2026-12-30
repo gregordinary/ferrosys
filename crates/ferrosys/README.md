@@ -359,6 +359,10 @@ This crate reads a whole btrfs, and writes one from a source tree:
   copy, a lenient read goes on without it. The read says which records the block held.
   `Reader::unreached` gives the files that such a block cut off from their paths, each under the
   name its own inode records.
+- **An earlier root**. The superblock keeps the roots of its last four transactions.
+  `RootChoice::Generation` reads the filesystem as one of them left it, as far as its blocks are
+  still there. A block that a later transaction wrote over is refused, and a lenient walk goes on
+  without it.
 - **Checks for crafted images**. The items of a leaf must be packed the way the format packs them.
   An item's data must be inside its leaf, and that check uses 64-bit arithmetic on every target.
   Each step down a tree must go one level lower, and must not lead to a block already visited. A

@@ -755,7 +755,7 @@ mod tests {
     use crate::btrfs::forge::{
         CHUNK_LENGTH, CHUNK_LOGICAL, FIRST_FREE_AT, Forge, NODE_SIZE, ROOT_TREE_AT, leaf, node,
     };
-    use crate::btrfs::ondisk::{ChecksumType, Header, Item, ItemType, objectid};
+    use crate::btrfs::ondisk::{ChecksumType, Header, Item, ItemType, KeyPtr, objectid};
     use crate::{Limits, OpenOptions};
 
     /// A key in the root tree's own namespace, so a forged tree sorts the way a real one does.
@@ -1457,6 +1457,51 @@ mod tests {
         let found = volume.tree(root).find_exact(key(15));
         assert!(matches!(found, Err(ReadError::BadChecksum { .. })));
         assert!(volume.passed_deviations().is_empty());
+    }
+
+    #[test]
+    fn a_block_a_later_transaction_wrote_again_is_left_out_and_said_to_be() {
+        use crate::ReadPolicy::{Lenient, Strict};
+        use crate::btrfs::forge::GENERATION;
+        // A block freed after the transaction read and written again holds a later
+        // transaction's records: it verifies, and it is not the block the pointer names.
+        let mut forge = three_leaves();
+        forge.stamp(leaf_at(1), GENERATION + 3);
+        let (keys, kept) = walk_within(&forge, Lenient, u64::MAX).expect("it goes on");
+        assert_eq!(keys, (1..10).chain(20..30).collect::<Vec<_>>());
+        assert_eq!(
+            kept,
+            [format!(
+                "a read: the tree block at {} was written by transaction {}, and what points \
+                 at it records transaction {GENERATION}, so the block was written again after \
+                 transaction {GENERATION}, the one read; the records it held, of objects 10 to \
+                 20, are left out",
+                leaf_at(1),
+                GENERATION + 3
+            )]
+        );
+        let refused = walk_within(&forge, Strict, u64::MAX);
+        assert!(matches!(refused, Err(ReadError::WrongGeneration { .. })));
+
+        // One from before the transaction read is another transaction's too, and nothing says
+        // it was written since.
+        let mut forge = three_leaves();
+        forge.stamp(leaf_at(1), GENERATION - 1);
+        let (_, kept) = walk_within(&forge, Lenient, u64::MAX).expect("it goes on");
+        assert_eq!(kept.len(), 1);
+        assert!(!kept[0].contains("written again"), "{kept:?}");
+
+        // Neither does one of the transaction read that its pointer records another for.
+        let mut forge = three_leaves();
+        forge.amend(ROOT_TREE_AT, |block| {
+            let at = Header::SIZE + KeyPtr::SIZE;
+            let mut pointer = KeyPtr::read_from(&block[at..]).expect("the second pointer");
+            pointer.generation = GENERATION - 1;
+            pointer.write_to(&mut block[at..]);
+        });
+        let (_, kept) = walk_within(&forge, Lenient, u64::MAX).expect("it goes on");
+        assert_eq!(kept.len(), 1);
+        assert!(!kept[0].contains("written again"), "{kept:?}");
     }
 
     #[test]

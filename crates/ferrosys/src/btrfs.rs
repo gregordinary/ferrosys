@@ -153,7 +153,9 @@ pub use geometry::{
     minimum_volume_bytes, plan_layout,
 };
 pub use scan::{Anomaly, Category, ScanReport, tree_name};
-pub use volume::{Mirror, ReadError, SUPPORTED_INCOMPAT, TreeBlock, TreeRoot, Volume};
+pub use volume::{
+    BackupRoot, Mirror, ReadError, RootChoice, SUPPORTED_INCOMPAT, TreeBlock, TreeRoot, Volume,
+};
 
 // The crate root's family-agnostic vocabulary, reached from here as well, so a caller reading
 // a btrfs image names one namespace rather than two. This mirrors what `ext`, `fat`, and

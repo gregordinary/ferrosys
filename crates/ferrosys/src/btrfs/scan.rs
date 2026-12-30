@@ -286,7 +286,10 @@ pub(super) fn walk_anomaly(err: &ReadError) -> (Category, Severity) {
         ReadError::MissingDataChecksum { .. } => (Category::Data, Severity::Conformance),
         ReadError::LiveLogTree { .. } => (Category::Superblock, LIVE_LOG_SEVERITY),
         ReadError::ShortSource { .. } => (Category::Superblock, Severity::Structural),
-        ReadError::MirrorDisagreement { .. } => (Category::Superblock, Severity::Integrity),
+        ReadError::MirrorDisagreement { .. } | ReadError::EarlierRoot { .. } => {
+            (Category::Superblock, Severity::Integrity)
+        }
+        ReadError::NoSuchGeneration { .. } => (Category::Superblock, Severity::Structural),
         ReadError::BootstrapConflict { .. } => (Category::ChunkMap, Severity::Integrity),
         // Every record parses, and the records disagree about the tree of files they make.
         ReadError::RepeatedDirectory { .. }
@@ -322,9 +325,10 @@ pub fn tree_name(objectid: u64) -> String {
     objectid::name(objectid).map_or_else(|| format!("subvolume {objectid}"), str::to_string)
 }
 
-/// Whether this filesystem holds a log tree the committed trees do not account for.
+/// Whether this filesystem holds a log tree the trees read do not account for. The log is of
+/// the superblock's own transaction, so it says nothing of an earlier root.
 pub(super) fn has_live_log<R: Read + Seek>(volume: &super::Volume<R>) -> bool {
-    volume.superblock().log_root != 0
+    volume.superblock().log_root != 0 && volume.earlier_root().is_none()
 }
 
 #[cfg(test)]

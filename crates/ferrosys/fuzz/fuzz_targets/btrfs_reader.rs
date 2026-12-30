@@ -12,7 +12,7 @@
 
 use std::io::Cursor;
 
-use ferrosys::btrfs::{Reader, Volume};
+use ferrosys::btrfs::{Reader, RootChoice, Volume};
 use ferrosys::{OpenOptions, ReadPolicy};
 use ferrosys_fuzz::{drive_unreached, one_tree, seals_in_btrfs};
 use libfuzzer_sys::{fuzz_mutator, fuzz_target};
@@ -51,6 +51,22 @@ fuzz_target!(|data: &[u8]| {
                 // item bounds and the leaf packing check on the way past.
                 let _ = volume.tree(root).for_each_block(|_| true);
                 let _ = volume.tree(root).count_items();
+            }
+        }
+        // Each earlier state the superblock keeps a root of: its trees are read through a
+        // record of the ring, and blocks of it may be ones a later transaction wrote.
+        let lenient = OpenOptions::new()
+            .policy(ReadPolicy::Lenient)
+            .limits(ferrosys::Limits::new().max_file_bytes(READ_CAP));
+        for root in volume.backup_roots().unwrap_or_default() {
+            let choice = RootChoice::Generation(root.backup.tree_root_gen);
+            if let Ok(mut reader) = Reader::open_at(Cursor::new(data), &lenient, choice) {
+                if let Ok(entries) = reader.walk() {
+                    for e in &entries {
+                        let _ = reader.read_data(&e.node);
+                    }
+                }
+                let _ = reader.scan();
             }
         }
     }

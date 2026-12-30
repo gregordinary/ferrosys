@@ -98,13 +98,46 @@ pub fn open_choosing(
             reason,
         });
     }
-    if choice.newest_checkpoint && found != Family::Apfs {
+    if let Some(option) = choice.checkpoint_option()
+        && found != Family::Apfs
+    {
+        // A btrfs keeps earlier states too, by generation, so its refusal says so.
+        let reason = if found == Family::Btrfs {
+            "a checkpoint is a state an APFS container keeps, and an earlier state of a btrfs is \
+             a generation, which --generation reads"
+        } else {
+            "a checkpoint is a state an APFS container keeps, and an image of this family has \
+             none"
+        };
         return Err(Error::NotForFamily {
-            option: "--newest-checkpoint",
+            option,
             family: found.as_str(),
-            reason: "a checkpoint is a state an APFS container keeps, and an image of this family \
-                     has none",
+            reason,
         });
+    }
+    if let Some(generation) = choice.generation {
+        if found != Family::Btrfs {
+            return Err(Error::NotForFamily {
+                option: "--generation",
+                family: found.as_str(),
+                reason: "a generation is a transaction a btrfs keeps the root of, and no other \
+                         family counts its states by one",
+            });
+        }
+        let root = ferrosys::btrfs::RootChoice::Generation(generation);
+        return ferrosys::btrfs::Reader::open_at(file, options, root)
+            .map(FsReader::Btrfs)
+            .map_err(|source| match (&unclaimed, &source) {
+                (Some(unclaimed), _) => not_one(unclaimed.clone()),
+                (None, ferrosys::btrfs::ReadError::NoSuchGeneration { .. }) => Error::NoSuchState {
+                    path: path.to_string(),
+                    said: source.to_string(),
+                },
+                (None, _) => Error::Btrfs {
+                    path: path.to_string(),
+                    reason: source.into(),
+                },
+            });
     }
     if let Some(option) = choice.clock_option()
         && !matches!(found, Family::Fat | Family::ExFat)

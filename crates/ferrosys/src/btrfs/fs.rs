@@ -61,7 +61,7 @@ use super::scan::{
     Anomaly, Category, Scan, ScanReport, has_live_log, mirror_anomaly, owner_anomaly, tree_name,
     walk_anomaly,
 };
-use super::volume::{A_RECORD, Place, ReadError, TREE_BLOCK, TreeRoot, Volume};
+use super::volume::{A_RECORD, Place, ReadError, RootChoice, TREE_BLOCK, TreeRoot, Volume};
 
 mod unreached;
 pub use unreached::{Unreached, UnreachedNode, UnreachedTop};
@@ -614,7 +614,20 @@ impl<R: Read + Seek> Reader<R> {
     /// not where the filesystem says it is, and whatever a read of the entry it is linked by
     /// refuses.
     pub fn open_with(src: R, options: &OpenOptions) -> Result<Self, ReadError> {
-        let mut volume = Volume::open_with(src, options)?;
+        Self::open_at(src, options, RootChoice::AsMounted)
+    }
+
+    /// [`open_with`](Self::open_with), through the root tree `root` chooses.
+    ///
+    /// Under [`RootChoice::Generation`] the subvolumes, the files and the checksums their data
+    /// is held to are the ones the transaction of that generation left, as
+    /// [`Volume::open_at`] reads them.
+    ///
+    /// # Errors
+    ///
+    /// As [`open_with`](Self::open_with), and what [`Volume::open_at`] refuses a choice for.
+    pub fn open_at(src: R, options: &OpenOptions, root: RootChoice) -> Result<Self, ReadError> {
+        let mut volume = Volume::open_at(src, options, root)?;
         if has_live_log(&volume) {
             let log_root = volume.superblock().log_root;
             volume.pass(ReadError::LiveLogTree { log_root })?;
@@ -2073,6 +2086,9 @@ impl<R: Read + Seek> Reader<R> {
             if let Some(anomaly) = mirror_anomaly(index, state, live) {
                 scan.found.push(anomaly);
             }
+        }
+        for anomaly in self.volume.earlier_anomalies() {
+            scan.found.push(anomaly);
         }
         // A device longer than its source: the bytes past the source's end are bytes the
         // filesystem counts on and does not have. `btrfs check` 7.1 reports it as an error
@@ -5053,10 +5069,17 @@ impl<R: Read + Seek> FsTree for Reader<R> {
     fn usage(&mut self) -> Result<Usage, TreeError> {
         let sb = self.volume.superblock();
         let unit = u64::from(sb.sectorsize);
+        // An earlier root's record keeps the totals of its own transaction.
+        let (total, used) = self
+            .volume
+            .earlier_root()
+            .map_or((sb.total_bytes, sb.bytes_used), |backup| {
+                (backup.total_bytes, backup.bytes_used)
+            });
         Ok(Usage::new(
             unit,
-            sb.total_bytes / unit,
-            sb.total_bytes.saturating_sub(sb.bytes_used) / unit,
+            total / unit,
+            total.saturating_sub(used) / unit,
         ))
     }
 }

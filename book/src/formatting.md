@@ -2719,6 +2719,41 @@ anything but `Present` at the live generation. Under `ReadPolicy::Lenient`, the 
 through the copy that survived, and reports the state of every one. Use the lenient policy to
 examine a damaged filesystem.
 
+### An earlier root
+
+A superblock also keeps the roots of its last four transactions, in a ring of backup records.
+`Volume::backup_roots` lists the ones that name a root tree. For each, it says whether the top
+block of that tree reads, and whether it is the superblock's own transaction.
+
+To read the filesystem as one of those transactions left it, open with a `RootChoice`:
+
+```rust,ignore
+# extern crate ferrosys;
+use ferrosys::btrfs::{Reader, RootChoice};
+use ferrosys::{OpenOptions, ReadPolicy};
+
+let options = OpenOptions::new().policy(ReadPolicy::Lenient);
+let image = std::fs::File::open("root.img")?;
+let mut reader = Reader::open_at(image, &options, RootChoice::Generation(41))?;
+# let _ = reader.walk()?;
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+The root tree and the chunk tree are then the ones that the record names. Every other tree is the
+one that this root tree names, so files are held to the checksums of that transaction. If the
+record's chunk tree doesn't read, the reader uses the superblock's, and has that among its
+`passed_deviations`.
+
+The superblock's own generation is the same read as `RootChoice::AsMounted`. An earlier one is a
+state that a mount doesn't give you. So a strict open refuses it with `ReadError::EarlierRoot`, and
+a lenient one has it among its `passed_deviations`. A generation that no record is of is
+`ReadError::NoSuchGeneration`.
+
+A later transaction can have written over a block of an earlier state. Such a block verifies, but
+its header records a newer transaction than the pointer to it does. The reader checks that on every
+tree block, and refuses the block with `ReadError::WrongGeneration`. A lenient walk goes on without
+a block like that below a tree's root, as it does without a damaged one.
+
 ### Walking a tree
 
 Every tree in a btrfs has the same shape, so you read them all in the same way. The internal nodes

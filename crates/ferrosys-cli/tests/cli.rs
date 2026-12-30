@@ -5903,6 +5903,135 @@ fn the_newest_checkpoint_is_refused_for_a_family_that_keeps_none() {
 }
 
 #[test]
+fn a_btrfs_is_read_as_an_earlier_generation_left_it_where_one_is_asked_for() {
+    if !available("mkfs.btrfs") || !available("btrfs") {
+        return;
+    }
+    let dir = scratch();
+    let image = foreign_btrfs(&dir);
+    let path = image.to_str().expect("a text path");
+    // One more transaction, which the pinned tool commits on the image with nothing mounted and
+    // which changes no file.
+    let out = tool("btrfs")
+        .args(["filesystem", "label", path, "LATER"])
+        .output()
+        .expect("spawn btrfs");
+    assert!(out.status.success());
+    let before = (AsItWas::of(&image), std::fs::read(&image).expect("read"));
+
+    // The report lists each root the superblock keeps, and the last two transactions read.
+    let json = ok(&["inspect", "--quick", "--json", path]);
+    let json: serde_json::Value = serde_json::from_slice(&json).expect("a document");
+    let live = json["btrfs"]["superblock"]["generation"]
+        .as_u64()
+        .expect("a number");
+    assert_eq!(json["btrfs"]["superblock"]["read_generation"], live);
+    let roots = json["btrfs"]["backup_roots"].as_array().expect("a list");
+    assert_eq!(roots.len(), 4, "{roots:?}");
+    let of = |generation: u64| {
+        let found = roots.iter().find(|root| root["generation"] == generation);
+        found.unwrap_or_else(|| panic!("no root of {generation}: {roots:?}"))
+    };
+    assert_eq!(
+        (&of(live)["live"], &of(live)["reads"]),
+        (&true.into(), &true.into())
+    );
+    assert_eq!(
+        (&of(live - 1)["live"], &of(live - 1)["reads"]),
+        (&false.into(), &true.into())
+    );
+    let report = String::from_utf8(ok(&["inspect", "--quick", path])).expect("text");
+    let own = format!("generation {live}, root tree at ");
+    let lines: Vec<&str> = report
+        .lines()
+        .filter(|line| line.starts_with("Backup root "))
+        .collect();
+    assert_eq!(lines.len(), 4, "{report}");
+    let named = lines.iter().filter(|line| line.contains(&own));
+    let named: Vec<_> = named.collect();
+    assert_eq!(named.len(), 1, "{report}");
+    assert!(
+        named[0].ends_with(", reads, the superblock's own"),
+        "{report}"
+    );
+
+    // The superblock's own generation by its number is the plain read.
+    let (now, then) = (live.to_string(), (live - 1).to_string());
+    let sound = ok(&["extract", path, "--list"]);
+    let out = run(&["extract", "--strict", "--generation", &now, path, "--list"]);
+    assert_eq!((code(&out), &out.stdout), (OK, &sound));
+    assert!(out.stderr.is_empty());
+
+    // The one before it reads, says that it is an earlier state, and is refused strictly.
+    let out = run(&["extract", "--generation", &then, path, "--list"]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(code(&out), DEVIATED, "{said}");
+    assert_eq!(out.stdout, sound);
+    let earlier = format!("the filesystem is read as transaction {then} left it");
+    assert!(said.contains(&earlier), "{said}");
+    let out = run(&[
+        "extract",
+        "--generation",
+        &then,
+        path,
+        "--cat",
+        "/etc/hostname",
+    ]);
+    assert_eq!((code(&out), &out.stdout[..]), (DEVIATED, &b"hello\n"[..]));
+    let strict = run(&["extract", "--strict", "--generation", &then, path, "--list"]);
+    assert_eq!(code(&strict), IMAGE_BAD);
+    assert!(strict.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&strict.stderr).contains(&earlier));
+
+    // The report says which state it is of, with a scan and without one.
+    let out = run(&["inspect", "--generation", &then, path]);
+    assert_eq!(code(&out), IMAGE_BAD);
+    let report = String::from_utf8(out.stdout).expect("text");
+    assert!(report.contains(&earlier), "{report}");
+    let quick = ok(&["inspect", "--generation", &then, "--quick", path]);
+    for report in [report, String::from_utf8(quick).expect("text")] {
+        let read = format!("Read at generation:         {then}");
+        assert!(report.contains(&read), "{report}");
+    }
+    let json = ok(&["inspect", "--generation", &then, "--quick", "--json", path]);
+    let json: serde_json::Value = serde_json::from_slice(&json).expect("a document");
+    assert_eq!(json["btrfs"]["superblock"]["read_generation"], live - 1);
+    assert_eq!(json["btrfs"]["superblock"]["generation"], live);
+
+    // A generation it keeps no root of is a run that cannot be carried out, and names the ones
+    // it keeps. A number that is no generation is a usage error.
+    let out = run(&["extract", "--generation", "1", path, "--list"]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(code(&out), OPERATIONAL, "{said}");
+    assert!(
+        said.contains("keeps no backup root of transaction 1; it keeps those of"),
+        "{said}"
+    );
+    assert!(out.stdout.is_empty());
+    for bad in ["0", "x", "-3", "18446744073709551616"] {
+        let out = run(&["extract", "--generation", bad, path, "--list"]);
+        assert_eq!(code(&out), USAGE, "{bad}");
+    }
+    assert_eq!(AsItWas::of(&image), before.0);
+    assert!(std::fs::read(&image).expect("read") == before.1);
+}
+
+#[test]
+fn a_generation_is_refused_for_a_family_that_keeps_no_root_by_one() {
+    let dir = scratch();
+    let volumes = one_volume_per_family(&dir);
+    for volume in volumes.iter().filter(|v| v.family != "btrfs") {
+        let path = volume.image.to_str().expect("a text path");
+        for verb in [&["inspect", path][..], &["extract", path, "--list"]] {
+            let out = run(&[verb, &["--generation", "7"]].concat());
+            assert_eq!(code(&out), OPERATIONAL, "{}: {verb:?}", volume.variant);
+            let said = String::from_utf8_lossy(&out.stderr);
+            assert!(said.contains("--generation does not apply to"), "{said}");
+        }
+    }
+}
+
+#[test]
 fn a_volume_selection_is_refused_for_a_family_that_holds_one_filesystem() {
     // Choosing a volume or a snapshot is APFS's alone, and each family that holds one
     // filesystem reaches the refusal through its own open, so it is checked on every one.
@@ -14574,6 +14703,8 @@ fn every_read(family: &str, file: &str, out: &Path) -> Vec<Vec<String>> {
             read(&["inspect", "--superblock", EXT_COPY]);
         }
         "fat" => read(&["inspect", "--charset", "cp437"]),
+        // The generation before the newest of the filesystem a kernel left.
+        "btrfs" => read(&["inspect", "--generation", "9"]),
         "apfs" => {
             read(&["inspect", "--volume", "0", "--snapshot", "before"]);
             read(&["inspect", "--newest-checkpoint"]);
@@ -14633,6 +14764,7 @@ fn every_read(family: &str, file: &str, out: &Path) -> Vec<Vec<String>> {
                 extract(&["--snapshot", "before", "--list"]);
                 extract(&["--newest-checkpoint", "--to-tar", &tar]);
             }
+            "btrfs" => extract(&["--generation", "9", "--to-tar", &tar]),
             _ => {}
         }
         match family {

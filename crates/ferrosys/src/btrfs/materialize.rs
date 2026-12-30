@@ -3218,7 +3218,7 @@ fn write_filesystem<W: Write + Seek>(
         }
     }
 
-    let superblock = superblock(
+    let mut superblock = superblock(
         filesystem,
         model,
         layout,
@@ -3226,7 +3226,7 @@ fn write_filesystem<W: Write + Seek>(
         layout.volume_bytes,
         prepared.slack,
     );
-    let backup = backup_of(filesystem, &superblock);
+    superblock.backup_roots[0] = backup_of(filesystem, &superblock);
     let mut bytes = vec![0u8; SUPER_INFO_SIZE];
     for &at in &layout.superblock_mirrors {
         bytes.fill(0);
@@ -3235,7 +3235,6 @@ fn write_filesystem<W: Write + Seek>(
         // says the wrong thing about itself however well its checksum verifies.
         copy.bytenr = at;
         copy.write_to(&mut bytes);
-        backup.write_to(&mut bytes[RootBackup::offset_of(0).expect("the first of the ring")..]);
         layout.checksum.seal(&mut bytes);
         sink.write_at(at, &bytes)?;
     }
@@ -3464,6 +3463,7 @@ fn superblock(
         remap_root_generation: 0,
         remap_root_level: 0,
         sys_chunk_array: array,
+        backup_roots: [super::ondisk::RootBackup::default(); super::ondisk::NUM_BACKUP_ROOTS],
     }
 }
 

@@ -384,6 +384,22 @@ pub fn count_u32(v: &OsStr) -> Result<u32, ValueError> {
     })
 }
 
+/// A transaction's number, as a filesystem counts its transactions: a whole number from 1.
+///
+/// # Errors
+///
+/// [`ValueError::NotANumber`] if the text is not a decimal number;
+/// [`ValueError::OutOfRange`] if it is zero or does not fit in 64 bits.
+pub fn transaction(v: &OsStr) -> Result<u64, ValueError> {
+    let s = text(v).ok_or_else(|| ValueError::NotANumber(shown(v)))?;
+    match s.parse::<u64>() {
+        Ok(0) => Err(ValueError::OutOfRange(shown(v))),
+        Ok(number) => Ok(number),
+        Err(_) if is_whole_number(s) => Err(ValueError::OutOfRange(shown(v))),
+        Err(_) => Err(ValueError::NotANumber(shown(v))),
+    }
+}
+
 /// A partition's number, as its table numbers it: a whole number from 1.
 ///
 /// # Errors

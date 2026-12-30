@@ -20,6 +20,16 @@
 //! 5. Load the bootstrap array, translate the chunk root through it, and read the chunk tree —
 //!    which completes the map every read above this point goes through.
 //!
+//! # An earlier root
+//!
+//! The superblock keeps a ring of four [backup roots](ondisk::RootBackup), each the roots of
+//! the trees as one of the last transactions left them. [`Volume::open_at`] with
+//! [`RootChoice::Generation`] reads the filesystem through one of them, in step 5: the root tree
+//! and the chunk tree are the record's, and every other tree is the one that root tree names.
+//! Blocks a later transaction freed can have been written again since, and each such block is
+//! one whose header records a newer transaction than the pointer to it, which every read of a
+//! tree block checks.
+//!
 //! This module does I/O.
 
 use std::collections::BTreeMap;
@@ -38,8 +48,8 @@ use super::ChunkMap;
 use super::btree::Tree;
 use super::ondisk::{
     self, ChecksumType, Chunk, DiskKey, Header, IncompatFlags, ItemType, MAX_BLOCK_SIZE, MAX_LEVEL,
-    MIN_BLOCK_SIZE, MIRRORS, ParseError, RootItem, SUPER_INFO_SIZE, SuperBlock, holds_mirror,
-    objectid,
+    MIN_BLOCK_SIZE, MIRRORS, ParseError, RootBackup, RootItem, SUPER_INFO_SIZE, SuperBlock,
+    holds_mirror, objectid,
 };
 use super::scan::{Anomaly, Category, mirror_anomaly, owner_anomaly, tree_name};
 
@@ -243,6 +253,55 @@ impl Mirror {
     }
 }
 
+/// Which of the root trees a superblock names the filesystem is read through.
+///
+/// A superblock names the root tree of its own transaction and keeps, in its ring of
+/// [backup roots](ondisk::RootBackup), the roots of the transactions before it. A mount reads
+/// the first. The others are earlier states of the filesystem, as far as their blocks still hold
+/// what those transactions wrote.
+///
+/// ```
+/// # use ferrosys::ReadPolicy;
+/// # use ferrosys::OpenOptions;
+/// # use ferrosys::btrfs::RootChoice;
+/// // The filesystem as transaction 41 left it, read leniently: a strict open refuses an
+/// // earlier state than the one a mount reads.
+/// let options = OpenOptions::new().policy(ReadPolicy::Lenient);
+/// let choice = RootChoice::Generation(41);
+/// # let _ = (options, choice);
+/// ```
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[non_exhaustive]
+pub enum RootChoice {
+    /// The root tree the superblock names as its own: what a mount reads.
+    #[default]
+    AsMounted,
+    /// The root tree as the transaction of this generation left it.
+    ///
+    /// The superblock's own generation is the read a mount gives. An earlier one is read by the
+    /// backup root the superblock keeps of it, where it keeps one: a strict open refuses it as
+    /// [`ReadError::EarlierRoot`], and a lenient one reads it and keeps that among the
+    /// deviations it read past. A generation the superblock keeps no root of is
+    /// [`ReadError::NoSuchGeneration`] under either policy.
+    Generation(u64),
+}
+
+/// One record of the superblock's ring of backup roots that names a root tree, and whether the
+/// top block of that tree reads.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[non_exhaustive]
+pub struct BackupRoot {
+    /// Which of the ring's records it is, counted from zero.
+    pub slot: usize,
+    /// The record.
+    pub backup: RootBackup,
+    /// Whether the record is the superblock's own transaction: the state a mount reads.
+    pub live: bool,
+    /// Whether the top block of the root tree it names reads at the generation it records,
+    /// through the address space the volume is open with.
+    pub reads: bool,
+}
+
 /// Where one tree begins, and which tree it is.
 ///
 /// The superblock supplies two of these directly and the root tree supplies the rest, so this
@@ -309,9 +368,8 @@ pub struct Volume<R> {
     /// How many times a walk has gone on past a block that does not read. See
     /// [`pass_lost`](Self::pass_lost).
     lost_passed: u64,
-    /// Which blocks a walk has gone on past. Boxed: every family's reader shares one enum,
-    /// and a sound filesystem has none.
-    lost: Box<LostSaid>,
+    /// What few reads of a volume need. See [`Aside`].
+    aside: Box<Aside>,
     /// The bytes of the source that are not the medium's own, by the caller's list.
     listed: Listed,
     /// Whether the records a read rests on are held to that list. See
@@ -323,6 +381,21 @@ pub struct Volume<R> {
     /// The bytes the source holds from `base` on, measured at open through the caller's
     /// region. See [`source_bytes`](Self::source_bytes).
     source_bytes: u64,
+}
+
+/// What a volume keeps for the reads few of its callers make, behind one pointer: every
+/// family's reader shares one enum, and a sound filesystem read as it is mounted has none of
+/// this.
+#[derive(Default)]
+struct Aside {
+    /// Which blocks a walk has gone on past.
+    lost: LostSaid,
+    /// The backup root the filesystem is read through, where an earlier one than the
+    /// superblock's own was chosen. See [`Volume::earlier_root`].
+    earlier: Option<RootBackup>,
+    /// What the read keeps of the address space being the superblock's chunk tree's, where an
+    /// earlier root is read and the chunk tree its record names does not read.
+    chunks_as_mounted: Option<Anomaly>,
 }
 
 /// A tree block whose first copy failed its checks and which a lenient read took from a later
@@ -407,6 +480,29 @@ impl<R: Read + Seek> Volume<R> {
     /// filesystem's, since its bytes are not the medium's own: neither policy asks about it, and
     /// [`mirrors`](Self::mirrors) has what is there.
     pub fn open_with(src: R, options: &OpenOptions) -> Result<Self, ReadError> {
+        Self::open_at(src, options, RootChoice::AsMounted)
+    }
+
+    /// [`open_with`](Self::open_with), through the root tree `root` chooses.
+    ///
+    /// An earlier root is looked for in the ring of the newest superblock copy that verifies,
+    /// and the open is through that copy alone. The root tree and the chunk tree are read as
+    /// the backup record names them, and every other tree, the checksum tree among them, as
+    /// that root tree names it. Where the record's chunk tree does not read, the address space
+    /// is the one the superblock's chunk tree maps, and the open keeps that among the
+    /// deviations it read past. The log tree is of the superblock's own transaction, and
+    /// nothing is said of it under an earlier root.
+    ///
+    /// A block of an earlier state that a later transaction wrote again is refused as
+    /// [`ReadError::WrongGeneration`] where a read reaches it.
+    ///
+    /// # Errors
+    ///
+    /// As [`open_with`](Self::open_with). [`ReadError::NoSuchGeneration`] where
+    /// [`RootChoice::Generation`] names a generation other than the superblock's own that no
+    /// record of the ring is of, and under [`ReadPolicy::Strict`], [`ReadError::EarlierRoot`]
+    /// where it names one the ring holds.
+    pub fn open_at(src: R, options: &OpenOptions, root: RootChoice) -> Result<Self, ReadError> {
         let base = options.base;
         let mut src = Bounded::new(src, base, options.len);
         let mut found = [Mirror::Absent; MIRRORS.len()];
@@ -552,7 +648,7 @@ impl<R: Read + Seek> Volume<R> {
             let generation = candidates[chosen]
                 .as_ref()
                 .map_or(0, |(sb, _)| sb.generation);
-            match Self::through(src, options, chosen, found, &candidates, &records) {
+            match Self::through(src, (options, root), chosen, found, &candidates, &records) {
                 Ok(mut volume) => {
                     for &(index, generation) in &passed_over {
                         volume.mirrors[index] = Mirror::Unreadable { generation };
@@ -578,8 +674,10 @@ impl<R: Read + Seek> Volume<R> {
                 }
                 Err((refusal, returned)) => {
                     src = returned;
+                    // A chosen generation is looked for in the newest copy's ring alone.
                     let retry = options.policy == ReadPolicy::Lenient
                         && nth < last
+                        && root == RootChoice::AsMounted
                         && names_unreadable_trees(&refusal);
                     // The source failing is the answer whatever a newer copy was refused for:
                     // whether this copy opens was not found out.
@@ -605,7 +703,7 @@ impl<R: Read + Seek> Volume<R> {
     /// and the top of the root tree it names can be read.
     fn through(
         mut src: Bounded<R>,
-        options: &OpenOptions,
+        (options, root): (&OpenOptions, RootChoice),
         chosen: usize,
         mut found: [Mirror; MIRRORS.len()],
         candidates: &[Option<(SuperBlock, ChecksumType)>; MIRRORS.len()],
@@ -699,13 +797,18 @@ impl<R: Read + Seek> Volume<R> {
             bootstrap_conflicts: Vec::new(),
             passed: PassedDeviations::new(),
             lost_passed: 0,
-            lost: Box::default(),
+            aside: Box::default(),
             listed: Listed::of(options),
             asks: true,
             refused: Vec::new(),
             source_bytes,
         };
         if let Err(refusal) = volume.hold_superblock(MIRRORS[chosen]) {
+            return Err((refusal, volume.src));
+        }
+        if let RootChoice::Generation(generation) = root
+            && let Err(refusal) = volume.take_root_of(generation)
+        {
             return Err((refusal, volume.src));
         }
         // A device longer than its source: the bytes past the source's end are bytes the
@@ -722,7 +825,7 @@ impl<R: Read + Seek> Volume<R> {
         // The chunk tree whole, since nothing else can be found without it, and the top of
         // the root tree, which names every other: a copy that leads to neither leads nowhere.
         let root_tree = volume.root_tree();
-        let reached = volume.load_chunk_tree().and_then(|()| {
+        let reached = volume.load_address_space().and_then(|()| {
             volume
                 .read_tree_block(root_tree.bytenr, root_tree.generation)
                 .map(|_| ())
@@ -823,12 +926,24 @@ impl<R: Read + Seek> Volume<R> {
             None => format!("object {} and those after it", first.objectid),
         };
         let anomaly = Anomaly::of(fault);
+        // A block of an earlier state that a later transaction wrote again.
+        let read = self.generation();
+        let since = match fault {
+            ReadError::WrongGeneration { generation, .. } if *generation > read => {
+                format!(", so the block was written again after transaction {read}, the one read")
+            }
+            _ => String::new(),
+        };
         let block = format!(
-            "{}; the records it held, of {objects}, are left out",
+            "{}{since}; the records it held, of {objects}, are left out",
             anomaly.detail
         );
         self.lost_passed = self.lost_passed.wrapping_add(1);
-        if self.lost.said_before(logical, self.limits.max_findings) {
+        if self
+            .aside
+            .lost
+            .said_before(logical, self.limits.max_findings)
+        {
             return;
         }
         self.note(&Anomaly {
@@ -848,7 +963,7 @@ impl<R: Read + Seek> Volume<R> {
     /// past before, and what that was set to: for a pass over a whole tree after the reads
     /// that said, of each block they met, whose records it held.
     pub(super) fn say_lost_once(&mut self, once: bool) -> bool {
-        std::mem::replace(&mut self.lost.once, once)
+        std::mem::replace(&mut self.aside.lost.once, once)
     }
 
     /// The bytes of the source that are not the medium's own, by the caller's list.
@@ -1057,26 +1172,208 @@ impl<R: Read + Seek> Volume<R> {
         self.superblock.nodesize
     }
 
-    /// The root tree, whose items name every other tree.
+    /// The root tree, whose items name every other tree: the superblock's own, or the one the
+    /// [earlier root](Self::earlier_root) names where the filesystem is read through one.
     #[must_use]
     pub fn root_tree(&self) -> TreeRoot {
-        TreeRoot {
-            objectid: objectid::ROOT_TREE,
-            bytenr: self.superblock.root,
-            level: self.superblock.root_level,
-            generation: self.superblock.generation,
+        match &self.aside.earlier {
+            Some(backup) => TreeRoot {
+                objectid: objectid::ROOT_TREE,
+                bytenr: backup.tree_root,
+                level: backup.tree_root_level,
+                generation: backup.tree_root_gen,
+            },
+            None => TreeRoot {
+                objectid: objectid::ROOT_TREE,
+                bytenr: self.superblock.root,
+                level: self.superblock.root_level,
+                generation: self.superblock.generation,
+            },
         }
     }
 
-    /// The chunk tree, which the bootstrap array exists to make reachable.
+    /// The chunk tree, which the bootstrap array exists to make reachable: the superblock's
+    /// own, or the one the [earlier root](Self::earlier_root) names where the address space is
+    /// read through it.
     #[must_use]
     pub fn chunk_tree(&self) -> TreeRoot {
-        TreeRoot {
-            objectid: objectid::CHUNK_TREE,
-            bytenr: self.superblock.chunk_root,
-            level: self.superblock.chunk_root_level,
-            generation: self.superblock.chunk_root_generation,
+        match &self.aside.earlier {
+            Some(backup) if self.aside.chunks_as_mounted.is_none() => TreeRoot {
+                objectid: objectid::CHUNK_TREE,
+                bytenr: backup.chunk_root,
+                level: backup.chunk_root_level,
+                generation: backup.chunk_root_gen,
+            },
+            _ => TreeRoot {
+                objectid: objectid::CHUNK_TREE,
+                bytenr: self.superblock.chunk_root,
+                level: self.superblock.chunk_root_level,
+                generation: self.superblock.chunk_root_generation,
+            },
         }
+    }
+
+    /// The backup root the filesystem is read through, where [`open_at`](Self::open_at) chose
+    /// an earlier one than the superblock's own; [`None`] where it is read as a mount reads it.
+    #[must_use]
+    pub fn earlier_root(&self) -> Option<&RootBackup> {
+        self.aside.earlier.as_ref()
+    }
+
+    /// The generation of the root tree the filesystem is read through: the superblock's own, or
+    /// the [earlier root](Self::earlier_root)'s.
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.root_tree().generation
+    }
+
+    /// Whether the address space is the one the superblock's chunk tree maps while the
+    /// filesystem is read through an [earlier root](Self::earlier_root): the chunk tree that
+    /// root's record names does not read.
+    #[must_use]
+    pub fn chunks_as_mounted(&self) -> bool {
+        self.aside.chunks_as_mounted.is_some()
+    }
+
+    /// What a scan says of the root tree the filesystem is read through, where it is an
+    /// earlier one than the superblock's own.
+    pub(super) fn earlier_anomalies(&self) -> Vec<Anomaly> {
+        let Some(backup) = &self.aside.earlier else {
+            return Vec::new();
+        };
+        let earlier = Anomaly::of(&ReadError::EarlierRoot {
+            generation: backup.tree_root_gen,
+            live: self.superblock.generation,
+        });
+        let chunks = self.aside.chunks_as_mounted.clone();
+        std::iter::once(earlier).chain(chunks).collect()
+    }
+
+    /// Every record of the superblock's ring that names a root tree, in slot order, and whether
+    /// the top block of that tree reads.
+    ///
+    /// A record never written is zeros and is left out. Asking reads up to one tree block for
+    /// each record and keeps nothing: what a block fails is no deviation of the read in
+    /// progress.
+    ///
+    /// # Errors
+    ///
+    /// [`ReadError::Io`] where the source fails other than by ending.
+    pub fn backup_roots(&mut self) -> Result<Vec<BackupRoot>, ReadError> {
+        let live = self.superblock.generation;
+        let ring = self.superblock.backup_roots;
+        let mut held = Vec::with_capacity(ring.len());
+        for (slot, backup) in ring.into_iter().enumerate() {
+            if backup.tree_root == 0 {
+                continue;
+            }
+            let reads = match self.probe(backup.tree_root, backup.tree_root_gen) {
+                Ok(()) => true,
+                Err(fault @ ReadError::Io { .. }) => return Err(fault),
+                Err(_) => false,
+            };
+            held.push(BackupRoot {
+                slot,
+                backup,
+                live: backup.tree_root_gen == live,
+                reads,
+            });
+        }
+        Ok(held)
+    }
+
+    /// Whether any copy of the tree block at `logical` reads at `generation`, leaving the
+    /// cache, the deviations kept and the account of the listed ranges as they are.
+    fn probe(&mut self, logical: u64, generation: u64) -> Result<(), ReadError> {
+        let len = u64::from(self.superblock.nodesize);
+        let mut first = None;
+        for place in self.chunks.copies_of(logical, len)? {
+            match self.read_copy(logical, place, len, Some(generation)) {
+                Ok(_) => return Ok(()),
+                Err(fault @ ReadError::Io { .. }) => return Err(fault),
+                Err(fault) => {
+                    first.get_or_insert(fault);
+                }
+            }
+        }
+        Err(first.unwrap_or(ReadError::UnmappedLogical { logical, len }))
+    }
+
+    /// Read the filesystem through the root tree transaction `generation` left, where that is
+    /// an earlier one than the superblock's own.
+    fn take_root_of(&mut self, generation: u64) -> Result<(), ReadError> {
+        let live = self.superblock.generation;
+        if generation == live {
+            return Ok(());
+        }
+        let earlier = |backup: &&RootBackup| backup.tree_root != 0 && backup.tree_root_gen < live;
+        let ring = self.superblock.backup_roots;
+        let Some(backup) = ring
+            .iter()
+            .filter(earlier)
+            .find(|backup| backup.tree_root_gen == generation)
+        else {
+            let mut held: Vec<u64> = ring
+                .iter()
+                .filter(earlier)
+                .map(|backup| backup.tree_root_gen)
+                .collect();
+            held.sort_unstable();
+            held.dedup();
+            return Err(ReadError::NoSuchGeneration {
+                generation,
+                live,
+                held,
+            });
+        };
+        self.pass(ReadError::EarlierRoot { generation, live })?;
+        self.aside.earlier = Some(*backup);
+        Ok(())
+    }
+
+    /// The whole address space: the chunk tree read through the bootstrap map. Where an
+    /// [earlier root](Self::earlier_root) names a chunk tree that does not read, the superblock's
+    /// own is read in its place, and the read keeps that.
+    fn load_address_space(&mut self) -> Result<(), ReadError> {
+        let fault = match self.load_chunk_tree() {
+            Err(fault) => fault,
+            Ok(()) => return Ok(()),
+        };
+        let Some(backup) = self.aside.earlier.as_ref().copied() else {
+            return Err(fault);
+        };
+        // The source failing is the answer, whatever another tree would have read.
+        if matches!(fault, ReadError::Io { .. }) {
+            return Err(fault);
+        }
+        // From the bootstrap again: a chunk tree that failed part way has added what it read.
+        let bootstrap = self
+            .superblock
+            .sys_chunk_bytes()
+            .ok_or(ReadError::BadBootstrap {
+                at: 0,
+                fault: "the recorded length of the bootstrap array is longer than the array",
+            })?;
+        let (devid, device) = (
+            self.superblock.dev_item.devid,
+            self.superblock.dev_item.total_bytes,
+        );
+        self.chunks = ChunkMap::from_bootstrap(bootstrap, devid, device)?;
+        self.bootstrap_conflicts.clear();
+        let kept = Anomaly {
+            category: Category::ChunkMap,
+            severity: Severity::Integrity,
+            tree: Some(objectid::CHUNK_TREE),
+            logical: Some(backup.chunk_root),
+            detail: format!(
+                "the chunk tree transaction {} left does not read ({fault}), and the address \
+                 space is read as the superblock's chunk tree maps it",
+                backup.tree_root_gen
+            ),
+        };
+        self.note(&kept);
+        self.aside.chunks_as_mounted = Some(kept);
+        self.load_chunk_tree()
     }
 
     /// Every tree the filesystem has.
@@ -1895,6 +2192,20 @@ fn check_readable(sb: &SuperBlock) -> Result<(), ReadError> {
     Ok(())
 }
 
+/// What [`ReadError::NoSuchGeneration`] says of the earlier transactions a superblock keeps a
+/// root of.
+fn kept(held: &[u64]) -> String {
+    let listed: Vec<String> = held.iter().map(u64::to_string).collect();
+    match listed.as_slice() {
+        [] => "; it keeps none of an earlier one".to_string(),
+        [one] => format!("; it keeps that of transaction {one}"),
+        [most @ .., last] => format!(
+            "; it keeps those of transactions {} and {last}",
+            most.join(", ")
+        ),
+    }
+}
+
 /// Whether `fault` is a verdict on the one copy of a tree block it was met at, so that another
 /// copy of the same block may still be the block.
 ///
@@ -2102,6 +2413,38 @@ pub enum ReadError {
         device: u64,
         /// How many the source holds from where the filesystem begins.
         held: u64,
+    },
+    /// The filesystem is read through an earlier root than the superblock's own, and the read is
+    /// a strict one.
+    ///
+    /// The superblock keeps the roots of the transactions before its own in its ring of backup
+    /// roots. One of them is an earlier state of the filesystem, which a mount does not read, and
+    /// blocks of it can have been written again since. A strict read refuses it; a lenient one
+    /// reads it and keeps this among the deviations it read past.
+    #[error(
+        "the filesystem is read as transaction {generation} left it, by the backup root the \
+         superblock keeps of it, and its newest state is transaction {live}'s"
+    )]
+    #[non_exhaustive]
+    EarlierRoot {
+        /// The transaction whose root tree is read.
+        generation: u64,
+        /// The superblock's own transaction.
+        live: u64,
+    },
+    /// The superblock keeps no backup root of the transaction a read was asked for.
+    #[error(
+        "the superblock, at transaction {live}, keeps no backup root of transaction \
+         {generation}{}", kept(.held)
+    )]
+    #[non_exhaustive]
+    NoSuchGeneration {
+        /// The transaction asked for.
+        generation: u64,
+        /// The superblock's own transaction.
+        live: u64,
+        /// The earlier transactions it keeps a root of, ascending.
+        held: Vec<u64>,
     },
     /// A tree block was written by another transaction than the one its root item or its
     /// parent's pointer records for it.
@@ -2726,6 +3069,7 @@ mod tests {
             remap_root_generation: 0,
             remap_root_level: 0,
             sys_chunk_array: [0; ondisk::SYS_CHUNK_ARRAY_SIZE],
+            backup_roots: [ondisk::RootBackup::default(); ondisk::NUM_BACKUP_ROOTS],
         };
         sb.sys_chunk_array_size = 0;
         sb
@@ -3335,5 +3679,451 @@ mod tests {
         // neither refused nor recorded.
         let clean = Volume::open(Forge::new().source()).expect("the forged filesystem");
         assert!(clean.bootstrap_conflicts().is_empty());
+    }
+
+    use crate::btrfs::Reader;
+    use crate::btrfs::forge::{
+        CHUNK_LENGTH, CHUNK_PHYSICAL, FIRST_FREE_AT, GENERATION, LATER, LATER_ROOT_TREE_AT,
+        NODE_SIZE, Sparse, chunk_item, leaf, node,
+    };
+
+    fn lenient() -> OpenOptions {
+        OpenOptions::new().policy(ReadPolicy::Lenient)
+    }
+
+    /// Every path a walk of the filesystem gives, the root's first.
+    fn paths(reader: &mut Reader<Sparse>) -> Vec<String> {
+        let walked = reader.walk().expect("the tree walks");
+        let text = |entry: crate::btrfs::WalkEntry| String::from_utf8(entry.path);
+        walked
+            .into_iter()
+            .map(|entry| text(entry).expect("the fixtures' names are text"))
+            .collect()
+    }
+
+    /// What a read has gone on past, as text.
+    fn kept(volume: &Volume<Sparse>) -> Vec<String> {
+        let findings = volume.passed_deviations().findings().iter();
+        findings.map(|finding| finding.detail.clone()).collect()
+    }
+
+    /// What the first transaction of [`Forge::with_history`] left, and what the second did.
+    const FIRST_TREE: [&str; 6] = ["", "/hello.txt", "/big", "/link", "/sub", "/sub/inner"];
+    const LATER_TREE: [&str; 3] = ["", "/hello.txt", "/new"];
+
+    #[test]
+    fn a_superblock_keeps_the_roots_of_the_transactions_before_its_own() {
+        let forge = Forge::with_history();
+        let mut volume = Volume::open(forge.source()).expect("the newest state opens strictly");
+        let held = volume.backup_roots().expect("the source reads");
+        let said: Vec<_> = held
+            .iter()
+            .map(|root| (root.slot, root.backup.tree_root_gen, root.live, root.reads))
+            .collect();
+        // Two records were written and two are zeros, which are no record.
+        assert_eq!(said, [(0, GENERATION, false, true), (1, LATER, true, true)]);
+        assert_eq!(held[0].backup.tree_root, ROOT_TREE_AT);
+        assert_eq!(held[1].backup.tree_root, LATER_ROOT_TREE_AT);
+
+        // A root tree whose top block does not read is said not to, and asking keeps nothing.
+        let mut damaged = Forge::with_history();
+        damaged.break_checksum(ROOT_TREE_AT);
+        let mut volume = Volume::open(damaged.source()).expect("the newest state opens strictly");
+        let held = volume.backup_roots().expect("the source reads");
+        assert_eq!(
+            held.iter().map(|root| root.reads).collect::<Vec<_>>(),
+            [false, true]
+        );
+        assert!(volume.passed_deviations().is_empty());
+        assert!(volume.read_through().is_empty());
+
+        // One written at another transaction than the record says is not the record's tree.
+        let mut restamped = Forge::with_history();
+        restamped.stamp(ROOT_TREE_AT, LATER);
+        let mut volume = Volume::open(restamped.source()).expect("the newest state opens");
+        let held = volume.backup_roots().expect("the source reads");
+        assert!(!held[0].reads && held[1].reads);
+    }
+
+    #[test]
+    fn a_filesystem_is_read_as_an_earlier_transaction_left_it_where_one_is_chosen() {
+        let forge = Forge::with_history();
+        let open = |options: &OpenOptions, root| Reader::open_at(forge.source(), options, root);
+
+        // What a mount reads, and the superblock's own generation by its number, are one read.
+        let mut plain = Reader::open(forge.source()).expect("the newest state opens strictly");
+        assert_eq!(paths(&mut plain), LATER_TREE);
+        let own = RootChoice::Generation(LATER);
+        let mut by_number = open(&OpenOptions::new(), own).expect("the same read, strictly");
+        assert_eq!(paths(&mut by_number), LATER_TREE);
+        assert!(by_number.volume().earlier_root().is_none());
+        assert!(by_number.volume().passed_deviations().is_empty());
+        assert_eq!(by_number.volume().generation(), LATER);
+        let as_mounted = RootChoice::AsMounted;
+        let mut named = open(&OpenOptions::new(), as_mounted).expect("the same read");
+        assert_eq!(paths(&mut named), LATER_TREE);
+
+        // The transaction before it: the files it deleted are there, and the one it made is not.
+        let earlier = RootChoice::Generation(GENERATION);
+        let mut reader = open(&lenient(), earlier).expect("a lenient read opens it");
+        assert_eq!(paths(&mut reader), FIRST_TREE);
+        assert_eq!(reader.volume().generation(), GENERATION);
+        assert_eq!(reader.volume().root_tree().bytenr, ROOT_TREE_AT);
+        assert!(!reader.volume().chunks_as_mounted());
+        let big = reader.lookup(b"/big").expect("the deleted file");
+        assert_eq!(
+            reader
+                .read_data(&big)
+                .expect("its content, held to its checksums"),
+            [crate::btrfs::forge::DATA_BYTE; 4096]
+        );
+        let said = format!(
+            "the filesystem is read as transaction {GENERATION} left it, by the backup root the \
+             superblock keeps of it, and its newest state is transaction {LATER}'s"
+        );
+        assert_eq!(kept(reader.volume()), std::slice::from_ref(&said));
+        // The totals are that transaction's.
+        let usage = crate::tree::FsTree::usage(&mut reader).expect("the usage");
+        let later = crate::tree::FsTree::usage(&mut plain).expect("the usage");
+        assert_eq!(usage.free, later.free + 1);
+        // A scan says the same of what it reads.
+        let report = reader.scan();
+        let scanned: Vec<_> = report
+            .anomalies()
+            .iter()
+            .map(|f| f.detail.clone())
+            .collect();
+        assert_eq!(scanned, std::slice::from_ref(&said), "{scanned:?}");
+
+        // The record gives the height of its root tree too.
+        let mut taller = Forge::with_history();
+        let below = FIRST_FREE_AT + 24 * NODE_SIZE as u64;
+        let first = taller
+            .source()
+            .read_at(taller.physical(ROOT_TREE_AT), NODE_SIZE);
+        taller.block(below, &first);
+        taller.amend(below, |block| {
+            let mut header = Header::read_from(block).expect("a header");
+            header.bytenr = below;
+            header.write_to(block);
+        });
+        let lowest = DiskKey::new(objectid::FS_TREE, ItemType::ROOT_ITEM, 0);
+        taller.block(
+            ROOT_TREE_AT,
+            &node(ROOT_TREE_AT, objectid::ROOT_TREE, 1, &[(lowest, below)]),
+        );
+        taller.amend_superblock(0, |sb| sb.backup_roots[0].tree_root_level = 1);
+        let mut reader = Reader::open_at(taller.source(), &lenient(), earlier).expect("it opens");
+        assert_eq!(reader.volume().root_tree().level, 1);
+        assert_eq!(paths(&mut reader), FIRST_TREE);
+
+        // A strict read answers for the state a mount reads and no other.
+        let refused = open(&OpenOptions::new(), earlier)
+            .map(|_| ())
+            .expect_err("strict");
+        assert!(
+            matches!(refused, ReadError::EarlierRoot { generation, live }
+                if generation == GENERATION && live == LATER),
+            "{refused:?}"
+        );
+        assert_eq!(refused.to_string(), said);
+    }
+
+    #[test]
+    fn a_generation_the_superblock_keeps_no_root_of_is_refused_by_name() {
+        let mut forge = Forge::with_history();
+        for policy in [ReadPolicy::Strict, ReadPolicy::Lenient] {
+            let options = OpenOptions::new().policy(policy);
+            for asked in [1, GENERATION - 1, LATER + 1, u64::MAX] {
+                let refused =
+                    Volume::open_at(forge.source(), &options, RootChoice::Generation(asked))
+                        .map(|_| ())
+                        .expect_err("no record is of it");
+                assert!(
+                    matches!(&refused, ReadError::NoSuchGeneration { generation, live, held }
+                        if *generation == asked && *live == LATER && held == &[GENERATION]),
+                    "{refused:?}"
+                );
+            }
+        }
+        let asked = RootChoice::Generation(7);
+        let refused = Volume::open_at(forge.source(), &lenient(), asked).map(|_| ());
+        assert_eq!(
+            refused.expect_err("no record is of it").to_string(),
+            "the superblock, at transaction 9, keeps no backup root of transaction 7; it keeps \
+             that of transaction 8"
+        );
+
+        // A record of a later transaction than the superblock's own is no state of it, and
+        // neither is one naming no root tree.
+        forge.amend_superblock(0, |sb| {
+            sb.backup_roots[2] = sb.backup_roots[0];
+            sb.backup_roots[2].tree_root_gen = LATER + 5;
+            sb.backup_roots[3] = sb.backup_roots[0];
+            sb.backup_roots[3].tree_root_gen = 3;
+            sb.backup_roots[3].tree_root = 0;
+            sb.backup_roots[0].tree_root_gen = 6;
+        });
+        for asked in [LATER + 5, 3] {
+            let refused =
+                Volume::open_at(forge.source(), &lenient(), RootChoice::Generation(asked))
+                    .map(|_| ())
+                    .expect_err("no state of the filesystem");
+            assert!(
+                matches!(&refused, ReadError::NoSuchGeneration { held, .. } if held == &[6]),
+                "{refused:?}"
+            );
+        }
+        // The ones it keeps are named in order, each once.
+        forge.amend_superblock(0, |sb| {
+            sb.backup_roots[2] = sb.backup_roots[0];
+            sb.backup_roots[2].tree_root_gen = 4;
+            sb.backup_roots[3] = sb.backup_roots[0];
+        });
+        let refused = Volume::open_at(forge.source(), &lenient(), RootChoice::Generation(5))
+            .map(|_| ())
+            .expect_err("no record is of it");
+        assert!(
+            matches!(&refused, ReadError::NoSuchGeneration { held, .. } if held == &[4, 6]),
+            "{refused:?}"
+        );
+        let none = |held: &[u64]| ReadError::NoSuchGeneration {
+            generation: 4,
+            live: 9,
+            held: held.to_vec(),
+        };
+        assert!(
+            none(&[])
+                .to_string()
+                .ends_with("; it keeps none of an earlier one")
+        );
+        assert!(
+            none(&[5, 6, 8])
+                .to_string()
+                .ends_with("; it keeps those of transactions 5, 6 and 8")
+        );
+    }
+
+    #[test]
+    fn an_earlier_root_whose_blocks_were_written_again_is_refused_where_a_read_reaches_them() {
+        // The second transaction wrote over the first's root tree: the address holds a block
+        // of the later one, which verifies and is not the tree the record names.
+        let mut forge = Forge::with_history();
+        forge.stamp(ROOT_TREE_AT, LATER);
+        let earlier = RootChoice::Generation(GENERATION);
+        let refused = Volume::open_at(forge.source(), &lenient(), earlier).map(|_| ());
+        assert!(
+            matches!(
+                refused,
+                Err(ReadError::WrongGeneration { logical, generation, expected })
+                    if logical == ROOT_TREE_AT && generation == LATER && expected == GENERATION
+            ),
+            "{refused:?}"
+        );
+        // The newest state is no worse for it.
+        Volume::open(forge.source()).expect("the newest state opens strictly");
+    }
+
+    #[test]
+    fn an_earlier_roots_address_space_is_its_own_chunk_tree_where_that_reads() {
+        // The record's chunk tree is read where it reads.
+        let forge = Forge::with_history();
+        let earlier = RootChoice::Generation(GENERATION);
+        let volume = Volume::open_at(forge.source(), &lenient(), earlier).expect("it opens");
+        assert_eq!(volume.chunk_tree().bytenr, CHUNK_TREE_AT);
+        assert!(!volume.chunks_as_mounted());
+
+        // Where it names one that does not, the superblock's is the address space, and the
+        // read keeps that.
+        let lost = FIRST_FREE_AT + 20 * NODE_SIZE as u64;
+        let mut forge = Forge::with_history();
+        forge.amend_superblock(0, |sb| {
+            sb.backup_roots[0].chunk_root = lost;
+            sb.backup_roots[0].chunk_root_gen = GENERATION - 1;
+        });
+        let mut reader = Reader::open_at(forge.source(), &lenient(), earlier).expect("it opens");
+        assert!(reader.volume().chunks_as_mounted());
+        assert_eq!(reader.volume().chunk_tree().bytenr, CHUNK_TREE_AT);
+        assert_eq!(reader.volume().chunk_map().len(), 1);
+        assert_eq!(paths(&mut reader), FIRST_TREE);
+        let said = kept(reader.volume());
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert_eq!(
+            said[1],
+            format!(
+                "the chunk tree transaction {GENERATION} left does not read (tree block at \
+                 {lost}: the checksum does not cover it), and the address space is read as the \
+                 superblock's chunk tree maps it"
+            )
+        );
+        let report = reader.scan();
+        let scanned: Vec<_> = report
+            .anomalies()
+            .iter()
+            .map(|f| f.detail.clone())
+            .collect();
+        assert_eq!(scanned, said);
+
+        // A record naming the superblock's own chunk tree has no other to fall back to.
+        let mut forge = Forge::with_history();
+        forge.break_checksum(CHUNK_TREE_AT);
+        let refused = Volume::open_at(forge.source(), &lenient(), earlier).map(|_| ());
+        assert!(
+            matches!(refused, Err(ReadError::BadChecksum { .. })),
+            "{refused:?}"
+        );
+
+        // A chunk tree that reads and maps one address twice has added a chunk by the time it
+        // is refused. The address space is the superblock's alone all the same.
+        let twice = FIRST_FREE_AT + 21 * NODE_SIZE as u64;
+        let (far, len) = (8 << 20, 64 << 10);
+        let records = [
+            chunk_item(CHUNK_LOGICAL, CHUNK_LENGTH, CHUNK_PHYSICAL),
+            chunk_item(far, len, 512 << 10),
+            chunk_item(far + len / 2, len, 640 << 10),
+        ];
+        let mut forge = Forge::with_history();
+        forge.block(twice, &leaf(twice, objectid::CHUNK_TREE, &records));
+        forge.amend_superblock(0, |sb| sb.backup_roots[0].chunk_root = twice);
+        let mut reader = Reader::open_at(forge.source(), &lenient(), earlier).expect("it opens");
+        assert!(reader.volume().chunks_as_mounted());
+        assert_eq!(reader.volume().chunk_map().len(), 1);
+        assert_eq!(paths(&mut reader), FIRST_TREE);
+        // The control: without the record that overlaps, that chunk tree is the address space,
+        // at the height and the transaction the record gives for it.
+        let below = twice + NODE_SIZE as u64;
+        forge.block(below, &leaf(below, objectid::CHUNK_TREE, &records[..2]));
+        let top = node(twice, objectid::CHUNK_TREE, 1, &[(records[0].0, below)]);
+        forge.block(twice, &top);
+        forge.stamp(twice, GENERATION - 1);
+        forge.amend_superblock(0, |sb| {
+            sb.backup_roots[0].chunk_root_gen = GENERATION - 1;
+            sb.backup_roots[0].chunk_root_level = 1;
+        });
+        let reader = Reader::open_at(forge.source(), &lenient(), earlier).expect("it opens");
+        assert!(!reader.volume().chunks_as_mounted());
+        assert_eq!(reader.volume().chunk_tree().bytenr, twice);
+        assert_eq!(reader.volume().chunk_map().len(), 2);
+    }
+
+    /// A source that fails every read reaching the byte at `at`.
+    struct FailsAt {
+        inner: Sparse,
+        at: u64,
+    }
+
+    impl Read for FailsAt {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let from = self.inner.stream_position()?;
+            if (from..from + buf.len() as u64).contains(&self.at) {
+                return Err(std::io::Error::other("the medium fails here"));
+            }
+            self.inner.read(buf)
+        }
+    }
+
+    impl Seek for FailsAt {
+        fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(to)
+        }
+    }
+
+    #[test]
+    fn a_source_that_fails_under_an_earlier_chunk_tree_is_the_answer() {
+        // The chunk tree the record names is one the source fails at. Whether it reads was not
+        // found out, so the superblock's is not read in its place.
+        let lost = FIRST_FREE_AT + 20 * NODE_SIZE as u64;
+        let mut forge = Forge::with_history();
+        forge.amend_superblock(0, |sb| sb.backup_roots[0].chunk_root = lost);
+        let earlier = RootChoice::Generation(GENERATION);
+        let failing = FailsAt {
+            inner: forge.source(),
+            at: forge.physical(lost) + 100,
+        };
+        let refused = Volume::open_at(failing, &lenient(), earlier).map(|_| ());
+        assert!(matches!(refused, Err(ReadError::Io { .. })), "{refused:?}");
+        // The control: the same record over a source that does not fail falls back.
+        let opened = Volume::open_at(forge.source(), &lenient(), earlier).expect("it opens");
+        assert!(opened.chunks_as_mounted());
+    }
+
+    #[test]
+    fn a_log_tree_is_of_the_newest_transaction_and_says_nothing_of_an_earlier_root() {
+        let mut forge = Forge::with_history();
+        forge.amend_superblock(0, |sb| sb.log_root = FIRST_FREE_AT + 30 * NODE_SIZE as u64);
+        let plain = Reader::open_with(forge.source(), &lenient()).expect("it opens");
+        let said = kept(plain.volume());
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains("holds a log tree"), "{said:?}");
+
+        let earlier = RootChoice::Generation(GENERATION);
+        let mut reader = Reader::open_at(forge.source(), &lenient(), earlier).expect("it opens");
+        let said = kept(reader.volume());
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(
+            said[0].starts_with("the filesystem is read as transaction"),
+            "{said:?}"
+        );
+        let report = reader.scan();
+        assert_eq!(report.anomalies().len(), 1, "{:?}", report.anomalies());
+    }
+
+    #[test]
+    fn a_chosen_generation_is_read_through_the_newest_copy_of_the_superblock_alone() {
+        // The newest copy names a root that does not read, and the first copy names one that
+        // does. A read of what a mount reads takes the first copy. One asked for the newest
+        // copy's generation by its number is asked for that state, and it does not read.
+        let mut forge = Forge::of_size(TWO_MIRRORS);
+        forge.amend_superblock(1, |sb| {
+            sb.generation = 99;
+            sb.root = CHUNK_LOGICAL;
+        });
+        Volume::open_with(forge.source(), &lenient()).expect("the first copy reads");
+        let refused = Volume::open_at(forge.source(), &lenient(), RootChoice::Generation(99));
+        assert!(
+            matches!(refused.map(|_| ()), Err(ReadError::WrongGeneration { .. })),
+            "the state asked for does not read"
+        );
+        // And the first copy's generation is not one the newest copy keeps a root of.
+        let refused = Volume::open_at(
+            forge.source(),
+            &lenient(),
+            RootChoice::Generation(GENERATION),
+        );
+        assert!(
+            matches!(
+                refused.map(|_| ()),
+                Err(ReadError::NoSuchGeneration { live: 99, .. })
+            ),
+            "the ring asked is the newest copy's"
+        );
+
+        // Each copy keeps a root of one earlier transaction: the newest copy's does not read,
+        // and the first copy's does. The one asked for is the newest copy's.
+        let record = |tree_root| RootBackup {
+            tree_root,
+            tree_root_gen: GENERATION,
+            chunk_root: CHUNK_TREE_AT,
+            chunk_root_gen: GENERATION,
+            ..RootBackup::default()
+        };
+        forge.amend_superblock(1, |sb| {
+            sb.backup_roots[0] = record(CHUNK_LOGICAL + (60 << 12))
+        });
+        forge.amend_superblock(0, |sb| {
+            sb.generation = LATER;
+            sb.backup_roots[0] = record(ROOT_TREE_AT);
+        });
+        let asked = RootChoice::Generation(GENERATION);
+        let refused = Volume::open_at(forge.source(), &lenient(), asked).map(|_| ());
+        assert!(
+            matches!(refused, Err(ReadError::BadChecksum { .. })),
+            "{refused:?}"
+        );
+        // The control: with the newest copy gone, the first copy's record is the one read.
+        forge.erase_superblock(1);
+        let opened = Volume::open_at(forge.source(), &lenient(), asked).expect("it opens");
+        assert_eq!(opened.root_tree().bytenr, ROOT_TREE_AT);
+        assert_eq!(opened.superblock().generation, LATER);
     }
 }

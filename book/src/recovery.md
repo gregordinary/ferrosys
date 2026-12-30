@@ -231,6 +231,16 @@ another of its records in the block is named too, with zeros for content that th
 The run stops, with 4, only if nothing leads to the root directory without the block. The top of a
 tree is one such block.
 
+A btrfs also keeps the roots of its last four transactions, and `inspect` lists them by generation.
+If the newest state doesn't read, try the one before it:
+
+```console
+ferrosys extract disk.img --generation 11 --to-tar earlier.tar
+```
+
+That state is older, so files made after it are missing, and files deleted after it are back. See
+[An earlier state of a btrfs](./cli.md#an-earlier-state-of-a-btrfs-and---generation).
+
 ## 5. Find out what is lost
 
 On ext, the names of files can be left when the files themselves are lost. `--lost-names` lists them:
@@ -267,6 +277,7 @@ The options don't all give you the same certainty:
 | `--unreached` | Whole files, some without a name | Each file's inode was checked. Its content was checked only on btrfs |
 | `--deleted` | Deleted files that can be partly overwritten | Presumed from where each file began |
 | `--newest-checkpoint` | A state that macOS doesn't mount | The records that lead to a file were checked, and its content was not |
+| `--generation` | An earlier state of a btrfs | Checked as the newest state is. A block written over since is left out and named |
 | `--lost-names` | Names, and no content | Not checked, and some can be from long ago |
 
 The exit status tells you whether to look at the standard error:

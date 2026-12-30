@@ -333,6 +333,25 @@ pub enum Error {
         #[source]
         source: ReadError,
     },
+    /// A btrfs was opened through the root tree `--generation` names, and refused, in the words
+    /// and the class any other open refuses it in.
+    #[error("{path}: btrfs image refused: {}", refusal(.reason))]
+    Btrfs {
+        /// The file that was opened.
+        path: String,
+        /// What the filesystem refused.
+        reason: TreeError,
+    },
+    /// `--generation` names a transaction a btrfs keeps no root of, or `--checkpoint` one an
+    /// APFS container keeps no whole checkpoint of, which says nothing of the state the image
+    /// does hold.
+    #[error("{path}: {said}")]
+    NoSuchState {
+        /// The file that was opened.
+        path: String,
+        /// What the image keeps in its place.
+        said: String,
+    },
     /// `--superblock` names a byte that holds no copy of the filesystem's superblock, which says
     /// nothing of a filesystem the image may hold.
     #[error("{path}: {source}")]
@@ -825,6 +844,7 @@ impl Error {
             } => read_verdict(reason),
             Error::Apfs { source, .. } => read_verdict(&TreeError::from(source.clone())),
             Error::Ext { source, .. } => read_verdict(&TreeError::from(source.clone())),
+            Error::Btrfs { reason, .. } => read_verdict(reason),
             Error::Fat { source, .. } => read_verdict(&TreeError::from(source.clone())),
             Error::ExFat { source, .. } => read_verdict(&TreeError::from(source.clone())),
             // What this build cannot read is a command it cannot carry out, as `e2fsck`
@@ -907,6 +927,7 @@ impl Error {
             | Error::NotForFamily { .. }
             | Error::NoSuchVolume { .. }
             | Error::NoSuchSnapshot { .. }
+            | Error::NoSuchState { .. }
             | Error::AmbiguousVolume { .. }
             | Error::NoVolume { .. }
             | Error::UnsupportedFamily
@@ -1004,6 +1025,7 @@ impl Error {
             } => refuses(reason),
             Error::Apfs { source, .. } => refuses(&TreeError::from(source.clone())),
             Error::Ext { source, .. } => refuses(&TreeError::from(source.clone())),
+            Error::Btrfs { reason, .. } => refuses(reason),
             Error::Fat { source, .. } => refuses(&TreeError::from(source.clone())),
             Error::ExFat { source, .. } => refuses(&TreeError::from(source.clone())),
             // What a read refused after the open, for the bytes it met: a lenient read of the
@@ -1027,6 +1049,7 @@ impl Error {
             } => unsupported(reason),
             Error::Apfs { source, .. } => unsupported(&TreeError::from(source.clone())),
             Error::Ext { source, .. } => unsupported(&TreeError::from(source.clone())),
+            Error::Btrfs { reason, .. } => unsupported(reason),
             Error::Fat { source, .. } => unsupported(&TreeError::from(source.clone())),
             Error::ExFat { source, .. } => unsupported(&TreeError::from(source.clone())),
             Error::Unsupported(_) => true,
@@ -1039,6 +1062,7 @@ impl Error {
         match self {
             Error::NotAFilesystem { source, .. } => source.to_string(),
             Error::Ext { source, .. } => refusal(&TreeError::from(source.clone())),
+            Error::Btrfs { reason, .. } => refusal(reason),
             Error::Fat { source, .. } => refusal(&TreeError::from(source.clone())),
             Error::ExFat { source, .. } => refusal(&TreeError::from(source.clone())),
             Error::Apfs { source, .. } => refusal(&TreeError::from(source.clone())),
@@ -1829,6 +1853,10 @@ options:
                        not read through the space manager, the reaper or a free queue, so
                        damage there costs none; a damaged object map leaves none to read.
                        The report says so where macOS does not load the one read
+  --generation N       (btrfs) report on the filesystem as transaction N left it, by the backup
+                       root the superblock keeps of it. A report lists each root it keeps,
+                       by generation, and whether the top of its tree reads. A block of an
+                       earlier state that was written again since is one the scan names
   --threads N          the most threads to work on at once: 1 for one alone. As many as the
                        system offers without it. --data digests the file data of a btrfs
                        checksummed in sha256 or blake2b on them. The report is the same for
@@ -2099,6 +2127,12 @@ options:
                        damage there costs none; a damaged object map leaves none to read.
                        A run at one macOS does not load says so and exits 1, and
                        --strict refuses it
+  --generation N       (btrfs) read the filesystem as transaction N left it, by the backup
+                       root the superblock keeps of it, which `inspect` lists. That state
+                       holds what was deleted since and lacks what was made since. A block
+                       of it that was written again since is left out with the records it
+                       held, and the standard error names it. A run at an earlier state
+                       than the newest says so and exits 1, and --strict refuses it
   --force              with --manifest FILE, replace a file already there once the manifest
                        is whole. Where FILE is a link, the file it leads to is replaced
   --deleted            (fat, exfat) read the entries the volume holds for what was deleted

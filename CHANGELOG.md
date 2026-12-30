@@ -65,6 +65,18 @@ together, with `ferrosys-lzfse` `0.10.3` and `ferrosys-ucd` `0.10.0`.
   an `FsTree` as the ext one is. `UnreachedTop` is a name in its root and `UnreachedKind` what the
   name is. `ReadError::OwnName`, in each of the two families, is a name an inode records that such
   a tree cannot give it.
+- `extract` and `inspect` take `--generation N` for a btrfs, and read the filesystem as transaction
+  `N` left it, by the backup root the superblock keeps of it. That state holds what was deleted
+  since. A run at an earlier state than the newest says so and exits 1, and `--strict` refuses it.
+  A block of that state which a later transaction wrote again is left out, with the records it
+  held, and named. `inspect` lists each root the superblock keeps, by generation, with whether the
+  top of its tree reads, as `backup_roots` and `read_generation` in JSON.
+- In the library that is `btrfs::RootChoice`, which `btrfs::Reader::open_at` and
+  `btrfs::Volume::open_at` take. `Volume::backup_roots` lists the roots as `btrfs::BackupRoot`,
+  `Volume::earlier_root` and `Volume::generation` say which one is read, and
+  `btrfs::ondisk::SuperBlock::backup_roots` is the ring itself. A strict open of an earlier root is
+  `btrfs::ReadError::EarlierRoot`, and a generation the superblock keeps no root of is
+  `btrfs::ReadError::NoSuchGeneration`.
 
 ### Changed
 
