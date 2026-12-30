@@ -396,7 +396,8 @@ This crate reads an APFS container, and writes one from a source tree:
   identifiers. Open any one of them to read the volume as that snapshot keeps it.
 - **An older checkpoint, or the newest**. If the newest checkpoint is damaged, macOS mounts the one
   before it, and so does the reader. `CheckpointChoice::Newest` reads the newest one instead, because
-  the damage can be in a part that no file is read through.
+  the damage can be in a part that no file is read through. `CheckpointChoice::Transaction` reads
+  any whole checkpoint that the container still keeps, and `Container::checkpoints` lists them.
 - **Reads past a lost tree node**. If a node of the volume's file-system tree doesn't read, a
   lenient read goes on without it. The read says which records the node held. `Reader::unreached`
   gives the files that such a node cut off from their paths, each under the name its own inode

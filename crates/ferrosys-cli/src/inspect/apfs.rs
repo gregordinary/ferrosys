@@ -25,7 +25,7 @@ use std::fs::File;
 use ferrosys::FindingReport;
 use ferrosys::apfs::ondisk::{ModifiedBy, role_name};
 use ferrosys::apfs::{
-    BlockZero, Container, NameKind, Reader, Snapshot, UnreadableVolume, VolumeEntry,
+    BlockZero, Container, KeptCheckpoint, NameKind, Reader, Snapshot, UnreadableVolume, VolumeEntry,
 };
 
 use crate::apfs::Unopened;
@@ -133,6 +133,12 @@ struct Described {
     xid: u64,
     /// Why macOS does not load that checkpoint, where `--newest-checkpoint` chose one it does not.
     not_loaded: Option<&'static str>,
+    /// The transaction of the checkpoint macOS mounts, where `--checkpoint` chose another.
+    chosen_over: Option<u64>,
+    /// The block of the superblock of the checkpoint read.
+    checkpoint_address: u64,
+    /// Every checkpoint the descriptor area keeps a superblock of, newest first.
+    checkpoints: Vec<KeptCheckpoint>,
     /// Newer checkpoints opening passed over because a write did not finish them.
     passed_over: usize,
     /// How block zero's copy of the container superblock stands to the live one.
@@ -165,6 +171,9 @@ impl Described {
             block_count: sb.block_count,
             xid: container.xid(),
             not_loaded: container.not_loaded(),
+            chosen_over: container.chosen_over(),
+            checkpoint_address: container.checkpoint_address(),
+            checkpoints: container.checkpoints().to_vec(),
             passed_over: container.passed_over().len(),
             block_zero: container.block_zero(),
             features: [
@@ -268,6 +277,23 @@ fn program(entry: &ModifiedBy) -> String {
     text
 }
 
+/// One checkpoint as a person reads it: the transaction `--checkpoint` takes, whether it is
+/// whole, and whether it is the one macOS mounts or the one read at the block `read`.
+fn kept_checkpoint(checkpoint: &KeptCheckpoint, read: u64) -> String {
+    let mut text = format!("transaction {}", checkpoint.xid);
+    match checkpoint.broken {
+        None => text += ", whole",
+        Some(why) => text += &format!(", not whole: {why}"),
+    }
+    if checkpoint.mounted {
+        text += ", the one macOS mounts";
+    }
+    if checkpoint.address == read && !checkpoint.mounted {
+        text += ", the one read";
+    }
+    text
+}
+
 /// The description a person reads.
 fn table(described: &Described) -> String {
     let mut rows = render::Rows::report();
@@ -278,6 +304,18 @@ fn table(described: &Described) -> String {
     line("Transaction:", described.xid.to_string());
     if let Some(why) = described.not_loaded {
         line("Checkpoint:", format!("not one macOS loads: {why}"));
+    }
+    if let Some(mounted) = described.chosen_over {
+        line(
+            "Checkpoint:",
+            format!("chosen by its transaction, and macOS mounts the one of transaction {mounted}"),
+        );
+    }
+    for checkpoint in &described.checkpoints {
+        line(
+            &format!("Checkpoint at {}:", checkpoint.address),
+            kept_checkpoint(checkpoint, described.checkpoint_address),
+        );
     }
     // Block zero holding an older transaction than the live checkpoint is a container a
     // driver did not unmount cleanly, as a checkpoint a write did not finish is.
@@ -431,7 +469,22 @@ fn json(described: &Described) -> String {
     if let Some(why) = described.not_loaded {
         c.str("checkpoint_not_loaded", why);
     }
+    if let Some(mounted) = described.chosen_over {
+        c.u64("checkpoint_chosen_over", mounted);
+    }
     c.u64("checkpoints_passed_over", described.passed_over as u64);
+    // Newest first, as the library lists them.
+    let mut kept = c.arr("checkpoints");
+    for checkpoint in &described.checkpoints {
+        let mut o = kept.obj();
+        o.u64("block", checkpoint.address);
+        o.u64("transaction", checkpoint.xid);
+        o.bool("whole", checkpoint.broken.is_none());
+        o.bool("mounted", checkpoint.mounted);
+        o.bool("read", checkpoint.address == described.checkpoint_address);
+        o.end();
+    }
+    kept.end();
     c.str("block_zero", &described.block_zero.to_string());
     c.u64("max_volumes", u64::from(described.max_volumes));
     let mut f = c.obj("features");

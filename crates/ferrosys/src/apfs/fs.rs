@@ -122,7 +122,8 @@ pub struct OpenOptions {
     pub volume: Option<VolumeSelector>,
     /// The snapshot of that volume to read, by name, or [`None`] for the volume as it is.
     pub snapshot: Option<Vec<u8>>,
-    /// Which of the container's checkpoints to read, where the newest is one macOS does not load.
+    /// Which of the container's checkpoints to read: the one macOS mounts, the newest whole one,
+    /// or the one of a transaction.
     pub checkpoint: CheckpointChoice,
 }
 
@@ -8324,6 +8325,335 @@ mod tests {
         assert_eq!(reader.container().checkpoint_address(), DESC_BASE + 1);
         assert!(reader.container().not_loaded().is_some());
         assert_eq!(kept(&reader), [DESC_BASE + 3, DESC_BASE + 1]);
+    }
+
+    /// `image` read at the checkpoint of transaction `xid`, under `policy`.
+    fn at_transaction(
+        image: &[u8],
+        xid: u64,
+        policy: ReadPolicy,
+    ) -> Result<Reader<Cursor<Vec<u8>>>, ReadError> {
+        let options = OpenOptions::new()
+            .common(crate::OpenOptions::new().policy(policy))
+            .checkpoint(CheckpointChoice::Transaction(xid));
+        Reader::open_with(Cursor::new(image.to_vec()), &options)
+    }
+
+    /// Each checkpoint the container of `reader` keeps: its block, its transaction, whether it
+    /// is whole and whether macOS mounts it.
+    fn kept_checkpoints(reader: &Reader<Cursor<Vec<u8>>>) -> Vec<(u64, u64, bool, bool)> {
+        let held = reader.container().checkpoints().iter();
+        held.map(|c| (c.address, c.xid, c.broken.is_none(), c.mounted))
+            .collect()
+    }
+
+    #[test]
+    fn a_checkpoint_chosen_by_its_transaction_is_the_state_the_container_is_read_at() {
+        // Two whole checkpoints, each with objects of its own, and block zero written after the
+        // later one, as an unmount leaves it.
+        let mut sound = with_its_own_objects(XID + 1);
+        let at = (DESC_BASE + 3) as usize * BLOCK;
+        let newer = sound[at..at + BLOCK].to_vec();
+        sound[..BLOCK].copy_from_slice(&newer);
+        let both = [
+            (DESC_BASE + 3, XID + 1, true, true),
+            (DESC_BASE + 1, XID, true, false),
+        ];
+
+        // The one macOS mounts, by its transaction, is the read a mount gives.
+        for policy in [ReadPolicy::Strict, ReadPolicy::Lenient] {
+            let reader = at_transaction(&sound, XID + 1, policy).expect("opens");
+            assert_eq!(reader.container().xid(), XID + 1);
+            assert_eq!(reader.container().chosen_over(), None);
+            assert_eq!(reader.container().block_zero(), BlockZero::Current);
+            assert!(reader.passed_deviations().is_empty());
+            assert_eq!(kept_checkpoints(&reader), both);
+        }
+
+        // The one before it is an earlier state: its own volume superblock, by its own map.
+        let chosen = ReadError::CheckpointChosen {
+            block: DESC_BASE + 1,
+            xid: XID,
+            mounted: XID + 1,
+        };
+        assert_eq!(
+            at_transaction(&sound, XID, ReadPolicy::Strict).err(),
+            Some(chosen.clone())
+        );
+        let mut reader = at_transaction(&sound, XID, ReadPolicy::Lenient).expect("opens");
+        assert_eq!(reader.container().xid(), XID);
+        assert_eq!(reader.container().checkpoint_address(), DESC_BASE + 1);
+        assert_eq!(reader.container().volumes()[0].address, VOLUME_AT);
+        assert_eq!(reader.container().chosen_over(), Some(XID + 1));
+        assert_eq!(reader.container().not_loaded(), None);
+        assert_eq!(reader.container().passed_over(), []);
+        assert_eq!(kept_checkpoints(&reader), both);
+        // Block zero holds the later state, which the area keeps: nothing is wrong with it.
+        assert_eq!(
+            reader.container().block_zero(),
+            BlockZero::Later { xid: XID + 1 }
+        );
+        assert_eq!(kept(&reader), [DESC_BASE + 1]);
+        read_whole(&mut reader).expect("every file reads");
+        assert_eq!(kept(&reader), [DESC_BASE + 1], "and nothing else is met");
+        let said = chosen.to_string();
+        assert_eq!(
+            said,
+            format!(
+                "the container is read at the checkpoint of transaction {XID}, in block {}, \
+                 which was chosen, and macOS mounts the one of transaction {}",
+                DESC_BASE + 1,
+                XID + 1
+            )
+        );
+        let report = reader.scan();
+        let of_the_choice: Vec<_> = report
+            .anomalies()
+            .iter()
+            .filter(|a| a.category == Category::Checkpoint)
+            .map(|a| a.detail.clone())
+            .collect();
+        assert_eq!(of_the_choice, [said], "{:?}", report.anomalies());
+
+        // A transaction no whole checkpoint records is refused under either policy, and the
+        // ones it does keep are named.
+        for policy in [ReadPolicy::Strict, ReadPolicy::Lenient] {
+            let none = at_transaction(&sound, XID + 7, policy).err();
+            let held = vec![XID + 1, XID];
+            let expected = ReadError::NoSuchCheckpoint { xid: XID + 7, held };
+            assert_eq!(none, Some(expected.clone()));
+            assert_eq!(
+                expected.to_string(),
+                format!(
+                    "the container keeps no whole checkpoint of transaction {}; it keeps those \
+                     of transactions {} and {XID}",
+                    XID + 7,
+                    XID + 1
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn a_checkpoint_chosen_is_held_to_being_whole_and_read_whatever_macos_passes_it_over_for() {
+        use crate::apfs::container::EPHEMERAL_DAMAGED;
+        // One a write cut short is no state of the container, and is named as it stands.
+        let mut cut_short = after_a_newer_checkpoint(None);
+        cut_short[(DESC_BASE + 2) as usize * BLOCK + 100] ^= 1;
+        for policy in [ReadPolicy::Strict, ReadPolicy::Lenient] {
+            let refused = at_transaction(&cut_short, XID + 1, policy).err();
+            let held = vec![XID];
+            assert_eq!(
+                refused,
+                Some(ReadError::NoSuchCheckpoint { xid: XID + 1, held })
+            );
+        }
+        let reader = at_transaction(&cut_short, XID, ReadPolicy::Lenient).expect("opens");
+        assert_eq!(reader.container().chosen_over(), None);
+        assert_eq!(
+            kept_checkpoints(&reader),
+            [
+                (DESC_BASE + 3, XID + 1, false, false),
+                (DESC_BASE + 1, XID, true, true)
+            ]
+        );
+        let broken = reader.container().checkpoints()[0].broken;
+        assert_eq!(
+            broken,
+            Some("a checkpoint-mapping block of it does not verify")
+        );
+
+        // A newer one macOS passes over for an object no file is read through: chosen by its
+        // transaction it is the state read, and it is no longer one passed over.
+        let mut damaged = with_its_own_objects(XID + 1);
+        damage(&mut damaged, LATER[0]);
+        let mounted = lenient(damaged.clone());
+        assert_eq!(mounted.container().xid(), XID);
+        assert_eq!(mounted.container().passed_over().len(), 1);
+        assert_eq!(
+            mounted.container().passed_over()[0].reason,
+            EPHEMERAL_DAMAGED
+        );
+        let chosen = ReadError::CheckpointChosen {
+            block: DESC_BASE + 3,
+            xid: XID + 1,
+            mounted: XID,
+        };
+        assert_eq!(
+            at_transaction(&damaged, XID + 1, ReadPolicy::Strict).err(),
+            Some(chosen)
+        );
+        let mut reader = at_transaction(&damaged, XID + 1, ReadPolicy::Lenient).expect("opens");
+        assert_eq!(reader.container().xid(), XID + 1);
+        assert_eq!(reader.container().chosen_over(), Some(XID));
+        assert_eq!(reader.container().passed_over(), []);
+        assert_eq!(reader.container().volumes()[0].address, LATER[3]);
+        assert_eq!(
+            kept_checkpoints(&reader),
+            [
+                (DESC_BASE + 3, XID + 1, true, false),
+                (DESC_BASE + 1, XID, true, true)
+            ]
+        );
+        assert_eq!(kept(&reader), [DESC_BASE + 3]);
+        read_whole(&mut reader).expect("every file reads");
+        // And the one macOS mounts, by its transaction, is the read a mount gives of it.
+        let reader = at_transaction(&damaged, XID, ReadPolicy::Lenient).expect("opens");
+        assert_eq!(reader.container().chosen_over(), None);
+        assert_eq!(reader.container().passed_over().len(), 1);
+        assert_eq!(kept(&reader), kept(&mounted));
+    }
+
+    #[test]
+    fn a_checkpoint_cut_short_after_the_one_chosen_is_graded_by_what_block_zero_records() {
+        // Three superblocks in the ring: an earlier checkpoint of one block, the one macOS
+        // mounts, and a newer one whose mapping block is another checkpoint's superblock. Block
+        // zero is a copy of the newest, so the write that was cut short is one it records.
+        let mut image = with_its_own_objects(XID + 1);
+        let block =
+            |image: &[u8], at: u64| image[at as usize * BLOCK..(at as usize + 1) * BLOCK].to_vec();
+        let put = |image: &mut Vec<u8>, at: u64, bytes: Vec<u8>| {
+            image[at as usize * BLOCK..(at as usize + 1) * BLOCK].copy_from_slice(&sealed(bytes));
+        };
+        let mut earlier = block(&image, DESC_BASE + 1);
+        let mut of_one = ContainerSuperblock::read_from(&earlier).expect("the superblock");
+        (of_one.checkpoint.desc_index, of_one.checkpoint.desc_len) = (1, 1);
+        of_one.write_to(&mut earlier);
+        put(&mut image, DESC_BASE + 1, earlier);
+        let mut newest = block(&image, DESC_BASE + 3);
+        let mut cut_short = ContainerSuperblock::read_from(&newest).expect("the superblock");
+        (
+            cut_short.checkpoint.desc_index,
+            cut_short.checkpoint.desc_len,
+        ) = (3, 2);
+        cut_short.write_to(&mut newest);
+        put_u64(&mut newest, 16, XID + 2);
+        put(&mut image, DESC_BASE, newest.clone());
+        put(&mut image, 0, newest);
+
+        let reader = at_transaction(&image, XID, ReadPolicy::Lenient).expect("opens");
+        assert_eq!(reader.container().xid(), XID);
+        assert_eq!(reader.container().chosen_over(), Some(XID + 1));
+        assert_eq!(
+            kept_checkpoints(&reader),
+            [
+                (DESC_BASE, XID + 2, false, false),
+                (DESC_BASE + 3, XID + 1, true, true),
+                (DESC_BASE + 1, XID, true, false)
+            ]
+        );
+        assert_eq!(
+            reader.container().block_zero(),
+            BlockZero::Later { xid: XID + 2 }
+        );
+        // The one cut short is damage, since block zero was written after it, and the choice
+        // is said beside it.
+        assert_eq!(kept(&reader), [DESC_BASE, DESC_BASE + 1]);
+        // With block zero of the one macOS mounts, the same checkpoint is a write that did not
+        // finish, which every read goes past.
+        let mounted = block(&image, DESC_BASE + 3);
+        image[..BLOCK].copy_from_slice(&mounted);
+        let reader = at_transaction(&image, XID, ReadPolicy::Lenient).expect("opens");
+        assert_eq!(
+            reader.container().block_zero(),
+            BlockZero::Later { xid: XID + 1 }
+        );
+        assert_eq!(kept(&reader), [DESC_BASE + 1]);
+
+        // Two whole checkpoints of the transaction chosen: the one in the lower slot is read.
+        let mut twin = block(&image, DESC_BASE + 1);
+        let mut lower = ContainerSuperblock::read_from(&twin).expect("the superblock");
+        (lower.checkpoint.desc_index, lower.checkpoint.desc_len) = (0, 1);
+        lower.write_to(&mut twin);
+        put(&mut image, DESC_BASE, twin);
+        let reader = at_transaction(&image, XID, ReadPolicy::Lenient).expect("opens");
+        assert_eq!(reader.container().checkpoint_address(), DESC_BASE);
+        assert_eq!(
+            kept_checkpoints(&reader),
+            [
+                (DESC_BASE + 3, XID + 1, true, true),
+                (DESC_BASE, XID, true, false),
+                (DESC_BASE + 1, XID, true, false)
+            ]
+        );
+    }
+
+    #[test]
+    fn an_object_written_after_the_checkpoint_read_is_said_to_be() {
+        use crate::apfs::container::WRITTEN_SINCE;
+        // The earlier checkpoint's volume superblock, written again by a later transaction: it
+        // verifies, it is where the map says, and it is no object of the state chosen.
+        let mut image = with_its_own_objects(XID + 1);
+        let at = VOLUME_AT as usize * BLOCK;
+        let mut again = image[at..at + BLOCK].to_vec();
+        put_u64(&mut again, 16, XID + 1);
+        image[at..at + BLOCK].copy_from_slice(&sealed(again));
+        let refused = at_transaction(&image, XID, ReadPolicy::Lenient).err();
+        let written_since = ReadError::WrongObject {
+            block: VOLUME_AT,
+            fault: WRITTEN_SINCE,
+        };
+        assert_eq!(refused, Some(written_since.clone()));
+        let lenient = crate::OpenOptions::new().policy(ReadPolicy::Lenient);
+        let choice = CheckpointChoice::Transaction(XID);
+        let container = Container::open_at(Cursor::new(image.clone()), &lenient, choice);
+        let container = container.expect("the container opens without the volume");
+        let unreadable = container.unreadable_volumes();
+        assert_eq!(unreadable.len(), 1, "{unreadable:?}");
+        assert_eq!(unreadable[0].error, written_since);
+        // The later state, which wrote it, reads its own.
+        Reader::open(Cursor::new(image)).expect("the checkpoint macOS mounts opens strictly");
+        assert_eq!(
+            unreadable[0].error.to_string(),
+            format!(
+                "the object at block {VOLUME_AT} is an object written after the checkpoint read"
+            )
+        );
+
+        // An object of the transaction read that its map record gives another for is the wrong
+        // object, and nothing says it was written since.
+        let mut image = with_its_own_objects(XID + 1);
+        let [_, _, tree_at, volume_at] = LATER;
+        let mut record = forge::map_tree(tree_at, &[(forge::VOLUME_OID, XID, volume_at)]);
+        put_u64(&mut record, 16, XID + 1);
+        let at = tree_at as usize * BLOCK;
+        image[at..at + BLOCK].copy_from_slice(&sealed(record));
+        let container = Container::open_with(Cursor::new(image), &lenient);
+        let container = container.expect("the container opens without the volume");
+        assert_eq!(
+            container.unreadable_volumes()[0].error,
+            ReadError::WrongObject {
+                block: volume_at,
+                fault: "an object from another transaction"
+            }
+        );
+    }
+
+    #[test]
+    fn a_transaction_no_checkpoint_records_is_named_with_the_ones_kept() {
+        // Two whole checkpoints of one transaction are one state the container keeps.
+        let twins = with_its_own_objects(XID);
+        let refused = at_transaction(&twins, XID + 9, ReadPolicy::Lenient).err();
+        let held = vec![XID];
+        assert_eq!(
+            refused,
+            Some(ReadError::NoSuchCheckpoint { xid: XID + 9, held })
+        );
+        let none = |held: Vec<u64>| ReadError::NoSuchCheckpoint { xid: 1, held }.to_string();
+        assert_eq!(
+            none(vec![]),
+            "the container keeps no whole checkpoint of transaction 1; it keeps none"
+        );
+        assert!(none(vec![5]).ends_with("; it keeps one of transaction 5"));
+        assert!(none(vec![7, 5]).ends_with("; it keeps those of transactions 7 and 5"));
+        // A crafted descriptor area holds thousands, and the newest few are named.
+        let many = none((10..=20).rev().collect());
+        let named =
+            "; it keeps those of transactions 20, 19, 18, 17, 16, 15, 14, 13 and 3 before them";
+        assert!(many.ends_with(named), "{many}");
+        let eight = none((13..=20).rev().collect());
+        let named = "; it keeps those of transactions 20, 19, 18, 17, 16, 15, 14 and 13";
+        assert!(eight.ends_with(named), "{eight}");
     }
 
     #[test]

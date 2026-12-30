@@ -65,6 +65,18 @@ together, with `ferrosys-lzfse` `0.10.3` and `ferrosys-ucd` `0.10.0`.
   an `FsTree` as the ext one is. `UnreachedTop` is a name in its root and `UnreachedKind` what the
   name is. `ReadError::OwnName`, in each of the two families, is a name an inode records that such
   a tree cannot give it.
+- `extract` and `inspect` take `--checkpoint XID` for an APFS container, and read it at the whole
+  checkpoint of transaction `XID`. An earlier one holds what was deleted since: its volumes are the
+  ones it lists, and `--snapshot` names a snapshot a volume held then. A run at another checkpoint
+  than the one macOS mounts says so and exits 1, and `--strict` refuses it. An object of that state
+  which a later transaction wrote again is named as one, and a walk goes on without it below the
+  top of a tree. `inspect` lists each checkpoint the container keeps, by transaction, with whether
+  it is whole and which one macOS mounts, as `checkpoints` in JSON.
+- In the library that is `apfs::CheckpointChoice::Transaction`. `Container::checkpoints` lists the
+  states as `apfs::KeptCheckpoint`, and `Container::chosen_over` gives the transaction macOS
+  mounts where another was chosen. A strict open at one is `apfs::ReadError::CheckpointChosen`, a
+  transaction no whole checkpoint records is `apfs::ReadError::NoSuchCheckpoint`, and block zero
+  holding a later state than the one chosen is `apfs::BlockZero::Later`.
 - `extract` and `inspect` take `--generation N` for a btrfs, and read the filesystem as transaction
   `N` left it, by the backup root the superblock keeps of it. That state holds what was deleted
   since. A run at an earlier state than the newest says so and exits 1, and `--strict` refuses it.

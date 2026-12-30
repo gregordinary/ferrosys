@@ -214,6 +214,15 @@ If the volume has snapshots, `inspect` lists them. Read one with `--snapshot`, b
 gone from the volume can still be in a snapshot. See [Damaged APFS
 checkpoints](./cli.md#damaged-apfs-checkpoints-and---newest-checkpoint).
 
+`inspect` also lists the earlier checkpoints that the container still keeps. Each is an older state
+of the whole container, and a file that was deleted since can be in one:
+
+```console
+ferrosys extract disk.img --checkpoint 410 --to-tar earlier.tar
+```
+
+See [An earlier APFS checkpoint](./cli.md#an-earlier-apfs-checkpoint-and---checkpoint).
+
 A volume keeps the records of its files in one tree. If a block of that tree doesn't match its
 checksum, the run goes on without the block and exits with 1. The next section says what it names.
 
@@ -277,6 +286,7 @@ The options don't all give you the same certainty:
 | `--unreached` | Whole files, some without a name | Each file's inode was checked. Its content was checked only on btrfs |
 | `--deleted` | Deleted files that can be partly overwritten | Presumed from where each file began |
 | `--newest-checkpoint` | A state that macOS doesn't mount | The records that lead to a file were checked, and its content was not |
+| `--checkpoint` | An earlier state of an APFS container | Checked as the newest state is. An object written over since is named, and left out where the run can go on |
 | `--generation` | An earlier state of a btrfs | Checked as the newest state is. A block written over since is left out and named |
 | `--lost-names` | Names, and no content | Not checked, and some can be from long ago |
 

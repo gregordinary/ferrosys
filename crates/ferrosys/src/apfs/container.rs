@@ -298,6 +298,10 @@ pub struct Container<R> {
     passed_over: Vec<PassedOver>,
     /// Why macOS does not load the live checkpoint, where the newest was asked for and it does not.
     not_loaded: Option<&'static str>,
+    /// The transaction of the checkpoint macOS mounts, where another was chosen by its own.
+    chosen_over: Option<u64>,
+    /// Every container superblock of the descriptor area that verifies, newest first.
+    checkpoints: Vec<KeptCheckpoint>,
     block_zero: BlockZero,
     policy: ReadPolicy,
     limits: Limits,
@@ -397,13 +401,14 @@ pub struct PassedOver {
     pub reason: &'static str,
 }
 
-/// Which of a container's checkpoints is read, where the newest whole one is one macOS does not
-/// load.
+/// Which of a container's checkpoints is read.
 ///
 /// A container keeps its last few checkpoints. macOS mounts the newest whole one unless that
 /// reaches an object that does not verify or its space manager is one macOS refuses, and then
 /// mounts the one before it. The files of the newest may read all the same: no file is read
-/// through the space manager, the reaper or a free queue.
+/// through the space manager, the reaper or a free queue. Each of the others is an earlier state
+/// of the container, as far as its blocks still hold what its transaction wrote:
+/// [`Container::checkpoints`] lists them.
 ///
 /// ```
 /// # use ferrosys::ReadPolicy;
@@ -429,6 +434,31 @@ pub enum CheckpointChoice {
     /// A checkpoint that is not whole, as a write cut short leaves one, is passed over under
     /// either choice, and so is another container's.
     Newest,
+    /// The whole checkpoint of this transaction, in the lower slot where two record it.
+    ///
+    /// The transaction of the checkpoint macOS mounts is the read [`AsMounted`](Self::AsMounted)
+    /// gives. Another is a state macOS does not mount: a strict open refuses it as
+    /// [`ReadError::CheckpointChosen`], and a lenient one reads it and keeps that among the
+    /// deviations it read past. The volumes are the ones that checkpoint lists, and a volume's
+    /// snapshots the ones it held then. An object a later transaction wrote again is refused as
+    /// [`ReadError::WrongObject`] where a read reaches it. A transaction no whole checkpoint of
+    /// the descriptor area records is [`ReadError::NoSuchCheckpoint`] under either policy.
+    Transaction(u64),
+}
+
+/// One container superblock of the checkpoint descriptor area whose checksum covers it, and how
+/// the checkpoint it ends stands.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[non_exhaustive]
+pub struct KeptCheckpoint {
+    /// The block its superblock is in.
+    pub address: u64,
+    /// The transaction it records.
+    pub xid: u64,
+    /// Why the checkpoint is not a whole one of this container, or [`None`] where it is.
+    pub broken: Option<&'static str>,
+    /// Whether it is the checkpoint macOS mounts: the one [`CheckpointChoice::AsMounted`] reads.
+    pub mounted: bool,
 }
 
 /// How block zero's copy of the container superblock stands to the live one.
@@ -463,6 +493,12 @@ pub enum BlockZero {
     /// queue another node limit than a container of its size has. macOS does not load that
     /// checkpoint either, and mounts the live one.
     NotLoaded {
+        /// The transaction block zero records.
+        xid: u64,
+    },
+    /// A newer transaction than the checkpoint read, which was chosen by its transaction: block
+    /// zero holds a later state of the container.
+    Later {
         /// The transaction block zero records.
         xid: u64,
     },
@@ -508,10 +544,18 @@ impl std::fmt::Display for BlockZero {
                 f,
                 "block zero holds transaction {xid}, whose checkpoint macOS does not load"
             ),
+            BlockZero::Later { xid } => write!(
+                f,
+                "block zero holds transaction {xid}, a later state than the checkpoint chosen"
+            ),
             BlockZero::Unverified => write!(f, "block zero's checksum does not cover it"),
         }
     }
 }
+
+/// How an object differs from the one asked for where a later transaction than the checkpoint
+/// read wrote it.
+pub(crate) const WRITTEN_SINCE: &str = "an object written after the checkpoint read";
 
 /// Why opening records a second whole checkpoint of the live one's transaction.
 const SAME_TRANSACTION: &str = "another whole checkpoint records the same transaction";
@@ -750,7 +794,10 @@ impl<R: Read + Seek> Container<R> {
     ///
     /// As [`open_with`](Self::open_with); and under [`ReadPolicy::Strict`],
     /// [`ReadError::CheckpointNotLoaded`] where [`CheckpointChoice::Newest`] takes a checkpoint
-    /// macOS does not load, which a lenient open keeps among the deviations it reads past.
+    /// macOS does not load, and [`ReadError::CheckpointChosen`] where
+    /// [`CheckpointChoice::Transaction`] takes another than the one macOS mounts, each of which a
+    /// lenient open keeps among the deviations it reads past. Under either policy,
+    /// [`ReadError::NoSuchCheckpoint`] where no whole checkpoint records the transaction chosen.
     pub fn open_at(
         src: R,
         options: &OpenOptions,
@@ -795,6 +842,12 @@ impl<R: Read + Seek> Container<R> {
             {
                 container.block_zero = BlockZero::NotLoaded { xid };
             }
+            // Block zero is of a later state than a checkpoint chosen by its transaction.
+            if let BlockZero::Newer { xid } = container.block_zero
+                && container.chosen_over.is_some()
+            {
+                container.block_zero = BlockZero::Later { xid };
+            }
         }
         if container.block_zero.disagrees() {
             // Where a strict open stops, so what a lenient one keeps.
@@ -806,6 +859,9 @@ impl<R: Read + Seek> Container<R> {
         }
         container.hold_passed_over()?;
         if let Some(err) = container.not_loaded_error() {
+            container.pass(Severity::Integrity, None, err)?;
+        }
+        if let Some(err) = container.chosen_error() {
             container.pass(Severity::Integrity, None, err)?;
         }
         container.read_object_map()?;
@@ -832,6 +888,8 @@ impl<R: Read + Seek> Container<R> {
             unreadable: Vec::new(),
             passed_over: Vec::new(),
             not_loaded: None,
+            chosen_over: None,
+            checkpoints: Vec::new(),
             block_zero: BlockZero::Unverified,
             policy: options.policy,
             limits: options.limits,
@@ -900,6 +958,32 @@ impl<R: Read + Seek> Container<R> {
     #[must_use]
     pub fn not_loaded(&self) -> Option<&'static str> {
         self.not_loaded
+    }
+
+    /// The transaction of the checkpoint macOS mounts, where the container was opened with
+    /// [`CheckpointChoice::Transaction`] at another; [`None`] otherwise.
+    #[must_use]
+    pub fn chosen_over(&self) -> Option<u64> {
+        self.chosen_over
+    }
+
+    /// Every container superblock of the checkpoint descriptor area whose checksum covers it,
+    /// newest first: the states the container keeps, and for each whether its checkpoint is
+    /// whole and whether macOS mounts it. The one read is at
+    /// [`checkpoint_address`](Self::checkpoint_address).
+    #[must_use]
+    pub fn checkpoints(&self) -> &[KeptCheckpoint] {
+        &self.checkpoints
+    }
+
+    /// The live checkpoint as one chosen by its transaction over the one macOS mounts, where
+    /// [`chosen_over`](Self::chosen_over) says it is.
+    fn chosen_error(&self) -> Option<ReadError> {
+        self.chosen_over.map(|mounted| ReadError::CheckpointChosen {
+            block: self.checkpoint_address,
+            xid: self.xid(),
+            mounted,
+        })
     }
 
     /// The live checkpoint as one macOS does not load, where [`not_loaded`](Self::not_loaded)
@@ -1405,7 +1489,8 @@ impl<R: Read + Seek> Container<R> {
             });
         };
         match block_zero {
-            BlockZero::Current => {}
+            // What the checkpoint chosen is to the one macOS mounts is said of the checkpoint.
+            BlockZero::Current | BlockZero::Later { .. } => {}
             BlockZero::Older { .. } => at(
                 Severity::Cosmetic,
                 0,
@@ -1424,7 +1509,11 @@ impl<R: Read + Seek> Container<R> {
             ),
         }
         out.extend(self.passed_over_anomalies().into_iter().map(|(_, a)| a));
-        out.extend(self.not_loaded_error().map(|err| Anomaly {
+        let chosen = self
+            .not_loaded_error()
+            .into_iter()
+            .chain(self.chosen_error());
+        out.extend(chosen.map(|err| Anomaly {
             category: Category::Checkpoint,
             severity: Severity::Integrity,
             block: Some(self.checkpoint_address),
@@ -1440,7 +1529,9 @@ impl<R: Read + Seek> Container<R> {
         // A checkpoint block zero was written after is one a write finished, so one passed
         // over at or below block zero's transaction is damage rather than an interrupted write.
         let written = match self.block_zero {
-            BlockZero::Newer { xid } | BlockZero::NotLoaded { xid } => xid,
+            BlockZero::Newer { xid } | BlockZero::NotLoaded { xid } | BlockZero::Later { xid } => {
+                xid
+            }
             _ => live,
         };
         let judged = |passed: &PassedOver| {
@@ -1616,7 +1707,13 @@ impl<R: Read + Seek> Container<R> {
             }
         {
             // Zero is no transaction, and the format keeps it off the disk (reference p. 12).
-            Some("an object from another transaction")
+            // One past the checkpoint read is of a later state: the address was written again,
+            // which is what an earlier state meets where a later transaction reused a block.
+            Some(if header.xid > self.xid() {
+                WRITTEN_SINCE
+            } else {
+                "an object from another transaction"
+            })
         } else if header.other_flags() != 0 {
             Some("an object carrying flags this crate does not read")
         } else {
@@ -2202,6 +2299,24 @@ impl<R: Read + Seek> Container<R> {
             }
         }
         candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.0));
+        // What the area keeps, for a caller to choose from, and the ones of a transaction chosen.
+        let mut held: Vec<KeptCheckpoint> = candidates
+            .iter()
+            .map(|(xid, index, sb, _)| KeptCheckpoint {
+                address: area.desc_base + index,
+                xid: *xid,
+                broken: self.checkpoint_is_whole(sb, *index, &slots).err(),
+                mounted: false,
+            })
+            .collect();
+        let wanted: Vec<_> = match choice {
+            CheckpointChoice::Transaction(xid) => {
+                let of_it = candidates.iter().zip(&held);
+                let whole = of_it.filter(|(found, at)| found.0 == xid && at.broken.is_none());
+                whole.map(|(found, _)| found.clone()).collect()
+            }
+            _ => Vec::new(),
+        };
         // The newest whole checkpoint that loads, the lower slot of two at one transaction, and
         // the other of those two recorded beside the ones passed over: which one the container
         // is at is not known. The newest whole one a damaged object keeps from loading is kept
@@ -2297,6 +2412,33 @@ impl<R: Read + Seek> Container<R> {
             // The newest is the one read, whatever it was passed over for.
             lost.clear();
         }
+        if let Some(mounted) = &live {
+            let at = area.desc_base + mounted.1;
+            for checkpoint in &mut held {
+                checkpoint.mounted = checkpoint.address == at;
+            }
+        }
+        // A transaction chosen: the one macOS mounts where it is that one's, and otherwise the
+        // whole checkpoint of it in the lowest slot, whatever a newer one was passed over for.
+        if let (CheckpointChoice::Transaction(xid), Some(mounted)) = (choice, &live)
+            && mounted.0 != xid
+        {
+            let mounted = mounted.0;
+            let Some(chosen) = wanted.into_iter().next() else {
+                let mut whole: Vec<u64> = held
+                    .iter()
+                    .filter(|checkpoint| checkpoint.broken.is_none())
+                    .map(|checkpoint| checkpoint.xid)
+                    .collect();
+                whole.dedup();
+                return Err(ReadError::NoSuchCheckpoint { xid, held: whole });
+            };
+            let at = area.desc_base + chosen.1;
+            self.passed_over.retain(|passed| passed.address != at);
+            self.chosen_over = Some(mounted);
+            live = Some(chosen);
+        }
+        self.checkpoints = held;
         rests.append(&mut lost);
         // The live superblock is one record, and every other block of the area one that no newer
         // superblock was found in.
@@ -2550,6 +2692,29 @@ fn mappings_of<'a>(
         u64::from(sb.checkpoint.desc_len),
     );
     (0..len.saturating_sub(1)).flat_map(move |k| &mapped[((start + k) % ring) as usize])
+}
+
+/// The most transactions [`ReadError::NoSuchCheckpoint`] names: a crafted descriptor area holds
+/// thousands of checkpoints.
+const MAX_NAMED: usize = 8;
+
+/// What [`ReadError::NoSuchCheckpoint`] says of the transactions a container keeps a whole
+/// checkpoint of, newest first.
+fn kept(held: &[u64]) -> String {
+    let named: Vec<String> = held.iter().take(MAX_NAMED).map(u64::to_string).collect();
+    let more = held.len().saturating_sub(MAX_NAMED);
+    match named.as_slice() {
+        [] => "; it keeps none".to_string(),
+        [one] => format!("; it keeps one of transaction {one}"),
+        _ if more != 0 => format!(
+            "; it keeps those of transactions {} and {more} before them",
+            named.join(", ")
+        ),
+        [most @ .., last] => format!(
+            "; it keeps those of transactions {} and {last}",
+            most.join(", ")
+        ),
+    }
 }
 
 /// A whole checkpoint macOS does not load.
@@ -2813,6 +2978,31 @@ pub enum ReadError {
         xid: u64,
         /// Why macOS does not load it.
         reason: &'static str,
+    },
+    /// The checkpoint read is one chosen by its transaction with
+    /// [`CheckpointChoice::Transaction`], and macOS mounts another.
+    #[error(
+        "the container is read at the checkpoint of transaction {xid}, in block {block}, which \
+         was chosen, and macOS mounts the one of transaction {mounted}"
+    )]
+    #[non_exhaustive]
+    CheckpointChosen {
+        /// The block of its container superblock.
+        block: u64,
+        /// Its transaction.
+        xid: u64,
+        /// The transaction of the checkpoint macOS mounts.
+        mounted: u64,
+    },
+    /// No whole checkpoint of the descriptor area records the transaction
+    /// [`CheckpointChoice::Transaction`] chose.
+    #[error("the container keeps no whole checkpoint of transaction {xid}{}", kept(.held))]
+    #[non_exhaustive]
+    NoSuchCheckpoint {
+        /// The transaction asked for.
+        xid: u64,
+        /// The transactions it keeps a whole checkpoint of, newest first.
+        held: Vec<u64>,
     },
     /// The container or a volume carries an incompatible feature this crate does not read.
     #[error("unsupported {scope} features: {names} ({bits:#x})")]

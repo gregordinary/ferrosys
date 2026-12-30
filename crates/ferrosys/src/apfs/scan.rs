@@ -536,13 +536,15 @@ pub(super) fn classify(err: &ReadError) -> (Category, Severity, Option<u64>) {
             (Category::Tree, Severity::Structural, Some(*block))
         }
         ReadError::NoCheckpoint
+        | ReadError::NoSuchCheckpoint { .. }
         | ReadError::UnsupportedCheckpoint
         | ReadError::BadGeometry { .. } => (Category::Checkpoint, Severity::Structural, None),
         ReadError::BlockZeroDisagrees { .. } => {
             (Category::Checkpoint, Severity::Integrity, Some(0))
         }
         ReadError::CheckpointPassedOver { block, .. }
-        | ReadError::CheckpointNotLoaded { block, .. } => {
+        | ReadError::CheckpointNotLoaded { block, .. }
+        | ReadError::CheckpointChosen { block, .. } => {
             (Category::Checkpoint, Severity::Integrity, Some(*block))
         }
         ReadError::BadExtent { block, .. } => (Category::Record, Severity::Structural, *block),

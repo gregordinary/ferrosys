@@ -1424,6 +1424,11 @@ With it, the report is about the container's newest state, as
 [Damaged APFS checkpoints](#damaged-apfs-checkpoints-and---newest-checkpoint) describes. If macOS
 doesn't load that state, a `Checkpoint:` line says why.
 
+`--checkpoint` is only for APFS as well. With it, the report is about the container at the
+checkpoint you name, as
+[An earlier APFS checkpoint](#an-earlier-apfs-checkpoint-and---checkpoint) describes. A
+`Checkpoint:` line then names the one that macOS mounts.
+
 `--generation` is only for btrfs. With it, the report is about the filesystem as an earlier
 transaction left it, as [An earlier state of a btrfs](#an-earlier-state-of-a-btrfs-and---generation)
 describes. A `Read at generation:` line then says which state that is.
@@ -2080,6 +2085,38 @@ see which files differ between the two, make a manifest of one and check the oth
 
 If a write didn't finish, its checkpoint isn't complete, and the option doesn't use it. It changes
 nothing if macOS loads the newest checkpoint.
+
+#### An earlier APFS checkpoint and `--checkpoint`
+
+A container keeps more states than its newest. `inspect` lists each checkpoint that it still has
+the superblock of, by the transaction that wrote it:
+
+```text
+Transaction:                412
+Checkpoint at 9:            transaction 412, whole, the one macOS mounts
+Checkpoint at 7:            transaction 411, whole
+Checkpoint at 5:            transaction 410, whole
+Checkpoint at 3:            transaction 409, not whole: a checkpoint-mapping block of it does not verify
+```
+
+To read the container as one of them left it, give that transaction:
+
+```console
+ferrosys extract disk.img --checkpoint 410 --to-tar earlier.tar
+```
+
+That state has the files that were deleted after it, and lacks the ones that were made after it. Its
+volumes are the ones that it lists, and `--snapshot` names a snapshot that a volume had then. The run
+says which state it read and exits with 1, and a strict read refuses it. The transaction of the
+checkpoint that macOS mounts gives the same read as a run without the option.
+
+APFS writes a changed object in a new block, and the old block is freed. A later transaction can
+write over a freed block. So an earlier state reads only as far as its objects are still there. If
+the run meets an object that was written again, the standard error says so. Below the top of a tree,
+the run goes on without that object, as it does without a damaged one.
+
+The checkpoint has to be whole. One that a write didn't finish is listed as not whole, and the
+option refuses it. You can't give `--checkpoint` and `--newest-checkpoint` together.
 
 #### An earlier state of a btrfs and `--generation`
 

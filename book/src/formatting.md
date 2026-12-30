@@ -3292,6 +3292,19 @@ reaper or a free queue. To read that state, open with `OpenOptions::checkpoint` 
 reason that macOS doesn't load it. A strict open refuses with `ReadError::CheckpointNotLoaded`, and a
 lenient one has it among its `passed_deviations`.
 
+A container also keeps earlier checkpoints, and `Container::checkpoints` lists each one whose
+superblock is still there. For each, it gives the transaction, whether the checkpoint is whole, and
+whether macOS mounts it. To read the container at one of them, use
+`CheckpointChoice::Transaction` with its transaction. The volumes are then the ones that this
+checkpoint lists, and every object is held to being no newer than it. An object that a later
+transaction wrote over is refused with `ReadError::WrongObject`.
+
+The transaction of the checkpoint that macOS mounts is the same read as
+`CheckpointChoice::AsMounted`. Another one is a state that macOS doesn't mount. So a strict open
+refuses it with `ReadError::CheckpointChosen`, and a lenient one has it among its
+`passed_deviations`. `Container::chosen_over` then gives the transaction that macOS mounts. A
+transaction that no whole checkpoint records is `ReadError::NoSuchCheckpoint`.
+
 When you look up a path, each component finds the entry whose stored name is exactly the same. If
 there is none, it finds the one whose name the volume treats as the same. Two names are the same if
 their canonical decompositions are. On a volume whose names fold case, the decompositions are

@@ -137,6 +137,7 @@ that wrote them, give them with `--clock-zone` and `--clock-error`.
 - `--deleted` reads the deleted files that a FAT or exFAT volume still has.
 - `--newest-checkpoint` reads an APFS container at its newest state, if that is damaged and macOS
   mounts an older one.
+- `--checkpoint XID` reads an APFS container at an earlier checkpoint that it still keeps.
 - `--generation N` reads a btrfs as an earlier transaction left it.
 - `--bad-ranges FILE` takes the list of the bytes that an imager couldn't read, and names each file
   that has content from them.

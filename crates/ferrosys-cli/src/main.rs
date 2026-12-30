@@ -1853,6 +1853,11 @@ options:
                        not read through the space manager, the reaper or a free queue, so
                        damage there costs none; a damaged object map leaves none to read.
                        The report says so where macOS does not load the one read
+  --checkpoint XID     (apfs) report on the container at the whole checkpoint of transaction
+                       XID. A report lists each checkpoint the container keeps, by
+                       transaction, with whether it is whole and which one macOS mounts. An
+                       object of an earlier state that was written again since is one the
+                       scan names
   --generation N       (btrfs) report on the filesystem as transaction N left it, by the backup
                        root the superblock keeps of it. A report lists each root it keeps,
                        by generation, and whether the top of its tree reads. A block of an
@@ -2127,6 +2132,14 @@ options:
                        damage there costs none; a damaged object map leaves none to read.
                        A run at one macOS does not load says so and exits 1, and
                        --strict refuses it
+  --checkpoint XID     (apfs) read the container at the whole checkpoint of transaction XID,
+                       which `inspect` lists. An earlier one holds what was deleted since
+                       and lacks what was made since: its volumes are the ones it lists,
+                       and --snapshot names a snapshot a volume held then. An object of it
+                       that was written again since is left out with the records it held,
+                       and the standard error names it. A run at another checkpoint than
+                       the one macOS mounts says so and exits 1, and --strict refuses it.
+                       It is given without --newest-checkpoint
   --generation N       (btrfs) read the filesystem as transaction N left it, by the backup
                        root the superblock keeps of it, which `inspect` lists. That state
                        holds what was deleted since and lacks what was made since. A block

@@ -152,6 +152,24 @@ fuzz_target!(|data: &[u8]| {
         }
     }
 
+    // At each of the first few checkpoints the container keeps, by its transaction: a state
+    // whose objects may be ones a later transaction wrote.
+    if let Ok(container) = Container::open_with(Cursor::new(data), &lenient) {
+        let kept = container.checkpoints().to_vec();
+        for checkpoint in kept.iter().filter(|kept| !kept.mounted).take(4) {
+            let chosen = CheckpointChoice::Transaction(checkpoint.xid);
+            let at = || Container::open_at(Cursor::new(data), &lenient, chosen);
+            let Ok(container) = at() else {
+                continue;
+            };
+            for volume in container.volumes().to_vec() {
+                if let Ok(mut reader) = at().and_then(|again| Reader::over(again, volume)) {
+                    drive(&mut reader);
+                }
+            }
+        }
+    }
+
     // At a nonzero base, which every block address is read relative to.
     if let Ok(mut reader) = Reader::open_with(
         Cursor::new(data),

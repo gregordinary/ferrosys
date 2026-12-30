@@ -117,11 +117,17 @@ pub fn open_choosing(
     }
     if let Some(generation) = choice.generation {
         if found != Family::Btrfs {
+            let reason = if found == Family::Apfs {
+                "a generation is a transaction a btrfs keeps the root of, and an earlier state \
+                 of an APFS container is a checkpoint, which --checkpoint reads"
+            } else {
+                "a generation is a transaction a btrfs keeps the root of, and an image of this \
+                 family keeps one state"
+            };
             return Err(Error::NotForFamily {
                 option: "--generation",
                 family: found.as_str(),
-                reason: "a generation is a transaction a btrfs keeps the root of, and no other \
-                         family counts its states by one",
+                reason,
             });
         }
         let root = ferrosys::btrfs::RootChoice::Generation(generation);
@@ -231,9 +237,13 @@ pub fn open_choosing(
         source,
     };
     let container = Container::open_at(file, options, checkpoint(choice));
-    let container = container.map_err(|source| match &unclaimed {
-        Some(unclaimed) => not_one(unclaimed.clone()),
-        None => refused(source),
+    let container = container.map_err(|source| match (&unclaimed, &source) {
+        (Some(unclaimed), _) => not_one(unclaimed.clone()),
+        (None, ReadError::NoSuchCheckpoint { .. }) => Error::NoSuchState {
+            path: path.to_string(),
+            said: source.to_string(),
+        },
+        (None, _) => refused(source),
     })?;
     let entry = match choice.volume.as_deref() {
         Some(wanted) => named(&container, wanted).map_err(|e| e.into_error(path))?,
@@ -255,10 +265,10 @@ pub fn open_choosing(
 
 /// The checkpoint `choice` reads an APFS container at.
 fn checkpoint(choice: &FamilyChoice) -> CheckpointChoice {
-    if choice.newest_checkpoint {
-        CheckpointChoice::Newest
-    } else {
-        CheckpointChoice::AsMounted
+    match choice.checkpoint {
+        _ if choice.newest_checkpoint => CheckpointChoice::Newest,
+        Some(xid) => CheckpointChoice::Transaction(xid),
+        None => CheckpointChoice::AsMounted,
     }
 }
 

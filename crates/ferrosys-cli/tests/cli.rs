@@ -5903,6 +5903,157 @@ fn the_newest_checkpoint_is_refused_for_a_family_that_keeps_none() {
 }
 
 #[test]
+fn an_apfs_container_is_read_at_the_checkpoint_its_transaction_names() {
+    // A container this tool wrote holds two states: the one before its volume was made, and
+    // the one with the files, which macOS mounts.
+    let dir = scratch();
+    let archive = at(&dir, "tree.tar");
+    std::fs::write(&archive, archive_of(&[("kept.txt", b"kept".to_vec())])).expect("write");
+    let image = at(&dir, "chosen.img");
+    let path = image.to_str().expect("a text path");
+    let archive = archive.to_str().expect("a text path");
+    let format = ["format", "-t", "apfs", "--size", "64M", "--time", TIME];
+    let named = ["--container-uuid", CONTAINER_UUID, "--volume", APFS_VOLUME];
+    ok(&[&format[..], &named, &["--from-tar", archive, path]].concat());
+    let before = (AsItWas::of(&image), std::fs::read(&image).expect("read"));
+
+    // The report lists both, newest first, and says which one macOS mounts.
+    let json = ok(&["inspect", "--quick", "--json", path]);
+    let json: serde_json::Value = serde_json::from_slice(&json).expect("a document");
+    let container = &json["apfs"]["container"];
+    let kept = container["checkpoints"].as_array().expect("a list");
+    assert_eq!(kept.len(), 2, "{kept:?}");
+    let (later, earlier) = (&kept[0], &kept[1]);
+    for (checkpoint, mounted) in [(later, true), (earlier, false)] {
+        assert_eq!(checkpoint["whole"], true, "{kept:?}");
+        assert_eq!(checkpoint["mounted"], mounted, "{kept:?}");
+        assert_eq!(checkpoint["read"], mounted, "{kept:?}");
+    }
+    assert_eq!(later["transaction"], container["transaction"]);
+    assert!(
+        container.get("checkpoint_chosen_over").is_none(),
+        "{container}"
+    );
+    let now = later["transaction"].as_u64().expect("a number").to_string();
+    let then = earlier["transaction"]
+        .as_u64()
+        .expect("a number")
+        .to_string();
+    let report = String::from_utf8(ok(&["inspect", "--quick", path])).expect("text");
+    let lines: Vec<&str> = report
+        .lines()
+        .filter(|line| line.starts_with("Checkpoint at "))
+        .collect();
+    assert_eq!(lines.len(), 2, "{report}");
+    let mounted = format!("transaction {now}, whole, the one macOS mounts");
+    assert!(lines[0].ends_with(&mounted), "{report}");
+    assert!(
+        lines[1].ends_with(&format!("transaction {then}, whole")),
+        "{report}"
+    );
+
+    // The one macOS mounts, by its transaction, is the plain read.
+    let sound = ok(&["extract", path, "--list"]);
+    let out = run(&["extract", "--strict", "--checkpoint", &now, path, "--list"]);
+    assert_eq!((code(&out), &out.stdout), (OK, &sound));
+    assert!(out.stderr.is_empty());
+
+    // The one before it is the container without its volume, and each run says which state
+    // it read.
+    let chosen = format!("the container is read at the checkpoint of transaction {then}");
+    let out = run(&["extract", "--checkpoint", &then, path, "--list"]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(code(&out), IMAGE_BAD, "{said}");
+    assert!(out.stdout.is_empty());
+    assert!(said.contains(&chosen), "{said}");
+    assert!(
+        said.contains("the container holds no volume at all"),
+        "{said}"
+    );
+    let strict = run(&["extract", "--strict", "--checkpoint", &then, path, "--list"]);
+    assert_eq!(code(&strict), IMAGE_BAD);
+    assert!(String::from_utf8_lossy(&strict.stderr).contains(&chosen));
+    let out = run(&["inspect", "--checkpoint", &then, "--quick", path]);
+    let report = String::from_utf8(out.stdout).expect("text");
+    let chosen_line = format!(
+        "Checkpoint:                 chosen by its transaction, and macOS mounts the one of \
+         transaction {now}"
+    );
+    assert!(report.contains(&chosen_line), "{report}");
+    assert!(
+        report.contains(&format!("transaction {then}, whole, the one read")),
+        "{report}"
+    );
+    let later_state = format!("block zero holds transaction {now}, a later state");
+    assert!(report.contains(&later_state), "{report}");
+    let json = run(&["inspect", "--checkpoint", &then, "--quick", "--json", path]);
+    let json: serde_json::Value = serde_json::from_slice(&json.stdout).expect("a document");
+    let container = &json["apfs"]["container"];
+    assert_eq!(container["checkpoint_chosen_over"].to_string(), now);
+    assert_eq!(container["transaction"].to_string(), then);
+    assert_eq!(container["checkpoints"][1]["read"], true);
+    assert_eq!(container["checkpoints"][0]["read"], false);
+    // A scan of that state says the choice among its findings. The container has no volume to
+    // report on, which is what the run exits for.
+    let out = run(&["inspect", "--checkpoint", &then, path]);
+    assert_eq!(code(&out), OPERATIONAL);
+    let report = String::from_utf8_lossy(&out.stdout);
+    assert!(report.contains("integrity  checkpoint"), "{report}");
+    assert!(report.contains(&chosen), "{report}");
+
+    // A transaction it keeps no whole checkpoint of is a run that cannot be carried out, and
+    // names the ones it keeps. A number that is no transaction is a usage error, and so are the
+    // two options that each choose a checkpoint.
+    let out = run(&["extract", "--checkpoint", "99", path, "--list"]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(code(&out), OPERATIONAL, "{said}");
+    let none = format!(
+        "keeps no whole checkpoint of transaction 99; it keeps those of transactions {now} and \
+         {then}"
+    );
+    assert!(said.contains(&none), "{said}");
+    for bad in ["0", "x", "18446744073709551616"] {
+        let out = run(&["extract", "--checkpoint", bad, path, "--list"]);
+        assert_eq!(code(&out), USAGE, "{bad}");
+    }
+    for both in [
+        ["--checkpoint", now.as_str(), "--newest-checkpoint"],
+        ["--newest-checkpoint", "--checkpoint", now.as_str()],
+    ] {
+        let out = run(&[&["extract"][..], &both, &[path, "--list"]].concat());
+        assert_eq!(code(&out), USAGE, "{both:?}");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            said.contains("each choose the checkpoint to read"),
+            "{said}"
+        );
+    }
+    assert_eq!(AsItWas::of(&image), before.0);
+    assert!(std::fs::read(&image).expect("read") == before.1);
+}
+
+#[test]
+fn a_checkpoint_by_its_transaction_is_refused_for_a_family_that_keeps_none() {
+    let dir = scratch();
+    let volumes = one_volume_per_family(&dir);
+    for volume in volumes.iter().filter(|v| v.family != "apfs") {
+        let path = volume.image.to_str().expect("a text path");
+        for verb in [&["inspect", path][..], &["extract", path, "--list"]] {
+            let out = run(&[verb, &["--checkpoint", "7"]].concat());
+            assert_eq!(code(&out), OPERATIONAL, "{}: {verb:?}", volume.variant);
+            let said = String::from_utf8_lossy(&out.stderr);
+            assert!(said.contains("--checkpoint does not apply to"), "{said}");
+            // A btrfs keeps earlier states of its own, and is told where.
+            assert_eq!(
+                said.contains("--generation"),
+                volume.family == "btrfs",
+                "{said}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_btrfs_is_read_as_an_earlier_generation_left_it_where_one_is_asked_for() {
     if !available("mkfs.btrfs") || !available("btrfs") {
         return;
@@ -14708,6 +14859,7 @@ fn every_read(family: &str, file: &str, out: &Path) -> Vec<Vec<String>> {
         "apfs" => {
             read(&["inspect", "--volume", "0", "--snapshot", "before"]);
             read(&["inspect", "--newest-checkpoint"]);
+            read(&["inspect", "--checkpoint", "2"]);
         }
         _ => {}
     }
@@ -14763,6 +14915,7 @@ fn every_read(family: &str, file: &str, out: &Path) -> Vec<Vec<String>> {
                 extract(&["--volume", "0", "--list"]);
                 extract(&["--snapshot", "before", "--list"]);
                 extract(&["--newest-checkpoint", "--to-tar", &tar]);
+                extract(&["--checkpoint", "2", "--to-tar", &tar]);
             }
             "btrfs" => extract(&["--generation", "9", "--to-tar", &tar]),
             _ => {}

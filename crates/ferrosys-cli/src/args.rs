@@ -565,6 +565,8 @@ pub struct FamilyChoice {
     pub superblock: Option<u64>,
     /// Read an APFS container at its newest whole checkpoint, whether macOS loads it or not.
     pub newest_checkpoint: bool,
+    /// Read an APFS container at the checkpoint of this transaction.
+    pub checkpoint: Option<u64>,
     /// Read a btrfs through the root tree the transaction of this generation left.
     pub generation: Option<u64>,
     /// The zone the clock that wrote a FAT or exFAT volume's times was set to.
@@ -583,6 +585,7 @@ impl FamilyChoice {
             "no-replay",
             "superblock",
             "newest-checkpoint",
+            "checkpoint",
             "generation",
         ]
         .contains(&name)
@@ -599,9 +602,13 @@ impl FamilyChoice {
         }
     }
 
-    /// The option that chose a container's checkpoint, where one did.
+    /// The option that chose a container's checkpoint, where either did.
     pub fn checkpoint_option(&self) -> Option<&'static str> {
-        self.newest_checkpoint.then_some("--newest-checkpoint")
+        if self.newest_checkpoint {
+            Some("--newest-checkpoint")
+        } else {
+            self.checkpoint.map(|_| "--checkpoint")
+        }
     }
 
     /// The option that said something of the clock a volume's times were written by, where
@@ -637,10 +644,14 @@ impl FamilyChoice {
         if let Some(given) = alone {
             Args::no_value(flag, attached)?;
             *given = true;
-            return Ok(());
+            return self.one_checkpoint();
         }
         let value = args.value(flag, attached)?;
         match name {
+            "checkpoint" => {
+                self.checkpoint = Some(parse::transaction(&value).map_err(value_err(flag))?);
+                self.one_checkpoint()?;
+            }
             "generation" => {
                 self.generation = Some(parse::transaction(&value).map_err(value_err(flag))?);
             }
@@ -648,6 +659,16 @@ impl FamilyChoice {
             "snapshot" => self.snapshot = Some(os::bytes(&value).to_vec()),
             "superblock" => self.superblock = Some(parse::size(&value).map_err(value_err(flag))?),
             _ => self.charset = Some(parse::charset(&value).map_err(value_err(flag))?),
+        }
+        Ok(())
+    }
+}
+
+impl FamilyChoice {
+    /// Refuse the two options that each choose a container's checkpoint, given together.
+    fn one_checkpoint(&self) -> Result<(), UsageError> {
+        if self.newest_checkpoint && self.checkpoint.is_some() {
+            return Err(UsageError::CheckpointTwice);
         }
         Ok(())
     }
@@ -1184,6 +1205,9 @@ pub enum UsageError {
         /// The subcommand.
         command: &'static str,
     },
+    /// `--checkpoint` and `--newest-checkpoint` were given together.
+    #[error("--checkpoint and --newest-checkpoint each choose the checkpoint to read; give one")]
+    CheckpointTwice,
     /// A value this platform cannot name a file with.
     #[error("{0}: the value is not text this platform can name a file with")]
     NotAFilename(String),
