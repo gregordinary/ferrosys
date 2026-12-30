@@ -138,7 +138,10 @@ pub use container::{
     SUPPORTED_VOLUME_INCOMPAT, UnreadableVolume, VolumeEntry,
 };
 pub use firmlink::{FIRMLINK_FLAG, FIRMLINK_XATTR, Firmlinks, FirmlinksError, MAX_FIRMLINK_TARGET};
-pub use fs::{Compression, Entry, Node, OpenOptions, Reader, Snapshot, VolumeSelector, WalkEntry};
+pub use fs::{
+    Compression, Entry, Node, OpenOptions, Reader, Snapshot, Unreached, UnreachedNode,
+    UnreachedTop, VolumeSelector, WalkEntry,
+};
 pub use geometry::{
     ApfsLayout, BlockSize, Checkpoint, ChunkBitmap, ChunkGeometry, GeometryError,
     LAST_CONTIGUOUS_BLOCK_COUNT, MAX_CONTAINER_BYTES, MIN_BLOCK_COUNT, MapPlace, PlanRequest,
@@ -158,4 +161,5 @@ pub use scan::{Anomaly, Category, ScanReport};
 // an APFS image names one namespace rather than two. This mirrors what every other family does
 // and is the one place a public item has two paths.
 pub use crate::time::Timestamp;
+pub use crate::unreached::UnreachedKind;
 pub use crate::{Limits, ReadPolicy};

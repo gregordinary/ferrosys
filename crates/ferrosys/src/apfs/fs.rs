@@ -77,6 +77,9 @@ use super::ondisk::{
 };
 use super::scan::{Category, Scan, ScanReport, classify};
 
+mod unreached;
+pub use unreached::{Unreached, UnreachedNode, UnreachedTop};
+
 /// How many directories are remembered as filing every entry right. Each is a number and no
 /// more, and the paths of a list go from one directory to the next.
 const FILED_DIRECTORIES: usize = 256;

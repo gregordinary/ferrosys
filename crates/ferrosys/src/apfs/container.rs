@@ -81,6 +81,7 @@ use crate::bad_ranges::{BadRange, Listed, RangesMet};
 use crate::cache::BlockCache;
 use crate::finding::{Deviation, PassedDeviations, Severity};
 use crate::io::{Bounded, io_error, offset_of, read_exact_at};
+use crate::unreached::LostSaid;
 use crate::{Limits, OpenOptions, ReadPolicy};
 
 use super::btree::{self, TreeRoot};
@@ -322,6 +323,9 @@ pub struct Container<R> {
     /// Whether a scan is reading. A scan reports what it meets, so nothing it reads past is
     /// kept beside what the caller's own reads did.
     scanning: bool,
+    /// Which nodes a walk has gone on past. Boxed: every family's reader shares one enum, and
+    /// a sound container has none.
+    lost: Box<LostSaid>,
     /// How many objects reads have looked at, the ones the cache held among them: what choosing
     /// a checkpoint is charged by.
     looked_at: u64,
@@ -841,6 +845,7 @@ impl<R: Read + Seek> Container<R> {
             rests: None,
             looked_at: 0,
             scanning: false,
+            lost: Box::default(),
         }
     }
 
@@ -1302,6 +1307,11 @@ impl<R: Read + Seek> Container<R> {
             None => format!("object {first} and those after it"),
         };
         let (category, severity, block) = classify(fault);
+        if let Some(block) = block
+            && self.lost.said_before(block, self.limits.max_findings)
+        {
+            return;
+        }
         let node =
             format!("{fault}; the records it held or led to in {tree}, of {objects}, are left out");
         self.keep(&Anomaly {
@@ -1333,6 +1343,41 @@ impl<R: Read + Seek> Container<R> {
                 crate::escape::printable(path),
                 crate::walk::name_left_out(below)
             ),
+        });
+    }
+
+    /// Whether a walk that goes on past a node says so only of a node no walk has gone on past
+    /// before, and what that was set to: for a pass over a whole tree after the reads that
+    /// said, of each node they met, whose records it held.
+    pub(crate) fn say_lost_once(&mut self, once: bool) -> bool {
+        std::mem::replace(&mut self.lost.once, once)
+    }
+
+    /// Keep that the root directory's inode is a record in a node that `fault` says does not
+    /// read, so that no path of the volume leads anywhere.
+    pub(crate) fn pass_lost_root(&mut self, inode: u64, fault: &ReadError) {
+        let (category, severity, block) = classify(fault);
+        self.keep(&Anomaly {
+            category,
+            severity,
+            block,
+            inode: Some(inode),
+            detail: format!(
+                "{fault}; the root directory's inode is in it, so no path reaches a file"
+            ),
+        });
+    }
+
+    /// Keep that the top node of the file-system tree is one that `fault` says does not read,
+    /// so that no inode of the volume is found by a pass over the tree.
+    pub(crate) fn pass_lost_top(&mut self, fault: &ReadError) {
+        let (category, severity, block) = classify(fault);
+        self.keep(&Anomaly {
+            category,
+            severity,
+            block,
+            inode: None,
+            detail: format!("{fault}; it is the top of the tree, so no inode of it is found"),
         });
     }
 
@@ -2986,6 +3031,26 @@ pub enum ReadError {
         name: Vec<u8>,
         /// The name as the entry a lookup finds stores it.
         other: Vec<u8>,
+    },
+    /// A name an inode records of itself is not one a tree of the files no path reaches can
+    /// give it: a name no directory can hold, one another inode records in the same directory,
+    /// a second name of a directory, a directory that is another kind of file, or a place below
+    /// the inode itself. Nothing else answers for such a name where the directory's own record
+    /// of it does not read. A strict read refuses it. A lenient one goes on without the name.
+    #[error(
+        "inode {inode} records the name {} in directory inode {directory}, {fault}",
+        crate::escape::printable(.name)
+    )]
+    #[non_exhaustive]
+    OwnName {
+        /// The inode.
+        inode: u64,
+        /// The directory it records.
+        directory: u64,
+        /// The name it records there.
+        name: Vec<u8>,
+        /// Why the name is not used.
+        fault: &'static str,
     },
     /// A directory entry names a directory from a directory other than the one it records as
     /// its parent. An APFS directory has one name, in its parent, so the volume contradicts

@@ -3757,21 +3757,16 @@ fn a_btrfs_tree_is_read_past_a_block_of_it_that_does_not_read() {
     }
 }
 
-/// A node of an APFS volume's file-system tree that does not read costs a lenient read the
-/// records in it and no more.
-#[test]
-fn an_apfs_tree_is_read_past_a_node_of_it_that_does_not_read() {
-    use apfs::ondisk::{ID_MASK, KIND_SHIFT, kind, record_kind};
-    let volume =
-        apfs::VolumeRequest::new(apfs::VolumeName::new("Data").expect("a name"), [0x33; 16]);
-    let options = apfs::FormatOptions::new([0x11; 16], TIME, volume);
-    let entries = many_directories().into_entries();
-    let image = apfs::format(entries, 64 << 20, options).expect("format");
-    let image = image.into_bytes();
-    // The object and the kind each record of the tree is of, by the block of its leaf.
-    type Leaf = (Range<usize>, Vec<(u64, u8)>);
-    let mut leaves: Vec<Leaf> = Vec::new();
-    for (of, key, place, _) in held(&image) {
+/// A leaf of an APFS volume's file-system tree: its block, and the object and the kind each of
+/// its records is of.
+type ApfsLeaf = (Range<usize>, Vec<(u64, u8)>);
+
+/// The leaves of the file-system tree of the volume in `image`, in the order the image holds
+/// them.
+fn apfs_leaves(image: &[u8]) -> Vec<ApfsLeaf> {
+    use apfs::ondisk::{ID_MASK, KIND_SHIFT, kind};
+    let mut leaves: Vec<ApfsLeaf> = Vec::new();
+    for (of, key, place, _) in held(image) {
         if of != kind::FS_TREE {
             continue;
         }
@@ -3783,6 +3778,21 @@ fn an_apfs_tree_is_read_past_a_node_of_it_that_does_not_read() {
             _ => leaves.push((block, vec![record])),
         }
     }
+    leaves
+}
+
+/// A node of an APFS volume's file-system tree that does not read costs a lenient read the
+/// records in it and no more.
+#[test]
+fn an_apfs_tree_is_read_past_a_node_of_it_that_does_not_read() {
+    use apfs::ondisk::record_kind;
+    let volume =
+        apfs::VolumeRequest::new(apfs::VolumeName::new("Data").expect("a name"), [0x33; 16]);
+    let options = apfs::FormatOptions::new([0x11; 16], TIME, volume);
+    let entries = many_directories().into_entries();
+    let image = apfs::format(entries, 64 << 20, options).expect("format");
+    let image = image.into_bytes();
+    let mut leaves = apfs_leaves(&image);
     // The root directory is inode 2, and nothing is reached but through it.
     let is_root = |records: &[(u64, u8)]| records.contains(&(2, record_kind::INODE));
     let root = leaves.iter().find(|(_, records)| is_root(records));
@@ -3964,4 +3974,562 @@ fn an_apfs_tree_is_read_past_a_node_the_image_ends_before() {
         said.contains("the source ends before") && said.ends_with("the name is left out")
     });
     assert!(ends.is_some(), "{:?}", read.said);
+}
+
+/// [`many_directories`], with a directory in each that holds files and a link, and a file with
+/// a second name in the directory after its own.
+fn nested_directories() -> TreeBuilder {
+    let meta = |mode| Metadata::new(mode, TIME);
+    let mut tree = many_directories();
+    for d in 0..24u8 {
+        tree = tree.directory(format!("/d{d:02}/below"), meta(0o750));
+        for f in 0..3usize {
+            let name = format!("/d{d:02}/below/deep {f}");
+            tree = tree.file(name, vec![b'A' + d; 300 + f], meta(0o600));
+        }
+        tree = tree.symlink(format!("/d{d:02}/below/link"), "deep 0", meta(0o777));
+        let other = (d + 1) % 24;
+        tree = tree.hardlink(
+            format!("/d{other:02}/second name of {d:02}"),
+            format!("/d{d:02}/below/deep 1"),
+            meta(0o600),
+        );
+    }
+    tree
+}
+
+/// The tree of what no path reaches in an image, read under a policy with ranges listed: all
+/// that it holds, by its own paths, and what each name in its root is.
+type Unreached = fn(
+    &[u8],
+    ReadPolicy,
+    &[(u64, u64)],
+) -> Result<(Whole, Vec<ferrosys::btrfs::UnreachedKind>), String>;
+
+/// What tells an inode from every other in a test of [`hold_unreached`]: the tree it is in,
+/// for a family that numbers its inodes in each apart, and its number.
+type InodeId = (u64, u64);
+
+/// What [`hold_unreached`] asks of a block of an image and an inode: whether the block holds
+/// the inode's own record, and whether it holds any record of the inode.
+type Holds<'a> = &'a dyn Fn(&Range<usize>, InodeId) -> (bool, bool);
+
+/// What [`hold_unreached`] met: how many names it found in the tree that a read did not give,
+/// how many blocks cost a read every name, how many names in a root stood for a directory
+/// whose inode did not read and how many for one a path reaches, and how many names in a root
+/// named a tree beside the first.
+#[derive(Default, Debug)]
+struct Met {
+    found: usize,
+    whole: usize,
+    lost: usize,
+    reached: usize,
+    in_another_tree: usize,
+}
+
+/// What a pass over a whole tree says of a block it goes on past, after the block's own words.
+const SAID_BY_THE_PASS: &str = ", so an inode among them that no path reaches is not found";
+
+/// Hold the tree of what no path reaches in `image` to what the image holds, once each of
+/// `leaves`, a block of a tree of its files, does not read. Every name a read of the damaged
+/// image does not give is in that tree, with what the sound image holds there, unless the block
+/// held its inode. `inodes` gives the inode at each path of the sound image, and `first` the
+/// tree a name in the root is of where it names none.
+fn hold_unreached(
+    what: &str,
+    image: &[u8],
+    (read, unreached): (Reading, Unreached),
+    leaves: &[Range<usize>],
+    (inodes, holds, first): (&BTreeMap<String, InodeId>, Holds<'_>, u64),
+) -> Met {
+    use ferrosys::btrfs::UnreachedKind;
+    let sound = read(image, ReadPolicy::Lenient, &[]).expect("the image reads");
+    // On a sound image a path reaches every inode, strictly read as well.
+    for policy in [ReadPolicy::Strict, ReadPolicy::Lenient] {
+        let (tree, tops) = unreached(image, policy, &[]).expect("the tree of a sound image");
+        assert_eq!(tree.entries.len(), 1, "{what}: {:?}", tree.entries.keys());
+        assert!(tops.is_empty() && tree.said.is_empty(), "{what}");
+    }
+    let by_inode: BTreeMap<InodeId, &str> = inodes
+        .iter()
+        .map(|(path, inode)| (*inode, path.as_str()))
+        .collect();
+    let mut damaged = image.to_vec();
+    let (mut met, mut said_by_the_pass) = (Met::default(), 0usize);
+    for leaf in leaves {
+        let sector = leaf.start + SECTOR..leaf.start + 2 * SECTOR;
+        let flip = |image: &mut [u8]| image[sector.clone()].iter_mut().for_each(|b| *b ^= 0x5A);
+        flip(&mut damaged);
+        let at = leaf.start;
+        let given = read(&damaged, ReadPolicy::Lenient, &[]);
+        let nothing = BTreeMap::new();
+        let given = given.as_ref().map_or(&nothing, |given| &given.entries);
+        let (tree, tops) = unreached(&damaged, ReadPolicy::Lenient, &[])
+            .unwrap_or_else(|e| panic!("{what}: {at}: the tree of what no path reaches: {e}"));
+        assert!(!tree.said.is_empty(), "{what}: {at}: nothing is said");
+        for kind in &tops {
+            match kind {
+                UnreachedKind::LostDirectory => met.lost += 1,
+                UnreachedKind::ReachedDirectory => met.reached += 1,
+                _ => {}
+            }
+        }
+        // The pass over the whole tree says of a block only what the walk did not.
+        for said in tree
+            .said
+            .iter()
+            .filter(|said| said.ends_with(SAID_BY_THE_PASS))
+        {
+            said_by_the_pass += 1;
+            let block = said
+                .split(": ")
+                .find(|part| {
+                    part.starts_with("tree block at ") || part.starts_with("tree node at ")
+                })
+                .unwrap_or_else(|| panic!("{what}: {at}: {said}"));
+            let of_it = tree
+                .said
+                .iter()
+                .filter(|other| other.contains("the records it held") && other.contains(block));
+            assert_eq!(of_it.count(), 1, "{what}: {at}: {block}: {:?}", tree.said);
+        }
+        // Each name in the tree is a name of the sound image that the read does not give.
+        let mut placed = std::collections::BTreeSet::new();
+        for (path, entry) in &tree.entries {
+            let Some(below) = path.strip_prefix("/#") else {
+                assert!(path.is_empty(), "{what}: {at}: {path}");
+                continue;
+            };
+            let (top, tail) = below
+                .split_once('/')
+                .map_or((below, None), |(top, tail)| (top, Some(tail)));
+            let number = |text: &str| -> u64 {
+                text.parse()
+                    .unwrap_or_else(|_| panic!("{what}: {at}: {path}"))
+            };
+            let id = match top.split_once(':') {
+                Some((tree, inode)) => (number(tree), number(inode)),
+                None => (first, number(top)),
+            };
+            met.in_another_tree += usize::from(tail.is_none() && id.0 != first);
+            let of = by_inode
+                .get(&id)
+                .unwrap_or_else(|| panic!("{what}: {at}: {path} is of no inode"));
+            let name = match tail {
+                Some(tail) => format!("{of}/{tail}"),
+                // A directory standing for the one of that number is the tree's own.
+                None if entry.0 != sound.entries[*of].0 => continue,
+                None => (*of).to_string(),
+            };
+            let held = sound
+                .entries
+                .get(&name)
+                .unwrap_or_else(|| panic!("{what}: {at}: {path} is no name of the image"));
+            assert!(
+                !given.contains_key(&name),
+                "{what}: {at}: {path} is reached as {name}"
+            );
+            if !holds(leaf, inodes[&name]).1 {
+                assert!(
+                    held == entry,
+                    "{what}: {at}: {path} is not what {name} holds"
+                );
+            }
+            placed.insert(name);
+        }
+        // Each name the read does not give is in the tree, unless the block held its inode, or
+        // the read gives the inode by another of its names.
+        let reached: std::collections::BTreeSet<InodeId> =
+            given.keys().map(|path| inodes[path]).collect();
+        let mut all = true;
+        for path in sound.entries.keys().filter(|path| !path.is_empty()) {
+            if given.contains_key(path) {
+                all = false;
+                continue;
+            }
+            if reached.contains(&inodes[path]) || holds(leaf, inodes[path]).0 {
+                assert!(!placed.contains(path), "{what}: {at}: {path}");
+                continue;
+            }
+            assert!(
+                placed.contains(path),
+                "{what}: {at}: {path} is in neither tree: {:?}",
+                tree.said
+            );
+            met.found += 1;
+        }
+        met.whole += usize::from(all);
+        flip(&mut damaged);
+    }
+    assert!(
+        said_by_the_pass > 0,
+        "{what}: the pass over the tree said nothing"
+    );
+    met
+}
+
+/// The tree of what no path reaches in a btrfs filesystem.
+fn btrfs_unreached(
+    image: &[u8],
+    policy: ReadPolicy,
+    bad: &[(u64, u64)],
+) -> Result<(Whole, Vec<btrfs::UnreachedKind>), String> {
+    let (source, read) = util::Watched::new(Cursor::new(image));
+    let mut reader = open_btrfs_from(source, policy, bad).map_err(|e| e.to_string())?;
+    let mut tree = reader.unreached().map_err(|e| e.to_string())?;
+    let tops = tree.tops().iter().map(|top| top.kind).collect();
+    let mut parts = BTreeMap::new();
+    let entries = entries(&mut tree, &mut parts).map_err(|e| e.to_string())?;
+    Ok((gave(entries, parts, tree.passed_deviations(), &read), tops))
+}
+
+/// A file of a btrfs filesystem that a block of the tree cut off from every path is found by
+/// its inode, under the name the inode records and below the directory it records.
+#[test]
+fn a_btrfs_file_no_path_reaches_is_found_by_what_its_inode_records() {
+    let size = 256 << 20;
+    let plan = btrfs::PlanRequest::new(size)
+        .node_size(btrfs::NodeSize::Bytes(4096))
+        .metadata_profile(btrfs::Profile::Single);
+    let options = btrfs::FormatOptions::new([0x22; 16], TIME).plan(plan);
+    let image = btrfs::format(nested_directories(), size, options)
+        .expect("format")
+        .into_bytes();
+    let held = items(&image);
+    let of_files = |block: &Range<usize>| {
+        let mut within = held.iter().filter(|(.., at)| block.contains(&at.start));
+        within.next().is_some_and(|(tree, ..)| *tree == FS_TREE)
+    };
+    let mut leaves = util::btrfs_blocks(&image);
+    leaves.retain(of_files);
+    let inodes = btrfs_inodes(&image);
+    let holds = |block: &Range<usize>, inode: InodeId| btrfs_holds(&held, block, inode);
+    let reads: (Reading, Unreached) = (btrfs, btrfs_unreached);
+    let met = hold_unreached("btrfs", &image, reads, &leaves, (&inodes, &holds, FS_TREE));
+    // Each way a file is lost to a path has been met: its directory's inode, its directory's
+    // names, and the root directory's inode, which loses every name.
+    assert!(
+        met.found > 0 && met.whole > 0 && met.lost > 0 && met.reached > 0,
+        "{met:?}"
+    );
+}
+
+/// The subvolume and the number of the inode at each path of a btrfs filesystem.
+fn btrfs_inodes(image: &[u8]) -> BTreeMap<String, InodeId> {
+    let mut reader = open_btrfs(image, ReadPolicy::Strict, &[]).expect("open");
+    let walked = reader.walk().expect("a walk").into_iter();
+    walked
+        .map(|entry| {
+            let path = String::from_utf8(entry.path).expect("a path");
+            (path, (entry.node.tree, entry.node.inode))
+        })
+        .collect()
+}
+
+/// Whether `block` holds the record of inode `inode`, and whether it holds any record of it,
+/// by the items `held` of a btrfs image.
+fn btrfs_holds(held: &[Item], block: &Range<usize>, (tree, inode): InodeId) -> (bool, bool) {
+    let within = held.iter().filter(|(.., at)| block.contains(&at.start));
+    let mut of = within.filter(|(owner, (object, ..), _)| (*owner, *object) == (tree, inode));
+    let any = of.clone().next().is_some();
+    (of.any(|(_, (_, kind, _), _)| *kind == INODE), any)
+}
+
+/// A file in a subvolume no path reaches is found as one in the first tree is, and a directory
+/// of the subvolume stands in the root under the subvolume's id and its own number.
+#[test]
+fn a_btrfs_file_no_path_reaches_is_found_in_a_subvolume() {
+    let meta = |mode| Metadata::new(mode, TIME);
+    let mut tree = TreeBuilder::new()
+        .directory("/vault", meta(0o755))
+        .directory("/vault/deep", meta(0o755))
+        .file("/beside", b"beside the vault".to_vec(), meta(0o644));
+    for d in 0..12u8 {
+        tree = tree.directory(format!("/vault/deep/d{d:02}"), meta(0o755));
+        for f in 0..10usize {
+            let name = format!("/vault/deep/d{d:02}/file {f:02} of directory {d:02}");
+            tree = tree.file(name, vec![b'a' + d; 600 + 17 * f], meta(0o644));
+        }
+    }
+    let size = 256 << 20;
+    let plan = btrfs::PlanRequest::new(size)
+        .node_size(btrfs::NodeSize::Bytes(4096))
+        .metadata_profile(btrfs::Profile::Single);
+    let options = btrfs::FormatOptions::new([0x22; 16], TIME)
+        .plan(plan)
+        .subvolume(btrfs::SubvolumeRequest::new("/vault/deep", [0x44; 16]));
+    let image = btrfs::format(tree, size, options)
+        .expect("format")
+        .into_bytes();
+    let inodes = btrfs_inodes(&image);
+    let subvolume = inodes["/vault/deep"].0;
+    assert_ne!(subvolume, FS_TREE, "a subvolume of its own");
+    let held = items(&image);
+    let mut leaves = util::btrfs_blocks(&image);
+    leaves.retain(|block| {
+        let mut within = held.iter().filter(|(.., at)| block.contains(&at.start));
+        within
+            .next()
+            .is_some_and(|(tree, ..)| [FS_TREE, subvolume].contains(tree))
+    });
+    let holds = |block: &Range<usize>, inode: InodeId| btrfs_holds(&held, block, inode);
+    let reads: (Reading, Unreached) = (btrfs, btrfs_unreached);
+    let met = hold_unreached("btrfs", &image, reads, &leaves, (&inodes, &holds, FS_TREE));
+    assert!(met.found > 0 && met.in_another_tree > 0, "{met:?}");
+
+    // The subvolume's root directory is where the root tree links the subvolume, under the name
+    // it is linked by: below the directory standing for the one whose inode is lost.
+    let vault = inodes["/vault"];
+    let record = held
+        .iter()
+        .find(|(tree, (object, kind, _), _)| (*tree, *object, *kind) == (vault.0, vault.1, INODE));
+    let at = record.expect("the directory's record").2.start / 4096 * 4096;
+    let mut damaged = image.clone();
+    damaged[at + SECTOR..at + 2 * SECTOR]
+        .iter_mut()
+        .for_each(|byte| *byte ^= 0x5A);
+    let (tree, _) = btrfs_unreached(&damaged, ReadPolicy::Lenient, &[]).expect("the tree");
+    let linked = format!("/#{}/deep/d00", vault.1);
+    assert!(
+        tree.entries.contains_key(&linked),
+        "{:?}",
+        tree.entries.keys().take(8).collect::<Vec<_>>()
+    );
+}
+
+/// An inode no path reaches whose record lies in the bytes a reader was told are bad is given,
+/// and said to be from them. A strict read refuses it.
+#[test]
+fn a_btrfs_inode_no_path_reaches_is_held_to_the_list() {
+    let size = 256 << 20;
+    let plan = btrfs::PlanRequest::new(size)
+        .node_size(btrfs::NodeSize::Bytes(4096))
+        .metadata_profile(btrfs::Profile::Single);
+    let options = btrfs::FormatOptions::new([0x22; 16], TIME).plan(plan);
+    let mut image = btrfs::format(nested_directories(), size, options)
+        .expect("format")
+        .into_bytes();
+    let inodes = btrfs_inodes(&image);
+    let held = items(&image);
+    // The block of a directory's inode, and the record of a file in the directory that is in
+    // another block.
+    let dir = inodes["/d09"];
+    let file = inodes["/d09/file 003 of the directory"];
+    let record = |id: InodeId| {
+        let of = |(tree, (object, kind, _), _): &&Item| (*tree, *object, *kind);
+        let found = held.iter().find(|item| of(item) == (id.0, id.1, INODE));
+        found.expect("an inode's record").2.clone()
+    };
+    let (lost, kept) = (record(dir), record(file));
+    let block = lost.start / 4096 * 4096;
+    assert!(
+        !(block..block + 4096).contains(&kept.start),
+        "the file's record is apart"
+    );
+    image[block + SECTOR..block + 2 * SECTOR]
+        .iter_mut()
+        .for_each(|byte| *byte ^= 0x5A);
+
+    let listed = [(kept.start as u64, kept.len() as u64)];
+    let path = format!("/#{}/file 003 of the directory", dir.1);
+    let (tree, _) = btrfs_unreached(&image, ReadPolicy::Lenient, &listed).expect("the tree");
+    assert!(
+        tree.entries.contains_key(&path),
+        "{:?}",
+        tree.entries.keys()
+    );
+    let of_it = format!("inode {}: ", file.1);
+    let said = tree.said.iter().find(|said| said.contains(&of_it));
+    assert!(
+        said.is_some_and(|said| said.contains("the inode") && said.contains("failed")),
+        "{:?}",
+        tree.said
+    );
+    assert_eq!(tree.taken, listed);
+    // With nothing listed, nothing is said of the inode.
+    let (tree, _) = btrfs_unreached(&image, ReadPolicy::Lenient, &[]).expect("the tree");
+    assert!(!tree.said.iter().any(|said| said.contains(&of_it)));
+}
+
+/// A btrfs record that is the last of its block is the answer to a search for its key whatever
+/// the block after it holds, so a file whose last record of where its bytes are ends a block
+/// reads whole where the block after does not read.
+#[test]
+fn a_btrfs_file_reads_where_the_block_after_its_last_record_does_not() {
+    let size = 256 << 20;
+    let plan = btrfs::PlanRequest::new(size)
+        .node_size(btrfs::NodeSize::Bytes(4096))
+        .metadata_profile(btrfs::Profile::Single);
+    let options = btrfs::FormatOptions::new([0x22; 16], TIME).plan(plan);
+    let image = btrfs::format(nested_directories(), size, options)
+        .expect("format")
+        .into_bytes();
+    let sound = btrfs(&image, ReadPolicy::Lenient, &[]).expect("it reads");
+    let inodes = btrfs_inodes(&image);
+    let held = items(&image);
+    // The leaves of the tree of files, in key order, each with its first and its last key.
+    type Key = (u64, u8, u64);
+    let mut leaves: Vec<(Range<usize>, Key, Key)> = Vec::new();
+    for block in util::btrfs_blocks(&image) {
+        let within = held.iter().filter(|(.., at)| block.contains(&at.start));
+        let keys: Vec<_> = within
+            .filter(|(tree, ..)| *tree == FS_TREE)
+            .map(|(_, key, _)| *key)
+            .collect();
+        if let (Some(first), Some(last)) = (keys.iter().min(), keys.iter().max()) {
+            leaves.push((block, *first, *last));
+        }
+    }
+    leaves.sort_by_key(|(_, first, _)| *first);
+    let mut damaged = image.clone();
+    let (mut met, mut kinds) = (0, std::collections::BTreeSet::new());
+    for pair in leaves.windows(2) {
+        let ((_, _, last), (after, first, _)) = (&pair[0], &pair[1]);
+        // The last record of a file or a directory ends the block, and the next is another's.
+        if first.0 == last.0 {
+            continue;
+        }
+        let Some((path, _)) = inodes.iter().find(|(_, id)| **id == (FS_TREE, last.0)) else {
+            continue;
+        };
+        let sector = after.start + SECTOR..after.start + 2 * SECTOR;
+        damaged[sector.clone()].iter_mut().for_each(|b| *b ^= 0x5A);
+        if let Ok(given) = btrfs(&damaged, ReadPolicy::Lenient, &[])
+            && let Some(got) = given.entries.get(path)
+        {
+            assert!(got == &sound.entries[path], "{path} at {}", after.start);
+            let said = given
+                .said
+                .iter()
+                .find(|said| said.starts_with(&format!("{path}: ")));
+            assert_eq!(said, None, "{path}");
+            met += 1;
+            kinds.insert(last.1);
+        }
+        damaged[sector].iter_mut().for_each(|b| *b ^= 0x5A);
+    }
+    // A block ends on a record of a file's bytes, which a read of them reads on from, and on a
+    // record of another kind, which a read of its attributes reads on from.
+    assert!(
+        met > 0 && kinds.contains(&EXTENT_DATA) && kinds.len() > 1,
+        "{met} of {kinds:?}"
+    );
+}
+
+/// Where the top block of a tree of files does not read, nothing of the tree is found, and the
+/// tree of what no path reaches is empty and says why. A strict read refuses the filesystem.
+#[test]
+fn the_tree_of_what_no_path_reaches_is_empty_where_the_top_of_a_tree_does_not_read() {
+    let size = 256 << 20;
+    let plan = btrfs::PlanRequest::new(size)
+        .node_size(btrfs::NodeSize::Bytes(4096))
+        .metadata_profile(btrfs::Profile::Single);
+    let options = btrfs::FormatOptions::new([0x22; 16], TIME).plan(plan);
+    let of_btrfs = btrfs::format(nested_directories(), size, options)
+        .expect("format")
+        .into_bytes();
+    // The block of the tree of files at the highest level: its owner is at byte 88 and its
+    // level at byte 100.
+    let tops = util::btrfs_blocks(&of_btrfs).into_iter().filter(|block| {
+        let at = block.start;
+        of_btrfs[at + 64..at + 72] != *b"_BHRfS_M"
+            && of_btrfs[at + 88..at + 96] == 5u64.to_le_bytes()
+    });
+    let top = tops
+        .max_by_key(|block| of_btrfs[block.start + 100])
+        .expect("a block of the tree");
+    assert!(
+        of_btrfs[top.start + 100] > 0,
+        "a tree of more blocks than one"
+    );
+
+    let volume =
+        apfs::VolumeRequest::new(apfs::VolumeName::new("Data").expect("a name"), [0x33; 16]);
+    let options = apfs::FormatOptions::new([0x11; 16], TIME, volume);
+    let entries = nested_directories().into_entries();
+    let of_apfs = apfs::format(entries, 64 << 20, options)
+        .expect("format")
+        .into_bytes();
+    let nodes = apfs_tree_nodes(&of_apfs);
+    let (_, level, at) = nodes
+        .iter()
+        .max_by_key(|(_, level, _)| *level)
+        .expect("a node");
+    assert!(*level > 0, "a tree of more nodes than one");
+
+    let images: [(&str, Vec<u8>, usize, Unreached); 2] = [
+        ("btrfs", of_btrfs, top.start, btrfs_unreached),
+        ("apfs", of_apfs, *at, apfs_unreached),
+    ];
+    for (what, mut image, at, unreached) in images {
+        image[at + SECTOR..at + 2 * SECTOR]
+            .iter_mut()
+            .for_each(|byte| *byte ^= 0x5A);
+        assert!(
+            unreached(&image, ReadPolicy::Strict, &[]).is_err(),
+            "{what}"
+        );
+        let (tree, tops) =
+            unreached(&image, ReadPolicy::Lenient, &[]).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert!(tops.is_empty() && tree.entries.len() == 1, "{what}");
+        let top = "the top of the tree";
+        let said = tree.said.iter().filter(|said| said.contains(top));
+        assert_eq!(said.count(), 1, "{what}: {:?}", tree.said);
+        let root = "no path reaches a file";
+        let said = tree.said.iter().filter(|said| said.contains(root));
+        assert_eq!(said.count(), 1, "{what}: {:?}", tree.said);
+    }
+}
+
+/// The tree of what no path reaches in an APFS volume.
+fn apfs_unreached(
+    image: &[u8],
+    policy: ReadPolicy,
+    bad: &[(u64, u64)],
+) -> Result<(Whole, Vec<apfs::UnreachedKind>), String> {
+    let (source, read) = util::Watched::new(Cursor::new(image));
+    let mut reader = open_apfs_from(source, policy, bad).map_err(|e| e.to_string())?;
+    let mut tree = reader.unreached().map_err(|e| e.to_string())?;
+    let tops = tree.tops().iter().map(|top| top.kind).collect();
+    let mut parts = BTreeMap::new();
+    let entries = entries(&mut tree, &mut parts).map_err(|e| e.to_string())?;
+    Ok((gave(entries, parts, tree.passed_deviations(), &read), tops))
+}
+
+/// A file of an APFS volume that a node of the tree cut off from every path is found by its
+/// inode, under the name the inode records and below the directory it records.
+#[test]
+fn an_apfs_file_no_path_reaches_is_found_by_what_its_inode_records() {
+    use apfs::ondisk::record_kind;
+    let volume =
+        apfs::VolumeRequest::new(apfs::VolumeName::new("Data").expect("a name"), [0x33; 16]);
+    let options = apfs::FormatOptions::new([0x11; 16], TIME, volume);
+    let entries = nested_directories().into_entries();
+    let image = apfs::format(entries, 64 << 20, options).expect("format");
+    let image = image.into_bytes();
+    let leaves = apfs_leaves(&image);
+    let mut inodes = BTreeMap::new();
+    let mut reader = open_apfs(&image, ReadPolicy::Strict, &[]).expect("open");
+    for entry in reader.walk().expect("a walk") {
+        let path = String::from_utf8(entry.path).expect("a path");
+        inodes.insert(path, (0, entry.node.inode));
+    }
+    let holds = |block: &Range<usize>, (_, inode): InodeId| {
+        let (_, records) = leaves
+            .iter()
+            .find(|(leaf, _)| leaf == block)
+            .expect("a leaf");
+        let mut of = records.iter().filter(|(object, _)| *object == inode);
+        let any = of.clone().next().is_some();
+        (of.any(|(_, kind)| *kind == record_kind::INODE), any)
+    };
+    let blocks: Vec<Range<usize>> = leaves.iter().map(|(block, _)| block.clone()).collect();
+    let reads: (Reading, Unreached) = (apfs, apfs_unreached);
+    let met = hold_unreached("apfs", &image, reads, &blocks, (&inodes, &holds, 0));
+    // Each way a file is lost to a path has been met: its directory's inode, its directory's
+    // names, and the root directory's inode, which loses every name.
+    assert!(
+        met.found > 0 && met.whole > 0 && met.lost > 0 && met.reached > 0,
+        "{met:?}"
+    );
 }

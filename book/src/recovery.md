@@ -172,6 +172,20 @@ ferrosys: /#17/barn.jpg: read from bad ranges: 1024 bytes at 6144 (failed)
 The other two photos have none. An ext filesystem has no checksum of a file's content, so open each
 file to see whether it is right. [Unreached files](./cli.md#unreached-files) explains the rest.
 
+### On btrfs and APFS
+
+A run that goes on without a block of the tree leaves out each directory whose inode was in the
+block. The files in such a directory are often still there, and `--unreached` reads them:
+
+```console
+ferrosys extract disk.img --unreached --to-tar unreached.tar
+```
+
+Each file has the name that its own inode records, below a directory named after the lost one's
+inode number, such as `/#301/notes.txt`. This also works when the block had the root directory's
+inode, where a run without the option stops. [On btrfs and APFS](./cli.md#on-btrfs-and-apfs) has an
+example.
+
 ### On FAT and exFAT
 
 `--deleted` reads the files that were deleted, if their directory entries are still there. If you know
@@ -250,7 +264,7 @@ The options don't all give you the same certainty:
 | What you read with | What you get | How sure it is |
 | --- | --- | --- |
 | No option | The files that a path leads to | Checked wherever the filesystem has a checksum. A btrfs has them for file content too |
-| `--unreached` | Whole files, some without a name | Each file's inode was checked, and its content was not |
+| `--unreached` | Whole files, some without a name | Each file's inode was checked. Its content was checked only on btrfs |
 | `--deleted` | Deleted files that can be partly overwritten | Presumed from where each file began |
 | `--newest-checkpoint` | A state that macOS doesn't mount | The records that lead to a file were checked, and its content was not |
 | `--lost-names` | Names, and no content | Not checked, and some can be from long ago |

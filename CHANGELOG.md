@@ -13,7 +13,8 @@ additions.
 Reading, scanning and extracting take less time and fewer reads in every family, most of all on
 btrfs and APFS. `--size auto` finds the smallest FAT volume for a tree, and an ext scan and a strict
 read hold a filesystem to two rules they let pass. `extract` reads a btrfs or APFS filesystem past a
-block of its file tree that does not read. The `ferrosys` command is a third smaller.
+block of its file tree that does not read, and `--unreached` finds the files such a block cut off.
+The `ferrosys` command is a third smaller.
 
 A breaking release, and these are the changes a caller can see:
 
@@ -52,6 +53,18 @@ together, with `ferrosys-lzfse` `0.10.3` and `ferrosys-ucd` `0.10.0`.
   caller's subordinate ranges in `/etc/subuid` and `/etc/subgid`. Those are the owners of a tree
   made in a user namespace, as a walk from outside it records them. The image and the exit status
   are what they are without the line.
+- `extract --unreached` reads a btrfs filesystem and an APFS volume, as it reads an ext one: the
+  files that no path reaches, such as those of a directory whose inode or names were in a block of
+  the tree that does not read. An inode of either format records its directory and its name there,
+  so each file is under that name, below a directory in the root that stands for the one it
+  records. That directory is `#` and the recorded one's number, as `--stat-inode` takes one, and a
+  listing says whether its inode does not read or a path reaches it. Where nothing leads to the root
+  directory, the tree holds every file whose inode reads. A btrfs file is held to its checksums.
+  An APFS volume keeps none of a file's content, so a run that reads any exits 1, as on ext.
+- `btrfs::Reader::unreached` and `apfs::Reader::unreached` give that tree, an `Unreached`, which is
+  an `FsTree` as the ext one is. `UnreachedTop` is a name in its root and `UnreachedKind` what the
+  name is. `ReadError::OwnName`, in each of the two families, is a name an inode records that such
+  a tree cannot give it.
 
 ### Changed
 

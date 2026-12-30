@@ -20,7 +20,7 @@ use std::io::Cursor;
 
 use ferrosys::apfs::{CheckpointChoice, Container, OpenOptions, Reader, VolumeEntry};
 use ferrosys::ReadPolicy;
-use ferrosys_fuzz::{one_tree, seals_in_apfs};
+use ferrosys_fuzz::{drive_unreached, one_tree, seals_in_apfs};
 use libfuzzer_sys::{fuzz_mutator, fuzz_target};
 
 /// How many bytes of one file the target reads before moving on. A file's declared length is a
@@ -71,6 +71,9 @@ fn drive(reader: &mut Reader<Cursor<&[u8]>>) {
     let _ = report.to_report().to_json();
     let _ = report.to_report().to_sarif(Some("fuzz.img"));
     let _ = report.to_report().to_table();
+    if let Ok(mut unreached) = reader.unreached() {
+        drive_unreached(&mut unreached);
+    }
 }
 
 fuzz_mutator!(|data: &mut [u8], size: usize, max_size: usize, seed: u32| {

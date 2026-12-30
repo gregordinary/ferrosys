@@ -2127,16 +2127,25 @@ options:
                        Where a directory of the tree holds a name already, an entry of it is
                        written with `~` and its slot after the name, and the standard error
                        says so
-  --unreached          (ext) read the files in use that no path reaches, rather than the
-                       filesystem's own tree: what is left where a directory or the root was
-                       overwritten. Each inode nothing names is `#` and its number in the
-                       root, and what is below a directory that is left keeps its name there.
-                       --list says of each such inode which directory a lost directory was
-                       in, and whether the bitmap marks it in use. --cat, --stat, --to-tar,
-                       --to-dir and --manifest read the same tree, and --superblock N goes
-                       with it where the start of the filesystem is lost. A name counts where
-                       its directory block holds to its checksum, or is whole where the
-                       filesystem has none. The filesystem keeps no checksum of a file's
+  --unreached          (ext, btrfs, apfs) read the files that no path reaches, rather than
+                       the filesystem's own tree: what is left where a directory or the root
+                       was overwritten, or a block of the tree does not read. --cat, --stat,
+                       --list, --to-tar, --to-dir and --manifest read the same tree.
+                       On ext, each inode in use that nothing names is `#` and its number in
+                       the root, and what is below a directory that is left keeps its name
+                       there. --list says of each such inode which directory a lost
+                       directory was in, and whether the bitmap marks it in use.
+                       --superblock N goes with it where the start of the filesystem is
+                       lost. A name counts where its directory block holds to its checksum,
+                       or is whole where the filesystem has none.
+                       On btrfs and APFS an inode records its directory and its name there,
+                       so each file is under that name, below a directory in the root that
+                       stands for the one it records: `#` and that directory's number, as
+                       --stat-inode takes one. --list says of each whether the directory's
+                       inode does not read, or a path reaches it and its names for these
+                       files do not read. An inode that records no name is in the root by
+                       its own number.
+                       An ext filesystem and an APFS volume keep no checksum of a file's
                        content, so whether that was overwritten is not checked, and a run
                        that reads any exits 1
   --bad-ranges FILE    a list of the image's bytes that are not the disk's own: sectors an

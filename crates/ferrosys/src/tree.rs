@@ -653,6 +653,24 @@ impl Attributes {
         }
     }
 
+    /// What a [`stat`](FsTree::stat) answers for a directory of a tree that is no inode of the
+    /// filesystem, as the root of a tree of files no path reaches is: a directory owned as
+    /// `synthesis` says, with its mode, and every time zero.
+    #[cfg(any(feature = "ext", feature = "btrfs", feature = "apfs"))]
+    pub(crate) fn of_no_inode(synthesis: &Synthesis) -> Self {
+        let mut meta = Metadata::new(synthesis.dir_mode, crate::time::Timestamp::from_secs(0));
+        (meta.uid, meta.gid) = (synthesis.uid, synthesis.gid);
+        let mut attributes = Self::read(meta, Vec::new());
+        attributes.synthesized = vec![
+            Property::Ownership,
+            Property::Permissions,
+            Property::ChangeTime,
+            Property::AccessTime,
+            Property::ModificationTime,
+        ];
+        attributes
+    }
+
     /// What a [`stat`](FsTree::stat) answers on a family whose whole record of a node is a
     /// read-only bit and three times.
     ///
@@ -1526,13 +1544,10 @@ pub(crate) enum WalkFail<R, E> {
     /// A node the walk reached that the shared frame cannot describe.
     ///
     /// A property of this surface rather than of any family, which is why every family's
-    /// walk handles it. The ext, btrfs and APFS families produce one, for a mode naming no
-    /// file type; every FAT and exFAT node is a directory or a file, and both are kinds the
-    /// frame has.
-    #[cfg_attr(
-        not(any(feature = "ext", feature = "btrfs", feature = "apfs")),
-        allow(dead_code)
-    )]
+    /// walk handles it. The ext and APFS families produce one, for a mode naming no file
+    /// type, where btrfs gives its own failure for one; every FAT and exFAT node is a
+    /// directory or a file, and both are kinds the frame has.
+    #[cfg_attr(not(any(feature = "ext", feature = "apfs")), allow(dead_code))]
     Tree(TreeError),
     /// The visitor's own failure, which is the sink's.
     Visitor(E),

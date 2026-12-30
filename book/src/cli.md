@@ -1956,6 +1956,9 @@ What the run does depends on what the block held:
 stops, and exits with 4, if nothing leads to the root directory without the block. The top of the
 tree is one such block, and the block with the root directory's inode is another.
 
+A file can be left when its directory's inode or names were in the block. `--unreached` reads such
+files by their own inodes, as [Unreached files](#on-btrfs-and-apfs) shows.
+
 On APFS, a block of the volume's object map says where blocks of the tree are. If one of those
 doesn't read, the run goes on without the tree blocks that it led to.
 
@@ -2362,9 +2365,12 @@ conformance finding, and whatever is wrong with the first superblock as another.
 
 ### Unreached files
 
+`--unreached` reads the files that no path leads to, in place of the filesystem's own tree. It
+reads ext, btrfs and APFS. A FAT or exFAT directory entry is a file's whole record, so a file there
+is lost with its name.
+
 On an ext filesystem, a directory has names, and each name leads to an inode that has the file's
-record. If a directory is overwritten, the names are lost, but the files are left. `--unreached`
-reads those files, in place of the filesystem's own tree:
+record. If a directory is overwritten, the names are lost, but the files are left:
 
 ```console
 ferrosys extract damaged.img --unreached --list
@@ -2417,6 +2423,55 @@ If the tree has nothing in it, the standard error says which of two causes it wa
 inode with a valid record has a path, as on a sound filesystem. The other is that no record is
 valid, for example because the inode tables are overwritten. No file can be found this way then, but
 its name can be left. The next section shows how to look for it.
+
+#### On btrfs and APFS
+
+A btrfs or APFS filesystem keeps each file's inode and its names in one tree. If a block of that
+tree doesn't read, a directory can lose its names, or its own inode. The files in it are left, and no
+path leads to them. Each inode also records the directory that it is in, and its name there.
+`--unreached` goes by those records:
+
+```console
+ferrosys extract worn.img --unreached --list
+```
+
+```text
+drwxr-xr-x   -      0      0          0 1970-01-01T00:00:00Z /#258 (unreached; stands for the directory of that number, which a path reaches and which names none of these)
+-rw-r--r--   1   1000   1000       2210 2026-12-23T18:07:13Z /#258/letter03.eml
+-rw-r--r--   1   1000   1000       1874 2026-12-23T18:07:13Z /#258/letter04.eml
+drwxr-xr-x   -      0      0          0 1970-01-01T00:00:00Z /#301 (unreached; stands for the directory of that number, whose inode does not read)
+-rw-r--r--   1   1000   1000        912 2026-12-23T18:07:13Z /#301/notes.txt
+drwxr-xr-x   1   1000   1000         16 2026-12-23T18:07:13Z /#301/photos
+-rw-r--r--   1   1000   1000     482113 2026-12-23T18:07:13Z /#301/photos/barn.jpg
+```
+
+Each file is under the name that its inode records. Above it, in the tree's root, is a directory that
+stands for the one the inode records. Its name is `#` and that directory's inode number. On btrfs, a
+directory outside the top-level subvolume has the subvolume's id first, as in `#257:300`. Those are
+the numbers that `--stat-inode` takes. The row of such a directory says one of two things:
+
+- **`whose inode does not read`**. The directory's inode was in the lost block. A run without the
+  option leaves the directory out, with everything below it.
+- **`which a path reaches and which names none of these`**. The directory is still in the
+  filesystem's own tree, and its names for these files were in the lost block. To find its path, look
+  for its inode number in a `--list --json` listing.
+
+The directory in the root is this tree's own, so it has the owner, mode and times that the run
+assumes. A directory below it is an inode of the filesystem, and has its own. An inode that records
+no name is in the root as `#` and its own number, and its row says `records no name`. A file with two
+names is in this tree only if no path reaches it by either.
+
+A run without the option stops if nothing leads to the root directory. `--unreached` then gives
+every file whose inode reads, below a directory that stands for the root.
+
+A btrfs has a checksum of each file's content, so the run checks a file here as it checks any other.
+An APFS volume has none. So on APFS a run that reads any content says that it was not checked, and
+exits with 1.
+
+In a JSON listing, a name in the root has an `unreached` object with a `kind`. It is
+`lost-directory`, `reached-directory` or `nameless`. The document ends with `held` and `unlinked`.
+On APFS, `unlinked` counts the files in the volume's private directory, which holds a file that was
+deleted while it was open.
 
 ### Lost names
 

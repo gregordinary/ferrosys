@@ -34,7 +34,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use ferrosys::{Limits, ReadPolicy};
+use ferrosys::{FsTree, Limits, ReadPolicy, Synthesis, TreeError};
 
 /// The most bytes of one file a case reads. A file's declared length is a number the image
 /// supplied and a hole reads back as zeros, so the bound on it is the caller's to set.
@@ -46,6 +46,20 @@ const WALK_CAP: usize = 1 << 14;
 /// How long one case may run before the sweep stops and names it. A case on these images
 /// takes milliseconds; one that takes this long is a loop the image steered.
 const CASE_SECONDS: u64 = 120;
+
+/// Read the tree of what no path reaches, `tree`, as a caller can: every name of it, what is
+/// there, and a few paths it may or may not hold.
+fn drive_unreached<T: FsTree>(tree: &mut T) {
+    let _ = tree.walk_tree::<TreeError, _>(|tree, entry| {
+        let _ = tree.stat(&entry.node, &Synthesis::new());
+        let _ = tree.read_bytes(&entry.node, 0, &mut [0u8; 512]);
+        let _ = tree.link_target(&entry.node);
+        Ok(())
+    });
+    for path in [&b"/"[..], b"/#2", b"/#256/..", b"/#256/a/b", b"/#257:256"] {
+        let _ = tree.find(path);
+    }
+}
 
 /// The most resident memory the process may have held at its peak by the end of a sweep.
 /// The largest image here is 67 MiB and is held twice, so this is several times what a
@@ -250,6 +264,9 @@ mod btrfs {
             let report = reader.scan();
             let _ = report.to_report().to_json();
             let _ = report.to_report().to_table();
+            if let Ok(mut unreached) = reader.unreached() {
+                drive_unreached(&mut unreached);
+            }
         }
 
         // At a nonzero base, where every location the format defines is shifted.
@@ -472,6 +489,9 @@ mod apfs {
         let report = reader.scan();
         let _ = report.to_report().to_json();
         let _ = report.to_report().to_table();
+        if let Ok(mut unreached) = reader.unreached() {
+            drive_unreached(&mut unreached);
+        }
     }
 
     /// Read everything a caller can ask of the container at the start of `bytes`: every

@@ -31,6 +31,7 @@ use crate::cache::BlockCache;
 use crate::compress::Algorithm;
 use crate::finding::{Deviation as _, PassedDeviations, Severity};
 use crate::io::{Bounded, io_error, offset_of, read_exact_at, read_exact_into};
+use crate::unreached::LostSaid;
 use crate::{Limits, OpenOptions, ReadPolicy, Threads};
 
 use super::ChunkMap;
@@ -308,6 +309,9 @@ pub struct Volume<R> {
     /// How many times a walk has gone on past a block that does not read. See
     /// [`pass_lost`](Self::pass_lost).
     lost_passed: u64,
+    /// Which blocks a walk has gone on past. Boxed: every family's reader shares one enum,
+    /// and a sound filesystem has none.
+    lost: Box<LostSaid>,
     /// The bytes of the source that are not the medium's own, by the caller's list.
     listed: Listed,
     /// Whether the records a read rests on are held to that list. See
@@ -695,6 +699,7 @@ impl<R: Read + Seek> Volume<R> {
             bootstrap_conflicts: Vec::new(),
             passed: PassedDeviations::new(),
             lost_passed: 0,
+            lost: Box::default(),
             listed: Listed::of(options),
             asks: true,
             refused: Vec::new(),
@@ -823,6 +828,9 @@ impl<R: Read + Seek> Volume<R> {
             anomaly.detail
         );
         self.lost_passed = self.lost_passed.wrapping_add(1);
+        if self.lost.said_before(logical, self.limits.max_findings) {
+            return;
+        }
         self.note(&Anomaly {
             tree: Some(tree),
             logical: Some(logical),
@@ -834,6 +842,13 @@ impl<R: Read + Seek> Volume<R> {
     /// How many times a walk has gone on past a block that does not read.
     pub(super) fn lost_passed(&self) -> u64 {
         self.lost_passed
+    }
+
+    /// Whether a walk that goes on past a block says so only of a block no walk has gone on
+    /// past before, and what that was set to: for a pass over a whole tree after the reads
+    /// that said, of each block they met, whose records it held.
+    pub(super) fn say_lost_once(&mut self, once: bool) -> bool {
+        std::mem::replace(&mut self.lost.once, once)
     }
 
     /// The bytes of the source that are not the medium's own, by the caller's list.
@@ -2246,6 +2261,29 @@ pub enum ReadError {
         directory: u64,
         /// The name listed twice.
         name: Vec<u8>,
+    },
+    /// A name an inode records of itself is not one a tree of the files no path reaches can
+    /// give it: a name no directory can hold, one another inode records in the same directory,
+    /// a second name of a directory, a directory that is another kind of file, or a place below
+    /// the inode itself. Nothing else answers for such a name where the directory's own record
+    /// of it does not read. A strict read refuses it. A lenient one goes on without the name.
+    #[error(
+        "inode {inode} of subvolume {tree} records the name {} in directory inode {directory}, \
+         {fault}",
+        crate::escape::printable(.name)
+    )]
+    #[non_exhaustive]
+    OwnName {
+        /// The subvolume the inode is in.
+        tree: u64,
+        /// The inode.
+        inode: u64,
+        /// The directory it records.
+        directory: u64,
+        /// The name it records there.
+        name: Vec<u8>,
+        /// Why the name is not used.
+        fault: &'static str,
     },
     /// The two copies a directory keeps of an entry are not one entry: the one found by the hash
     /// of its name, which a lookup goes through, and the one kept under its place, which a

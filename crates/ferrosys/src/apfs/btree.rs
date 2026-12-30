@@ -729,7 +729,9 @@ fn first_where(
 /// before every key of an index node still descends into its first child, which holds the
 /// node's first key to the record it leads to. And an answer that is the last record of its
 /// node, where the tree goes on past that node, is held to the record after it
-/// ([`confirm_last`]).
+/// ([`confirm_last`]). Where the node after does not read and the container's policy goes on
+/// past such a node, an answer under the very key asked for stands: it is that record whatever
+/// the node holds.
 ///
 /// # Errors
 ///
@@ -769,7 +771,16 @@ pub(crate) fn find_placed<R: Read + Seek>(
                 let (key, value, place) = frame.record(&node, index)?;
                 let answer = (key.to_vec(), value.to_vec(), place);
                 if index + 1 == node.len() && frame.bound.is_some() {
-                    container.unasked(|container| confirm_last(container, tree, target))?;
+                    let confirmed =
+                        container.unasked(|container| confirm_last(container, tree, target));
+                    // A record under the very key asked for is the answer whatever the node
+                    // after holds, so one that does not read takes nothing from it.
+                    let exact = target(key)? == Ordering::Equal;
+                    if let Err(fault) = confirmed
+                        && !(exact && container.passes_lost(&fault))
+                    {
+                        return Err(fault);
+                    }
                 }
                 return Ok(Some(answer));
             }

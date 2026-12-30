@@ -63,6 +63,9 @@ use super::scan::{
 };
 use super::volume::{A_RECORD, Place, ReadError, TREE_BLOCK, TreeRoot, Volume};
 
+mod unreached;
+pub use unreached::{Unreached, UnreachedNode, UnreachedTop};
+
 /// One inode of one subvolume: the tree it is in, the number it has there, and what it records.
 ///
 /// **The pair is the identity.** An inode number is unique within a subvolume and no further,
@@ -1550,33 +1553,34 @@ impl<R: Read + Seek> Reader<R> {
         }
         let root = self.tree_root(node.tree)?;
         let from = DiskKey::first_of(node.inode, ItemType::XATTR_ITEM);
+        let until = DiskKey::new(node.inode, ItemType::XATTR_ITEM, u64::MAX);
         let mut out = Vec::new();
         let mut failure = None;
         let (listed, mut met) = (self.volume.asked(), Vec::new());
-        let walked = self
-            .volume
-            .tree(root)
-            .for_each_placed_from(from, |key, data, place| {
-                if key.objectid != node.inode || key.kind != ItemType::XATTR_ITEM {
-                    return false;
-                }
-                met.extend(listed.within(place.at, data.len() as u64));
-                let framed = for_each_packed::<DirItem, _>(data, |head, tail| {
-                    let (name, value) = head.split(tail);
-                    out.push(Xattr {
-                        name: name.to_vec(),
-                        value: value.to_vec(),
+        let walked =
+            self.volume
+                .tree(root)
+                .for_each_placed_until((from, until), |key, data, place| {
+                    if key.objectid != node.inode || key.kind != ItemType::XATTR_ITEM {
+                        return false;
+                    }
+                    met.extend(listed.within(place.at, data.len() as u64));
+                    let framed = for_each_packed::<DirItem, _>(data, |head, tail| {
+                        let (name, value) = head.split(tail);
+                        out.push(Xattr {
+                            name: name.to_vec(),
+                            value: value.to_vec(),
+                        });
+                        true
                     });
+                    if framed.is_err() {
+                        failure.get_or_insert(ReadError::BadXattr {
+                            tree: node.tree,
+                            inode: node.inode,
+                        });
+                    }
                     true
                 });
-                if framed.is_err() {
-                    failure.get_or_insert(ReadError::BadXattr {
-                        tree: node.tree,
-                        inode: node.inode,
-                    });
-                }
-                true
-            });
         let what = "an extended attribute";
         self.hold_record_of((node.tree, node.inode), what, &met, None, false)?;
         if let Err(e) = walked {
@@ -3836,9 +3840,10 @@ impl<R: Read + Seek> Reader<R> {
         };
         let mut out = Vec::new();
         let mut failure = None;
+        let until = DiskKey::new(node.inode, ItemType::EXTENT_DATA, u64::MAX);
         self.volume
             .tree(root)
-            .for_each_placed_from(from, |key, data, place| {
+            .for_each_placed_until((from, until), |key, data, place| {
                 if key.objectid != node.inode
                     || key.kind != ItemType::EXTENT_DATA
                     || key.offset >= end
@@ -4946,27 +4951,9 @@ impl<R: Read + Seek> FsTree for Reader<R> {
         let part = self.part.clone();
         self.walk_within::<WalkFail<E>, _>(part.as_ref(), |reader, entry| {
             let node = entry.node;
-            let kind = match node_kind(&node) {
-                Ok(kind) => kind,
-                // The root is the tree itself, so there is nothing to go on to past it.
-                Err(e) if entry.path.is_empty() => return Err(WalkFail::Tree(e.into())),
-                // A name whose inode is no kind of file, which no sink can write. The walk held
-                // it to the policy as it reached the inode and kept it under its path, so one
-                // that arrives here is one a lenient read goes on past.
-                Err(_) => return Ok(()),
+            let Some(kind) = reader.shown_at(&entry.path, &node)? else {
+                return Ok(());
             };
-            // A link whose target begins with a NUL has no target a sink can write. A strict
-            // read refuses it where the target is read; a lenient one goes on past the name and
-            // says where. Whatever else reading the target meets is met again where a sink
-            // reads it, as is a target longer than a path.
-            if matches!(kind, NodeKind::Symlink)
-                && reader.policy() == ReadPolicy::Lenient
-                && node.item.size <= MAX_PATH as u64
-                && let Ok((target, Some(fault))) = reader.stored_target(&node)
-                && target.is_empty()
-            {
-                return reader.pass_at(fault, &entry.path).map_err(WalkFail::Read);
-            }
             let mut out = TreeEntry::new(entry.path, kind, node);
             // A directory has one name by construction, so its link count says nothing and it
             // is never a second name for anything. Only a node the image says has more than
@@ -5071,6 +5058,36 @@ impl<R: Read + Seek> FsTree for Reader<R> {
             sb.total_bytes / unit,
             sb.total_bytes.saturating_sub(sb.bytes_used) / unit,
         ))
+    }
+}
+
+impl<R: Read + Seek> Reader<R> {
+    /// What `node` is, which a walk reached at `path`, or [`None`] where the walk goes on
+    /// without the name.
+    fn shown_at(&mut self, path: &[u8], node: &Node) -> Result<Option<NodeKind>, ReadError> {
+        let kind = match node_kind(node) {
+            Ok(kind) => kind,
+            // The root is the tree itself, so there is nothing to go on to past it.
+            Err(e) if path.is_empty() => return Err(e),
+            // A name whose inode is no kind of file, which no sink can write. The walk held
+            // it to the policy as it reached the inode and kept it under its path, so one
+            // that arrives here is one a lenient read goes on past.
+            Err(_) => return Ok(None),
+        };
+        // A link whose target begins with a NUL has no target a sink can write. A strict
+        // read refuses it where the target is read; a lenient one goes on past the name and
+        // says where. Whatever else reading the target meets is met again where a sink
+        // reads it, as is a target longer than a path.
+        if matches!(kind, NodeKind::Symlink)
+            && self.policy() == ReadPolicy::Lenient
+            && node.item.size <= MAX_PATH as u64
+            && let Ok((target, Some(fault))) = self.stored_target(node)
+            && target.is_empty()
+        {
+            self.pass_at(fault, path)?;
+            return Ok(None);
+        }
+        Ok(Some(kind))
     }
 }
 

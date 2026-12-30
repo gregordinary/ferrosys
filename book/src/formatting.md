@@ -1203,6 +1203,12 @@ is left, each file keeps its name. In the example, inode 11 is `/lost+found`, wh
 An ext filesystem has no checksum of a file's content. So nothing here tells you whether a file's
 blocks still have what was written to them.
 
+`btrfs::Reader` and `apfs::Reader` have `unreached` too, for a file that a block of the tree cut off
+from its path. An inode of those formats records its directory and its name there. So each file is
+under that name, below a directory in the root that stands for the one it records. `tops` gives
+those directories, each with an `UnreachedKind`: a directory whose inode doesn't read, or one that a
+path still reaches. A btrfs file is checked against its checksums, and an APFS volume has none.
+
 ### Names without their files
 
 If the inodes are overwritten too, the files can't be read, but directory blocks with their names can

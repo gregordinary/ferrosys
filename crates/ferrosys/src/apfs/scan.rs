@@ -548,6 +548,7 @@ pub(super) fn classify(err: &ReadError) -> (Category, Severity, Option<u64>) {
         ReadError::BadExtent { block, .. } => (Category::Record, Severity::Structural, *block),
         ReadError::RepeatedDirectory { .. }
         | ReadError::RepeatedName { .. }
+        | ReadError::OwnName { .. }
         | ReadError::MisplacedDirectory { .. }
         | ReadError::BadRange(_) => (Category::Record, Severity::Integrity, None),
         _ => (Category::Record, Severity::Structural, None),

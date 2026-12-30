@@ -14,7 +14,7 @@ use std::io::Cursor;
 
 use ferrosys::btrfs::{Reader, Volume};
 use ferrosys::{OpenOptions, ReadPolicy};
-use ferrosys_fuzz::{one_tree, seals_in_btrfs};
+use ferrosys_fuzz::{drive_unreached, one_tree, seals_in_btrfs};
 use libfuzzer_sys::{fuzz_mutator, fuzz_target};
 
 /// How many bytes of one file the target reads before moving on. A file's declared length is a
@@ -104,6 +104,11 @@ fuzz_target!(|data: &[u8]| {
                     let _ = reader.read_into(&e.node, at, &mut buf);
                 }
             }
+        }
+        // The tree of what no path reaches, which reads every inode of every subvolume and
+        // places each by the names it records of itself.
+        if let Ok(mut unreached) = reader.unreached() {
+            drive_unreached(&mut unreached);
         }
     }
 

@@ -364,6 +364,20 @@ pub struct Seal {
     write: fn(&mut [u8]),
 }
 
+/// Read the tree of what no path reaches, `tree`, as a caller can: every name of it, what is
+/// there, and a few paths it may or may not hold.
+pub fn drive_unreached<T: FsTree>(tree: &mut T) {
+    let _ = tree.walk_tree::<TreeError, _>(|tree, entry| {
+        let _ = tree.stat(&entry.node, &Synthesis::new());
+        let _ = tree.read_bytes(&entry.node, 0, &mut [0u8; 512]);
+        let _ = tree.link_target(&entry.node);
+        Ok(())
+    });
+    for path in [&b"/"[..], b"/#2", b"/#256/..", b"/#256/a/b", b"/#257:256"] {
+        let _ = tree.find(path);
+    }
+}
+
 /// Mutate the first `size` bytes of `data`, and in half the cases, by `seed`, write the checksum
 /// again over each of `seals` that is still inside it.
 ///

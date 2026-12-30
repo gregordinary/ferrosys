@@ -134,7 +134,10 @@ pub(crate) use detect::{claim, claim_through_copies};
 
 pub use btree::{Located, Tree};
 pub use chunk::{ChunkMap, MappedChunk};
-pub use fs::{Entry, Node, Reader, Subvolume, UnverifiedData, WalkEntry};
+pub use fs::{
+    Entry, Node, Reader, Subvolume, Unreached, UnreachedNode, UnreachedTop, UnverifiedData,
+    WalkEntry,
+};
 pub use materialize::{
     DEVICE_ID, FormatError, FormatOptions, FormatPlan, GENERATION, Image, LabelError, VolumeLabel,
     format, format_to,
@@ -158,4 +161,5 @@ pub use volume::{Mirror, ReadError, SUPPORTED_INCOMPAT, TreeBlock, TreeRoot, Vol
 // not among them: it is a constant of the shared resolver with one path,
 // `crate::MAX_SYMLINK_HOPS`.
 pub use crate::time::Timestamp;
+pub use crate::unreached::UnreachedKind;
 pub use crate::{Limits, OpenOptions, ReadPolicy};

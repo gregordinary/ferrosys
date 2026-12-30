@@ -15343,3 +15343,224 @@ fn a_list_that_is_no_list_of_ranges_is_refused_before_anything_is_written() {
         );
     }
 }
+
+/// A tar archive of directories enough that the records of most are in tree blocks of their
+/// own, each file under a name no other has.
+fn directories_archive() -> Vec<u8> {
+    use tar::{Builder, EntryType, Header};
+    let mut b = Builder::new(Vec::new());
+    let mut add = |path: String, kind: EntryType, data: &[u8]| {
+        let mut h = Header::new_ustar();
+        h.set_path(&path).expect("a path");
+        h.set_entry_type(kind);
+        h.set_mode(if kind == EntryType::Directory {
+            0o755
+        } else {
+            0o644
+        });
+        h.set_mtime(1_700_000_000);
+        h.set_uid(1000);
+        h.set_gid(1000);
+        h.set_size(data.len() as u64);
+        h.set_cksum();
+        b.append(&h, data).expect("append");
+    };
+    for d in 0..16 {
+        add(format!("dir{d:02}/"), EntryType::Directory, b"");
+        for f in 0..12 {
+            let name = format!("dir{d:02}/the file {f:02} of directory {d:02}");
+            add(
+                name,
+                EntryType::Regular,
+                format!("content {d} {f}\n").as_bytes(),
+            );
+        }
+    }
+    b.into_inner().expect("an archive")
+}
+
+#[test]
+fn extract_unreached_reads_what_a_lost_tree_block_cut_off() {
+    let dir = scratch();
+    let archive = at(&dir, "directories.tar");
+    std::fs::write(&archive, directories_archive()).expect("write the archive");
+    let a = archive.to_str().expect("a text path");
+    let word = |block: &[u8], at: usize| {
+        u32::from_le_bytes(block[at..at + 4].try_into().expect("four bytes"))
+    };
+    // A leaf of the tree of files: a btrfs block owned by tree 5 at level 0, and an APFS node
+    // of the file-system tree that is a leaf.
+    let btrfs_leaf = |block: &[u8]| {
+        block[88..96] == 5u64.to_le_bytes() && block[100] == 0 && word(block, 96) > 0
+    };
+    let apfs_leaf = |block: &[u8]| {
+        matches!(word(block, 24) & 0xffff, 2 | 3) && word(block, 28) == 14 && block[32] & 2 != 0
+    };
+    type Leaf<'a> = &'a dyn Fn(&[u8]) -> bool;
+    let families: [(&str, &[&str], Leaf<'_>, bool); 2] = [
+        (
+            "btrfs",
+            &[
+                "--fsid",
+                FSID,
+                "--node-size",
+                "4096",
+                "--metadata-profile",
+                "single",
+            ],
+            &btrfs_leaf,
+            false,
+        ),
+        (
+            "apfs",
+            &["--container-uuid", CONTAINER_UUID, "--volume", APFS_VOLUME],
+            &apfs_leaf,
+            true,
+        ),
+    ];
+    for (family, options, is_leaf, unchecked) in families {
+        let image = at(&dir, &format!("{family}.img"));
+        let i = image.to_str().expect("a text path");
+        let mut args = vec!["format", "-t", family, "--size", "256M", "--time", TIME];
+        args.extend_from_slice(options);
+        args.extend_from_slice(&["--from-tar", a, i]);
+        ok(&args);
+
+        // On a sound filesystem a path reaches every inode, and that is said.
+        let out = run(&["extract", i, "--unreached", "--to-tar", "-"]);
+        assert_eq!(code(&out), OK, "{family}");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            said.contains("inodes whose record reads has a path that reaches it"),
+            "{family}: {said}"
+        );
+
+        // The first leaf whose loss leaves a directory of files with no inode that reads. The
+        // root directory's own loss is another, met in a test of the library.
+        let sound = std::fs::read(&image).expect("read the image");
+        let damaged = at(&dir, &format!("{family}-damaged.img"));
+        let d = damaged.to_str().expect("a text path");
+        let leaves = (0..sound.len())
+            .step_by(4096)
+            .filter(|at| is_leaf(&sound[*at..*at + 4096]));
+        let note =
+            " (unreached; stands for the directory of that number, whose inode does not read)";
+        let mut found = None;
+        std::fs::write(&damaged, &sound).expect("write");
+        // One byte of the copy is changed at a time, and put back.
+        let set = |at: usize, byte: u8| {
+            use std::os::unix::fs::FileExt;
+            let file = std::fs::OpenOptions::new().write(true).open(&damaged);
+            let file = file.expect("open the copy");
+            file.write_all_at(&[byte], at as u64).expect("write a byte");
+        };
+        for leaf in leaves {
+            let at = leaf + 200;
+            set(at, sound[at] ^ 0x5a);
+            let out = run(&["extract", d, "--unreached", "--list"]);
+            let rows = String::from_utf8_lossy(&out.stdout).into_owned();
+            // One directory is lost, and the root directory is not it.
+            if rows.lines().filter(|row| row.ends_with(note)).count() != 1 {
+                set(at, sound[at]);
+                continue;
+            }
+            // A file below the name has the name its inode records.
+            let there = rows.lines().find_map(|row| {
+                let top = row.strip_suffix(note)?;
+                let top = &top[top.rfind("/#")?..];
+                let prefix = format!("{top}/the file 03 of directory ");
+                let file = rows
+                    .lines()
+                    .find_map(|row| Some(&row[row.find(&prefix)?..]))?;
+                Some((top.to_string(), prefix.len(), file.to_string()))
+            });
+            if let Some(there) = there {
+                assert_eq!(code(&out), DEVIATED, "{family}");
+                found = Some(there);
+                break;
+            }
+            set(at, sound[at]);
+        }
+        let (top, prefix, there) =
+            found.unwrap_or_else(|| panic!("{family}: no leaf loses a directory of files"));
+        let (top, there) = (top.as_str(), there.as_str());
+        let out = run(&["extract", d, "--unreached", "--list", "--json"]);
+        let json = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(
+            json.contains(r#""kind":"lost-directory""#)
+                && json.contains(r#""held":"#)
+                && json.contains(r#""unlinked":0"#),
+            "{json}"
+        );
+        let number = &there[prefix..];
+        let was = format!("/dir{number}/the file 03 of directory {number}");
+        let out = run(&["extract", d, "--unreached", "--cat", there]);
+        assert_eq!(out.stdout, ok(&["extract", i, "--cat", &was]), "{family}");
+        // The path does not lead there by the filesystem's own tree, which reads the rest.
+        assert_ne!(code(&run(&["extract", d, "--cat", &was])), OK, "{family}");
+        let rest = run(&["extract", d, "--list"]);
+        assert_eq!(
+            code(&rest),
+            DEVIATED,
+            "{family}: {top}: {}",
+            String::from_utf8_lossy(&rest.stderr)
+        );
+        let rest = String::from_utf8_lossy(&rest.stdout).into_owned();
+        assert!(
+            rest.lines().count() > 100 && !rest.contains(&was),
+            "{family}: {rest}"
+        );
+
+        // The directory standing for the lost one is the tree's own, under that one's number.
+        let out = run(&["extract", d, "--unreached", "--stat", top, "--json"]);
+        let stat = String::from_utf8_lossy(&out.stdout);
+        let number = format!(
+            r#""inode":{},"#,
+            top.rsplit([':', '#']).next().expect("a number")
+        );
+        assert!(
+            stat.contains(&number) && stat.contains(r#""synthesized":["ownership","#),
+            "{family}: {stat}"
+        );
+
+        // A run that reads content says so where nothing holds the content to what it was.
+        let tar = at(&dir, &format!("{family}.tar"));
+        let t = tar.to_str().expect("a text path");
+        let out = run(&["extract", d, "--unreached", "--to-tar", t]);
+        assert_eq!(code(&out), DEVIATED, "{family}");
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            said.contains("keeps no checksum of a file's content"),
+            unchecked,
+            "{family}: {said}"
+        );
+        let mut archive = tar::Archive::new(std::fs::File::open(&tar).expect("open"));
+        let member = &format!(".{there}");
+        let members: Vec<String> = archive
+            .entries()
+            .expect("entries")
+            .map(|entry| {
+                let entry = entry.expect("an entry");
+                entry.path().expect("a path").to_string_lossy().into_owned()
+            })
+            .collect();
+        assert!(
+            members.contains(member),
+            "{family}: the archive has no {member}: {members:?}"
+        );
+
+        // A manifest of the tree is one the tree is held to.
+        let manifest = at(&dir, &format!("{family}.jsonl"));
+        let m = manifest.to_str().expect("a text path");
+        let recorded = run(&["extract", d, "--unreached", "--manifest", m]);
+        assert_eq!(code(&recorded), DEVIATED, "{family}");
+        let checked = run(&["extract", d, "--unreached", "--check-manifest", m]);
+        assert_eq!(code(&checked), DEVIATED, "{family}");
+        let text = std::fs::read_to_string(&manifest).expect("read");
+        assert!(text.contains(r#""arguments":["--unreached"]"#), "{text}");
+        assert!(
+            text.contains(r#""unreached":{"kind":"lost-directory"}"#),
+            "{family}: {text}"
+        );
+    }
+}

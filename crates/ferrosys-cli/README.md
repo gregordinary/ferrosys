@@ -133,7 +133,7 @@ that wrote them, give them with `--clock-zone` and `--clock-error`.
 `extract` also reads damaged images and deleted files:
 
 - `--superblock N` opens an ext filesystem by a copy of its superblock.
-- `--unreached` reads the files of an ext filesystem that lost their path.
+- `--unreached` reads the files of an ext, btrfs or APFS filesystem that lost their path.
 - `--deleted` reads the deleted files that a FAT or exFAT volume still has.
 - `--newest-checkpoint` reads an APFS container at its newest state, if that is damaged and macOS
   mounts an older one.

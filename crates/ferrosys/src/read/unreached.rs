@@ -37,7 +37,7 @@ use super::{
     not_found_or,
 };
 use crate::extent::{ExtentNode, parse_node};
-use crate::fidelity::{Property, Synthesis};
+use crate::fidelity::Synthesis;
 use crate::finding::{Family, PassedDeviations};
 use crate::mode;
 use crate::model::ROOT_INO;
@@ -45,8 +45,6 @@ use crate::number_set::NumberSet;
 use crate::ondisk::{GOOD_OLD_FIRST_INODE, Inode, InodeFlags, get_u32};
 use crate::part::TreePart;
 use crate::policy::MAX_PATH;
-use crate::source::Metadata;
-use crate::time::Timestamp;
 use crate::tree::{Attributes, Child, FsTree, NodeKind, TreeEntry, TreeError, Usage};
 use crate::walk::Unjoined;
 
@@ -1047,17 +1045,7 @@ impl<R: Read + Seek> FsTree for Unreached<'_, R> {
         synthesis: &Synthesis,
     ) -> Result<Attributes, TreeError> {
         let Some(inode) = node.inode() else {
-            let mut meta = Metadata::new(synthesis.dir_mode, Timestamp::from_secs(0));
-            (meta.uid, meta.gid) = (synthesis.uid, synthesis.gid);
-            let mut attributes = Attributes::read(meta, Vec::new());
-            attributes.synthesized = vec![
-                Property::Ownership,
-                Property::Permissions,
-                Property::ChangeTime,
-                Property::AccessTime,
-                Property::ModificationTime,
-            ];
-            return Ok(attributes);
+            return Ok(Attributes::of_no_inode(synthesis));
         };
         self.reader.stat(inode, synthesis)
     }

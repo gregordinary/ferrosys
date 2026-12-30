@@ -355,6 +355,10 @@ This crate reads a whole btrfs, and writes one from a source tree:
   `ROOT_ITEM`. A walk continues across that boundary, and a path across it is a single path. A
   node identifies a subvolume and an inode together, because an inode number means nothing on its
   own.
+- **Reads past a lost tree block**. If a block of a subvolume's tree doesn't read and has no other
+  copy, a lenient read goes on without it. The read says which records the block held.
+  `Reader::unreached` gives the files that such a block cut off from their paths, each under the
+  name its own inode records.
 - **Checks for crafted images**. The items of a leaf must be packed the way the format packs them.
   An item's data must be inside its leaf, and that check uses 64-bit arithmetic on every target.
   Each step down a tree must go one level lower, and must not lead to a block already visited. A
@@ -389,6 +393,10 @@ This crate reads an APFS container, and writes one from a source tree:
 - **An older checkpoint, or the newest**. If the newest checkpoint is damaged, macOS mounts the one
   before it, and so does the reader. `CheckpointChoice::Newest` reads the newest one instead, because
   the damage can be in a part that no file is read through.
+- **Reads past a lost tree node**. If a node of the volume's file-system tree doesn't read, a
+  lenient read goes on without it. The read says which records the node held. `Reader::unreached`
+  gives the files that such a node cut off from their paths, each under the name its own inode
+  records.
 - **Compressed files**. If macOS compressed a file with zlib, LZVN, LZFSE or LZBITMAP, you get the
   file's original content. The same goes for a file it keeps as it is behind a one-byte marker.
   The content can follow the compression header or be in the resource fork. If this crate doesn't

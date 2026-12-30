@@ -88,6 +88,14 @@ enum Ask {
 enum Lost<'s> {
     /// It refuses the tree, as it does for every other fault.
     Refused,
+    /// It refuses the tree for a block that may hold what the walk is after, and ends at one
+    /// that holds none of it where the volume's policy goes on past a block: the walk is after
+    /// no key above `until`, and a block whose first key is above that is one it reads only to
+    /// find its end.
+    Ended {
+        /// The last key the walk is after.
+        until: DiskKey,
+    },
     /// It goes on past the block where the volume's policy does, and the read keeps which
     /// records the block stood for. The walk is after no key above `until`, so it ends at a
     /// block whose first key is above that.
@@ -97,6 +105,9 @@ enum Lost<'s> {
         /// What the read says of a block it goes on past, given the sentence that names the
         /// block and the objects whose records it held.
         said: &'s dyn Fn(&str) -> String,
+        /// Whether the items the walk hands on count against the walk limit. They do where the
+        /// visitor gathers them, and do not where it passes over most and bounds what it keeps.
+        counted: bool,
     },
 }
 
@@ -230,7 +241,58 @@ impl<'a, R: Read + Seek> Tree<'a, R> {
     where
         F: FnMut(&DiskKey, &[u8], Place) -> bool,
     {
-        let passed = Lost::Passed { until, said };
+        let passed = Lost::Passed {
+            until,
+            said,
+            counted: true,
+        };
+        self.drive(from, (Ask::Caller, passed), &mut |_| true, &mut visit)
+    }
+
+    /// [`for_each_placed_from`](Self::for_each_placed_from), for a walk that is after no key
+    /// above `until`. A range is read on to the first item past it, which says where it ends,
+    /// and that item may be the first of the next block. Where that block does not read and
+    /// the volume's policy goes on past such a block, its parent's key for it says that it
+    /// holds nothing of the range, so the walk ends there. A block that may hold items of the
+    /// range and does not read is refused, as every other fault is.
+    pub(super) fn for_each_placed_until<F>(
+        &mut self,
+        (from, until): (DiskKey, DiskKey),
+        mut visit: F,
+    ) -> Result<(), ReadError>
+    where
+        F: FnMut(&DiskKey, &[u8], Place) -> bool,
+    {
+        let ended = Lost::Ended { until };
+        self.drive(from, (Ask::Caller, ended), &mut |_| true, &mut visit)
+    }
+
+    /// Visit every item of the tree in key order, going on past a block below the root that
+    /// does not read as [`for_each_placed_within`](Self::for_each_placed_within) does, for a
+    /// visitor that takes a few of the items and bounds what it keeps of them: the items it is
+    /// handed answer to no walk limit.
+    ///
+    /// # Errors
+    ///
+    /// As [`for_each_placed_within`](Self::for_each_placed_within), but for the limit.
+    pub(super) fn for_each_placed_of_all<F>(
+        &mut self,
+        said: &dyn Fn(&str) -> String,
+        mut visit: F,
+    ) -> Result<(), ReadError>
+    where
+        F: FnMut(&DiskKey, &[u8], Place) -> bool,
+    {
+        let passed = Lost::Passed {
+            until: DiskKey::new(
+                u64::MAX,
+                super::ondisk::ItemType::from_value(u8::MAX),
+                u64::MAX,
+            ),
+            said,
+            counted: false,
+        };
+        let from = DiskKey::MIN;
         self.drive(from, (Ask::Caller, passed), &mut |_| true, &mut visit)
     }
 
@@ -330,6 +392,10 @@ impl<'a, R: Read + Seek> Tree<'a, R> {
     ///
     /// One descent, so it costs the height of the tree rather than a scan.
     ///
+    /// An answer that is the last item of its leaf is held to the item after it, in the next
+    /// leaf. Where that leaf does not read and the volume's policy goes on past such a block,
+    /// an answer under the very key asked for stands: it is that item whatever the leaf holds.
+    ///
     /// # Errors
     ///
     /// As [`for_each_item`](Self::for_each_item).
@@ -363,7 +429,13 @@ impl<'a, R: Read + Seek> Tree<'a, R> {
                     let asks = self.volume.ask(false);
                     let confirmed = self.confirm_last(&found.key, &key);
                     self.volume.ask(asks);
-                    confirmed?;
+                    // An item under the very key asked for is the answer whatever the block
+                    // after holds, so one that does not read takes nothing from it.
+                    if let Err(fault) = confirmed
+                        && !(found.key == key && self.volume.passes_lost(&fault))
+                    {
+                        return Err(fault);
+                    }
                 }
                 return Ok(Some((found, block.item_place(index)?)));
             }
@@ -523,7 +595,10 @@ impl<'a, R: Read + Seek> Tree<'a, R> {
         on_block: &mut dyn FnMut(&TreeBlock) -> bool,
         on_item: &mut dyn FnMut(&DiskKey, &[u8], Place) -> bool,
     ) -> Result<(), ReadError> {
-        let limit = self.volume.walk_limit();
+        let limit = match lost {
+            Lost::Passed { counted: false, .. } => usize::MAX,
+            _ => self.volume.walk_limit(),
+        };
         let mut visited = BTreeSet::new();
         visited.insert(self.root.bytenr);
 
@@ -575,8 +650,9 @@ impl<'a, R: Read + Seek> Tree<'a, R> {
             let (child, below) = match self.child_of(parent, *below, index, &mut visited) {
                 Ok(reached) => reached,
                 Err(fault) => {
-                    let Lost::Passed { until, said } = lost else {
-                        return Err(fault);
+                    let until = match lost {
+                        Lost::Refused => return Err(fault),
+                        Lost::Ended { until } | Lost::Passed { until, .. } => until,
                     };
                     if !self.volume.passes_lost(&fault) {
                         return Err(fault);
@@ -585,6 +661,9 @@ impl<'a, R: Read + Seek> Tree<'a, R> {
                     if pointer.key > until {
                         return Ok(());
                     }
+                    let Lost::Passed { said, .. } = lost else {
+                        return Err(fault);
+                    };
                     // What the block held is between its parent's key for it and the key for
                     // the block after it, or the parent's own bound for the last of them.
                     let after = if index + 1 < count {

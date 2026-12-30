@@ -341,6 +341,12 @@ mod not_run;
 ))]
 mod resolve;
 
+// The tree of the files no path reaches, for the families whose inodes record their own names:
+// how the inodes are placed by what each says of itself, and the tree every sink reads. Each
+// family supplies which inodes those are, and names the tree's types for its own reader.
+#[cfg(any(feature = "btrfs", feature = "apfs"))]
+pub mod unreached;
+
 // One shape for a newtype over a field of on-disk flag bits: the set operations every one of
 // them needs, so no two of them have different ones. Compiled where a family is, since with
 // none there is no on-disk flag word.

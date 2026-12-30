@@ -113,6 +113,7 @@ const fn place(err: &ReadError) -> (Option<u64>, Option<u64>) {
     match *err {
         ReadError::RepeatedDirectory { tree, .. }
         | ReadError::RepeatedName { tree, .. }
+        | ReadError::OwnName { tree, .. }
         | ReadError::EntryCopies { tree, .. }
         | ReadError::ExtentBytes { tree, .. }
         | ReadError::EntryType { tree, .. }
@@ -290,6 +291,7 @@ pub(super) fn walk_anomaly(err: &ReadError) -> (Category, Severity) {
         // Every record parses, and the records disagree about the tree of files they make.
         ReadError::RepeatedDirectory { .. }
         | ReadError::RepeatedName { .. }
+        | ReadError::OwnName { .. }
         | ReadError::EntryCopies { .. }
         | ReadError::EntryType { .. }
         | ReadError::ExtentBytes { .. }
